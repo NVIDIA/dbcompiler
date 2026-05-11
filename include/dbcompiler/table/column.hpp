@@ -1,0 +1,202 @@
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights
+ * reserved. SPDX-License-Identifier: LicenseRef-NvidiaProprietary
+ *
+ * NVIDIA CORPORATION, its affiliates and licensors retain all intellectual
+ * property and proprietary rights in and to this material, related
+ * documentation and any modifications thereto. Any use, reproduction,
+ * disclosure or distribution of this material and related documentation
+ * without an express license agreement from NVIDIA CORPORATION or
+ * its affiliates is strictly prohibited.
+ */
+
+#pragma once
+
+#include <dbcompiler/table/buffer.hpp>
+#include <dbcompiler/types.hpp>
+
+#include <rmm/device_uvector.hpp>
+
+#include <memory>
+
+namespace dbcompiler {
+
+/**
+ * @brief Holds the constituent buffers of a Column.
+ *
+ * Any of the `Buffer` members may be owning or non-owning. `Column::release()`
+ * preserves whatever state was held when the column was constructed.
+ */
+struct ColumnContents {
+  DataType type;                                                ///< Element data type.
+  SizeType num_rows;                                            ///< Number of rows.
+  Buffer data;                                                  ///< Fixed-width data.
+  Buffer varlen;                                                ///< Variable-width data (strings).
+  std::shared_ptr<rmm::device_uvector<SizeType>> dict_indices;  ///< Dictionary indices.
+  Buffer validity;                                              ///< Validity mask (1 byte per row).
+};
+
+/**
+ * @brief A GPU column whose buffers are each independently owning or non-owning.
+ *
+ * Each of the three device buffers (`data`, `varlen`, `validity`) is held in a `Buffer`,
+ * which encapsulates the owning-or-borrowed decision.
+ *
+ * A column may optionally carry a validity mask (1 byte per physical row, `1` = valid, `0` = NULL).
+ * The validity mask applies to the physical data buffer. For dictionary-encoded columns, validity
+ * has the same number of entries as the underlying data, not the logical row count.
+ */
+class Column {
+ public:
+  /**
+   * @brief Construct a column.
+   *
+   * Each `Buffer` parameter may independently be owning or non-owning. For non-owning
+   * buffers, the caller must ensure the pointed-to memory outlives this Column.
+   *
+   * @param[in] type         Element data type.
+   * @param[in] num_rows     Number of rows.
+   * @param[in] data         Fixed-width data buffer (must not be empty).
+   * @param[in] validity     Validity mask buffer (empty when no mask is materialized).
+   * @param[in] varlen       Variable-length data buffer (empty for non-string columns).
+   * @param[in] dict_indices Dictionary indices (nullptr if not dictionary-encoded).
+   */
+  Column(DataType type,
+         SizeType num_rows,
+         Buffer data,
+         Buffer validity                                             = {},
+         Buffer varlen                                               = {},
+         std::shared_ptr<rmm::device_uvector<SizeType>> dict_indices = nullptr);
+
+  /**
+   * @brief Construct a column from its constituent parts.
+   *
+   * @param[in] contents The column contents to take.
+   */
+  explicit Column(ColumnContents contents);
+
+  /**
+   * @brief Returns the element data type.
+   */
+  [[nodiscard]] DataType type() const { return type_; }
+
+  /**
+   * @brief Returns the number of rows.
+   */
+  [[nodiscard]] SizeType num_rows() const { return num_rows_; }
+
+  /**
+   * @brief Returns a raw device pointer to the column data.
+   */
+  [[nodiscard]] void const* data() const { return data_.data(); }
+
+  /**
+   * @brief Returns a mutable raw device pointer to the column data.
+   *
+   * Only valid for owning columns.
+   */
+  [[nodiscard]] void* mutable_data();
+
+  /**
+   * @brief Returns the size in bytes of the fixed-width data buffer.
+   */
+  [[nodiscard]] std::size_t data_size() const { return data_.size(); }
+
+  /**
+   * @brief Returns a raw device pointer to the variable-length data buffer.
+   *
+   * @return Pointer to the varlen data on device, or nullptr if this is not a string column.
+   */
+  [[nodiscard]] void const* varlen() const { return varlen_.data(); }
+
+  /**
+   * @brief Returns a mutable raw device pointer to the variable-length data buffer.
+   *
+   * Returns nullptr if the varlen buffer is not owned.
+   */
+  [[nodiscard]] void* mutable_varlen() { return varlen_.mutable_data(); }
+
+  /**
+   * @brief Returns the size in bytes of the variable-length data buffer.
+   *
+   * @return Size in bytes of the varlen buffer, or 0 if not a string column.
+   */
+  [[nodiscard]] std::size_t varlen_size() const { return varlen_.size(); }
+
+  /**
+   * @brief Returns the dictionary indices.
+   *
+   * @return Shared pointer to the dictionary indices, or nullptr if not dictionary-encoded.
+   */
+  [[nodiscard]] std::shared_ptr<rmm::device_uvector<SizeType>> const& dict_indices() const
+  { return dict_indices_; }
+
+  /**
+   * @brief Returns a raw device pointer to the validity mask.
+   *
+   * @return Pointer to the validity mask on device, or nullptr if no mask is materialized.
+   */
+  [[nodiscard]] void const* validity() const { return validity_.data(); }
+
+  /**
+   * @brief Returns a mutable raw device pointer to the validity mask.
+   *
+   * Returns nullptr if the validity buffer is not owned.
+   */
+  [[nodiscard]] void* mutable_validity() { return validity_.mutable_data(); }
+
+  /**
+   * @brief Returns the size in bytes of the validity mask.
+   */
+  [[nodiscard]] std::size_t validity_size() const { return validity_.size(); }
+
+  /**
+   * @brief Returns whether this column currently has a validity mask.
+   *
+   * This reflects runtime mask presence (`validity() != nullptr`), not schema nullability.
+   * A column may have `type().nullable() == true` and still return false here when all rows
+   * are valid and no mask is materialized.
+   */
+  [[nodiscard]] bool has_validity_mask() const { return !validity_.empty(); }
+
+  /**
+   * @brief Returns whether this column owns its fixed-width data buffer.
+   */
+  [[nodiscard]] bool owns_data() const { return data_.owns(); }
+
+  /**
+   * @brief Returns whether this column owns its variable-length data buffer.
+   */
+  [[nodiscard]] bool owns_varlen() const { return varlen_.owns(); }
+
+  /**
+   * @brief Updates row count and dictionary indices after row-index remapping.
+   *
+   * This does not modify data/varlen/validity buffers. The row count is inferred from
+   * `dict_indices->size()`. Since validity applies to physical entries, it remains unchanged.
+   *
+   * @param[in] dict_indices New dictionary indices used to infer the new row count.
+   */
+  void reindex(std::shared_ptr<rmm::device_uvector<SizeType>> dict_indices);
+
+  /**
+   * @brief Transfers the column's buffers out as `ColumnContents`.
+   *
+   * After this call the column is in a moved-from state. Each `Buffer` is forwarded as-is:
+   * owning buffers transfer their storage, non-owning views carry their pointer and size
+   * through unchanged.
+   *
+   * @return The column contents.
+   */
+  ColumnContents release();
+
+ private:
+  DataType type_;
+  SizeType num_rows_ = 0;
+  Buffer data_;
+  Buffer varlen_;
+  Buffer validity_;
+  std::shared_ptr<rmm::device_uvector<SizeType>> dict_indices_;
+};
+
+}  // namespace dbcompiler

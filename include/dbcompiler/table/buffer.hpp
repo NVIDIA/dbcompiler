@@ -1,0 +1,96 @@
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights
+ * reserved. SPDX-License-Identifier: LicenseRef-NvidiaProprietary
+ *
+ * NVIDIA CORPORATION, its affiliates and licensors retain all intellectual
+ * property and proprietary rights in and to this material, related
+ * documentation and any modifications thereto. Any use, reproduction,
+ * disclosure or distribution of this material and related documentation
+ * without an express license agreement from NVIDIA CORPORATION or
+ * its affiliates is strictly prohibited.
+ */
+
+#pragma once
+
+#include <rmm/device_buffer.hpp>
+
+#include <cstddef>
+#include <memory>
+
+namespace dbcompiler {
+
+/**
+ * @brief A device-memory buffer that is owning, non-owning, or empty.
+ *
+ * For non-owning buffers, the caller must ensure the pointed-to memory outlives this
+ * Buffer.
+ */
+class Buffer {
+ public:
+  /**
+   * @brief Construct an empty buffer.
+   *
+   * Represents no buffer. For example, non-string columns have no varlen buffer. Or a column in a
+   * moved-from state.
+   */
+  Buffer() = default;
+
+  /**
+   * @brief Construct an owning buffer from a device buffer.
+   *
+   * This constructor is intentionally implicit so callers can pass a
+   * `std::unique_ptr<rmm::device_buffer>` directly to any function or constructor that takes a
+   * `Buffer` parameter.
+   */
+  Buffer(std::unique_ptr<rmm::device_buffer> storage);
+
+  /**
+   * @brief Construct a non-owning buffer from a raw device pointer.
+   *
+   * The caller must ensure the pointed-to memory outlives this Buffer.
+   *
+   * @param[in] data Raw device pointer to the buffer contents. May be nullptr, in which
+   *                 case @p size must be 0 and the constructed Buffer is empty.
+   * @param[in] size Size in bytes of the buffer.
+   */
+  Buffer(void const* data, std::size_t size);
+
+  /**
+   * @brief Returns the device pointer.
+   */
+  [[nodiscard]] void const* data() const { return data_; }
+
+  /**
+   * @brief Returns a mutable pointer to the buffer if owning, else nullptr.
+   */
+  [[nodiscard]] void* mutable_data() { return storage_ ? storage_->data() : nullptr; }
+
+  /**
+   * @brief Returns the buffer size in bytes.
+   */
+  [[nodiscard]] std::size_t size() const { return size_; }
+
+  /**
+   * @brief Returns whether this buffer owns its storage.
+   */
+  [[nodiscard]] bool owns() const { return storage_ != nullptr; }
+
+  /**
+   * @brief Returns whether the buffer is empty.
+   */
+  [[nodiscard]] bool empty() const { return data_ == nullptr; }
+
+  /**
+   * @brief Transfers owning storage out; the buffer becomes empty.
+   *
+   * @throw LogicError if the buffer is not owning.
+   */
+  std::unique_ptr<rmm::device_buffer> release();
+
+ private:
+  std::unique_ptr<rmm::device_buffer> storage_;  ///< nullptr <-> non-owning.
+  void const* data_ = nullptr;
+  std::size_t size_ = 0;
+};
+
+}  // namespace dbcompiler

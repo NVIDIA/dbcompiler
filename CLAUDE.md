@@ -1,0 +1,6 @@
+# Code Style
+
+- Use descriptive variable names. For example, `row_idx` over `i`, `col_idx` over `j`, `output_idx` over `idx`.
+- Use `underscore_style` for constants instead of `kCamelCase`. For example, `days_in_a_week` over `kDaysInAWeek`. Use `UpperCamelCase` for our own types.
+- The maximum line length is 100 in C++/CUDA source code, and documentation comments should be filled to that width where practical.
+- Do not hard-wrap paragraphs in Markdown docs. Each paragraph should be a single line.

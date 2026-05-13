@@ -36,7 +36,7 @@ std::unique_ptr<rmm::device_uvector<void const*>> Table::column_device_ptrs(
     host_ptrs[4 * col_idx]     = column(col_idx)->data();
     host_ptrs[4 * col_idx + 1] = column(col_idx)->varlen();
     host_ptrs[4 * col_idx + 2] =
-      column(col_idx)->dict_indices() ? column(col_idx)->dict_indices()->data() : nullptr;
+      column(col_idx)->pos_list() ? column(col_idx)->pos_list()->data() : nullptr;
     host_ptrs[4 * col_idx + 3] = column(col_idx)->validity();
   }
   return copy_to_device(host_ptrs, stream);
@@ -49,8 +49,8 @@ std::unique_ptr<rmm::device_uvector<void*>> Table::mutable_column_device_ptrs(
   auto const num_entries = 4 * num_cols;
   std::vector<void*> host_ptrs(num_entries);
   for (SizeType col_idx = 0; col_idx < num_cols; ++col_idx) {
-    DBCOMPILER_EXPECTS(column(col_idx)->dict_indices() == nullptr,
-                       "mutable_column_device_ptrs: output columns must not be dictionary-encoded");
+    DBCOMPILER_EXPECTS(column(col_idx)->pos_list() == nullptr,
+                       "mutable_column_device_ptrs: output columns must not carry a position list");
     host_ptrs[4 * col_idx]     = column(col_idx)->mutable_data();
     host_ptrs[4 * col_idx + 1] = column(col_idx)->mutable_varlen();
     host_ptrs[4 * col_idx + 2] = nullptr;
@@ -69,7 +69,7 @@ std::unique_ptr<Table> Table::view() const
                                                     Buffer{col->data(), col->data_size()},
                                                     Buffer{col->validity(), col->validity_size()},
                                                     Buffer{col->varlen(), col->varlen_size()},
-                                                    col->dict_indices()));
+                                                    col->pos_list()));
   }
   return std::make_unique<Table>(num_rows_, std::move(view_columns));
 }

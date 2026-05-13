@@ -28,12 +28,12 @@ namespace dbcompiler {
  * preserves whatever state was held when the column was constructed.
  */
 struct ColumnContents {
-  DataType type;                                                ///< Element data type.
-  SizeType num_rows;                                            ///< Number of rows.
-  Buffer data;                                                  ///< Fixed-width data.
-  Buffer varlen;                                                ///< Variable-width data (strings).
-  std::shared_ptr<rmm::device_uvector<SizeType>> dict_indices;  ///< Dictionary indices.
-  Buffer validity;                                              ///< Validity mask (1 byte per row).
+  DataType type;                                            ///< Element data type.
+  SizeType num_rows;                                        ///< Number of rows.
+  Buffer data;                                              ///< Fixed-width data.
+  Buffer varlen;                                            ///< Variable-width data (strings).
+  std::shared_ptr<rmm::device_uvector<SizeType>> pos_list;  ///< Position list into `data`.
+  Buffer validity;                                          ///< Validity mask (1 byte per row).
 };
 
 /**
@@ -43,8 +43,8 @@ struct ColumnContents {
  * which encapsulates the owning-or-borrowed decision.
  *
  * A column may optionally carry a validity mask (1 byte per physical row, `1` = valid, `0` = NULL).
- * The validity mask applies to the physical data buffer. For dictionary-encoded columns, validity
- * has the same number of entries as the underlying data, not the logical row count.
+ * The validity mask applies to the physical data buffer. For columns indirected through a position
+ * list, validity has the same number of entries as the underlying data, not the logical row count.
  */
 class Column {
  public:
@@ -54,19 +54,19 @@ class Column {
    * Each `Buffer` parameter may independently be owning or non-owning. For non-owning
    * buffers, the caller must ensure the pointed-to memory outlives this Column.
    *
-   * @param[in] type         Element data type.
-   * @param[in] num_rows     Number of rows.
-   * @param[in] data         Fixed-width data buffer (must not be empty).
-   * @param[in] validity     Validity mask buffer (empty when no mask is materialized).
-   * @param[in] varlen       Variable-length data buffer (empty for non-string columns).
-   * @param[in] dict_indices Dictionary indices (nullptr if not dictionary-encoded).
+   * @param[in] type     Element data type.
+   * @param[in] num_rows Number of rows.
+   * @param[in] data     Fixed-width data buffer (must not be empty).
+   * @param[in] validity Validity mask buffer (empty when no mask is materialized).
+   * @param[in] varlen   Variable-length data buffer (empty for non-string columns).
+   * @param[in] pos_list Position list into `data` (nullptr if rows index `data` directly).
    */
   Column(DataType type,
          SizeType num_rows,
          Buffer data,
-         Buffer validity                                             = {},
-         Buffer varlen                                               = {},
-         std::shared_ptr<rmm::device_uvector<SizeType>> dict_indices = nullptr);
+         Buffer validity                                         = {},
+         Buffer varlen                                           = {},
+         std::shared_ptr<rmm::device_uvector<SizeType>> pos_list = nullptr);
 
   /**
    * @brief Construct a column from its constituent parts.
@@ -124,12 +124,12 @@ class Column {
   [[nodiscard]] std::size_t varlen_size() const { return varlen_.size(); }
 
   /**
-   * @brief Returns the dictionary indices.
+   * @brief Returns the position list mapping logical rows to entries in `data`.
    *
-   * @return Shared pointer to the dictionary indices, or nullptr if not dictionary-encoded.
+   * @return Shared pointer to the position list, or nullptr if rows index `data` directly.
    */
-  [[nodiscard]] std::shared_ptr<rmm::device_uvector<SizeType>> const& dict_indices() const
-  { return dict_indices_; }
+  [[nodiscard]] std::shared_ptr<rmm::device_uvector<SizeType>> const& pos_list() const
+  { return pos_list_; }
 
   /**
    * @brief Returns a raw device pointer to the validity mask.
@@ -170,14 +170,14 @@ class Column {
   [[nodiscard]] bool owns_varlen() const { return varlen_.owns(); }
 
   /**
-   * @brief Updates row count and dictionary indices after row-index remapping.
+   * @brief Updates row count and position list after row-index remapping.
    *
    * This does not modify data/varlen/validity buffers. The row count is inferred from
-   * `dict_indices->size()`. Since validity applies to physical entries, it remains unchanged.
+   * `pos_list->size()`. Since validity applies to physical entries, it remains unchanged.
    *
-   * @param[in] dict_indices New dictionary indices used to infer the new row count.
+   * @param[in] pos_list New position list used to infer the new row count.
    */
-  void reindex(std::shared_ptr<rmm::device_uvector<SizeType>> dict_indices);
+  void reindex(std::shared_ptr<rmm::device_uvector<SizeType>> pos_list);
 
   /**
    * @brief Transfers the column's buffers out as `ColumnContents`.
@@ -196,7 +196,7 @@ class Column {
   Buffer data_;
   Buffer varlen_;
   Buffer validity_;
-  std::shared_ptr<rmm::device_uvector<SizeType>> dict_indices_;
+  std::shared_ptr<rmm::device_uvector<SizeType>> pos_list_;
 };
 
 }  // namespace dbcompiler

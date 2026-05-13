@@ -62,8 +62,8 @@ class Table {
    * @brief Copies column data pointers to a device vector.
    *
    * Returns an interleaved `rmm::device_uvector` with 4N entries for N columns: entry `4 * i` is
-   * the data pointer, entry `4 * i + 1` is the varlen pointer, entry `4 * i + 2` is the dictionary
-   * indices pointer (or nullptr), and entry `4 * i + 3` is the validity pointer (or nullptr).
+   * the data pointer, entry `4 * i + 1` is the varlen pointer, entry `4 * i + 2` is the position
+   * list pointer (or nullptr), and entry `4 * i + 3` is the validity pointer (or nullptr).
    * Useful for passing column pointers to CUDA kernels.
    *
    * @param[in] stream CUDA stream for the async memcpy
@@ -76,9 +76,9 @@ class Table {
    * @brief Copies mutable column pointers to a device vector.
    *
    * Returns an interleaved `rmm::device_uvector` with 4N entries for N columns:
-   * entry `4 * i` is the mutable data pointer, entry `4 * i + 1` is the mutable varlen
-   * pointer, entry `4 * i + 2` is nullptr (output columns are never dictionary-encoded),
-   * and entry `4 * i + 3` is the mutable validity pointer (or nullptr).
+   * entry `4 * i` is the mutable data pointer, entry `4 * i + 1` is the mutable varlen pointer,
+   * entry `4 * i + 2` is nullptr (output columns never carry a position list), and entry `4 * i +
+   * 3` is the mutable validity pointer (or nullptr).
    *
    * @param[in] stream CUDA stream for the async memcpy
    * @return Device vector of mutable interleaved column pointers

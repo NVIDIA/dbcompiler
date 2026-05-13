@@ -25,7 +25,7 @@ void check_buffer_invariants(DataType type,
                              Buffer const& data,
                              Buffer const& varlen,
                              Buffer const& validity,
-                             std::shared_ptr<rmm::device_uvector<SizeType>> const& dict_indices)
+                             std::shared_ptr<rmm::device_uvector<SizeType>> const& pos_list)
 {
   DBCOMPILER_EXPECTS(!data.empty(), "Column data buffer must not be empty");
   DBCOMPILER_EXPECTS(varlen.data() != nullptr || varlen.size() == 0,
@@ -33,24 +33,24 @@ void check_buffer_invariants(DataType type,
   DBCOMPILER_EXPECTS(type.type_id() == DataType::STRING || varlen.empty(),
                      "non-string columns must not set varlen");
 
-  auto const elem_size       = fixed_element_size(type);
-  bool const is_dict_encoded = dict_indices != nullptr;
+  auto const elem_size    = fixed_element_size(type);
+  bool const has_pos_list = pos_list != nullptr;
 
-  // dict_indices, when present, indexes the physical data buffer once per logical row.
-  if (is_dict_encoded) {
-    DBCOMPILER_EXPECTS(dict_indices->size() == static_cast<std::size_t>(num_rows),
-                       "Column dict_indices size must equal num_rows");
+  // pos_list, when present, indexes the physical data buffer once per logical row.
+  if (has_pos_list) {
+    DBCOMPILER_EXPECTS(pos_list->size() == static_cast<std::size_t>(num_rows),
+                       "Column pos_list size must equal num_rows");
   } else {
-    // For non-dict columns the data buffer must hold one element per row.
+    // Without a position list, the data buffer must hold one element per row.
     DBCOMPILER_EXPECTS(data.size() >= static_cast<std::size_t>(num_rows) * elem_size,
                        "Column data buffer is smaller than num_rows * element_size");
   }
 
-  // Validity is 1 byte per row. For dict-encoded columns it applies to the physical entries in
-  // `data`; for non-dict columns it applies to `num_rows`.
+  // Validity is 1 byte per row. For columns with a position list it applies to the physical
+  // entries in `data`; otherwise it applies to `num_rows`.
   if (!validity.empty()) {
     auto const physical_rows =
-      is_dict_encoded ? data.size() / elem_size : static_cast<std::size_t>(num_rows);
+      has_pos_list ? data.size() / elem_size : static_cast<std::size_t>(num_rows);
     DBCOMPILER_EXPECTS(validity.size() >= physical_rows,
                        "Column validity buffer is smaller than the row count it covers");
   }
@@ -63,14 +63,14 @@ Column::Column(DataType type,
                Buffer data,
                Buffer validity,
                Buffer varlen,
-               std::shared_ptr<rmm::device_uvector<SizeType>> dict_indices)
+               std::shared_ptr<rmm::device_uvector<SizeType>> pos_list)
   : type_(type),
     num_rows_(num_rows),
     data_(std::move(data)),
     varlen_(std::move(varlen)),
     validity_(std::move(validity)),
-    dict_indices_(std::move(dict_indices))
-{ check_buffer_invariants(type_, num_rows_, data_, varlen_, validity_, dict_indices_); }
+    pos_list_(std::move(pos_list))
+{ check_buffer_invariants(type_, num_rows_, data_, varlen_, validity_, pos_list_); }
 
 Column::Column(ColumnContents contents)
   : type_(contents.type),
@@ -78,8 +78,8 @@ Column::Column(ColumnContents contents)
     data_(std::move(contents.data)),
     varlen_(std::move(contents.varlen)),
     validity_(std::move(contents.validity)),
-    dict_indices_(std::move(contents.dict_indices))
-{ check_buffer_invariants(type_, num_rows_, data_, varlen_, validity_, dict_indices_); }
+    pos_list_(std::move(contents.pos_list))
+{ check_buffer_invariants(type_, num_rows_, data_, varlen_, validity_, pos_list_); }
 
 void* Column::mutable_data()
 {
@@ -87,14 +87,14 @@ void* Column::mutable_data()
   return data_.mutable_data();
 }
 
-void Column::reindex(std::shared_ptr<rmm::device_uvector<SizeType>> dict_indices)
+void Column::reindex(std::shared_ptr<rmm::device_uvector<SizeType>> pos_list)
 {
-  DBCOMPILER_EXPECTS(dict_indices != nullptr, "reindex: dict_indices must not be null");
+  DBCOMPILER_EXPECTS(pos_list != nullptr, "reindex: pos_list must not be null");
   DBCOMPILER_EXPECTS(
-    dict_indices->size() <= static_cast<std::size_t>(std::numeric_limits<SizeType>::max()),
-    "reindex: dict_indices size exceeds SizeType range");
-  num_rows_     = static_cast<SizeType>(dict_indices->size());
-  dict_indices_ = std::move(dict_indices);
+    pos_list->size() <= static_cast<std::size_t>(std::numeric_limits<SizeType>::max()),
+    "reindex: pos_list size exceeds SizeType range");
+  num_rows_ = static_cast<SizeType>(pos_list->size());
+  pos_list_ = std::move(pos_list);
 }
 
 ColumnContents Column::release()
@@ -103,7 +103,7 @@ ColumnContents Column::release()
           num_rows_,
           std::move(data_),
           std::move(varlen_),
-          std::move(dict_indices_),
+          std::move(pos_list_),
           std::move(validity_)};
 }
 

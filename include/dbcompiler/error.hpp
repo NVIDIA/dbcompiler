@@ -12,8 +12,6 @@
 
 #pragma once
 
-#include <cuda_runtime.h>
-
 #include <stdexcept>
 #include <string>
 #include <type_traits>
@@ -33,6 +31,45 @@
                                   std::to_string(__LINE__) + ": " + cudaGetErrorName(error) + \
                                   " " + cudaGetErrorString(error)};                           \
     }                                                                                         \
+  } while (0)
+
+/**
+ * @brief Macro to check CUDA driver API calls and throw on failure.
+ */
+#define DBCOMPILER_CU_TRY(call)                                                           \
+  do {                                                                                    \
+    CUresult const result = (call);                                                       \
+    if (CUDA_SUCCESS != result) {                                                         \
+      char const* error_name = nullptr;                                                   \
+      cuGetErrorName(result, &error_name);                                                \
+      throw dbcompiler::CUDAError{std::string{"CUDA driver error at "} + __FILE__ + ":" + \
+                                  std::to_string(__LINE__) + ": " +                       \
+                                  (error_name ? error_name : "unknown")};                 \
+    }                                                                                     \
+  } while (0)
+
+/**
+ * @brief Macro to check NVRTC calls and throw on failure.
+ */
+#define DBCOMPILER_NVRTC_TRY(call)                                                                \
+  do {                                                                                            \
+    nvrtcResult const result = (call);                                                            \
+    if (NVRTC_SUCCESS != result) {                                                                \
+      throw dbcompiler::CUDAError{std::string{"NVRTC error at "} + __FILE__ + ":" +               \
+                                  std::to_string(__LINE__) + ": " + nvrtcGetErrorString(result)}; \
+    }                                                                                             \
+  } while (0)
+
+/**
+ * @brief Macro to check nvJitLink calls and throw on failure.
+ */
+#define DBCOMPILER_NVJITLINK_TRY(call)                                                            \
+  do {                                                                                            \
+    nvJitLinkResult const result = (call);                                                        \
+    if (NVJITLINK_SUCCESS != result) {                                                            \
+      throw dbcompiler::CUDAError{std::string{"nvJitLink error at "} + __FILE__ + ":" +           \
+                                  std::to_string(__LINE__) + ": code " + std::to_string(result)}; \
+    }                                                                                             \
   } while (0)
 
 // Stringify a macro argument.

@@ -38,14 +38,60 @@ add_compile_options("$<$<COMPILE_LANGUAGE:CUDA>:--generate-line-info>")
 find_package(rmm CONFIG REQUIRED)
 find_package(CUDAToolkit REQUIRED)
 
+include(FetchContent)
+FetchContent_Declare(googletest
+  GIT_REPOSITORY https://github.com/google/googletest.git
+  GIT_TAG v1.15.2)
+FetchContent_MakeAvailable(googletest)
+
+enable_testing()
+include(GoogleTest)
+
 # ##################################################################################################
 # * targets ---------------------------------------------------------------------------------------
 
 add_library(dbcompiler
+  src/ltoir_module.cpp
+  src/operator/filter/filter.cpp
   src/table/buffer.cpp
   src/table/column.cpp
+  src/table/pos_list.cu
   src/table/table.cpp
   src/types.cpp
 )
 target_include_directories(dbcompiler PUBLIC "${CMAKE_CURRENT_LIST_DIR}/include")
-target_link_libraries(dbcompiler PUBLIC rmm::rmm CUDA::cudart)
+target_include_directories(dbcompiler PRIVATE ${CUDAToolkit_INCLUDE_DIRS})
+target_link_libraries(dbcompiler
+  PUBLIC rmm::rmm CUDA::cudart
+  PRIVATE CUDA::nvrtc CUDA::cuda_driver)
+find_library(NVJITLINK_LIB nvJitLink HINTS ${CUDAToolkit_LIBRARY_DIR})
+target_link_libraries(dbcompiler PRIVATE ${NVJITLINK_LIB})
+
+# ##################################################################################################
+# * pre-compiled LTO IR kernels -------------------------------------------------------------------
+#
+# These kernels are compiled separately to LTO IR object files that are loaded and linked at
+# runtime by the JIT pipeline against the user-supplied predicate / expression sources.
+
+add_library(dbcompiler_ltoir STATIC
+  src/operator/filter/filter_kernel.cu
+)
+target_link_libraries(dbcompiler_ltoir PUBLIC dbcompiler)
+set_target_properties(dbcompiler_ltoir PROPERTIES CUDA_SEPARABLE_COMPILATION ON)
+target_compile_options(dbcompiler_ltoir PRIVATE
+  "$<$<COMPILE_LANGUAGE:CUDA>:-dlto>"
+  "$<$<COMPILE_LANGUAGE:CUDA>:--gen-opt-lto>")
+
+# Paths to LTO IR object files (linked at runtime with the JIT-compiled expressions)
+# FIXME: The current path is fragile because CMakeFiles/.../*.o is a private CMake build artifact. It works internally, but it is not a great installed/exported interface.
+set(FILTER_KERNEL_LTOIR_PATH
+  "${CMAKE_CURRENT_BINARY_DIR}/CMakeFiles/dbcompiler_ltoir.dir/src/operator/filter/filter_kernel.cu.o")
+
+target_compile_definitions(dbcompiler PRIVATE
+  FILTER_KERNEL_LTOIR_PATH="${FILTER_KERNEL_LTOIR_PATH}")
+add_dependencies(dbcompiler dbcompiler_ltoir)
+
+# ##################################################################################################
+# * tests -----------------------------------------------------------------------------------------
+
+add_subdirectory(tests)

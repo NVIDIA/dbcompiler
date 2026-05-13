@@ -14,8 +14,13 @@
   },
   "runArgs": [
     "--cap-add=NET_ADMIN",
-    "--cap-add=NET_RAW"
+    "--cap-add=NET_RAW",
+    "--runtime=nvidia",
+    "--gpus=all"
   ],
+  "hostRequirements": {
+    "gpu": true
+  },
   "init": true,
   "updateRemoteUserUID": true,
   "customizations": {

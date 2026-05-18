@@ -20,3 +20,8 @@ dependencies:
   - sysroot_linux-64==2.28
   - clang-format
   - nvcomp
+  - llvmdev=21.1.0
+  # LLVM 21's LLVMSupport CMake target has interface dependencies on ZLIB::ZLIB and
+  # LibXml2::LibXml2, so the dev packages must be present for find_package(LLVM) to import.
+  - zlib
+  - libxml2-devel

@@ -22,30 +22,47 @@
 #include <cuda.h>
 
 #include <memory>
-#include <string>
 
 namespace dbcompiler {
 
 /**
  * @brief Compiled filter predicate code ready for execution.
  *
- * Compiles a user-provided predicate source into LTO IR via NVRTC/libNVVM, then links it with the
- * pre-compiled filter kernel LTO IR object using nvJitLink to produce a ready-to-launch CUDA
- * kernel. The compiled code can be shared across multiple FilterOperator instances.
+ * Compiles a caller-supplied predicate source into LTO IR via NVRTC or libNVVM, then links
+ * it with the pre-compiled filter kernel LTO IR object using nvJitLink to produce a
+ * ready-to-launch CUDA kernel. The compiled code can be shared across multiple
+ * FilterOperator instances.
+ *
+ * The two constructor overloads select between the NVRTC and libNVVM compile paths via the
+ * argument type. Callers that build a predicate from an Expression AST should run
+ * `LlvmIrEmitter::emit_bitcode` themselves and wrap the result in an NvvmSource.
  */
 class FilterCodeContainer {
  public:
   /**
    * @brief Compiles a predicate via NVRTC and links it with the filter kernel LTO IR.
    *
-   * @param[in] predicate_source CUDA source that defines exactly:
+   * @param[in] source CUDA source wrapped as an NvrtcSource. The source must define
    * @code
    * extern "C" __device__ bool filter_predicate(
    *     void const* const* columns, unsigned int row_idx);
    * @endcode
    * Returning `true` keeps the row, and `false` filters it out.
    */
-  explicit FilterCodeContainer(std::string const& predicate_source);
+  explicit FilterCodeContainer(NvrtcSource source);
+
+  /**
+   * @brief Compiles a predicate bitcode buffer via libNVVM and links it with the filter
+   * kernel LTO IR.
+   *
+   * Use this overload when the predicate is built programmatically from a query plan
+   * and lowered to LLVM bitcode by `LlvmIrEmitter::emit_bitcode`. The bitcode must define
+   * the same `filter_predicate` symbol the NVRTC path produces; see `LlvmIrEmitter` for the
+   * current v1 scope (INT32 columns only).
+   *
+   * @param[in] source LLVM bitcode wrapped as an NvvmSource.
+   */
+  explicit FilterCodeContainer(NvvmSource source);
 
   /**
    * @brief Returns the JIT compilation timing breakdown.

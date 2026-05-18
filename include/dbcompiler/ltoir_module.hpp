@@ -25,11 +25,12 @@ namespace dbcompiler {
  * @brief Timing breakdown for the JIT compilation phases.
  */
 struct JitTimings {
-  double nvrtc_compile_ms;    ///< NVRTC compilation to LTO IR
+  double nvrtc_compile_ms;    ///< NVRTC compilation to LTO IR (0 when no NVRTC sources)
+  double nvvm_compile_ms;     ///< libNVVM compilation to LTO IR (0 when no NVVM sources)
   double fatbin_load_ms;      ///< Loading the kernel LTO IR object from disk
   double jitlink_ms;          ///< nvJitLink linking of LTO IR inputs
   double module_load_ms;      ///< Loading the linked cubin into a CUDA module
-  size_t ltoir_size;          ///< Total size of compiled NVRTC LTO IR in bytes
+  size_t ltoir_size;          ///< Total LTO IR bytes (sum of NVRTC and NVVM outputs)
   size_t kernel_object_size;  ///< Total size of pre-compiled kernel objects in bytes
   size_t cubin_size;          ///< Size of the linked cubin in bytes
 };
@@ -40,6 +41,18 @@ struct JitTimings {
 struct NvrtcSource {
   std::string source;        ///< CUDA source code
   std::string program_name;  ///< Name passed to nvrtcCreateProgram (e.g. "predicate.cu")
+};
+
+/**
+ * @brief LLVM bitcode to be compiled to LTO IR via libNVVM.
+ *
+ * The bitcode must use a version of NVVM IR that the runtime libNVVM accepts. The current
+ * conda env pins LLVM 21.1.0 against the libNVVM shipped with CUDA 13.2; see docs/jit.md for the
+ * version-pinning rationale.
+ */
+struct NvvmSource {
+  std::vector<char> bitcode;  ///< LLVM bitcode bytes (output of llvm::WriteBitcodeToFile)
+  std::string program_name;   ///< Name passed to nvvmAddModuleToProgram (e.g. "predicate.bc")
 };
 
 /**
@@ -63,10 +76,18 @@ class LTOIRModule {
   /**
    * @brief Compiles sources, links with kernel objects, and loads the resulting CUDA module.
    *
-   * @param[in] sources         NVRTC sources to compile to LTO IR
+   * Accepts both NVRTC sources (compiled from CUDA source strings) and libNVVM sources
+   * (compiled from LLVM bitcode). All compiled LTO IR outputs are linked together with
+   * @p kernel_objects via nvJitLink to produce a single cubin. The two source kinds are
+   * typically used exclusively -- callers either pass non-empty @p nvrtc_sources or
+   * non-empty @p nvvm_sources, not both -- but mixing is permitted.
+   *
+   * @param[in] nvrtc_sources   NVRTC sources to compile to LTO IR (may be empty)
+   * @param[in] nvvm_sources    libNVVM bitcode buffers to compile to LTO IR (may be empty)
    * @param[in] kernel_objects  Pre-compiled kernel LTO IR object files to link
    */
-  LTOIRModule(std::vector<NvrtcSource> const& sources,
+  LTOIRModule(std::vector<NvrtcSource> const& nvrtc_sources,
+              std::vector<NvvmSource> const& nvvm_sources,
               std::vector<KernelObject> const& kernel_objects);
 
   ~LTOIRModule();

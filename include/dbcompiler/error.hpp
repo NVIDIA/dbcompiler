@@ -61,6 +61,18 @@
   } while (0)
 
 /**
+ * @brief Macro to check libNVVM calls and throw on failure.
+ */
+#define DBCOMPILER_NVVM_TRY(call)                                                                \
+  do {                                                                                           \
+    nvvmResult const result = (call);                                                            \
+    if (NVVM_SUCCESS != result) {                                                                \
+      throw dbcompiler::CUDAError{std::string{"libNVVM error at "} + __FILE__ + ":" +            \
+                                  std::to_string(__LINE__) + ": " + nvvmGetErrorString(result)}; \
+    }                                                                                            \
+  } while (0)
+
+/**
  * @brief Macro to check nvJitLink calls and throw on failure.
  */
 #define DBCOMPILER_NVJITLINK_TRY(call)                                                            \

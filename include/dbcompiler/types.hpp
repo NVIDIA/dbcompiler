@@ -28,6 +28,7 @@ using SizeType = uint32_t;
 class DataType {
  public:
   enum TypeId {
+    BOOL,
     INT32,
     INT64,
     FLOAT32,

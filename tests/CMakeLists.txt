@@ -13,3 +13,36 @@ set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/tests)
 add_executable(filter_test filter_test.cpp)
 target_link_libraries(filter_test PRIVATE dbcompiler GTest::gtest_main)
 gtest_discover_tests(filter_test WORKING_DIRECTORY ${CMAKE_RUNTIME_OUTPUT_DIRECTORY})
+
+add_executable(expression_test expression_test.cpp)
+target_link_libraries(expression_test PRIVATE dbcompiler GTest::gtest_main)
+gtest_discover_tests(expression_test WORKING_DIRECTORY ${CMAKE_RUNTIME_OUTPUT_DIRECTORY})
+
+# Verifies the LLVM + libNVVM wiring from the root CMakeLists. dbcompiler links these
+# privately, so the test target picks them up directly here.
+add_executable(llvm_link_test llvm_link_test.cpp)
+# SYSTEM include keeps -Werror from firing on third-party LLVM/libNVVM headers.
+target_include_directories(llvm_link_test SYSTEM PRIVATE ${LLVM_INCLUDE_DIRS} ${NVVM_INCLUDE_DIR})
+target_link_libraries(llvm_link_test PRIVATE ${DBCOMPILER_LLVM_LIBS} ${NVVM_LIB}
+                                             GTest::gtest_main)
+gtest_discover_tests(llvm_link_test WORKING_DIRECTORY ${CMAKE_RUNTIME_OUTPUT_DIRECTORY})
+
+# LlvmIrEmitter test. dbcompiler exports the emitter API, and the LLVM headers are pulled in
+# transitively via the public llvm_emitter.hpp; SYSTEM include also covers the verifyModule /
+# raw_string_ostream uses in the test itself.
+add_executable(llvm_emitter_test llvm_emitter_test.cpp)
+target_include_directories(llvm_emitter_test SYSTEM PRIVATE ${LLVM_INCLUDE_DIRS})
+target_link_libraries(llvm_emitter_test PRIVATE dbcompiler ${DBCOMPILER_LLVM_LIBS}
+                                                GTest::gtest_main)
+gtest_discover_tests(llvm_emitter_test WORKING_DIRECTORY ${CMAKE_RUNTIME_OUTPUT_DIRECTORY})
+
+# End-to-end NVVM compile test. Drives AST -> bitcode -> libNVVM -> nvJitLink -> CUmodule.
+# Needs FILTER_KERNEL_LTOIR_PATH because it constructs LTOIRModule directly (rather than
+# going through FilterCodeContainer which internally knows the path).
+add_executable(nvvm_compile_test nvvm_compile_test.cpp)
+target_include_directories(nvvm_compile_test SYSTEM PRIVATE ${LLVM_INCLUDE_DIRS})
+target_link_libraries(nvvm_compile_test PRIVATE dbcompiler ${DBCOMPILER_LLVM_LIBS}
+                                                GTest::gtest_main)
+target_compile_definitions(nvvm_compile_test PRIVATE
+  FILTER_KERNEL_LTOIR_PATH="${FILTER_KERNEL_LTOIR_PATH}")
+gtest_discover_tests(nvvm_compile_test WORKING_DIRECTORY ${CMAKE_RUNTIME_OUTPUT_DIRECTORY})

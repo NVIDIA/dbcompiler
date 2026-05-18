@@ -31,12 +31,28 @@ add_compile_options("$<$<COMPILE_LANGUAGE:CUDA>:--compiler-options=-Werror>")
 add_compile_options("$<$<COMPILE_LANGUAGE:CUDA>:--expt-extended-lambda>")
 add_compile_options("$<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr>")
 add_compile_options("$<$<COMPILE_LANGUAGE:CUDA>:--generate-line-info>")
+add_compile_options("$<$<COMPILE_LANGUAGE:CUDA>:--nvvm-version=nvvm-latest>")
 
 # ##################################################################################################
 # * dependencies ----------------------------------------------------------------------------------
 
 find_package(rmm CONFIG REQUIRED)
 find_package(CUDAToolkit REQUIRED)
+
+# LLVM version is pinned to match the bitcode format libNVVM accepts. Bumping LLVM here
+# without confirming the installed libNVVM accepts the new bitcode version will break IR
+# compatibility at runtime even when the C++ build succeeds.
+find_package(LLVM 21.1.0 EXACT REQUIRED CONFIG)
+llvm_map_components_to_libnames(DBCOMPILER_LLVM_LIBS core bitwriter support)
+
+# libNVVM is installed alongside the CUDA toolkit but lives under a separate `nvvm/` prefix
+# (its own include and lib64 directories) and is not surfaced by find_package(CUDAToolkit).
+find_library(NVVM_LIB nvvm REQUIRED
+  HINTS $ENV{CONDA_PREFIX}/nvvm/lib64
+        ${CUDAToolkit_ROOT}/nvvm/lib64)
+find_path(NVVM_INCLUDE_DIR nvvm.h REQUIRED
+  HINTS $ENV{CONDA_PREFIX}/nvvm/include
+        ${CUDAToolkit_ROOT}/nvvm/include)
 
 include(FetchContent)
 FetchContent_Declare(googletest
@@ -53,6 +69,8 @@ include(GoogleTest)
 add_library(dbcompiler
   src/ltoir_module.cpp
   src/operator/filter/filter.cpp
+  src/plan/expression_compiler.cpp
+  src/plan/llvm_emitter.cpp
   src/table/buffer.cpp
   src/table/column.cpp
   src/table/pos_list.cu
@@ -61,9 +79,12 @@ add_library(dbcompiler
 )
 target_include_directories(dbcompiler PUBLIC "${CMAKE_CURRENT_LIST_DIR}/include")
 target_include_directories(dbcompiler PRIVATE ${CUDAToolkit_INCLUDE_DIRS})
+# Treat LLVM and libNVVM headers as SYSTEM so GCC suppresses diagnostics inside third-party
+# code and -Werror does not trip on issues outside our control.
+target_include_directories(dbcompiler SYSTEM PRIVATE ${LLVM_INCLUDE_DIRS} ${NVVM_INCLUDE_DIR})
 target_link_libraries(dbcompiler
   PUBLIC rmm::rmm CUDA::cudart
-  PRIVATE CUDA::nvrtc CUDA::cuda_driver)
+  PRIVATE CUDA::nvrtc CUDA::cuda_driver ${DBCOMPILER_LLVM_LIBS} ${NVVM_LIB})
 find_library(NVJITLINK_LIB nvJitLink HINTS ${CUDAToolkit_LIBRARY_DIR})
 target_link_libraries(dbcompiler PRIVATE ${NVJITLINK_LIB})
 

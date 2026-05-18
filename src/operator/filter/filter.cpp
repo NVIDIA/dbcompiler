@@ -23,14 +23,21 @@
 #include <cuda.h>
 
 #include <algorithm>
-#include <string>
+#include <utility>
 #include <vector>
 
 namespace dbcompiler {
 
-FilterCodeContainer::FilterCodeContainer(std::string const& predicate_source)
-  : ltoir_module_{{NvrtcSource{predicate_source, "predicate.cu"}},
-                  {KernelObject{FILTER_KERNEL_LTOIR_PATH, "filter_kernel"}}},
+FilterCodeContainer::FilterCodeContainer(NvrtcSource source)
+  : ltoir_module_{
+      {std::move(source)}, {}, {KernelObject{FILTER_KERNEL_LTOIR_PATH, "filter_kernel"}}},
+    filter_kernel_{ltoir_module_.get_function("filter_kernel")}
+{
+}
+
+FilterCodeContainer::FilterCodeContainer(NvvmSource source)
+  : ltoir_module_{
+      {}, {std::move(source)}, {KernelObject{FILTER_KERNEL_LTOIR_PATH, "filter_kernel"}}},
     filter_kernel_{ltoir_module_.get_function("filter_kernel")}
 {
 }

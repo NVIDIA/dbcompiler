@@ -12,6 +12,7 @@
 
 #pragma once
 
+#include <climits>
 #include <cstddef>
 #include <cstdint>
 
@@ -56,7 +57,7 @@ class DataType {
    * integer value multiplied by 10^-scale. For example, 123456 with scale 2 represents
    * 1234.56, and the same value with scale -2 represents 12345600.
    *
-   * Throws `LogicError` unless @p type_id is a decimal type; only decimal types carry a scale.
+   * Throws `LogicError` unless `type_id` is a decimal type; only decimal types carry a scale.
    *
    * @param[in] type_id  Element type identifier; must be `DECIMAL64`.
    * @param[in] scale    Negative base-10 exponent applied to the underlying integer value.
@@ -87,6 +88,27 @@ class DataType {
 /**
  * @brief Returns the per-row byte size of a column element for the given data type.
  */
-[[nodiscard]] std::size_t fixed_element_size(DataType type);
+[[nodiscard]] std::size_t fixed_element_size(DataType::TypeId type_id);
+
+/// @brief Sentinel value written into the fixed-width data slot of a BOOL NULL row.
+constexpr uint8_t bool_null_sentinel = 0xFF;
+
+/// @brief Sentinel value written into the fixed-width data slot of an INT32 NULL row.
+constexpr int32_t int32_null_sentinel = INT32_MIN;
+
+/// @brief Sentinel value written into the fixed-width data slot of an INT64 NULL row.
+constexpr int64_t int64_null_sentinel = INT64_MIN;
+
+/// @brief Sentinel value (quiet NaN) for FLOAT32 NULL rows.
+constexpr float float32_null_sentinel = __builtin_nanf("");
+
+/// @brief Sentinel value (quiet NaN) for FLOAT64 NULL rows.
+constexpr double float64_null_sentinel = __builtin_nan("");
+
+/// @brief Sentinel value for DATE NULL rows. DATE is stored as int32 days-since-epoch.
+constexpr int32_t date_null_sentinel = INT32_MIN;
+
+/// @brief Sentinel value for DECIMAL64 NULL rows. DECIMAL64 is stored as int64 with a scale.
+constexpr int64_t decimal64_null_sentinel = INT64_MIN;
 
 }  // namespace dbcompiler

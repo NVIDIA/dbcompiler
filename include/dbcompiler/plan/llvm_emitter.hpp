@@ -61,7 +61,7 @@ llvm::Function* generate_filter_predicate(llvm::Module& module, Expression const
 class LlvmIrEmitter {
  public:
   /**
-   * @brief Emits the filter_predicate module for @p root.
+   * @brief Emits the filter_predicate module for `root`.
    *
    * @param[in] root    Root expression of the predicate AST.
    * @param[in] context LLVMContext that owns the returned module's types and constants. Must

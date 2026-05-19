@@ -8,8 +8,6 @@
 # without an express license agreement from NVIDIA CORPORATION or
 # its affiliates is strictly prohibited.
 
-set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/tests)
-
 add_executable(filter_test filter_test.cpp)
 target_link_libraries(filter_test PRIVATE dbcompiler GTest::gtest_main)
 gtest_discover_tests(filter_test WORKING_DIRECTORY ${CMAKE_RUNTIME_OUTPUT_DIRECTORY})
@@ -46,3 +44,12 @@ target_link_libraries(nvvm_compile_test PRIVATE dbcompiler ${DBCOMPILER_LLVM_LIB
 target_compile_definitions(nvvm_compile_test PRIVATE
   FILTER_KERNEL_LTOIR_PATH="${FILTER_KERNEL_LTOIR_PATH}")
 gtest_discover_tests(nvvm_compile_test WORKING_DIRECTORY ${CMAKE_RUNTIME_OUTPUT_DIRECTORY})
+gtest_discover_tests(filter_test)
+
+add_executable(reduce_test reduce_test.cpp)
+target_link_libraries(reduce_test PRIVATE dbcompiler GTest::gtest_main)
+gtest_discover_tests(reduce_test)
+
+add_executable(cudf_conversion_test cudf_conversion_test.cpp)
+target_link_libraries(cudf_conversion_test PRIVATE dbcompiler GTest::gtest_main)
+gtest_discover_tests(cudf_conversion_test)

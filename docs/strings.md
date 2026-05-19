@@ -33,6 +33,10 @@ The string bytes are stored inline. No secondary buffer access is needed.
 
 The varlen buffer stores the full string. It is a contiguous per-column device buffer accessed through `Column::varlen()`.
 
+## Varlen buffer alignment
+
+Each long string in the varlen buffer is guaranteed to start at a **4-byte aligned** offset. Producers reserve `(length + 3) & ~3` bytes per string and zero-fill the padding tail, so consecutive strings remain aligned. This lets the JIT load string bodies with aligned 32-bit (or wider) loads without slow misaligned-access fallbacks. Code that mutates varlen in place must preserve this invariant.
+
 ## Limitations
 
 - Maximum string length is 65535 bytes (uint16_t length field).

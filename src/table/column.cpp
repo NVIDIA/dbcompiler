@@ -13,7 +13,10 @@
 #include <dbcompiler/error.hpp>
 #include <dbcompiler/table/column.hpp>
 
+#include <rmm/device_buffer.hpp>
+
 #include <limits>
+#include <memory>
 #include <utility>
 
 namespace dbcompiler {
@@ -27,13 +30,14 @@ void check_buffer_invariants(DataType type,
                              Buffer const& validity,
                              std::shared_ptr<rmm::device_uvector<SizeType>> const& pos_list)
 {
-  DBCOMPILER_EXPECTS(!data.empty(), "Column data buffer must not be empty");
+  DBCOMPILER_EXPECTS(num_rows == 0 || !data.empty(),
+                     "Column data buffer must not be empty when num_rows is positive");
   DBCOMPILER_EXPECTS(varlen.data() != nullptr || varlen.size() == 0,
                      "varlen size must be zero when varlen is empty");
   DBCOMPILER_EXPECTS(type.type_id() == DataType::STRING || varlen.empty(),
                      "non-string columns must not set varlen");
 
-  auto const elem_size    = fixed_element_size(type);
+  auto const elem_size    = fixed_element_size(type.type_id());
   bool const has_pos_list = pos_list != nullptr;
 
   // pos_list, when present, indexes the physical data buffer once per logical row.
@@ -80,6 +84,23 @@ Column::Column(ColumnContents contents)
     validity_(std::move(contents.validity)),
     pos_list_(std::move(contents.pos_list))
 { check_buffer_invariants(type_, num_rows_, data_, varlen_, validity_, pos_list_); }
+
+std::unique_ptr<Column> Column::create_fixed_width_column(DataType type,
+                                                          SizeType num_rows,
+                                                          rmm::cuda_stream_view stream,
+                                                          rmm::device_async_resource_ref mr)
+{
+  DBCOMPILER_EXPECTS(type.type_id() != DataType::STRING,
+                     "Column::create_fixed_width_column: string columns are not yet supported");
+
+  auto data_buffer = std::make_unique<rmm::device_buffer>(
+    static_cast<std::size_t>(num_rows) * fixed_element_size(type.type_id()), stream, mr);
+
+  Buffer validity{};
+  if (type.nullable()) { validity = std::make_unique<rmm::device_buffer>(num_rows, stream, mr); }
+
+  return std::make_unique<Column>(type, num_rows, std::move(data_buffer), std::move(validity));
+}
 
 void* Column::mutable_data()
 {

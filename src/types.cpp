@@ -19,9 +19,9 @@ DataType::DataType(TypeId type_id, int32_t scale, bool nullable)
   : type_id_(type_id), nullable_(nullable), scale_(scale)
 { DBCOMPILER_EXPECTS(type_id == DECIMAL64, "DataType: only decimal types may carry a scale"); }
 
-std::size_t fixed_element_size(DataType type)
+std::size_t fixed_element_size(DataType::TypeId type_id)
 {
-  switch (type.type_id()) {
+  switch (type_id) {
     case DataType::BOOL: return 1;
     case DataType::INT32:
     case DataType::FLOAT32:

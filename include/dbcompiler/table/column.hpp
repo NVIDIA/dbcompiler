@@ -15,7 +15,10 @@
 #include <dbcompiler/table/buffer.hpp>
 #include <dbcompiler/types.hpp>
 
+#include <rmm/cuda_stream_view.hpp>
 #include <rmm/device_uvector.hpp>
+#include <rmm/mr/per_device_resource.hpp>
+#include <rmm/resource_ref.hpp>
 
 #include <memory>
 
@@ -56,7 +59,7 @@ class Column {
    *
    * @param[in] type     Element data type.
    * @param[in] num_rows Number of rows.
-   * @param[in] data     Fixed-width data buffer (must not be empty).
+   * @param[in] data     Fixed-width data buffer (may be empty when `num_rows` is 0).
    * @param[in] validity Validity mask buffer (empty when no mask is materialized).
    * @param[in] varlen   Variable-length data buffer (empty for non-string columns).
    * @param[in] pos_list Position list into `data` (nullptr if rows index `data` directly).
@@ -74,6 +77,25 @@ class Column {
    * @param[in] contents The column contents to take.
    */
   explicit Column(ColumnContents contents);
+
+  /**
+   * @brief Creates an owning column with freshly allocated, uninitialized device buffers.
+   *
+   * The fixed-width data buffer is sized for `num_rows` entries. If `type` is nullable, the
+   * validity buffer is also materialized with one byte per row.
+   *
+   * @param[in] type     Element data type.
+   * @param[in] num_rows Number of rows to allocate.
+   * @param[in] stream   CUDA stream used for allocation.
+   * @param[in] mr       Device memory resource used for allocation.
+   *
+   * @return A newly allocated owning column.
+   */
+  [[nodiscard]] static std::unique_ptr<Column> create_fixed_width_column(
+    DataType type,
+    SizeType num_rows,
+    rmm::cuda_stream_view stream,
+    rmm::device_async_resource_ref mr = rmm::mr::get_current_device_resource_ref());
 
   /**
    * @brief Returns the element data type.

@@ -37,6 +37,7 @@ add_compile_options("$<$<COMPILE_LANGUAGE:CUDA>:--nvvm-version=nvvm-latest>")
 # * dependencies ----------------------------------------------------------------------------------
 
 find_package(rmm CONFIG REQUIRED)
+find_package(cudf CONFIG REQUIRED)
 find_package(CUDAToolkit REQUIRED)
 
 # LLVM version is pinned to match the bitcode format libNVVM accepts. Bumping LLVM here
@@ -71,11 +72,16 @@ add_library(dbcompiler
   src/operator/filter/filter.cpp
   src/plan/expression_compiler.cpp
   src/plan/llvm_emitter.cpp
+  src/operator/reduce/reduce.cpp
+  src/table/null_mask.cu
   src/table/buffer.cpp
   src/table/column.cpp
+  src/table/cudf_conversion.cpp
   src/table/pos_list.cu
+  src/table/string_conversion.cu
   src/table/table.cpp
   src/types.cpp
+  src/utilities/random.cu
 )
 target_include_directories(dbcompiler PUBLIC "${CMAKE_CURRENT_LIST_DIR}/include")
 target_include_directories(dbcompiler PRIVATE ${CUDAToolkit_INCLUDE_DIRS})
@@ -83,7 +89,7 @@ target_include_directories(dbcompiler PRIVATE ${CUDAToolkit_INCLUDE_DIRS})
 # code and -Werror does not trip on issues outside our control.
 target_include_directories(dbcompiler SYSTEM PRIVATE ${LLVM_INCLUDE_DIRS} ${NVVM_INCLUDE_DIR})
 target_link_libraries(dbcompiler
-  PUBLIC rmm::rmm CUDA::cudart
+  PUBLIC rmm::rmm cudf::cudf CUDA::cudart
   PRIVATE CUDA::nvrtc CUDA::cuda_driver ${DBCOMPILER_LLVM_LIBS} ${NVVM_LIB})
 find_library(NVJITLINK_LIB nvJitLink HINTS ${CUDAToolkit_LIBRARY_DIR})
 target_link_libraries(dbcompiler PRIVATE ${NVJITLINK_LIB})
@@ -96,6 +102,7 @@ target_link_libraries(dbcompiler PRIVATE ${NVJITLINK_LIB})
 
 add_library(dbcompiler_ltoir STATIC
   src/operator/filter/filter_kernel.cu
+  src/operator/reduce/reduce_kernel.cu
 )
 target_link_libraries(dbcompiler_ltoir PUBLIC dbcompiler)
 set_target_properties(dbcompiler_ltoir PROPERTIES CUDA_SEPARABLE_COMPILATION ON)
@@ -107,12 +114,20 @@ target_compile_options(dbcompiler_ltoir PRIVATE
 # FIXME: The current path is fragile because CMakeFiles/.../*.o is a private CMake build artifact. It works internally, but it is not a great installed/exported interface.
 set(FILTER_KERNEL_LTOIR_PATH
   "${CMAKE_CURRENT_BINARY_DIR}/CMakeFiles/dbcompiler_ltoir.dir/src/operator/filter/filter_kernel.cu.o")
+set(REDUCE_KERNEL_LTOIR_PATH
+  "${CMAKE_CURRENT_BINARY_DIR}/CMakeFiles/dbcompiler_ltoir.dir/src/operator/reduce/reduce_kernel.cu.o")
 
 target_compile_definitions(dbcompiler PRIVATE
-  FILTER_KERNEL_LTOIR_PATH="${FILTER_KERNEL_LTOIR_PATH}")
+  FILTER_KERNEL_LTOIR_PATH="${FILTER_KERNEL_LTOIR_PATH}"
+  REDUCE_KERNEL_LTOIR_PATH="${REDUCE_KERNEL_LTOIR_PATH}")
 add_dependencies(dbcompiler dbcompiler_ltoir)
 
 # ##################################################################################################
 # * tests -----------------------------------------------------------------------------------------
 
 add_subdirectory(tests)
+
+# ##################################################################################################
+# * benchmark -------------------------------------------------------------------------------------
+
+add_subdirectory(benchmark)

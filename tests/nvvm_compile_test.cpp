@@ -32,7 +32,7 @@
 
 namespace {
 
-/// Compiles @p root through AST -> LlvmIrEmitter::emit_bitcode -> libNVVM -> nvJitLink ->
+/// Compiles `root` through AST -> LlvmIrEmitter::emit_bitcode -> libNVVM -> nvJitLink ->
 /// CUmodule. Returns the loaded module on success; throws on any pipeline failure.
 std::unique_ptr<dbcompiler::LTOIRModule> compile_via_nvvm(dbcompiler::Expression const& root)
 {

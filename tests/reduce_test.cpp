@@ -1,0 +1,366 @@
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights
+ * reserved. SPDX-License-Identifier: LicenseRef-NvidiaProprietary
+ *
+ * NVIDIA CORPORATION, its affiliates and licensors retain all intellectual
+ * property and proprietary rights in and to this material, related
+ * documentation and any modifications thereto. Any use, reproduction,
+ * disclosure or distribution of this material and related documentation
+ * without an express license agreement from NVIDIA CORPORATION or
+ * its affiliates is strictly prohibited.
+ */
+
+#include <dbcompiler/error.hpp>
+#include <dbcompiler/operator/reduce.hpp>
+#include <dbcompiler/table/column.hpp>
+#include <dbcompiler/table/table.hpp>
+#include <dbcompiler/types.hpp>
+
+#include <rmm/cuda_stream.hpp>
+#include <rmm/cuda_stream_view.hpp>
+#include <rmm/device_buffer.hpp>
+#include <rmm/mr/per_device_resource.hpp>
+#include <rmm/resource_ref.hpp>
+
+#include <cuda_runtime.h>
+
+#include <gtest/gtest.h>
+
+#include <algorithm>
+#include <atomic>
+#include <cstdint>
+#include <memory>
+#include <numeric>
+#include <stdexcept>
+#include <string>
+#include <thread>
+#include <utility>
+#include <vector>
+
+namespace {
+
+/// Builds an owning int32 Column from a host vector.
+std::unique_ptr<dbcompiler::Column> make_int32_column(std::vector<int32_t> const& host_data,
+                                                      rmm::cuda_stream_view stream)
+{
+  auto buffer = host_data.empty() ? std::make_unique<rmm::device_buffer>(0, stream)
+                                  : std::make_unique<rmm::device_buffer>(
+                                      host_data.data(), host_data.size() * sizeof(int32_t), stream);
+  stream.synchronize();
+  return std::make_unique<dbcompiler::Column>(dbcompiler::DataType{dbcompiler::DataType::INT32},
+                                              static_cast<dbcompiler::SizeType>(host_data.size()),
+                                              std::move(buffer));
+}
+
+/// Builds a single-column int32 input table.
+std::unique_ptr<dbcompiler::Table> make_int32_table(std::vector<int32_t> const& host_data,
+                                                    rmm::cuda_stream_view stream)
+{
+  std::vector<std::unique_ptr<dbcompiler::Column>> columns;
+  columns.push_back(make_int32_column(host_data, stream));
+  return std::make_unique<dbcompiler::Table>(static_cast<dbcompiler::SizeType>(host_data.size()),
+                                             std::move(columns));
+}
+
+/// Copies the int64 scalar in row 0 of `column` back to the host.
+int64_t read_int64_scalar(dbcompiler::Column const* column, rmm::cuda_stream_view stream)
+{
+  int64_t host_value = 0;
+  DBCOMPILER_CUDA_TRY(cudaMemcpyAsync(
+    &host_value, column->data(), sizeof(int64_t), cudaMemcpyDeviceToHost, stream.value()));
+  stream.synchronize();
+  return host_value;
+}
+
+/// Copies the int32 scalar in row 0 of `column` back to the host.
+int32_t read_int32_scalar(dbcompiler::Column const* column, rmm::cuda_stream_view stream)
+{
+  int32_t host_value = 0;
+  DBCOMPILER_CUDA_TRY(cudaMemcpyAsync(
+    &host_value, column->data(), sizeof(int32_t), cudaMemcpyDeviceToHost, stream.value()));
+  stream.synchronize();
+  return host_value;
+}
+
+// Host mirror of the MultiAggregate device state layout.
+struct MultiAggState {
+  int64_t sum;
+  int32_t min;
+  int32_t pad;
+  int64_t count;
+};
+
+static_assert(sizeof(MultiAggState) == 24);
+
+class ReduceTest : public ::testing::Test {
+ protected:
+  void SetUp() override
+  {
+    // Force the CUDA runtime to initialize the primary context so the driver API calls inside
+    // LTOIRModule find a current context.
+    DBCOMPILER_CUDA_TRY(cudaFree(nullptr));
+  }
+
+  rmm::cuda_stream_view stream() const { return rmm::cuda_stream_default; }
+  rmm::device_async_resource_ref mr() const { return rmm::mr::get_current_device_resource_ref(); }
+
+  static dbcompiler::ReduceCodeContainer make_sum_int32_code()
+  {
+    std::string const init_src    = R"(
+extern "C" __device__ void aggregate_init(void* aggregate) {
+  *static_cast<long long*>(aggregate) = 0;
+}
+)";
+    std::string const update_src  = R"(
+extern "C" __device__ void aggregate_update(void const* const* columns,
+                                            unsigned int row_idx,
+                                            void* aggregate) {
+  auto const* col = static_cast<int const*>(columns[0]);
+  // CUDA's atomicAdd has no signed-long-long overload, but unsigned long long add has
+  // identical two's-complement bit semantics, so reinterpret the pointer/value.
+  atomicAdd(static_cast<unsigned long long*>(aggregate),
+            static_cast<unsigned long long>(static_cast<long long>(col[row_idx])));
+}
+)";
+    std::string const merge_src   = R"(
+extern "C" __device__ void aggregate_merge(void* dst, void const* src) {
+  atomicAdd(static_cast<unsigned long long*>(dst),
+            *static_cast<unsigned long long const*>(src));
+}
+)";
+    std::string const extract_src = R"(
+extern "C" __device__ void aggregate_extract(void const* state, void** output_columns) {
+  static_cast<long long*>(output_columns[0])[0] =
+      *static_cast<long long const*>(state);
+}
+)";
+
+    return dbcompiler::ReduceCodeContainer(
+      dbcompiler::NvrtcSource{init_src, "aggregate_init.cu"},
+      dbcompiler::NvrtcSource{update_src, "aggregate_update.cu"},
+      dbcompiler::NvrtcSource{merge_src, "aggregate_merge.cu"},
+      dbcompiler::NvrtcSource{extract_src, "aggregate_extract.cu"});
+  }
+
+  static dbcompiler::ReduceCodeContainer make_multi_agg_code()
+  {
+    std::string const init_src    = R"(
+struct AggState { long long sum; int min; int pad; long long count; };
+extern "C" __device__ void aggregate_init(void* aggregate) {
+  auto* s = static_cast<AggState*>(aggregate);
+  s->sum = 0;
+  s->min = 0x7FFFFFFF;
+  s->pad = 0;
+  s->count = 0;
+}
+)";
+    std::string const update_src  = R"(
+struct AggState { long long sum; int min; int pad; long long count; };
+extern "C" __device__ void aggregate_update(void const* const* columns,
+                                            unsigned int row_idx,
+                                            void* aggregate) {
+  auto* s = static_cast<AggState*>(aggregate);
+  auto const* col = static_cast<int const*>(columns[0]);
+  int const v = col[row_idx];
+  atomicAdd(reinterpret_cast<unsigned long long*>(&s->sum),
+            static_cast<unsigned long long>(static_cast<long long>(v)));
+  atomicMin(&s->min, v);
+  atomicAdd(reinterpret_cast<unsigned long long*>(&s->count), 1ULL);
+}
+)";
+    std::string const merge_src   = R"(
+struct AggState { long long sum; int min; int pad; long long count; };
+extern "C" __device__ void aggregate_merge(void* dst, void const* src) {
+  auto* d = static_cast<AggState*>(dst);
+  auto const* s = static_cast<AggState const*>(src);
+  atomicAdd(reinterpret_cast<unsigned long long*>(&d->sum),
+            static_cast<unsigned long long>(s->sum));
+  atomicMin(&d->min, s->min);
+  atomicAdd(reinterpret_cast<unsigned long long*>(&d->count),
+            static_cast<unsigned long long>(s->count));
+}
+)";
+    std::string const extract_src = R"(
+struct AggState { long long sum; int min; int pad; long long count; };
+extern "C" __device__ void aggregate_extract(void const* state, void** output_columns) {
+  auto const* s = static_cast<AggState const*>(state);
+  static_cast<long long*>(output_columns[0])[0] = s->sum;
+  static_cast<int*>(output_columns[4])[0]       = s->min;
+  static_cast<long long*>(output_columns[8])[0] = s->count;
+}
+)";
+
+    return dbcompiler::ReduceCodeContainer(
+      dbcompiler::NvrtcSource{init_src, "aggregate_init.cu"},
+      dbcompiler::NvrtcSource{update_src, "aggregate_update.cu"},
+      dbcompiler::NvrtcSource{merge_src, "aggregate_merge.cu"},
+      dbcompiler::NvrtcSource{extract_src, "aggregate_extract.cu"});
+  }
+};
+
+TEST_F(ReduceTest, SumInt32SingleChunk)
+{
+  constexpr dbcompiler::SizeType num_rows = 1000;
+  auto code                               = make_sum_int32_code();
+  dbcompiler::ReduceOperator reduce(
+    &code, sizeof(int64_t), {dbcompiler::DataType{dbcompiler::DataType::INT64}}, stream(), mr());
+
+  std::vector<int32_t> input_data(num_rows);
+  std::iota(input_data.begin(), input_data.end(), 1);  // 1..num_rows
+
+  std::unique_ptr<dbcompiler::Table> dummy_output;
+  reduce.execute(make_int32_table(input_data, stream()), dummy_output, stream(), mr());
+  EXPECT_EQ(dummy_output, nullptr);
+
+  auto result = reduce.finalize(stream(), mr());
+  ASSERT_NE(result, nullptr);
+  ASSERT_EQ(result->num_rows(), 1u);
+  ASSERT_EQ(result->num_columns(), 1);
+
+  int64_t const expected = static_cast<int64_t>(num_rows) * (num_rows + 1) / 2;
+  EXPECT_EQ(read_int64_scalar(result->column(0), stream()), expected);
+}
+
+TEST_F(ReduceTest, SumInt32MultiChunk)
+{
+  auto code = make_sum_int32_code();
+  dbcompiler::ReduceOperator reduce(
+    &code, sizeof(int64_t), {dbcompiler::DataType{dbcompiler::DataType::INT64}}, stream(), mr());
+
+  std::vector<std::vector<int32_t>> chunks = {
+    {1, 2, 3, 4, 5},
+    {10, 20, 30},
+    {100, 200, 300, 400},
+  };
+
+  int64_t expected = 0;
+  for (auto const& chunk : chunks) {
+    expected += std::accumulate(chunk.begin(), chunk.end(), int64_t{0});
+    std::unique_ptr<dbcompiler::Table> dummy_output;
+    reduce.execute(make_int32_table(chunk, stream()), dummy_output, stream(), mr());
+  }
+
+  auto result = reduce.finalize(stream(), mr());
+  EXPECT_EQ(read_int64_scalar(result->column(0), stream()), expected);
+}
+
+TEST_F(ReduceTest, MultiAggregate)
+{
+  auto code = make_multi_agg_code();
+  dbcompiler::ReduceOperator reduce(&code,
+                                    sizeof(MultiAggState),
+                                    {dbcompiler::DataType{dbcompiler::DataType::INT64},
+                                     dbcompiler::DataType{dbcompiler::DataType::INT32},
+                                     dbcompiler::DataType{dbcompiler::DataType::INT64}},
+                                    stream(),
+                                    mr());
+
+  constexpr dbcompiler::SizeType num_rows = 5000;
+  std::vector<int32_t> input_data(num_rows);
+  // Mix positive and negative so min is non-trivial.
+  for (dbcompiler::SizeType row_idx = 0; row_idx < num_rows; ++row_idx) {
+    input_data[row_idx] = static_cast<int32_t>(row_idx) - 1234;
+  }
+
+  std::unique_ptr<dbcompiler::Table> dummy_output;
+  reduce.execute(make_int32_table(input_data, stream()), dummy_output, stream(), mr());
+  auto result = reduce.finalize(stream(), mr());
+
+  int64_t const expected_sum   = std::accumulate(input_data.begin(), input_data.end(), int64_t{0});
+  int32_t const expected_min   = *std::min_element(input_data.begin(), input_data.end());
+  int64_t const expected_count = num_rows;
+
+  EXPECT_EQ(read_int64_scalar(result->column(0), stream()), expected_sum);
+  EXPECT_EQ(read_int32_scalar(result->column(1), stream()), expected_min);
+  EXPECT_EQ(read_int64_scalar(result->column(2), stream()), expected_count);
+}
+
+TEST_F(ReduceTest, EmptyChunks)
+{
+  auto code = make_sum_int32_code();
+  dbcompiler::ReduceOperator reduce(
+    &code, sizeof(int64_t), {dbcompiler::DataType{dbcompiler::DataType::INT64}}, stream(), mr());
+
+  // Three zero-row inputs.
+  for (int i = 0; i < 3; ++i) {
+    std::unique_ptr<dbcompiler::Table> dummy_output;
+    reduce.execute(make_int32_table({}, stream()), dummy_output, stream(), mr());
+  }
+
+  // Also exercise the nullptr-input path.
+  std::unique_ptr<dbcompiler::Table> dummy_output;
+  reduce.execute(nullptr, dummy_output, stream(), mr());
+  EXPECT_EQ(dummy_output, nullptr);
+
+  auto result = reduce.finalize(stream(), mr());
+  EXPECT_EQ(read_int64_scalar(result->column(0), stream()), int64_t{0});
+}
+
+TEST_F(ReduceTest, ParallelExecute)
+{
+  auto code = make_sum_int32_code();
+  dbcompiler::ReduceOperator reduce(
+    &code, sizeof(int64_t), {dbcompiler::DataType{dbcompiler::DataType::INT64}}, stream(), mr());
+  // Ensure the construction-time init kernel is done before threads start launching their own
+  // streams.
+  stream().synchronize();
+
+  constexpr int num_threads             = 4;
+  constexpr dbcompiler::SizeType chunk  = 5000;
+  constexpr int64_t expected_per_thread = static_cast<int64_t>(chunk) * (chunk - 1) / 2;
+
+  std::vector<std::thread> threads;
+  threads.reserve(num_threads);
+  for (int thread_idx = 0; thread_idx < num_threads; ++thread_idx) {
+    threads.emplace_back([&, thread_idx] {
+      rmm::cuda_stream local_stream;
+      std::vector<int32_t> data(chunk);
+      std::iota(data.begin(), data.end(), 0);  // 0..chunk-1
+      (void)thread_idx;
+      std::unique_ptr<dbcompiler::Table> dummy_output;
+      reduce.execute(
+        make_int32_table(data, local_stream.view()), dummy_output, local_stream.view(), this->mr());
+      local_stream.synchronize();
+    });
+  }
+  for (auto& t : threads) {
+    t.join();
+  }
+
+  auto result = reduce.finalize(stream(), mr());
+  EXPECT_EQ(read_int64_scalar(result->column(0), stream()),
+            static_cast<int64_t>(num_threads) * expected_per_thread);
+}
+
+TEST_F(ReduceTest, LargeStateSizeRejected)
+{
+  auto code = make_sum_int32_code();
+  // 32 * 1024 = 32 KB which exceeds the 16 KB safety limit.
+  constexpr dbcompiler::SizeType too_large = 1024;
+  EXPECT_THROW(
+    dbcompiler::ReduceOperator(
+      &code, too_large, {dbcompiler::DataType{dbcompiler::DataType::INT64}}, stream(), mr()),
+    dbcompiler::LogicError);
+}
+
+TEST_F(ReduceTest, FinalizeIsSingleUse)
+{
+  auto code = make_sum_int32_code();
+  dbcompiler::ReduceOperator reduce(
+    &code, sizeof(int64_t), {dbcompiler::DataType{dbcompiler::DataType::INT64}}, stream(), mr());
+
+  std::unique_ptr<dbcompiler::Table> dummy_output;
+  reduce.execute(make_int32_table({1, 2, 3}, stream()), dummy_output, stream(), mr());
+
+  auto result = reduce.finalize(stream(), mr());
+  ASSERT_NE(result, nullptr);
+  EXPECT_EQ(read_int64_scalar(result->column(0), stream()), int64_t{6});
+
+  // After finalize() the operator is dead: any further execute() or finalize() must throw.
+  EXPECT_THROW(
+    { [[maybe_unused]] auto unused = reduce.finalize(stream(), mr()); }, dbcompiler::LogicError);
+  EXPECT_THROW(reduce.execute(make_int32_table({4, 5}, stream()), dummy_output, stream(), mr()),
+               dbcompiler::LogicError);
+}
+
+}  // namespace

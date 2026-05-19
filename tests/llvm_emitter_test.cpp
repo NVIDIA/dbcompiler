@@ -24,7 +24,7 @@
 
 namespace {
 
-/// Emits the predicate IR for @p root and returns it as text.
+/// Emits the predicate IR for `root` and returns it as text.
 std::string emit_text(dbcompiler::Expression const& root)
 {
   llvm::LLVMContext context;

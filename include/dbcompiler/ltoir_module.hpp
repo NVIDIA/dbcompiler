@@ -78,9 +78,9 @@ class LTOIRModule {
    *
    * Accepts both NVRTC sources (compiled from CUDA source strings) and libNVVM sources
    * (compiled from LLVM bitcode). All compiled LTO IR outputs are linked together with
-   * @p kernel_objects via nvJitLink to produce a single cubin. The two source kinds are
-   * typically used exclusively -- callers either pass non-empty @p nvrtc_sources or
-   * non-empty @p nvvm_sources, not both -- but mixing is permitted.
+   * `kernel_objects` via nvJitLink to produce a single cubin. The two source kinds are
+   * typically used exclusively -- callers either pass non-empty `nvrtc_sources` or
+   * non-empty `nvvm_sources`, not both -- but mixing is permitted.
    *
    * @param[in] nvrtc_sources   NVRTC sources to compile to LTO IR (may be empty)
    * @param[in] nvvm_sources    libNVVM bitcode buffers to compile to LTO IR (may be empty)

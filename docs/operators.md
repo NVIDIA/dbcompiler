@@ -21,6 +21,8 @@ The role is conveyed by which side is `nullptr`. A source operator is called wit
 
 Source and sink operators must be parallel-aware because multiple worker threads may call `execute()` simultaneously. Streaming operators do not require the same coordination because they do not maintain shared state.
 
+`execute()` is synchronous to the calling thread.
+
 ## Column pointer passing
 
 All kernels receive column data through a `void const* const* columns` parameter. `Table::column_device_ptrs()` builds this array on the device with **4N** entries for N columns:
@@ -39,5 +41,17 @@ This interleaved layout lets JIT code access fixed-width data, variable-length s
 ## NULL handling
 
 Columns can be nullable. `DataType` carries a `nullable` flag alongside the `TypeId`, and columns with a materialized validity mask expose it via `Column::validity()`. NULL handling in the operator kernels is the **JIT's responsibility**: the precompiled kernel infrastructure does not skip or special-case NULL rows. Note that a column may have `type().nullable() == true` and still report `has_validity_mask() == false` when no mask is materialized (e.g. all rows are valid).
+
+**Sentinel invariant:** When `validity[i] == 0`, the fixed-width data value at row `i` is set to a type-specific sentinel. This invariant is maintained globally by all operators and by `from_cudf` when ingesting nullable cuDF columns. The sentinel constants are defined in `include/dbcompiler/types.hpp`.
+
+| Type      | Sentinel                                  | Constant                  |
+|-----------|-------------------------------------------|---------------------------|
+| INT32     | `INT32_MIN` (`0x80000000`)                | `int32_null_sentinel`     |
+| INT64     | `INT64_MIN` (`0x8000000000000000`)        | `int64_null_sentinel`     |
+| FLOAT32   | quiet NaN                                 | `float32_null_sentinel`   |
+| FLOAT64   | quiet NaN                                 | `float64_null_sentinel`   |
+| DATE      | `INT32_MIN` (DATE is stored as int32)     | `date_null_sentinel`      |
+| DECIMAL64 | `INT64_MIN` (DECIMAL64 is stored as int64) | `decimal64_null_sentinel` |
+| STRING    | zeroed 8-byte StringView                  | n/a                       |
 
 For columns indirected through a position list, validity is indexed by the **physical** row, not the logical row. Filter and similar reindexing operators therefore do not need to gather validity -- the output column shares the input's physical validity buffer.

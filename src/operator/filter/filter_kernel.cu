@@ -24,7 +24,7 @@ constexpr unsigned warp_full_mask = 0xFFFFFFFFu;
 
 /// Flushes this warp's staged row indices to the global output buffer.
 ///
-/// Lane 0 reserves a contiguous output range for @p flush_count entries, then
+/// Lane 0 reserves a contiguous output range for `flush_count` entries, then
 /// all lanes cooperatively copy the warp-local staged indices into that range.
 __device__ __forceinline__ void flush_buffered_indices(SizeType const* buffered_indices,
                                                        SizeType flush_count,

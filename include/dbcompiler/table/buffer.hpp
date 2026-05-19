@@ -50,7 +50,7 @@ class Buffer {
    * The caller must ensure the pointed-to memory outlives this Buffer.
    *
    * @param[in] data Raw device pointer to the buffer contents. May be nullptr, in which
-   *                 case @p size must be 0 and the constructed Buffer is empty.
+   *                 case `size` must be 0 and the constructed Buffer is empty.
    * @param[in] size Size in bytes of the buffer.
    */
   Buffer(void const* data, std::size_t size);

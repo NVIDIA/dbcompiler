@@ -12,6 +12,9 @@
 
 #include <dbcompiler/error.hpp>
 #include <dbcompiler/operator/reduce.hpp>
+#include <dbcompiler/plan/aggregate.hpp>
+#include <dbcompiler/plan/expression.hpp>
+#include <dbcompiler/plan/llvm_emitter.hpp>
 #include <dbcompiler/table/column.hpp>
 #include <dbcompiler/table/table.hpp>
 #include <dbcompiler/types.hpp>
@@ -142,6 +145,47 @@ extern "C" __device__ void aggregate_extract(void const* state, void** output_co
       dbcompiler::NvrtcSource{extract_src, "aggregate_extract.cu"});
   }
 
+  /// Same SUM(INT32) -> INT64 aggregate as make_sum_int32_code, but constructed via the
+  /// 5-arg NVRTC ctor with a caller-supplied filter predicate source. Used to verify the
+  /// filtered code path end-to-end without involving the LLVM emitter.
+  static dbcompiler::ReduceCodeContainer make_sum_int32_code_with_filter(
+    std::string const& filter_src)
+  {
+    std::string const init_src    = R"(
+extern "C" __device__ void aggregate_init(void* aggregate) {
+  *static_cast<long long*>(aggregate) = 0;
+}
+)";
+    std::string const update_src  = R"(
+extern "C" __device__ void aggregate_update(void const* const* columns,
+                                            unsigned int row_idx,
+                                            void* aggregate) {
+  auto const* col = static_cast<int const*>(columns[0]);
+  atomicAdd(static_cast<unsigned long long*>(aggregate),
+            static_cast<unsigned long long>(static_cast<long long>(col[row_idx])));
+}
+)";
+    std::string const merge_src   = R"(
+extern "C" __device__ void aggregate_merge(void* dst, void const* src) {
+  atomicAdd(static_cast<unsigned long long*>(dst),
+            *static_cast<unsigned long long const*>(src));
+}
+)";
+    std::string const extract_src = R"(
+extern "C" __device__ void aggregate_extract(void const* state, void** output_columns) {
+  static_cast<long long*>(output_columns[0])[0] =
+      *static_cast<long long const*>(state);
+}
+)";
+
+    return dbcompiler::ReduceCodeContainer(
+      dbcompiler::NvrtcSource{init_src, "aggregate_init.cu"},
+      dbcompiler::NvrtcSource{update_src, "aggregate_update.cu"},
+      dbcompiler::NvrtcSource{merge_src, "aggregate_merge.cu"},
+      dbcompiler::NvrtcSource{extract_src, "aggregate_extract.cu"},
+      dbcompiler::NvrtcSource{filter_src, "filter_predicate.cu"});
+  }
+
   static dbcompiler::ReduceCodeContainer make_multi_agg_code()
   {
     std::string const init_src    = R"(
@@ -219,6 +263,139 @@ TEST_F(ReduceTest, SumInt32SingleChunk)
 
   int64_t const expected = static_cast<int64_t>(num_rows) * (num_rows + 1) / 2;
   EXPECT_EQ(read_int64_scalar(result->column(0), stream()), expected);
+}
+
+/// End-to-end verification that the new filtered NVRTC ctor wires filter_predicate
+/// through the accumulate kernel so predicate-false rows do not contribute. SUM(col)
+/// over 1..100 is 5050 unfiltered; with the col%2==0 predicate it must be 2550
+/// (2 + 4 + ... + 100). A wrong answer here means either the kernel's `if` guard is
+/// not honored or the filter source did not actually replace the auto-inject stub.
+TEST_F(ReduceTest, SumInt32WithPredicateNvrtc)
+{
+  std::string const filter_src = R"(
+extern "C" __device__ bool filter_predicate(void const* const* columns,
+                                            unsigned int row_idx) {
+  auto const* col = static_cast<int const*>(columns[0]);
+  return (col[row_idx] % 2) == 0;
+}
+)";
+  auto code                    = make_sum_int32_code_with_filter(filter_src);
+  dbcompiler::ReduceOperator reduce(
+    &code, sizeof(int64_t), {dbcompiler::DataType{dbcompiler::DataType::INT64}}, stream(), mr());
+
+  constexpr dbcompiler::SizeType num_rows = 100;
+  std::vector<int32_t> input_data(num_rows);
+  std::iota(input_data.begin(), input_data.end(), 1);  // 1..100
+
+  std::unique_ptr<dbcompiler::Table> dummy_output;
+  reduce.execute(make_int32_table(input_data, stream()), dummy_output, stream(), mr());
+  auto result = reduce.finalize(stream(), mr());
+
+  // 2 + 4 + ... + 100 = 2 * (1 + 2 + ... + 50) = 2550.
+  constexpr int64_t expected = 2550;
+  EXPECT_EQ(read_int64_scalar(result->column(0), stream()), expected);
+}
+
+/// End-to-end verification of the full LLVM emit -> libNVVM -> filtered reduce path.
+/// Constructs a predicate (col0 > 50) and a SUM(col0) aggregate as ASTs, runs them
+/// through LlvmIrEmitter::emit_fused_aggregate to produce two NvvmSource bitcodes,
+/// feeds them into the new 2-arg NVVM ReduceCodeContainer ctor, and runs the operator
+/// over 1..100. Expected SUM = 51 + 52 + ... + 100 = 3775. A wrong answer surfaces
+/// either the emitted aggregate IR (init/update/merge/extract), the emitted filter IR,
+/// or the kernel's filter_predicate gate.
+TEST_F(ReduceTest, SumInt32WithPredicateNvvm)
+{
+  // Predicate AST: col0 > 50.
+  auto col_for_pred =
+    std::make_shared<dbcompiler::ColumnRef>(0u, dbcompiler::DataType{dbcompiler::DataType::INT32});
+  auto threshold = std::make_shared<dbcompiler::Literal>(50);
+  dbcompiler::BinaryExpression predicate{
+    dbcompiler::BinaryOperator::GREATER, col_for_pred, threshold};
+
+  // Aggregate AST: SUM(col0). A bare ColumnRef on the same column drives the per-row
+  // contribution that aggregate_update is built around.
+  auto col_for_agg =
+    std::make_shared<dbcompiler::ColumnRef>(0u, dbcompiler::DataType{dbcompiler::DataType::INT32});
+  std::vector<dbcompiler::AggregationNode::Aggregate> const aggregates{
+    {col_for_agg, dbcompiler::AggregationNode::AggregateFunction::SUM}};
+
+  // Emit aggregate + filter bitcodes, then plumb them into the filtered NVVM ctor. The
+  // emitter reports the SUM-output rule via output_column_types so the test no longer
+  // mirrors it manually (SUM(INT32) -> INT64 here).
+  dbcompiler::LlvmIrEmitter emitter;
+  auto bitcode = emitter.emit_fused_aggregate(predicate, aggregates);
+  ASSERT_EQ(bitcode.output_column_types.size(), 1u);
+  EXPECT_EQ(bitcode.output_column_types[0], dbcompiler::DataType{dbcompiler::DataType::INT64});
+
+  dbcompiler::ReduceCodeContainer code{std::move(bitcode.aggregate_source),
+                                       std::move(bitcode.filter_source)};
+  dbcompiler::ReduceOperator reduce(
+    &code, bitcode.state_size, bitcode.output_column_types, stream(), mr());
+
+  constexpr dbcompiler::SizeType num_rows = 100;
+  std::vector<int32_t> input_data(num_rows);
+  std::iota(input_data.begin(), input_data.end(), 1);  // 1..100
+
+  std::unique_ptr<dbcompiler::Table> dummy_output;
+  reduce.execute(make_int32_table(input_data, stream()), dummy_output, stream(), mr());
+  auto result = reduce.finalize(stream(), mr());
+
+  // 51 + 52 + ... + 100 = 5050 - 1275 = 3775.
+  constexpr int64_t expected = 3775;
+  EXPECT_EQ(read_int64_scalar(result->column(0), stream()), expected);
+}
+
+/// DECIMAL64 SUM end-to-end. Predicate filters by a decimal threshold; the aggregate
+/// computes SUM of a DECIMAL64(scale=2) column. The emitter preserves the operand
+/// scale (SUM(DECIMAL64(s)) -> DECIMAL64(s)) and reports it via output_column_types.
+/// IR storage stays i64 for both the INT32->INT64 and the DECIMAL64->DECIMAL64 path,
+/// so the same atomicrmw add inside aggregate_update covers both.
+TEST_F(ReduceTest, SumDecimal64WithPredicateNvvm)
+{
+  constexpr int32_t scale = 2;
+  auto const dec_type     = dbcompiler::DataType(dbcompiler::DataType::DECIMAL64, scale);
+
+  // Predicate AST: col0 > 2.50 (raw 250 at scale 2).
+  auto col_for_pred = std::make_shared<dbcompiler::ColumnRef>(0u, dec_type);
+  auto threshold =
+    std::make_shared<dbcompiler::Literal>(dbcompiler::Literal::decimal64(/*raw=*/250, scale));
+  dbcompiler::BinaryExpression predicate{
+    dbcompiler::BinaryOperator::GREATER, col_for_pred, threshold};
+
+  // Aggregate AST: SUM(col0). The output type must come back as DECIMAL64(s=2).
+  auto col_for_agg = std::make_shared<dbcompiler::ColumnRef>(0u, dec_type);
+  std::vector<dbcompiler::AggregationNode::Aggregate> const aggregates{
+    {col_for_agg, dbcompiler::AggregationNode::AggregateFunction::SUM}};
+
+  dbcompiler::LlvmIrEmitter emitter;
+  auto bitcode = emitter.emit_fused_aggregate(predicate, aggregates);
+  ASSERT_EQ(bitcode.output_column_types.size(), 1u);
+  EXPECT_EQ(bitcode.output_column_types[0], dec_type);
+
+  dbcompiler::ReduceCodeContainer code{std::move(bitcode.aggregate_source),
+                                       std::move(bitcode.filter_source)};
+  dbcompiler::ReduceOperator reduce(
+    &code, bitcode.state_size, bitcode.output_column_types, stream(), mr());
+
+  // Five rows: 1.00, 2.00, 3.00, 4.00, 5.00 (raw 100, 200, 300, 400, 500). Predicate
+  // keeps the last three (> 2.50). Expected SUM = 3.00 + 4.00 + 5.00 = 12.00 -> raw 1200.
+  std::vector<int64_t> const input_raw = {100, 200, 300, 400, 500};
+  std::size_t const bytes              = input_raw.size() * sizeof(int64_t);
+  auto input_buffer = std::make_unique<rmm::device_buffer>(input_raw.data(), bytes, stream());
+  stream().synchronize();
+  std::vector<std::unique_ptr<dbcompiler::Column>> input_columns;
+  input_columns.push_back(std::make_unique<dbcompiler::Column>(
+    dec_type, static_cast<dbcompiler::SizeType>(input_raw.size()), std::move(input_buffer)));
+  auto input_table = std::make_unique<dbcompiler::Table>(
+    static_cast<dbcompiler::SizeType>(input_raw.size()), std::move(input_columns));
+
+  std::unique_ptr<dbcompiler::Table> dummy_output;
+  reduce.execute(std::move(input_table), dummy_output, stream(), mr());
+  auto result = reduce.finalize(stream(), mr());
+
+  // read_int64_scalar reads 8 bytes; DECIMAL64 storage is int64 so we get the raw value.
+  constexpr int64_t expected_raw = 1200;
+  EXPECT_EQ(read_int64_scalar(result->column(0), stream()), expected_raw);
 }
 
 TEST_F(ReduceTest, SumInt32MultiChunk)

@@ -129,6 +129,117 @@ TEST(LlvmEmitterTest, BoolColumnRefRootStillRejectedUntilBoolLoadsAreImplemented
   EXPECT_THROW(emit_text(bool_col), dbcompiler::NotImplementedError);
 }
 
+// INT64 column comparison: load + literal materialize at i64 width, icmp is i64.
+TEST(LlvmEmitterTest, Int64ColumnRefAndLiteralEmitI64LoadAndIcmp)
+{
+  auto col0 =
+    std::make_shared<dbcompiler::ColumnRef>(0u, dbcompiler::DataType{dbcompiler::DataType::INT64});
+  auto lit = std::make_shared<dbcompiler::Literal>(dbcompiler::Literal::int64(1000));
+  dbcompiler::BinaryExpression op{dbcompiler::BinaryOperator::GREATER, col0, lit};
+  EXPECT_TRUE(emit_and_verify(op));
+  auto const text = emit_text(op);
+  EXPECT_NE(text.find("load i64"), std::string::npos);
+  EXPECT_NE(text.find("icmp sgt i64"), std::string::npos);
+  // No accidental i32 narrowing on the column-access chain.
+  EXPECT_EQ(text.find("load i32"), std::string::npos);
+}
+
+// DATE is stored as int32 days since epoch, so the load + icmp run on i32 even though
+// the AST type is DATE. The Literal::date factory also materializes as an i32 constant.
+TEST(LlvmEmitterTest, DateColumnAndLiteralEmitI32LoadAndIcmp)
+{
+  auto col0 =
+    std::make_shared<dbcompiler::ColumnRef>(0u, dbcompiler::DataType{dbcompiler::DataType::DATE});
+  auto lit = std::make_shared<dbcompiler::Literal>(dbcompiler::Literal::date(8766));
+  dbcompiler::BinaryExpression op{dbcompiler::BinaryOperator::GREATER_EQUAL, col0, lit};
+  EXPECT_TRUE(emit_and_verify(op));
+  auto const text = emit_text(op);
+  EXPECT_NE(text.find("load i32"), std::string::npos);
+  EXPECT_NE(text.find("icmp sge i32"), std::string::npos);
+}
+
+// DECIMAL64 is i64 in IR; the scale is purely a type-system concept and never appears
+// in the IR. A column comparison emits the same load + icmp shape as INT64.
+TEST(LlvmEmitterTest, Decimal64ColumnAndLiteralEmitI64LoadAndIcmp)
+{
+  auto col0 = std::make_shared<dbcompiler::ColumnRef>(
+    0u, dbcompiler::DataType{dbcompiler::DataType::DECIMAL64, 2});
+  auto lit = std::make_shared<dbcompiler::Literal>(dbcompiler::Literal::decimal64(2400, 2));
+  dbcompiler::BinaryExpression op{dbcompiler::BinaryOperator::LESS, col0, lit};
+  EXPECT_TRUE(emit_and_verify(op));
+  auto const text = emit_text(op);
+  EXPECT_NE(text.find("load i64"), std::string::npos);
+  EXPECT_NE(text.find("icmp slt i64"), std::string::npos);
+  // No i32 narrowing on the column access chain.
+  EXPECT_EQ(text.find("load i32"), std::string::npos);
+}
+
+// DECIMAL64 division is rejected at AST construction time, so there is no IR emitted
+// for it. The non-integer-divisible 0.2400 / 5.00 = 0.0480 case is the canonical
+// truncation foot-gun: a raw `sdiv i64` with result scale = lhs_scale - rhs_scale would
+// return 2400 / 500 = 4 with scale 2, i.e. 0.04 -- silently wrong by 20%. This test
+// documents the lockdown at the emitter boundary; the parallel rejection assertion at
+// the AST layer lives in expression_test.cpp's Decimal64DivRejected.
+TEST(LlvmEmitterTest, Decimal64DivRejectedBeforeEmission)
+{
+  auto a = std::make_shared<dbcompiler::Literal>(dbcompiler::Literal::decimal64(2400, 4));
+  auto b = std::make_shared<dbcompiler::Literal>(dbcompiler::Literal::decimal64(500, 2));
+  // BinaryExpression ctor throws NotImplementedError before any emit_text / emit_and_verify
+  // call could run, so the emitter never sees this AST.
+  EXPECT_THROW(dbcompiler::BinaryExpression(dbcompiler::BinaryOperator::DIV, a, b),
+               dbcompiler::NotImplementedError);
+}
+
+// Q6's revenue subexpression: extprice(s=2) * discount(s=2). The AST type comes out as
+// DECIMAL64(s=4) and the IR is a plain `mul i64` -- no scale conversion needed because
+// the same instruction works for any matching scale.
+TEST(LlvmEmitterTest, Decimal64MulEmitsI64Mul)
+{
+  auto extprice = std::make_shared<dbcompiler::ColumnRef>(
+    0u, dbcompiler::DataType{dbcompiler::DataType::DECIMAL64, 2});
+  auto discount = std::make_shared<dbcompiler::ColumnRef>(
+    1u, dbcompiler::DataType{dbcompiler::DataType::DECIMAL64, 2});
+  auto mul = std::make_shared<dbcompiler::BinaryExpression>(
+    dbcompiler::BinaryOperator::MUL, extprice, discount);
+  EXPECT_EQ(mul->type(), dbcompiler::DataType(dbcompiler::DataType::DECIMAL64, 4));
+
+  // The emitter rejects non-BOOL roots, so wrap the multiply in a comparison against zero
+  // (scale=4 to match the multiply's result type).
+  auto zero = std::make_shared<dbcompiler::Literal>(dbcompiler::Literal::decimal64(0, 4));
+  dbcompiler::BinaryExpression predicate{dbcompiler::BinaryOperator::GREATER, mul, zero};
+  EXPECT_TRUE(emit_and_verify(predicate));
+  auto const text = emit_text(predicate);
+  EXPECT_NE(text.find("mul i64"), std::string::npos);
+  EXPECT_NE(text.find("icmp sgt i64"), std::string::npos);
+}
+
+// Each arithmetic op produces the correct i64 opcode under an INT64 ColumnRef. Mirrors
+// ArithmeticOnColumnEmitsSignedInstructions for the INT64 path.
+TEST(LlvmEmitterTest, ArithmeticOnInt64ColumnEmitsI64Instructions)
+{
+  auto col_type = dbcompiler::DataType{dbcompiler::DataType::INT64};
+  struct Case {
+    dbcompiler::BinaryOperator op;
+    char const* expected_opcode;
+  };
+  Case const cases[] = {
+    {dbcompiler::BinaryOperator::ADD, "add i64"},
+    {dbcompiler::BinaryOperator::SUB, "sub i64"},
+    {dbcompiler::BinaryOperator::MUL, "mul i64"},
+    {dbcompiler::BinaryOperator::DIV, "sdiv i64"},
+  };
+  for (auto const& c : cases) {
+    auto col   = std::make_shared<dbcompiler::ColumnRef>(0u, col_type);
+    auto lit   = std::make_shared<dbcompiler::Literal>(dbcompiler::Literal::int64(7));
+    auto arith = std::make_shared<dbcompiler::BinaryExpression>(c.op, col, lit);
+    auto zero  = std::make_shared<dbcompiler::Literal>(dbcompiler::Literal::int64(0));
+    dbcompiler::BinaryExpression predicate{dbcompiler::BinaryOperator::GREATER, arith, zero};
+    auto const text = emit_text(predicate);
+    EXPECT_NE(text.find(c.expected_opcode), std::string::npos)
+      << "Operator " << static_cast<int>(c.op) << " did not emit " << c.expected_opcode;
+  }
+}
+
 TEST(LlvmEmitterTest, NonBoolColumnRefRootFailsPredicateValidation)
 {
   dbcompiler::ColumnRef int64_col{0u, dbcompiler::DataType{dbcompiler::DataType::INT64}};
@@ -199,9 +310,10 @@ TEST(LlvmEmitterTest, ArithmeticOnColumnEmitsSignedInstructions)
   }
 }
 
-// And/Or operands are required by BinaryExpression's ctor to be BOOL-typed. Passing two
-// comparison results (both BOOL) goes through cleanly and emits `and i1` / `or i1`.
-TEST(LlvmEmitterTest, LogicalAndOnComparisonOperandsEmitsBitwiseAndOnI1)
+// Short-circuit AND emits a CondBr around the RHS subtree and a phi that merges `false`
+// (from the short-circuit path) with the RHS value (from the eval path). The RHS column
+// access must NOT appear ahead of the branch.
+TEST(LlvmEmitterTest, LogicalAndEmitsShortCircuitCfg)
 {
   auto col0 =
     std::make_shared<dbcompiler::ColumnRef>(0u, dbcompiler::DataType{dbcompiler::DataType::INT32});
@@ -214,9 +326,84 @@ TEST(LlvmEmitterTest, LogicalAndOnComparisonOperandsEmitsBitwiseAndOnI1)
   dbcompiler::BinaryExpression logical_and{dbcompiler::BinaryOperator::LOGICAL_AND, cmp_a, cmp_b};
   EXPECT_TRUE(emit_and_verify(logical_and));
   auto const text = emit_text(logical_and);
-  EXPECT_NE(text.find("and i1"), std::string::npos);
-  // No need for the `to_bool` coercion: both operands are already i1 from the comparison.
-  EXPECT_EQ(text.find("to_bool"), std::string::npos);
+  // Short-circuit CFG: rhs-eval block + merge block + phi i1, no bitwise `and i1`.
+  EXPECT_NE(text.find("and_rhs"), std::string::npos);
+  EXPECT_NE(text.find("and_merge"), std::string::npos);
+  EXPECT_NE(text.find("phi i1"), std::string::npos);
+  EXPECT_NE(text.find("br i1"), std::string::npos);
+  EXPECT_EQ(text.find("and i1"), std::string::npos);
+}
+
+// Symmetric short-circuit shape for OR: CondBr destinations are swapped (true short-
+// circuits, false evaluates RHS) and the merge constant is `true`.
+TEST(LlvmEmitterTest, LogicalOrEmitsShortCircuitCfg)
+{
+  auto col0 =
+    std::make_shared<dbcompiler::ColumnRef>(0u, dbcompiler::DataType{dbcompiler::DataType::INT32});
+  auto lit_a = std::make_shared<dbcompiler::Literal>(100);
+  auto lit_b = std::make_shared<dbcompiler::Literal>(800);
+  auto cmp_a =
+    std::make_shared<dbcompiler::BinaryExpression>(dbcompiler::BinaryOperator::LESS, col0, lit_a);
+  auto cmp_b = std::make_shared<dbcompiler::BinaryExpression>(
+    dbcompiler::BinaryOperator::GREATER, col0, lit_b);
+  dbcompiler::BinaryExpression logical_or{dbcompiler::BinaryOperator::LOGICAL_OR, cmp_a, cmp_b};
+  EXPECT_TRUE(emit_and_verify(logical_or));
+  auto const text = emit_text(logical_or);
+  EXPECT_NE(text.find("or_rhs"), std::string::npos);
+  EXPECT_NE(text.find("or_merge"), std::string::npos);
+  EXPECT_NE(text.find("phi i1"), std::string::npos);
+  EXPECT_NE(text.find("br i1"), std::string::npos);
+  EXPECT_EQ(text.find("or i1"), std::string::npos);
+}
+
+// IS NULL on the LHS makes the LHS subtree emit its own CFG (check_validity / no_mask /
+// validity_merge). The short-circuit phi's first incoming block must be the LHS's
+// terminal block (validity_merge), not the function entry. verifyModule catches a wrong
+// predecessor; also assert both CFGs coexist in the emitted IR.
+TEST(LlvmEmitterTest, ShortCircuitAndPicksUpIsNullLhsMergeBlock)
+{
+  auto col_type      = dbcompiler::DataType{dbcompiler::DataType::INT32};
+  auto col0_for_null = std::make_shared<dbcompiler::ColumnRef>(0u, col_type);
+  auto is_null       = std::make_shared<dbcompiler::UnaryExpression>(
+    dbcompiler::UnaryOperator::IS_NOT_NULL, col0_for_null);
+  auto col0_for_cmp = std::make_shared<dbcompiler::ColumnRef>(0u, col_type);
+  auto lit_0        = std::make_shared<dbcompiler::Literal>(0);
+  auto gt           = std::make_shared<dbcompiler::BinaryExpression>(
+    dbcompiler::BinaryOperator::GREATER, col0_for_cmp, lit_0);
+  dbcompiler::BinaryExpression root{dbcompiler::BinaryOperator::LOGICAL_AND, is_null, gt};
+
+  EXPECT_TRUE(emit_and_verify(root));
+  auto const text = emit_text(root);
+  EXPECT_NE(text.find("validity_merge"), std::string::npos);
+  EXPECT_NE(text.find("and_merge"), std::string::npos);
+}
+
+// Nested short-circuit: (a AND b) OR c. Both subtrees create their own merge CFGs; the
+// outer phi must reference the inner AND's merge block as its first predecessor.
+TEST(LlvmEmitterTest, NestedShortCircuitVerifies)
+{
+  auto col_type = dbcompiler::DataType{dbcompiler::DataType::INT32};
+  auto col_a    = std::make_shared<dbcompiler::ColumnRef>(0u, col_type);
+  auto col_b    = std::make_shared<dbcompiler::ColumnRef>(0u, col_type);
+  auto col_c    = std::make_shared<dbcompiler::ColumnRef>(0u, col_type);
+  auto lit_1    = std::make_shared<dbcompiler::Literal>(1);
+  auto lit_2    = std::make_shared<dbcompiler::Literal>(2);
+  auto lit_3    = std::make_shared<dbcompiler::Literal>(3);
+  auto cmp_a    = std::make_shared<dbcompiler::BinaryExpression>(
+    dbcompiler::BinaryOperator::GREATER, col_a, lit_1);
+  auto cmp_b =
+    std::make_shared<dbcompiler::BinaryExpression>(dbcompiler::BinaryOperator::LESS, col_b, lit_2);
+  auto cmp_c =
+    std::make_shared<dbcompiler::BinaryExpression>(dbcompiler::BinaryOperator::EQUAL, col_c, lit_3);
+  auto inner_and = std::make_shared<dbcompiler::BinaryExpression>(
+    dbcompiler::BinaryOperator::LOGICAL_AND, cmp_a, cmp_b);
+  dbcompiler::BinaryExpression root{dbcompiler::BinaryOperator::LOGICAL_OR, inner_and, cmp_c};
+
+  EXPECT_TRUE(emit_and_verify(root));
+  auto const text = emit_text(root);
+  // Both inner AND CFG and outer OR CFG present.
+  EXPECT_NE(text.find("and_merge"), std::string::npos);
+  EXPECT_NE(text.find("or_merge"), std::string::npos);
 }
 
 // ===== UnaryExpression NULL handling =====
@@ -286,7 +473,10 @@ TEST(LlvmEmitterTest, EvenRowsPredicateShapeMatchesFilterTest)
   auto const text = emit_text(root);
   EXPECT_NE(text.find("icmp sgt i32"), std::string::npos);
   EXPECT_NE(text.find("icmp slt i32"), std::string::npos);
-  EXPECT_NE(text.find("and i1"), std::string::npos);
+  // The AND is short-circuited: a conditional branch + phi merge replaces the bitwise
+  // `and i1`. See LogicalAndEmitsShortCircuitCfg for the dedicated CFG-shape assertions.
+  EXPECT_NE(text.find("and_merge"), std::string::npos);
+  EXPECT_NE(text.find("phi i1"), std::string::npos);
 
   // Dump the full IR once so the build log records the actual emitter output.
   std::cerr << "\n=== Emitted IR: (col0 > 100) AND (col0 < 800) ===\n" << text << "\n";

@@ -18,6 +18,7 @@
 #include <cstdint>
 #include <memory>
 #include <utility>
+#include <variant>
 
 namespace dbcompiler {
 
@@ -61,18 +62,73 @@ class Expression {
 };
 
 /**
- * @brief Integer literal. v1 only supports INT32 values.
+ * @brief Typed scalar literal.
+ *
+ * Supports INT32 (primary ctor) and the named factories for INT64, DATE, and DECIMAL64.
+ * The DATE value is days since the Unix epoch; the DECIMAL64 raw integer multiplied by
+ * 10^-scale is the represented value, with the scale carried on the literal's `DataType`.
+ * Each typed accessor throws `LogicError` when called on a literal of a different type.
  */
 class Literal : public Expression {
  public:
+  /// INT32 literal. Existing call sites use this ctor; non-INT32 literals go through the
+  /// named factories below.
   explicit Literal(int32_t value) : Expression{DataType{DataType::INT32}}, value_{value} {}
 
-  [[nodiscard]] int32_t value() const { return value_; }
+  /// Constructs an INT64 literal.
+  [[nodiscard]] static Literal int64(int64_t value)
+  { return Literal{DataType{DataType::INT64}, value}; }
+
+  /// Constructs a DATE literal storing days since the Unix epoch (1970-01-01).
+  [[nodiscard]] static Literal date(int32_t days_since_epoch)
+  { return Literal{DataType{DataType::DATE}, days_since_epoch}; }
+
+  /// Constructs a DECIMAL64 literal. The represented value equals `raw_value * 10^-scale`;
+  /// callers must encode the scale explicitly (no implicit rescale in v1). Example: 24.00 as
+  /// DECIMAL(_, scale=2) is `decimal64(2400, 2)`.
+  [[nodiscard]] static Literal decimal64(int64_t raw_value, int32_t scale)
+  { return Literal{DataType{DataType::DECIMAL64, scale}, raw_value}; }
+
+  /// Returns the INT32 value. Throws if this literal is not INT32-typed.
+  [[nodiscard]] int32_t value() const
+  {
+    DBCOMPILER_EXPECTS(type().type_id() == DataType::INT32,
+                       "Literal::value() called on a non-INT32 literal");
+    return std::get<int32_t>(value_);
+  }
+
+  /// Returns the INT64 value. Throws if this literal is not INT64-typed.
+  [[nodiscard]] int64_t int64_value() const
+  {
+    DBCOMPILER_EXPECTS(type().type_id() == DataType::INT64,
+                       "Literal::int64_value() called on a non-INT64 literal");
+    return std::get<int64_t>(value_);
+  }
+
+  /// Returns the days-since-epoch value of a DATE literal. Throws if this literal is not
+  /// DATE-typed.
+  [[nodiscard]] int32_t date_value() const
+  {
+    DBCOMPILER_EXPECTS(type().type_id() == DataType::DATE,
+                       "Literal::date_value() called on a non-DATE literal");
+    return std::get<int32_t>(value_);
+  }
+
+  /// Returns the raw int64 value of a DECIMAL64 literal. The associated scale is on
+  /// `type()`. Throws if this literal is not DECIMAL64-typed.
+  [[nodiscard]] int64_t decimal64_value() const
+  {
+    DBCOMPILER_EXPECTS(type().type_id() == DataType::DECIMAL64,
+                       "Literal::decimal64_value() called on a non-DECIMAL64 literal");
+    return std::get<int64_t>(value_);
+  }
 
   void accept(ExpressionVisitor& visitor) const override { visitor.visit(*this); }
 
  private:
-  int32_t value_;
+  Literal(DataType type, std::variant<int32_t, int64_t> value) : Expression{type}, value_{value} {}
+
+  std::variant<int32_t, int64_t> value_;
 };
 
 /**
@@ -144,9 +200,17 @@ class BinaryExpression : public Expression {
   /**
    * @brief Type-checks operands and returns the operator's result type.
    *
-   * Arithmetic ops return the left operand's type; comparison and logical ops return
-   * `BOOL`. Comparison/arithmetic require matching INT32 operands; logical ops require
-   * BOOL operands. Throws so malformed ASTs are rejected before any emitter sees them.
+   * Arithmetic accepts INT32 / INT64 / DECIMAL64. INT32 and INT64 return the operand
+   * type. DECIMAL64 derives a result scale per op: ADD/SUB require matching scales and
+   * preserve them; MUL sums the operand scales (computed in int64 and checked to fit in
+   * the int32 scale slot); DIV is rejected in v1 because a raw `sdiv i64` with a
+   * (lhs_scale - rhs_scale) result type silently truncates when the quotient is not
+   * integer-aligned. Comparison additionally accepts DATE and returns BOOL; DECIMAL64
+   * comparison requires matching scales. Logical AND/OR returns BOOL and requires BOOL
+   * operands. In every category both operands must share the same `type_id` (nullable
+   * flag is not compared here). Throws LogicError on type / scale mismatch or scale
+   * overflow, and NotImplementedError when the operand type is well-formed but v1 does
+   * not yet support it (e.g. FLOAT*, STRING, DATE arithmetic, DECIMAL64 DIV).
    */
   static DataType validate_and_compute_type(BinaryOperator op,
                                             Expression const& lhs,
@@ -163,20 +227,64 @@ class BinaryExpression : public Expression {
       case BinaryOperator::ADD:
       case BinaryOperator::SUB:
       case BinaryOperator::MUL:
-      case BinaryOperator::DIV:
-        DBCOMPILER_EXPECTS(lhs_id == DataType::INT32 && rhs_id == DataType::INT32,
-                           "v1 BinaryExpression arithmetic/comparison requires INT32 operands",
-                           NotImplementedError);
+      case BinaryOperator::DIV: {
+        DBCOMPILER_EXPECTS(lhs_id == rhs_id,
+                           "BinaryExpression arithmetic requires matching operand types");
+        DBCOMPILER_EXPECTS(
+          lhs_id == DataType::INT32 || lhs_id == DataType::INT64 || lhs_id == DataType::DECIMAL64,
+          "v1 BinaryExpression arithmetic only supports "
+          "INT32 / INT64 / DECIMAL64 operands",
+          NotImplementedError);
+        if (lhs_id == DataType::DECIMAL64) {
+          auto const lhs_scale = lhs.type().scale();
+          auto const rhs_scale = rhs.type().scale();
+          switch (op) {
+            case BinaryOperator::ADD:
+            case BinaryOperator::SUB:
+              DBCOMPILER_EXPECTS(lhs_scale == rhs_scale,
+                                 "BinaryExpression ADD/SUB on DECIMAL64 requires matching scales; "
+                                 "callers must rescale explicitly (no implicit promotion in v1)");
+              return DataType{DataType::DECIMAL64, lhs_scale};
+            case BinaryOperator::MUL: {
+              // Compute in int64 so signed-int overflow can't happen during the add, then
+              // validate the result fits back into the int32 scale slot on DataType.
+              int64_t const result_scale = int64_t{lhs_scale} + int64_t{rhs_scale};
+              DBCOMPILER_EXPECTS(result_scale >= INT32_MIN && result_scale <= INT32_MAX,
+                                 "DECIMAL64 MUL result scale overflows int32");
+              return DataType{DataType::DECIMAL64, static_cast<int32_t>(result_scale)};
+            }
+            case BinaryOperator::DIV:
+              // v1 does not implement DECIMAL64 division. A raw sdiv i64 with a
+              // (lhs_scale - rhs_scale) result type silently truncates whenever the
+              // quotient is not integer-aligned (e.g. 0.2400 / 5.00 = 0.0480 but the
+              // raw path returns 0.04). Re-enable only after picking an explicit
+              // rescale / rounding strategy.
+              DBCOMPILER_EXPECTS(false,
+                                 "v1 BinaryExpression DIV on DECIMAL64 is not implemented",
+                                 NotImplementedError);
+              break;
+            default: break;  // unreachable
+          }
+        }
         return lhs.type();
+      }
       case BinaryOperator::GREATER:
       case BinaryOperator::LESS:
       case BinaryOperator::GREATER_EQUAL:
       case BinaryOperator::LESS_EQUAL:
       case BinaryOperator::EQUAL:
       case BinaryOperator::NOT_EQUAL:
-        DBCOMPILER_EXPECTS(lhs_id == DataType::INT32 && rhs_id == DataType::INT32,
-                           "v1 BinaryExpression arithmetic/comparison requires INT32 operands",
+        DBCOMPILER_EXPECTS(lhs_id == rhs_id,
+                           "BinaryExpression comparison requires matching operand types");
+        DBCOMPILER_EXPECTS(lhs_id == DataType::INT32 || lhs_id == DataType::INT64 ||
+                             lhs_id == DataType::DATE || lhs_id == DataType::DECIMAL64,
+                           "v1 BinaryExpression comparison only supports "
+                           "INT32 / INT64 / DATE / DECIMAL64",
                            NotImplementedError);
+        if (lhs_id == DataType::DECIMAL64) {
+          DBCOMPILER_EXPECTS(lhs.type().scale() == rhs.type().scale(),
+                             "BinaryExpression comparison on DECIMAL64 requires matching scales");
+        }
         return DataType{DataType::BOOL};
     }
     return lhs.type();  // unreachable; silences -Wreturn-type

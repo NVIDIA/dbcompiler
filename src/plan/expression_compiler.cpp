@@ -37,34 +37,107 @@ llvm::Value* ExpressionCompiler::compile(Expression const& expr)
 void ExpressionCompiler::visit(Literal const& node)
 {
   auto& context = builder_.getContext();
-  result_       = llvm::ConstantInt::getSigned(llvm::Type::getInt32Ty(context), node.value());
+  switch (node.type().type_id()) {
+    case DataType::INT32:
+      result_ = llvm::ConstantInt::getSigned(llvm::Type::getInt32Ty(context), node.value());
+      break;
+    case DataType::INT64:
+      result_ = llvm::ConstantInt::getSigned(llvm::Type::getInt64Ty(context), node.int64_value());
+      break;
+    case DataType::DATE:
+      // DATE is stored as int32 days since epoch, so the constant materializes as i32.
+      result_ = llvm::ConstantInt::getSigned(llvm::Type::getInt32Ty(context), node.date_value());
+      break;
+    case DataType::DECIMAL64:
+      // DECIMAL64 is stored as a raw int64; the scale lives on the literal's DataType and
+      // is not part of the IR value. Two operands with matching scales produce a result
+      // whose scale follows the validate_and_compute_type rules without any rescaling at
+      // the IR level.
+      result_ =
+        llvm::ConstantInt::getSigned(llvm::Type::getInt64Ty(context), node.decimal64_value());
+      break;
+    default:
+      throw NotImplementedError{"ExpressionCompiler: Literal of this type not supported in v1"};
+  }
 }
 
 void ExpressionCompiler::visit(ColumnRef const& node)
 {
-  // v1 only handles INT32 columns. The data slot for other types would have a different
-  // element size (BOOL=1, INT64/FLOAT64/STRING=8, ...), and silently reading it as i32
-  // would either return garbage or run off the end of the buffer.
-  if (node.type().type_id() != DataType::INT32) {
-    throw NotImplementedError{"ExpressionCompiler only supports INT32 columns in v1"};
+  auto& context = builder_.getContext();
+
+  // Pick the LLVM element type for the data slot from the column's DataType. The data
+  // buffer stride is implied by the element type when GEP is asked to step by row_idx.
+  // DECIMAL64 piggybacks on the i64 element path -- its scale is purely a type-system
+  // concept and is not represented in IR. FLOAT*, STRING remain out of scope.
+  llvm::Type* elem_ty = nullptr;
+  switch (node.type().type_id()) {
+    case DataType::INT32:
+    case DataType::DATE: elem_ty = llvm::Type::getInt32Ty(context); break;
+    case DataType::INT64:
+    case DataType::DECIMAL64: elem_ty = llvm::Type::getInt64Ty(context); break;
+    default:
+      throw NotImplementedError{"ExpressionCompiler: ColumnRef of this type not supported in v1"};
   }
 
-  auto& context  = builder_.getContext();
-  auto* int32_ty = llvm::Type::getInt32Ty(context);
-  auto* ptr_ty   = llvm::PointerType::get(context, /*AddrSpace=*/0);
+  auto* ptr_ty = llvm::PointerType::get(context, /*AddrSpace=*/0);
 
   // Load columns[4 * column_idx + 0] (data slot) and index by row_idx. Under opaque
   // pointers there is no per-element pointer type so no bitcast is needed -- the GEP
-  // carries the i32 element type directly.
+  // carries the element type directly.
   unsigned const data_slot = 4 * node.column_idx() + 0;
   auto* slot_ptr = builder_.CreateConstInBoundsGEP1_32(ptr_ty, columns_, data_slot, "col_slot_ptr");
   auto* data_ptr = builder_.CreateLoad(ptr_ty, slot_ptr, "col_data_ptr");
-  auto* elem_ptr = builder_.CreateInBoundsGEP(int32_ty, data_ptr, row_idx_, "col_elem_ptr");
-  result_        = builder_.CreateLoad(int32_ty, elem_ptr, "col_value");
+  auto* elem_ptr = builder_.CreateInBoundsGEP(elem_ty, data_ptr, row_idx_, "col_elem_ptr");
+  result_        = builder_.CreateLoad(elem_ty, elem_ptr, "col_value");
 }
 
 void ExpressionCompiler::visit(BinaryExpression const& node)
 {
+  // LOGICAL_AND / LOGICAL_OR short-circuit: the RHS subtree is only emitted on the path
+  // where the LHS does not already determine the result. The arithmetic / comparison ops
+  // below evaluate both children unconditionally.
+  if (node.op() == BinaryOperator::LOGICAL_AND || node.op() == BinaryOperator::LOGICAL_OR) {
+    auto& context     = builder_.getContext();
+    auto* int1_ty     = llvm::Type::getInt1Ty(context);
+    bool const is_and = node.op() == BinaryOperator::LOGICAL_AND;
+
+    // Evaluate LHS in the current block. Sub-expressions (e.g. IS NULL) may create their
+    // own basic blocks and leave the insert point on a different block, so capture the
+    // post-LHS block as the phi predecessor for the short-circuit path.
+    node.left().accept(*this);
+    auto* lhs           = result_;
+    auto* lhs_end_block = builder_.GetInsertBlock();
+
+    auto* func           = lhs_end_block->getParent();
+    auto* eval_rhs_block = llvm::BasicBlock::Create(context, is_and ? "and_rhs" : "or_rhs", func);
+    auto* merge_block = llvm::BasicBlock::Create(context, is_and ? "and_merge" : "or_merge", func);
+
+    // AND short-circuits to false when LHS is false; OR short-circuits to true when LHS
+    // is true. CondBr's true/false destinations select which side evaluates RHS.
+    if (is_and) {
+      builder_.CreateCondBr(lhs, eval_rhs_block, merge_block);
+    } else {
+      builder_.CreateCondBr(lhs, merge_block, eval_rhs_block);
+    }
+
+    // RHS may itself create blocks; capture its terminal block as the second phi
+    // predecessor.
+    builder_.SetInsertPoint(eval_rhs_block);
+    node.right().accept(*this);
+    auto* rhs           = result_;
+    auto* rhs_end_block = builder_.GetInsertBlock();
+    builder_.CreateBr(merge_block);
+
+    builder_.SetInsertPoint(merge_block);
+    auto* phi = builder_.CreatePHI(int1_ty, /*NumReservedValues=*/2, is_and ? "and" : "or");
+    auto* short_circuit_value =
+      is_and ? llvm::ConstantInt::getFalse(context) : llvm::ConstantInt::getTrue(context);
+    phi->addIncoming(short_circuit_value, lhs_end_block);
+    phi->addIncoming(rhs, rhs_end_block);
+    result_ = phi;
+    return;
+  }
+
   node.left().accept(*this);
   auto* lhs = result_;
   node.right().accept(*this);
@@ -81,11 +154,10 @@ void ExpressionCompiler::visit(BinaryExpression const& node)
     case BinaryOperator::LESS_EQUAL: result_ = builder_.CreateICmpSLE(lhs, rhs, "lte"); break;
     case BinaryOperator::EQUAL: result_ = builder_.CreateICmpEQ(lhs, rhs, "eq"); break;
     case BinaryOperator::NOT_EQUAL: result_ = builder_.CreateICmpNE(lhs, rhs, "neq"); break;
-    // And/Or operands are guaranteed i1 by BinaryExpression's ctor validation (both must be BOOL
-    // type, which maps to i1 in IR). A bitwise CreateAnd/CreateOr on i1 values is the
-    // same as the logical operator.
-    case BinaryOperator::LOGICAL_AND: result_ = builder_.CreateAnd(lhs, rhs, "and"); break;
-    case BinaryOperator::LOGICAL_OR: result_ = builder_.CreateOr(lhs, rhs, "or"); break;
+    case BinaryOperator::LOGICAL_AND:
+    case BinaryOperator::LOGICAL_OR:
+      // Handled above via short-circuit emission.
+      break;
   }
 }
 

@@ -12,6 +12,10 @@
 
 #pragma once
 
+#include <dbcompiler/ltoir_module.hpp>    // NvvmSource (returned by emit_fused_aggregate)
+#include <dbcompiler/plan/aggregate.hpp>  // AggregationNode::Aggregate
+#include <dbcompiler/types.hpp>           // SizeType
+
 // std::unique_ptr<llvm::Module> requires the complete llvm::Module type at the call site
 // (default_delete<Module> must see the destructor). Including the LLVM header here keeps the
 // API ergonomic at the cost of pulling LLVM headers into every translation unit that
@@ -83,6 +87,52 @@ class LlvmIrEmitter {
    * @return LLVM bitcode bytes.
    */
   [[nodiscard]] std::vector<char> emit_bitcode(Expression const& root) const;
+
+  /**
+   * @brief Output of emit_fused_aggregate: two libNVVM bitcode buffers (aggregate +
+   * filter) plus the byte size and column types of the aggregate state, ready to feed
+   * straight into the filtered ReduceCodeContainer ctor and the ReduceOperator ctor.
+   *
+   * The state size and output column types are reported alongside the bitcode so the
+   * caller never has to mirror the emitter's SUM-output rule (INT32 -> INT64,
+   * DECIMAL64(s) -> DECIMAL64(s)).
+   */
+  struct FusedAggregateBitcode {
+    NvvmSource aggregate_source;
+    NvvmSource filter_source;
+    SizeType state_size;
+    std::vector<DataType> output_column_types;
+  };
+
+  /**
+   * @brief Emits an aggregate bitcode (four `aggregate_*` symbols) and a filter bitcode
+   * (one `filter_predicate` symbol) from a predicate AST and a list of aggregates.
+   *
+   * Both bitcodes target the filtered ReduceCodeContainer ctor. The filter bitcode goes
+   * through the same path as `emit_bitcode`; the aggregate bitcode is built in this
+   * function by walking each aggregate's input expression with `ExpressionCompiler` to
+   * generate the per-row update body.
+   *
+   * v1 limitations (will lift in follow-up commits):
+   *   - exactly one `Aggregate` (multi-aggregate layout is deferred).
+   *   - `function_ == AggregateFunction::SUM`.
+   *   - input type is INT32 (accumulator INT64) or DECIMAL64(s) (accumulator
+   *     DECIMAL64(s) -- SUM preserves the scale).
+   *   - input expression must be non-nullable (NULL handling is deferred).
+   *
+   * The emitted aggregate functions use `atomicrmw add` with device-scope monotonic
+   * ordering for both the per-row update and the block-to-global merge. The `add`
+   * matches v1's SUM-only scope; extensions to MIN / MAX would swap in `atomicrmw min`
+   * or `max` (the monotonic / device-scope choice still applies because every single-
+   * slot commutative reduction is fine with monotonic under our stream-sync extract
+   * model). Multi-aggregate state will pick its own atomicrmw per slot.
+   *
+   * @param[in] predicate   Root of the filter predicate AST. Must have BOOL type.
+   * @param[in] aggregates  List of aggregates to lower. v1 requires size() == 1.
+   * @return Bitcode buffers and state size as a FusedAggregateBitcode triple.
+   */
+  [[nodiscard]] FusedAggregateBitcode emit_fused_aggregate(
+    Expression const& predicate, std::vector<AggregationNode::Aggregate> const& aggregates) const;
 };
 
 }  // namespace dbcompiler

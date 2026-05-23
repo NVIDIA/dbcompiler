@@ -19,13 +19,18 @@
 
 namespace dbcompiler {
 
-/// User-defined aggregate fragments, resolved at device link time.
+/// User-defined aggregate + predicate fragments, resolved at device link time. The
+/// predicate gates each row's aggregate_update call (filter+aggregate fusion). Callers
+/// without a real WHERE clause supply a trivial `return true` stub -- the ctors on the
+/// host side auto-inject one when no explicit filter source is given. The `filter_predicate`
+/// signature matches filter_kernel.cu so the same source can be reused for FilterOperator.
 extern "C" __device__ void aggregate_init(void* aggregate);
 extern "C" __device__ void aggregate_update(void const* const* columns,
                                             SizeType row_idx,
                                             void* aggregate);
 extern "C" __device__ void aggregate_merge(void* dst, void const* src);
 extern "C" __device__ void aggregate_extract(void const* state, void** output_columns);
+extern "C" __device__ bool filter_predicate(void const* const* columns, SizeType row_idx);
 
 /// Initializes the device-resident global aggregate state. Called once at operator construction.
 extern "C" __global__ void reduce_init_kernel(void* global_state)
@@ -59,7 +64,7 @@ extern "C" __global__ void reduce_accumulate_kernel(void const* const* columns,
 
   for (SizeType row_idx = blockIdx.x * blockDim.x + threadIdx.x; row_idx < num_rows;
        row_idx += gridDim.x * blockDim.x) {
-    aggregate_update(columns, row_idx, my_slot);
+    if (filter_predicate(columns, row_idx)) { aggregate_update(columns, row_idx, my_slot); }
   }
   __syncthreads();
 

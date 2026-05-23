@@ -46,7 +46,12 @@ target_compile_definitions(nvvm_compile_test PRIVATE
 gtest_discover_tests(nvvm_compile_test WORKING_DIRECTORY ${CMAKE_RUNTIME_OUTPUT_DIRECTORY})
 gtest_discover_tests(filter_test)
 
+# reduce_test now exercises LlvmIrEmitter::emit_fused_aggregate end-to-end, so it pulls
+# llvm_emitter.hpp which transitively includes LLVM headers. SYSTEM include keeps -Werror
+# from firing on third-party LLVM code; no LLVM libs are linked directly because the
+# emitter symbols come from dbcompiler.
 add_executable(reduce_test reduce_test.cpp)
+target_include_directories(reduce_test SYSTEM PRIVATE ${LLVM_INCLUDE_DIRS})
 target_link_libraries(reduce_test PRIVATE dbcompiler GTest::gtest_main)
 gtest_discover_tests(reduce_test)
 

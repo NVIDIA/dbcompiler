@@ -19,6 +19,11 @@
 
 namespace dbcompiler {
 
+// Forward declaration: Aggregate / AggregationNode only hold `shared_ptr<Expression const>`,
+// so the complete Expression definition is not needed here. Pulls in a minimal header to
+// declare the type.
+class Expression;
+
 class AggregationNode : public PlanNode {
  public:
   enum class AggregateFunction {

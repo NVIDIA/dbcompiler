@@ -36,7 +36,7 @@ namespace dbcompiler {
  * IR, then links them with the precompiled reduce kernel LTO IR using nvJitLink to produce
  * ready-to-launch CUDA kernels.
  *
- * The two constructor overloads select between the NVRTC and libNVVM compile paths via the
+ * The constructor overloads select between the NVRTC and libNVVM compile paths via the
  * argument type. The four fragments must define these symbols (the NVRTC path expects one symbol
  * per source; the NVVM path expects all four in a single bitcode module):
  * @code
@@ -52,6 +52,12 @@ namespace dbcompiler {
  * global state by threads in different blocks and across overlapping execute() calls; the user
  * must use device-scope atomicity here. `aggregate_extract` writes the extracted scalars into
  * row 0 of the output columns and is called single-threaded by the framework.
+ *
+ * The accumulate kernel additionally calls a `filter_predicate(columns, row_idx)` per row and
+ * only invokes `aggregate_update` when it returns true (filter+aggregate fusion). The ctors
+ * that do not accept an explicit filter source auto-inject a trivial `return true` stub so the
+ * symbol resolves at link time; LTO inlines the stub and DCEs the resulting `if (true)`, so
+ * the unfiltered runtime cost matches the pre-fusion implementation.
  */
 class ReduceCodeContainer {
  public:
@@ -81,6 +87,41 @@ class ReduceCodeContainer {
    *                   `aggregate_extract` symbols.
    */
   explicit ReduceCodeContainer(NvvmSource source);
+
+  /**
+   * @brief Compiles four NVRTC aggregate fragments and one NVRTC filter fragment, then links
+   * them with the reduce kernel LTO IR.
+   *
+   * This is the filtered counterpart to the 4-argument NVRTC ctor. The filter source must
+   * define `bool filter_predicate(void const* const* columns, unsigned int row_idx)` -- the
+   * same contract as `filter_kernel.cu`, so a predicate written for FilterOperator can be
+   * reused verbatim here.
+   *
+   * @param[in] init_source    NVRTC source defining `aggregate_init`.
+   * @param[in] update_source  NVRTC source defining `aggregate_update`.
+   * @param[in] merge_source   NVRTC source defining `aggregate_merge`.
+   * @param[in] extract_source NVRTC source defining `aggregate_extract`.
+   * @param[in] filter_source  NVRTC source defining `filter_predicate`.
+   */
+  ReduceCodeContainer(NvrtcSource init_source,
+                      NvrtcSource update_source,
+                      NvrtcSource merge_source,
+                      NvrtcSource extract_source,
+                      NvrtcSource filter_source);
+
+  /**
+   * @brief Compiles an aggregate libNVVM bitcode buffer and a separate filter libNVVM bitcode
+   * buffer, then links them with the reduce kernel LTO IR.
+   *
+   * The two bitcodes are kept as independent `NvvmSource`s rather than fused into one module
+   * so the aggregate emitter and the filter emitter can stay decoupled. Sharing types or
+   * helpers between them is not required.
+   *
+   * @param[in] agg_source     LLVM bitcode defining `aggregate_init`, `aggregate_update`,
+   *                           `aggregate_merge`, and `aggregate_extract`.
+   * @param[in] filter_source  LLVM bitcode defining `filter_predicate`.
+   */
+  ReduceCodeContainer(NvvmSource agg_source, NvvmSource filter_source);
 
   /**
    * @brief Returns the JIT compilation timing breakdown.

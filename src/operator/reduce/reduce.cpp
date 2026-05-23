@@ -29,6 +29,24 @@
 
 namespace dbcompiler {
 
+namespace {
+
+/// Trivial "admit every row" filter. The reduce accumulate kernel now invokes
+/// filter_predicate per row (see reduce_kernel.cu), so every container must contribute
+/// a definition. The ctors that do not take a user-provided filter inject this stub;
+/// nvJitLink + LTO inline the `return true` body into the kernel and DCE the resulting
+/// `if (true)`, so the unfiltered runtime cost matches the pre-fusion implementation.
+constexpr char const* match_all_predicate_source = R"(
+extern "C" __device__ bool filter_predicate(void const* const*, unsigned int) {
+  return true;
+}
+)";
+
+NvrtcSource make_match_all_filter_source()
+{ return NvrtcSource{match_all_predicate_source, "match_all_predicate.cu"}; }
+
+}  // namespace
+
 ReduceCodeContainer::ReduceCodeContainer(NvrtcSource init_source,
                                          NvrtcSource update_source,
                                          NvrtcSource merge_source,
@@ -36,7 +54,8 @@ ReduceCodeContainer::ReduceCodeContainer(NvrtcSource init_source,
   : ltoir_module_{{std::move(init_source),
                    std::move(update_source),
                    std::move(merge_source),
-                   std::move(extract_source)},
+                   std::move(extract_source),
+                   make_match_all_filter_source()},
                   {},
                   {KernelObject{REDUCE_KERNEL_LTOIR_PATH, "reduce_kernel"}}},
     init_kernel_{ltoir_module_.get_function("reduce_init_kernel")},
@@ -46,8 +65,37 @@ ReduceCodeContainer::ReduceCodeContainer(NvrtcSource init_source,
 }
 
 ReduceCodeContainer::ReduceCodeContainer(NvvmSource source)
-  : ltoir_module_{
-      {}, {std::move(source)}, {KernelObject{REDUCE_KERNEL_LTOIR_PATH, "reduce_kernel"}}},
+  : ltoir_module_{{make_match_all_filter_source()},
+                  {std::move(source)},
+                  {KernelObject{REDUCE_KERNEL_LTOIR_PATH, "reduce_kernel"}}},
+    init_kernel_{ltoir_module_.get_function("reduce_init_kernel")},
+    accumulate_kernel_{ltoir_module_.get_function("reduce_accumulate_kernel")},
+    extract_kernel_{ltoir_module_.get_function("reduce_extract_kernel")}
+{
+}
+
+ReduceCodeContainer::ReduceCodeContainer(NvrtcSource init_source,
+                                         NvrtcSource update_source,
+                                         NvrtcSource merge_source,
+                                         NvrtcSource extract_source,
+                                         NvrtcSource filter_source)
+  : ltoir_module_{{std::move(init_source),
+                   std::move(update_source),
+                   std::move(merge_source),
+                   std::move(extract_source),
+                   std::move(filter_source)},
+                  {},
+                  {KernelObject{REDUCE_KERNEL_LTOIR_PATH, "reduce_kernel"}}},
+    init_kernel_{ltoir_module_.get_function("reduce_init_kernel")},
+    accumulate_kernel_{ltoir_module_.get_function("reduce_accumulate_kernel")},
+    extract_kernel_{ltoir_module_.get_function("reduce_extract_kernel")}
+{
+}
+
+ReduceCodeContainer::ReduceCodeContainer(NvvmSource agg_source, NvvmSource filter_source)
+  : ltoir_module_{{},
+                  {std::move(agg_source), std::move(filter_source)},
+                  {KernelObject{REDUCE_KERNEL_LTOIR_PATH, "reduce_kernel"}}},
     init_kernel_{ltoir_module_.get_function("reduce_init_kernel")},
     accumulate_kernel_{ltoir_module_.get_function("reduce_accumulate_kernel")},
     extract_kernel_{ltoir_module_.get_function("reduce_extract_kernel")}

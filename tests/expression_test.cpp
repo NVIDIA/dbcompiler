@@ -51,6 +51,67 @@ TEST(ExpressionTest, LiteralAccessorsAndType)
   EXPECT_EQ(lit.type(), dbcompiler::DataType{dbcompiler::DataType::INT32});
 }
 
+TEST(ExpressionTest, Int64LiteralAccessorsAndType)
+{
+  // Use a value that doesn't fit in int32 so a sloppy implementation that stuffs the value
+  // into the int32 variant slot would round-trip wrong.
+  constexpr int64_t big = int64_t{1} << 40;  // 2^40
+  auto lit              = dbcompiler::Literal::int64(big);
+  EXPECT_EQ(lit.int64_value(), big);
+  EXPECT_EQ(lit.type(), dbcompiler::DataType{dbcompiler::DataType::INT64});
+}
+
+TEST(ExpressionTest, DateLiteralAccessorsAndType)
+{
+  // Days since the Unix epoch; the literal stores the raw int32 day count.
+  auto lit = dbcompiler::Literal::date(8766);  // ~1994-01-01
+  EXPECT_EQ(lit.date_value(), 8766);
+  EXPECT_EQ(lit.type(), dbcompiler::DataType{dbcompiler::DataType::DATE});
+}
+
+TEST(ExpressionTest, Decimal64LiteralCarriesScaleOnType)
+{
+  // 24.00 with scale 2 -> raw 2400. The scale lives on the DataType.
+  auto lit = dbcompiler::Literal::decimal64(2400, 2);
+  EXPECT_EQ(lit.decimal64_value(), 2400);
+  EXPECT_EQ(lit.type(), dbcompiler::DataType(dbcompiler::DataType::DECIMAL64, 2));
+  EXPECT_EQ(lit.type().scale(), 2);
+
+  // A different scale produces a distinct DataType, so two DECIMAL64 literals with the same
+  // raw value but different scales are not equal at the type level.
+  auto other = dbcompiler::Literal::decimal64(2400, 4);
+  EXPECT_NE(other.type(), lit.type());
+}
+
+TEST(ExpressionTest, LiteralAccessorsThrowOnWrongType)
+{
+  // The accessors are [[nodiscard]], so wrap each call in a maybe_unused-capture block to
+  // keep the throw assertion inside EXPECT_THROW without tripping -Werror=unused-result.
+  // Same pattern as reduce_test.cpp's EXPECT_THROW on finalize().
+  auto expect_throws = [](auto&& callable) {
+    EXPECT_THROW({ [[maybe_unused]] auto unused = callable(); }, dbcompiler::LogicError);
+  };
+
+  auto i64 = dbcompiler::Literal::int64(1);
+  // INT32 accessor on an INT64 literal must throw rather than silently truncating.
+  expect_throws([&] { return i64.value(); });
+  expect_throws([&] { return i64.date_value(); });
+  expect_throws([&] { return i64.decimal64_value(); });
+
+  dbcompiler::Literal i32{42};
+  expect_throws([&] { return i32.int64_value(); });
+  expect_throws([&] { return i32.date_value(); });
+  expect_throws([&] { return i32.decimal64_value(); });
+
+  auto dec = dbcompiler::Literal::decimal64(2400, 2);
+  expect_throws([&] { return dec.value(); });
+  expect_throws([&] { return dec.int64_value(); });
+
+  auto date = dbcompiler::Literal::date(0);
+  expect_throws([&] { return date.value(); });
+  expect_throws([&] { return date.int64_value(); });
+}
+
 TEST(ExpressionTest, ColumnRefAccessorsAndType)
 {
   dbcompiler::ColumnRef col{3u, dbcompiler::DataType{dbcompiler::DataType::INT64}};
@@ -104,12 +165,134 @@ TEST(ExpressionTest, BinaryExpressionRejectsTypeMismatch)
     dbcompiler::BinaryExpression(dbcompiler::BinaryOperator::LOGICAL_OR, int_lit, int_lit),
     dbcompiler::LogicError);
 
-  // Mixing a comparison (BOOL) and a literal (INT32) into Add violates v1's INT32-only
-  // arithmetic rule.
+  // Mixing a comparison (BOOL) and an INT32 literal into Add is a type-id mismatch — the
+  // matching check fires first and produces LogicError. (It used to throw
+  // NotImplementedError under the v1 INT32-only arithmetic rule.)
   auto cmp = std::make_shared<dbcompiler::BinaryExpression>(
     dbcompiler::BinaryOperator::GREATER, int_lit, int_lit);
   EXPECT_THROW(dbcompiler::BinaryExpression(dbcompiler::BinaryOperator::ADD, cmp, int_lit),
+               dbcompiler::LogicError);
+}
+
+TEST(ExpressionTest, BinaryExpressionAcceptsInt64Arithmetic)
+{
+  auto a = std::make_shared<dbcompiler::Literal>(dbcompiler::Literal::int64(10));
+  auto b = std::make_shared<dbcompiler::Literal>(dbcompiler::Literal::int64(20));
+  dbcompiler::BinaryExpression add{dbcompiler::BinaryOperator::ADD, a, b};
+  // Arithmetic returns the operand type.
+  EXPECT_EQ(add.type(), dbcompiler::DataType{dbcompiler::DataType::INT64});
+}
+
+TEST(ExpressionTest, BinaryExpressionAcceptsInt64AndDateComparison)
+{
+  auto a64 = std::make_shared<dbcompiler::Literal>(dbcompiler::Literal::int64(10));
+  auto b64 = std::make_shared<dbcompiler::Literal>(dbcompiler::Literal::int64(20));
+  dbcompiler::BinaryExpression gt64{dbcompiler::BinaryOperator::GREATER, a64, b64};
+  EXPECT_EQ(gt64.type(), dbcompiler::DataType{dbcompiler::DataType::BOOL});
+
+  auto a_date = std::make_shared<dbcompiler::Literal>(dbcompiler::Literal::date(8766));
+  auto b_date = std::make_shared<dbcompiler::Literal>(dbcompiler::Literal::date(9131));
+  dbcompiler::BinaryExpression gte_date{dbcompiler::BinaryOperator::GREATER_EQUAL, a_date, b_date};
+  EXPECT_EQ(gte_date.type(), dbcompiler::DataType{dbcompiler::DataType::BOOL});
+}
+
+TEST(ExpressionTest, BinaryExpressionRejectsDateArithmetic)
+{
+  // DATE + DATE is type-id-matching but v1 does not implement DATE arithmetic semantics
+  // (SQL's DATE + INTERVAL is a separate feature), so the "supported types" check
+  // promotes this to NotImplementedError rather than LogicError.
+  auto a = std::make_shared<dbcompiler::Literal>(dbcompiler::Literal::date(8766));
+  auto b = std::make_shared<dbcompiler::Literal>(dbcompiler::Literal::date(9131));
+  EXPECT_THROW(dbcompiler::BinaryExpression(dbcompiler::BinaryOperator::ADD, a, b),
                dbcompiler::NotImplementedError);
+}
+
+TEST(ExpressionTest, BinaryExpressionRejectsInt32Int64Mix)
+{
+  // INT32 mixed with INT64 fails the type-id-match check before the supported-types
+  // check, producing LogicError (caller built a malformed AST).
+  auto i32 = std::make_shared<dbcompiler::Literal>(1);
+  auto i64 = std::make_shared<dbcompiler::Literal>(dbcompiler::Literal::int64(1));
+  EXPECT_THROW(dbcompiler::BinaryExpression(dbcompiler::BinaryOperator::ADD, i32, i64),
+               dbcompiler::LogicError);
+  EXPECT_THROW(dbcompiler::BinaryExpression(dbcompiler::BinaryOperator::GREATER, i32, i64),
+               dbcompiler::LogicError);
+}
+
+TEST(ExpressionTest, BinaryExpressionDecimal64MulAddsScales)
+{
+  // Q6's extprice(scale=2) * discount(scale=2) -> revenue(scale=4) is the canonical case.
+  auto a = std::make_shared<dbcompiler::Literal>(dbcompiler::Literal::decimal64(10494950, 2));
+  auto b = std::make_shared<dbcompiler::Literal>(dbcompiler::Literal::decimal64(5, 2));
+  dbcompiler::BinaryExpression mul{dbcompiler::BinaryOperator::MUL, a, b};
+  EXPECT_EQ(mul.type(), dbcompiler::DataType(dbcompiler::DataType::DECIMAL64, 4));
+
+  // MUL/DIV explicitly allow mixed scales (only ADD/SUB/cmp require matching).
+  auto c = std::make_shared<dbcompiler::Literal>(dbcompiler::Literal::decimal64(100, 3));
+  dbcompiler::BinaryExpression mul_mixed{dbcompiler::BinaryOperator::MUL, a, c};
+  EXPECT_EQ(mul_mixed.type(), dbcompiler::DataType(dbcompiler::DataType::DECIMAL64, 5));
+}
+
+TEST(ExpressionTest, BinaryExpressionDecimal64DivRejected)
+{
+  // v1 rejects DECIMAL64 division: a raw `sdiv i64` with a (lhs_scale - rhs_scale)
+  // result type silently truncates when the quotient is not integer-aligned. For example,
+  // 2400(s=4) / 500(s=2) represents 0.2400 / 5.00 = 0.0480, but the raw integer division
+  // returns 4 -> 0.04 at scale 2, off by 20%. Re-enable once an explicit rescale strategy
+  // is decided.
+  auto a = std::make_shared<dbcompiler::Literal>(dbcompiler::Literal::decimal64(2400, 4));
+  auto b = std::make_shared<dbcompiler::Literal>(dbcompiler::Literal::decimal64(500, 2));
+  EXPECT_THROW(dbcompiler::BinaryExpression(dbcompiler::BinaryOperator::DIV, a, b),
+               dbcompiler::NotImplementedError);
+}
+
+TEST(ExpressionTest, BinaryExpressionDecimal64MulRejectsScaleOverflow)
+{
+  // MUL sums the operand scales. Two near-INT32_MAX scales would overflow int32; the
+  // implementation does the add in int64 and validates the result fits back into the
+  // int32 scale slot on DataType.
+  auto a = std::make_shared<dbcompiler::Literal>(dbcompiler::Literal::decimal64(1, INT32_MAX));
+  auto b = std::make_shared<dbcompiler::Literal>(dbcompiler::Literal::decimal64(1, INT32_MAX));
+  EXPECT_THROW(dbcompiler::BinaryExpression(dbcompiler::BinaryOperator::MUL, a, b),
+               dbcompiler::LogicError);
+}
+
+TEST(ExpressionTest, BinaryExpressionDecimal64AddSubRequireMatchingScales)
+{
+  auto a = std::make_shared<dbcompiler::Literal>(dbcompiler::Literal::decimal64(2400, 2));
+  auto b = std::make_shared<dbcompiler::Literal>(dbcompiler::Literal::decimal64(500, 2));
+  dbcompiler::BinaryExpression add{dbcompiler::BinaryOperator::ADD, a, b};
+  EXPECT_EQ(add.type(), dbcompiler::DataType(dbcompiler::DataType::DECIMAL64, 2));
+
+  // Different scales rejected with LogicError -- strict mode, no implicit rescale in v1.
+  auto c = std::make_shared<dbcompiler::Literal>(dbcompiler::Literal::decimal64(500, 3));
+  EXPECT_THROW(dbcompiler::BinaryExpression(dbcompiler::BinaryOperator::ADD, a, c),
+               dbcompiler::LogicError);
+  EXPECT_THROW(dbcompiler::BinaryExpression(dbcompiler::BinaryOperator::SUB, a, c),
+               dbcompiler::LogicError);
+}
+
+TEST(ExpressionTest, BinaryExpressionDecimal64ComparisonRequiresMatchingScale)
+{
+  auto a = std::make_shared<dbcompiler::Literal>(dbcompiler::Literal::decimal64(2400, 2));
+  auto b = std::make_shared<dbcompiler::Literal>(dbcompiler::Literal::decimal64(500, 2));
+  dbcompiler::BinaryExpression cmp{dbcompiler::BinaryOperator::LESS, a, b};
+  EXPECT_EQ(cmp.type(), dbcompiler::DataType{dbcompiler::DataType::BOOL});
+
+  auto c = std::make_shared<dbcompiler::Literal>(dbcompiler::Literal::decimal64(500, 3));
+  EXPECT_THROW(dbcompiler::BinaryExpression(dbcompiler::BinaryOperator::LESS, a, c),
+               dbcompiler::LogicError);
+}
+
+TEST(ExpressionTest, BinaryExpressionDecimal64MixedWithOtherTypeRejected)
+{
+  // DECIMAL64 mixed with INT64 fails the type-id match, regardless of scale.
+  auto dec = std::make_shared<dbcompiler::Literal>(dbcompiler::Literal::decimal64(2400, 2));
+  auto i64 = std::make_shared<dbcompiler::Literal>(dbcompiler::Literal::int64(24));
+  EXPECT_THROW(dbcompiler::BinaryExpression(dbcompiler::BinaryOperator::MUL, dec, i64),
+               dbcompiler::LogicError);
+  EXPECT_THROW(dbcompiler::BinaryExpression(dbcompiler::BinaryOperator::LESS, dec, i64),
+               dbcompiler::LogicError);
 }
 
 TEST(ExpressionTest, UnaryExpressionAccessorsAndType)

@@ -27,7 +27,7 @@ Table::Table(SizeType num_rows, std::vector<std::unique_ptr<Column>> columns)
 }
 
 std::unique_ptr<rmm::device_uvector<void const*>> Table::column_device_ptrs(
-  rmm::cuda_stream_view stream) const
+  rmm::cuda_stream_view stream, rmm::device_async_resource_ref mr) const
 {
   auto const num_cols    = num_columns();
   auto const num_entries = 4 * num_cols;
@@ -39,11 +39,11 @@ std::unique_ptr<rmm::device_uvector<void const*>> Table::column_device_ptrs(
       column(col_idx)->pos_list() ? column(col_idx)->pos_list()->data() : nullptr;
     host_ptrs[4 * col_idx + 3] = column(col_idx)->validity();
   }
-  return copy_to_device(host_ptrs, stream);
+  return copy_to_device(host_ptrs, stream, mr);
 }
 
 std::unique_ptr<rmm::device_uvector<void*>> Table::mutable_column_device_ptrs(
-  rmm::cuda_stream_view stream)
+  rmm::cuda_stream_view stream, rmm::device_async_resource_ref mr)
 {
   auto const num_cols    = num_columns();
   auto const num_entries = 4 * num_cols;
@@ -56,7 +56,7 @@ std::unique_ptr<rmm::device_uvector<void*>> Table::mutable_column_device_ptrs(
     host_ptrs[4 * col_idx + 2] = nullptr;
     host_ptrs[4 * col_idx + 3] = column(col_idx)->mutable_validity();
   }
-  return copy_to_device(host_ptrs, stream);
+  return copy_to_device(host_ptrs, stream, mr);
 }
 
 std::unique_ptr<Table> Table::view() const

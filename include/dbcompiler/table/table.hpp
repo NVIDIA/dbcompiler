@@ -16,6 +16,7 @@
 
 #include <rmm/cuda_stream_view.hpp>
 #include <rmm/device_uvector.hpp>
+#include <rmm/resource_ref.hpp>
 
 #include <memory>
 #include <vector>
@@ -67,10 +68,11 @@ class Table {
    * Useful for passing column pointers to CUDA kernels.
    *
    * @param[in] stream CUDA stream for the async memcpy
+   * @param[in] mr    Device memory resource used to allocate the returned uvector
    * @return Device vector of column data pointers
    */
   [[nodiscard]] std::unique_ptr<rmm::device_uvector<void const*>> column_device_ptrs(
-    rmm::cuda_stream_view stream) const;
+    rmm::cuda_stream_view stream, rmm::device_async_resource_ref mr) const;
 
   /**
    * @brief Copies mutable column pointers to a device vector.
@@ -81,10 +83,11 @@ class Table {
    * 3` is the mutable validity pointer (or nullptr).
    *
    * @param[in] stream CUDA stream for the async memcpy
+   * @param[in] mr    Device memory resource used to allocate the returned uvector
    * @return Device vector of mutable interleaved column pointers
    */
   [[nodiscard]] std::unique_ptr<rmm::device_uvector<void*>> mutable_column_device_ptrs(
-    rmm::cuda_stream_view stream);
+    rmm::cuda_stream_view stream, rmm::device_async_resource_ref mr);
 
   /**
    * @brief Creates a non-owning view of this table.

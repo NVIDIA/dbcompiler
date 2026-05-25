@@ -54,7 +54,7 @@ OperatorState FilterOperator::execute(std::unique_ptr<Table> input,
                                       rmm::device_async_resource_ref mr)
 {
   SizeType const num_rows       = input->num_rows();
-  auto const device_column_ptrs = input->column_device_ptrs(stream);
+  auto const device_column_ptrs = input->column_device_ptrs(stream, mr);
 
   // Allocate output indices (worst case = num_rows) and counter.
   auto output_indices = std::make_shared<rmm::device_uvector<SizeType>>(num_rows, stream, mr);

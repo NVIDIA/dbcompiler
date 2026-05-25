@@ -115,14 +115,14 @@ ReduceOperator::ReduceOperator(ReduceCodeContainer const* code,
 OperatorState ReduceOperator::execute(std::unique_ptr<Table> input,
                                       std::unique_ptr<Table>& output,
                                       rmm::cuda_stream_view stream,
-                                      rmm::device_async_resource_ref /* mr */)
+                                      rmm::device_async_resource_ref mr)
 {
   DBCOMPILER_EXPECTS(!finalized_, "ReduceOperator::execute called after finalize()");
   output = nullptr;
   if (input == nullptr || input->num_rows() == 0) { return OperatorState::finished; }
 
   SizeType const num_rows       = input->num_rows();
-  auto const device_column_ptrs = input->column_device_ptrs(stream);
+  auto const device_column_ptrs = input->column_device_ptrs(stream, mr);
 
   SizeType const grid_size        = std::min(divide_round_up(num_rows, reduce_internal::block_size),
                                              reduce_internal::max_grid_size);
@@ -161,7 +161,7 @@ void ReduceOperator::finalize(rmm::cuda_stream_view stream, rmm::device_async_re
     columns.push_back(Column::create_fixed_width_column(type, SizeType{1}, stream, mr));
   }
   auto output_table    = std::make_unique<Table>(SizeType{1}, std::move(columns));
-  auto output_mut_ptrs = output_table->mutable_column_device_ptrs(stream);
+  auto output_mut_ptrs = output_table->mutable_column_device_ptrs(stream, mr);
 
   void const* state_ptr = global_state_.data();
   auto cols_ptr         = output_mut_ptrs->data();

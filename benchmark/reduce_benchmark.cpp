@@ -79,6 +79,27 @@ double compute_median(std::vector<double> values)
   return (count % 2 == 0) ? (values[count / 2 - 1] + values[count / 2]) / 2.0 : values[count / 2];
 }
 
+double total_jit_phase_ms(dbcompiler::JitTimings const& timings)
+{
+  return timings.nvrtc_compile_ms + timings.nvvm_compile_ms + timings.fatbin_load_ms +
+         timings.jitlink_ms + timings.module_load_ms;
+}
+
+void print_jit_timings(dbcompiler::JitTimings const& timings, double wall_ms)
+{
+  std::cerr << "JIT timings:\n"
+            << "  wall=" << wall_ms << " ms\n"
+            << "  phases_total=" << total_jit_phase_ms(timings) << " ms\n"
+            << "  nvrtc_compile=" << timings.nvrtc_compile_ms << " ms\n"
+            << "  nvvm_compile=" << timings.nvvm_compile_ms << " ms\n"
+            << "  fatbin_load=" << timings.fatbin_load_ms << " ms\n"
+            << "  jitlink=" << timings.jitlink_ms << " ms\n"
+            << "  module_load=" << timings.module_load_ms << " ms\n"
+            << "  ltoir_size=" << timings.ltoir_size << " B\n"
+            << "  kernel_object_size=" << timings.kernel_object_size << " B\n"
+            << "  cubin_size=" << timings.cubin_size << " B\n";
+}
+
 /// Returns chunks built as non-owning views into `buffer`, partitioning total_rows as evenly as
 /// possible across num_chunks; the last chunk absorbs any remainder.
 std::vector<std::unique_ptr<dbcompiler::Table>> make_chunk_views(
@@ -123,6 +144,8 @@ int main()
   auto const jit_end  = std::chrono::steady_clock::now();
   double const jit_ms = to_ms(jit_end - jit_start);
 
+  print_jit_timings(code.jit_timings(), jit_ms);
+
   // 2. Allocate one big buffer and generate the random data once. Each timed run constructs
   // fresh non-owning Tables over slices of this buffer, so we never re-pay generation or
   // allocation inside the timed region.
@@ -161,8 +184,9 @@ int main()
       stream.synchronize();
       auto const exec_end = std::chrono::steady_clock::now();
 
-      auto const fin_start         = std::chrono::steady_clock::now();
-      [[maybe_unused]] auto result = reduce.finalize(stream, mr);
+      auto const fin_start = std::chrono::steady_clock::now();
+      reduce.finalize(stream, mr);
+      [[maybe_unused]] auto result = reduce.release_result();
       stream.synchronize();
       auto const fin_end = std::chrono::steady_clock::now();
 

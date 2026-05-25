@@ -63,6 +63,10 @@ void ExpressionCompiler::visit(Literal const& node)
 
 void ExpressionCompiler::visit(ColumnRef const& node)
 {
+  DBCOMPILER_EXPECTS(!node.type().nullable(),
+                     "ExpressionCompiler: nullable ColumnRef loads are not supported in v1",
+                     NotImplementedError);
+
   auto& context = builder_.getContext();
 
   // Pick the LLVM element type for the data slot from the column's DataType. The data

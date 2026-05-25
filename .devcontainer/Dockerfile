@@ -95,6 +95,12 @@ RUN curl -fsSL https://fnm.vercel.app/install | bash -s -- --install-dir "$FNM_D
   fnm install ${NODE_VERSION} && \
   fnm default ${NODE_VERSION}
 
+# Install Codex CLI
+RUN export PATH="$FNM_DIR:$PATH" && \
+  eval "$(fnm env)" && \
+  npm install -g @openai/codex && \
+  codex --version
+
 # Install Miniforge (conda-forge community installer; ships conda + mamba)
 # The conda env itself is created in post_install.py so yml edits don't require an image rebuild.
 # renovate: datasource=github-releases depName=conda-forge/miniforge

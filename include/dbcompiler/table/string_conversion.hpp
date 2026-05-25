@@ -15,7 +15,7 @@
 #include <dbcompiler/table/column.hpp>
 
 #include <rmm/cuda_stream_view.hpp>
-#include <rmm/mr/device_memory_resource.hpp>
+#include <rmm/resource_ref.hpp>
 
 namespace dbcompiler {
 
@@ -44,7 +44,7 @@ ColumnContents convert_offsets_to_string_column(OffsetType const* d_offsets,
                                                 char const* d_chars,
                                                 SizeType num_rows,
                                                 rmm::cuda_stream_view stream,
-                                                rmm::mr::device_memory_resource* mr);
+                                                rmm::device_async_resource_ref mr);
 
 /**
  * @brief Result of converting dbcompiler StringViews to an offset/chars representation.
@@ -79,6 +79,6 @@ OffsetCharsBuffers convert_string_column_to_offsets(unsigned long long const* d_
                                                     char const* d_varlen,
                                                     SizeType num_rows,
                                                     rmm::cuda_stream_view stream,
-                                                    rmm::mr::device_memory_resource* mr);
+                                                    rmm::device_async_resource_ref mr);
 
 }  // namespace dbcompiler

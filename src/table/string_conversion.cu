@@ -150,7 +150,7 @@ ColumnContents convert_offsets_to_string_column(OffsetType const* d_offsets,
                                                 char const* d_chars,
                                                 SizeType num_rows,
                                                 rmm::cuda_stream_view stream,
-                                                rmm::mr::device_memory_resource* mr)
+                                                rmm::device_async_resource_ref mr)
 {
   auto data = std::make_unique<rmm::device_buffer>(
     static_cast<std::size_t>(num_rows) * fixed_element_size(DataType::STRING), stream, mr);
@@ -162,7 +162,7 @@ ColumnContents convert_offsets_to_string_column(OffsetType const* d_offsets,
     static_cast<int>(std::min(divide_round_up(num_rows, static_cast<SizeType>(block_size)),
                               static_cast<SizeType>(max_grid_size)));
 
-  rmm::device_scalar<unsigned long long> total_varlen_size(0, stream);
+  rmm::device_scalar<unsigned long long> total_varlen_size(0, stream, mr);
 
   offsets_plan_kernel<<<grid_size, block_size, 0, stream.value()>>>(
     d_offsets, num_rows, total_varlen_size.data());
@@ -193,7 +193,7 @@ ColumnContents convert_offsets_to_string_column(OffsetType const* d_offsets,
 }
 
 template ColumnContents convert_offsets_to_string_column<int32_t>(
-  int32_t const*, char const*, SizeType, rmm::cuda_stream_view, rmm::mr::device_memory_resource*);
+  int32_t const*, char const*, SizeType, rmm::cuda_stream_view, rmm::device_async_resource_ref);
 
 // dbcompiler StringViews -> offsets + chars.
 
@@ -202,7 +202,7 @@ OffsetCharsBuffers convert_string_column_to_offsets(unsigned long long const* d_
                                                     char const* d_varlen,
                                                     SizeType num_rows,
                                                     rmm::cuda_stream_view stream,
-                                                    rmm::mr::device_memory_resource* mr)
+                                                    rmm::device_async_resource_ref mr)
 {
   if (num_rows == 0) {
     return {std::make_unique<rmm::device_buffer>(sizeof(OffsetType), stream, mr),
@@ -258,6 +258,6 @@ template OffsetCharsBuffers convert_string_column_to_offsets<int32_t>(
   char const*,
   SizeType,
   rmm::cuda_stream_view,
-  rmm::mr::device_memory_resource*);
+  rmm::device_async_resource_ref);
 
 }  // namespace dbcompiler

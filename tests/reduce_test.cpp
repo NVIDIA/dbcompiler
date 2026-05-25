@@ -10,6 +10,8 @@
  * its affiliates is strictly prohibited.
  */
 
+#include "test_utils.hpp"
+
 #include <dbcompiler/error.hpp>
 #include <dbcompiler/operator/reduce.hpp>
 #include <dbcompiler/plan/aggregate.hpp>
@@ -42,28 +44,7 @@
 
 namespace {
 
-/// Builds an owning int32 Column from a host vector.
-std::unique_ptr<dbcompiler::Column> make_int32_column(std::vector<int32_t> const& host_data,
-                                                      rmm::cuda_stream_view stream)
-{
-  auto buffer = host_data.empty() ? std::make_unique<rmm::device_buffer>(0, stream)
-                                  : std::make_unique<rmm::device_buffer>(
-                                      host_data.data(), host_data.size() * sizeof(int32_t), stream);
-  stream.synchronize();
-  return std::make_unique<dbcompiler::Column>(dbcompiler::DataType{dbcompiler::DataType::INT32},
-                                              static_cast<dbcompiler::SizeType>(host_data.size()),
-                                              std::move(buffer));
-}
-
-/// Builds a single-column int32 input table.
-std::unique_ptr<dbcompiler::Table> make_int32_table(std::vector<int32_t> const& host_data,
-                                                    rmm::cuda_stream_view stream)
-{
-  std::vector<std::unique_ptr<dbcompiler::Column>> columns;
-  columns.push_back(make_int32_column(host_data, stream));
-  return std::make_unique<dbcompiler::Table>(static_cast<dbcompiler::SizeType>(host_data.size()),
-                                             std::move(columns));
-}
+using dbcompiler::test::make_int32_table;
 
 /// Copies the int64 scalar in row 0 of `column` back to the host.
 int64_t read_int64_scalar(dbcompiler::Column const* column, rmm::cuda_stream_view stream)
@@ -95,7 +76,7 @@ struct MultiAggState {
 
 static_assert(sizeof(MultiAggState) == 24);
 
-class ReduceTest : public ::testing::Test {
+class ReduceTest : public dbcompiler::test::TestWithRmm {
  protected:
   void SetUp() override
   {
@@ -103,9 +84,6 @@ class ReduceTest : public ::testing::Test {
     // LTOIRModule find a current context.
     DBCOMPILER_CUDA_TRY(cudaFree(nullptr));
   }
-
-  rmm::cuda_stream_view stream() const { return rmm::cuda_stream_default; }
-  rmm::device_async_resource_ref mr() const { return rmm::mr::get_current_device_resource_ref(); }
 
   static dbcompiler::ReduceCodeContainer make_sum_int32_code()
   {
@@ -256,7 +234,8 @@ TEST_F(ReduceTest, SumInt32SingleChunk)
   reduce.execute(make_int32_table(input_data, stream()), dummy_output, stream(), mr());
   EXPECT_EQ(dummy_output, nullptr);
 
-  auto result = reduce.finalize(stream(), mr());
+  reduce.finalize(stream(), mr());
+  auto result = reduce.release_result();
   ASSERT_NE(result, nullptr);
   ASSERT_EQ(result->num_rows(), 1u);
   ASSERT_EQ(result->num_columns(), 1);
@@ -269,7 +248,7 @@ TEST_F(ReduceTest, SumInt32SingleChunk)
 /// through the accumulate kernel so predicate-false rows do not contribute. SUM(col)
 /// over 1..100 is 5050 unfiltered; with the col%2==0 predicate it must be 2550
 /// (2 + 4 + ... + 100). A wrong answer here means either the kernel's `if` guard is
-/// not honored or the filter source did not actually replace the auto-inject stub.
+/// not honored or the filter source did not link into the filtered accumulate kernel.
 TEST_F(ReduceTest, SumInt32WithPredicateNvrtc)
 {
   std::string const filter_src = R"(
@@ -289,10 +268,47 @@ extern "C" __device__ bool filter_predicate(void const* const* columns,
 
   std::unique_ptr<dbcompiler::Table> dummy_output;
   reduce.execute(make_int32_table(input_data, stream()), dummy_output, stream(), mr());
-  auto result = reduce.finalize(stream(), mr());
+  reduce.finalize(stream(), mr());
+  auto result = reduce.release_result();
 
   // 2 + 4 + ... + 100 = 2 * (1 + 2 + ... + 50) = 2550.
   constexpr int64_t expected = 2550;
+  EXPECT_EQ(read_int64_scalar(result->column(0), stream()), expected);
+}
+
+/// End-to-end verification for the unfiltered libNVVM reduce constructor. The aggregate bitcode
+/// comes from the fused emitter, but this path intentionally discards the filter bitcode and links
+/// the filter-free accumulate kernel. SUM(col) over 1..100 must therefore include every row.
+TEST_F(ReduceTest, SumInt32NvvmUnfiltered)
+{
+  auto col_for_pred =
+    std::make_shared<dbcompiler::ColumnRef>(0u, dbcompiler::DataType{dbcompiler::DataType::INT32});
+  auto threshold = std::make_shared<dbcompiler::Literal>(50);
+  dbcompiler::BinaryExpression predicate{
+    dbcompiler::BinaryOperator::GREATER, col_for_pred, threshold};
+
+  auto col_for_agg =
+    std::make_shared<dbcompiler::ColumnRef>(0u, dbcompiler::DataType{dbcompiler::DataType::INT32});
+  std::vector<dbcompiler::AggregationNode::Aggregate> const aggregates{
+    {col_for_agg, dbcompiler::AggregationNode::AggregateFunction::SUM}};
+
+  dbcompiler::LlvmIrEmitter emitter;
+  auto bitcode = emitter.emit_fused_aggregate(predicate, aggregates);
+
+  dbcompiler::ReduceCodeContainer code{std::move(bitcode.aggregate_source)};
+  dbcompiler::ReduceOperator reduce(
+    &code, bitcode.state_size, bitcode.output_column_types, stream(), mr());
+
+  constexpr dbcompiler::SizeType num_rows = 100;
+  std::vector<int32_t> input_data(num_rows);
+  std::iota(input_data.begin(), input_data.end(), 1);  // 1..100
+
+  std::unique_ptr<dbcompiler::Table> dummy_output;
+  reduce.execute(make_int32_table(input_data, stream()), dummy_output, stream(), mr());
+  reduce.finalize(stream(), mr());
+  auto result = reduce.release_result();
+
+  constexpr int64_t expected = 5050;
   EXPECT_EQ(read_int64_scalar(result->column(0), stream()), expected);
 }
 
@@ -338,7 +354,8 @@ TEST_F(ReduceTest, SumInt32WithPredicateNvvm)
 
   std::unique_ptr<dbcompiler::Table> dummy_output;
   reduce.execute(make_int32_table(input_data, stream()), dummy_output, stream(), mr());
-  auto result = reduce.finalize(stream(), mr());
+  reduce.finalize(stream(), mr());
+  auto result = reduce.release_result();
 
   // 51 + 52 + ... + 100 = 5050 - 1275 = 3775.
   constexpr int64_t expected = 3775;
@@ -391,7 +408,8 @@ TEST_F(ReduceTest, SumDecimal64WithPredicateNvvm)
 
   std::unique_ptr<dbcompiler::Table> dummy_output;
   reduce.execute(std::move(input_table), dummy_output, stream(), mr());
-  auto result = reduce.finalize(stream(), mr());
+  reduce.finalize(stream(), mr());
+  auto result = reduce.release_result();
 
   // read_int64_scalar reads 8 bytes; DECIMAL64 storage is int64 so we get the raw value.
   constexpr int64_t expected_raw = 1200;
@@ -417,7 +435,8 @@ TEST_F(ReduceTest, SumInt32MultiChunk)
     reduce.execute(make_int32_table(chunk, stream()), dummy_output, stream(), mr());
   }
 
-  auto result = reduce.finalize(stream(), mr());
+  reduce.finalize(stream(), mr());
+  auto result = reduce.release_result();
   EXPECT_EQ(read_int64_scalar(result->column(0), stream()), expected);
 }
 
@@ -441,7 +460,8 @@ TEST_F(ReduceTest, MultiAggregate)
 
   std::unique_ptr<dbcompiler::Table> dummy_output;
   reduce.execute(make_int32_table(input_data, stream()), dummy_output, stream(), mr());
-  auto result = reduce.finalize(stream(), mr());
+  reduce.finalize(stream(), mr());
+  auto result = reduce.release_result();
 
   int64_t const expected_sum   = std::accumulate(input_data.begin(), input_data.end(), int64_t{0});
   int32_t const expected_min   = *std::min_element(input_data.begin(), input_data.end());
@@ -469,7 +489,8 @@ TEST_F(ReduceTest, EmptyChunks)
   reduce.execute(nullptr, dummy_output, stream(), mr());
   EXPECT_EQ(dummy_output, nullptr);
 
-  auto result = reduce.finalize(stream(), mr());
+  reduce.finalize(stream(), mr());
+  auto result = reduce.release_result();
   EXPECT_EQ(read_int64_scalar(result->column(0), stream()), int64_t{0});
 }
 
@@ -504,7 +525,8 @@ TEST_F(ReduceTest, ParallelExecute)
     t.join();
   }
 
-  auto result = reduce.finalize(stream(), mr());
+  reduce.finalize(stream(), mr());
+  auto result = reduce.release_result();
   EXPECT_EQ(read_int64_scalar(result->column(0), stream()),
             static_cast<int64_t>(num_threads) * expected_per_thread);
 }
@@ -529,13 +551,13 @@ TEST_F(ReduceTest, FinalizeIsSingleUse)
   std::unique_ptr<dbcompiler::Table> dummy_output;
   reduce.execute(make_int32_table({1, 2, 3}, stream()), dummy_output, stream(), mr());
 
-  auto result = reduce.finalize(stream(), mr());
+  reduce.finalize(stream(), mr());
+  auto result = reduce.release_result();
   ASSERT_NE(result, nullptr);
   EXPECT_EQ(read_int64_scalar(result->column(0), stream()), int64_t{6});
 
   // After finalize() the operator is dead: any further execute() or finalize() must throw.
-  EXPECT_THROW(
-    { [[maybe_unused]] auto unused = reduce.finalize(stream(), mr()); }, dbcompiler::LogicError);
+  EXPECT_THROW(reduce.finalize(stream(), mr()), dbcompiler::LogicError);
   EXPECT_THROW(reduce.execute(make_int32_table({4, 5}, stream()), dummy_output, stream(), mr()),
                dbcompiler::LogicError);
 }

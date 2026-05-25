@@ -10,6 +10,8 @@
  * its affiliates is strictly prohibited.
  */
 
+#include "test_utils.hpp"
+
 #include <dbcompiler/error.hpp>
 #include <dbcompiler/operator/filter.hpp>
 #include <dbcompiler/plan/expression.hpp>
@@ -60,17 +62,9 @@ dbcompiler::NvvmSource make_ast_predicate(dbcompiler::Expression const& expr)
                                 "filter_predicate.bc"};
 }
 
-/// Builds an owning int32 Column from a host vector.
-std::unique_ptr<dbcompiler::Column> make_int32_column(std::vector<int32_t> const& host_data,
-                                                      rmm::cuda_stream_view stream)
-{
-  auto buffer = std::make_unique<rmm::device_buffer>(
-    host_data.data(), host_data.size() * sizeof(int32_t), stream);
-  stream.synchronize();
-  return std::make_unique<dbcompiler::Column>(dbcompiler::DataType{dbcompiler::DataType::INT32},
-                                              static_cast<dbcompiler::SizeType>(host_data.size()),
-                                              std::move(buffer));
-}
+using dbcompiler::test::make_int32_column;
+using dbcompiler::test::make_int32_column_nullable_no_mask;
+using dbcompiler::test::make_int32_column_with_validity;
 
 /// Prints the JIT compilation phase breakdown captured by FilterCodeContainer.
 void print_jit_timings(std::string const& label, dbcompiler::JitTimings const& t)
@@ -84,38 +78,6 @@ void print_jit_timings(std::string const& label, dbcompiler::JitTimings const& t
             << "(ltoir=" << t.ltoir_size << "B, "
             << "kernel_obj=" << t.kernel_object_size << "B, "
             << "cubin=" << t.cubin_size << "B)\n";
-}
-
-/// Builds an owning nullable int32 Column with a materialized validity mask.
-std::unique_ptr<dbcompiler::Column> make_int32_column_with_validity(
-  std::vector<int32_t> const& host_data,
-  std::vector<uint8_t> const& host_validity,
-  rmm::cuda_stream_view stream)
-{
-  auto data_buf = std::make_unique<rmm::device_buffer>(
-    host_data.data(), host_data.size() * sizeof(int32_t), stream);
-  auto validity_buf =
-    std::make_unique<rmm::device_buffer>(host_validity.data(), host_validity.size(), stream);
-  stream.synchronize();
-  return std::make_unique<dbcompiler::Column>(
-    dbcompiler::DataType{dbcompiler::DataType::INT32, /*nullable=*/true},
-    static_cast<dbcompiler::SizeType>(host_data.size()),
-    dbcompiler::Buffer{std::move(data_buf)},
-    dbcompiler::Buffer{std::move(validity_buf)});
-}
-
-/// Builds an owning int32 Column with a nullable schema but no materialized validity mask
-/// (exercises the JIT predicate's `columns[4*i+3] == nullptr` fast path).
-std::unique_ptr<dbcompiler::Column> make_int32_column_nullable_no_mask(
-  std::vector<int32_t> const& host_data, rmm::cuda_stream_view stream)
-{
-  auto data_buf = std::make_unique<rmm::device_buffer>(
-    host_data.data(), host_data.size() * sizeof(int32_t), stream);
-  stream.synchronize();
-  return std::make_unique<dbcompiler::Column>(
-    dbcompiler::DataType{dbcompiler::DataType::INT32, /*nullable=*/true},
-    static_cast<dbcompiler::SizeType>(host_data.size()),
-    dbcompiler::Buffer{std::move(data_buf)});
 }
 
 /// Builds an owning STRING column following the 8-byte per-row layout from docs/strings.md.
@@ -177,7 +139,7 @@ std::vector<dbcompiler::SizeType> get_pos_list(dbcompiler::Column const* column,
   return host_pos_list;
 }
 
-class FilterTest : public ::testing::Test {
+class FilterTest : public dbcompiler::test::TestWithRmm {
  protected:
   void SetUp() override
   {
@@ -185,9 +147,6 @@ class FilterTest : public ::testing::Test {
     // LTOIRModule (cuModuleLoadData, etc.) find a current context.
     DBCOMPILER_CUDA_TRY(cudaFree(nullptr));
   }
-
-  rmm::cuda_stream_view stream() const { return rmm::cuda_stream_default; }
-  rmm::device_async_resource_ref mr() const { return rmm::mr::get_current_device_resource_ref(); }
 };
 
 TEST_F(FilterTest, AllRowsPass)

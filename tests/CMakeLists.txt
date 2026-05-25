@@ -58,3 +58,19 @@ gtest_discover_tests(reduce_test)
 add_executable(cudf_conversion_test cudf_conversion_test.cpp)
 target_link_libraries(cudf_conversion_test PRIVATE dbcompiler GTest::gtest_main)
 gtest_discover_tests(cudf_conversion_test)
+
+add_executable(catalog_test catalog_test.cpp)
+target_link_libraries(catalog_test PRIVATE dbcompiler GTest::gtest_main)
+gtest_discover_tests(catalog_test)
+
+add_executable(table_view_test table_view_test.cpp)
+target_link_libraries(table_view_test PRIVATE dbcompiler GTest::gtest_main)
+gtest_discover_tests(table_view_test)
+
+add_executable(table_scan_test table_scan_test.cpp)
+target_link_libraries(table_scan_test PRIVATE dbcompiler GTest::gtest_main)
+gtest_discover_tests(table_scan_test)
+
+add_executable(parquet_loader_test parquet_loader_test.cpp)
+target_link_libraries(parquet_loader_test PRIVATE dbcompiler GTest::gtest_main)
+gtest_discover_tests(parquet_loader_test)

@@ -68,11 +68,14 @@ include(GoogleTest)
 # * targets ---------------------------------------------------------------------------------------
 
 add_library(dbcompiler
+  src/catalog.cpp
   src/ltoir_module.cpp
   src/operator/filter/filter.cpp
+  src/operator/table_scan/table_scan.cpp
   src/plan/expression_compiler.cpp
   src/plan/llvm_emitter.cpp
   src/operator/reduce/reduce.cpp
+  src/runtime/execute.cpp
   src/table/null_mask.cu
   src/table/buffer.cpp
   src/table/column.cpp
@@ -81,6 +84,7 @@ add_library(dbcompiler
   src/table/string_conversion.cu
   src/table/table.cpp
   src/types.cpp
+  src/utilities/parquet_loader.cpp
   src/utilities/random.cu
 )
 target_include_directories(dbcompiler PUBLIC "${CMAKE_CURRENT_LIST_DIR}/include")
@@ -103,6 +107,7 @@ target_link_libraries(dbcompiler PRIVATE ${NVJITLINK_LIB})
 add_library(dbcompiler_ltoir STATIC
   src/operator/filter/filter_kernel.cu
   src/operator/reduce/reduce_kernel.cu
+  src/operator/reduce/reduce_unfiltered_kernel.cu
 )
 target_link_libraries(dbcompiler_ltoir PUBLIC dbcompiler)
 set_target_properties(dbcompiler_ltoir PROPERTIES CUDA_SEPARABLE_COMPILATION ON)
@@ -114,12 +119,15 @@ target_compile_options(dbcompiler_ltoir PRIVATE
 # FIXME: The current path is fragile because CMakeFiles/.../*.o is a private CMake build artifact. It works internally, but it is not a great installed/exported interface.
 set(FILTER_KERNEL_LTOIR_PATH
   "${CMAKE_CURRENT_BINARY_DIR}/CMakeFiles/dbcompiler_ltoir.dir/src/operator/filter/filter_kernel.cu.o")
-set(REDUCE_KERNEL_LTOIR_PATH
+set(REDUCE_FILTERED_KERNEL_LTOIR_PATH
   "${CMAKE_CURRENT_BINARY_DIR}/CMakeFiles/dbcompiler_ltoir.dir/src/operator/reduce/reduce_kernel.cu.o")
+set(REDUCE_UNFILTERED_KERNEL_LTOIR_PATH
+  "${CMAKE_CURRENT_BINARY_DIR}/CMakeFiles/dbcompiler_ltoir.dir/src/operator/reduce/reduce_unfiltered_kernel.cu.o")
 
 target_compile_definitions(dbcompiler PRIVATE
   FILTER_KERNEL_LTOIR_PATH="${FILTER_KERNEL_LTOIR_PATH}"
-  REDUCE_KERNEL_LTOIR_PATH="${REDUCE_KERNEL_LTOIR_PATH}")
+  REDUCE_FILTERED_KERNEL_LTOIR_PATH="${REDUCE_FILTERED_KERNEL_LTOIR_PATH}"
+  REDUCE_UNFILTERED_KERNEL_LTOIR_PATH="${REDUCE_UNFILTERED_KERNEL_LTOIR_PATH}")
 add_dependencies(dbcompiler dbcompiler_ltoir)
 
 # ##################################################################################################
@@ -131,3 +139,8 @@ add_subdirectory(tests)
 # * benchmark -------------------------------------------------------------------------------------
 
 add_subdirectory(benchmark)
+
+# ##################################################################################################
+# * queries ---------------------------------------------------------------------------------------
+
+add_subdirectory(queries)

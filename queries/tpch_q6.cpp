@@ -1,0 +1,178 @@
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights
+ * reserved. SPDX-License-Identifier: LicenseRef-NvidiaProprietary
+ *
+ * NVIDIA CORPORATION, its affiliates and licensors retain all intellectual
+ * property and proprietary rights in and to this material, related
+ * documentation and any modifications thereto. Any use, reproduction,
+ * disclosure or distribution of this material and related documentation
+ * without an express license agreement from NVIDIA CORPORATION or
+ * its affiliates is strictly prohibited.
+ */
+
+/*
+-- TPC-H Query 6
+select
+        sum(l_extendedprice * l_discount) as revenue
+from
+        lineitem
+where
+        l_shipdate >= date '1994-01-01'
+        and l_shipdate < date '1994-01-01' + interval '1' year
+        and l_discount between 0.06 - 0.01 and 0.06 + 0.01
+        and l_quantity < 24
+*/
+
+#include "helper.hpp"
+#include "tpch_common.hpp"
+
+#include <dbcompiler/catalog.hpp>
+#include <dbcompiler/error.hpp>
+#include <dbcompiler/ltoir_module.hpp>
+#include <dbcompiler/operator/base.hpp>
+#include <dbcompiler/operator/reduce.hpp>
+#include <dbcompiler/operator/table_scan.hpp>
+#include <dbcompiler/runtime/execute.hpp>
+#include <dbcompiler/types.hpp>
+
+#include <rmm/cuda_stream_view.hpp>
+#include <rmm/mr/cuda_memory_resource.hpp>
+#include <rmm/mr/pool_memory_resource.hpp>
+#include <rmm/resource_ref.hpp>
+
+#include <cuda_runtime.h>
+
+#include <chrono>
+#include <cstdint>
+#include <iostream>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace {
+
+// Projected lineitem columns are positionally aligned with this ordering. Indexed via the
+// `void const* const* columns` interleaved layout: data ptr lives at slot `4 * col_idx`.
+//   col 0: l_quantity       (DECIMAL64 scale 2, stored as int64)
+//   col 1: l_extendedprice  (DECIMAL64 scale 2, stored as int64)
+//   col 2: l_discount       (DECIMAL64 scale 2, stored as int64)
+//   col 3: l_shipdate       (DATE,             stored as int32 days-since-epoch)
+//
+// Filter literals:
+//   l_shipdate >= 1994-01-01 -> days >= 8766
+//   l_shipdate <  1995-01-01 -> days <  9131
+//   l_discount in [0.05, 0.07] -> raw in [5, 7]
+//   l_quantity <  24           -> raw <  2400
+//
+// SUM(l_extendedprice * l_discount) is a DECIMAL64 with scale 4, so the aggregate state
+// is a single int64 storing the raw scale-4 sum.
+std::string const filter_src = R"(
+extern "C" __device__ bool filter_predicate(void const* const* columns, unsigned int row_idx) {
+  long long const quantity = static_cast<long long const*>(columns[0])[row_idx];
+  long long const discount = static_cast<long long const*>(columns[8])[row_idx];
+  int const shipdate       = static_cast<int const*>(columns[12])[row_idx];
+  return shipdate >= 8766 && shipdate < 9131 &&
+         discount >= 5 && discount <= 7 &&
+         quantity < 2400;
+}
+)";
+
+std::string const init_src = R"(
+extern "C" __device__ void aggregate_init(void* aggregate) {
+  *static_cast<long long*>(aggregate) = 0;
+}
+)";
+
+std::string const update_src = R"(
+extern "C" __device__ void aggregate_update(void const* const* columns,
+                                            unsigned int row_idx,
+                                            void* aggregate) {
+  long long const extendedprice = static_cast<long long const*>(columns[4])[row_idx];
+  long long const discount      = static_cast<long long const*>(columns[8])[row_idx];
+  long long const product       = extendedprice * discount;
+  atomicAdd(static_cast<unsigned long long*>(aggregate),
+            static_cast<unsigned long long>(product));
+}
+)";
+
+std::string const merge_src = R"(
+extern "C" __device__ void aggregate_merge(void* dst, void const* src) {
+  atomicAdd(static_cast<unsigned long long*>(dst),
+            *static_cast<unsigned long long const*>(src));
+}
+)";
+
+std::string const extract_src = R"(
+extern "C" __device__ void aggregate_extract(void const* state, void** output_columns) {
+  static_cast<long long*>(output_columns[0])[0] =
+      *static_cast<long long const*>(state);
+}
+)";
+
+double to_ms(std::chrono::steady_clock::duration duration)
+{ return std::chrono::duration_cast<std::chrono::microseconds>(duration).count() / 1e3; }
+
+}  // namespace
+
+int main(int argc, char** argv)
+{
+  auto const cmd_arguments = dbcompiler::queries::parse_cmd_arguments(argc, argv);
+  if (!cmd_arguments) { return 1; }
+
+  // Force the primary CUDA context to initialize before any driver-API calls for LTOIRModule.
+  DBCOMPILER_CUDA_TRY(cudaFree(nullptr));
+
+  // Initialize the memory pool.
+  rmm::cuda_stream_view stream = rmm::cuda_stream_default;
+  rmm::mr::cuda_memory_resource cuda_mr;
+  rmm::mr::pool_memory_resource<rmm::mr::cuda_memory_resource> pool_mr{
+    &cuda_mr, dbcompiler::queries::device_memory_pool_size()};
+  rmm::device_async_resource_ref mr{&pool_mr};
+
+  using dbcompiler::DataType;
+
+  // 1. Register the projected lineitem schema and load the parquet partition into the catalog
+  // via the shared TPC-H helper, which owns the canonical column-name -> DataType mapping.
+  dbcompiler::Catalog catalog;
+  dbcompiler::queries::register_and_load_tpch(
+    &catalog,
+    "lineitem",
+    {"l_quantity", "l_extendedprice", "l_discount", "l_shipdate"},
+    {dbcompiler::queries::tpch_table_path(cmd_arguments->dataset_path, "lineitem.parquet")},
+    /*soft_row_limit=*/100'000'000,
+    /*identifier_type=*/DataType::INT32,
+    stream,
+    mr);
+  stream.synchronize();
+
+  // 2. JIT compile the four aggregate fragments and the filter predicate.
+  auto const jit_start = std::chrono::steady_clock::now();
+  dbcompiler::ReduceCodeContainer code(dbcompiler::NvrtcSource{init_src, "aggregate_init.cu"},
+                                       dbcompiler::NvrtcSource{update_src, "aggregate_update.cu"},
+                                       dbcompiler::NvrtcSource{merge_src, "aggregate_merge.cu"},
+                                       dbcompiler::NvrtcSource{extract_src, "aggregate_extract.cu"},
+                                       dbcompiler::NvrtcSource{filter_src, "filter_predicate.cu"});
+  auto const jit_end = std::chrono::steady_clock::now();
+
+  // 3. Build the scan / reduce pipeline.
+  dbcompiler::TableScanOperator scan(&catalog, "lineitem", {0u, 1u, 2u, 3u});
+  dbcompiler::ReduceOperator reduce(
+    &code, sizeof(int64_t), {DataType{DataType::DECIMAL64, /*scale=*/4}}, stream, mr);
+
+  // 4. Drive the pipeline via the shared single-threaded runtime. The runtime pulls chunks from
+  // the source, threads them through any middle streaming operators (none here), feeds them to
+  // the sink, then finalizes every operator. The result is retrieved from the sink afterwards.
+  auto const exec_start                = std::chrono::steady_clock::now();
+  dbcompiler::Operator* pipeline_ops[] = {&scan, &reduce};
+  dbcompiler::execute_single_thread(pipeline_ops, stream, mr);
+  auto result = reduce.release_result();
+  stream.synchronize();
+  auto const exec_end = std::chrono::steady_clock::now();
+
+  dbcompiler::queries::write_table_to_parquet(
+    std::move(result), "tpch_q6.parquet", {"revenue"}, stream, mr);
+  std::cout << "jit_ms=" << to_ms(jit_end - jit_start)
+            << " exec_ms=" << to_ms(exec_end - exec_start) << "\n";
+
+  return 0;
+}

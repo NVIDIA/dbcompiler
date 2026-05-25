@@ -53,11 +53,11 @@ namespace dbcompiler {
  * must use device-scope atomicity here. `aggregate_extract` writes the extracted scalars into
  * row 0 of the output columns and is called single-threaded by the framework.
  *
- * The accumulate kernel additionally calls a `filter_predicate(columns, row_idx)` per row and
- * only invokes `aggregate_update` when it returns true (filter+aggregate fusion). The ctors
- * that do not accept an explicit filter source auto-inject a trivial `return true` stub so the
- * symbol resolves at link time; LTO inlines the stub and DCEs the resulting `if (true)`, so
- * the unfiltered runtime cost matches the pre-fusion implementation.
+ * Filtered constructor overloads link a filtered accumulate kernel that calls
+ * `filter_predicate(columns, row_idx)` per row and only invokes `aggregate_update` when it
+ * returns true (filter+aggregate fusion). Overloads without an explicit filter source link a
+ * filter-free accumulate kernel, so unfiltered callers do not need to provide or compile a
+ * match-all predicate.
  */
 class ReduceCodeContainer {
  public:
@@ -199,21 +199,28 @@ class ReduceOperator : public Operator {
                         rmm::device_async_resource_ref mr) override;
 
   /**
-   * @brief Runs aggregate_extract on the accumulated state and returns the one-row result.
+   * @brief Runs aggregate_extract on the accumulated state and stores the one-row result
+   * internally so it can be retrieved via `release_result()`.
    *
    * Single-use: allocates a fresh one-row owning result table, populates it via the user's
-   * aggregate_extract fragment, and returns ownership. After this call the operator is finalized
-   * and any further execute() or finalize() call throws.
+   * aggregate_extract fragment, and stores ownership inside the operator. After this call the
+   * operator is finalized and any further `execute()` or `finalize()` call throws.
    *
-   * The caller is responsible for ensuring no other execute() invocations are in flight on
+   * The caller is responsible for ensuring no other `execute()` invocations are in flight on
    * different streams when this method is called.
    *
    * @param[in] stream CUDA stream on which the extract kernel is launched
    * @param[in] mr     Device memory resource used to allocate the result table
-   * @return Owning one-row result table
    */
-  [[nodiscard]] std::unique_ptr<Table> finalize(rmm::cuda_stream_view stream,
-                                                rmm::device_async_resource_ref mr);
+  void finalize(rmm::cuda_stream_view stream, rmm::device_async_resource_ref mr) override;
+
+  /**
+   * @brief Releases the one-row result table produced by `finalize()`.
+   *
+   * One-shot: ownership of the stored result is transferred to the caller. Throws if
+   * `finalize()` has not been called yet or if `release_result()` was already called.
+   */
+  [[nodiscard]] std::unique_ptr<Table> release_result();
 
  private:
   ReduceCodeContainer const* code_;
@@ -221,6 +228,7 @@ class ReduceOperator : public Operator {
   std::vector<DataType> output_column_types_;
   rmm::device_buffer global_state_;  ///< agg_state_size_ bytes
   bool finalized_{false};            ///< Set by finalize(); blocks further execute()/finalize().
+  std::unique_ptr<Table> result_;    ///< Populated by finalize(); moved out by release_result().
 };
 
 }  // namespace dbcompiler

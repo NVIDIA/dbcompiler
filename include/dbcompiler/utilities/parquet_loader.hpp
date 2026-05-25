@@ -1,0 +1,80 @@
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights
+ * reserved. SPDX-License-Identifier: LicenseRef-NvidiaProprietary
+ *
+ * NVIDIA CORPORATION, its affiliates and licensors retain all intellectual
+ * property and proprietary rights in and to this material, related
+ * documentation and any modifications thereto. Any use, reproduction,
+ * disclosure or distribution of this material and related documentation
+ * without an express license agreement from NVIDIA CORPORATION or
+ * its affiliates is strictly prohibited.
+ */
+
+#pragma once
+
+#include <dbcompiler/catalog.hpp>
+
+#include <rmm/cuda_stream_view.hpp>
+#include <rmm/resource_ref.hpp>
+
+#include <cstddef>
+#include <string>
+#include <vector>
+
+namespace dbcompiler {
+
+/**
+ * @brief Loads one or more Parquet files into a preconfigured catalog table.
+ *
+ * The catalog must already have `table_name` registered with a schema of N columns. `column_names`
+ * is a Parquet-side projection list of the same length N: `column_names[i]` is the column to
+ * project from each Parquet file, and its read result is placed at slot `i` of the appended
+ * partition (matched positionally to `schema[i]`). The Parquet-side and catalog-side names are
+ * independent; only the count and positional order must agree.
+ *
+ * For each column whose Parquet-native cudf type differs from the catalog's declared `DataType`,
+ * the loader applies `cudf::cast` after reading. The set of allowed casts is whatever cudf itself
+ * supports (see `cudf::is_supported_cast`); unsupported casts are rejected up front with
+ * `LogicError` before any GPU work happens.
+ *
+ * Nullability is reconciled per column after casting so that the parquet file's REQUIRED/OPTIONAL
+ * annotation does not need to match the catalog's `nullable` flag exactly. If the catalog
+ * declares a column nullable but the parquet column was read as non-nullable, the appended
+ * partition's column carries the catalog's nullable `DataType` and no validity mask (a legal
+ * DBCompiler state). If the catalog declares the column non-nullable and the parquet column has a
+ * null mask but no actual nulls, the mask is stripped. If the catalog declares the column
+ * non-nullable and the parquet column has at least one actual null, `LogicError` is thrown.
+ *
+ * Partitioning is greedy and crosses file boundaries: row groups are packed in file order until
+ * the next row group would push the chunk's row count above `soft_row_limit`, then the chunk is
+ * emitted, converted to a `Table`, and appended to the catalog. A single row group whose row
+ * count already exceeds the budget is emitted alone. The very last partition may be smaller.
+ *
+ * Any partitions previously appended to `table_name` are preserved; new partitions are appended
+ * to the existing list.
+ *
+ * @param[in,out] catalog        Catalog containing the registered table; must outlive the call.
+ * @param[in]     table_name     Name of the registered catalog table.
+ * @param[in]     parquet_paths  Parquet files to load, in order.
+ * @param[in]     column_names   Parquet-side column names to project, positionally aligned with
+ *                               the catalog's registered schema.
+ * @param[in]     soft_row_limit Soft upper bound on rows per emitted partition; a single row
+ *                               group exceeding this value is emitted alone.
+ * @param[in]     stream         CUDA stream used for device operations.
+ * @param[in]     mr             Device memory resource used for allocations.
+ *
+ * @throw LogicError if `table_name` is not registered, `column_names.size()` differs from the
+ *        registered schema's column count, `parquet_paths` or `column_names` is empty, a name in
+ *        `column_names` is missing from any file, a required cast is not supported by cudf, or a
+ *        parquet column has actual nulls but the catalog declares the column non-nullable.
+ * @throw NotImplementedError if any projected column has nested children (LIST/STRUCT/etc.).
+ */
+void load_parquet_to_catalog(Catalog& catalog,
+                             std::string const& table_name,
+                             std::vector<std::string> const& parquet_paths,
+                             std::vector<std::string> const& column_names,
+                             std::size_t soft_row_limit,
+                             rmm::cuda_stream_view stream,
+                             rmm::device_async_resource_ref mr);
+
+}  // namespace dbcompiler

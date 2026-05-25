@@ -1,0 +1,89 @@
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights
+ * reserved. SPDX-License-Identifier: LicenseRef-NvidiaProprietary
+ *
+ * NVIDIA CORPORATION, its affiliates and licensors retain all intellectual
+ * property and proprietary rights in and to this material, related
+ * documentation and any modifications thereto. Any use, reproduction,
+ * disclosure or distribution of this material and related documentation
+ * without an express license agreement from NVIDIA CORPORATION or
+ * its affiliates is strictly prohibited.
+ */
+
+#include "tpch_common.hpp"
+
+#include <dbcompiler/error.hpp>
+#include <dbcompiler/utilities/parquet_loader.hpp>
+
+#include <string>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+namespace dbcompiler::queries {
+namespace {
+
+std::unordered_map<std::string, DataType> lineitem_schema(DataType::TypeId identifier_type)
+{
+  DBCOMPILER_EXPECTS(identifier_type == DataType::INT32 || identifier_type == DataType::INT64,
+                     "register_and_load_tpch: identifier_type must be INT32 or INT64");
+  return {
+    {"l_orderkey", DataType{identifier_type}},
+    {"l_partkey", DataType{identifier_type}},
+    {"l_suppkey", DataType{identifier_type}},
+    {"l_linenumber", DataType{DataType::INT32}},
+    {"l_quantity", DataType{DataType::DECIMAL64, /*scale=*/2}},
+    {"l_extendedprice", DataType{DataType::DECIMAL64, /*scale=*/2}},
+    {"l_discount", DataType{DataType::DECIMAL64, /*scale=*/2}},
+    {"l_tax", DataType{DataType::DECIMAL64, /*scale=*/2}},
+    {"l_returnflag", DataType{DataType::STRING}},
+    {"l_linestatus", DataType{DataType::STRING}},
+    {"l_shipdate", DataType{DataType::DATE}},
+    {"l_commitdate", DataType{DataType::DATE}},
+    {"l_receiptdate", DataType{DataType::DATE}},
+    {"l_shipinstruct", DataType{DataType::STRING}},
+    {"l_shipmode", DataType{DataType::STRING}},
+    {"l_comment", DataType{DataType::STRING}},
+  };
+}
+
+std::unordered_map<std::string, DataType> schema_for_table(std::string const& table_name,
+                                                           DataType::TypeId identifier_type)
+{
+  if (table_name == "lineitem") { return lineitem_schema(identifier_type); }
+  throw LogicError{"register_and_load_tpch: unsupported TPC-H table '" + table_name + "'"};
+}
+
+}  // namespace
+
+void register_and_load_tpch(Catalog* catalog,
+                            std::string const& table_name,
+                            std::vector<std::string> const& column_names,
+                            std::vector<std::string> const& parquet_paths,
+                            std::size_t soft_row_limit,
+                            DataType::TypeId identifier_type,
+                            rmm::cuda_stream_view stream,
+                            rmm::device_async_resource_ref mr)
+{
+  DBCOMPILER_EXPECTS(catalog != nullptr, "register_and_load_tpch: catalog must not be null");
+  DBCOMPILER_EXPECTS(!column_names.empty(),
+                     "register_and_load_tpch: column_names must not be empty");
+
+  std::unordered_map<std::string, DataType> const table_schema =
+    schema_for_table(table_name, identifier_type);
+
+  std::vector<CatalogColumnSchema> catalog_schema;
+  catalog_schema.reserve(column_names.size());
+  for (auto const& col_name : column_names) {
+    auto const it = table_schema.find(col_name);
+    DBCOMPILER_EXPECTS(it != table_schema.end(),
+                       "register_and_load_tpch: column name is not part of the TPC-H table");
+    catalog_schema.push_back({col_name, it->second});
+  }
+
+  catalog->register_table(table_name, std::move(catalog_schema));
+  load_parquet_to_catalog(
+    *catalog, table_name, parquet_paths, column_names, soft_row_limit, stream, mr);
+}
+
+}  // namespace dbcompiler::queries

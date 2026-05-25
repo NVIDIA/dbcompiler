@@ -37,7 +37,7 @@ namespace dbcompiler {
  * can be driven from any operator's predicate / expression entry point.
  *
  * v1 limitations:
- *  - Only INT32 columns are supported; non-INT32 ColumnRef throws NotImplementedError.
+ *  - ColumnRef data loads must be non-nullable and have INT32, INT64, DATE, or DECIMAL64 type.
  *  - IS NULL / IS NOT NULL is only supported on bare ColumnRef children.
  *
  * Stateful within a single AST walk -- one instance per emission:

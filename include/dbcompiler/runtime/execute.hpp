@@ -1,0 +1,49 @@
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights
+ * reserved. SPDX-License-Identifier: LicenseRef-NvidiaProprietary
+ *
+ * NVIDIA CORPORATION, its affiliates and licensors retain all intellectual
+ * property and proprietary rights in and to this material, related
+ * documentation and any modifications thereto. Any use, reproduction,
+ * disclosure or distribution of this material and related documentation
+ * without an express license agreement from NVIDIA CORPORATION or
+ * its affiliates is strictly prohibited.
+ */
+
+#pragma once
+
+#include <dbcompiler/operator/base.hpp>
+
+#include <rmm/cuda_stream_view.hpp>
+#include <rmm/resource_ref.hpp>
+
+#include <span>
+
+namespace dbcompiler {
+
+/**
+ * @brief Drives a linear operator pipeline to completion on a single thread.
+ *
+ * The pipeline is laid out as `[source, streaming0, streaming1, ..., sink]`. The first operator
+ * is treated as a source (called with `nullptr` input) and pulled until it reports
+ * `OperatorState::finished`. Each emitted chunk is threaded through every intermediate operator in
+ * order, then handed to the sink. Once the source is exhausted, `finalize()` is invoked on every
+ * operator.
+ *
+ * Sinks own their results and expose them through sink-specific accessors (e.g.
+ * `ReduceOperator::release_result()`). The runtime does not return any table; callers retrieve
+ * results from the sink directly after this call returns.
+ *
+ * @param[in] pipeline Operators in source-to-sink order. Must contain at least two operators and
+ *                     no null pointers.
+ * @param[in] stream   CUDA stream on which every `execute()` and `finalize()` call runs.
+ * @param[in] mr       Device memory resource passed through to every operator call.
+ *
+ * @throw LogicError if `pipeline.size() < 2` or any pointer is null.
+ * @throw NotImplementedError if a non-source operator emits multiple chunks for one input chunk.
+ */
+void execute_single_thread(std::span<Operator* const> pipeline,
+                           rmm::cuda_stream_view stream,
+                           rmm::device_async_resource_ref mr);
+
+}  // namespace dbcompiler

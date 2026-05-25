@@ -98,6 +98,26 @@ class Table {
   [[nodiscard]] std::unique_ptr<Table> view() const;
 
   /**
+   * @brief Creates a non-owning row-slice view of this table with projected columns.
+   *
+   * `start_idx` is inclusive and `end_idx` is exclusive. `projection` must be non-empty and contain
+   * valid column indices. The returned table has `end_idx - start_idx` rows and columns in
+   * projection order. Columns borrow buffers from this table, so this table must outlive the
+   * returned view.
+   *
+   * @throw LogicError for invalid ranges or projection indices.
+   * @throw NotImplementedError if any projected column has a position list; logical row
+   *        slicing of position-list-backed columns is deferred to future work.
+   *
+   * @param[in] start_idx  Inclusive row start.
+   * @param[in] end_idx    Exclusive row end.
+   * @param[in] projection Column indices to include, in output order.
+   */
+  [[nodiscard]] std::unique_ptr<Table> view(SizeType start_idx,
+                                            SizeType end_idx,
+                                            std::vector<SizeType> const& projection) const;
+
+  /**
    * @brief Releases all columns from this table.
    *
    * After this call the table is in a moved-from state.

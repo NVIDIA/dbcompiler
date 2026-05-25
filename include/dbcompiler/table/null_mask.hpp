@@ -16,8 +16,7 @@
 
 #include <rmm/cuda_stream_view.hpp>
 #include <rmm/device_buffer.hpp>
-#include <rmm/mr/device_memory_resource.hpp>
-#include <rmm/mr/per_device_resource.hpp>
+#include <rmm/resource_ref.hpp>
 
 #include <cstdint>
 #include <memory>
@@ -36,11 +35,10 @@ namespace dbcompiler {
  * @param[in] mr         Device memory resource for allocations
  * @return Device buffer containing the packed bitmask
  */
-std::unique_ptr<rmm::device_buffer> pack_validity_to_bitmask(
-  void const* d_validity,
-  SizeType num_rows,
-  rmm::cuda_stream_view stream,
-  rmm::mr::device_memory_resource* mr = rmm::mr::get_current_device_resource());
+std::unique_ptr<rmm::device_buffer> pack_validity_to_bitmask(void const* d_validity,
+                                                             SizeType num_rows,
+                                                             rmm::cuda_stream_view stream,
+                                                             rmm::device_async_resource_ref mr);
 
 /**
  * @brief Unpacks a bit-per-row bitmask into a byte-per-row validity mask on the GPU.
@@ -54,11 +52,10 @@ std::unique_ptr<rmm::device_buffer> pack_validity_to_bitmask(
  * @param[in] mr        Device memory resource for allocations
  * @return Device buffer containing the byte-per-row validity mask
  */
-std::unique_ptr<rmm::device_buffer> unpack_bitmask_to_validity(
-  void const* d_bitmask,
-  SizeType num_rows,
-  rmm::cuda_stream_view stream,
-  rmm::mr::device_memory_resource* mr = rmm::mr::get_current_device_resource());
+std::unique_ptr<rmm::device_buffer> unpack_bitmask_to_validity(void const* d_bitmask,
+                                                               SizeType num_rows,
+                                                               rmm::cuda_stream_view stream,
+                                                               rmm::device_async_resource_ref mr);
 
 /**
  * @brief Counts the number of null (zero) entries in a byte-per-row validity mask on the GPU.

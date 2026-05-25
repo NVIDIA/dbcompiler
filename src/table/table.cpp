@@ -74,4 +74,56 @@ std::unique_ptr<Table> Table::view() const
   return std::make_unique<Table>(num_rows_, std::move(view_columns));
 }
 
+std::unique_ptr<Table> Table::view(SizeType start_idx,
+                                   SizeType end_idx,
+                                   std::vector<SizeType> const& projection) const
+{
+  DBCOMPILER_EXPECTS(start_idx <= end_idx, "Table::view: start_idx must be <= end_idx");
+  DBCOMPILER_EXPECTS(end_idx <= num_rows_, "Table::view: end_idx must be <= num_rows()");
+  DBCOMPILER_EXPECTS(!projection.empty(), "Table::view: projection must be non-empty");
+
+  for (SizeType const col_idx : projection) {
+    DBCOMPILER_EXPECTS(col_idx < num_columns(), "Table::view: projection index out of range");
+  }
+
+  SizeType const slice_rows = end_idx - start_idx;
+  std::vector<std::unique_ptr<Column>> view_columns;
+  view_columns.reserve(projection.size());
+  for (SizeType const col_idx : projection) {
+    Column const* col = columns_[col_idx].get();
+    DBCOMPILER_EXPECTS(col->pos_list() == nullptr,
+                       "Table::view: projecting a position-list-backed column is not yet "
+                       "supported",
+                       NotImplementedError);
+
+    std::size_t const elem_size = fixed_element_size(col->type().type_id());
+
+    // Slice the fixed-width data buffer to the requested row range.
+    Buffer data_view;
+    if (slice_rows > 0) {
+      std::byte const* data_base = static_cast<std::byte const*>(col->data()) +
+                                   static_cast<std::size_t>(start_idx) * elem_size;
+      data_view = Buffer{data_base, static_cast<std::size_t>(slice_rows) * elem_size};
+    }
+
+    // Slice the validity mask to the same row range when one is materialized.
+    Buffer validity_view;
+    if (col->has_validity_mask() && slice_rows > 0) {
+      std::byte const* validity_base = static_cast<std::byte const*>(col->validity()) + start_idx;
+      validity_view                  = Buffer{validity_base, slice_rows};
+    }
+
+    // STRING long-form offsets are absolute into the source varlen buffer, so the slice
+    // shares the full buffer unchanged. Non-string columns carry an empty varlen.
+    Buffer varlen_view{col->varlen(), col->varlen_size()};
+
+    view_columns.push_back(std::make_unique<Column>(col->type(),
+                                                    slice_rows,
+                                                    std::move(data_view),
+                                                    std::move(validity_view),
+                                                    std::move(varlen_view)));
+  }
+  return std::make_unique<Table>(slice_rows, std::move(view_columns));
+}
+
 }  // namespace dbcompiler

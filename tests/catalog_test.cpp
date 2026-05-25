@@ -1,0 +1,188 @@
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights
+ * reserved. SPDX-License-Identifier: LicenseRef-NvidiaProprietary
+ *
+ * NVIDIA CORPORATION, its affiliates and licensors retain all intellectual
+ * property and proprietary rights in and to this material, related
+ * documentation and any modifications thereto. Any use, reproduction,
+ * disclosure or distribution of this material and related documentation
+ * without an express license agreement from NVIDIA CORPORATION or
+ * its affiliates is strictly prohibited.
+ */
+
+#include "test_utils.hpp"
+
+#include <dbcompiler/catalog.hpp>
+#include <dbcompiler/error.hpp>
+#include <dbcompiler/types.hpp>
+
+#include <rmm/device_buffer.hpp>
+
+#include <gtest/gtest.h>
+
+#include <cstdint>
+#include <memory>
+#include <utility>
+#include <vector>
+
+namespace {
+
+using dbcompiler::CatalogColumnSchema;
+using dbcompiler::Column;
+using dbcompiler::DataType;
+using dbcompiler::Table;
+using dbcompiler::test::make_int32_partition;
+using dbcompiler::test::read_int32_column;
+
+class CatalogTest : public dbcompiler::test::TestWithRmm {};
+
+TEST_F(CatalogTest, RegisterWithoutAppendHasEmptyPartitions)
+{
+  dbcompiler::Catalog catalog;
+  std::vector<CatalogColumnSchema> schema{{"a", DataType{DataType::INT32}},
+                                          {"b", DataType{DataType::INT64}}};
+  catalog.register_table("t", schema);
+
+  EXPECT_TRUE(catalog.has_table("t"));
+  EXPECT_TRUE(catalog.get_partitions("t").empty());
+
+  auto const& read_schema = catalog.get_schema("t");
+  ASSERT_EQ(read_schema.size(), 2u);
+  EXPECT_EQ(read_schema[0].name, "a");
+  EXPECT_EQ(read_schema[0].type, DataType{DataType::INT32});
+  EXPECT_EQ(read_schema[1].name, "b");
+  EXPECT_EQ(read_schema[1].type, DataType{DataType::INT64});
+}
+
+TEST_F(CatalogTest, AppendSinglePartition)
+{
+  dbcompiler::Catalog catalog;
+  catalog.register_table("t", {{"a", DataType{DataType::INT32}}});
+  catalog.append_partition("t", make_int32_partition(0, 10, stream()));
+
+  ASSERT_EQ(catalog.get_partitions("t").size(), 1u);
+  EXPECT_EQ(catalog.get_partitions("t")[0]->num_rows(), 10u);
+}
+
+TEST_F(CatalogTest, AppendMultiplePartitionsPreservesOrder)
+{
+  dbcompiler::Catalog catalog;
+  catalog.register_table("t", {{"a", DataType{DataType::INT32}}});
+  catalog.append_partition("t", make_int32_partition(0, 5, stream()));
+  catalog.append_partition("t", make_int32_partition(100, 7, stream()));
+  catalog.append_partition("t", make_int32_partition(1000, 3, stream()));
+
+  auto const& partitions = catalog.get_partitions("t");
+  ASSERT_EQ(partitions.size(), 3u);
+  EXPECT_EQ(partitions[0]->num_rows(), 5u);
+  EXPECT_EQ(partitions[1]->num_rows(), 7u);
+  EXPECT_EQ(partitions[2]->num_rows(), 3u);
+  EXPECT_EQ(read_int32_column(partitions[0]->column(0), 5, stream())[0], 0);
+  EXPECT_EQ(read_int32_column(partitions[1]->column(0), 7, stream())[0], 100);
+  EXPECT_EQ(read_int32_column(partitions[2]->column(0), 3, stream())[0], 1000);
+}
+
+TEST_F(CatalogTest, RegisterTwiceThrows)
+{
+  dbcompiler::Catalog catalog;
+  catalog.register_table("t", {{"a", DataType{DataType::INT32}}});
+  EXPECT_THROW(catalog.register_table("t", {{"b", DataType{DataType::INT64}}}),
+               dbcompiler::LogicError);
+}
+
+TEST_F(CatalogTest, RegisterEmptySchemaThrows)
+{
+  dbcompiler::Catalog catalog;
+  EXPECT_THROW(catalog.register_table("t", {}), dbcompiler::LogicError);
+}
+
+TEST_F(CatalogTest, RegisterEmptyColumnNameThrows)
+{
+  dbcompiler::Catalog catalog;
+  EXPECT_THROW(catalog.register_table("t", {{"", DataType{DataType::INT32}}}),
+               dbcompiler::LogicError);
+}
+
+TEST_F(CatalogTest, RegisterDuplicateColumnNameThrows)
+{
+  dbcompiler::Catalog catalog;
+  std::vector<CatalogColumnSchema> schema{{"a", DataType{DataType::INT32}},
+                                          {"a", DataType{DataType::INT64}}};
+  EXPECT_THROW(catalog.register_table("t", schema), dbcompiler::LogicError);
+}
+
+TEST_F(CatalogTest, AppendUnregisteredThrows)
+{
+  dbcompiler::Catalog catalog;
+  EXPECT_THROW(catalog.append_partition("missing", make_int32_partition(0, 4, stream())),
+               dbcompiler::LogicError);
+}
+
+TEST_F(CatalogTest, AppendMismatchedColumnCountThrows)
+{
+  dbcompiler::Catalog catalog;
+  catalog.register_table("t", {{"a", DataType{DataType::INT32}}, {"b", DataType{DataType::INT64}}});
+  EXPECT_THROW(catalog.append_partition("t", make_int32_partition(0, 4, stream())),
+               dbcompiler::LogicError);
+}
+
+TEST_F(CatalogTest, AppendMismatchedTypeIdThrows)
+{
+  dbcompiler::Catalog catalog;
+  catalog.register_table("t", {{"a", DataType{DataType::INT64}}});
+  EXPECT_THROW(catalog.append_partition("t", make_int32_partition(0, 4, stream())),
+               dbcompiler::LogicError);
+}
+
+TEST_F(CatalogTest, AppendMismatchedNullabilityThrows)
+{
+  dbcompiler::Catalog catalog;
+  catalog.register_table("t", {{"a", DataType{DataType::INT32, /*nullable=*/true}}});
+  EXPECT_THROW(catalog.append_partition("t", make_int32_partition(0, 4, stream())),
+               dbcompiler::LogicError);
+}
+
+TEST_F(CatalogTest, AppendMismatchedDecimalScaleThrows)
+{
+  dbcompiler::Catalog catalog;
+  catalog.register_table("t", {{"a", DataType{DataType::DECIMAL64, /*scale=*/2}}});
+
+  // Build a DECIMAL64 partition with a different scale.
+  std::vector<int64_t> data{1, 2, 3, 4};
+  auto buffer =
+    std::make_unique<rmm::device_buffer>(data.data(), data.size() * sizeof(int64_t), stream());
+  stream().synchronize();
+  auto col =
+    std::make_unique<Column>(DataType{DataType::DECIMAL64, /*scale=*/3}, 4u, std::move(buffer));
+  std::vector<std::unique_ptr<Column>> columns;
+  columns.push_back(std::move(col));
+  auto partition = std::make_unique<Table>(4u, std::move(columns));
+
+  EXPECT_THROW(catalog.append_partition("t", std::move(partition)), dbcompiler::LogicError);
+}
+
+TEST_F(CatalogTest, AppendNullPartitionThrows)
+{
+  dbcompiler::Catalog catalog;
+  catalog.register_table("t", {{"a", DataType{DataType::INT32}}});
+  EXPECT_THROW(catalog.append_partition("t", nullptr), dbcompiler::LogicError);
+}
+
+TEST_F(CatalogTest, AppendZeroRowPartitionThrows)
+{
+  dbcompiler::Catalog catalog;
+  catalog.register_table("t", {{"a", DataType{DataType::INT32}}});
+  std::vector<std::unique_ptr<Column>> columns;
+  columns.push_back(std::make_unique<Column>(DataType{DataType::INT32}, 0u, dbcompiler::Buffer{}));
+  auto empty_partition = std::make_unique<Table>(0u, std::move(columns));
+  EXPECT_THROW(catalog.append_partition("t", std::move(empty_partition)), dbcompiler::LogicError);
+}
+
+TEST_F(CatalogTest, GetSchemaOrPartitionsForMissingThrows)
+{
+  dbcompiler::Catalog catalog;
+  EXPECT_THROW((void)catalog.get_schema("missing"), dbcompiler::LogicError);
+  EXPECT_THROW((void)catalog.get_partitions("missing"), dbcompiler::LogicError);
+}
+
+}  // namespace

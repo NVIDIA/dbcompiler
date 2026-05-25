@@ -200,17 +200,16 @@ class BinaryExpression : public Expression {
   /**
    * @brief Type-checks operands and returns the operator's result type.
    *
-   * Arithmetic accepts INT32 / INT64 / DECIMAL64. INT32 and INT64 return the operand
-   * type. DECIMAL64 derives a result scale per op: ADD/SUB require matching scales and
-   * preserve them; MUL sums the operand scales (computed in int64 and checked to fit in
-   * the int32 scale slot); DIV is rejected in v1 because a raw `sdiv i64` with a
-   * (lhs_scale - rhs_scale) result type silently truncates when the quotient is not
-   * integer-aligned. Comparison additionally accepts DATE and returns BOOL; DECIMAL64
-   * comparison requires matching scales. Logical AND/OR returns BOOL and requires BOOL
-   * operands. In every category both operands must share the same `type_id` (nullable
-   * flag is not compared here). Throws LogicError on type / scale mismatch or scale
-   * overflow, and NotImplementedError when the operand type is well-formed but v1 does
-   * not yet support it (e.g. FLOAT*, STRING, DATE arithmetic, DECIMAL64 DIV).
+   * Arithmetic accepts INT32 / INT64 / DECIMAL64. INT32 and INT64 return the operand type.
+   * DECIMAL64 derives a result scale per op: ADD/SUB require matching scales and preserve them; MUL
+   * sums the operand scales (computed in int64 and checked to fit in the int32 scale slot); DIV is
+   * rejected in v1 because a raw `sdiv i64` with a (lhs_scale - rhs_scale) result type silently
+   * truncates when the quotient is not integer-aligned. Comparison additionally accepts DATE and
+   * returns BOOL; DECIMAL64 comparison requires matching scales. Logical AND/OR returns BOOL and
+   * requires BOOL operands. In every category both operands must be non-nullable and share the same
+   * `type_id`. Throws LogicError on type / scale mismatch or scale overflow, and
+   * NotImplementedError when the operand type is well-formed but v1 does not yet support it (e.g.
+   * nullable operands, FLOAT*, STRING, DATE arithmetic, DECIMAL64 DIV).
    */
   static DataType validate_and_compute_type(BinaryOperator op,
                                             Expression const& lhs,
@@ -218,6 +217,9 @@ class BinaryExpression : public Expression {
   {
     auto const lhs_id = lhs.type().type_id();
     auto const rhs_id = rhs.type().type_id();
+    DBCOMPILER_EXPECTS(!lhs.type().nullable() && !rhs.type().nullable(),
+                       "BinaryExpression currently does not support nullable operands",
+                       NotImplementedError);
     switch (op) {
       case BinaryOperator::LOGICAL_AND:
       case BinaryOperator::LOGICAL_OR:

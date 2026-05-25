@@ -22,9 +22,9 @@
 
 #include <rmm/cuda_stream_view.hpp>
 #include <rmm/device_buffer.hpp>
+#include <rmm/resource_ref.hpp>
 
 namespace dbcompiler {
-namespace {
 
 DataType cudf_type_to_dbcompiler(cudf::data_type cudf_type, bool nullable)
 {
@@ -59,9 +59,11 @@ cudf::data_type dbcompiler_type_to_cudf(DataType type)
   throw NotImplementedError("to_cudf: unsupported dbcompiler type");
 }
 
+namespace {
+
 std::unique_ptr<rmm::device_buffer> materialize_buffer(Buffer&& buffer,
                                                        rmm::cuda_stream_view stream,
-                                                       rmm::mr::device_memory_resource* mr)
+                                                       rmm::device_async_resource_ref mr)
 {
   if (buffer.owns()) { return buffer.release(); }
   if (buffer.empty()) { return nullptr; }
@@ -72,7 +74,7 @@ std::unique_ptr<rmm::device_buffer> materialize_buffer(Buffer&& buffer,
 
 ColumnContents convert_cudf_string_column(std::unique_ptr<cudf::column> column,
                                           rmm::cuda_stream_view stream,
-                                          rmm::mr::device_memory_resource* mr)
+                                          rmm::device_async_resource_ref mr)
 {
   auto const num_rows = static_cast<SizeType>(column->size());
   if (num_rows == 0) {
@@ -104,7 +106,7 @@ std::unique_ptr<cudf::column> convert_dbcompiler_string_to_cudf_column(
   std::unique_ptr<rmm::device_buffer> null_mask,
   cudf::size_type null_count,
   rmm::cuda_stream_view stream,
-  rmm::mr::device_memory_resource* mr)
+  rmm::device_async_resource_ref mr)
 {
   if (num_rows == 0) { return cudf::make_empty_column(cudf::data_type{cudf::type_id::STRING}); }
 
@@ -133,7 +135,7 @@ std::unique_ptr<cudf::column> convert_dbcompiler_string_to_cudf_column(
 
 std::unique_ptr<Table> from_cudf(std::unique_ptr<cudf::table> cudf_table,
                                  rmm::cuda_stream_view stream,
-                                 rmm::mr::device_memory_resource* mr)
+                                 rmm::device_async_resource_ref mr)
 {
   auto const& cudf_view = cudf_table->view();
   for (auto const& cudf_column : cudf_view) {
@@ -192,7 +194,7 @@ std::unique_ptr<Table> from_cudf(std::unique_ptr<cudf::table> cudf_table,
 
 std::unique_ptr<cudf::table> to_cudf(std::unique_ptr<Table> table,
                                      rmm::cuda_stream_view stream,
-                                     rmm::mr::device_memory_resource* mr)
+                                     rmm::device_async_resource_ref mr)
 {
   DBCOMPILER_EXPECTS(table != nullptr, "to_cudf: table must not be null");
   for (SizeType col_idx = 0; col_idx < table->num_columns(); ++col_idx) {

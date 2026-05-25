@@ -1,0 +1,16 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: LicenseRef-NvidiaProprietary
+#
+# NVIDIA CORPORATION, its affiliates and licensors retain all intellectual
+# property and proprietary rights in and to this material, related
+# documentation and any modifications thereto. Any use, reproduction,
+# disclosure or distribution of this material and related documentation
+# without an express license agreement from NVIDIA CORPORATION or
+# its affiliates is strictly prohibited.
+
+add_library(query_common STATIC helper.cpp tpch_common.cpp)
+target_link_libraries(query_common PUBLIC dbcompiler)
+target_include_directories(query_common PUBLIC ${CMAKE_CURRENT_LIST_DIR})
+
+add_executable(tpch_q6 tpch_q6.cpp)
+target_link_libraries(tpch_q6 PRIVATE query_common)

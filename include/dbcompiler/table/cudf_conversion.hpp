@@ -21,12 +21,34 @@
 
 #include <rmm/cuda_stream_view.hpp>
 #include <rmm/device_buffer.hpp>
-#include <rmm/mr/device_memory_resource.hpp>
-#include <rmm/mr/per_device_resource.hpp>
+#include <rmm/resource_ref.hpp>
 
 #include <memory>
 
 namespace dbcompiler {
+
+/**
+ * @brief Maps a dbcompiler `DataType` to the cudf `data_type` that `from_cudf`/`to_cudf` use as the
+ * canonical equivalent.
+ *
+ * Decimal scale is negated (cudf stores the base-10 exponent, dbcompiler stores its negation).
+ * `DATE` maps to `cudf::type_id::TIMESTAMP_DAYS`, `STRING` to `cudf::type_id::STRING`, and the
+ * remaining types map to their identically named cudf counterparts.
+ *
+ * @throw NotImplementedError if `type` is not one of the supported `DataType::TypeId` values.
+ */
+[[nodiscard]] cudf::data_type dbcompiler_type_to_cudf(DataType type);
+
+/**
+ * @brief Maps a cudf `data_type` to the dbcompiler `DataType` that `from_cudf` would assign to a
+ * column with that cudf type and nullability.
+ *
+ * Inverse of `dbcompiler_type_to_cudf` (including the decimal scale negation). The `nullable`
+ * flag is carried through unchanged.
+ *
+ * @throw NotImplementedError if `cudf_type` is not one of the supported cudf type ids.
+ */
+[[nodiscard]] DataType cudf_type_to_dbcompiler(cudf::data_type cudf_type, bool nullable);
 
 /**
  * @brief Converts a cudf STRING column into a dbcompiler ColumnContents.
@@ -40,10 +62,9 @@ namespace dbcompiler {
  * @param[in] mr     Device memory resource for allocations
  * @return ColumnContents with data (StringView words) and varlen (long string payload)
  */
-ColumnContents convert_cudf_string_column(
-  std::unique_ptr<cudf::column> column,
-  rmm::cuda_stream_view stream        = rmm::cuda_stream_view{},
-  rmm::mr::device_memory_resource* mr = rmm::mr::get_current_device_resource());
+ColumnContents convert_cudf_string_column(std::unique_ptr<cudf::column> column,
+                                          rmm::cuda_stream_view stream,
+                                          rmm::device_async_resource_ref mr);
 
 /**
  * @brief Converts a dbcompiler string column back to a cudf STRING column.
@@ -65,10 +86,10 @@ std::unique_ptr<cudf::column> convert_dbcompiler_string_to_cudf_column(
   SizeType num_rows,
   std::unique_ptr<rmm::device_buffer> data,
   std::unique_ptr<rmm::device_buffer> varlen,
-  std::unique_ptr<rmm::device_buffer> null_mask = nullptr,
-  cudf::size_type null_count                    = 0,
-  rmm::cuda_stream_view stream                  = rmm::cuda_stream_view{},
-  rmm::mr::device_memory_resource* mr           = rmm::mr::get_current_device_resource());
+  std::unique_ptr<rmm::device_buffer> null_mask,
+  cudf::size_type null_count,
+  rmm::cuda_stream_view stream,
+  rmm::device_async_resource_ref mr);
 
 /**
  * @brief Converts a cudf table into a dbcompiler Table.
@@ -96,10 +117,9 @@ std::unique_ptr<cudf::column> convert_dbcompiler_string_to_cudf_column(
  * @param[in] mr         Device memory resource for allocations
  * @return A new dbcompiler Table
  */
-std::unique_ptr<Table> from_cudf(
-  std::unique_ptr<cudf::table> cudf_table,
-  rmm::cuda_stream_view stream        = rmm::cuda_stream_view{},
-  rmm::mr::device_memory_resource* mr = rmm::mr::get_current_device_resource());
+std::unique_ptr<Table> from_cudf(std::unique_ptr<cudf::table> cudf_table,
+                                 rmm::cuda_stream_view stream,
+                                 rmm::device_async_resource_ref mr);
 
 /**
  * @brief Converts a dbcompiler Table back to a cudf table.
@@ -120,9 +140,8 @@ std::unique_ptr<Table> from_cudf(
  * @param[in] mr     Device memory resource for allocations
  * @return A new cudf table
  */
-std::unique_ptr<cudf::table> to_cudf(
-  std::unique_ptr<Table> table,
-  rmm::cuda_stream_view stream        = rmm::cuda_stream_view{},
-  rmm::mr::device_memory_resource* mr = rmm::mr::get_current_device_resource());
+std::unique_ptr<cudf::table> to_cudf(std::unique_ptr<Table> table,
+                                     rmm::cuda_stream_view stream,
+                                     rmm::device_async_resource_ref mr);
 
 }  // namespace dbcompiler

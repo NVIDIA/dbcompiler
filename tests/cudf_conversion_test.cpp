@@ -141,6 +141,8 @@ std::unique_ptr<cudf::column> make_cudf_column(cudf::data_type cudf_type,
 class CudfConversionTest : public ::testing::Test {
  protected:
   rmm::cuda_stream_view stream{rmm::cuda_stream_default};
+
+  auto mr() const { return rmm::mr::get_current_device_resource_ref(); }
 };
 
 TEST_F(CudfConversionTest, ColumnAllowsEmptyDataForZeroRows)
@@ -168,7 +170,7 @@ TEST_F(CudfConversionTest, ToCudfInt32WithNulls)
   columns.push_back(make_nullable_column(DataType{DataType::INT32, true}, data, validity, stream));
   auto table = std::make_unique<dbcompiler::Table>(num_rows, std::move(columns));
 
-  auto cudf_table       = dbcompiler::to_cudf(std::move(table));
+  auto cudf_table       = dbcompiler::to_cudf(std::move(table), stream, mr());
   auto const& cudf_view = cudf_table->view();
 
   ASSERT_EQ(cudf_view.num_columns(), 1);
@@ -199,7 +201,7 @@ TEST_F(CudfConversionTest, ToCudfBoolWithNulls)
   columns.push_back(make_nullable_column(DataType{DataType::BOOL, true}, data, validity, stream));
   auto table = std::make_unique<dbcompiler::Table>(num_rows, std::move(columns));
 
-  auto cudf_table       = dbcompiler::to_cudf(std::move(table));
+  auto cudf_table       = dbcompiler::to_cudf(std::move(table), stream, mr());
   auto const& cudf_view = cudf_table->view();
 
   ASSERT_EQ(cudf_view.num_columns(), 1);
@@ -229,7 +231,7 @@ TEST_F(CudfConversionTest, ToCudfNonNullableColumn)
   columns.push_back(std::move(col));
   auto table = std::make_unique<dbcompiler::Table>(num_rows, std::move(columns));
 
-  auto cudf_table     = dbcompiler::to_cudf(std::move(table));
+  auto cudf_table     = dbcompiler::to_cudf(std::move(table), stream, mr());
   auto const col_view = cudf_table->view().column(0);
   EXPECT_EQ(col_view.null_count(), 0);
   EXPECT_EQ(col_view.type().id(), cudf::type_id::INT32);
@@ -246,7 +248,7 @@ TEST_F(CudfConversionTest, ToCudfCopiesNonOwningFixedWidthBuffers)
   auto table      = std::make_unique<dbcompiler::Table>(num_rows, std::move(columns));
   auto table_view = table->view();
 
-  auto cudf_table     = dbcompiler::to_cudf(std::move(table_view));
+  auto cudf_table     = dbcompiler::to_cudf(std::move(table_view), stream, mr());
   auto const col_view = cudf_table->view().column(0);
   EXPECT_EQ(col_view.null_count(), 1);
 
@@ -265,7 +267,7 @@ TEST_F(CudfConversionTest, ToCudfAcceptsEmptyFixedWidthDataBuffer)
     std::make_unique<dbcompiler::Column>(DataType{DataType::INT32}, 0, dbcompiler::Buffer{}));
   auto table = std::make_unique<dbcompiler::Table>(0, std::move(columns));
 
-  auto cudf_table = dbcompiler::to_cudf(std::move(table));
+  auto cudf_table = dbcompiler::to_cudf(std::move(table), stream, mr());
   ASSERT_EQ(cudf_table->num_columns(), 1);
   EXPECT_EQ(cudf_table->view().num_rows(), 0);
   EXPECT_EQ(cudf_table->view().column(0).type().id(), cudf::type_id::INT32);
@@ -283,7 +285,7 @@ TEST_F(CudfConversionTest, ToCudfAllNull)
   columns.push_back(make_nullable_column(DataType{DataType::INT32, true}, data, validity, stream));
   auto table = std::make_unique<dbcompiler::Table>(num_rows, std::move(columns));
 
-  auto cudf_table     = dbcompiler::to_cudf(std::move(table));
+  auto cudf_table     = dbcompiler::to_cudf(std::move(table), stream, mr());
   auto const col_view = cudf_table->view().column(0);
   EXPECT_EQ(col_view.null_count(), 3);
 }
@@ -297,7 +299,7 @@ TEST_F(CudfConversionTest, FromCudfInt32WithNulls)
   cudf_cols.push_back(std::move(cudf_col));
   auto cudf_table = std::make_unique<cudf::table>(std::move(cudf_cols));
 
-  auto dbc_table = dbcompiler::from_cudf(std::move(cudf_table));
+  auto dbc_table = dbcompiler::from_cudf(std::move(cudf_table), stream, mr());
 
   ASSERT_EQ(dbc_table->num_rows(), 3u);
   ASSERT_EQ(dbc_table->num_columns(), 1u);
@@ -328,7 +330,7 @@ TEST_F(CudfConversionTest, FromCudfEnforcesSentinelInvariant)
   cudf_cols.push_back(std::move(cudf_col));
   auto cudf_table = std::make_unique<cudf::table>(std::move(cudf_cols));
 
-  auto dbc_table  = dbcompiler::from_cudf(std::move(cudf_table));
+  auto dbc_table  = dbcompiler::from_cudf(std::move(cudf_table), stream, mr());
   auto const* col = dbc_table->column(0);
 
   auto host_data     = read_column<int32_t>(col, 3, stream);
@@ -351,7 +353,7 @@ TEST_F(CudfConversionTest, FromCudfBoolWithNullsEnforcesSentinel)
   cudf_cols.push_back(std::move(cudf_col));
   auto cudf_table = std::make_unique<cudf::table>(std::move(cudf_cols));
 
-  auto dbc_table  = dbcompiler::from_cudf(std::move(cudf_table));
+  auto dbc_table  = dbcompiler::from_cudf(std::move(cudf_table), stream, mr());
   auto const* col = dbc_table->column(0);
 
   ASSERT_EQ(dbc_table->num_rows(), 4u);
@@ -382,7 +384,7 @@ TEST_F(CudfConversionTest, FromCudfNoNulls)
   cudf_cols.push_back(std::move(cudf_col));
   auto cudf_table = std::make_unique<cudf::table>(std::move(cudf_cols));
 
-  auto dbc_table  = dbcompiler::from_cudf(std::move(cudf_table));
+  auto dbc_table  = dbcompiler::from_cudf(std::move(cudf_table), stream, mr());
   auto const* col = dbc_table->column(0);
 
   EXPECT_FALSE(col->has_validity_mask());
@@ -402,12 +404,12 @@ TEST_F(CudfConversionTest, RoundTripEmptyInt32)
   cudf_cols.push_back(std::move(cudf_col));
   auto cudf_table = std::make_unique<cudf::table>(std::move(cudf_cols));
 
-  auto dbc_table = dbcompiler::from_cudf(std::move(cudf_table));
+  auto dbc_table = dbcompiler::from_cudf(std::move(cudf_table), stream, mr());
   ASSERT_EQ(dbc_table->num_rows(), 0u);
   ASSERT_EQ(dbc_table->num_columns(), 1u);
   EXPECT_EQ(dbc_table->column(0)->data_size(), 0u);
 
-  auto cudf_again = dbcompiler::to_cudf(std::move(dbc_table));
+  auto cudf_again = dbcompiler::to_cudf(std::move(dbc_table), stream, mr());
   ASSERT_EQ(cudf_again->num_columns(), 1);
   EXPECT_EQ(cudf_again->view().num_rows(), 0);
   EXPECT_EQ(cudf_again->view().column(0).type().id(), cudf::type_id::INT32);
@@ -457,10 +459,10 @@ TEST_F(CudfConversionTest, RoundTripBool)
   columns.push_back(make_nullable_column(DataType{DataType::BOOL, true}, data, validity, stream));
   auto table = std::make_unique<dbcompiler::Table>(num_rows, std::move(columns));
 
-  auto cudf_table = dbcompiler::to_cudf(std::move(table));
+  auto cudf_table = dbcompiler::to_cudf(std::move(table), stream, mr());
   EXPECT_EQ(cudf_table->view().column(0).type().id(), cudf::type_id::BOOL8);
 
-  auto round_tripped = dbcompiler::from_cudf(std::move(cudf_table));
+  auto round_tripped = dbcompiler::from_cudf(std::move(cudf_table), stream, mr());
   auto const* col    = round_tripped->column(0);
   EXPECT_EQ(col->type().type_id(), DataType::BOOL);
 
@@ -491,8 +493,8 @@ TEST_F(CudfConversionTest, RoundTripFloat64)
     make_nullable_column(DataType{DataType::FLOAT64, true}, data, validity, stream));
   auto table = std::make_unique<dbcompiler::Table>(num_rows, std::move(columns));
 
-  auto cudf_table    = dbcompiler::to_cudf(std::move(table));
-  auto round_tripped = dbcompiler::from_cudf(std::move(cudf_table));
+  auto cudf_table    = dbcompiler::to_cudf(std::move(table), stream, mr());
+  auto round_tripped = dbcompiler::from_cudf(std::move(cudf_table), stream, mr());
 
   auto const* col    = round_tripped->column(0);
   auto host_data     = read_column<double>(col, num_rows, stream);
@@ -516,12 +518,12 @@ TEST_F(CudfConversionTest, RoundTripDate)
   columns.push_back(make_nullable_column(DataType{DataType::DATE, true}, data, validity, stream));
   auto table = std::make_unique<dbcompiler::Table>(num_rows, std::move(columns));
 
-  auto cudf_table       = dbcompiler::to_cudf(std::move(table));
+  auto cudf_table       = dbcompiler::to_cudf(std::move(table), stream, mr());
   auto const& cudf_view = cudf_table->view();
   EXPECT_EQ(cudf_view.column(0).type().id(), cudf::type_id::TIMESTAMP_DAYS);
   EXPECT_EQ(cudf_view.column(0).null_count(), 1);
 
-  auto round_tripped = dbcompiler::from_cudf(std::move(cudf_table));
+  auto round_tripped = dbcompiler::from_cudf(std::move(cudf_table), stream, mr());
   auto const* col    = round_tripped->column(0);
   EXPECT_EQ(col->type().type_id(), DataType::DATE);
 
@@ -546,10 +548,10 @@ TEST_F(CudfConversionTest, RoundTripDecimal64)
     make_nullable_column(DataType{DataType::DECIMAL64, 2, true}, data, validity, stream));
   auto table = std::make_unique<dbcompiler::Table>(num_rows, std::move(columns));
 
-  auto cudf_table = dbcompiler::to_cudf(std::move(table));
+  auto cudf_table = dbcompiler::to_cudf(std::move(table), stream, mr());
   EXPECT_EQ(cudf_table->view().column(0).type().scale(), -2);
 
-  auto round_tripped = dbcompiler::from_cudf(std::move(cudf_table));
+  auto round_tripped = dbcompiler::from_cudf(std::move(cudf_table), stream, mr());
   auto const* col    = round_tripped->column(0);
   EXPECT_EQ(col->type().type_id(), DataType::DECIMAL64);
   EXPECT_EQ(col->type().scale(), 2);
@@ -577,8 +579,8 @@ TEST_F(CudfConversionTest, LargeColumnRoundTrip)
   columns.push_back(make_nullable_column(DataType{DataType::INT32, true}, data, validity, stream));
   auto table = std::make_unique<dbcompiler::Table>(num_rows, std::move(columns));
 
-  auto cudf_table    = dbcompiler::to_cudf(std::move(table));
-  auto round_tripped = dbcompiler::from_cudf(std::move(cudf_table));
+  auto cudf_table    = dbcompiler::to_cudf(std::move(table), stream, mr());
+  auto round_tripped = dbcompiler::from_cudf(std::move(cudf_table), stream, mr());
 
   auto const* col    = round_tripped->column(0);
   auto host_data     = read_column<int32_t>(col, num_rows, stream);
@@ -652,14 +654,14 @@ TEST_F(CudfConversionTest, RoundTripStringsNoNulls)
   cudf_cols.push_back(make_cudf_strings_column(strings));
   auto cudf_table = std::make_unique<cudf::table>(std::move(cudf_cols));
 
-  auto dbc_table = dbcompiler::from_cudf(std::move(cudf_table));
+  auto dbc_table = dbcompiler::from_cudf(std::move(cudf_table), stream, mr());
   ASSERT_EQ(dbc_table->num_rows(), num_rows);
   ASSERT_EQ(dbc_table->num_columns(), 1u);
   EXPECT_EQ(dbc_table->column(0)->type().type_id(), DataType::STRING);
   EXPECT_FALSE(dbc_table->column(0)->type().nullable());
 
   // dbcompiler -> cudf round trip.
-  auto cudf_again = dbcompiler::to_cudf(std::move(dbc_table));
+  auto cudf_again = dbcompiler::to_cudf(std::move(dbc_table), stream, mr());
   ASSERT_EQ(cudf_again->num_columns(), 1);
   auto const& cudf_view = cudf_again->view();
   EXPECT_EQ(cudf_view.column(0).type().id(), cudf::type_id::STRING);
@@ -690,13 +692,13 @@ TEST_F(CudfConversionTest, RoundTripEmptyStrings)
   cudf_cols.push_back(make_cudf_strings_column(strings));
   auto cudf_table = std::make_unique<cudf::table>(std::move(cudf_cols));
 
-  auto dbc_table = dbcompiler::from_cudf(std::move(cudf_table));
+  auto dbc_table = dbcompiler::from_cudf(std::move(cudf_table), stream, mr());
   ASSERT_EQ(dbc_table->num_rows(), 0u);
   ASSERT_EQ(dbc_table->num_columns(), 1u);
   EXPECT_EQ(dbc_table->column(0)->type().type_id(), DataType::STRING);
   EXPECT_EQ(dbc_table->column(0)->data_size(), 0u);
 
-  auto cudf_again = dbcompiler::to_cudf(std::move(dbc_table));
+  auto cudf_again = dbcompiler::to_cudf(std::move(dbc_table), stream, mr());
   ASSERT_EQ(cudf_again->num_columns(), 1);
   EXPECT_EQ(cudf_again->view().num_rows(), 0);
   EXPECT_EQ(cudf_again->view().column(0).type().id(), cudf::type_id::STRING);
@@ -712,7 +714,7 @@ TEST_F(CudfConversionTest, RoundTripStringsWithNulls)
   cudf_cols.push_back(make_cudf_strings_column(strings, &valid));
   auto cudf_table = std::make_unique<cudf::table>(std::move(cudf_cols));
 
-  auto dbc_table  = dbcompiler::from_cudf(std::move(cudf_table));
+  auto dbc_table  = dbcompiler::from_cudf(std::move(cudf_table), stream, mr());
   auto const* col = dbc_table->column(0);
   EXPECT_TRUE(col->has_validity_mask());
   EXPECT_TRUE(col->type().nullable());
@@ -729,7 +731,7 @@ TEST_F(CudfConversionTest, RoundTripStringsWithNulls)
   EXPECT_EQ(host_views[1], 0u);
   EXPECT_EQ(host_views[3], 0u);
 
-  auto cudf_again = dbcompiler::to_cudf(std::move(dbc_table));
+  auto cudf_again = dbcompiler::to_cudf(std::move(dbc_table), stream, mr());
   EXPECT_EQ(cudf_again->view().column(0).null_count(), 2);
 }
 
@@ -742,10 +744,10 @@ TEST_F(CudfConversionTest, ToCudfCopiesNonOwningStringBuffers)
   std::vector<std::unique_ptr<cudf::column>> cudf_cols;
   cudf_cols.push_back(make_cudf_strings_column(strings, &valid));
   auto cudf_table = std::make_unique<cudf::table>(std::move(cudf_cols));
-  auto dbc_table  = dbcompiler::from_cudf(std::move(cudf_table));
+  auto dbc_table  = dbcompiler::from_cudf(std::move(cudf_table), stream, mr());
   auto table_view = dbc_table->view();
 
-  auto cudf_again       = dbcompiler::to_cudf(std::move(table_view));
+  auto cudf_again       = dbcompiler::to_cudf(std::move(table_view), stream, mr());
   auto const& cudf_view = cudf_again->view();
   auto const col_view   = cudf_view.column(0);
   EXPECT_EQ(col_view.null_count(), 1);
@@ -884,5 +886,6 @@ TEST_F(CudfConversionTest, ToCudfRejectsPositionList)
                                                    std::move(columns));
   (void)num_rows;
 
-  EXPECT_THROW(dbcompiler::to_cudf(std::move(table)), dbcompiler::NotImplementedError);
+  EXPECT_THROW(dbcompiler::to_cudf(std::move(table), stream, mr()),
+               dbcompiler::NotImplementedError);
 }

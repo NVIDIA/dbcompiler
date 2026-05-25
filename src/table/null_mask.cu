@@ -69,7 +69,7 @@ __global__ void fill_sentinel_kernel(T* __restrict__ data,
 std::unique_ptr<rmm::device_buffer> pack_validity_to_bitmask(void const* d_validity,
                                                              SizeType num_rows,
                                                              rmm::cuda_stream_view stream,
-                                                             rmm::mr::device_memory_resource* mr)
+                                                             rmm::device_async_resource_ref mr)
 {
   auto const num_words    = divide_round_up(num_rows, word_width);
   auto const bitmask_size = static_cast<std::size_t>(num_words) * sizeof(uint32_t);
@@ -88,7 +88,7 @@ std::unique_ptr<rmm::device_buffer> pack_validity_to_bitmask(void const* d_valid
 std::unique_ptr<rmm::device_buffer> unpack_bitmask_to_validity(void const* d_bitmask,
                                                                SizeType num_rows,
                                                                rmm::cuda_stream_view stream,
-                                                               rmm::mr::device_memory_resource* mr)
+                                                               rmm::device_async_resource_ref mr)
 {
   auto d_validity =
     std::make_unique<rmm::device_buffer>(static_cast<std::size_t>(num_rows), stream, mr);

@@ -1,0 +1,248 @@
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights
+ * reserved. SPDX-License-Identifier: LicenseRef-NvidiaProprietary
+ *
+ * NVIDIA CORPORATION, its affiliates and licensors retain all intellectual
+ * property and proprietary rights in and to this material, related
+ * documentation and any modifications thereto. Any use, reproduction,
+ * disclosure or distribution of this material and related documentation
+ * without an express license agreement from NVIDIA CORPORATION or
+ * its affiliates is strictly prohibited.
+ */
+
+#include <dbcompiler/error.hpp>
+#include <dbcompiler/table/column.hpp>
+#include <dbcompiler/table/cudf_conversion.hpp>
+#include <dbcompiler/table/table.hpp>
+#include <dbcompiler/utilities/parquet_loader.hpp>
+
+#include <cudf/column/column.hpp>
+#include <cudf/io/parquet.hpp>
+#include <cudf/io/parquet_metadata.hpp>
+#include <cudf/io/types.hpp>
+#include <cudf/table/table.hpp>
+#include <cudf/types.hpp>
+#include <cudf/unary.hpp>
+
+#include <rmm/device_buffer.hpp>
+
+#include <cstddef>
+#include <memory>
+#include <string>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+namespace dbcompiler {
+namespace {
+
+struct RowGroupRef {
+  std::size_t file_idx;
+  cudf::size_type row_group_idx;
+};
+
+struct ChunkDescriptor {
+  std::vector<RowGroupRef> row_groups;
+  std::size_t num_rows = 0;
+};
+
+// Reads parquet metadata before loading data to validate that projected columns exist and can be
+// cast to the catalog schema. Returns row counts for each file's row groups so the load can build
+// balanced chunk descriptors without rereading data pages.
+std::vector<std::vector<std::size_t>> run_metadata_pre_pass(
+  std::vector<std::string> const& parquet_paths,
+  std::vector<std::string> const& column_names,
+  std::vector<CatalogColumnSchema> const& schema)
+{
+  std::vector<std::vector<std::size_t>> row_group_row_counts(parquet_paths.size());
+  std::vector<cudf::data_type> parquet_column_types;
+  parquet_column_types.reserve(column_names.size());
+  for (std::size_t file_idx = 0; file_idx < parquet_paths.size(); ++file_idx) {
+    auto const& path        = parquet_paths[file_idx];
+    auto const metadata     = cudf::io::read_parquet_metadata(cudf::io::source_info{path});
+    auto const& schema_root = metadata.schema().root();
+
+    std::unordered_map<std::string, cudf::io::parquet_column_schema const*> column_lookup;
+    column_lookup.reserve(schema_root.num_children());
+    for (auto const& child : schema_root.children()) {
+      column_lookup.emplace(std::string{child.name()}, &child);
+    }
+
+    for (std::size_t col_idx = 0; col_idx < column_names.size(); ++col_idx) {
+      auto const it = column_lookup.find(column_names[col_idx]);
+      DBCOMPILER_EXPECTS(it != column_lookup.end(),
+                         "load_parquet_to_catalog: projected column not found in parquet file");
+      auto const* col_schema = it->second;
+      if (col_schema->num_children() != 0) {
+        throw NotImplementedError{
+          "load_parquet_to_catalog: nested columns in projection are not supported"};
+      }
+      auto const parquet_type = col_schema->cudf_type();
+      auto const target_type  = dbcompiler_type_to_cudf(schema[col_idx].type);
+      if (file_idx == 0) {
+        parquet_column_types.push_back(parquet_type);
+      } else {
+        DBCOMPILER_EXPECTS(
+          parquet_type == parquet_column_types[col_idx],
+          "load_parquet_to_catalog: projected column parquet type differs across files");
+      }
+      DBCOMPILER_EXPECTS(
+        parquet_type == target_type || cudf::is_supported_cast(parquet_type, target_type),
+        "load_parquet_to_catalog: required cast from parquet column type to catalog target type "
+        "is not supported by cudf");
+    }
+
+    auto const& row_group_meta = metadata.rowgroup_metadata();
+    row_group_row_counts[file_idx].reserve(row_group_meta.size());
+    for (auto const& row_group : row_group_meta) {
+      row_group_row_counts[file_idx].push_back(static_cast<std::size_t>(row_group.at("num_rows")));
+    }
+  }
+  return row_group_row_counts;
+}
+
+// Groups contiguous parquet row groups into load chunks that stay under the soft row limit when
+// possible. A single row group larger than the limit remains its own chunk so row groups are never
+// split.
+std::vector<ChunkDescriptor> build_chunk_descriptors(
+  std::vector<std::vector<std::size_t>> const& row_group_row_counts, std::size_t soft_row_limit)
+{
+  std::vector<ChunkDescriptor> chunks;
+  ChunkDescriptor current;
+  for (std::size_t file_idx = 0; file_idx < row_group_row_counts.size(); ++file_idx) {
+    for (std::size_t row_group_idx = 0; row_group_idx < row_group_row_counts[file_idx].size();
+         ++row_group_idx) {
+      auto const next_rows = row_group_row_counts[file_idx][row_group_idx];
+      if (!current.row_groups.empty() && current.num_rows + next_rows > soft_row_limit) {
+        chunks.push_back(std::move(current));
+        current = {};
+      }
+      current.row_groups.push_back(
+        RowGroupRef{file_idx, static_cast<cudf::size_type>(row_group_idx)});
+      current.num_rows += next_rows;
+    }
+  }
+  if (!current.row_groups.empty()) { chunks.push_back(std::move(current)); }
+  return chunks;
+}
+
+std::unique_ptr<cudf::table> read_chunk(ChunkDescriptor const& chunk,
+                                        std::vector<std::string> const& parquet_paths,
+                                        std::vector<std::string> const& column_names,
+                                        rmm::cuda_stream_view stream,
+                                        rmm::device_async_resource_ref mr)
+{
+  std::vector<std::string> chunk_paths;
+  std::vector<std::vector<cudf::size_type>> chunk_row_groups;
+  std::size_t prev_file = static_cast<std::size_t>(-1);
+  for (auto const& row_group_ref : chunk.row_groups) {
+    if (row_group_ref.file_idx != prev_file) {
+      chunk_paths.push_back(parquet_paths[row_group_ref.file_idx]);
+      chunk_row_groups.emplace_back();
+      prev_file = row_group_ref.file_idx;
+    }
+    chunk_row_groups.back().push_back(row_group_ref.row_group_idx);
+  }
+
+  auto options =
+    cudf::io::parquet_reader_options::builder(cudf::io::source_info{std::move(chunk_paths)})
+      .column_names(column_names)
+      .row_groups(std::move(chunk_row_groups))
+      .build();
+  auto result = cudf::io::read_parquet(options, stream, mr);
+  return std::move(result.tbl);
+}
+
+// Cast each column's cudf type to the catalog's target cudf type. For columns whose null mask
+// presence conflicts with the catalog's non-nullable declaration, either strip the mask (if there
+// are no actual nulls) or throw. The "catalog nullable but cudf column non-nullable" direction is
+// not handled here because attaching an all-valid mask to cudf would force an unnecessary
+// allocation; that case is reconciled later by bumping the DBCompiler column's `DataType.nullable`
+// flag after `from_cudf`, where a nullable type without a validity mask is a legal state.
+std::unique_ptr<cudf::table> cast_and_strip_columns(std::unique_ptr<cudf::table> cudf_table,
+                                                    std::vector<CatalogColumnSchema> const& schema,
+                                                    rmm::cuda_stream_view stream,
+                                                    rmm::device_async_resource_ref mr)
+{
+  auto columns = cudf_table->release();
+  for (std::size_t col_idx = 0; col_idx < columns.size(); ++col_idx) {
+    auto const target_type = dbcompiler_type_to_cudf(schema[col_idx].type);
+    if (columns[col_idx]->type() != target_type) {
+      columns[col_idx] = cudf::cast(columns[col_idx]->view(), target_type, stream, mr);
+    }
+    if (!schema[col_idx].type.nullable() && columns[col_idx]->nullable()) {
+      DBCOMPILER_EXPECTS(!columns[col_idx]->has_nulls(),
+                         "load_parquet_to_catalog: parquet column has null values but the catalog "
+                         "column is declared non-nullable");
+      // After setting the null mask to empty, `nullable()` returns false.
+      columns[col_idx]->set_null_mask(rmm::device_buffer{}, 0);
+    }
+  }
+  return std::make_unique<cudf::table>(std::move(columns));
+}
+
+// After `from_cudf`, align each column's `DataType.nullable` with the catalog. The only mismatch
+// possible at this point is `catalog.nullable() == true` while `column.type().nullable() == false`
+// (cudf had no null mask, so `from_cudf` produced a non-nullable type). Reconstruct the column
+// with the catalog's `DataType` so `Catalog::append_partition`'s exact-type equality check
+// accepts the partition; the validity buffer stays empty, which is a legal state for a nullable
+// dbcompiler column.
+std::unique_ptr<Table> bump_nullability_to_match_catalog(
+  std::unique_ptr<Table> partition, std::vector<CatalogColumnSchema> const& schema)
+{
+  auto const num_rows = partition->num_rows();
+  auto columns        = partition->release();
+  for (std::size_t col_idx = 0; col_idx < columns.size(); ++col_idx) {
+    if (columns[col_idx]->type() != schema[col_idx].type) {
+      auto const column_type = columns[col_idx]->type();
+      DBCOMPILER_EXPECTS(
+        column_type.type_id() == schema[col_idx].type.type_id() &&
+          column_type.scale() == schema[col_idx].type.scale() && !column_type.nullable() &&
+          schema[col_idx].type.nullable(),
+        "load_parquet_to_catalog: partition column type mismatch after cudf conversion");
+      auto contents    = columns[col_idx]->release();
+      contents.type    = schema[col_idx].type;
+      columns[col_idx] = std::make_unique<Column>(std::move(contents));
+    }
+  }
+  return std::make_unique<Table>(num_rows, std::move(columns));
+}
+
+}  // namespace
+
+void load_parquet_to_catalog(Catalog& catalog,
+                             std::string const& table_name,
+                             std::vector<std::string> const& parquet_paths,
+                             std::vector<std::string> const& column_names,
+                             std::size_t soft_row_limit,
+                             rmm::cuda_stream_view stream,
+                             rmm::device_async_resource_ref mr)
+{
+  DBCOMPILER_EXPECTS(catalog.has_table(table_name),
+                     "load_parquet_to_catalog: table_name is not registered");
+  DBCOMPILER_EXPECTS(!parquet_paths.empty(),
+                     "load_parquet_to_catalog: parquet_paths must not be empty");
+  DBCOMPILER_EXPECTS(!column_names.empty(),
+                     "load_parquet_to_catalog: column_names must not be empty");
+  DBCOMPILER_EXPECTS(soft_row_limit > 0,
+                     "load_parquet_to_catalog: soft_row_limit must be positive");
+
+  auto const& schema = catalog.get_schema(table_name);
+  DBCOMPILER_EXPECTS(column_names.size() == schema.size(),
+                     "load_parquet_to_catalog: column_names size does not match the registered "
+                     "schema's column count");
+
+  auto const row_group_row_counts = run_metadata_pre_pass(parquet_paths, column_names, schema);
+  auto const chunks               = build_chunk_descriptors(row_group_row_counts, soft_row_limit);
+
+  for (auto const& chunk : chunks) {
+    if (chunk.num_rows == 0) { continue; }
+    auto cudf_table = read_chunk(chunk, parquet_paths, column_names, stream, mr);
+    cudf_table      = cast_and_strip_columns(std::move(cudf_table), schema, stream, mr);
+    auto partition  = from_cudf(std::move(cudf_table), stream, mr);
+    partition       = bump_nullability_to_match_catalog(std::move(partition), schema);
+    catalog.append_partition(table_name, std::move(partition));
+  }
+}
+
+}  // namespace dbcompiler

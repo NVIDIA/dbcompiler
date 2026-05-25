@@ -58,6 +58,21 @@ class Operator {
                                 std::unique_ptr<Table>& output,
                                 rmm::cuda_stream_view stream,
                                 rmm::device_async_resource_ref mr) = 0;
+
+  /**
+   * @brief Finalize the operator after the input stream is exhausted.
+   *
+   * Pipeline drivers call this on every operator once `execute()` will no longer be called.
+   * Usually, this is used by sink operators. For example, `ReduceOperator` runs its extract phase
+   * so the result becomes retrievable through a sink-specific accessor. `JoinBuildOperator` uses it
+   * to insert the build table rows into the hash table.
+   *
+   * @param[in] stream CUDA stream on which finalization work is launched.
+   * @param[in] mr     Device memory resource for any allocations the sink owns.
+   */
+  virtual void finalize(rmm::cuda_stream_view /* stream */, rmm::device_async_resource_ref /* mr */)
+  {
+  }
 };
 
 }  // namespace dbcompiler

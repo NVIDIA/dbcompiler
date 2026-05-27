@@ -357,3 +357,68 @@ TEST(ExpressionTest, VisitorDispatchesToCorrectOverload)
 }
 
 }  // namespace
+
+#include <dbcompiler/plan/aggregate.hpp>
+
+namespace {
+
+TEST(AggregationNodeTest, ConstructsWithPredicateAndAggregates)
+{
+  auto col0 =
+    std::make_shared<dbcompiler::ColumnRef>(0u, dbcompiler::DataType{dbcompiler::DataType::INT32});
+  auto threshold = std::make_shared<dbcompiler::Literal>(50);
+  auto predicate = std::make_shared<dbcompiler::BinaryExpression>(
+    dbcompiler::BinaryOperator::GREATER, col0, threshold);
+
+  auto col_for_sum =
+    std::make_shared<dbcompiler::ColumnRef>(1u, dbcompiler::DataType{dbcompiler::DataType::INT32});
+  std::vector<dbcompiler::AggregationNode::Aggregate> aggregates{
+    {col_for_sum, dbcompiler::AggregationNode::AggregateFunction::SUM}};
+
+  dbcompiler::AggregationNode node{predicate, aggregates};
+
+  ASSERT_NE(node.predicate(), nullptr);
+  EXPECT_EQ(node.predicate()->type(), dbcompiler::DataType{dbcompiler::DataType::BOOL});
+
+  ASSERT_EQ(node.aggregates().size(), 1u);
+  EXPECT_EQ(node.aggregates()[0].function_, dbcompiler::AggregationNode::AggregateFunction::SUM);
+  EXPECT_EQ(node.aggregates()[0].expression_.get(), col_for_sum.get());
+
+  // key_expressions and child default to empty/null in the non-grouping no-tree case.
+  EXPECT_TRUE(node.key_expressions().empty());
+  EXPECT_EQ(node.child(), nullptr);
+}
+
+TEST(AggregationNodeTest, AllowsNullPredicateForUnfilteredAggregate)
+{
+  auto col =
+    std::make_shared<dbcompiler::ColumnRef>(0u, dbcompiler::DataType{dbcompiler::DataType::INT32});
+  std::vector<dbcompiler::AggregationNode::Aggregate> aggregates{
+    {col, dbcompiler::AggregationNode::AggregateFunction::SUM}};
+
+  // Filterless construction: predicate() returns nullptr. Lowering callers route to
+  // LlvmIrEmitter::emit_aggregate (no filter) instead of emit_fused_aggregate.
+  dbcompiler::AggregationNode node{/*predicate=*/nullptr, aggregates};
+  EXPECT_EQ(node.predicate(), nullptr);
+  EXPECT_EQ(node.aggregates().size(), 1u);
+}
+
+TEST(AggregationNodeTest, RejectsNonEmptyKeyExpressions)
+{
+  // Group-by lowering is not implemented in v1; a caller that constructs a node with a
+  // key expression must get a loud error rather than a silent global aggregate.
+  auto col =
+    std::make_shared<dbcompiler::ColumnRef>(0u, dbcompiler::DataType{dbcompiler::DataType::INT32});
+  std::vector<dbcompiler::AggregationNode::Aggregate> aggregates{
+    {col, dbcompiler::AggregationNode::AggregateFunction::SUM}};
+
+  auto key =
+    std::make_shared<dbcompiler::ColumnRef>(1u, dbcompiler::DataType{dbcompiler::DataType::INT32});
+  std::vector<std::shared_ptr<dbcompiler::Expression const>> keys{key};
+
+  EXPECT_THROW(
+    dbcompiler::AggregationNode(/*predicate=*/nullptr, aggregates, /*key_expressions=*/keys),
+    dbcompiler::NotImplementedError);
+}
+
+}  // namespace

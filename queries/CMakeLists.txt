@@ -14,3 +14,6 @@ target_include_directories(query_common PUBLIC ${CMAKE_CURRENT_LIST_DIR})
 
 add_executable(tpch_q6 tpch_q6.cpp)
 target_link_libraries(tpch_q6 PRIVATE query_common)
+
+add_executable(tpch_q6_llvm tpch_q6_llvm.cpp)
+target_link_libraries(tpch_q6_llvm PRIVATE query_common)

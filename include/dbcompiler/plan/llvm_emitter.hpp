@@ -89,13 +89,23 @@ class LlvmIrEmitter {
   [[nodiscard]] std::vector<char> emit_bitcode(Expression const& root) const;
 
   /**
-   * @brief Output of emit_fused_aggregate: two libNVVM bitcode buffers (aggregate +
-   * filter) plus the byte size and column types of the aggregate state, ready to feed
-   * straight into the filtered ReduceCodeContainer ctor and the ReduceOperator ctor.
+   * @brief Output of emit_aggregate: one libNVVM bitcode buffer holding the four
+   * `aggregate_*` symbols, plus the byte size and output column types of the aggregate
+   * state. Feeds directly into ReduceCodeContainer's unfiltered NVVM ctor.
    *
    * The state size and output column types are reported alongside the bitcode so the
    * caller never has to mirror the emitter's SUM-output rule (INT32 -> INT64,
    * DECIMAL64(s) -> DECIMAL64(s)).
+   */
+  struct AggregateBitcode {
+    NvvmSource aggregate_source;
+    SizeType state_size;
+    std::vector<DataType> output_column_types;
+  };
+
+  /**
+   * @brief Output of emit_fused_aggregate: extends AggregateBitcode with a filter bitcode
+   * buffer, ready to feed into ReduceCodeContainer's filtered NVVM ctor.
    */
   struct FusedAggregateBitcode {
     NvvmSource aggregate_source;
@@ -105,20 +115,32 @@ class LlvmIrEmitter {
   };
 
   /**
-   * @brief Emits an aggregate bitcode (four `aggregate_*` symbols) and a filter bitcode
-   * (one `filter_predicate` symbol) from a predicate AST and a list of aggregates.
+   * @brief Emits an aggregate bitcode (four `aggregate_*` symbols) from a list of
+   * aggregates, for use without filter fusion.
    *
-   * Both bitcodes target the filtered ReduceCodeContainer ctor. The filter bitcode goes
-   * through the same path as `emit_bitcode`; the aggregate bitcode is built in this
-   * function by walking each aggregate's input expression with `ExpressionCompiler` to
-   * generate the per-row update body.
+   * The aggregate bitcode is built by walking each aggregate's input expression with
+   * `ExpressionCompiler` to generate the per-row update body.
    *
-   * v1 limitations (will lift in follow-up commits):
+   * v1 limitations (shared with emit_fused_aggregate; will lift in follow-up commits):
    *   - exactly one `Aggregate` (multi-aggregate layout is deferred).
    *   - `function_ == AggregateFunction::SUM`.
    *   - input type is INT32 (accumulator INT64) or DECIMAL64(s) (accumulator
    *     DECIMAL64(s) -- SUM preserves the scale).
    *   - input expression must be non-nullable (NULL handling is deferred).
+   *
+   * @param[in] aggregates  List of aggregates to lower. v1 requires size() == 1.
+   * @return Bitcode buffer and state size as an AggregateBitcode triple.
+   */
+  [[nodiscard]] AggregateBitcode emit_aggregate(
+    std::vector<AggregationNode::Aggregate> const& aggregates) const;
+
+  /**
+   * @brief Emits an aggregate bitcode (four `aggregate_*` symbols) and a filter bitcode
+   * (one `filter_predicate` symbol) from a predicate AST and a list of aggregates.
+   *
+   * Convenience composition of `emit_aggregate` and `emit_bitcode`. Both bitcodes target
+   * the filtered ReduceCodeContainer ctor. The filter bitcode goes through the same path
+   * as `emit_bitcode`.
    *
    * The emitted aggregate functions use `atomicrmw add` with device-scope monotonic
    * ordering for both the per-row update and the block-to-global merge. The `add`
@@ -129,7 +151,7 @@ class LlvmIrEmitter {
    *
    * @param[in] predicate   Root of the filter predicate AST. Must have BOOL type.
    * @param[in] aggregates  List of aggregates to lower. v1 requires size() == 1.
-   * @return Bitcode buffers and state size as a FusedAggregateBitcode triple.
+   * @return Bitcode buffers and state size as a FusedAggregateBitcode quadruple.
    */
   [[nodiscard]] FusedAggregateBitcode emit_fused_aggregate(
     Expression const& predicate, std::vector<AggregationNode::Aggregate> const& aggregates) const;

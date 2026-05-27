@@ -276,24 +276,19 @@ extern "C" __device__ bool filter_predicate(void const* const* columns,
   EXPECT_EQ(read_int64_scalar(result->column(0), stream()), expected);
 }
 
-/// End-to-end verification for the unfiltered libNVVM reduce constructor. The aggregate bitcode
-/// comes from the fused emitter, but this path intentionally discards the filter bitcode and links
-/// the filter-free accumulate kernel. SUM(col) over 1..100 must therefore include every row.
+/// End-to-end verification for the unfiltered libNVVM reduce constructor via the dedicated
+/// emit_aggregate API. Builds only the aggregate bitcode (no filter), feeds it into the 1-arg
+/// NVVM ReduceCodeContainer ctor which binds the filter-free accumulate kernel, and confirms
+/// SUM(col) over 1..100 includes every row.
 TEST_F(ReduceTest, SumInt32NvvmUnfiltered)
 {
-  auto col_for_pred =
-    std::make_shared<dbcompiler::ColumnRef>(0u, dbcompiler::DataType{dbcompiler::DataType::INT32});
-  auto threshold = std::make_shared<dbcompiler::Literal>(50);
-  dbcompiler::BinaryExpression predicate{
-    dbcompiler::BinaryOperator::GREATER, col_for_pred, threshold};
-
   auto col_for_agg =
     std::make_shared<dbcompiler::ColumnRef>(0u, dbcompiler::DataType{dbcompiler::DataType::INT32});
   std::vector<dbcompiler::AggregationNode::Aggregate> const aggregates{
     {col_for_agg, dbcompiler::AggregationNode::AggregateFunction::SUM}};
 
   dbcompiler::LlvmIrEmitter emitter;
-  auto bitcode = emitter.emit_fused_aggregate(predicate, aggregates);
+  auto bitcode = emitter.emit_aggregate(aggregates);
 
   dbcompiler::ReduceCodeContainer code{std::move(bitcode.aggregate_source)};
   dbcompiler::ReduceOperator reduce(

@@ -293,31 +293,31 @@ DataType sum_output_type(DataType const input)
 
 }  // namespace
 
-LlvmIrEmitter::FusedAggregateBitcode LlvmIrEmitter::emit_fused_aggregate(
-  Expression const& predicate, std::vector<AggregationNode::Aggregate> const& aggregates) const
+LlvmIrEmitter::AggregateBitcode LlvmIrEmitter::emit_aggregate(
+  std::vector<AggregationNode::Aggregate> const& aggregates) const
 {
   // v1 validation: single SUM(INT32 or DECIMAL64) aggregate with non-nullable input.
   // Multi-aggregate state layout, other aggregate functions, and INT64/FLOAT/STRING
   // inputs land in follow-up commits.
   DBCOMPILER_EXPECTS(aggregates.size() == 1,
-                     "v1 emit_fused_aggregate supports a single Aggregate only",
+                     "v1 emit_aggregate supports a single Aggregate only",
                      NotImplementedError);
   auto const& agg = aggregates[0];
   DBCOMPILER_EXPECTS(agg.expression_ != nullptr,
                      "AggregationNode::Aggregate::expression_ must not be null");
   DBCOMPILER_EXPECTS(agg.function_ == AggregationNode::AggregateFunction::SUM,
-                     "v1 emit_fused_aggregate supports SUM only",
+                     "v1 emit_aggregate supports SUM only",
                      NotImplementedError);
   auto const input_type_id = agg.expression_->type().type_id();
   DBCOMPILER_EXPECTS(input_type_id == DataType::INT32 || input_type_id == DataType::DECIMAL64,
-                     "v1 emit_fused_aggregate supports INT32 or DECIMAL64 input expressions only",
+                     "v1 emit_aggregate supports INT32 or DECIMAL64 input expressions only",
                      NotImplementedError);
   // ExpressionCompiler loads the column data buffer directly. For nullable columns the
   // sentinel value lives in the data slot for NULL rows, so without a validity guard the
   // sentinel would silently contribute to the SUM. v1 rejects nullable inputs entirely;
   // null-aware aggregate semantics land with their own commit.
   DBCOMPILER_EXPECTS(!agg.expression_->type().nullable(),
-                     "v1 emit_fused_aggregate does not support nullable aggregate input "
+                     "v1 emit_aggregate does not support nullable aggregate input "
                      "expressions; NULL rows would be summed as their sentinel value",
                      NotImplementedError);
 
@@ -331,12 +331,22 @@ LlvmIrEmitter::FusedAggregateBitcode LlvmIrEmitter::emit_fused_aggregate(
   emit_sum_aggregate_merge(*agg_module);
   emit_sum_aggregate_extract(*agg_module);
 
-  // Filter bitcode reuses the public predicate emit_bitcode path; the two bitcodes use
-  // independent LLVMContexts so they can be moved into the returned struct independently.
-  return FusedAggregateBitcode{NvvmSource{serialize_to_bitcode(*agg_module), "aggregate.bc"},
+  return AggregateBitcode{NvvmSource{serialize_to_bitcode(*agg_module), "aggregate.bc"},
+                          static_cast<SizeType>(sizeof(int64_t)),
+                          std::vector<DataType>{sum_output_type(agg.expression_->type())}};
+}
+
+LlvmIrEmitter::FusedAggregateBitcode LlvmIrEmitter::emit_fused_aggregate(
+  Expression const& predicate, std::vector<AggregationNode::Aggregate> const& aggregates) const
+{
+  // Validation is centralized in emit_aggregate; the predicate has its own type checks
+  // inside generate_filter_predicate. Each bitcode is produced from an independent
+  // LLVMContext so the two NvvmSources can be moved into the returned struct freely.
+  auto agg_bitcode = emit_aggregate(aggregates);
+  return FusedAggregateBitcode{std::move(agg_bitcode.aggregate_source),
                                NvvmSource{emit_bitcode(predicate), "filter_predicate.bc"},
-                               static_cast<SizeType>(sizeof(int64_t)),
-                               std::vector<DataType>{sum_output_type(agg.expression_->type())}};
+                               agg_bitcode.state_size,
+                               std::move(agg_bitcode.output_column_types)};
 }
 
 }  // namespace dbcompiler

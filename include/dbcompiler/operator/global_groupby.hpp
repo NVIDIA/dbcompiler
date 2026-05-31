@@ -1,0 +1,174 @@
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights
+ * reserved. SPDX-License-Identifier: LicenseRef-NvidiaProprietary
+ *
+ * NVIDIA CORPORATION, its affiliates and licensors retain all intellectual
+ * property and proprietary rights in and to this material, related
+ * documentation and any modifications thereto. Any use, reproduction,
+ * disclosure or distribution of this material and related documentation
+ * without an express license agreement from NVIDIA CORPORATION or
+ * its affiliates is strictly prohibited.
+ */
+
+#pragma once
+
+#include <dbcompiler/ltoir_module.hpp>
+#include <dbcompiler/operator/base.hpp>
+#include <dbcompiler/table/table.hpp>
+#include <dbcompiler/types.hpp>
+
+#include <rmm/cuda_stream_view.hpp>
+#include <rmm/resource_ref.hpp>
+
+#include <cuda.h>
+
+#include <memory>
+#include <mutex>
+#include <vector>
+
+namespace dbcompiler {
+
+/**
+ * @brief Compiled global-groupby fragments linked with precompiled groupby kernels.
+ *
+ * Compiles caller-supplied hash, equality, aggregate, and extract fragments into LTO IR via
+ * NVRTC, then links them with the precompiled global groupby kernel LTO IR using nvJitLink.
+ * The compiled code can be shared across multiple GlobalGroupbyOperator instances.
+ *
+ * Fragment signatures match LocalGroupbyCodeContainer. `row_hash` and `row_equal` define the
+ * grouping key. `aggregate_update` folds one row from the table passed to GlobalGroupbyOperator
+ * into the state and must be atomic-safe when multiple threads update the same group. For
+ * local-to-global chaining, that usually means `aggregate_update` reads the local partial
+ * aggregate columns. `aggregate_extract` writes key columns first, then aggregate columns.
+ */
+class GlobalGroupbyCodeContainer {
+ public:
+  /**
+   * @brief Compiles global-groupby fragments via NVRTC.
+   *
+   * @param[in] hasher_source     NVRTC source defining `row_hash`.
+   * @param[in] comparator_source NVRTC source defining `row_equal`.
+   * @param[in] init_source       NVRTC source defining `aggregate_init`.
+   * @param[in] update_source     NVRTC source defining `aggregate_update`.
+   * @param[in] extract_source    NVRTC source defining `aggregate_extract`.
+   */
+  GlobalGroupbyCodeContainer(NvrtcSource hasher_source,
+                             NvrtcSource comparator_source,
+                             NvrtcSource init_source,
+                             NvrtcSource update_source,
+                             NvrtcSource extract_source);
+
+  /**
+   * @brief Returns the JIT compilation timing breakdown.
+   */
+  [[nodiscard]] JitTimings const& jit_timings() const;
+
+  /**
+   * @brief Returns the compiled aggregate-state init kernel.
+   */
+  [[nodiscard]] CUfunction init_kernel() const;
+
+  /**
+   * @brief Returns the compiled global accumulate kernel.
+   */
+  [[nodiscard]] CUfunction accumulate_kernel() const;
+
+  /**
+   * @brief Returns the compiled hash-table extract kernel.
+   */
+  [[nodiscard]] CUfunction extract_kernel() const;
+
+  GlobalGroupbyCodeContainer(GlobalGroupbyCodeContainer const&)            = delete;
+  GlobalGroupbyCodeContainer& operator=(GlobalGroupbyCodeContainer const&) = delete;
+
+ private:
+  LTOIRModule ltoir_module_;
+  CUfunction init_kernel_;
+  CUfunction accumulate_kernel_;
+  CUfunction extract_kernel_;
+};
+
+/**
+ * @brief Sink operator that merges one or more grouped or raw chunks into final groups.
+ *
+ * execute() stores input chunks for finalize(). finalize() builds one hash table over all
+ * accumulated chunks, extracts the final result table, and makes it available via
+ * release_result(). execute() is thread-safe; callers must ensure no execute() call is in
+ * flight when finalize() starts.
+ *
+ * `key_input_column_indices[i]` identifies the input column that backs output key column `i`.
+ * The mapped input column's DataType must match `key_column_types[i]` for every chunk passed to
+ * execute(). The mapping is required even for fixed-width keys so the API has a single contract;
+ * it is essential for STRING keys because final varlen gather resolves extracted string
+ * references against the stored source chunks.
+ */
+class GlobalGroupbyOperator : public Operator {
+ public:
+  /**
+   * @brief Constructs a global groupby sink.
+   *
+   * @param[in] code                     Compiled fragments and kernels; must outlive this object.
+   * @param[in] agg_state_size           Size in bytes of the opaque aggregate state per group.
+   * @param[in] key_input_column_indices Input column index for each output key column.
+   * @param[in] key_column_types         Schema of the output key columns.
+   * @param[in] output_agg_column_types  Schema of the aggregate output columns.
+   */
+  GlobalGroupbyOperator(GlobalGroupbyCodeContainer const* code,
+                        SizeType agg_state_size,
+                        std::vector<SizeType> key_input_column_indices,
+                        std::vector<DataType> key_column_types,
+                        std::vector<DataType> output_agg_column_types);
+
+  /**
+   * @brief Stores one input chunk for merging during finalize().
+   *
+   * `output` is set to nullptr. Empty and null chunks are ignored during finalize(). Safe to call
+   * concurrently from multiple worker threads on distinct streams. Throws if finalize() has
+   * already been called.
+   *
+   * @param[in]  input  Grouped or raw input table; consumed by the call.
+   * @param[out] output Always set to nullptr; results are exposed via finalize().
+   * @param[in]  stream Unused by execute(); accepted for Operator interface compatibility.
+   * @param[in]  mr     Unused by execute(); accepted for Operator interface compatibility.
+   * @return Always returns OperatorState::finished.
+   */
+  OperatorState execute(std::unique_ptr<Table> input,
+                        std::unique_ptr<Table>& output,
+                        rmm::cuda_stream_view stream,
+                        rmm::device_async_resource_ref mr) override;
+
+  /**
+   * @brief Merges all stored chunks and materializes the final grouped table.
+   *
+   * Builds one hash table over all non-empty chunks, accumulates rows into it, extracts the final
+   * result table, and stores that table for release_result(). Single-use: further execute() or
+   * finalize() calls throw. The caller must ensure no execute() calls are in flight.
+   *
+   * @param[in] stream CUDA stream on which merge and extract kernels are launched.
+   * @param[in] mr     Device memory resource used for temporary and result allocations.
+   */
+  void finalize(rmm::cuda_stream_view stream, rmm::device_async_resource_ref mr) override;
+
+  /**
+   * @brief Releases the result table produced by finalize().
+   *
+   * One-shot: ownership of the stored result is transferred to the caller. Throws if finalize()
+   * has not been called yet or if release_result() was already called.
+   */
+  [[nodiscard]] std::unique_ptr<Table> release_result();
+
+ private:
+  [[nodiscard]] SizeType num_key_columns() const;
+
+  GlobalGroupbyCodeContainer const* code_;
+  SizeType agg_state_size_;
+  std::vector<SizeType> key_input_column_indices_;
+  std::vector<DataType> key_column_types_;
+  std::vector<DataType> output_agg_column_types_;
+  std::mutex chunks_mutex_;
+  std::vector<std::unique_ptr<Table>> chunks_;
+  bool finalized_{false};
+  std::unique_ptr<Table> result_;
+};
+
+}  // namespace dbcompiler

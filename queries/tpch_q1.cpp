@@ -1,0 +1,387 @@
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights
+ * reserved. SPDX-License-Identifier: LicenseRef-NvidiaProprietary
+ *
+ * NVIDIA CORPORATION, its affiliates and licensors retain all intellectual
+ * property and proprietary rights in and to this material, related
+ * documentation and any modifications thereto. Any use, reproduction,
+ * disclosure or distribution of this material and related documentation
+ * without an express license agreement from NVIDIA CORPORATION or
+ * its affiliates is strictly prohibited.
+ */
+
+/*
+-- TPC-H Query 1
+select
+        l_returnflag,
+        l_linestatus,
+        sum(l_quantity) as sum_qty,
+        sum(l_extendedprice) as sum_base_price,
+        sum(l_extendedprice * (1 - l_discount)) as sum_disc_price,
+        sum(l_extendedprice * (1 - l_discount) * (1 + l_tax)) as sum_charge,
+        avg(l_quantity) as avg_qty,
+        avg(l_extendedprice) as avg_price,
+        avg(l_discount) as avg_disc,
+        count(*) as count_order
+from
+        lineitem
+where
+        l_shipdate <= date '1998-12-01' - interval '90' day
+group by
+        l_returnflag,
+        l_linestatus
+order by
+        l_returnflag,
+        l_linestatus
+*/
+
+#include "helper.hpp"
+#include "tpch_common.hpp"
+
+#include <dbcompiler/catalog.hpp>
+#include <dbcompiler/error.hpp>
+#include <dbcompiler/operator/base.hpp>
+#include <dbcompiler/operator/global_groupby.hpp>
+#include <dbcompiler/operator/local_groupby.hpp>
+#include <dbcompiler/operator/table_scan.hpp>
+#include <dbcompiler/runtime/execute.hpp>
+#include <dbcompiler/table/cudf_conversion.hpp>
+#include <dbcompiler/types.hpp>
+
+#include <cudf/sorting.hpp>
+#include <cudf/table/table.hpp>
+#include <cudf/table/table_view.hpp>
+#include <cudf/types.hpp>
+
+#include <rmm/cuda_stream_view.hpp>
+#include <rmm/mr/cuda_memory_resource.hpp>
+#include <rmm/mr/pool_memory_resource.hpp>
+#include <rmm/resource_ref.hpp>
+
+#include <cuda_runtime.h>
+
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <iostream>
+#include <memory>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace {
+
+constexpr dbcompiler::SizeType chunk_size = 200'000'000;
+
+// Projected lineitem columns:
+//   col 0: l_returnflag     (STRING)
+//   col 1: l_linestatus     (STRING)
+//   col 2: l_quantity       (DECIMAL64 scale 2, stored as int64)
+//   col 3: l_extendedprice  (DECIMAL64 scale 2, stored as int64)
+//   col 4: l_discount       (DECIMAL64 scale 2, stored as int64)
+//   col 5: l_tax            (DECIMAL64 scale 2, stored as int64)
+//   col 6: l_shipdate       (DATE,             stored as int32 days-since-epoch)
+
+// Filter literal:
+//   date '1998-12-01' - interval '90' day = 1998-09-02 -> days <= 10471
+std::string const filter_src = R"(
+#include <dbcompiler/nvrtc/table.cuh>
+
+using namespace dbcompiler;
+
+extern "C" __device__ bool filter_predicate(void const* const* columns, unsigned int row_idx) {
+  int const shipdate = static_cast<int const*>(column_data(columns, 6))[row_idx];
+  return shipdate <= 10471;
+}
+)";
+
+// Hash the two string group keys, l_returnflag (col 0) and l_linestatus (col 1), by chaining
+// xxHash32 across both StringView words.
+std::string const string_key_hasher_src = R"(
+#include <dbcompiler/nvrtc/row_hasher.cuh>
+#include <dbcompiler/nvrtc/table.cuh>
+
+using namespace dbcompiler;
+
+extern "C" __device__ unsigned int row_hash(void const* const* columns, unsigned int row_idx) {
+  auto const* returnflag_views = static_cast<unsigned long long const*>(column_data(columns, 0));
+  auto const* linestatus_views = static_cast<unsigned long long const*>(column_data(columns, 1));
+  unsigned int hash = xxhash32_string(returnflag_views[row_idx], column_varlen(columns, 0), 0u);
+  hash = xxhash32_string(linestatus_views[row_idx], column_varlen(columns, 1), hash);
+  return hash;
+}
+)";
+
+// Compare the two string group keys, l_returnflag (col 0) and l_linestatus (col 1), for equality.
+std::string const string_key_comparator_src = R"(
+#include <dbcompiler/nvrtc/row_comparator.cuh>
+
+using namespace dbcompiler;
+
+extern "C" __device__ bool row_equal(void const* const* lhs_columns,
+                                     unsigned int lhs_row_idx,
+                                     void const* const* rhs_columns,
+                                     unsigned int rhs_row_idx) {
+  return string_column_equal(lhs_columns, 0, lhs_row_idx, rhs_columns, 0, rhs_row_idx) &&
+         string_column_equal(lhs_columns, 1, lhs_row_idx, rhs_columns, 1, rhs_row_idx);
+}
+)";
+
+// Common preamble prepended to every Q1 aggregate fragment: the table-access helpers plus the
+// AggState layout. The AggState layout is shared by the local and global groupby stages -- both
+// allocate a sizeof(int64_t) * 6 aggregate slot, run this same init_src over it, and accumulate
+// into this exact struct.
+std::string const agg_preamble_src = R"(
+#include <dbcompiler/nvrtc/table.cuh>
+
+using namespace dbcompiler;
+
+struct AggState {
+  long long sum_qty;
+  long long sum_base_price;
+  long long sum_disc_price;
+  long long sum_charge;
+  long long sum_discount;
+  long long count_order;
+};
+)";
+
+std::string const init_src = agg_preamble_src + R"(
+extern "C" __device__ void aggregate_init(void* state) {
+  auto* aggregate = static_cast<AggState*>(state);
+  aggregate->sum_qty = 0;
+  aggregate->sum_base_price = 0;
+  aggregate->sum_disc_price = 0;
+  aggregate->sum_charge = 0;
+  aggregate->sum_discount = 0;
+  aggregate->count_order = 0;
+}
+)";
+
+std::string const local_update_src = agg_preamble_src + R"(
+extern "C" __device__ void aggregate_update(void* state,
+                                            void const* const* columns,
+                                            unsigned int row_idx) {
+  auto* aggregate = static_cast<AggState*>(state);
+  long long const quantity = static_cast<long long const*>(column_data(columns, 2))[row_idx];
+  long long const extendedprice = static_cast<long long const*>(column_data(columns, 3))[row_idx];
+  long long const discount = static_cast<long long const*>(column_data(columns, 4))[row_idx];
+  long long const tax = static_cast<long long const*>(column_data(columns, 5))[row_idx];
+  long long const discount_multiplier = 100 - discount;
+  long long const tax_multiplier = 100 + tax;
+  long long const disc_price = extendedprice * discount_multiplier;
+  long long const charge = (disc_price * tax_multiplier) / 100;
+
+  atomicAdd(reinterpret_cast<unsigned long long*>(&aggregate->sum_qty),
+            static_cast<unsigned long long>(quantity));
+  atomicAdd(reinterpret_cast<unsigned long long*>(&aggregate->sum_base_price),
+            static_cast<unsigned long long>(extendedprice));
+  atomicAdd(reinterpret_cast<unsigned long long*>(&aggregate->sum_disc_price),
+            static_cast<unsigned long long>(disc_price));
+  atomicAdd(reinterpret_cast<unsigned long long*>(&aggregate->sum_charge),
+            static_cast<unsigned long long>(charge));
+  atomicAdd(reinterpret_cast<unsigned long long*>(&aggregate->sum_discount),
+            static_cast<unsigned long long>(discount));
+  atomicAdd(reinterpret_cast<unsigned long long*>(&aggregate->count_order), 1ULL);
+}
+)";
+
+std::string const global_update_src = agg_preamble_src + R"(
+extern "C" __device__ void aggregate_update(void* state,
+                                            void const* const* columns,
+                                            unsigned int row_idx) {
+  auto* aggregate = static_cast<AggState*>(state);
+  long long const sum_qty = static_cast<long long const*>(column_data(columns, 2))[row_idx];
+  long long const sum_base_price = static_cast<long long const*>(column_data(columns, 3))[row_idx];
+  long long const sum_disc_price = static_cast<long long const*>(column_data(columns, 4))[row_idx];
+  long long const sum_charge = static_cast<long long const*>(column_data(columns, 5))[row_idx];
+  long long const sum_discount = static_cast<long long const*>(column_data(columns, 6))[row_idx];
+  long long const count_order = static_cast<long long const*>(column_data(columns, 7))[row_idx];
+
+  atomicAdd(reinterpret_cast<unsigned long long*>(&aggregate->sum_qty),
+            static_cast<unsigned long long>(sum_qty));
+  atomicAdd(reinterpret_cast<unsigned long long*>(&aggregate->sum_base_price),
+            static_cast<unsigned long long>(sum_base_price));
+  atomicAdd(reinterpret_cast<unsigned long long*>(&aggregate->sum_disc_price),
+            static_cast<unsigned long long>(sum_disc_price));
+  atomicAdd(reinterpret_cast<unsigned long long*>(&aggregate->sum_charge),
+            static_cast<unsigned long long>(sum_charge));
+  atomicAdd(reinterpret_cast<unsigned long long*>(&aggregate->sum_discount),
+            static_cast<unsigned long long>(sum_discount));
+  atomicAdd(reinterpret_cast<unsigned long long*>(&aggregate->count_order),
+            static_cast<unsigned long long>(count_order));
+}
+)";
+
+std::string const local_extract_src = agg_preamble_src + R"(
+extern "C" __device__ void aggregate_extract(void const* const* input_columns,
+                                             unsigned int input_row_idx,
+                                             void const* state,
+                                             void** output_columns,
+                                             unsigned int output_row_idx,
+                                             unsigned short chunk_idx) {
+  static_cast<unsigned long long*>(column_data(output_columns, 0))[output_row_idx] =
+    static_cast<unsigned long long const*>(column_data(input_columns, 0))[input_row_idx];
+  static_cast<unsigned long long*>(column_data(output_columns, 1))[output_row_idx] =
+    static_cast<unsigned long long const*>(column_data(input_columns, 1))[input_row_idx];
+
+  auto const* aggregate = static_cast<AggState const*>(state);
+  static_cast<long long*>(column_data(output_columns, 2))[output_row_idx] = aggregate->sum_qty;
+  static_cast<long long*>(column_data(output_columns, 3))[output_row_idx] =
+    aggregate->sum_base_price;
+  static_cast<long long*>(column_data(output_columns, 4))[output_row_idx] =
+    aggregate->sum_disc_price;
+  static_cast<long long*>(column_data(output_columns, 5))[output_row_idx] = aggregate->sum_charge;
+  static_cast<long long*>(column_data(output_columns, 6))[output_row_idx] = aggregate->sum_discount;
+  static_cast<long long*>(column_data(output_columns, 7))[output_row_idx] = aggregate->count_order;
+}
+)";
+
+std::string const global_extract_src = agg_preamble_src + R"(
+extern "C" __device__ void aggregate_extract(void const* const* input_columns,
+                                             unsigned int input_row_idx,
+                                             void const* state,
+                                             void** output_columns,
+                                             unsigned int output_row_idx,
+                                             unsigned short chunk_idx) {
+  static_cast<unsigned long long*>(column_data(output_columns, 0))[output_row_idx] =
+    static_cast<unsigned long long>(chunk_idx) |
+    (static_cast<unsigned long long>(input_row_idx) << 16);
+  static_cast<unsigned long long*>(column_data(output_columns, 1))[output_row_idx] =
+    static_cast<unsigned long long>(chunk_idx) |
+    (static_cast<unsigned long long>(input_row_idx) << 16);
+
+  auto const* aggregate = static_cast<AggState const*>(state);
+  long long const count_order = aggregate->count_order;
+  static_cast<long long*>(column_data(output_columns, 2))[output_row_idx] = aggregate->sum_qty;
+  static_cast<long long*>(column_data(output_columns, 3))[output_row_idx] =
+    aggregate->sum_base_price;
+  static_cast<long long*>(column_data(output_columns, 4))[output_row_idx] =
+    aggregate->sum_disc_price;
+  static_cast<long long*>(column_data(output_columns, 5))[output_row_idx] = aggregate->sum_charge;
+  static_cast<long long*>(column_data(output_columns, 6))[output_row_idx] =
+    aggregate->sum_qty / count_order;
+  static_cast<long long*>(column_data(output_columns, 7))[output_row_idx] =
+    aggregate->sum_base_price / count_order;
+  static_cast<long long*>(column_data(output_columns, 8))[output_row_idx] =
+    aggregate->sum_discount / count_order;
+  static_cast<long long*>(column_data(output_columns, 9))[output_row_idx] = count_order;
+}
+)";
+
+double to_ms(std::chrono::steady_clock::duration duration)
+{ return std::chrono::duration_cast<std::chrono::microseconds>(duration).count() / 1e3; }
+
+}  // namespace
+
+int main(int argc, char** argv)
+{
+  auto const cmd_arguments = dbcompiler::queries::parse_cmd_arguments(argc, argv);
+  if (!cmd_arguments) { return 1; }
+
+  DBCOMPILER_CUDA_TRY(cudaFree(nullptr));
+
+  rmm::cuda_stream_view stream = rmm::cuda_stream_default;
+  rmm::mr::cuda_memory_resource cuda_mr;
+  rmm::mr::pool_memory_resource<rmm::mr::cuda_memory_resource> pool_mr{
+    &cuda_mr, dbcompiler::queries::device_memory_pool_size()};
+  rmm::device_async_resource_ref mr{&pool_mr};
+
+  using dbcompiler::DataType;
+
+  dbcompiler::Catalog catalog;
+  dbcompiler::queries::register_and_load_tpch(
+    &catalog,
+    "lineitem",
+    {"l_returnflag",
+     "l_linestatus",
+     "l_quantity",
+     "l_extendedprice",
+     "l_discount",
+     "l_tax",
+     "l_shipdate"},
+    {dbcompiler::queries::tpch_table_path(cmd_arguments->dataset_path, "lineitem.parquet")},
+    /*soft_row_limit=*/chunk_size,
+    /*identifier_type=*/DataType::INT32,
+    stream,
+    mr);
+  stream.synchronize();
+
+  std::vector<DataType> const key_column_types       = {DataType{DataType::STRING},
+                                                        DataType{DataType::STRING}};
+  std::vector<DataType> const local_agg_column_types = {
+    DataType{DataType::DECIMAL64, /*scale=*/2},
+    DataType{DataType::DECIMAL64, /*scale=*/2},
+    DataType{DataType::DECIMAL64, /*scale=*/4},
+    DataType{DataType::DECIMAL64, /*scale=*/4},
+    DataType{DataType::DECIMAL64, /*scale=*/2},
+    DataType{DataType::INT64},
+  };
+  std::vector<DataType> const final_agg_column_types = {
+    DataType{DataType::DECIMAL64, /*scale=*/2},
+    DataType{DataType::DECIMAL64, /*scale=*/2},
+    DataType{DataType::DECIMAL64, /*scale=*/4},
+    DataType{DataType::DECIMAL64, /*scale=*/4},
+    DataType{DataType::DECIMAL64, /*scale=*/2},
+    DataType{DataType::DECIMAL64, /*scale=*/2},
+    DataType{DataType::DECIMAL64, /*scale=*/2},
+    DataType{DataType::INT64},
+  };
+
+  auto const jit_start = std::chrono::steady_clock::now();
+  dbcompiler::LocalGroupbyCodeContainer local_code(
+    dbcompiler::NvrtcSource{string_key_hasher_src, "row_hash.cu"},
+    dbcompiler::NvrtcSource{string_key_comparator_src, "row_equal.cu"},
+    dbcompiler::NvrtcSource{init_src, "aggregate_init.cu"},
+    dbcompiler::NvrtcSource{local_update_src, "aggregate_update.cu"},
+    dbcompiler::NvrtcSource{local_extract_src, "aggregate_extract.cu"},
+    dbcompiler::NvrtcSource{filter_src, "filter_predicate.cu"},
+    /*use_preagg=*/true);
+  dbcompiler::GlobalGroupbyCodeContainer global_code(
+    dbcompiler::NvrtcSource{string_key_hasher_src, "row_hash.cu"},
+    dbcompiler::NvrtcSource{string_key_comparator_src, "row_equal.cu"},
+    dbcompiler::NvrtcSource{init_src, "aggregate_init.cu"},
+    dbcompiler::NvrtcSource{global_update_src, "aggregate_update.cu"},
+    dbcompiler::NvrtcSource{global_extract_src, "aggregate_extract.cu"});
+  auto const jit_end = std::chrono::steady_clock::now();
+
+  dbcompiler::TableScanOperator scan(
+    &catalog, "lineitem", {0u, 1u, 2u, 3u, 4u, 5u, 6u}, chunk_size);
+  dbcompiler::LocalGroupbyOperator local_groupby(
+    &local_code, sizeof(int64_t) * 6, {0u, 1u}, key_column_types, local_agg_column_types);
+  dbcompiler::GlobalGroupbyOperator global_groupby(
+    &global_code, sizeof(int64_t) * 6, {0u, 1u}, key_column_types, final_agg_column_types);
+
+  auto const exec_start                = std::chrono::steady_clock::now();
+  dbcompiler::Operator* pipeline_ops[] = {&scan, &local_groupby, &global_groupby};
+  dbcompiler::execute_single_thread(pipeline_ops, stream, mr);
+  auto result = global_groupby.release_result();
+  stream.synchronize();
+  auto const exec_end = std::chrono::steady_clock::now();
+
+  auto cudf_result = dbcompiler::to_cudf(std::move(result), stream, mr);
+  auto sorted_result =
+    cudf::sort(cudf_result->view(),
+               std::vector<cudf::order>(cudf_result->num_columns(), cudf::order::ASCENDING),
+               std::vector<cudf::null_order>(cudf_result->num_columns(), cudf::null_order::AFTER),
+               stream,
+               mr);
+
+  dbcompiler::queries::write_cudf_table_to_parquet(std::move(sorted_result),
+                                                   "tpch_q1.parquet",
+                                                   {"l_returnflag",
+                                                    "l_linestatus",
+                                                    "sum_qty",
+                                                    "sum_base_price",
+                                                    "sum_disc_price",
+                                                    "sum_charge",
+                                                    "avg_qty",
+                                                    "avg_price",
+                                                    "avg_disc",
+                                                    "count_order"},
+                                                   stream);
+  std::cout << "jit_ms=" << to_ms(jit_end - jit_start)
+            << " exec_ms=" << to_ms(exec_end - exec_start) << "\n";
+
+  return 0;
+}

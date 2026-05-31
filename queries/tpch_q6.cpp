@@ -67,10 +67,14 @@ namespace {
 // SUM(l_extendedprice * l_discount) is a DECIMAL64 with scale 4, so the aggregate state
 // is a single int64 storing the raw scale-4 sum.
 std::string const filter_src = R"(
+#include <dbcompiler/nvrtc/table.cuh>
+
+using namespace dbcompiler;
+
 extern "C" __device__ bool filter_predicate(void const* const* columns, unsigned int row_idx) {
-  long long const quantity = static_cast<long long const*>(columns[0])[row_idx];
-  long long const discount = static_cast<long long const*>(columns[8])[row_idx];
-  int const shipdate       = static_cast<int const*>(columns[12])[row_idx];
+  long long const quantity = static_cast<long long const*>(column_data(columns, 0))[row_idx];
+  long long const discount = static_cast<long long const*>(column_data(columns, 2))[row_idx];
+  int const shipdate       = static_cast<int const*>(column_data(columns, 3))[row_idx];
   return shipdate >= 8766 && shipdate < 9131 &&
          discount >= 5 && discount <= 7 &&
          quantity < 2400;
@@ -84,11 +88,15 @@ extern "C" __device__ void aggregate_init(void* aggregate) {
 )";
 
 std::string const update_src = R"(
+#include <dbcompiler/nvrtc/table.cuh>
+
+using namespace dbcompiler;
+
 extern "C" __device__ void aggregate_update(void const* const* columns,
                                             unsigned int row_idx,
                                             void* aggregate) {
-  long long const extendedprice = static_cast<long long const*>(columns[4])[row_idx];
-  long long const discount      = static_cast<long long const*>(columns[8])[row_idx];
+  long long const extendedprice = static_cast<long long const*>(column_data(columns, 1))[row_idx];
+  long long const discount      = static_cast<long long const*>(column_data(columns, 2))[row_idx];
   long long const product       = extendedprice * discount;
   atomicAdd(static_cast<unsigned long long*>(aggregate),
             static_cast<unsigned long long>(product));
@@ -103,8 +111,12 @@ extern "C" __device__ void aggregate_merge(void* dst, void const* src) {
 )";
 
 std::string const extract_src = R"(
+#include <dbcompiler/nvrtc/table.cuh>
+
+using namespace dbcompiler;
+
 extern "C" __device__ void aggregate_extract(void const* state, void** output_columns) {
-  static_cast<long long*>(output_columns[0])[0] =
+  static_cast<long long*>(column_data(output_columns, 0))[0] =
       *static_cast<long long const*>(state);
 }
 )";

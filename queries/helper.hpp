@@ -23,6 +23,10 @@
 #include <string>
 #include <vector>
 
+namespace cudf {
+class table;
+}  // namespace cudf
+
 namespace dbcompiler::queries {
 
 struct CmdArguments {
@@ -76,5 +80,20 @@ void write_table_to_parquet(std::unique_ptr<Table> table,
                             std::vector<std::string> const& column_names,
                             rmm::cuda_stream_view stream,
                             rmm::device_async_resource_ref mr);
+
+/**
+ * @brief Writes a cudf table to a Parquet file, naming each output column.
+ *
+ * @param[in] table        cudf table to write; ownership is taken.
+ * @param[in] path         Destination Parquet path.
+ * @param[in] column_names Output column names, one per table column.
+ * @param[in] stream       CUDA stream used for writing.
+ *
+ * @throw LogicError if `table` is null or `column_names` does not match the table width.
+ */
+void write_cudf_table_to_parquet(std::unique_ptr<cudf::table> table,
+                                 std::string const& path,
+                                 std::vector<std::string> const& column_names,
+                                 rmm::cuda_stream_view stream);
 
 }  // namespace dbcompiler::queries

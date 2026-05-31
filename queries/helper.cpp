@@ -17,6 +17,7 @@
 #include <dbcompiler/utilities/helper.hpp>
 
 #include <cudf/io/parquet.hpp>
+#include <cudf/table/table.hpp>
 #include <cudf/table/table_view.hpp>
 
 #include <cuda_runtime.h>
@@ -61,6 +62,28 @@ std::size_t device_memory_pool_size()
   return dbcompiler::divide_round_up(pool_size, pool_memory_alignment) * pool_memory_alignment;
 }
 
+void write_cudf_table_to_parquet(std::unique_ptr<cudf::table> table,
+                                 std::string const& path,
+                                 std::vector<std::string> const& column_names,
+                                 rmm::cuda_stream_view stream)
+{
+  DBCOMPILER_EXPECTS(table != nullptr, "write_cudf_table_to_parquet: table must not be null");
+  DBCOMPILER_EXPECTS(
+    column_names.size() == static_cast<std::size_t>(table->num_columns()),
+    "write_cudf_table_to_parquet: column_names size must match the table column count");
+
+  cudf::table_view const table_view = table->view();
+  cudf::io::table_input_metadata input_metadata{table_view};
+  for (std::size_t column_idx = 0; column_idx < column_names.size(); ++column_idx) {
+    input_metadata.column_metadata[column_idx].set_name(column_names[column_idx]);
+  }
+
+  auto options = cudf::io::parquet_writer_options::builder(cudf::io::sink_info{path}, table_view)
+                   .metadata(std::move(input_metadata))
+                   .build();
+  cudf::io::write_parquet(options, stream);
+}
+
 void write_table_to_parquet(std::unique_ptr<Table> table,
                             std::string const& path,
                             std::vector<std::string> const& column_names,
@@ -71,18 +94,7 @@ void write_table_to_parquet(std::unique_ptr<Table> table,
   DBCOMPILER_EXPECTS(column_names.size() == static_cast<std::size_t>(table->num_columns()),
                      "write_table_to_parquet: column_names size must match the table column count");
 
-  std::unique_ptr<cudf::table> cudf_table = to_cudf(std::move(table), stream, mr);
-  cudf::table_view const table_view       = cudf_table->view();
-
-  cudf::io::table_input_metadata input_metadata{table_view};
-  for (std::size_t column_idx = 0; column_idx < column_names.size(); ++column_idx) {
-    input_metadata.column_metadata[column_idx].set_name(column_names[column_idx]);
-  }
-
-  auto options = cudf::io::parquet_writer_options::builder(cudf::io::sink_info{path}, table_view)
-                   .metadata(std::move(input_metadata))
-                   .build();
-  cudf::io::write_parquet(options, stream);
+  write_cudf_table_to_parquet(to_cudf(std::move(table), stream, mr), path, column_names, stream);
 }
 
 }  // namespace dbcompiler::queries

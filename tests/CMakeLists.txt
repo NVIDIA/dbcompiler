@@ -55,6 +55,18 @@ target_include_directories(reduce_test SYSTEM PRIVATE ${LLVM_INCLUDE_DIRS})
 target_link_libraries(reduce_test PRIVATE dbcompiler GTest::gtest_main)
 gtest_discover_tests(reduce_test)
 
+add_executable(local_groupby_test local_groupby_test.cpp)
+target_link_libraries(local_groupby_test PRIVATE dbcompiler GTest::gtest_main)
+gtest_discover_tests(local_groupby_test)
+
+add_executable(global_groupby_test global_groupby_test.cpp)
+target_link_libraries(global_groupby_test PRIVATE dbcompiler GTest::gtest_main)
+gtest_discover_tests(global_groupby_test)
+
+add_executable(groupby_chain_test groupby_chain_test.cpp)
+target_link_libraries(groupby_chain_test PRIVATE dbcompiler GTest::gtest_main)
+gtest_discover_tests(groupby_chain_test)
+
 add_executable(cudf_conversion_test cudf_conversion_test.cpp)
 target_link_libraries(cudf_conversion_test PRIVATE dbcompiler GTest::gtest_main)
 gtest_discover_tests(cudf_conversion_test)

@@ -14,6 +14,10 @@
 
 namespace dbcompiler {
 
+// Strings of at most this many bytes are stored inline in the upper 48 bits of the StringView
+// word; longer strings live in a separate varlen buffer that the word's offset points into.
+inline constexpr unsigned short short_string_inline_max_len = 6;
+
 // We use unsigned long long here so that it can be used as a header in NVRTC.
 
 __device__ inline unsigned short string_length(unsigned long long string_view)

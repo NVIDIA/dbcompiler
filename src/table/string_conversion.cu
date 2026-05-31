@@ -11,8 +11,8 @@
  */
 
 #include <dbcompiler/error.hpp>
+#include <dbcompiler/nvrtc/string_view.cuh>
 #include <dbcompiler/table/string_conversion.hpp>
-#include <dbcompiler/table/string_view.cuh>
 #include <dbcompiler/utilities/helper.hpp>
 
 #include <rmm/device_buffer.hpp>
@@ -26,9 +26,8 @@ namespace dbcompiler {
 
 namespace {
 
-constexpr int block_size                             = 128;
-constexpr int max_grid_size                          = 10000;
-constexpr unsigned short short_string_inline_max_len = 6;
+constexpr int block_size    = 128;
+constexpr int max_grid_size = 10000;
 
 template <typename OffsetType>
 __global__ void offsets_plan_kernel(OffsetType const* offsets,

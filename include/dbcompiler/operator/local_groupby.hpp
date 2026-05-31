@@ -1,0 +1,213 @@
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights
+ * reserved. SPDX-License-Identifier: LicenseRef-NvidiaProprietary
+ *
+ * NVIDIA CORPORATION, its affiliates and licensors retain all intellectual
+ * property and proprietary rights in and to this material, related
+ * documentation and any modifications thereto. Any use, reproduction,
+ * disclosure or distribution of this material and related documentation
+ * without an express license agreement from NVIDIA CORPORATION or
+ * its affiliates is strictly prohibited.
+ */
+
+#pragma once
+
+#include <dbcompiler/ltoir_module.hpp>
+#include <dbcompiler/operator/base.hpp>
+#include <dbcompiler/table/table.hpp>
+#include <dbcompiler/types.hpp>
+
+#include <rmm/cuda_stream_view.hpp>
+#include <rmm/resource_ref.hpp>
+
+#include <cuda.h>
+
+#include <memory>
+#include <vector>
+
+namespace dbcompiler {
+
+/**
+ * @brief Compiled local-groupby fragments linked with precompiled groupby kernels.
+ *
+ * Compiles caller-supplied hash, equality, aggregate, and extract fragments into LTO IR via
+ * NVRTC, then links them with the precompiled local groupby kernel LTO IR using nvJitLink.
+ * The compiled code can be shared across multiple LocalGroupbyOperator instances.
+ *
+ * The five required sources must define:
+ * @code
+ * extern "C" __device__ uint32_t row_hash(void const* const* columns, SizeType row_idx);
+ * extern "C" __device__ bool row_equal(
+ *     void const* const* lhs_columns, SizeType lhs_row_idx,
+ *     void const* const* rhs_columns, SizeType rhs_row_idx);
+ * extern "C" __device__ void aggregate_init(void* state);
+ * extern "C" __device__ void aggregate_update(
+ *     void* state, void const* const* columns, SizeType row_idx);
+ * extern "C" __device__ void aggregate_extract(
+ *     void const* const* input_columns, SizeType input_row_idx, void const* state,
+ *     void** output_columns, SizeType output_row_idx, uint16_t chunk_idx);
+ * @endcode
+ * `row_hash` and `row_equal` define the grouping key. `aggregate_update` folds one input row into
+ * the state and must be atomic-safe when multiple threads update the same group. The
+ * `aggregate_extract` fragment writes a complete output row: key columns first, then aggregate
+ * columns. For LocalGroupbyOperator, `chunk_idx` is always 0.
+ *
+ * The filtered constructor additionally links a source defining
+ * `filter_predicate(columns, row_idx)`. Only rows for which the predicate returns true
+ * participate in the groupby. Constructors with `use_preagg=true` also link the two shared-memory
+ * preaggregation kernels used by LocalGroupbyOperator's low-cardinality fast path.
+ */
+class LocalGroupbyCodeContainer {
+ public:
+  /**
+   * @brief Compiles unfiltered local-groupby fragments via NVRTC.
+   *
+   * @param[in] hasher_source     NVRTC source defining `row_hash`.
+   * @param[in] comparator_source NVRTC source defining `row_equal`.
+   * @param[in] init_source       NVRTC source defining `aggregate_init`.
+   * @param[in] update_source     NVRTC source defining `aggregate_update`.
+   * @param[in] extract_source    NVRTC source defining `aggregate_extract`.
+   * @param[in] use_preagg        Whether to link the local preaggregation kernels.
+   */
+  LocalGroupbyCodeContainer(NvrtcSource hasher_source,
+                            NvrtcSource comparator_source,
+                            NvrtcSource init_source,
+                            NvrtcSource update_source,
+                            NvrtcSource extract_source,
+                            bool use_preagg = false);
+
+  /**
+   * @brief Compiles filtered local-groupby fragments via NVRTC.
+   *
+   * The filter source must define
+   * `bool filter_predicate(void const* const* columns, unsigned int row_idx)`, matching
+   * FilterOperator's predicate contract.
+   *
+   * @param[in] hasher_source     NVRTC source defining `row_hash`.
+   * @param[in] comparator_source NVRTC source defining `row_equal`.
+   * @param[in] init_source       NVRTC source defining `aggregate_init`.
+   * @param[in] update_source     NVRTC source defining `aggregate_update`.
+   * @param[in] extract_source    NVRTC source defining `aggregate_extract`.
+   * @param[in] filter_source     NVRTC source defining `filter_predicate`.
+   * @param[in] use_preagg        Whether to link the local preaggregation kernels.
+   */
+  LocalGroupbyCodeContainer(NvrtcSource hasher_source,
+                            NvrtcSource comparator_source,
+                            NvrtcSource init_source,
+                            NvrtcSource update_source,
+                            NvrtcSource extract_source,
+                            NvrtcSource filter_source,
+                            bool use_preagg = false);
+
+  /**
+   * @brief Returns the JIT compilation timing breakdown.
+   */
+  [[nodiscard]] JitTimings const& jit_timings() const;
+
+  /**
+   * @brief Returns the compiled aggregate-state init kernel.
+   */
+  [[nodiscard]] CUfunction init_kernel() const;
+
+  /**
+   * @brief Returns the compiled local accumulate kernel.
+   */
+  [[nodiscard]] CUfunction accumulate_kernel() const;
+
+  /**
+   * @brief Returns the compiled hash-table extract kernel.
+   */
+  [[nodiscard]] CUfunction extract_kernel() const;
+
+  /**
+   * @brief Returns the preaggregation mapping kernel, or nullptr when preagg is disabled.
+   */
+  [[nodiscard]] CUfunction preagg_mapping_kernel() const;
+
+  /**
+   * @brief Returns the preaggregation aggregate kernel, or nullptr when preagg is disabled.
+   */
+  [[nodiscard]] CUfunction preagg_aggregate_kernel() const;
+
+  LocalGroupbyCodeContainer(LocalGroupbyCodeContainer const&)            = delete;
+  LocalGroupbyCodeContainer& operator=(LocalGroupbyCodeContainer const&) = delete;
+
+ private:
+  LTOIRModule ltoir_module_;
+  CUfunction init_kernel_;
+  CUfunction accumulate_kernel_;
+  CUfunction extract_kernel_;
+  CUfunction preagg_mapping_kernel_{nullptr};
+  CUfunction preagg_aggregate_kernel_{nullptr};
+};
+
+/**
+ * @brief Streaming groupby operator.
+ *
+ * Each execute() call builds a fresh hash table over one input chunk and returns a partial
+ * grouped output table whose schema is `key_column_types ++ output_agg_column_types`.
+ *
+ * `key_input_column_indices[i]` identifies the input column that backs output key column `i`.
+ * The mapped input column's DataType must match `key_column_types[i]` when execute() is called.
+ * The mapping is required even for fixed-width keys so the API has a single contract; it is
+ * essential for STRING keys because post-extract varlen fixup must copy or retain bytes from the
+ * correct source column.
+ *
+ * finalize() is inherited as a no-op. A single instance is safe to share across worker threads
+ * because all mutable buffers are local to execute().
+ */
+class LocalGroupbyOperator : public Operator {
+ public:
+  /**
+   * @brief Constructs a stateless local groupby operator.
+   *
+   * If the code container includes preaggregation kernels, the constructor computes the per-block
+   * cardinality threshold from the current device's occupancy and shared-memory limits.
+   *
+   * @param[in] code                     Compiled fragments and kernels; must outlive this object.
+   * @param[in] agg_state_size           Size in bytes of the opaque aggregate state per group.
+   * @param[in] key_input_column_indices Input column index for each output key column.
+   * @param[in] key_column_types         Schema of the output key columns.
+   * @param[in] output_agg_column_types  Schema of the aggregate output columns.
+   */
+  LocalGroupbyOperator(LocalGroupbyCodeContainer const* code,
+                       SizeType agg_state_size,
+                       std::vector<SizeType> key_input_column_indices,
+                       std::vector<DataType> key_column_types,
+                       std::vector<DataType> output_agg_column_types);
+
+  /**
+   * @brief Groups one input table chunk and emits one partial grouped table.
+   *
+   * The standard path emits one row per group in the input chunk. The preaggregation fast path
+   * may emit multiple rows for the same key; feed that output to GlobalGroupbyOperator when
+   * unique final keys are required. Empty input produces an empty table with the configured
+   * output schema.
+   *
+   * @param[in]  input  Input table to group; consumed by the call.
+   * @param[out] output Partial grouped table produced by the operator.
+   * @param[in]  stream CUDA stream on which all work is launched.
+   * @param[in]  mr     Device memory resource used for temporary and output allocations.
+   * @return Always returns OperatorState::finished.
+   */
+  OperatorState execute(std::unique_ptr<Table> input,
+                        std::unique_ptr<Table>& output,
+                        rmm::cuda_stream_view stream,
+                        rmm::device_async_resource_ref mr) override;
+
+ private:
+  [[nodiscard]] SizeType num_key_columns() const;
+
+  LocalGroupbyCodeContainer const* code_;
+  SizeType agg_state_size_;
+  std::vector<SizeType> key_input_column_indices_;
+  std::vector<DataType> key_column_types_;
+  std::vector<DataType> output_agg_column_types_;
+  // Maximum number of block-local groups the preaggregation step may create before
+  // spilling. A zero value disables the preaggregation fast path. This is limited by the
+  // shared-memory size.
+  SizeType cardinality_threshold_{0};
+  SizeType max_agg_locations_{0};
+};
+
+}  // namespace dbcompiler

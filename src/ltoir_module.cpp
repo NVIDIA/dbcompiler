@@ -30,6 +30,11 @@ namespace dbcompiler {
 
 namespace {
 
+/// `-I` flag pointing at the project `include` directory so runtime NVRTC sources can include the
+/// JIT helper headers (e.g. `<dbcompiler/nvrtc/row_hasher.cuh>`). DBCOMPILER_JIT_INCLUDE_PATH is
+/// defined by CMake.
+std::string const jit_include_opt = std::string{"-I"} + DBCOMPILER_JIT_INCLUDE_PATH;
+
 /// Compute capability of the current device, formatted as both `-arch=` flags expected by
 /// NVRTC (sm_XX) and libNVVM (compute_XX). They are the same XX, only the prefix differs.
 struct CudaArchArgs {
@@ -54,7 +59,8 @@ std::vector<char> compile_nvrtc_to_ltoir(std::string const& source,
   DBCOMPILER_NVRTC_TRY(
     nvrtcCreateProgram(&prog, source.c_str(), program_name, 0, nullptr, nullptr));
 
-  std::array<char const*, 3> nvrtc_opts = {"-dlto", arch, "-nvvm-version=nvvm-latest"};
+  std::array<char const*, 4> nvrtc_opts = {
+    "-dlto", arch, "-nvvm-version=nvvm-latest", jit_include_opt.c_str()};
   nvrtcResult const compile_result =
     nvrtcCompileProgram(prog, static_cast<int>(nvrtc_opts.size()), nvrtc_opts.data());
   if (compile_result != NVRTC_SUCCESS) {

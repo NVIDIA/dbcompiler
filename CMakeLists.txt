@@ -71,6 +71,10 @@ add_library(dbcompiler
   src/catalog.cpp
   src/ltoir_module.cpp
   src/operator/filter/filter.cpp
+  src/operator/global_groupby/global_groupby.cpp
+  src/operator/groupby_common/helper.cpp
+  src/operator/groupby_common/varlen_gather.cu
+  src/operator/local_groupby/local_groupby.cpp
   src/operator/table_scan/table_scan.cpp
   src/plan/expression_compiler.cpp
   src/plan/llvm_emitter.cpp
@@ -84,11 +88,17 @@ add_library(dbcompiler
   src/table/string_conversion.cu
   src/table/table.cpp
   src/types.cpp
+  src/utilities/device.cpp
   src/utilities/parquet_loader.cpp
   src/utilities/random.cu
 )
 target_include_directories(dbcompiler PUBLIC "${CMAKE_CURRENT_LIST_DIR}/include")
 target_include_directories(dbcompiler PRIVATE ${CUDAToolkit_INCLUDE_DIRS})
+# Expose the project include directory to runtime NVRTC compilation (passed as `-I` in
+# ltoir_module.cpp) so JIT sources can include the helper headers under dbcompiler/nvrtc/, such as
+# row_hasher.cuh and row_comparator.cuh.
+target_compile_definitions(dbcompiler PRIVATE
+  DBCOMPILER_JIT_INCLUDE_PATH="${CMAKE_CURRENT_LIST_DIR}/include")
 # Treat LLVM and libNVVM headers as SYSTEM so GCC suppresses diagnostics inside third-party
 # code and -Werror does not trip on issues outside our control.
 target_include_directories(dbcompiler SYSTEM PRIVATE ${LLVM_INCLUDE_DIRS} ${NVVM_INCLUDE_DIR})
@@ -106,6 +116,16 @@ target_link_libraries(dbcompiler PRIVATE ${NVJITLINK_LIB})
 
 add_library(dbcompiler_ltoir STATIC
   src/operator/filter/filter_kernel.cu
+  src/operator/global_groupby/global_groupby_accumulate_kernel.cu
+  src/operator/global_groupby/global_groupby_extract_kernel.cu
+  src/operator/groupby_common/groupby_init_kernel.cu
+  src/operator/local_groupby/local_groupby_accumulate_filtered_kernel.cu
+  src/operator/local_groupby/local_groupby_accumulate_unfiltered_kernel.cu
+  src/operator/local_groupby/local_groupby_extract_kernel.cu
+  src/operator/local_groupby/preagg_aggregate_filtered_kernel.cu
+  src/operator/local_groupby/preagg_aggregate_kernel.cu
+  src/operator/local_groupby/preagg_mapping_filtered_kernel.cu
+  src/operator/local_groupby/preagg_mapping_kernel.cu
   src/operator/reduce/reduce_kernel.cu
   src/operator/reduce/reduce_unfiltered_kernel.cu
 )
@@ -123,11 +143,41 @@ set(REDUCE_FILTERED_KERNEL_LTOIR_PATH
   "${CMAKE_CURRENT_BINARY_DIR}/CMakeFiles/dbcompiler_ltoir.dir/src/operator/reduce/reduce_kernel.cu.o")
 set(REDUCE_UNFILTERED_KERNEL_LTOIR_PATH
   "${CMAKE_CURRENT_BINARY_DIR}/CMakeFiles/dbcompiler_ltoir.dir/src/operator/reduce/reduce_unfiltered_kernel.cu.o")
+set(GROUPBY_INIT_LTOIR_PATH
+  "${CMAKE_CURRENT_BINARY_DIR}/CMakeFiles/dbcompiler_ltoir.dir/src/operator/groupby_common/groupby_init_kernel.cu.o")
+set(LOCAL_GROUPBY_ACCUMULATE_FILTERED_LTOIR_PATH
+  "${CMAKE_CURRENT_BINARY_DIR}/CMakeFiles/dbcompiler_ltoir.dir/src/operator/local_groupby/local_groupby_accumulate_filtered_kernel.cu.o")
+set(LOCAL_GROUPBY_ACCUMULATE_UNFILTERED_LTOIR_PATH
+  "${CMAKE_CURRENT_BINARY_DIR}/CMakeFiles/dbcompiler_ltoir.dir/src/operator/local_groupby/local_groupby_accumulate_unfiltered_kernel.cu.o")
+set(LOCAL_GROUPBY_EXTRACT_LTOIR_PATH
+  "${CMAKE_CURRENT_BINARY_DIR}/CMakeFiles/dbcompiler_ltoir.dir/src/operator/local_groupby/local_groupby_extract_kernel.cu.o")
+set(PREAGG_MAPPING_LTOIR_PATH
+  "${CMAKE_CURRENT_BINARY_DIR}/CMakeFiles/dbcompiler_ltoir.dir/src/operator/local_groupby/preagg_mapping_kernel.cu.o")
+set(PREAGG_MAPPING_FILTERED_LTOIR_PATH
+  "${CMAKE_CURRENT_BINARY_DIR}/CMakeFiles/dbcompiler_ltoir.dir/src/operator/local_groupby/preagg_mapping_filtered_kernel.cu.o")
+set(PREAGG_AGGREGATE_LTOIR_PATH
+  "${CMAKE_CURRENT_BINARY_DIR}/CMakeFiles/dbcompiler_ltoir.dir/src/operator/local_groupby/preagg_aggregate_kernel.cu.o")
+set(PREAGG_AGGREGATE_FILTERED_LTOIR_PATH
+  "${CMAKE_CURRENT_BINARY_DIR}/CMakeFiles/dbcompiler_ltoir.dir/src/operator/local_groupby/preagg_aggregate_filtered_kernel.cu.o")
+set(GLOBAL_GROUPBY_ACCUMULATE_LTOIR_PATH
+  "${CMAKE_CURRENT_BINARY_DIR}/CMakeFiles/dbcompiler_ltoir.dir/src/operator/global_groupby/global_groupby_accumulate_kernel.cu.o")
+set(GLOBAL_GROUPBY_EXTRACT_LTOIR_PATH
+  "${CMAKE_CURRENT_BINARY_DIR}/CMakeFiles/dbcompiler_ltoir.dir/src/operator/global_groupby/global_groupby_extract_kernel.cu.o")
 
 target_compile_definitions(dbcompiler PRIVATE
   FILTER_KERNEL_LTOIR_PATH="${FILTER_KERNEL_LTOIR_PATH}"
   REDUCE_FILTERED_KERNEL_LTOIR_PATH="${REDUCE_FILTERED_KERNEL_LTOIR_PATH}"
-  REDUCE_UNFILTERED_KERNEL_LTOIR_PATH="${REDUCE_UNFILTERED_KERNEL_LTOIR_PATH}")
+  REDUCE_UNFILTERED_KERNEL_LTOIR_PATH="${REDUCE_UNFILTERED_KERNEL_LTOIR_PATH}"
+  GROUPBY_INIT_LTOIR_PATH="${GROUPBY_INIT_LTOIR_PATH}"
+  LOCAL_GROUPBY_ACCUMULATE_FILTERED_LTOIR_PATH="${LOCAL_GROUPBY_ACCUMULATE_FILTERED_LTOIR_PATH}"
+  LOCAL_GROUPBY_ACCUMULATE_UNFILTERED_LTOIR_PATH="${LOCAL_GROUPBY_ACCUMULATE_UNFILTERED_LTOIR_PATH}"
+  LOCAL_GROUPBY_EXTRACT_LTOIR_PATH="${LOCAL_GROUPBY_EXTRACT_LTOIR_PATH}"
+  PREAGG_MAPPING_LTOIR_PATH="${PREAGG_MAPPING_LTOIR_PATH}"
+  PREAGG_MAPPING_FILTERED_LTOIR_PATH="${PREAGG_MAPPING_FILTERED_LTOIR_PATH}"
+  PREAGG_AGGREGATE_LTOIR_PATH="${PREAGG_AGGREGATE_LTOIR_PATH}"
+  PREAGG_AGGREGATE_FILTERED_LTOIR_PATH="${PREAGG_AGGREGATE_FILTERED_LTOIR_PATH}"
+  GLOBAL_GROUPBY_ACCUMULATE_LTOIR_PATH="${GLOBAL_GROUPBY_ACCUMULATE_LTOIR_PATH}"
+  GLOBAL_GROUPBY_EXTRACT_LTOIR_PATH="${GLOBAL_GROUPBY_EXTRACT_LTOIR_PATH}")
 add_dependencies(dbcompiler dbcompiler_ltoir)
 
 # ##################################################################################################

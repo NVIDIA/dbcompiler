@@ -1,13 +1,1 @@
-# Code Style
-
-- Use descriptive variable names. For example, `row_idx` over `i`, `col_idx` over `j`, `output_idx` over `idx`.
-- Use `underscore_style` for constants instead of `kCamelCase`. For example, `days_in_a_week` over `kDaysInAWeek`. Use `UpperCamelCase` for our own types.
-- The maximum line length is 100 in C++/CUDA source code, and documentation comments should be filled to that width where practical.
-- Do not hard-wrap paragraphs in Markdown docs. Each paragraph should be a single line.
-- Use explicit simple types instead of `auto` where the type is obvious (e.g., `SizeType` or `Column`). Complex types like `std::unique_ptr<rmm::device_uvector<void*>>` should still use `auto` if needed.
-
-# Workflow
-
-- After changing C/C++/CUDA source files, use clang-format with the style specified in the `.clang-format` file in the project root.
-- Check if we can use helper functions in `include/dbcompiler/utilities` to simplify the implementation.
-- If a feature is left unimplemented on purpose, fail loudly by throwing `NotImplementedError`.
+AGENTS.md

@@ -11,30 +11,13 @@
  */
 
 #include <dbcompiler/error.hpp>
+#include <dbcompiler/primitive/gather.cuh>
 #include <dbcompiler/table/pos_list.hpp>
 #include <dbcompiler/table/table.hpp>
-#include <dbcompiler/utilities/helper.hpp>
 
-#include <algorithm>
 #include <unordered_map>
 
 namespace dbcompiler {
-
-namespace {
-
-template <typename T>
-__global__ void gather_kernel(T const* __restrict__ input,
-                              SizeType const* __restrict__ indices,
-                              T* __restrict__ output,
-                              SizeType num_rows)
-{
-  for (SizeType row_idx = blockIdx.x * blockDim.x + threadIdx.x; row_idx < num_rows;
-       row_idx += blockDim.x * gridDim.x) {
-    output[row_idx] = input[indices[row_idx]];
-  }
-}
-
-}  // namespace
 
 std::shared_ptr<rmm::device_uvector<SizeType>> compose_pos_list(
   rmm::device_uvector<SizeType> const* existing,
@@ -48,13 +31,8 @@ std::shared_ptr<rmm::device_uvector<SizeType>> compose_pos_list(
   auto const num_elements = static_cast<SizeType>(map->size());
   auto output = std::make_shared<rmm::device_uvector<SizeType>>(num_elements, stream, mr);
 
-  if (num_elements > 0) {
-    constexpr SizeType block_size    = 128;
-    constexpr SizeType max_grid_size = 10000;
-    auto const grid_size = std::min(divide_round_up(num_elements, block_size), max_grid_size);
-    gather_kernel<SizeType><<<grid_size, block_size, 0, stream.value()>>>(
-      existing->data(), map->data(), output->data(), num_elements);
-  }
+  detail::launch_gather<SizeType>(
+    existing->data(), map->data(), output->data(), num_elements, stream);
 
   return output;
 }

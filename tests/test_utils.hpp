@@ -14,11 +14,14 @@
 
 #include <dbcompiler/error.hpp>
 #include <dbcompiler/table/column.hpp>
+#include <dbcompiler/table/string_conversion.hpp>
 #include <dbcompiler/table/table.hpp>
 #include <dbcompiler/types.hpp>
+#include <dbcompiler/utilities/memory.hpp>
 
 #include <rmm/cuda_stream_view.hpp>
 #include <rmm/device_buffer.hpp>
+#include <rmm/device_uvector.hpp>
 #include <rmm/mr/per_device_resource.hpp>
 #include <rmm/resource_ref.hpp>
 
@@ -27,8 +30,10 @@
 #include <gtest/gtest.h>
 
 #include <cstdint>
+#include <cstring>
 #include <memory>
 #include <numeric>
+#include <string>
 #include <vector>
 
 namespace dbcompiler::test {
@@ -62,6 +67,28 @@ inline std::unique_ptr<Column> make_int64_column(std::vector<int64_t> const& hos
     DataType{DataType::INT64}, static_cast<SizeType>(host_data.size()), std::move(buffer));
 }
 
+/// Builds an owning BOOL column (1 byte per row) from a host vector.
+inline std::unique_ptr<Column> make_bool_column(std::vector<uint8_t> const& host_data,
+                                                rmm::cuda_stream_view stream)
+{
+  std::unique_ptr<rmm::device_buffer> buffer = copy_host_to_device(host_data, stream);
+  stream.synchronize();
+  return std::make_unique<Column>(
+    DataType{DataType::BOOL}, static_cast<SizeType>(host_data.size()), std::move(buffer));
+}
+
+/// Builds an owning DECIMAL64 column (int64 storage) with the given scale from a host vector.
+inline std::unique_ptr<Column> make_decimal64_column(std::vector<int64_t> const& host_data,
+                                                     int32_t scale,
+                                                     rmm::cuda_stream_view stream)
+{
+  std::unique_ptr<rmm::device_buffer> buffer = copy_host_to_device(host_data, stream);
+  stream.synchronize();
+  return std::make_unique<Column>(DataType{DataType::DECIMAL64, scale},
+                                  static_cast<SizeType>(host_data.size()),
+                                  std::move(buffer));
+}
+
 /// Builds an owning nullable int32 Column with a materialized validity mask.
 inline std::unique_ptr<Column> make_int32_column_with_validity(
   std::vector<int32_t> const& host_data,
@@ -88,6 +115,40 @@ inline std::unique_ptr<Column> make_int32_column_nullable_no_mask(
                                   Buffer{std::move(data_buf)});
 }
 
+/// Builds an owning STRING column from host strings via the library offsets->StringView path.
+inline std::unique_ptr<Column> make_string_column(std::vector<std::string> const& strings,
+                                                  rmm::cuda_stream_view stream,
+                                                  rmm::device_async_resource_ref mr)
+{
+  SizeType const num_rows = static_cast<SizeType>(strings.size());
+  std::vector<int32_t> host_offsets(strings.size() + 1, 0);
+  for (std::size_t row_idx = 0; row_idx < strings.size(); ++row_idx) {
+    host_offsets[row_idx + 1] =
+      host_offsets[row_idx] + static_cast<int32_t>(strings[row_idx].size());
+  }
+  std::vector<char> host_chars(static_cast<std::size_t>(host_offsets.back()));
+  for (std::size_t row_idx = 0; row_idx < strings.size(); ++row_idx) {
+    std::memcpy(
+      host_chars.data() + host_offsets[row_idx], strings[row_idx].data(), strings[row_idx].size());
+  }
+
+  auto d_offsets = copy_to_device(host_offsets, stream, mr);
+  auto d_chars   = copy_to_device(host_chars, stream, mr);
+  stream.synchronize();
+
+  ColumnContents contents = convert_offsets_to_string_column<int32_t>(
+    d_offsets->data(), d_chars->data(), num_rows, stream, mr);
+  stream.synchronize();
+  return std::make_unique<Column>(std::move(contents));
+}
+
+/// Copies a host index vector into a device position list.
+inline std::shared_ptr<rmm::device_uvector<SizeType>> make_pos_list(
+  std::vector<SizeType> const& indices,
+  rmm::cuda_stream_view stream,
+  rmm::device_async_resource_ref mr)
+{ return std::shared_ptr<rmm::device_uvector<SizeType>>(copy_to_device(indices, stream, mr)); }
+
 /// Builds a single-column int32 input table.
 inline std::unique_ptr<Table> make_int32_table(std::vector<int32_t> const& host_data,
                                                rmm::cuda_stream_view stream)
@@ -106,6 +167,15 @@ inline std::unique_ptr<Table> make_int32_partition(SizeType start,
   std::vector<int32_t> data(num_rows);
   std::iota(data.begin(), data.end(), static_cast<int32_t>(start));
   return make_int32_table(data, stream);
+}
+
+/// Wraps a single column in a table sized to that column's row count.
+inline std::unique_ptr<Table> single_col_table(std::unique_ptr<Column> column)
+{
+  SizeType const num_rows = column->num_rows();
+  std::vector<std::unique_ptr<Column>> columns;
+  columns.push_back(std::move(column));
+  return std::make_unique<Table>(num_rows, std::move(columns));
 }
 
 template <typename T>
@@ -137,6 +207,44 @@ inline std::vector<uint8_t> read_validity(Column const* column,
     host_validity.data(), column->validity(), num_rows, cudaMemcpyDeviceToHost, stream.value()));
   stream.synchronize();
   return host_validity;
+}
+
+/// Reads a materialized (position-list-free) STRING column back into host strings.
+inline std::vector<std::string> read_strings(Column const* column,
+                                             SizeType num_rows,
+                                             rmm::cuda_stream_view stream,
+                                             rmm::device_async_resource_ref mr)
+{
+  if (num_rows == 0) { return {}; }
+  OffsetCharsBuffers buffers = convert_string_column_to_offsets<int32_t>(
+    static_cast<unsigned long long const*>(column->data()),
+    static_cast<char const*>(column->varlen()),
+    num_rows,
+    stream,
+    mr);
+
+  std::vector<int32_t> host_offsets(num_rows + 1);
+  DBCOMPILER_CUDA_TRY(cudaMemcpyAsync(host_offsets.data(),
+                                      buffers.offsets->data(),
+                                      (num_rows + 1) * sizeof(int32_t),
+                                      cudaMemcpyDeviceToHost,
+                                      stream.value()));
+  std::vector<char> host_chars(buffers.total_chars);
+  if (buffers.total_chars > 0) {
+    DBCOMPILER_CUDA_TRY(cudaMemcpyAsync(host_chars.data(),
+                                        buffers.chars->data(),
+                                        buffers.total_chars,
+                                        cudaMemcpyDeviceToHost,
+                                        stream.value()));
+  }
+  stream.synchronize();
+
+  std::vector<std::string> result(num_rows);
+  for (SizeType row_idx = 0; row_idx < num_rows; ++row_idx) {
+    result[row_idx].assign(host_chars.data() + host_offsets[row_idx],
+                           host_offsets[row_idx + 1] - host_offsets[row_idx]);
+  }
+  return result;
 }
 
 class TestWithRmm : public ::testing::Test {

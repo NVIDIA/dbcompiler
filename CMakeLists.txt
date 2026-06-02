@@ -79,6 +79,7 @@ add_library(dbcompiler
   src/plan/expression_compiler.cpp
   src/plan/llvm_emitter.cpp
   src/operator/reduce/reduce.cpp
+  src/primitive/concatenate.cu
   src/runtime/execute.cpp
   src/table/null_mask.cu
   src/table/buffer.cpp

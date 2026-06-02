@@ -10,6 +10,8 @@
  * its affiliates is strictly prohibited.
  */
 
+#include "test_utils.hpp"
+
 #include <dbcompiler/error.hpp>
 #include <dbcompiler/table/column.hpp>
 #include <dbcompiler/table/cudf_conversion.hpp>
@@ -875,10 +877,7 @@ TEST_F(CudfConversionTest, ToCudfRejectsPositionList)
   auto const num_rows       = static_cast<SizeType>(data.size());
 
   std::vector<SizeType> indices_h = {0, 2};
-  auto indices = std::make_shared<rmm::device_uvector<SizeType>>(indices_h.size(), stream);
-  cudaMemcpy(
-    indices->data(), indices_h.data(), indices_h.size() * sizeof(SizeType), cudaMemcpyHostToDevice);
-  col->reindex(indices);
+  col->reindex(dbcompiler::test::make_pos_list(indices_h, stream, mr()));
 
   std::vector<std::unique_ptr<dbcompiler::Column>> columns;
   columns.push_back(std::move(col));

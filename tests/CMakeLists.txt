@@ -75,6 +75,10 @@ add_executable(catalog_test catalog_test.cpp)
 target_link_libraries(catalog_test PRIVATE dbcompiler GTest::gtest_main)
 gtest_discover_tests(catalog_test)
 
+add_executable(concatenate_test concatenate_test.cpp)
+target_link_libraries(concatenate_test PRIVATE dbcompiler GTest::gtest_main)
+gtest_discover_tests(concatenate_test WORKING_DIRECTORY ${CMAKE_RUNTIME_OUTPUT_DIRECTORY})
+
 add_executable(table_view_test table_view_test.cpp)
 target_link_libraries(table_view_test PRIVATE dbcompiler GTest::gtest_main)
 gtest_discover_tests(table_view_test)

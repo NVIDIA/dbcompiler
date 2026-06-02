@@ -15,10 +15,6 @@
 #include <dbcompiler/error.hpp>
 #include <dbcompiler/types.hpp>
 
-#include <rmm/device_uvector.hpp>
-
-#include <cuda_runtime.h>
-
 #include <gtest/gtest.h>
 
 #include <cstdint>
@@ -35,6 +31,7 @@ using dbcompiler::SizeType;
 using dbcompiler::Table;
 using dbcompiler::test::make_int32_column;
 using dbcompiler::test::make_int64_column;
+using dbcompiler::test::make_pos_list;
 using dbcompiler::test::read_int32_column;
 
 class TableViewTest : public dbcompiler::test::TestWithRmm {};
@@ -142,14 +139,7 @@ TEST_F(TableViewTest, RejectsPosListColumn)
 
   // Attach a position list to the column so the projected-view path must reject it.
   std::vector<SizeType> pos_list_host{0u, 2u, 4u};
-  auto pos_list = std::make_shared<rmm::device_uvector<SizeType>>(pos_list_host.size(), stream());
-  DBCOMPILER_CUDA_TRY(cudaMemcpyAsync(pos_list->data(),
-                                      pos_list_host.data(),
-                                      pos_list_host.size() * sizeof(SizeType),
-                                      cudaMemcpyHostToDevice,
-                                      stream().value()));
-  stream().synchronize();
-  table.column(0)->reindex(std::move(pos_list));
+  table.column(0)->reindex(make_pos_list(pos_list_host, stream(), mr()));
 
   EXPECT_THROW((void)table.view(0u, 3u, {0u}), dbcompiler::NotImplementedError);
 }

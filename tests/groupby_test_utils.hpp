@@ -253,33 +253,6 @@ inline std::unique_ptr<Table> make_key_value_table(std::vector<int32_t> const& k
   return std::make_unique<Table>(static_cast<SizeType>(keys.size()), std::move(columns));
 }
 
-inline std::unique_ptr<Column> make_string_column(std::vector<std::string> const& strings,
-                                                  rmm::cuda_stream_view stream,
-                                                  rmm::device_async_resource_ref mr)
-{
-  std::vector<int32_t> offsets(strings.size() + 1, 0);
-  for (std::size_t row_idx = 0; row_idx < strings.size(); ++row_idx) {
-    offsets[row_idx + 1] = offsets[row_idx] + static_cast<int32_t>(strings[row_idx].size());
-  }
-
-  std::vector<char> chars;
-  chars.reserve(static_cast<std::size_t>(offsets.back()));
-  for (std::string const& value : strings) {
-    chars.insert(chars.end(), value.begin(), value.end());
-  }
-
-  std::unique_ptr<rmm::device_buffer> offsets_buf = copy_host_to_device(offsets, stream);
-  std::unique_ptr<rmm::device_buffer> chars_buf   = copy_host_to_device(chars, stream);
-  ColumnContents contents =
-    convert_offsets_to_string_column<int32_t>(static_cast<int32_t const*>(offsets_buf->data()),
-                                              static_cast<char const*>(chars_buf->data()),
-                                              static_cast<SizeType>(strings.size()),
-                                              stream,
-                                              mr);
-  stream.synchronize();
-  return std::make_unique<Column>(std::move(contents));
-}
-
 inline std::unique_ptr<Table> make_mapped_string_value_table(std::vector<std::string> const& keys,
                                                              std::vector<int64_t> const& values,
                                                              rmm::cuda_stream_view stream,

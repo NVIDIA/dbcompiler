@@ -216,6 +216,34 @@ LocalGroupbyCodeContainer::LocalGroupbyCodeContainer(NvrtcSource hasher_source,
 {
 }
 
+LocalGroupbyCodeContainer::LocalGroupbyCodeContainer(NvvmSource groupby_source, bool use_preagg)
+  : ltoir_module_{{}, {std::move(groupby_source)}, local_groupby_kernel_objects(false, use_preagg)},
+    init_kernel_{ltoir_module_.get_function("groupby_init_kernel")},
+    accumulate_kernel_{ltoir_module_.get_function("local_groupby_accumulate_kernel")},
+    extract_kernel_{ltoir_module_.get_function("local_groupby_extract_kernel")},
+    preagg_mapping_kernel_{use_preagg ? ltoir_module_.get_function("preagg_mapping_kernel")
+                                      : nullptr},
+    preagg_aggregate_kernel_{use_preagg ? ltoir_module_.get_function("preagg_aggregate_kernel")
+                                        : nullptr}
+{
+}
+
+LocalGroupbyCodeContainer::LocalGroupbyCodeContainer(NvvmSource groupby_source,
+                                                     NvvmSource filter_source,
+                                                     bool use_preagg)
+  : ltoir_module_{{},
+                  {std::move(groupby_source), std::move(filter_source)},
+                  local_groupby_kernel_objects(true, use_preagg)},
+    init_kernel_{ltoir_module_.get_function("groupby_init_kernel")},
+    accumulate_kernel_{ltoir_module_.get_function("local_groupby_accumulate_kernel")},
+    extract_kernel_{ltoir_module_.get_function("local_groupby_extract_kernel")},
+    preagg_mapping_kernel_{use_preagg ? ltoir_module_.get_function("preagg_mapping_kernel")
+                                      : nullptr},
+    preagg_aggregate_kernel_{use_preagg ? ltoir_module_.get_function("preagg_aggregate_kernel")
+                                        : nullptr}
+{
+}
+
 JitTimings const& LocalGroupbyCodeContainer::jit_timings() const
 { return ltoir_module_.jit_timings(); }
 

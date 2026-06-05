@@ -30,9 +30,10 @@ namespace dbcompiler {
 /**
  * @brief Compiled local-groupby fragments linked with precompiled groupby kernels.
  *
- * Compiles caller-supplied hash, equality, aggregate, and extract fragments into LTO IR via
- * NVRTC, then links them with the precompiled local groupby kernel LTO IR using nvJitLink.
- * The compiled code can be shared across multiple LocalGroupbyOperator instances.
+ * Compiles caller-supplied hash, equality, aggregate, and extract fragments into LTO IR -- via
+ * NVRTC (C++ source ctors) or libNVVM (LLVM bitcode ctors, the codegen path) -- then links them
+ * with the precompiled local groupby kernel LTO IR using nvJitLink. The compiled code can be
+ * shared across multiple LocalGroupbyOperator instances.
  *
  * The five required sources must define:
  * @code
@@ -97,6 +98,29 @@ class LocalGroupbyCodeContainer {
                             NvrtcSource update_source,
                             NvrtcSource extract_source,
                             NvrtcSource filter_source,
+                            bool use_preagg = false);
+
+  /**
+   * @brief Compiles unfiltered local-groupby fragments from a single libNVVM bitcode module.
+   *
+   * Entry point for the LLVM codegen path, mirroring ReduceCodeContainer's NVVM ctor. The bitcode
+   * must define all five fragment symbols (`row_hash`, `row_equal`, `aggregate_init`,
+   * `aggregate_update`, `aggregate_extract`).
+   *
+   * @param[in] groupby_source libNVVM bitcode defining the five groupby fragments.
+   * @param[in] use_preagg     Whether to link the local preaggregation kernels.
+   */
+  explicit LocalGroupbyCodeContainer(NvvmSource groupby_source, bool use_preagg = false);
+
+  /**
+   * @brief Compiles filtered local-groupby fragments from libNVVM bitcode.
+   *
+   * @param[in] groupby_source libNVVM bitcode defining the five groupby fragments.
+   * @param[in] filter_source  libNVVM bitcode defining `filter_predicate`.
+   * @param[in] use_preagg     Whether to link the local preaggregation kernels.
+   */
+  LocalGroupbyCodeContainer(NvvmSource groupby_source,
+                            NvvmSource filter_source,
                             bool use_preagg = false);
 
   /**

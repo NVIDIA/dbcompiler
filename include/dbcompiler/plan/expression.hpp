@@ -202,14 +202,13 @@ class BinaryExpression : public Expression {
    *
    * Arithmetic accepts INT32 / INT64 / DECIMAL64. INT32 and INT64 return the operand type.
    * DECIMAL64 derives a result scale per op: ADD/SUB require matching scales and preserve them; MUL
-   * sums the operand scales (computed in int64 and checked to fit in the int32 scale slot); DIV is
-   * rejected in v1 because a raw `sdiv i64` with a (lhs_scale - rhs_scale) result type silently
-   * truncates when the quotient is not integer-aligned. Comparison additionally accepts DATE and
-   * returns BOOL; DECIMAL64 comparison requires matching scales. Logical AND/OR returns BOOL and
-   * requires BOOL operands. In every category both operands must be non-nullable and share the same
-   * `type_id`. Throws LogicError on type / scale mismatch or scale overflow, and
-   * NotImplementedError when the operand type is well-formed but v1 does not yet support it (e.g.
-   * nullable operands, FLOAT*, STRING, DATE arithmetic, DECIMAL64 DIV).
+   * sums the operand scales; DIV subtracts them (result scale = lhs_scale - rhs_scale) and
+   * truncates toward zero -- both computed in int64 and checked to fit the int32 scale slot.
+   * Comparison additionally accepts DATE and returns BOOL; DECIMAL64 comparison requires matching
+   * scales. Logical AND/OR returns BOOL and requires BOOL operands. In every category both operands
+   * must be non-nullable and share the same `type_id`. Throws LogicError on type / scale mismatch
+   * or scale overflow, and NotImplementedError when the operand type is well-formed but v1 does not
+   * yet support it (e.g. nullable operands, FLOAT*, STRING, DATE arithmetic).
    */
   static DataType validate_and_compute_type(BinaryOperator op,
                                             Expression const& lhs,
@@ -255,16 +254,18 @@ class BinaryExpression : public Expression {
                                  "DECIMAL64 MUL result scale overflows int32");
               return DataType{DataType::DECIMAL64, static_cast<int32_t>(result_scale)};
             }
-            case BinaryOperator::DIV:
-              // v1 does not implement DECIMAL64 division. A raw sdiv i64 with a
-              // (lhs_scale - rhs_scale) result type silently truncates whenever the
-              // quotient is not integer-aligned (e.g. 0.2400 / 5.00 = 0.0480 but the
-              // raw path returns 0.04). Re-enable only after picking an explicit
-              // rescale / rounding strategy.
-              DBCOMPILER_EXPECTS(false,
-                                 "v1 BinaryExpression DIV on DECIMAL64 is not implemented",
-                                 NotImplementedError);
-              break;
+            case BinaryOperator::DIV: {
+              // Raw integer sdiv: result scale = lhs_scale - rhs_scale, truncated toward zero
+              // (FLOOR for non-negative operands). This drops fractional precision when the
+              // quotient is not integer-aligned (e.g. 0.2400 / 5.00 -> 0.04, not 0.048); callers
+              // that need more fractional digits must rescale the numerator beforehand. For AVG
+              // (sum / count, count being DECIMAL/INT scale 0) the result scale equals the
+              // numerator's scale.
+              int64_t const result_scale = int64_t{lhs_scale} - int64_t{rhs_scale};
+              DBCOMPILER_EXPECTS(result_scale >= INT32_MIN && result_scale <= INT32_MAX,
+                                 "DECIMAL64 DIV result scale overflows int32");
+              return DataType{DataType::DECIMAL64, static_cast<int32_t>(result_scale)};
+            }
             default: break;  // unreachable
           }
         }

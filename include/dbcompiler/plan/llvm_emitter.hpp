@@ -155,6 +155,224 @@ class LlvmIrEmitter {
    */
   [[nodiscard]] FusedAggregateBitcode emit_fused_aggregate(
     Expression const& predicate, std::vector<AggregationNode::Aggregate> const& aggregates) const;
+
+  /**
+   * @brief Output of emit_groupby_local_aggregate: one libNVVM bitcode buffer with the local
+   * groupby `aggregate_init` and `aggregate_update` symbols, the shared-state byte size, and the
+   * partial output column types (the local phase emits one column per shared partial).
+   *
+   * NOTE: this is the local-phase *aggregate* portion only (init + update over the shared partial
+   * state). The grouping `row_hash` / `row_equal` and the key-aware `aggregate_extract` are emitted
+   * by the full groupby emitter once key codegen lands; until then this bitcode is not yet
+   * complete enough to feed LocalGroupbyCodeContainer (which needs all five symbols).
+   */
+  struct GroupbyLocalAggregateBitcode {
+    NvvmSource aggregate_source;
+    SizeType state_size;
+    std::vector<DataType> partial_column_types;
+  };
+
+  /**
+   * @brief Emits the local groupby `aggregate_init` + `aggregate_update` into a fresh module.
+   *
+   * Uses the shared-state layout from `build_aggregate_layout`: each unique partial is one i64
+   * slot, `aggregate_init` zeroes them, and `aggregate_update` folds one raw input row into every
+   * partial (SUM partials evaluate their input expression via `ExpressionCompiler` and atomically
+   * add; the COUNT partial atomically adds one). The emitted functions use the groupby ABI
+   * `aggregate_update(state, columns, row_idx)` -- note the state-first parameter order, which
+   * differs from the reduce ABI.
+   *
+   * @param[in] aggregates Aggregates to lower (SUM / COUNT / AVG).
+   * @param[in] context    LLVMContext that owns the returned module. Must outlive the module.
+   */
+  [[nodiscard]] std::unique_ptr<llvm::Module> emit_groupby_local_aggregate_module(
+    std::vector<AggregationNode::Aggregate> const& aggregates, llvm::LLVMContext& context) const;
+
+  /**
+   * @brief Serializes emit_groupby_local_aggregate_module to bitcode plus state size and partial
+   * column types. The LLVMContext is created and destroyed internally.
+   */
+  [[nodiscard]] GroupbyLocalAggregateBitcode emit_groupby_local_aggregate(
+    std::vector<AggregationNode::Aggregate> const& aggregates) const;
+
+  /**
+   * @brief Output of emit_groupby_global_aggregate: one libNVVM bitcode buffer with the global
+   * groupby `aggregate_init` and `aggregate_update` symbols, the shared-state byte size, and the
+   * partial column types the global update consumes (identical to the local phase's partial
+   * output columns).
+   *
+   * NOTE: like the local variant, this is the *aggregate* portion only -- it does not yet include
+   * `row_hash` / `row_equal` or the key-aware `aggregate_extract`, so it is not yet complete enough
+   * to feed GlobalGroupbyCodeContainer.
+   */
+  struct GroupbyGlobalAggregateBitcode {
+    NvvmSource aggregate_source;
+    SizeType state_size;
+    std::vector<DataType> partial_column_types;
+  };
+
+  /**
+   * @brief Emits the global groupby `aggregate_init` + `aggregate_update` into a fresh module.
+   *
+   * `aggregate_init` zeroes the shared partial state (same as the local phase). `aggregate_update`
+   * merges one local partial-output row: each partial slot reads its partial input column -- at
+   * `num_key_columns + slot`, because the local output is laid out as key columns followed by the
+   * partials in layout order -- and atomically adds it. SUM and COUNT partials are merged
+   * identically (both are i64 partial columns). The groupby ABI `aggregate_update(state, columns,
+   * row_idx)` is used.
+   *
+   * @param[in] aggregates      Aggregates to lower; must match the aggregates used for the local
+   *                            phase so the partial layout (and thus the partial column order)
+   *                            agrees on both sides.
+   * @param[in] num_key_columns Number of grouping key columns that precede the partials in the
+   *                            local output table.
+   * @param[in] context         LLVMContext that owns the returned module. Must outlive the module.
+   */
+  [[nodiscard]] std::unique_ptr<llvm::Module> emit_groupby_global_aggregate_module(
+    std::vector<AggregationNode::Aggregate> const& aggregates,
+    SizeType num_key_columns,
+    llvm::LLVMContext& context) const;
+
+  /**
+   * @brief Serializes emit_groupby_global_aggregate_module to bitcode plus state size and partial
+   * column types. The LLVMContext is created and destroyed internally.
+   */
+  [[nodiscard]] GroupbyGlobalAggregateBitcode emit_groupby_global_aggregate(
+    std::vector<AggregationNode::Aggregate> const& aggregates, SizeType num_key_columns) const;
+
+  /**
+   * @brief Emits the groupby `row_equal` comparator into a fresh module.
+   *
+   * Signature `bool row_equal(ptr lhs_columns, i32 lhs_row, ptr rhs_columns, i32 rhs_row)`: two
+   * rows are equal iff every key column compares equal. lhs/rhs use distinct column-pointer arrays
+   * so the comparator works across chunks (global groupby). v1 supports bare, non-nullable
+   * ColumnRef keys of fixed-width type (INT32/INT64/DATE/DECIMAL64) and STRING; derived or nullable
+   * keys throw NotImplementedError. String keys compare via an internal helper (short strings as a
+   * masked StringView word, long strings as a varlen 4-byte-word loop).
+   *
+   * @param[in] keys    Grouping key expressions (each a non-nullable ColumnRef).
+   * @param[in] context LLVMContext that owns the returned module. Must outlive the module.
+   */
+  [[nodiscard]] std::unique_ptr<llvm::Module> emit_groupby_row_equal_module(
+    std::vector<std::shared_ptr<Expression const>> const& keys, llvm::LLVMContext& context) const;
+
+  /**
+   * @brief Emits the groupby `row_hash` hasher into a fresh module.
+   *
+   * Signature `uint32_t row_hash(ptr columns, i32 row_idx)`: folds every key column through an
+   * xxHash32-based hash (emitted inline as IR), chaining with the running hash as the next seed.
+   * The hash need not match any other hasher -- equal keys hash equally and `row_equal` decides
+   * group identity. v1 supports bare, non-nullable ColumnRef keys of fixed-width type and STRING
+   * (short strings hash the masked word; long strings fold varlen 4-byte words); derived or
+   * nullable keys throw NotImplementedError.
+   *
+   * @param[in] keys    Grouping key expressions (each a non-nullable ColumnRef).
+   * @param[in] context LLVMContext that owns the returned module. Must outlive the module.
+   */
+  [[nodiscard]] std::unique_ptr<llvm::Module> emit_groupby_row_hash_module(
+    std::vector<std::shared_ptr<Expression const>> const& keys, llvm::LLVMContext& context) const;
+
+  /**
+   * @brief Emits the LOCAL-phase `aggregate_extract` into a fresh module.
+   *
+   * Signature `void aggregate_extract(ptr input_columns, i32 input_row_idx, ptr state,
+   * ptr output_columns, i32 output_row_idx, i16 chunk_idx)`. Writes one output row per group: the
+   * key columns (copied verbatim from the representative row -- STRING keys copy the StringView
+   * word, which the operator later compacts) followed by every shared partial slot in layout order.
+   * This partial output is what the global phase consumes.
+   *
+   * @param[in] keys       Grouping key expressions (each a non-nullable ColumnRef).
+   * @param[in] aggregates Aggregates (define the shared partial layout; must match the update
+   * phase).
+   * @param[in] context    LLVMContext that owns the returned module. Must outlive the module.
+   */
+  [[nodiscard]] std::unique_ptr<llvm::Module> emit_groupby_local_extract_module(
+    std::vector<std::shared_ptr<Expression const>> const& keys,
+    std::vector<AggregationNode::Aggregate> const& aggregates,
+    llvm::LLVMContext& context) const;
+
+  /**
+   * @brief Emits the GLOBAL-phase `aggregate_extract` into a fresh module.
+   *
+   * Same signature as the local variant, but writes final values: STRING keys are written as a
+   * (chunk_idx | row_idx<<16) reference (resolved later by the varlen gather), SUM/COUNT outputs
+   * read their partial slot directly, and AVG outputs are sum / count truncated toward zero
+   * (== floor for non-negative operands).
+   *
+   * @param[in] keys       Grouping key expressions (each a non-nullable ColumnRef).
+   * @param[in] aggregates Aggregates (define the partial layout and the output ordering/functions).
+   * @param[in] context    LLVMContext that owns the returned module. Must outlive the module.
+   */
+  [[nodiscard]] std::unique_ptr<llvm::Module> emit_groupby_global_extract_module(
+    std::vector<std::shared_ptr<Expression const>> const& keys,
+    std::vector<AggregationNode::Aggregate> const& aggregates,
+    llvm::LLVMContext& context) const;
+
+  /**
+   * @brief Assembled LOCAL-phase groupby code + the metadata LocalGroupbyOperator needs.
+   *
+   * `groupby_source` holds the five groupby symbols (`row_hash`, `row_equal`, `aggregate_init`,
+   * local `aggregate_update`, local `aggregate_extract`) in one module. When the aggregation has a
+   * predicate it is fused: `filter_source` carries `filter_predicate` as a separate module and
+   * `has_filter` is true (feed both to the filtered container ctor); otherwise `has_filter` is
+   * false and `filter_source` is empty. `partial_column_types` are the local output's aggregate
+   * columns (one per shared partial); the key columns are described by `key_input_column_indices`
+   * (input column backing each output key) and `key_column_types`.
+   */
+  struct GroupbyLocalBitcode {
+    NvvmSource groupby_source;
+    NvvmSource filter_source;
+    bool has_filter;
+    SizeType state_size;
+    std::vector<SizeType> key_input_column_indices;
+    std::vector<DataType> key_column_types;
+    std::vector<DataType> partial_column_types;
+  };
+
+  /**
+   * @brief Assembled GLOBAL-phase groupby code + metadata. Same shape as the local variant but the
+   * `aggregate_update` merges partials, `aggregate_extract` writes finals, and there is no filter.
+   * `final_column_types` are the final output's aggregate columns (one per output aggregate).
+   */
+  struct GroupbyGlobalBitcode {
+    NvvmSource groupby_source;
+    SizeType state_size;
+    std::vector<SizeType> key_input_column_indices;
+    std::vector<DataType> key_column_types;
+    std::vector<DataType> final_column_types;
+  };
+
+  /**
+   * @brief Emits the five LOCAL groupby symbols into one fresh module (no filter; for testing).
+   */
+  [[nodiscard]] std::unique_ptr<llvm::Module> emit_local_groupby_module(
+    std::vector<std::shared_ptr<Expression const>> const& keys,
+    std::vector<AggregationNode::Aggregate> const& aggregates,
+    llvm::LLVMContext& context) const;
+
+  /**
+   * @brief Assembles the LOCAL-phase groupby bitcode and metadata from a (possibly null) predicate,
+   * the grouping keys, and the aggregates. A non-null predicate is lowered to a fused filter.
+   */
+  [[nodiscard]] GroupbyLocalBitcode emit_local_groupby(
+    Expression const* predicate,
+    std::vector<std::shared_ptr<Expression const>> const& keys,
+    std::vector<AggregationNode::Aggregate> const& aggregates) const;
+
+  /**
+   * @brief Emits the five GLOBAL groupby symbols into one fresh module (for testing).
+   */
+  [[nodiscard]] std::unique_ptr<llvm::Module> emit_global_groupby_module(
+    std::vector<std::shared_ptr<Expression const>> const& keys,
+    std::vector<AggregationNode::Aggregate> const& aggregates,
+    llvm::LLVMContext& context) const;
+
+  /**
+   * @brief Assembles the GLOBAL-phase groupby bitcode and metadata from the keys and aggregates.
+   */
+  [[nodiscard]] GroupbyGlobalBitcode emit_global_groupby(
+    std::vector<std::shared_ptr<Expression const>> const& keys,
+    std::vector<AggregationNode::Aggregate> const& aggregates) const;
 };
 
 }  // namespace dbcompiler

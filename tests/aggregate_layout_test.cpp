@@ -1,0 +1,158 @@
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights
+ * reserved. SPDX-License-Identifier: LicenseRef-NvidiaProprietary
+ *
+ * NVIDIA CORPORATION, its affiliates and licensors retain all intellectual
+ * property and proprietary rights in and to this material, related
+ * documentation and any modifications thereto. Any use, reproduction,
+ * disclosure or distribution of this material and related documentation
+ * without an express license agreement from NVIDIA CORPORATION or
+ * its affiliates is strictly prohibited.
+ */
+
+#include <dbcompiler/plan/aggregate.hpp>
+#include <dbcompiler/plan/aggregate_layout.hpp>
+#include <dbcompiler/plan/expression.hpp>
+#include <dbcompiler/types.hpp>
+
+#include <gtest/gtest.h>
+
+#include <cstdint>
+#include <memory>
+#include <vector>
+
+namespace {
+
+using dbcompiler::AggregationNode;
+using dbcompiler::BinaryExpression;
+using dbcompiler::BinaryOperator;
+using dbcompiler::ColumnRef;
+using dbcompiler::DataType;
+using dbcompiler::Expression;
+using dbcompiler::PartialAccumulator;
+using dbcompiler::SizeType;
+using Fn = AggregationNode::AggregateFunction;
+
+std::shared_ptr<Expression const> decimal_column(SizeType column_idx, int32_t scale)
+{ return std::make_shared<ColumnRef>(column_idx, DataType{DataType::DECIMAL64, scale}); }
+
+AggregationNode::Aggregate sum(std::shared_ptr<Expression const> expr)
+{ return AggregationNode::Aggregate{std::move(expr), Fn::SUM}; }
+
+AggregationNode::Aggregate avg(std::shared_ptr<Expression const> expr)
+{ return AggregationNode::Aggregate{std::move(expr), Fn::AVG}; }
+
+AggregationNode::Aggregate count_star() { return AggregationNode::Aggregate{nullptr, Fn::COUNT}; }
+
+void expect_decimal(DataType type, int32_t expected_scale)
+{
+  EXPECT_EQ(type.type_id(), DataType::DECIMAL64);
+  EXPECT_EQ(type.scale(), expected_scale);
+}
+
+// A single SUM produces one partial that the only output reads.
+TEST(AggregateLayoutTest, SingleSumOnePartial)
+{
+  std::vector<AggregationNode::Aggregate> aggregates{sum(decimal_column(2, 2))};
+  auto const layout = dbcompiler::build_aggregate_layout(aggregates);
+
+  ASSERT_EQ(layout.partials.size(), 1u);
+  EXPECT_EQ(layout.partials[0].kind, PartialAccumulator::Kind::sum);
+  EXPECT_EQ(layout.state_size_bytes, static_cast<SizeType>(sizeof(int64_t)));
+
+  ASSERT_EQ(layout.outputs.size(), 1u);
+  EXPECT_EQ(layout.outputs[0].function, Fn::SUM);
+  EXPECT_EQ(layout.outputs[0].sum_partial_idx, 0u);
+  expect_decimal(layout.outputs[0].output_type, 2);
+}
+
+// SUM(x) and AVG(x) on the same column share the sum partial; AVG adds one count partial.
+TEST(AggregateLayoutTest, SumAndAvgOnSameColumnShareSumPartial)
+{
+  std::vector<AggregationNode::Aggregate> aggregates{sum(decimal_column(2, 2)),
+                                                     avg(decimal_column(2, 2))};
+  auto const layout = dbcompiler::build_aggregate_layout(aggregates);
+
+  // One shared sum partial + one count partial.
+  ASSERT_EQ(layout.partials.size(), 2u);
+  EXPECT_EQ(layout.partials[0].kind, PartialAccumulator::Kind::sum);
+  EXPECT_EQ(layout.partials[1].kind, PartialAccumulator::Kind::count);
+
+  ASSERT_EQ(layout.outputs.size(), 2u);
+  // The SUM output and the AVG output point at the same sum partial.
+  EXPECT_EQ(layout.outputs[0].sum_partial_idx, layout.outputs[1].sum_partial_idx);
+  EXPECT_EQ(layout.outputs[1].function, Fn::AVG);
+  EXPECT_EQ(layout.outputs[1].count_partial_idx, 1u);
+}
+
+// SUMs over different columns do not merge.
+TEST(AggregateLayoutTest, DistinctColumnsDoNotMerge)
+{
+  std::vector<AggregationNode::Aggregate> aggregates{sum(decimal_column(2, 2)),
+                                                     sum(decimal_column(3, 2))};
+  auto const layout = dbcompiler::build_aggregate_layout(aggregates);
+
+  ASSERT_EQ(layout.partials.size(), 2u);
+  EXPECT_NE(layout.outputs[0].sum_partial_idx, layout.outputs[1].sum_partial_idx);
+}
+
+// COUNT(*) and every AVG share the single count partial.
+TEST(AggregateLayoutTest, CountSharedAcrossAvgsAndCountStar)
+{
+  std::vector<AggregationNode::Aggregate> aggregates{
+    avg(decimal_column(2, 2)), avg(decimal_column(3, 2)), count_star()};
+  auto const layout = dbcompiler::build_aggregate_layout(aggregates);
+
+  // sum(col2), sum(col3), count -> 3 partials.
+  ASSERT_EQ(layout.partials.size(), 3u);
+  SizeType const count_idx = layout.outputs[0].count_partial_idx;
+  EXPECT_EQ(layout.outputs[1].count_partial_idx, count_idx);
+  EXPECT_EQ(layout.outputs[2].count_partial_idx, count_idx);  // COUNT(*) reuses it
+  EXPECT_EQ(layout.partials[count_idx].kind, PartialAccumulator::Kind::count);
+}
+
+// The full Q1 aggregate set collapses to the 6 shared partials the hand-written fragments use.
+TEST(AggregateLayoutTest, Q1CollapsesToSixPartials)
+{
+  auto const qty      = decimal_column(2, 2);
+  auto const extprice = decimal_column(3, 2);
+  auto const discount = decimal_column(4, 2);
+  auto const tax      = decimal_column(5, 2);
+  // disc_price = extprice * discount (DECIMAL64 scale 4); charge = disc_price * tax (scale 6).
+  auto const disc_price =
+    std::make_shared<BinaryExpression>(BinaryOperator::MUL, extprice, discount);
+  auto const charge = std::make_shared<BinaryExpression>(BinaryOperator::MUL, disc_price, tax);
+
+  std::vector<AggregationNode::Aggregate> aggregates{sum(qty),
+                                                     sum(extprice),
+                                                     sum(disc_price),
+                                                     sum(charge),
+                                                     avg(qty),
+                                                     avg(extprice),
+                                                     avg(discount),
+                                                     count_star()};
+  auto const layout = dbcompiler::build_aggregate_layout(aggregates);
+
+  ASSERT_EQ(layout.partials.size(), 6u);
+  EXPECT_EQ(layout.state_size_bytes, static_cast<SizeType>(6 * sizeof(int64_t)));
+  ASSERT_EQ(layout.outputs.size(), 8u);
+
+  // AVG(qty) reuses SUM(qty)'s partial; AVG(extprice) reuses SUM(extprice)'s partial.
+  EXPECT_EQ(layout.outputs[4].sum_partial_idx, layout.outputs[0].sum_partial_idx);
+  EXPECT_EQ(layout.outputs[5].sum_partial_idx, layout.outputs[1].sum_partial_idx);
+
+  // All three AVGs and COUNT(*) share one count partial.
+  SizeType const count_idx = layout.outputs[4].count_partial_idx;
+  EXPECT_EQ(layout.outputs[5].count_partial_idx, count_idx);
+  EXPECT_EQ(layout.outputs[6].count_partial_idx, count_idx);
+  EXPECT_EQ(layout.outputs[7].count_partial_idx, count_idx);
+
+  // Output types: the four SUMs keep their scales, COUNT is INT64, the AVGs keep numerator scale.
+  expect_decimal(layout.outputs[0].output_type, 2);                     // sum(qty)
+  expect_decimal(layout.outputs[2].output_type, 4);                     // sum(disc_price)
+  expect_decimal(layout.outputs[3].output_type, 6);                     // sum(charge)
+  EXPECT_EQ(layout.outputs[7].output_type.type_id(), DataType::INT64);  // count(*)
+  expect_decimal(layout.outputs[6].output_type, 2);                     // avg(discount)
+}
+
+}  // namespace

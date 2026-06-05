@@ -76,6 +76,7 @@ add_library(dbcompiler
   src/operator/groupby_common/varlen_gather.cu
   src/operator/local_groupby/local_groupby.cpp
   src/operator/table_scan/table_scan.cpp
+  src/plan/aggregate_layout.cpp
   src/plan/expression_compiler.cpp
   src/plan/llvm_emitter.cpp
   src/operator/reduce/reduce.cpp

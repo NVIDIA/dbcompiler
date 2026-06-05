@@ -16,6 +16,11 @@ add_executable(expression_test expression_test.cpp)
 target_link_libraries(expression_test PRIVATE dbcompiler GTest::gtest_main)
 gtest_discover_tests(expression_test WORKING_DIRECTORY ${CMAKE_RUNTIME_OUTPUT_DIRECTORY})
 
+# Pure-host test of the shared aggregate-state layout (partial dedup). No LLVM/CUDA needed.
+add_executable(aggregate_layout_test aggregate_layout_test.cpp)
+target_link_libraries(aggregate_layout_test PRIVATE dbcompiler GTest::gtest_main)
+gtest_discover_tests(aggregate_layout_test WORKING_DIRECTORY ${CMAKE_RUNTIME_OUTPUT_DIRECTORY})
+
 # Verifies the LLVM + libNVVM wiring from the root CMakeLists. dbcompiler links these
 # privately, so the test target picks them up directly here.
 add_executable(llvm_link_test llvm_link_test.cpp)

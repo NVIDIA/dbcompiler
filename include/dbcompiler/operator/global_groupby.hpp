@@ -31,9 +31,10 @@ namespace dbcompiler {
 /**
  * @brief Compiled global-groupby fragments linked with precompiled groupby kernels.
  *
- * Compiles caller-supplied hash, equality, aggregate, and extract fragments into LTO IR via
- * NVRTC, then links them with the precompiled global groupby kernel LTO IR using nvJitLink.
- * The compiled code can be shared across multiple GlobalGroupbyOperator instances.
+ * Compiles caller-supplied hash, equality, aggregate, and extract fragments into LTO IR -- via
+ * NVRTC (C++ source ctor) or libNVVM (LLVM bitcode ctor, the codegen path) -- then links them
+ * with the precompiled global groupby kernel LTO IR using nvJitLink. The compiled code can be
+ * shared across multiple GlobalGroupbyOperator instances.
  *
  * Fragment signatures match LocalGroupbyCodeContainer. `row_hash` and `row_equal` define the
  * grouping key. `aggregate_update` folds one row from the table passed to GlobalGroupbyOperator
@@ -57,6 +58,17 @@ class GlobalGroupbyCodeContainer {
                              NvrtcSource init_source,
                              NvrtcSource update_source,
                              NvrtcSource extract_source);
+
+  /**
+   * @brief Compiles global-groupby fragments from a single libNVVM bitcode module.
+   *
+   * Entry point for the LLVM codegen path, mirroring ReduceCodeContainer's NVVM ctor. The bitcode
+   * must define all five fragment symbols (`row_hash`, `row_equal`, `aggregate_init`,
+   * `aggregate_update`, `aggregate_extract`).
+   *
+   * @param[in] groupby_source libNVVM bitcode defining the five groupby fragments.
+   */
+  explicit GlobalGroupbyCodeContainer(NvvmSource groupby_source);
 
   /**
    * @brief Returns the JIT compilation timing breakdown.

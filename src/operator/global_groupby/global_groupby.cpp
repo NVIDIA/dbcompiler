@@ -83,6 +83,19 @@ GlobalGroupbyCodeContainer::GlobalGroupbyCodeContainer(NvrtcSource hasher_source
 {
 }
 
+GlobalGroupbyCodeContainer::GlobalGroupbyCodeContainer(NvvmSource groupby_source)
+  : ltoir_module_{
+      {},
+      {std::move(groupby_source)},
+      {KernelObject{GROUPBY_INIT_LTOIR_PATH, "groupby_init_kernel"},
+       KernelObject{GLOBAL_GROUPBY_ACCUMULATE_LTOIR_PATH, "global_groupby_accumulate_kernel"},
+       KernelObject{GLOBAL_GROUPBY_EXTRACT_LTOIR_PATH, "global_groupby_extract_kernel"}}},
+    init_kernel_{ltoir_module_.get_function("groupby_init_kernel")},
+    accumulate_kernel_{ltoir_module_.get_function("global_groupby_accumulate_kernel")},
+    extract_kernel_{ltoir_module_.get_function("global_groupby_extract_kernel")}
+{
+}
+
 JitTimings const& GlobalGroupbyCodeContainer::jit_timings() const
 { return ltoir_module_.jit_timings(); }
 

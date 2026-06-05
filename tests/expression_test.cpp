@@ -233,19 +233,6 @@ TEST(ExpressionTest, BinaryExpressionDecimal64MulAddsScales)
   EXPECT_EQ(mul_mixed.type(), dbcompiler::DataType(dbcompiler::DataType::DECIMAL64, 5));
 }
 
-TEST(ExpressionTest, BinaryExpressionDecimal64DivRejected)
-{
-  // v1 rejects DECIMAL64 division: a raw `sdiv i64` with a (lhs_scale - rhs_scale)
-  // result type silently truncates when the quotient is not integer-aligned. For example,
-  // 2400(s=4) / 500(s=2) represents 0.2400 / 5.00 = 0.0480, but the raw integer division
-  // returns 4 -> 0.04 at scale 2, off by 20%. Re-enable once an explicit rescale strategy
-  // is decided.
-  auto a = std::make_shared<dbcompiler::Literal>(dbcompiler::Literal::decimal64(2400, 4));
-  auto b = std::make_shared<dbcompiler::Literal>(dbcompiler::Literal::decimal64(500, 2));
-  EXPECT_THROW(dbcompiler::BinaryExpression(dbcompiler::BinaryOperator::DIV, a, b),
-               dbcompiler::NotImplementedError);
-}
-
 TEST(ExpressionTest, BinaryExpressionDecimal64MulRejectsScaleOverflow)
 {
   // MUL sums the operand scales. Two near-INT32_MAX scales would overflow int32; the
@@ -403,10 +390,10 @@ TEST(AggregationNodeTest, AllowsNullPredicateForUnfilteredAggregate)
   EXPECT_EQ(node.aggregates().size(), 1u);
 }
 
-TEST(AggregationNodeTest, RejectsNonEmptyKeyExpressions)
+TEST(AggregationNodeTest, CarriesKeyExpressions)
 {
-  // Group-by lowering is not implemented in v1; a caller that constructs a node with a
-  // key expression must get a loud error rather than a silent global aggregate.
+  // Grouped aggregation is supported (lowered via emit_local_groupby / emit_global_groupby), so the
+  // node now accepts key expressions and exposes them.
   auto col =
     std::make_shared<dbcompiler::ColumnRef>(0u, dbcompiler::DataType{dbcompiler::DataType::INT32});
   std::vector<dbcompiler::AggregationNode::Aggregate> aggregates{
@@ -416,9 +403,40 @@ TEST(AggregationNodeTest, RejectsNonEmptyKeyExpressions)
     std::make_shared<dbcompiler::ColumnRef>(1u, dbcompiler::DataType{dbcompiler::DataType::INT32});
   std::vector<std::shared_ptr<dbcompiler::Expression const>> keys{key};
 
-  EXPECT_THROW(
-    dbcompiler::AggregationNode(/*predicate=*/nullptr, aggregates, /*key_expressions=*/keys),
-    dbcompiler::NotImplementedError);
+  dbcompiler::AggregationNode node{/*predicate=*/nullptr, aggregates, /*key_expressions=*/keys};
+  ASSERT_EQ(node.key_expressions().size(), 1u);
+  EXPECT_EQ(node.key_expressions()[0], key);
+}
+
+// DECIMAL64 DIV result scale is lhs_scale - rhs_scale (raw integer division, truncating).
+TEST(BinaryExpressionTest, DecimalDivResultScaleIsScaleDifference)
+{
+  using namespace dbcompiler;
+  auto numerator   = std::make_shared<ColumnRef>(0u, DataType{DataType::DECIMAL64, 4});
+  auto denominator = std::make_shared<ColumnRef>(1u, DataType{DataType::DECIMAL64, 2});
+  BinaryExpression div{BinaryOperator::DIV, numerator, denominator};
+  EXPECT_EQ(div.type().type_id(), DataType::DECIMAL64);
+  EXPECT_EQ(div.type().scale(), 2);  // 4 - 2
+}
+
+// AVG shape: a DECIMAL64(s) sum divided by a scale-0 count keeps the numerator's scale.
+TEST(BinaryExpressionTest, DecimalDivByScaleZeroKeepsNumeratorScale)
+{
+  using namespace dbcompiler;
+  auto sum   = std::make_shared<ColumnRef>(0u, DataType{DataType::DECIMAL64, 2});
+  auto count = std::make_shared<ColumnRef>(1u, DataType{DataType::DECIMAL64, 0});
+  BinaryExpression avg{BinaryOperator::DIV, sum, count};
+  EXPECT_EQ(avg.type().scale(), 2);  // 2 - 0
+}
+
+// INT64 DIV stays INT64.
+TEST(BinaryExpressionTest, IntegerDivKeepsType)
+{
+  using namespace dbcompiler;
+  auto lhs = std::make_shared<ColumnRef>(0u, DataType{DataType::INT64});
+  auto rhs = std::make_shared<ColumnRef>(1u, DataType{DataType::INT64});
+  BinaryExpression div{BinaryOperator::DIV, lhs, rhs};
+  EXPECT_EQ(div.type().type_id(), DataType::INT64);
 }
 
 }  // namespace

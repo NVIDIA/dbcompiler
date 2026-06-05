@@ -51,6 +51,8 @@ class AggregationNode : public PlanNode {
  public:
   enum class AggregateFunction {
     SUM,
+    COUNT,  ///< COUNT(*): counts rows in the group; its `Aggregate::expression_` is ignored.
+    AVG,    ///< AVG(e): stored as the (sum(e), count) partial pair, divided at extract time.
   };
 
   struct Aggregate {
@@ -66,8 +68,9 @@ class AggregationNode : public PlanNode {
    *                            null-ness before invoking the filtered codegen path.
    * @param[in] aggregates      Aggregate descriptors. `emit_fused_aggregate` in v1
    *                            additionally requires exactly one entry.
-   * @param[in] key_expressions Group-by key expressions; empty for non-grouping aggregates
-   *                            (the only mode supported today).
+   * @param[in] key_expressions Group-by key expressions; empty for a non-grouping (global)
+   *                            aggregate. Grouped aggregation is lowered via
+   *                            `LlvmIrEmitter::emit_local_groupby` / `emit_global_groupby`.
    * @param[in] child           Upstream PlanNode in the future plan tree; currently unused
    *                            because callers wire the operator pipeline directly.
    */
@@ -80,14 +83,6 @@ class AggregationNode : public PlanNode {
       key_expressions_{std::move(key_expressions)},
       child_{std::move(child)}
   {
-    // v1 only implements non-grouping aggregation; the field is preserved on the node
-    // so future group-by lowering does not need to revisit the public ctor signature.
-    // Rejecting at construction time prevents callers from silently getting a global
-    // aggregate when they meant to group.
-    DBCOMPILER_EXPECTS(key_expressions_.empty(),
-                       "v1 AggregationNode does not support group-by; key_expressions "
-                       "must be empty until grouped aggregation lands",
-                       NotImplementedError);
   }
 
   /// Filter predicate, or `nullptr` when the aggregate is unfiltered.

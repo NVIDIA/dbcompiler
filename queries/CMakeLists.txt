@@ -18,5 +18,13 @@ target_link_libraries(tpch_q1 PRIVATE query_common)
 add_executable(tpch_q6 tpch_q6.cpp)
 target_link_libraries(tpch_q6 PRIVATE query_common)
 
+# The *_llvm queries include llvm_emitter.hpp (a public header that pulls in LLVM headers).
+# dbcompiler links LLVM privately, so add the LLVM include dirs here, SYSTEM so -Werror does not
+# fire on third-party LLVM headers.
 add_executable(tpch_q6_llvm tpch_q6_llvm.cpp)
+target_include_directories(tpch_q6_llvm SYSTEM PRIVATE ${LLVM_INCLUDE_DIRS})
 target_link_libraries(tpch_q6_llvm PRIVATE query_common)
+
+add_executable(tpch_q1_llvm tpch_q1_llvm.cpp)
+target_include_directories(tpch_q1_llvm SYSTEM PRIVATE ${LLVM_INCLUDE_DIRS})
+target_link_libraries(tpch_q1_llvm PRIVATE query_common)

@@ -14,6 +14,8 @@
 
 #include <dbcompiler/types.hpp>
 
+#include <cstddef>
+
 namespace dbcompiler {
 namespace reduce_internal {
 
@@ -22,10 +24,24 @@ constexpr SizeType max_grid_size     = 10000;
 constexpr SizeType num_agg_locations = 32;
 constexpr SizeType max_shared_bytes  = 16 * 1024;  // 16 KB safety cap for 32 * agg_state_size
 
+// Rows per shared-memory tile for the TMA-preload accumulate kernel variant. A whole tile is
+// staged into shared memory (single-buffered), so `local_idx` ranges over [0, tile_rows). The
+// value is a multiple of 128 so that, for 4B/8B elements, every tile starts on a 16B boundary --
+// the alignment cp.async.bulk requires. The tile size trades the per-tile barrier/sync overhead
+// (favoring larger tiles) against shared-memory occupancy (favoring smaller tiles); the optimal
+// point grows as fewer or narrower columns are preloaded, or once columns are bitpacked.
+constexpr SizeType tile_rows = 1024;
+
 static_assert(block_size % num_agg_locations == 0,
               "block_size must be divisible by num_agg_locations");
 static_assert((num_agg_locations & (num_agg_locations - 1)) == 0,
               "num_agg_locations must be a power of two for the tree reduction");
+static_assert(tile_rows % 128 == 0, "tile_rows must be a multiple of 128 for 16B TMA alignment");
+
+/// Rounds `value` up to the next multiple of `alignment`. Usable from host and device (the
+/// constexpr is promoted to `__host__ __device__` by nvcc under --expt-relaxed-constexpr).
+constexpr std::size_t align_up(std::size_t value, std::size_t alignment)
+{ return (value + alignment - 1) / alignment * alignment; }
 
 }  // namespace reduce_internal
 }  // namespace dbcompiler

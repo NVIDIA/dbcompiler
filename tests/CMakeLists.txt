@@ -60,6 +60,10 @@ target_include_directories(reduce_test SYSTEM PRIVATE ${LLVM_INCLUDE_DIRS})
 target_link_libraries(reduce_test PRIVATE dbcompiler GTest::gtest_main)
 gtest_discover_tests(reduce_test)
 
+add_executable(tma_preload_test tma_preload_test.cpp)
+target_link_libraries(tma_preload_test PRIVATE dbcompiler GTest::gtest_main)
+gtest_discover_tests(tma_preload_test)
+
 add_executable(local_groupby_test local_groupby_test.cpp)
 target_link_libraries(local_groupby_test PRIVATE dbcompiler GTest::gtest_main)
 gtest_discover_tests(local_groupby_test)

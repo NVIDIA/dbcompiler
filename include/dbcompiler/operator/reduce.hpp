@@ -29,6 +29,16 @@
 
 namespace dbcompiler {
 
+// TODO (2 versions -> 1 version): Revise or delete this overload tag once unified to dual-index.
+/**
+ * @brief Tag selecting the TMA-preload accumulate kernel variant on the NVRTC filtered ctor.
+ *
+ * The preload ctor has the same five-`NvrtcSource` signature as the plain filtered ctor, so this
+ * empty tag disambiguates the two overloads. Fragments compiled for the preload variant must use
+ * the dual-index ABI (`local_idx`, `global_idx`); see ReduceCodeContainer's preload ctor.
+ */
+struct ReducePreloadTag {};
+
 /**
  * @brief Compiled reduce aggregate fragments linked with the precompiled reduce kernels.
  *
@@ -123,10 +133,47 @@ class ReduceCodeContainer {
    */
   ReduceCodeContainer(NvvmSource agg_source, NvvmSource filter_source);
 
+  // TODO (2 versions -> 1 version): Revise or delete this preload-only ctor (merges into the
+  // filtered ctor) once unified to dual-index.
+  /**
+   * @brief Compiles four NVRTC aggregate fragments and one NVRTC filter fragment for the
+   * TMA-preload accumulate kernel variant, then links them with that kernel's LTO IR.
+   *
+   * Unlike the plain filtered ctor, the linked kernel stages selected columns into shared memory
+   * via cp.async.bulk and invokes the fragments with the dual-index ABI. The fragments must
+   * therefore define:
+   * @code
+   * bool filter_predicate(void const* const* columns, unsigned local_idx, unsigned global_idx);
+   * void aggregate_update(void const* const* columns, unsigned local_idx, unsigned global_idx,
+   *                       void* aggregate);
+   * @endcode
+   * For each column the fragment indexes `local_idx` when the column is preloaded (its data slot
+   * points at the shared tile buffer) and `global_idx` otherwise (the slot points at global
+   * memory). The set of preloaded columns is supplied separately via `ReduceOperator`.
+   *
+   * @param[in] init_source    NVRTC source defining `aggregate_init`.
+   * @param[in] update_source  NVRTC source defining the dual-index `aggregate_update`.
+   * @param[in] merge_source   NVRTC source defining `aggregate_merge`.
+   * @param[in] extract_source NVRTC source defining `aggregate_extract`.
+   * @param[in] filter_source  NVRTC source defining the dual-index `filter_predicate`.
+   */
+  ReduceCodeContainer(NvrtcSource init_source,
+                      NvrtcSource update_source,
+                      NvrtcSource merge_source,
+                      NvrtcSource extract_source,
+                      NvrtcSource filter_source,
+                      ReducePreloadTag);
+
   /**
    * @brief Returns the JIT compilation timing breakdown.
    */
   [[nodiscard]] JitTimings const& jit_timings() const;
+
+  // TODO (2 versions -> 1 version): Revise or delete is_preload() once unified to dual-index.
+  /**
+   * @brief Returns whether this container links the TMA-preload accumulate kernel variant.
+   */
+  [[nodiscard]] bool is_preload() const;
 
   /**
    * @brief Returns the compiled init kernel function handle.
@@ -151,6 +198,9 @@ class ReduceCodeContainer {
   CUfunction init_kernel_;
   CUfunction accumulate_kernel_;
   CUfunction extract_kernel_;
+  // TODO (2 versions -> 1 version): Revise or delete the is_preload_ flag once unified to
+  // dual-index.
+  bool is_preload_{false};  ///< True when the preload accumulate-kernel variant is linked.
 };
 
 /**
@@ -174,12 +224,18 @@ class ReduceOperator : public Operator {
    * @param[in] output_column_types Schema of the one-row output table produced by finalize()
    * @param[in] stream              CUDA stream used to initialize the global state
    * @param[in] mr                  Device memory resource used for the aggregate-state allocation
+   * @param[in] preload_columns     Input-column indices to stage into shared memory via TMA. Empty
+   *                                (the default) selects the plain accumulate path. When non-empty,
+   *                                `code` must link the preload kernel variant (see
+   *                                ReduceCodeContainer's preload ctor); each execute() then stages
+   *                                exactly these columns and reads them at `local_idx`.
    */
   ReduceOperator(ReduceCodeContainer const* code,
                  SizeType agg_state_size,
                  std::vector<DataType> output_column_types,
                  rmm::cuda_stream_view stream,
-                 rmm::device_async_resource_ref mr);
+                 rmm::device_async_resource_ref mr,
+                 std::vector<SizeType> preload_columns = {});
 
   /**
    * @brief Folds the input table into the operator's global aggregate state.
@@ -223,12 +279,21 @@ class ReduceOperator : public Operator {
   [[nodiscard]] std::unique_ptr<Table> release_result();
 
  private:
+  /// Stages `preload_columns_` into shared memory and launches the preload accumulate kernel.
+  /// `columns_ptr` is the device-resident interleaved column-pointer array for `input`.
+  void launch_preload(std::unique_ptr<Table> input,
+                      SizeType num_rows,
+                      void const* const* columns_ptr,
+                      rmm::cuda_stream_view stream,
+                      rmm::device_async_resource_ref mr);
+
   ReduceCodeContainer const* code_;
   SizeType agg_state_size_;
   std::vector<DataType> output_column_types_;
-  rmm::device_buffer global_state_;  ///< agg_state_size_ bytes
-  bool finalized_{false};            ///< Set by finalize(); blocks further execute()/finalize().
-  std::unique_ptr<Table> result_;    ///< Populated by finalize(); moved out by release_result().
+  rmm::device_buffer global_state_;        ///< agg_state_size_ bytes
+  std::vector<SizeType> preload_columns_;  ///< Columns to TMA-stage; empty => plain accumulate.
+  bool finalized_{false};                  ///< Set by finalize(); blocks further execute().
+  std::unique_ptr<Table> result_;  ///< Populated by finalize(); moved out by release_result().
 };
 
 }  // namespace dbcompiler

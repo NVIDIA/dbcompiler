@@ -66,18 +66,24 @@ namespace {
 //
 // SUM(l_extendedprice * l_discount) is a DECIMAL64 with scale 4, so the aggregate state
 // is a single int64 storing the raw scale-4 sum.
+// Dual-index ABI for the TMA-preload kernel: only `l_shipdate` (col 3) is preloaded, so it is read
+// at `local_idx` and the rest from global at `global_idx`. Conjuncts short-circuit most-selective
+// first (shipdate ~14% -> discount ~27% -> quantity ~46%), so discount/quantity load only for the
+// rows shipdate kept.
 std::string const filter_src = R"(
 #include <dbcompiler/nvrtc/table.cuh>
 
 using namespace dbcompiler;
 
-extern "C" __device__ bool filter_predicate(void const* const* columns, unsigned int row_idx) {
-  long long const quantity = static_cast<long long const*>(column_data(columns, 0))[row_idx];
-  long long const discount = static_cast<long long const*>(column_data(columns, 2))[row_idx];
-  int const shipdate       = static_cast<int const*>(column_data(columns, 3))[row_idx];
-  return shipdate >= 8766 && shipdate < 9131 &&
-         discount >= 5 && discount <= 7 &&
-         quantity < 2400;
+extern "C" __device__ bool filter_predicate(void const* const* columns,
+                                            unsigned int local_idx,
+                                            unsigned int global_idx) {
+  int const shipdate = static_cast<int const*>(column_data(columns, 3))[local_idx];
+  if (!(shipdate >= 8766 && shipdate < 9131)) { return false; }
+  long long const discount = static_cast<long long const*>(column_data(columns, 2))[global_idx];
+  if (!(discount >= 5 && discount <= 7)) { return false; }
+  long long const quantity = static_cast<long long const*>(column_data(columns, 0))[global_idx];
+  return quantity < 2400;
 }
 )";
 
@@ -87,16 +93,19 @@ extern "C" __device__ void aggregate_init(void* aggregate) {
 }
 )";
 
+// Aggregate columns are not preloaded, so `l_extendedprice` and `l_discount` are both read from
+// global at `global_idx` (only for the ~2% of rows that pass).
 std::string const update_src = R"(
 #include <dbcompiler/nvrtc/table.cuh>
 
 using namespace dbcompiler;
 
 extern "C" __device__ void aggregate_update(void const* const* columns,
-                                            unsigned int row_idx,
+                                            unsigned int local_idx,
+                                            unsigned int global_idx,
                                             void* aggregate) {
-  long long const extendedprice = static_cast<long long const*>(column_data(columns, 1))[row_idx];
-  long long const discount      = static_cast<long long const*>(column_data(columns, 2))[row_idx];
+  long long const extendedprice = static_cast<long long const*>(column_data(columns, 1))[global_idx];
+  long long const discount      = static_cast<long long const*>(column_data(columns, 2))[global_idx];
   long long const product       = extendedprice * discount;
   atomicAdd(static_cast<unsigned long long*>(aggregate),
             static_cast<unsigned long long>(product));
@@ -159,17 +168,26 @@ int main(int argc, char** argv)
 
   // 2. JIT compile the four aggregate fragments and the filter predicate.
   auto const jit_start = std::chrono::steady_clock::now();
+  // TODO (2 versions -> 1 version): Revise or delete the ReducePreloadTag arg once unified to
+  // dual-index.
   dbcompiler::ReduceCodeContainer code(dbcompiler::NvrtcSource{init_src, "aggregate_init.cu"},
                                        dbcompiler::NvrtcSource{update_src, "aggregate_update.cu"},
                                        dbcompiler::NvrtcSource{merge_src, "aggregate_merge.cu"},
                                        dbcompiler::NvrtcSource{extract_src, "aggregate_extract.cu"},
-                                       dbcompiler::NvrtcSource{filter_src, "filter_predicate.cu"});
+                                       dbcompiler::NvrtcSource{filter_src, "filter_predicate.cu"},
+                                       dbcompiler::ReducePreloadTag{});
   auto const jit_end = std::chrono::steady_clock::now();
 
-  // 3. Build the scan / reduce pipeline.
+  // 3. Build the scan / reduce pipeline. Preload only l_shipdate (col 3) via TMA -- the narrowest
+  // (4 B) and most selective predicate column -- to keep the shared tile small; all other columns
+  // stay in global memory.
   dbcompiler::TableScanOperator scan(&catalog, "lineitem", {0u, 1u, 2u, 3u});
-  dbcompiler::ReduceOperator reduce(
-    &code, sizeof(int64_t), {DataType{DataType::DECIMAL64, /*scale=*/4}}, stream, mr);
+  dbcompiler::ReduceOperator reduce(&code,
+                                    sizeof(int64_t),
+                                    {DataType{DataType::DECIMAL64, /*scale=*/4}},
+                                    stream,
+                                    mr,
+                                    /*preload_columns=*/{3u});
 
   // 4. Drive the pipeline via the shared single-threaded runtime. The runtime pulls chunks from
   // the source, threads them through any middle streaming operators (none here), feeds them to

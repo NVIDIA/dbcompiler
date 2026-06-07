@@ -12,9 +12,9 @@
 
 // TODO: This file looks almost identical to global_groupby_extract_kernel.cu. Could we refactor?
 
-#include "../groupby_common/slot.hpp"
 #include "local_groupby_config.hpp"
 
+#include <dbcompiler/primitive/hash_map.hpp>
 #include <dbcompiler/types.hpp>
 
 #include <cub/block/block_scan.cuh>
@@ -31,7 +31,7 @@ extern "C" __device__ void aggregate_extract(void const* const* input_columns,
                                              SizeType output_row_idx,
                                              uint16_t chunk_idx);
 
-extern "C" __global__ void local_groupby_extract_kernel(groupby::Slot const* slots,
+extern "C" __global__ void local_groupby_extract_kernel(hash_map::Slot const* slots,
                                                         SizeType capacity,
                                                         void const* const* input_columns,
                                                         void const* agg_states,
@@ -50,10 +50,10 @@ extern "C" __global__ void local_groupby_extract_kernel(groupby::Slot const* slo
     SizeType const slot_idx = base_slot_idx + threadIdx.x;
 
     bool is_occupied = false;
-    groupby::Slot slot{};
+    hash_map::Slot slot{};
     if (slot_idx < capacity) {
       slot        = slots[slot_idx];
-      is_occupied = (slot.row_idx != groupby::empty_slot.row_idx);
+      is_occupied = (slot.row_idx != hash_map::empty_slot.row_idx);
     }
 
     SizeType thread_prefix;

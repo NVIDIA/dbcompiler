@@ -11,12 +11,12 @@
  */
 
 #include "../groupby_common/helper.hpp"
-#include "../groupby_common/slot.hpp"
 #include "../groupby_common/varlen_gather.hpp"
 #include "local_groupby_config.hpp"
 
 #include <dbcompiler/error.hpp>
 #include <dbcompiler/operator/local_groupby.hpp>
+#include <dbcompiler/primitive/hash_map.hpp>
 #include <dbcompiler/table/buffer.hpp>
 #include <dbcompiler/table/column.hpp>
 #include <dbcompiler/table/table.hpp>
@@ -74,7 +74,7 @@ SizeType mapping_dynamic_shared_mem_bytes(SizeType threshold)
   // followed by rep_rows. Each rep_rows entry stores the input row that first created the
   // corresponding in-block group, so later aggregation can read that group's key values.
   std::size_t const slots_bytes =
-    static_cast<std::size_t>(shared_memory_hash_map_capacity) * sizeof(groupby::Slot);
+    static_cast<std::size_t>(shared_memory_hash_map_capacity) * sizeof(hash_map::Slot);
   std::size_t const rows_bytes = static_cast<std::size_t>(threshold) * sizeof(SizeType);
   return static_cast<SizeType>(slots_bytes + rows_bytes);
 }
@@ -90,7 +90,7 @@ SizeType compute_max_mapping_threshold(CUfunction mapping_kernel)
 
   // Each threshold group reserves two hash-map slots plus one representative row id in dynamic
   // shared memory.
-  std::size_t const bytes_per_threshold_group = 2 * sizeof(groupby::Slot) + sizeof(SizeType);
+  std::size_t const bytes_per_threshold_group = 2 * sizeof(hash_map::Slot) + sizeof(SizeType);
   // Initialize the threshold to the maximum number of groups that can fit in the dynamic budget.
   SizeType threshold =
     static_cast<SizeType>(static_cast<std::size_t>(dynamic_budget) / bytes_per_threshold_group);
@@ -481,7 +481,7 @@ OperatorState LocalGroupbyOperator::execute(std::unique_ptr<Table> input,
   DBCOMPILER_EXPECTS(num_rows <= max_rows_for_global_hash_map,
                      "Local groupby hash-map capacity exceeds SizeType");
   SizeType const capacity = 2 * num_rows + 1;
-  auto slots              = groupby::alloc_init_hash_map(capacity, stream, mr);
+  auto slots              = hash_map::alloc_init_hash_map(capacity, stream, mr);
   auto agg_states =
     groupby::alloc_init_agg_states(code_->init_kernel(), capacity, agg_state_size_, stream, mr);
   rmm::device_scalar<SizeType> cardinality(0, stream, mr);
@@ -492,7 +492,7 @@ OperatorState LocalGroupbyOperator::execute(std::unique_ptr<Table> input,
                local_groupby_internal::max_grid_size);
     void const* const* columns_ptr = input_column_ptrs->data();
     SizeType num_rows_arg          = num_rows;
-    groupby::Slot* slots_ptr       = slots->data();
+    hash_map::Slot* slots_ptr      = slots->data();
     SizeType capacity_arg          = capacity;
     void* agg_ptr                  = agg_states->data();
     SizeType state_size_arg        = agg_state_size_;
@@ -532,20 +532,20 @@ OperatorState LocalGroupbyOperator::execute(std::unique_ptr<Table> input,
     SizeType const grid_size =
       std::min(divide_round_up(capacity, local_groupby_internal::block_size),
                local_groupby_internal::max_grid_size);
-    groupby::Slot const* slots_ptr = slots->data();
-    SizeType capacity_arg          = capacity;
-    void const* columns_ptr        = input_column_ptrs->data();
-    void const* agg_ptr            = agg_states->data();
-    SizeType state_size_arg        = agg_state_size_;
-    void** output_cols_ptr         = output_column_ptrs->data();
-    SizeType* output_count_ptr     = output_count.data();
-    void* args[]                   = {&slots_ptr,
-                                      &capacity_arg,
-                                      &columns_ptr,
-                                      &agg_ptr,
-                                      &state_size_arg,
-                                      &output_cols_ptr,
-                                      &output_count_ptr};
+    hash_map::Slot const* slots_ptr = slots->data();
+    SizeType capacity_arg           = capacity;
+    void const* columns_ptr         = input_column_ptrs->data();
+    void const* agg_ptr             = agg_states->data();
+    SizeType state_size_arg         = agg_state_size_;
+    void** output_cols_ptr          = output_column_ptrs->data();
+    SizeType* output_count_ptr      = output_count.data();
+    void* args[]                    = {&slots_ptr,
+                                       &capacity_arg,
+                                       &columns_ptr,
+                                       &agg_ptr,
+                                       &state_size_arg,
+                                       &output_cols_ptr,
+                                       &output_count_ptr};
     DBCOMPILER_CU_TRY(cuLaunchKernel(code_->extract_kernel(),
                                      grid_size,
                                      1,

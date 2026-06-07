@@ -71,16 +71,22 @@ add_library(dbcompiler
   src/catalog.cpp
   src/ltoir_module.cpp
   src/operator/filter/filter.cpp
+  src/operator/inner_join/distinct_key_inner_join.cpp
   src/operator/global_groupby/global_groupby.cpp
   src/operator/groupby_common/helper.cpp
   src/operator/groupby_common/varlen_gather.cu
+  src/operator/join_build/join_build.cpp
+  src/operator/join_common/routing_shim.cpp
   src/operator/local_groupby/local_groupby.cpp
+  src/operator/semi_join/helper.cu
+  src/operator/semi_join/semi_join.cpp
   src/operator/table_scan/table_scan.cpp
   src/plan/aggregate_layout.cpp
   src/plan/expression_compiler.cpp
   src/plan/llvm_emitter.cpp
   src/operator/reduce/reduce.cpp
   src/primitive/concatenate.cu
+  src/primitive/hash_map.cpp
   src/runtime/execute.cpp
   src/table/null_mask.cu
   src/table/buffer.cpp
@@ -121,6 +127,10 @@ add_library(dbcompiler_ltoir STATIC
   src/operator/global_groupby/global_groupby_accumulate_kernel.cu
   src/operator/global_groupby/global_groupby_extract_kernel.cu
   src/operator/groupby_common/groupby_init_kernel.cu
+  src/operator/inner_join/distinct_key_inner_join_probe_kernel.cu
+  src/operator/join_build/join_build_kernel.cu
+  src/operator/semi_join/semi_join_build_left_probe_kernel.cu
+  src/operator/semi_join/semi_join_build_right_probe_kernel.cu
   src/operator/local_groupby/local_groupby_accumulate_filtered_kernel.cu
   src/operator/local_groupby/local_groupby_accumulate_unfiltered_kernel.cu
   src/operator/local_groupby/local_groupby_extract_kernel.cu
@@ -172,6 +182,14 @@ set(GLOBAL_GROUPBY_ACCUMULATE_LTOIR_PATH
   "${CMAKE_CURRENT_BINARY_DIR}/CMakeFiles/dbcompiler_ltoir.dir/src/operator/global_groupby/global_groupby_accumulate_kernel.cu.o")
 set(GLOBAL_GROUPBY_EXTRACT_LTOIR_PATH
   "${CMAKE_CURRENT_BINARY_DIR}/CMakeFiles/dbcompiler_ltoir.dir/src/operator/global_groupby/global_groupby_extract_kernel.cu.o")
+set(JOIN_BUILD_LTOIR_PATH
+  "${CMAKE_CURRENT_BINARY_DIR}/CMakeFiles/dbcompiler_ltoir.dir/src/operator/join_build/join_build_kernel.cu.o")
+set(SEMI_JOIN_BUILD_RIGHT_PROBE_LTOIR_PATH
+  "${CMAKE_CURRENT_BINARY_DIR}/CMakeFiles/dbcompiler_ltoir.dir/src/operator/semi_join/semi_join_build_right_probe_kernel.cu.o")
+set(SEMI_JOIN_BUILD_LEFT_PROBE_LTOIR_PATH
+  "${CMAKE_CURRENT_BINARY_DIR}/CMakeFiles/dbcompiler_ltoir.dir/src/operator/semi_join/semi_join_build_left_probe_kernel.cu.o")
+set(DISTINCT_KEY_INNER_JOIN_PROBE_LTOIR_PATH
+  "${CMAKE_CURRENT_BINARY_DIR}/CMakeFiles/dbcompiler_ltoir.dir/src/operator/inner_join/distinct_key_inner_join_probe_kernel.cu.o")
 
 target_compile_definitions(dbcompiler PRIVATE
   FILTER_KERNEL_LTOIR_PATH="${FILTER_KERNEL_LTOIR_PATH}"
@@ -189,7 +207,11 @@ target_compile_definitions(dbcompiler PRIVATE
   PREAGG_AGGREGATE_LTOIR_PATH="${PREAGG_AGGREGATE_LTOIR_PATH}"
   PREAGG_AGGREGATE_FILTERED_LTOIR_PATH="${PREAGG_AGGREGATE_FILTERED_LTOIR_PATH}"
   GLOBAL_GROUPBY_ACCUMULATE_LTOIR_PATH="${GLOBAL_GROUPBY_ACCUMULATE_LTOIR_PATH}"
-  GLOBAL_GROUPBY_EXTRACT_LTOIR_PATH="${GLOBAL_GROUPBY_EXTRACT_LTOIR_PATH}")
+  GLOBAL_GROUPBY_EXTRACT_LTOIR_PATH="${GLOBAL_GROUPBY_EXTRACT_LTOIR_PATH}"
+  JOIN_BUILD_LTOIR_PATH="${JOIN_BUILD_LTOIR_PATH}"
+  SEMI_JOIN_BUILD_RIGHT_PROBE_LTOIR_PATH="${SEMI_JOIN_BUILD_RIGHT_PROBE_LTOIR_PATH}"
+  SEMI_JOIN_BUILD_LEFT_PROBE_LTOIR_PATH="${SEMI_JOIN_BUILD_LEFT_PROBE_LTOIR_PATH}"
+  DISTINCT_KEY_INNER_JOIN_PROBE_LTOIR_PATH="${DISTINCT_KEY_INNER_JOIN_PROBE_LTOIR_PATH}")
 add_dependencies(dbcompiler dbcompiler_ltoir)
 
 # ##################################################################################################

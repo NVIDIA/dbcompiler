@@ -36,10 +36,3 @@ When an operator is constructed, `LTOIRModule` (`include/dbcompiler/ltoir_module
 `ExpressionCompiler` (`include/dbcompiler/plan/expression_compiler.hpp`) is the AST lowering pass. It is an `ExpressionVisitor` that turns a validated `Expression` tree into LLVM IR for one expression, emitting into the current `IRBuilder` insertion point and returning the SSA value for the expression it just compiled.
 
 The LLVM dependency is pinned to **21.1.0 exact** in `conda/env-{x86_64,aarch64}.yml` to match the bitcode version libNVVM in the conda env (CUDA 13.2) accepts. Bumping LLVM here without confirming the installed libNVVM accepts the new bitcode version will break IR compatibility at runtime even when the C++ build succeeds.
-
-v1 AST scope: `Literal` (INT32), `ColumnRef` (INT32 data loads, no position-list indirection), `BinaryExpression` (arithmetic, comparison, logical), and `UnaryExpression` direct null tests on column references. General NULL propagation, string columns, and chained-filter position list reads are not yet supported by the emitter.
-
-## Status
-
-
-The AST emitter is **restricted to INT32 columns** in its current form. It rejects every unsupported shape — **non-INT32 columns**, **position-list indirection**, **string columns**, **type mismatches on logical / arithmetic operands** — at construction or emission time with **explicit exceptions** (`LogicError` / `NotImplementedError`). No silent miscompile.

@@ -1,0 +1,300 @@
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights
+ * reserved. SPDX-License-Identifier: LicenseRef-NvidiaProprietary
+ *
+ * NVIDIA CORPORATION, its affiliates and licensors retain all intellectual
+ * property and proprietary rights in and to this material, related
+ * documentation and any modifications thereto. Any use, reproduction,
+ * disclosure or distribution of this material and related documentation
+ * without an express license agreement from NVIDIA CORPORATION or
+ * its affiliates is strictly prohibited.
+ */
+
+#include "../join_common/join_config.hpp"
+#include "../join_common/routing_shim.hpp"
+#include "helper.hpp"
+
+#include <dbcompiler/error.hpp>
+#include <dbcompiler/operator/semi_join.hpp>
+#include <dbcompiler/table/pos_list.hpp>
+#include <dbcompiler/utilities/helper.hpp>
+#include <dbcompiler/utilities/memory.hpp>
+
+#include <rmm/device_scalar.hpp>
+#include <rmm/device_uvector.hpp>
+
+#include <cuda.h>
+#include <cuda_runtime.h>
+
+#include <algorithm>
+#include <cstdint>
+#include <memory>
+#include <mutex>
+#include <utility>
+#include <vector>
+
+namespace dbcompiler {
+
+namespace {
+
+// Probe sources for build-right semi: the logical left hasher routed into `row_hash_probe`, plus
+// the shared predicate.
+std::vector<NvrtcSource> build_right_probe_sources(NvrtcSource left_hasher, NvrtcSource predicate)
+{
+  std::vector<NvrtcSource> sources;
+  sources.reserve(3);
+  sources.push_back(std::move(left_hasher));
+  sources.push_back(std::move(predicate));
+  sources.push_back(join_common::make_hash_routing_shim("row_hash_probe", "row_hash_left"));
+  return sources;
+}
+
+}  // namespace
+
+SemiJoinBuildRightProbeCodeContainer::SemiJoinBuildRightProbeCodeContainer(NvrtcSource left_hasher,
+                                                                           NvrtcSource predicate)
+  : ltoir_module_{
+      build_right_probe_sources(std::move(left_hasher), std::move(predicate)),
+      {},
+      {KernelObject{SEMI_JOIN_BUILD_RIGHT_PROBE_LTOIR_PATH, "semi_join_build_right_probe_kernel"}}},
+    probe_kernel_{ltoir_module_.get_function("semi_join_build_right_probe_kernel")}
+{
+}
+
+JitTimings const& SemiJoinBuildRightProbeCodeContainer::jit_timings() const
+{ return ltoir_module_.jit_timings(); }
+
+CUfunction SemiJoinBuildRightProbeCodeContainer::probe_kernel() const { return probe_kernel_; }
+
+SemiJoinBuildRightProbeOperator::SemiJoinBuildRightProbeOperator(
+  SemiJoinBuildRightProbeCodeContainer const* code, JoinBuildMultiChunkOperator const* build)
+  : code_{code}, build_{build}
+{
+  DBCOMPILER_EXPECTS(code_ != nullptr, "SemiJoinBuildRightProbeOperator: code must not be null");
+  DBCOMPILER_EXPECTS(build_ != nullptr, "SemiJoinBuildRightProbeOperator: build must not be null");
+}
+
+OperatorState SemiJoinBuildRightProbeOperator::execute(std::unique_ptr<Table> input,
+                                                       std::unique_ptr<Table>& output,
+                                                       rmm::cuda_stream_view stream,
+                                                       rmm::device_async_resource_ref mr)
+{
+  DBCOMPILER_EXPECTS(input != nullptr,
+                     "SemiJoinBuildRightProbeOperator::execute: input must not be null");
+
+  SizeType const num_rows      = input->num_rows();
+  auto const probe_column_ptrs = input->column_device_ptrs(stream, mr);
+
+  // Worst case every probe row matches, so size the output to num_rows.
+  auto output_indices = std::make_shared<rmm::device_uvector<SizeType>>(num_rows, stream, mr);
+  rmm::device_scalar<SizeType> output_count(0, stream, mr);
+
+  if (num_rows > 0) {
+    SizeType const grid_size =
+      std::min(divide_round_up(num_rows, join_internal::block_size), join_internal::max_grid_size);
+
+    void const* const* probe_ptr               = probe_column_ptrs->data();
+    SizeType num_rows_arg                      = num_rows;
+    hash_map::Slot const* slots_ptr            = build_->slots();
+    SizeType capacity_arg                      = build_->capacity();
+    void const* const* const* build_chunks_ptr = build_->chunk_columns_array();
+    SizeType* out_indices_ptr                  = output_indices->data();
+    SizeType* out_count_ptr                    = output_count.data();
+    uint32_t const* bloom_ptr                  = build_->bloom_filter();
+    SizeType bloom_num_words_arg               = build_->bloom_num_words();
+    void* args[]                               = {&probe_ptr,
+                                                  &num_rows_arg,
+                                                  &slots_ptr,
+                                                  &capacity_arg,
+                                                  &build_chunks_ptr,
+                                                  &out_indices_ptr,
+                                                  &out_count_ptr,
+                                                  &bloom_ptr,
+                                                  &bloom_num_words_arg};
+    DBCOMPILER_CU_TRY(cuLaunchKernel(code_->probe_kernel(),
+                                     grid_size,
+                                     1,
+                                     1,
+                                     join_internal::block_size,
+                                     1,
+                                     1,
+                                     0,
+                                     stream.value(),
+                                     args,
+                                     nullptr));
+  }
+
+  // Read back the match count (synchronizes), shrink the index buffer, and late-materialize the
+  // matched probe rows as a position list over the input chunk's columns.
+  SizeType const matched = output_count.value(stream);
+  output_indices->resize(matched, stream);
+  output = compose_table_pos_list(std::move(input), output_indices, stream, mr);
+  return OperatorState::finished;
+}
+
+namespace {
+
+// Probe sources for build-left semi: the logical right hasher routed into `row_hash_probe`, plus
+// the shared predicate.
+std::vector<NvrtcSource> build_left_probe_sources(NvrtcSource right_hasher, NvrtcSource predicate)
+{
+  std::vector<NvrtcSource> sources;
+  sources.reserve(3);
+  sources.push_back(std::move(right_hasher));
+  sources.push_back(std::move(predicate));
+  sources.push_back(join_common::make_hash_routing_shim("row_hash_probe", "row_hash_right"));
+  return sources;
+}
+
+}  // namespace
+
+SemiJoinBuildLeftProbeCodeContainer::SemiJoinBuildLeftProbeCodeContainer(NvrtcSource right_hasher,
+                                                                         NvrtcSource predicate)
+  : ltoir_module_{
+      build_left_probe_sources(std::move(right_hasher), std::move(predicate)),
+      {},
+      {KernelObject{SEMI_JOIN_BUILD_LEFT_PROBE_LTOIR_PATH, "semi_join_build_left_probe_kernel"}}},
+    probe_kernel_{ltoir_module_.get_function("semi_join_build_left_probe_kernel")}
+{
+}
+
+JitTimings const& SemiJoinBuildLeftProbeCodeContainer::jit_timings() const
+{ return ltoir_module_.jit_timings(); }
+
+CUfunction SemiJoinBuildLeftProbeCodeContainer::probe_kernel() const { return probe_kernel_; }
+
+SemiJoinBuildLeftProbeOperator::SemiJoinBuildLeftProbeOperator(
+  SemiJoinBuildLeftProbeCodeContainer const* code, JoinBuildMultiChunkOperator const* build)
+  : code_{code}, build_{build}
+{
+  DBCOMPILER_EXPECTS(code_ != nullptr, "SemiJoinBuildLeftProbeOperator: code must not be null");
+  DBCOMPILER_EXPECTS(build_ != nullptr, "SemiJoinBuildLeftProbeOperator: build must not be null");
+}
+
+void SemiJoinBuildLeftProbeOperator::initialize_byte_mask(rmm::cuda_stream_view stream,
+                                                          rmm::device_async_resource_ref mr)
+{
+  std::lock_guard<std::mutex> lock(init_mutex_);
+  if (initialized_) { return; }
+
+  // One zeroed byte per build row, addressed per build chunk via a device pointer array parallel to
+  // the build operator's chunk_columns_array (so the kernel marks chunk_mask_ptrs[chunk][row]).
+  SizeType const total_build_rows = build_->total_build_rows();
+  byte_mask_ = std::make_unique<rmm::device_uvector<uint8_t>>(total_build_rows, stream, mr);
+  if (total_build_rows > 0) {
+    DBCOMPILER_CUDA_TRY(cudaMemsetAsync(byte_mask_->data(), 0, total_build_rows, stream.value()));
+  }
+
+  SizeType const num_chunks = build_->num_chunks();
+  chunk_offsets_.resize(num_chunks);
+  std::vector<uint8_t*> host_mask_ptrs(num_chunks);
+  SizeType offset = 0;
+  for (SizeType chunk_idx = 0; chunk_idx < num_chunks; ++chunk_idx) {
+    chunk_offsets_[chunk_idx] = offset;
+    host_mask_ptrs[chunk_idx] = byte_mask_->data() + offset;
+    offset += build_->build_chunk(chunk_idx)->num_rows();
+  }
+  chunk_mask_ptrs_ = copy_to_device(host_mask_ptrs, stream, mr);
+  initialized_     = true;
+}
+
+OperatorState SemiJoinBuildLeftProbeOperator::execute(std::unique_ptr<Table> input,
+                                                      std::unique_ptr<Table>& output,
+                                                      rmm::cuda_stream_view stream,
+                                                      rmm::device_async_resource_ref mr)
+{
+  DBCOMPILER_EXPECTS(input != nullptr,
+                     "SemiJoinBuildLeftProbeOperator::execute: input must not be null");
+  initialize_byte_mask(stream, mr);
+
+  SizeType const num_rows = input->num_rows();
+  if (num_rows > 0) {
+    auto const probe_column_ptrs = input->column_device_ptrs(stream, mr);
+    SizeType const grid_size =
+      std::min(divide_round_up(num_rows, join_internal::block_size), join_internal::max_grid_size);
+
+    void const* const* probe_ptr               = probe_column_ptrs->data();
+    SizeType num_rows_arg                      = num_rows;
+    hash_map::Slot const* slots_ptr            = build_->slots();
+    SizeType capacity_arg                      = build_->capacity();
+    void const* const* const* build_chunks_ptr = build_->chunk_columns_array();
+    uint8_t* const* mask_ptrs                  = chunk_mask_ptrs_->data();
+    uint32_t const* bloom_ptr                  = build_->bloom_filter();
+    SizeType bloom_num_words_arg               = build_->bloom_num_words();
+    void* args[]                               = {&probe_ptr,
+                                                  &num_rows_arg,
+                                                  &slots_ptr,
+                                                  &capacity_arg,
+                                                  &build_chunks_ptr,
+                                                  &mask_ptrs,
+                                                  &bloom_ptr,
+                                                  &bloom_num_words_arg};
+    DBCOMPILER_CU_TRY(cuLaunchKernel(code_->probe_kernel(),
+                                     grid_size,
+                                     1,
+                                     1,
+                                     join_internal::block_size,
+                                     1,
+                                     1,
+                                     0,
+                                     stream.value(),
+                                     args,
+                                     nullptr));
+  }
+
+  output = nullptr;
+  return OperatorState::finished;
+}
+
+uint8_t const* SemiJoinBuildLeftProbeOperator::chunk_mask(SizeType chunk_idx) const
+{
+  if (!byte_mask_) { return nullptr; }
+  DBCOMPILER_EXPECTS(chunk_idx < chunk_offsets_.size(),
+                     "SemiJoinBuildLeftProbeOperator::chunk_mask index out of range");
+  return byte_mask_->data() + chunk_offsets_[chunk_idx];
+}
+
+SemiJoinBuildLeftEmitOperator::SemiJoinBuildLeftEmitOperator(
+  JoinBuildMultiChunkOperator const* build, SemiJoinBuildLeftProbeOperator const* probe)
+  : build_{build}, probe_{probe}
+{
+  DBCOMPILER_EXPECTS(build_ != nullptr, "SemiJoinBuildLeftEmitOperator: build must not be null");
+  DBCOMPILER_EXPECTS(probe_ != nullptr, "SemiJoinBuildLeftEmitOperator: probe must not be null");
+}
+
+OperatorState SemiJoinBuildLeftEmitOperator::execute(std::unique_ptr<Table> input,
+                                                     std::unique_ptr<Table>& output,
+                                                     rmm::cuda_stream_view stream,
+                                                     rmm::device_async_resource_ref mr)
+{
+  DBCOMPILER_EXPECTS(
+    input == nullptr,
+    "SemiJoinBuildLeftEmitOperator::execute: input must be null (source operator)");
+
+  SizeType const num_chunks = build_->num_chunks();
+  SizeType const chunk_idx  = next_chunk_.fetch_add(1, std::memory_order_relaxed);
+  if (chunk_idx >= num_chunks) {
+    output = nullptr;
+    return OperatorState::finished;
+  }
+
+  Table const* build_chunk  = build_->build_chunk(chunk_idx);
+  SizeType const chunk_rows = build_chunk->num_rows();
+
+  // Compact this chunk's mask slice into local matched row indices, then late-materialize them as a
+  // position list over a non-owning view of the build chunk (which the build operator still owns).
+  auto local_indices = std::make_shared<rmm::device_uvector<SizeType>>(chunk_rows, stream, mr);
+  rmm::device_scalar<SizeType> match_count(0, stream, mr);
+  semi_join::launch_compact_mask(
+    probe_->chunk_mask(chunk_idx), chunk_rows, local_indices->data(), match_count.data(), stream);
+
+  SizeType const matched = match_count.value(stream);
+  local_indices->resize(matched, stream);
+
+  auto build_view = build_chunk->view(build_->build_output_column_indices());
+  output          = compose_table_pos_list(std::move(build_view), local_indices, stream, mr);
+
+  return chunk_idx + 1 < num_chunks ? OperatorState::has_more_output : OperatorState::finished;
+}
+
+}  // namespace dbcompiler

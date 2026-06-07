@@ -36,6 +36,22 @@ using dbcompiler::test::read_int32_column;
 
 class TableViewTest : public dbcompiler::test::TestWithRmm {};
 
+TEST_F(TableViewTest, ColumnViewPreservesPositionList)
+{
+  std::vector<int32_t> data{10, 20, 30, 40, 50};
+  auto pos_list = make_pos_list({4u, 2u, 0u}, stream(), mr());
+
+  auto column = make_int32_column(data, stream());
+  column->reindex(pos_list);
+
+  auto view = column->view();
+
+  ASSERT_EQ(view->num_rows(), 3u);
+  EXPECT_EQ(view->data(), column->data());
+  EXPECT_EQ(view->pos_list(), pos_list);
+  EXPECT_FALSE(view->owns_data());
+}
+
 TEST_F(TableViewTest, RowSliceWithProjection)
 {
   // Build a 3-column table: col0 = 0..9, col1 = 100..109, col2 = 1000..1009.
@@ -84,6 +100,27 @@ TEST_F(TableViewTest, EmptySliceIsAllowed)
   ASSERT_EQ(view->num_columns(), 1);
 }
 
+TEST_F(TableViewTest, ProjectionOnlyViewPreservesPositionList)
+{
+  std::vector<int32_t> data{10, 20, 30, 40, 50};
+  auto pos_list = make_pos_list({4u, 2u, 0u}, stream(), mr());
+
+  std::vector<std::unique_ptr<Column>> columns;
+  auto indexed_column = make_int32_column(data, stream());
+  indexed_column->reindex(pos_list);
+  columns.push_back(std::move(indexed_column));
+  columns.push_back(make_int32_column({100, 200, 300}, stream()));
+  Table table(3u, std::move(columns));
+
+  auto view = table.view({1u, 0u});
+
+  ASSERT_EQ(view->num_rows(), 3u);
+  ASSERT_EQ(view->num_columns(), 2);
+  EXPECT_EQ(view->column(0)->pos_list(), nullptr);
+  EXPECT_EQ(view->column(1)->pos_list(), pos_list);
+  EXPECT_EQ(view->column(1)->data(), table.column(0)->data());
+}
+
 TEST_F(TableViewTest, RejectsInvalidRange)
 {
   std::vector<int32_t> data(5);
@@ -102,6 +139,7 @@ TEST_F(TableViewTest, RejectsEmptyProjection)
   columns.push_back(make_int32_column(data, stream()));
   Table table(5u, std::move(columns));
   EXPECT_THROW((void)table.view(0u, 5u, {}), dbcompiler::LogicError);
+  EXPECT_THROW((void)table.view({}), dbcompiler::LogicError);
 }
 
 TEST_F(TableViewTest, AllowsDuplicateProjection)
@@ -127,6 +165,7 @@ TEST_F(TableViewTest, RejectsOutOfRangeProjection)
   columns.push_back(make_int32_column(data, stream()));
   Table table(5u, std::move(columns));
   EXPECT_THROW((void)table.view(0u, 5u, {1u}), dbcompiler::LogicError);
+  EXPECT_THROW((void)table.view({1u}), dbcompiler::LogicError);
 }
 
 TEST_F(TableViewTest, RejectsPosListColumn)

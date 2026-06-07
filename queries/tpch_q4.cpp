@@ -1,0 +1,429 @@
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights
+ * reserved. SPDX-License-Identifier: LicenseRef-NvidiaProprietary
+ *
+ * NVIDIA CORPORATION, its affiliates and licensors retain all intellectual
+ * property and proprietary rights in and to this material, related
+ * documentation and any modifications thereto. Any use, reproduction,
+ * disclosure or distribution of this material and related documentation
+ * without an express license agreement from NVIDIA CORPORATION or
+ * its affiliates is strictly prohibited.
+ */
+
+/*
+-- TPC-H Query 4
+select
+        o_orderpriority,
+        count(*) as order_count
+from
+        orders
+where
+        o_orderdate >= date '1993-07-01'
+        and o_orderdate < date '1993-07-01' + interval '3' month
+        and exists (
+                select
+                        *
+                from
+                        lineitem
+                where
+                        l_orderkey = o_orderkey
+                        and l_commitdate < l_receiptdate
+        )
+group by
+        o_orderpriority
+order by
+        o_orderpriority
+*/
+
+#include "helper.hpp"
+#include "tpch_common.hpp"
+
+#include <dbcompiler/catalog.hpp>
+#include <dbcompiler/error.hpp>
+#include <dbcompiler/operator/base.hpp>
+#include <dbcompiler/operator/filter.hpp>
+#include <dbcompiler/operator/global_groupby.hpp>
+#include <dbcompiler/operator/join_build.hpp>
+#include <dbcompiler/operator/local_groupby.hpp>
+#include <dbcompiler/operator/semi_join.hpp>
+#include <dbcompiler/operator/table_scan.hpp>
+#include <dbcompiler/runtime/execute.hpp>
+#include <dbcompiler/table/cudf_conversion.hpp>
+#include <dbcompiler/types.hpp>
+
+#include <cudf/sorting.hpp>
+#include <cudf/table/table.hpp>
+#include <cudf/table/table_view.hpp>
+#include <cudf/types.hpp>
+
+#include <rmm/cuda_stream_view.hpp>
+#include <rmm/mr/cuda_memory_resource.hpp>
+#include <rmm/mr/pool_memory_resource.hpp>
+#include <rmm/resource_ref.hpp>
+
+#include <cuda_runtime.h>
+
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <iostream>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace {
+
+constexpr dbcompiler::SizeType chunk_size = 200'000'000;
+
+// o_orderdate is stored as int32 days since the 1970-01-01 epoch:
+//   date '1993-07-01' -> 8582, date '1993-10-01' (+ 3 months) -> 8674.
+constexpr int orderdate_lo = 8582;
+constexpr int orderdate_hi = 8674;
+
+// Q4 builds the semi-join hash table on the (much smaller) filtered orders, so orders is the build
+// (left) side and lineitem is the probe (right) side. The build-side Bloom filter, populated from
+// o_orderkey, lets the probe reject the large majority of lineitem rows whose orderkey is not among
+// the qualifying orders before touching the hash table.
+
+// orders projection:
+// col 0 o_orderkey (int64)
+// col 1 o_orderdate (DATE/int32)
+// col 2 o_orderpriority (STRING)
+//
+// lineitem projection:
+// col 0 l_orderkey (int64)
+// col 1 l_commitdate (DATE/int32)
+// col 2 l_receiptdate (DATE/int32)
+
+// o_orderdate >= 1993-07-01 and o_orderdate < 1993-10-01. The scan feeds the filter dense rows, so
+// no position-list resolution is needed here.
+std::string const orders_filter_src = R"(
+#include <dbcompiler/nvrtc/table.cuh>
+
+using namespace dbcompiler;
+
+extern "C" __device__ bool filter_predicate(void const* const* columns, unsigned int row_idx) {
+  int const orderdate = static_cast<int const*>(column_data(columns, 1))[row_idx];
+  return orderdate >= 8582 && orderdate < 8674;
+}
+)";
+
+// Build-side hasher on o_orderkey (col 0, int64). The build input is the filtered orders, which
+// carries a position list, so resolve the logical row to its physical index before reading the key.
+std::string const orderkey_build_hasher_src = R"(
+#include <dbcompiler/nvrtc/row_hasher.cuh>
+#include <dbcompiler/nvrtc/table.cuh>
+
+using namespace dbcompiler;
+
+extern "C" __device__ unsigned int row_hash_left(void const* const* columns, unsigned int row_idx) {
+  unsigned int const* pos      = column_pos_list(columns, 0);
+  unsigned int const physical  = pos ? pos[row_idx] : row_idx;
+  auto const* keys             = static_cast<unsigned long long const*>(column_data(columns, 0));
+  return xxhash32(keys[physical], 0u);
+}
+)";
+
+// Probe-side hasher on l_orderkey (col 0, int64). Must agree with the build hasher on equal keys.
+std::string const orderkey_probe_hasher_src = R"(
+#include <dbcompiler/nvrtc/row_hasher.cuh>
+#include <dbcompiler/nvrtc/table.cuh>
+
+using namespace dbcompiler;
+
+extern "C" __device__ unsigned int row_hash_right(void const* const* columns,
+                                                 unsigned int row_idx) {
+  auto const* keys = static_cast<unsigned long long const*>(column_data(columns, 0));
+  return xxhash32(keys[row_idx], 0u);
+}
+)";
+
+// Match predicate in logical (left = orders, right = lineitem) order: o_orderkey == l_orderkey with
+// the EXISTS subquery's lineitem condition l_commitdate < l_receiptdate fused in, so the 600M-row
+// probe is a single pass with no separate lineitem filter or materialization.
+std::string const orderkey_predicate_src = R"(
+#include <dbcompiler/nvrtc/table.cuh>
+
+using namespace dbcompiler;
+
+extern "C" __device__ bool row_predicate(void const* const* left_columns,
+                                         unsigned int left_row_idx,
+                                         void const* const* right_columns,
+                                         unsigned int right_row_idx) {
+  unsigned int const* left_pos  = column_pos_list(left_columns, 0);
+  unsigned int const left_phys  = left_pos ? left_pos[left_row_idx] : left_row_idx;
+
+  auto const* left_keys  = static_cast<long long const*>(column_data(left_columns, 0));
+  auto const* right_keys = static_cast<long long const*>(column_data(right_columns, 0));
+  if (left_keys[left_phys] != right_keys[right_row_idx]) { return false; }
+
+  auto const* commitdates  = static_cast<int const*>(column_data(right_columns, 1));
+  auto const* receiptdates = static_cast<int const*>(column_data(right_columns, 2));
+  return commitdates[right_row_idx] < receiptdates[right_row_idx];
+}
+)";
+
+// --- Groupby fragments: group by o_orderpriority (STRING), aggregate count(*). ---
+// The local groupby consumes the semi-join emit output, whose o_orderpriority column carries a
+// position list, so the local hasher/comparator/extract resolve it. The local output is dense, so
+// the global fragments read it directly.
+
+std::string const local_groupby_hasher_src = R"(
+#include <dbcompiler/nvrtc/row_hasher.cuh>
+#include <dbcompiler/nvrtc/table.cuh>
+
+using namespace dbcompiler;
+
+extern "C" __device__ unsigned int row_hash(void const* const* columns, unsigned int row_idx) {
+  unsigned int const* pos     = column_pos_list(columns, 0);
+  unsigned int const physical = pos ? pos[row_idx] : row_idx;
+  auto const* views           = static_cast<unsigned long long const*>(column_data(columns, 0));
+  return xxhash32_string(views[physical], column_varlen(columns, 0), 0u);
+}
+)";
+
+std::string const local_groupby_comparator_src = R"(
+#include <dbcompiler/nvrtc/row_comparator.cuh>
+#include <dbcompiler/nvrtc/table.cuh>
+
+using namespace dbcompiler;
+
+extern "C" __device__ bool row_equal(void const* const* lhs_columns,
+                                     unsigned int lhs_row_idx,
+                                     void const* const* rhs_columns,
+                                     unsigned int rhs_row_idx) {
+  unsigned int const* lhs_pos = column_pos_list(lhs_columns, 0);
+  unsigned int const lhs_phys = lhs_pos ? lhs_pos[lhs_row_idx] : lhs_row_idx;
+  unsigned int const* rhs_pos = column_pos_list(rhs_columns, 0);
+  unsigned int const rhs_phys = rhs_pos ? rhs_pos[rhs_row_idx] : rhs_row_idx;
+  return string_column_equal(lhs_columns, 0, lhs_phys, rhs_columns, 0, rhs_phys);
+}
+)";
+
+std::string const global_groupby_hasher_src = R"(
+#include <dbcompiler/nvrtc/row_hasher.cuh>
+#include <dbcompiler/nvrtc/table.cuh>
+
+using namespace dbcompiler;
+
+extern "C" __device__ unsigned int row_hash(void const* const* columns, unsigned int row_idx) {
+  auto const* views = static_cast<unsigned long long const*>(column_data(columns, 0));
+  return xxhash32_string(views[row_idx], column_varlen(columns, 0), 0u);
+}
+)";
+
+std::string const global_groupby_comparator_src = R"(
+#include <dbcompiler/nvrtc/row_comparator.cuh>
+
+using namespace dbcompiler;
+
+extern "C" __device__ bool row_equal(void const* const* lhs_columns,
+                                     unsigned int lhs_row_idx,
+                                     void const* const* rhs_columns,
+                                     unsigned int rhs_row_idx) {
+  return string_column_equal(lhs_columns, 0, lhs_row_idx, rhs_columns, 0, rhs_row_idx);
+}
+)";
+
+// count(*) aggregate: the state is a single int64 counter.
+std::string const count_init_src = R"(
+extern "C" __device__ void aggregate_init(void* state) {
+  *static_cast<long long*>(state) = 0;
+}
+)";
+
+// Local update folds one matched orders row into the count.
+std::string const count_local_update_src = R"(
+extern "C" __device__ void aggregate_update(void* state,
+                                            void const* const* columns,
+                                            unsigned int row_idx) {
+  atomicAdd(reinterpret_cast<unsigned long long*>(state), 1ULL);
+}
+)";
+
+// Global update merges a local partial count (column 1) into the count.
+std::string const count_global_update_src = R"(
+#include <dbcompiler/nvrtc/table.cuh>
+
+using namespace dbcompiler;
+
+extern "C" __device__ void aggregate_update(void* state,
+                                            void const* const* columns,
+                                            unsigned int row_idx) {
+  long long const partial = static_cast<long long const*>(column_data(columns, 1))[row_idx];
+  atomicAdd(reinterpret_cast<unsigned long long*>(state), static_cast<unsigned long long>(partial));
+}
+)";
+
+// Local extract: copy the o_orderpriority StringView word (resolving the position list) into output
+// key column 0 and the count into output column 1. The operator's varlen fixup then compacts the
+// long-string bytes the copied word still references in the source column.
+std::string const local_groupby_extract_src = R"(
+#include <dbcompiler/nvrtc/table.cuh>
+
+using namespace dbcompiler;
+
+extern "C" __device__ void aggregate_extract(void const* const* input_columns,
+                                             unsigned int input_row_idx,
+                                             void const* state,
+                                             void** output_columns,
+                                             unsigned int output_row_idx,
+                                             unsigned short chunk_idx) {
+  unsigned int const* pos     = column_pos_list(input_columns, 0);
+  unsigned int const physical = pos ? pos[input_row_idx] : input_row_idx;
+  static_cast<unsigned long long*>(column_data(output_columns, 0))[output_row_idx] =
+    static_cast<unsigned long long const*>(column_data(input_columns, 0))[physical];
+  static_cast<long long*>(column_data(output_columns, 1))[output_row_idx] =
+    *static_cast<long long const*>(state);
+}
+)";
+
+// Global extract: write a packed (chunk_idx, row_idx) reference for the string key (resolved
+// against the stored partial chunks by the operator's varlen gather), and copy the merged count.
+std::string const global_groupby_extract_src = R"(
+#include <dbcompiler/nvrtc/table.cuh>
+
+using namespace dbcompiler;
+
+extern "C" __device__ void aggregate_extract(void const* const* input_columns,
+                                             unsigned int input_row_idx,
+                                             void const* state,
+                                             void** output_columns,
+                                             unsigned int output_row_idx,
+                                             unsigned short chunk_idx) {
+  static_cast<unsigned long long*>(column_data(output_columns, 0))[output_row_idx] =
+    static_cast<unsigned long long>(chunk_idx) |
+    (static_cast<unsigned long long>(input_row_idx) << 16);
+  static_cast<long long*>(column_data(output_columns, 1))[output_row_idx] =
+    *static_cast<long long const*>(state);
+}
+)";
+
+double to_ms(std::chrono::steady_clock::duration duration)
+{ return std::chrono::duration_cast<std::chrono::microseconds>(duration).count() / 1e3; }
+
+}  // namespace
+
+int main(int argc, char** argv)
+{
+  auto const cmd_arguments = dbcompiler::queries::parse_cmd_arguments(argc, argv);
+  if (!cmd_arguments) { return 1; }
+
+  DBCOMPILER_CUDA_TRY(cudaFree(nullptr));
+
+  rmm::cuda_stream_view stream = rmm::cuda_stream_default;
+  rmm::mr::cuda_memory_resource cuda_mr;
+  rmm::mr::pool_memory_resource<rmm::mr::cuda_memory_resource> pool_mr{
+    &cuda_mr, dbcompiler::queries::device_memory_pool_size()};
+  rmm::device_async_resource_ref mr{&pool_mr};
+
+  using dbcompiler::DataType;
+
+  // o_orderkey and l_orderkey must share a width so their hashes agree; use INT64 (scale-safe).
+  dbcompiler::Catalog catalog;
+  dbcompiler::queries::register_and_load_tpch(
+    &catalog,
+    "orders",
+    {"o_orderkey", "o_orderdate", "o_orderpriority"},
+    {dbcompiler::queries::tpch_table_path(cmd_arguments->dataset_path, "orders.parquet")},
+    /*soft_row_limit=*/chunk_size,
+    /*identifier_type=*/DataType::INT64,
+    stream,
+    mr);
+  dbcompiler::queries::register_and_load_tpch(
+    &catalog,
+    "lineitem",
+    {"l_orderkey", "l_commitdate", "l_receiptdate"},
+    {dbcompiler::queries::tpch_table_path(cmd_arguments->dataset_path, "lineitem.parquet")},
+    /*soft_row_limit=*/chunk_size,
+    /*identifier_type=*/DataType::INT64,
+    stream,
+    mr);
+  stream.synchronize();
+
+  std::vector<DataType> const key_column_types    = {DataType{DataType::STRING}};
+  std::vector<DataType> const agg_column_types    = {DataType{DataType::INT64}};
+  constexpr dbcompiler::SizeType count_state_size = sizeof(int64_t);
+
+  auto const jit_start = std::chrono::steady_clock::now();
+
+  dbcompiler::FilterCodeContainer orders_filter_code(
+    dbcompiler::NvrtcSource{orders_filter_src, "orders_filter.cu"});
+  dbcompiler::JoinBuildCodeContainer build_code(
+    dbcompiler::NvrtcSource{orderkey_build_hasher_src, "row_hash_left.cu"},
+    dbcompiler::JoinBuildSide::left);
+  dbcompiler::SemiJoinBuildLeftProbeCodeContainer semi_join_code(
+    dbcompiler::NvrtcSource{orderkey_probe_hasher_src, "row_hash_right.cu"},
+    dbcompiler::NvrtcSource{orderkey_predicate_src, "row_predicate.cu"});
+  dbcompiler::LocalGroupbyCodeContainer local_code(
+    dbcompiler::NvrtcSource{local_groupby_hasher_src, "row_hash.cu"},
+    dbcompiler::NvrtcSource{local_groupby_comparator_src, "row_equal.cu"},
+    dbcompiler::NvrtcSource{count_init_src, "aggregate_init.cu"},
+    dbcompiler::NvrtcSource{count_local_update_src, "aggregate_update.cu"},
+    dbcompiler::NvrtcSource{local_groupby_extract_src, "aggregate_extract.cu"});
+  dbcompiler::GlobalGroupbyCodeContainer global_code(
+    dbcompiler::NvrtcSource{global_groupby_hasher_src, "row_hash.cu"},
+    dbcompiler::NvrtcSource{global_groupby_comparator_src, "row_equal.cu"},
+    dbcompiler::NvrtcSource{count_init_src, "aggregate_init.cu"},
+    dbcompiler::NvrtcSource{count_global_update_src, "aggregate_update.cu"},
+    dbcompiler::NvrtcSource{global_groupby_extract_src, "aggregate_extract.cu"});
+
+  auto const jit_end = std::chrono::steady_clock::now();
+
+  auto const exec_start = std::chrono::steady_clock::now();
+
+  // Pipeline 1: scan + date-filter orders, then build the semi-join hash table and Bloom filter
+  // over the qualifying orders (build_output_column 2 = o_orderpriority, emitted by the emit
+  // source).
+  dbcompiler::TableScanOperator orders_scan(&catalog, "orders", {0u, 1u, 2u}, chunk_size);
+  dbcompiler::FilterOperator orders_filter(&orders_filter_code);
+  dbcompiler::JoinBuildMultiChunkOperator build(&build_code,
+                                                /*build_output_column_indices=*/{2u},
+                                                /*build_output_column_types=*/{key_column_types[0]},
+                                                /*enable_bloom_filter=*/true);
+  {
+    dbcompiler::Operator* build_pipeline[] = {&orders_scan, &orders_filter, &build};
+    dbcompiler::execute_single_thread(build_pipeline, stream, mr);
+  }
+
+  // Pipeline 2: scan lineitem and probe; the probe marks the matched build rows in a shared mask.
+  // The fused predicate applies l_commitdate < l_receiptdate, so no separate lineitem filter is
+  // needed.
+  dbcompiler::SemiJoinBuildLeftProbeOperator semi_probe(&semi_join_code, &build);
+  {
+    dbcompiler::TableScanOperator lineitem_scan(&catalog, "lineitem", {0u, 1u, 2u}, chunk_size);
+    dbcompiler::Operator* probe_pipeline[] = {&lineitem_scan, &semi_probe};
+    dbcompiler::execute_single_thread(probe_pipeline, stream, mr);
+  }
+
+  // Pipeline 3: emit the matched orders rows (projected to o_orderpriority) and group + count them.
+  dbcompiler::GlobalGroupbyOperator global_groupby(
+    &global_code, count_state_size, {0u}, key_column_types, agg_column_types);
+  {
+    dbcompiler::SemiJoinBuildLeftEmitOperator emit(&build, &semi_probe);
+    dbcompiler::LocalGroupbyOperator local_groupby(
+      &local_code, count_state_size, {0u}, key_column_types, agg_column_types);
+    dbcompiler::Operator* groupby_pipeline[] = {&emit, &local_groupby, &global_groupby};
+    dbcompiler::execute_single_thread(groupby_pipeline, stream, mr);
+  }
+
+  auto result = global_groupby.release_result();
+  stream.synchronize();
+  auto const exec_end = std::chrono::steady_clock::now();
+
+  // ORDER BY o_orderpriority: the result is one row per priority, so sort it with libcudf.
+  auto cudf_result = dbcompiler::to_cudf(std::move(result), stream, mr);
+  auto sorted_result =
+    cudf::sort(cudf_result->view(),
+               std::vector<cudf::order>(cudf_result->num_columns(), cudf::order::ASCENDING),
+               std::vector<cudf::null_order>(cudf_result->num_columns(), cudf::null_order::AFTER),
+               stream,
+               mr);
+
+  dbcompiler::queries::write_cudf_table_to_parquet(
+    std::move(sorted_result), "tpch_q4.parquet", {"o_orderpriority", "order_count"}, stream);
+  std::cout << "jit_ms=" << to_ms(jit_end - jit_start)
+            << " exec_ms=" << to_ms(exec_end - exec_start) << "\n";
+
+  return 0;
+}

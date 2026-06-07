@@ -102,6 +102,16 @@ std::unique_ptr<Column> Column::create_fixed_width_column(DataType type,
   return std::make_unique<Column>(type, num_rows, std::move(data_buffer), std::move(validity));
 }
 
+std::unique_ptr<Column> Column::view() const
+{
+  return std::make_unique<Column>(type_,
+                                  num_rows_,
+                                  Buffer{data(), data_size()},
+                                  Buffer{validity(), validity_size()},
+                                  Buffer{varlen(), varlen_size()},
+                                  pos_list_);
+}
+
 void* Column::mutable_data()
 {
   DBCOMPILER_EXPECTS(data_.owns(), "mutable_data() requires an owning column");

@@ -101,6 +101,19 @@ class Table {
   [[nodiscard]] std::unique_ptr<Table> view() const;
 
   /**
+   * @brief Creates a non-owning projected view of this table.
+   *
+   * `projection` must be non-empty and contain valid column indices. The returned table has the
+   * same number of rows as this table and columns in projection order. Columns borrow buffers and
+   * position lists from this table, so this table must outlive the returned view.
+   *
+   * @throw LogicError for empty projection or invalid projection indices.
+   *
+   * @param[in] projection Column indices to include, in output order.
+   */
+  [[nodiscard]] std::unique_ptr<Table> view(std::vector<SizeType> const& projection) const;
+
+  /**
    * @brief Creates a non-owning row-slice view of this table with projected columns.
    *
    * `start_idx` is inclusive and `end_idx` is exclusive. `projection` must be non-empty and contain

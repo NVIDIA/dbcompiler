@@ -12,9 +12,9 @@
 
 #pragma once
 
-#include "../groupby_common/slot.hpp"
 #include "local_groupby_config.hpp"
 
+#include <dbcompiler/primitive/hash_map.hpp>
 #include <dbcompiler/types.hpp>
 
 #include <cub/block/block_reduce.cuh>
@@ -57,7 +57,7 @@ extern "C" __device__ bool filter_predicate(void const* const* columns, SizeType
  */
 extern "C" __global__ void local_groupby_accumulate_kernel(void const* const* input_columns,
                                                            SizeType num_rows,
-                                                           groupby::Slot* slots,
+                                                           hash_map::Slot* slots,
                                                            SizeType capacity,
                                                            void* agg_states,
                                                            SizeType agg_state_size,
@@ -80,14 +80,14 @@ extern "C" __global__ void local_groupby_accumulate_kernel(void const* const* in
     uint32_t const hash   = row_hash(input_columns, row_idx);
     uint16_t const hash16 = static_cast<uint16_t>(hash);
     // Local groupby accumulates one input chunk at a time, so chunk_idx is unused and left zero.
-    groupby::Slot new_slot{hash16, 0, row_idx};
+    hash_map::Slot new_slot{hash16, 0, row_idx};
     SizeType slot_idx = static_cast<SizeType>(hash % capacity);
 
     // Probe the device-wide hash table. A thread either claims an empty slot for a new group,
     // finds the existing slot for the same key, or advances to the next slot on collision.
     while (true) {
-      cuda::atomic_ref<groupby::Slot, cuda::thread_scope_device> atomic_slot(slots[slot_idx]);
-      groupby::Slot expected = groupby::empty_slot;
+      cuda::atomic_ref<hash_map::Slot, cuda::thread_scope_device> atomic_slot(slots[slot_idx]);
+      hash_map::Slot expected = hash_map::empty_slot;
       if (atomic_slot.compare_exchange_strong(expected, new_slot, cuda::memory_order_relaxed)) {
         // CAS won: this row inserted a new key. The slot index also selects the group's aggregate
         // state, so update that state before moving on.

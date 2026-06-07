@@ -10,9 +10,9 @@
  * its affiliates is strictly prohibited.
  */
 
-#include "../groupby_common/slot.hpp"
 #include "global_groupby_config.hpp"
 
+#include <dbcompiler/primitive/hash_map.hpp>
 #include <dbcompiler/types.hpp>
 
 #include <cub/block/block_reduce.cuh>
@@ -60,7 +60,7 @@ extern "C" __device__ void aggregate_update(void* state,
 extern "C" __global__ void global_groupby_accumulate_kernel(
   void const* const* input_columns,
   SizeType num_rows,
-  groupby::Slot* slots,
+  hash_map::Slot* slots,
   SizeType capacity,
   void const* const* const* chunk_columns_array,
   uint16_t chunk_idx,
@@ -82,14 +82,14 @@ extern "C" __global__ void global_groupby_accumulate_kernel(
     uint16_t const hash16 = static_cast<uint16_t>(hash);
     // The hash table is shared across chunks, so each slot records the chunk its key came from.
     // That lets a later chunk recover this row's columns when comparing keys on collision.
-    groupby::Slot new_slot{hash16, chunk_idx, row_idx};
+    hash_map::Slot new_slot{hash16, chunk_idx, row_idx};
     SizeType slot_idx = static_cast<SizeType>(hash % capacity);
 
     // Probe the device-wide hash table. A thread either claims an empty slot for a new group,
     // finds the existing slot for the same key, or advances to the next slot on collision.
     while (true) {
-      cuda::atomic_ref<groupby::Slot, cuda::thread_scope_device> atomic_slot(slots[slot_idx]);
-      groupby::Slot expected = groupby::empty_slot;
+      cuda::atomic_ref<hash_map::Slot, cuda::thread_scope_device> atomic_slot(slots[slot_idx]);
+      hash_map::Slot expected = hash_map::empty_slot;
       if (atomic_slot.compare_exchange_strong(expected, new_slot, cuda::memory_order_relaxed)) {
         // CAS won: this row inserted a new key. The slot index also selects the group's aggregate
         // state, so update that state before moving on.

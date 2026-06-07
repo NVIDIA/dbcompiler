@@ -47,10 +47,28 @@ std::unordered_map<std::string, DataType> lineitem_schema(DataType::TypeId ident
   };
 }
 
+std::unordered_map<std::string, DataType> orders_schema(DataType::TypeId identifier_type)
+{
+  DBCOMPILER_EXPECTS(identifier_type == DataType::INT32 || identifier_type == DataType::INT64,
+                     "register_and_load_tpch: identifier_type must be INT32 or INT64");
+  return {
+    {"o_orderkey", DataType{identifier_type}},
+    {"o_custkey", DataType{identifier_type}},
+    {"o_orderstatus", DataType{DataType::STRING}},
+    {"o_totalprice", DataType{DataType::DECIMAL64, /*scale=*/2}},
+    {"o_orderdate", DataType{DataType::DATE}},
+    {"o_orderpriority", DataType{DataType::STRING}},
+    {"o_clerk", DataType{DataType::STRING}},
+    {"o_shippriority", DataType{DataType::INT32}},
+    {"o_comment", DataType{DataType::STRING}},
+  };
+}
+
 std::unordered_map<std::string, DataType> schema_for_table(std::string const& table_name,
                                                            DataType::TypeId identifier_type)
 {
   if (table_name == "lineitem") { return lineitem_schema(identifier_type); }
+  if (table_name == "orders") { return orders_schema(identifier_type); }
   throw LogicError{"register_and_load_tpch: unsupported TPC-H table '" + table_name + "'"};
 }
 

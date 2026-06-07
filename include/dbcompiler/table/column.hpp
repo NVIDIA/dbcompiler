@@ -98,6 +98,17 @@ class Column {
     rmm::device_async_resource_ref mr = rmm::mr::get_current_device_resource_ref());
 
   /**
+   * @brief Creates a non-owning view of this column.
+   *
+   * The returned column borrows this column's data, varlen, and validity buffers, and shares this
+   * column's position list when present. The caller must ensure this column outlives the returned
+   * view.
+   *
+   * @return A new non-owning column with the same logical rows.
+   */
+  [[nodiscard]] std::unique_ptr<Column> view() const;
+
+  /**
    * @brief Returns the element data type.
    */
   [[nodiscard]] DataType type() const { return type_; }

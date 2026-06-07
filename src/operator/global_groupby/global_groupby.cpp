@@ -11,12 +11,12 @@
  */
 
 #include "../groupby_common/helper.hpp"
-#include "../groupby_common/slot.hpp"
 #include "../groupby_common/varlen_gather.hpp"
 #include "global_groupby_config.hpp"
 
 #include <dbcompiler/error.hpp>
 #include <dbcompiler/operator/global_groupby.hpp>
+#include <dbcompiler/primitive/hash_map.hpp>
 #include <dbcompiler/table/buffer.hpp>
 #include <dbcompiler/table/column.hpp>
 #include <dbcompiler/table/table.hpp>
@@ -198,7 +198,7 @@ void GlobalGroupbyOperator::finalize(rmm::cuda_stream_view stream,
   DBCOMPILER_EXPECTS(total_rows <= max_rows_for_hash_map,
                      "GlobalGroupbyOperator hash-map capacity exceeds SizeType");
   SizeType const capacity = 2 * total_rows + 1;
-  auto slots              = groupby::alloc_init_hash_map(capacity, stream, mr);
+  auto slots              = hash_map::alloc_init_hash_map(capacity, stream, mr);
   auto agg_states =
     groupby::alloc_init_agg_states(code_->init_kernel(), capacity, agg_state_size_, stream, mr);
   rmm::device_scalar<SizeType> cardinality(0, stream, mr);
@@ -226,7 +226,7 @@ void GlobalGroupbyOperator::finalize(rmm::cuda_stream_view stream,
 
     void const* const* columns_ptr              = chunk_column_ptrs[chunk_idx]->data();
     SizeType num_rows_arg                       = chunk_rows;
-    groupby::Slot* slots_ptr                    = slots->data();
+    hash_map::Slot* slots_ptr                   = slots->data();
     SizeType capacity_arg                       = capacity;
     void const* const* const* chunk_columns_ptr = chunk_columns_device->data();
     uint16_t chunk_idx_arg                      = chunk_idx;
@@ -276,7 +276,7 @@ void GlobalGroupbyOperator::finalize(rmm::cuda_stream_view stream,
     SizeType const grid_size =
       std::min(divide_round_up(capacity, global_groupby_internal::block_size),
                global_groupby_internal::max_grid_size);
-    groupby::Slot const* slots_ptr              = slots->data();
+    hash_map::Slot const* slots_ptr             = slots->data();
     SizeType capacity_arg                       = capacity;
     void const* agg_ptr                         = agg_states->data();
     SizeType state_size_arg                     = agg_state_size_;

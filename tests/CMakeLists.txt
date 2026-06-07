@@ -76,6 +76,18 @@ add_executable(groupby_chain_test groupby_chain_test.cpp)
 target_link_libraries(groupby_chain_test PRIVATE dbcompiler GTest::gtest_main)
 gtest_discover_tests(groupby_chain_test)
 
+add_executable(semi_join_build_right_test semi_join_build_right_test.cpp)
+target_link_libraries(semi_join_build_right_test PRIVATE dbcompiler GTest::gtest_main)
+gtest_discover_tests(semi_join_build_right_test)
+
+add_executable(distinct_key_inner_join_test distinct_key_inner_join_test.cpp)
+target_link_libraries(distinct_key_inner_join_test PRIVATE dbcompiler GTest::gtest_main)
+gtest_discover_tests(distinct_key_inner_join_test)
+
+add_executable(semi_join_build_left_test semi_join_build_left_test.cpp)
+target_link_libraries(semi_join_build_left_test PRIVATE dbcompiler GTest::gtest_main)
+gtest_discover_tests(semi_join_build_left_test)
+
 add_executable(cudf_conversion_test cudf_conversion_test.cpp)
 target_link_libraries(cudf_conversion_test PRIVATE dbcompiler GTest::gtest_main)
 gtest_discover_tests(cudf_conversion_test)

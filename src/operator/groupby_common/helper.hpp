@@ -12,14 +12,11 @@
 
 #pragma once
 
-#include "slot.hpp"
-
 #include <dbcompiler/table/table.hpp>
 #include <dbcompiler/types.hpp>
 
 #include <rmm/cuda_stream_view.hpp>
 #include <rmm/device_buffer.hpp>
-#include <rmm/device_uvector.hpp>
 #include <rmm/resource_ref.hpp>
 
 #include <cuda.h>
@@ -65,18 +62,6 @@ std::unique_ptr<Table> make_output_table(std::vector<DataType> const& key_column
                                          SizeType num_rows,
                                          rmm::cuda_stream_view stream,
                                          rmm::device_async_resource_ref mr);
-
-/**
- * @brief Allocates the open-addressed hash table and initializes every slot to `empty_slot`.
- *
- * @param capacity  Number of slots to allocate.
- * @param stream    Stream used for the allocation and memset.
- * @param mr        Device memory resource used for the allocation.
- * @return The slot array with all slots set to empty.
- */
-std::unique_ptr<rmm::device_uvector<Slot>> alloc_init_hash_map(SizeType capacity,
-                                                               rmm::cuda_stream_view stream,
-                                                               rmm::device_async_resource_ref mr);
 
 /**
  * @brief Allocates per-slot aggregate states and runs the init kernel to initialize them.

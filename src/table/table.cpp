@@ -64,12 +64,20 @@ std::unique_ptr<Table> Table::view() const
   std::vector<std::unique_ptr<Column>> view_columns;
   view_columns.reserve(columns_.size());
   for (auto const& col : columns_) {
-    view_columns.push_back(std::make_unique<Column>(col->type(),
-                                                    col->num_rows(),
-                                                    Buffer{col->data(), col->data_size()},
-                                                    Buffer{col->validity(), col->validity_size()},
-                                                    Buffer{col->varlen(), col->varlen_size()},
-                                                    col->pos_list()));
+    view_columns.push_back(col->view());
+  }
+  return std::make_unique<Table>(num_rows_, std::move(view_columns));
+}
+
+std::unique_ptr<Table> Table::view(std::vector<SizeType> const& projection) const
+{
+  DBCOMPILER_EXPECTS(!projection.empty(), "Table::view: projection must be non-empty");
+
+  std::vector<std::unique_ptr<Column>> view_columns;
+  view_columns.reserve(projection.size());
+  for (SizeType const col_idx : projection) {
+    DBCOMPILER_EXPECTS(col_idx < num_columns(), "Table::view: projection index out of range");
+    view_columns.push_back(columns_[col_idx]->view());
   }
   return std::make_unique<Table>(num_rows_, std::move(view_columns));
 }

@@ -35,7 +35,7 @@ namespace dbcompiler::queries {
  * non-nullable.
  *
  * @param[in,out] catalog          Catalog to register/load into; must outlive the call.
- * @param[in]     table_name       TPC-H table name (currently only "lineitem").
+ * @param[in]     table_name       TPC-H table name (currently "lineitem" or "orders").
  * @param[in]     column_names     Canonical TPC-H column names to project.
  * @param[in]     parquet_paths    Parquet files to load, in order.
  * @param[in]     soft_row_limit   Soft upper bound on rows per emitted partition.

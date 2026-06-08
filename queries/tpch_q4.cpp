@@ -45,6 +45,7 @@ order by
 #include <dbcompiler/operator/global_groupby.hpp>
 #include <dbcompiler/operator/join_build.hpp>
 #include <dbcompiler/operator/local_groupby.hpp>
+#include <dbcompiler/operator/materialize.hpp>
 #include <dbcompiler/operator/semi_join.hpp>
 #include <dbcompiler/operator/table_scan.hpp>
 #include <dbcompiler/runtime/execute.hpp>
@@ -108,8 +109,8 @@ extern "C" __device__ bool filter_predicate(void const* const* columns, unsigned
 }
 )";
 
-// Build-side hasher on o_orderkey (col 0, int64). The build input is the filtered orders, which
-// carries a position list, so resolve the logical row to its physical index before reading the key.
+// Build-side hasher on o_orderkey (col 0, int64). The filtered orders key is materialized before
+// build, so row_idx directly addresses the key buffer.
 std::string const orderkey_build_hasher_src = R"(
 #include <dbcompiler/nvrtc/row_hasher.cuh>
 #include <dbcompiler/nvrtc/table.cuh>
@@ -117,10 +118,8 @@ std::string const orderkey_build_hasher_src = R"(
 using namespace dbcompiler;
 
 extern "C" __device__ unsigned int row_hash_left(void const* const* columns, unsigned int row_idx) {
-  unsigned int const* pos      = column_pos_list(columns, 0);
-  unsigned int const physical  = pos ? pos[row_idx] : row_idx;
-  auto const* keys             = static_cast<unsigned long long const*>(column_data(columns, 0));
-  return xxhash32(keys[physical], 0u);
+  auto const* keys = static_cast<unsigned long long const*>(column_data(columns, 0));
+  return xxhash32(keys[row_idx], 0u);
 }
 )";
 
@@ -150,12 +149,9 @@ extern "C" __device__ bool row_predicate(void const* const* left_columns,
                                          unsigned int left_row_idx,
                                          void const* const* right_columns,
                                          unsigned int right_row_idx) {
-  unsigned int const* left_pos  = column_pos_list(left_columns, 0);
-  unsigned int const left_phys  = left_pos ? left_pos[left_row_idx] : left_row_idx;
-
   auto const* left_keys  = static_cast<long long const*>(column_data(left_columns, 0));
   auto const* right_keys = static_cast<long long const*>(column_data(right_columns, 0));
-  if (left_keys[left_phys] != right_keys[right_row_idx]) { return false; }
+  if (left_keys[left_row_idx] != right_keys[right_row_idx]) { return false; }
 
   auto const* commitdates  = static_cast<int const*>(column_data(right_columns, 1));
   auto const* receiptdates = static_cast<int const*>(column_data(right_columns, 2));
@@ -164,9 +160,8 @@ extern "C" __device__ bool row_predicate(void const* const* left_columns,
 )";
 
 // --- Groupby fragments: group by o_orderpriority (STRING), aggregate count(*). ---
-// The local groupby consumes the semi-join emit output, whose o_orderpriority column carries a
-// position list, so the local hasher/comparator/extract resolve it. The local output is dense, so
-// the global fragments read it directly.
+// The local groupby consumes materialized o_orderpriority, so the local fragments read it directly.
+// The local output is dense, so the global fragments also read it directly.
 
 std::string const local_groupby_hasher_src = R"(
 #include <dbcompiler/nvrtc/row_hasher.cuh>
@@ -175,10 +170,8 @@ std::string const local_groupby_hasher_src = R"(
 using namespace dbcompiler;
 
 extern "C" __device__ unsigned int row_hash(void const* const* columns, unsigned int row_idx) {
-  unsigned int const* pos     = column_pos_list(columns, 0);
-  unsigned int const physical = pos ? pos[row_idx] : row_idx;
-  auto const* views           = static_cast<unsigned long long const*>(column_data(columns, 0));
-  return xxhash32_string(views[physical], column_varlen(columns, 0), 0u);
+  auto const* views = static_cast<unsigned long long const*>(column_data(columns, 0));
+  return xxhash32_string(views[row_idx], column_varlen(columns, 0), 0u);
 }
 )";
 
@@ -192,11 +185,7 @@ extern "C" __device__ bool row_equal(void const* const* lhs_columns,
                                      unsigned int lhs_row_idx,
                                      void const* const* rhs_columns,
                                      unsigned int rhs_row_idx) {
-  unsigned int const* lhs_pos = column_pos_list(lhs_columns, 0);
-  unsigned int const lhs_phys = lhs_pos ? lhs_pos[lhs_row_idx] : lhs_row_idx;
-  unsigned int const* rhs_pos = column_pos_list(rhs_columns, 0);
-  unsigned int const rhs_phys = rhs_pos ? rhs_pos[rhs_row_idx] : rhs_row_idx;
-  return string_column_equal(lhs_columns, 0, lhs_phys, rhs_columns, 0, rhs_phys);
+  return string_column_equal(lhs_columns, 0, lhs_row_idx, rhs_columns, 0, rhs_row_idx);
 }
 )";
 
@@ -255,9 +244,9 @@ extern "C" __device__ void aggregate_update(void* state,
 }
 )";
 
-// Local extract: copy the o_orderpriority StringView word (resolving the position list) into output
-// key column 0 and the count into output column 1. The operator's varlen fixup then compacts the
-// long-string bytes the copied word still references in the source column.
+// Local extract: copy the materialized o_orderpriority StringView word into output key column 0 and
+// the count into output column 1. The operator's varlen fixup then compacts the long-string bytes
+// the copied word still references in the source column.
 std::string const local_groupby_extract_src = R"(
 #include <dbcompiler/nvrtc/table.cuh>
 
@@ -269,10 +258,8 @@ extern "C" __device__ void aggregate_extract(void const* const* input_columns,
                                              void** output_columns,
                                              unsigned int output_row_idx,
                                              unsigned short chunk_idx) {
-  unsigned int const* pos     = column_pos_list(input_columns, 0);
-  unsigned int const physical = pos ? pos[input_row_idx] : input_row_idx;
   static_cast<unsigned long long*>(column_data(output_columns, 0))[output_row_idx] =
-    static_cast<unsigned long long const*>(column_data(input_columns, 0))[physical];
+    static_cast<unsigned long long const*>(column_data(input_columns, 0))[input_row_idx];
   static_cast<long long*>(column_data(output_columns, 1))[output_row_idx] =
     *static_cast<long long const*>(state);
 }
@@ -370,46 +357,58 @@ int main(int argc, char** argv)
 
   auto const jit_end = std::chrono::steady_clock::now();
 
-  auto const exec_start = std::chrono::steady_clock::now();
+  std::unique_ptr<dbcompiler::Table> result;
+  auto const exec_ms = dbcompiler::queries::time_runs(/*num_runs=*/5, [&] {
+    // Pipeline 1: scan + date-filter orders, then build the semi-join hash table and Bloom filter
+    // over the qualifying orders (build_output_column 2 = o_orderpriority, emitted by the emit
+    // source).
+    dbcompiler::TableScanOperator orders_scan(&catalog, "orders", {0u, 1u, 2u}, chunk_size);
+    dbcompiler::FilterOperator orders_filter(&orders_filter_code);
+    // Resolve the date filter's position list on the join key (o_orderkey, col 0) once, so the
+    // build hasher and the semi-join probe predicate read it densely instead of indirecting per
+    // access. The build buffers the chunk by value, so the materialized key buffer lives through
+    // probe and emit.
+    dbcompiler::MaterializeOperator orders_key_materialize(/*column_indices=*/{0u});
+    dbcompiler::JoinBuildMultiChunkOperator build(
+      &build_code,
+      /*build_output_column_indices=*/{2u},
+      /*build_output_column_types=*/{key_column_types[0]},
+      /*enable_bloom_filter=*/true);
+    {
+      dbcompiler::Operator* build_pipeline[] = {
+        &orders_scan, &orders_filter, &orders_key_materialize, &build};
+      dbcompiler::execute_single_thread(build_pipeline, stream, mr);
+    }
 
-  // Pipeline 1: scan + date-filter orders, then build the semi-join hash table and Bloom filter
-  // over the qualifying orders (build_output_column 2 = o_orderpriority, emitted by the emit
-  // source).
-  dbcompiler::TableScanOperator orders_scan(&catalog, "orders", {0u, 1u, 2u}, chunk_size);
-  dbcompiler::FilterOperator orders_filter(&orders_filter_code);
-  dbcompiler::JoinBuildMultiChunkOperator build(&build_code,
-                                                /*build_output_column_indices=*/{2u},
-                                                /*build_output_column_types=*/{key_column_types[0]},
-                                                /*enable_bloom_filter=*/true);
-  {
-    dbcompiler::Operator* build_pipeline[] = {&orders_scan, &orders_filter, &build};
-    dbcompiler::execute_single_thread(build_pipeline, stream, mr);
-  }
+    // Pipeline 2: scan lineitem and probe; the probe marks the matched build rows in a shared
+    // mask. The fused predicate applies l_commitdate < l_receiptdate, so no separate lineitem
+    // filter is needed.
+    dbcompiler::SemiJoinBuildLeftProbeOperator semi_probe(&semi_join_code, &build);
+    {
+      dbcompiler::TableScanOperator lineitem_scan(&catalog, "lineitem", {0u, 1u, 2u}, chunk_size);
+      dbcompiler::Operator* probe_pipeline[] = {&lineitem_scan, &semi_probe};
+      dbcompiler::execute_single_thread(probe_pipeline, stream, mr);
+    }
 
-  // Pipeline 2: scan lineitem and probe; the probe marks the matched build rows in a shared mask.
-  // The fused predicate applies l_commitdate < l_receiptdate, so no separate lineitem filter is
-  // needed.
-  dbcompiler::SemiJoinBuildLeftProbeOperator semi_probe(&semi_join_code, &build);
-  {
-    dbcompiler::TableScanOperator lineitem_scan(&catalog, "lineitem", {0u, 1u, 2u}, chunk_size);
-    dbcompiler::Operator* probe_pipeline[] = {&lineitem_scan, &semi_probe};
-    dbcompiler::execute_single_thread(probe_pipeline, stream, mr);
-  }
+    // Pipeline 3: emit the matched orders rows (projected to o_orderpriority) and group + count.
+    dbcompiler::GlobalGroupbyOperator global_groupby(
+      &global_code, count_state_size, {0u}, key_column_types, agg_column_types);
+    {
+      dbcompiler::SemiJoinBuildLeftEmitOperator emit(&build, &semi_probe);
+      // Resolve the emit's position list on the groupby key (o_orderpriority, col 0) per emitted
+      // chunk, so the local groupby hashes and compares it densely. The gathered StringView words
+      // keep referencing the build chunk's varlen, which outlives this pipeline.
+      dbcompiler::MaterializeOperator groupby_key_materialize(/*column_indices=*/{0u});
+      dbcompiler::LocalGroupbyOperator local_groupby(
+        &local_code, count_state_size, {0u}, key_column_types, agg_column_types);
+      dbcompiler::Operator* groupby_pipeline[] = {
+        &emit, &groupby_key_materialize, &local_groupby, &global_groupby};
+      dbcompiler::execute_single_thread(groupby_pipeline, stream, mr);
+    }
 
-  // Pipeline 3: emit the matched orders rows (projected to o_orderpriority) and group + count them.
-  dbcompiler::GlobalGroupbyOperator global_groupby(
-    &global_code, count_state_size, {0u}, key_column_types, agg_column_types);
-  {
-    dbcompiler::SemiJoinBuildLeftEmitOperator emit(&build, &semi_probe);
-    dbcompiler::LocalGroupbyOperator local_groupby(
-      &local_code, count_state_size, {0u}, key_column_types, agg_column_types);
-    dbcompiler::Operator* groupby_pipeline[] = {&emit, &local_groupby, &global_groupby};
-    dbcompiler::execute_single_thread(groupby_pipeline, stream, mr);
-  }
-
-  auto result = global_groupby.release_result();
-  stream.synchronize();
-  auto const exec_end = std::chrono::steady_clock::now();
+    result = global_groupby.release_result();
+    stream.synchronize();
+  });
 
   // ORDER BY o_orderpriority: the result is one row per priority, so sort it with libcudf.
   auto cudf_result = dbcompiler::to_cudf(std::move(result), stream, mr);
@@ -422,8 +421,7 @@ int main(int argc, char** argv)
 
   dbcompiler::queries::write_cudf_table_to_parquet(
     std::move(sorted_result), "tpch_q4.parquet", {"o_orderpriority", "order_count"}, stream);
-  std::cout << "jit_ms=" << to_ms(jit_end - jit_start)
-            << " exec_ms=" << to_ms(exec_end - exec_start) << "\n";
+  dbcompiler::queries::report_run_timings(to_ms(jit_end - jit_start), exec_ms);
 
   return 0;
 }

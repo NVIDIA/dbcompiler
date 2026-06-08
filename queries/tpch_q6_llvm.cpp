@@ -182,24 +182,22 @@ int main(int argc, char** argv)
                                        std::move(bitcode.filter_source)};
   auto const jit_end = std::chrono::steady_clock::now();
 
-  // 4. Build the scan / reduce pipeline. ReduceOperator consumes the state size and
-  // output column types reported by the emitter.
-  dbcompiler::TableScanOperator scan(&catalog, "lineitem", {0u, 1u, 2u, 3u});
-  dbcompiler::ReduceOperator reduce(
-    &code, bitcode.state_size, bitcode.output_column_types, stream, mr);
-
-  // 5. Drive the pipeline single-threaded; same runtime entry as the NVRTC path.
-  auto const exec_start                = std::chrono::steady_clock::now();
-  dbcompiler::Operator* pipeline_ops[] = {&scan, &reduce};
-  dbcompiler::execute_single_thread(pipeline_ops, stream, mr);
-  auto result = reduce.release_result();
-  stream.synchronize();
-  auto const exec_end = std::chrono::steady_clock::now();
+  std::unique_ptr<dbcompiler::Table> result;
+  auto const exec_ms = dbcompiler::queries::time_runs(/*num_runs=*/5, [&] {
+    // 4. Build the scan / reduce pipeline. ReduceOperator consumes the state size and
+    // output column types reported by the emitter.
+    dbcompiler::TableScanOperator scan(&catalog, "lineitem", {0u, 1u, 2u, 3u});
+    dbcompiler::ReduceOperator reduce(
+      &code, bitcode.state_size, bitcode.output_column_types, stream, mr);
+    dbcompiler::Operator* pipeline_ops[] = {&scan, &reduce};
+    dbcompiler::execute_single_thread(pipeline_ops, stream, mr);
+    result = reduce.release_result();
+    stream.synchronize();
+  });
 
   dbcompiler::queries::write_table_to_parquet(
     std::move(result), "tpch_q6_llvm.parquet", {"revenue"}, stream, mr);
-  std::cout << "jit_ms=" << to_ms(jit_end - jit_start)
-            << " exec_ms=" << to_ms(exec_end - exec_start) << "\n";
+  dbcompiler::queries::report_run_timings(to_ms(jit_end - jit_start), exec_ms);
 
   return 0;
 }

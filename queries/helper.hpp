@@ -17,6 +17,7 @@
 #include <rmm/cuda_stream_view.hpp>
 #include <rmm/resource_ref.hpp>
 
+#include <chrono>
 #include <cstddef>
 #include <memory>
 #include <optional>
@@ -95,5 +96,49 @@ void write_cudf_table_to_parquet(std::unique_ptr<cudf::table> table,
                                  std::string const& path,
                                  std::vector<std::string> const& column_names,
                                  rmm::cuda_stream_view stream);
+
+/**
+ * @brief Runs a query multiple times and returns each run's wall-clock duration.
+ *
+ * `run` must perform one complete execution: construct the operators, drive the pipeline(s), and
+ * retrieve the result, and must synchronize the stream before returning so the measured time
+ * includes the device work. Build a fresh set of operators inside `run` on every call.
+ *
+ * @param[in] num_runs Number of timed runs.
+ * @param[in] run      Callable invoked once per run.
+ *
+ * @return One elapsed time in milliseconds per run, in run order.
+ */
+template <typename Fn>
+[[nodiscard]] std::vector<double> time_runs(int num_runs, Fn&& run)
+{
+  std::vector<double> samples_ms;
+  samples_ms.reserve(static_cast<std::size_t>(num_runs > 0 ? num_runs : 0));
+  for (int run_idx = 0; run_idx < num_runs; ++run_idx) {
+    auto const start = std::chrono::steady_clock::now();
+    run();
+    auto const end = std::chrono::steady_clock::now();
+    samples_ms.push_back(
+      static_cast<double>(
+        std::chrono::duration_cast<std::chrono::microseconds>(end - start).count()) /
+      1e3);
+  }
+  return samples_ms;
+}
+
+/**
+ * @brief Prints the JIT time, every execution sample, and the fastest sample to stdout.
+ *
+ * Emits three lines:
+ * @code
+ * jit_ms=<jit_ms>
+ * exec_ms=<run0>,<run1>,...
+ * exec_ms_min=<min>
+ * @endcode
+ *
+ * @param[in] jit_ms  One-time JIT compilation time in milliseconds.
+ * @param[in] exec_ms Per-run execution times in milliseconds; must be non-empty.
+ */
+void report_run_timings(double jit_ms, std::vector<double> const& exec_ms);
 
 }  // namespace dbcompiler::queries

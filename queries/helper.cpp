@@ -22,6 +22,7 @@
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <iostream>
 #include <memory>
@@ -95,6 +96,19 @@ void write_table_to_parquet(std::unique_ptr<Table> table,
                      "write_table_to_parquet: column_names size must match the table column count");
 
   write_cudf_table_to_parquet(to_cudf(std::move(table), stream, mr), path, column_names, stream);
+}
+
+void report_run_timings(double jit_ms, std::vector<double> const& exec_ms)
+{
+  DBCOMPILER_EXPECTS(!exec_ms.empty(), "report_run_timings: exec_ms must not be empty");
+
+  std::cout << "jit_ms=" << jit_ms << "\n";
+  std::cout << "exec_ms=";
+  for (std::size_t run_idx = 0; run_idx < exec_ms.size(); ++run_idx) {
+    std::cout << (run_idx == 0 ? "" : ",") << exec_ms[run_idx];
+  }
+  std::cout << "\n";
+  std::cout << "exec_ms_min=" << *std::min_element(exec_ms.begin(), exec_ms.end()) << "\n";
 }
 
 }  // namespace dbcompiler::queries

@@ -78,6 +78,7 @@ add_library(dbcompiler
   src/operator/join_build/join_build.cpp
   src/operator/join_common/routing_shim.cpp
   src/operator/local_groupby/local_groupby.cpp
+  src/operator/materialize/materialize.cpp
   src/operator/semi_join/helper.cu
   src/operator/semi_join/semi_join.cpp
   src/operator/table_scan/table_scan.cpp

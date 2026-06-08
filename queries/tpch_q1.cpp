@@ -345,19 +345,19 @@ int main(int argc, char** argv)
     dbcompiler::NvrtcSource{global_extract_src, "aggregate_extract.cu"});
   auto const jit_end = std::chrono::steady_clock::now();
 
-  dbcompiler::TableScanOperator scan(
-    &catalog, "lineitem", {0u, 1u, 2u, 3u, 4u, 5u, 6u}, chunk_size);
-  dbcompiler::LocalGroupbyOperator local_groupby(
-    &local_code, sizeof(int64_t) * 6, {0u, 1u}, key_column_types, local_agg_column_types);
-  dbcompiler::GlobalGroupbyOperator global_groupby(
-    &global_code, sizeof(int64_t) * 6, {0u, 1u}, key_column_types, final_agg_column_types);
-
-  auto const exec_start                = std::chrono::steady_clock::now();
-  dbcompiler::Operator* pipeline_ops[] = {&scan, &local_groupby, &global_groupby};
-  dbcompiler::execute_single_thread(pipeline_ops, stream, mr);
-  auto result = global_groupby.release_result();
-  stream.synchronize();
-  auto const exec_end = std::chrono::steady_clock::now();
+  std::unique_ptr<dbcompiler::Table> result;
+  auto const exec_ms = dbcompiler::queries::time_runs(/*num_runs=*/5, [&] {
+    dbcompiler::TableScanOperator scan(
+      &catalog, "lineitem", {0u, 1u, 2u, 3u, 4u, 5u, 6u}, chunk_size);
+    dbcompiler::LocalGroupbyOperator local_groupby(
+      &local_code, sizeof(int64_t) * 6, {0u, 1u}, key_column_types, local_agg_column_types);
+    dbcompiler::GlobalGroupbyOperator global_groupby(
+      &global_code, sizeof(int64_t) * 6, {0u, 1u}, key_column_types, final_agg_column_types);
+    dbcompiler::Operator* pipeline_ops[] = {&scan, &local_groupby, &global_groupby};
+    dbcompiler::execute_single_thread(pipeline_ops, stream, mr);
+    result = global_groupby.release_result();
+    stream.synchronize();
+  });
 
   auto cudf_result = dbcompiler::to_cudf(std::move(result), stream, mr);
   auto sorted_result =
@@ -380,8 +380,7 @@ int main(int argc, char** argv)
                                                     "avg_disc",
                                                     "count_order"},
                                                    stream);
-  std::cout << "jit_ms=" << to_ms(jit_end - jit_start)
-            << " exec_ms=" << to_ms(exec_end - exec_start) << "\n";
+  dbcompiler::queries::report_run_timings(to_ms(jit_end - jit_start), exec_ms);
 
   return 0;
 }

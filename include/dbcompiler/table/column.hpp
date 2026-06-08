@@ -213,6 +213,22 @@ class Column {
   void reindex(std::shared_ptr<rmm::device_uvector<SizeType>> pos_list);
 
   /**
+   * @brief Resolves the position list in place, turning a late-materialized column into a plain
+   *        one.
+   *
+   * Gathers the fixed-width data buffer (and the validity mask, when present) through the position
+   * list so that logical row `i` indexes element `i` directly, then drops the position list. A
+   * string column's variable-length buffer is carried through unchanged: the gathered StringView
+   * words still hold valid offsets into it, so no varlen copy or rebase is needed.
+   *
+   * This is a no-op when the column has no position list.
+   *
+   * @param[in] stream CUDA stream used for allocation and the gather kernels.
+   * @param[in] mr     Device memory resource used to allocate the materialized buffers.
+   */
+  void materialize(rmm::cuda_stream_view stream, rmm::device_async_resource_ref mr);
+
+  /**
    * @brief Transfers the column's buffers out as `ColumnContents`.
    *
    * After this call the column is in a moved-from state. Each `Buffer` is forwarded as-is:

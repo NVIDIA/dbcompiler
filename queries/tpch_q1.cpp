@@ -43,15 +43,12 @@ order by
 #include <dbcompiler/operator/base.hpp>
 #include <dbcompiler/operator/global_groupby.hpp>
 #include <dbcompiler/operator/local_groupby.hpp>
+#include <dbcompiler/operator/materialize.hpp>
+#include <dbcompiler/operator/sort.hpp>
 #include <dbcompiler/operator/table_scan.hpp>
 #include <dbcompiler/runtime/execute.hpp>
-#include <dbcompiler/table/cudf_conversion.hpp>
+#include <dbcompiler/table/table.hpp>
 #include <dbcompiler/types.hpp>
-
-#include <cudf/sorting.hpp>
-#include <cudf/table/table.hpp>
-#include <cudf/table/table_view.hpp>
-#include <cudf/types.hpp>
 
 #include <rmm/cuda_stream_view.hpp>
 #include <rmm/mr/cuda_memory_resource.hpp>
@@ -61,6 +58,7 @@ order by
 #include <cuda_runtime.h>
 
 #include <chrono>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <iostream>
@@ -237,6 +235,21 @@ extern "C" __device__ void aggregate_extract(void const* const* input_columns,
 }
 )";
 
+std::string const sort_less_src = R"(
+#include <dbcompiler/nvrtc/row_comparator.cuh>
+
+using namespace dbcompiler;
+
+extern "C" __device__ bool sort_less(void const* const* columns,
+                                     unsigned int lhs_row_idx,
+                                     unsigned int rhs_row_idx) {
+  int const cmp0 =
+    string_column_compare(columns, 0, lhs_row_idx, columns, 0, rhs_row_idx);
+  if (cmp0 != 0) { return cmp0 < 0; }
+  return string_column_compare(columns, 1, lhs_row_idx, columns, 1, rhs_row_idx) < 0;
+}
+)";
+
 std::string const global_extract_src = agg_preamble_src + R"(
 extern "C" __device__ void aggregate_extract(void const* const* input_columns,
                                              unsigned int input_row_idx,
@@ -343,8 +356,11 @@ int main(int argc, char** argv)
     dbcompiler::NvrtcSource{init_src, "aggregate_init.cu"},
     dbcompiler::NvrtcSource{global_update_src, "aggregate_update.cu"},
     dbcompiler::NvrtcSource{global_extract_src, "aggregate_extract.cu"});
+  dbcompiler::SortCodeContainer sort_code(
+    dbcompiler::NvrtcSource{sort_less_src, "sort_less.cu"});
   auto const jit_end = std::chrono::steady_clock::now();
 
+  // We choose to keep materialization outside the timing loop.
   std::unique_ptr<dbcompiler::Table> result;
   auto const exec_ms = dbcompiler::queries::time_runs(/*num_runs=*/5, [&] {
     dbcompiler::TableScanOperator scan(
@@ -355,32 +371,45 @@ int main(int argc, char** argv)
       &global_code, sizeof(int64_t) * 6, {0u, 1u}, key_column_types, final_agg_column_types);
     dbcompiler::Operator* pipeline_ops[] = {&scan, &local_groupby, &global_groupby};
     dbcompiler::execute_single_thread(pipeline_ops, stream, mr);
-    result = global_groupby.release_result();
+    auto unsorted = global_groupby.release_result();
+
+    dbcompiler::SortOperator sort_op(&sort_code);
+    sort_op.execute(std::move(unsorted), result, stream, mr);
+
     stream.synchronize();
   });
 
-  auto cudf_result = dbcompiler::to_cudf(std::move(result), stream, mr);
-  auto sorted_result =
-    cudf::sort(cudf_result->view(),
-               std::vector<cudf::order>(cudf_result->num_columns(), cudf::order::ASCENDING),
-               std::vector<cudf::null_order>(cudf_result->num_columns(), cudf::null_order::AFTER),
-               stream,
-               mr);
+  dbcompiler::MaterializeOperator materialize_op({0u, 1u, 2u, 3u, 4u, 5u, 6u, 7u, 8u, 9u});
+  std::unique_ptr<dbcompiler::Table> materialized;
+  materialize_op.execute(std::move(result), materialized, stream, mr);
 
-  dbcompiler::queries::write_cudf_table_to_parquet(std::move(sorted_result),
-                                                   "tpch_q1.parquet",
-                                                   {"l_returnflag",
-                                                    "l_linestatus",
-                                                    "sum_qty",
-                                                    "sum_base_price",
-                                                    "sum_disc_price",
-                                                    "sum_charge",
-                                                    "avg_qty",
-                                                    "avg_price",
-                                                    "avg_disc",
-                                                    "count_order"},
-                                                   stream);
-  dbcompiler::queries::report_run_timings(to_ms(jit_end - jit_start), exec_ms);
+  dbcompiler::queries::write_table_to_parquet(std::move(materialized),
+                                              "tpch_q1.parquet",
+                                              {"l_returnflag",
+                                               "l_linestatus",
+                                               "sum_qty",
+                                               "sum_base_price",
+                                               "sum_disc_price",
+                                               "sum_charge",
+                                               "avg_qty",
+                                               "avg_price",
+                                               "avg_disc",
+                                               "count_order"},
+                                              stream,
+                                              mr);
+  auto get_stats = [](const std::vector<double> &times) {
+    double m = 0;
+    double m2 = 0;
+    for (double t : times) {
+      m += t;
+      m2 += t*t;
+    }
+    m /= times.size();
+    m2 /= times.size();
+    return std::make_pair(m, sqrt(m2 - m*m));
+  };
 
+  auto stats = get_stats(exec_ms);
+  std::cout << "jit_ms=" << to_ms(jit_end - jit_start) << " exec_ms ~ m:" << stats.first << " s:" << stats.second << '\n';
   return 0;
 }

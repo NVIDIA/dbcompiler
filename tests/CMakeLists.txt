@@ -12,6 +12,16 @@ add_executable(filter_test filter_test.cpp)
 target_link_libraries(filter_test PRIVATE dbcompiler GTest::gtest_main)
 gtest_discover_tests(filter_test WORKING_DIRECTORY ${CMAKE_RUNTIME_OUTPUT_DIRECTORY})
 
+add_executable(sort_test sort_test.cpp)
+target_link_libraries(sort_test PRIVATE dbcompiler GTest::gtest_main)
+gtest_discover_tests(sort_test WORKING_DIRECTORY ${CMAKE_RUNTIME_OUTPUT_DIRECTORY})
+
+add_executable(sort_bench_test sort_bench_test.cpp)
+# sort_bench_test defines its own main() to accept --num-rows=N, so link plain gtest instead
+# of gtest_main.
+target_link_libraries(sort_bench_test PRIVATE dbcompiler GTest::gtest)
+gtest_discover_tests(sort_bench_test WORKING_DIRECTORY ${CMAKE_RUNTIME_OUTPUT_DIRECTORY})
+
 add_executable(expression_test expression_test.cpp)
 target_link_libraries(expression_test PRIVATE dbcompiler GTest::gtest_main)
 gtest_discover_tests(expression_test WORKING_DIRECTORY ${CMAKE_RUNTIME_OUTPUT_DIRECTORY})

@@ -81,6 +81,8 @@ add_library(dbcompiler
   src/operator/materialize/materialize.cpp
   src/operator/semi_join/helper.cu
   src/operator/semi_join/semi_join.cpp
+  src/operator/sort/sort.cpp
+  src/operator/sort/sort_helper.cu
   src/operator/table_scan/table_scan.cpp
   src/plan/aggregate_layout.cpp
   src/plan/expression_compiler.cpp
@@ -144,6 +146,7 @@ add_library(dbcompiler_ltoir STATIC
   # dual-index.
   src/operator/reduce/reduce_preload_kernel.cu
   src/operator/reduce/reduce_unfiltered_kernel.cu
+  src/operator/sort/sort_kernel.cu
 )
 target_link_libraries(dbcompiler_ltoir PUBLIC dbcompiler)
 set_target_properties(dbcompiler_ltoir PROPERTIES CUDA_SEPARABLE_COMPILATION ON)
@@ -191,6 +194,8 @@ set(SEMI_JOIN_BUILD_LEFT_PROBE_LTOIR_PATH
   "${CMAKE_CURRENT_BINARY_DIR}/CMakeFiles/dbcompiler_ltoir.dir/src/operator/semi_join/semi_join_build_left_probe_kernel.cu.o")
 set(DISTINCT_KEY_INNER_JOIN_PROBE_LTOIR_PATH
   "${CMAKE_CURRENT_BINARY_DIR}/CMakeFiles/dbcompiler_ltoir.dir/src/operator/inner_join/distinct_key_inner_join_probe_kernel.cu.o")
+set(SORT_KERNEL_LTOIR_PATH
+  "${CMAKE_CURRENT_BINARY_DIR}/CMakeFiles/dbcompiler_ltoir.dir/src/operator/sort/sort_kernel.cu.o")
 
 target_compile_definitions(dbcompiler PRIVATE
   FILTER_KERNEL_LTOIR_PATH="${FILTER_KERNEL_LTOIR_PATH}"
@@ -212,7 +217,8 @@ target_compile_definitions(dbcompiler PRIVATE
   JOIN_BUILD_LTOIR_PATH="${JOIN_BUILD_LTOIR_PATH}"
   SEMI_JOIN_BUILD_RIGHT_PROBE_LTOIR_PATH="${SEMI_JOIN_BUILD_RIGHT_PROBE_LTOIR_PATH}"
   SEMI_JOIN_BUILD_LEFT_PROBE_LTOIR_PATH="${SEMI_JOIN_BUILD_LEFT_PROBE_LTOIR_PATH}"
-  DISTINCT_KEY_INNER_JOIN_PROBE_LTOIR_PATH="${DISTINCT_KEY_INNER_JOIN_PROBE_LTOIR_PATH}")
+  DISTINCT_KEY_INNER_JOIN_PROBE_LTOIR_PATH="${DISTINCT_KEY_INNER_JOIN_PROBE_LTOIR_PATH}"
+  SORT_KERNEL_LTOIR_PATH="${SORT_KERNEL_LTOIR_PATH}")
 add_dependencies(dbcompiler dbcompiler_ltoir)
 
 # ##################################################################################################

@@ -1,0 +1,119 @@
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights
+ * reserved. SPDX-License-Identifier: LicenseRef-NvidiaProprietary
+ *
+ * NVIDIA CORPORATION, its affiliates and licensors retain all intellectual
+ * property and proprietary rights in and to this material, related
+ * documentation and any modifications thereto. Any use, reproduction,
+ * disclosure or distribution of this material and related documentation
+ * without an express license agreement from NVIDIA CORPORATION or
+ * its affiliates is strictly prohibited.
+ */
+
+#pragma once
+
+#include <dbcompiler/ltoir_module.hpp>
+#include <dbcompiler/operator/base.hpp>
+#include <dbcompiler/table/table.hpp>
+
+#include <rmm/cuda_stream_view.hpp>
+#include <rmm/resource_ref.hpp>
+
+#include <cuda.h>
+
+#include <memory>
+
+namespace dbcompiler {
+
+/**
+ * @brief Compiled sort comparator code ready for execution.
+ *
+ * Compiles a caller-supplied less-than comparator source into LTO IR via NVRTC or libNVVM,
+ * then links it with the pre-compiled sort kernel LTO IR object using nvJitLink to produce a
+ * ready-to-launch CUDA kernel. The compiled code can be shared across multiple SortOperator
+ * instances.
+ *
+ * The two constructor overloads select between the NVRTC and libNVVM compile paths via the
+ * argument type. Callers that build a comparator from an Expression AST should run
+ * `LlvmIrEmitter::emit_sort_bitcode` themselves and wrap the result in an NvvmSource.
+ */
+class SortCodeContainer {
+ public:
+  /**
+   * @brief Compiles a comparator via NVRTC and links it with the sort kernel LTO IR.
+   *
+   * @param[in] source CUDA source wrapped as an NvrtcSource. The source must define
+   * @code
+   * extern "C" __device__ bool sort_less(
+   *     void const* const* columns, unsigned int lhs_row_idx, unsigned int rhs_row_idx);
+   * @endcode
+   * Returning `true` orders `lhs_row_idx` before `rhs_row_idx`.
+   */
+  explicit SortCodeContainer(NvrtcSource source);
+
+  /**
+   * @brief Compiles a comparator bitcode buffer via libNVVM and links it with the sort kernel
+   * LTO IR.
+   *
+   * Use this overload when the comparator is built programmatically from a query plan and
+   * lowered to LLVM bitcode by `LlvmIrEmitter::emit_sort_bitcode`. The bitcode must define
+   * the same `sort_less` symbol the NVRTC path produces.
+   *
+   * @param[in] source LLVM bitcode wrapped as an NvvmSource.
+   */
+  explicit SortCodeContainer(NvvmSource source);
+
+  /**
+   * @brief Returns the JIT compilation timing breakdown.
+   */
+  [[nodiscard]] JitTimings const& jit_timings() const;
+
+  /**
+   * @brief Returns the compiled sort kernel function handle.
+   */
+  [[nodiscard]] CUfunction sort_kernel() const;
+
+  SortCodeContainer(SortCodeContainer const&)            = delete;
+  SortCodeContainer& operator=(SortCodeContainer const&) = delete;
+
+ private:
+  LTOIRModule ltoir_module_;
+  CUfunction sort_kernel_;
+};
+
+/**
+ * @brief A sort operator that emits a position list permuting input rows by `sort_less`.
+ *
+ * Each execute() call consumes a non-null input table and writes an output table that
+ * references the input data through a position list whose entries are the sorted order of
+ * the input rows. Data and validity buffers are never copied -- only the position list is
+ * materialized, matching the FilterOperator output convention.
+ */
+class SortOperator : public Operator {
+ public:
+  /**
+   * @brief Constructs a sort operator.
+   *
+   * @param[in] code The compiled sort code container (must outlive this object)
+   */
+  explicit SortOperator(SortCodeContainer const* code);
+
+  /**
+   * @brief Sorts the input table by evaluating `sort_less` pairwise.
+   *
+   * @param[in]  input  The input table (consumed by the call)
+   * @param[out] output The output table containing the input rows in sorted order
+   * @param[in]  stream CUDA stream on which all work is launched
+   * @param[in]  mr     Device memory resource used for output index allocations
+   * @return Always returns OperatorState::finished
+   */
+  OperatorState execute(std::unique_ptr<Table> input,
+                        std::unique_ptr<Table>& output,
+                        rmm::cuda_stream_view stream,
+                        rmm::device_async_resource_ref mr) override;
+
+ private:
+  SortCodeContainer const* code_;
+};
+
+}  // namespace dbcompiler

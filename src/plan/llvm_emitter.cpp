@@ -1096,6 +1096,12 @@ llvm::Function* generate_filter_predicate(llvm::Module& module, Expression const
   return func;
 }
 
+llvm::Function* generate_sort_less(llvm::Module& module, const std::vector<std::pair<Expression const&, bool>>& sort_keys)
+{
+  throw NotImplementedError{"We don't support llvm codegen for sort predicates yet."};
+  return nullptr;
+}
+
 std::unique_ptr<llvm::Module> LlvmIrEmitter::emit(Expression const& root,
                                                   llvm::LLVMContext& context) const
 {
@@ -1109,6 +1115,14 @@ std::vector<char> LlvmIrEmitter::emit_bitcode(Expression const& root) const
   // The LLVMContext + Module are scoped to this call; only the serialized bitcode survives.
   llvm::LLVMContext context;
   auto const module = emit(root, context);
+  return serialize_to_bitcode(*module);
+}
+
+std::vector<char> LlvmIrEmitter::emit_sort_bitcode(const std::vector<std::pair<Expression const&, bool>>& sort_keys) const
+{
+  llvm::LLVMContext context;
+  auto module = create_nvvm_module("sort_less_module", context);
+  generate_sort_less(*module, sort_keys);
   return serialize_to_bitcode(*module);
 }
 

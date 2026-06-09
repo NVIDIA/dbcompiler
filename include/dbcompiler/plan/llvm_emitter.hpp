@@ -54,6 +54,26 @@ class Expression;
 llvm::Function* generate_filter_predicate(llvm::Module& module, Expression const& root);
 
 /**
+ * @brief Adds an `@sort_less` function compiled from `sort_keys` to `module`.
+ *
+ * The emitted function has the signature
+ *
+ * @code
+ *   i1 @sort_less(ptr %columns, i32 %lhs_row_idx, i32 %rhs_row_idx)
+ * @endcode
+ *
+ * matching the `extern "C" __device__ bool sort_less(...)` declaration in sort_kernel.cu.
+ * The body evaluates `sort_keys` at both row indices using `ExpressionCompiler` and returns
+ * `lhs_keys < rhs_keys`.
+ *
+ * @param[in,out] module    Module to add the function to. Must have its target triple, data
+ *                          layout, and NVVM IR version metadata already configured.
+ * @param[in] sort_keys     Expressions that produce the sort keys from a row, and whether ascending/descending.
+ * @return The created function in `module`.
+ */
+llvm::Function* generate_sort_less(llvm::Module& module, const std::vector<std::pair<Expression const&, bool>>& sort_keys);
+
+/**
  * @brief Emits a libNVVM-compatible LLVM module containing a `filter_predicate` function.
  *
  * Sets up the NVPTX target triple, data layout, and `!nvvmir.version` metadata that
@@ -87,6 +107,19 @@ class LlvmIrEmitter {
    * @return LLVM bitcode bytes.
    */
   [[nodiscard]] std::vector<char> emit_bitcode(Expression const& root) const;
+
+  /**
+   * @brief Emits a libNVVM-compatible LLVM bitcode buffer containing a `sort_less` function
+   * for `sort_keys`, ready to feed into SortCodeContainer as an NvvmSource.
+   *
+   * Sets up the NVPTX target triple, data layout, and NVVM IR version metadata, then
+   * delegates the function body to `generate_sort_less`. An LLVMContext is created and
+   * destroyed internally; the caller never sees LLVM types.
+   *
+   * @param[in] sort_keys Expressions that produce the sort keys from a row.
+   * @return LLVM bitcode bytes.
+   */
+  [[nodiscard]] std::vector<char> emit_sort_bitcode(const std::vector<std::pair<Expression const&, bool>>& sort_keys) const;
 
   /**
    * @brief Output of emit_aggregate: one libNVVM bitcode buffer holding the four

@@ -18,26 +18,37 @@
 
 #include <cstdint>
 
-namespace dbcompiler::semi_join {
+namespace dbcompiler::join_common {
 
 /**
- * @brief Compacts a byte mask into the indices of its set entries.
+ * @brief Selection polarity for `launch_compact_mask`.
  *
- * Writes `row_idx` to `out_indices` for every `row_idx < num_rows` with `mask[row_idx] != 0`, and
- * stores the count in `out_count` (which the caller must pre-initialize to 0). A no-op when
- * `num_rows` is 0 or `mask` is null (leaving `out_count` untouched, i.e. 0). Output order is
- * unspecified.
+ * `match` selects the set entries (`mask[row] != 0`); `no_match` selects the clear entries
+ * (`mask[row] == 0`). Left semi join compacts the matched build rows (`match`); left anti join
+ * compacts the unmatched ones (`no_match`).
+ */
+enum class MaskPolarity { match, no_match };
+
+/**
+ * @brief Compacts a byte mask into the indices of the entries selected by `polarity`.
  *
- * @param[in]  mask        Device byte mask of length `num_rows` (1 = selected), or null for none.
+ * Writes `row_idx` to `out_indices` for every `row_idx < num_rows` selected by `polarity` (`match`:
+ * `mask[row_idx] != 0`; `no_match`: `mask[row_idx] == 0`), and stores the count in `out_count`
+ * (which the caller must pre-initialize to 0). A no-op when `num_rows` is 0 or `mask` is null.
+ * Output order is unspecified.
+ *
+ * @param[in]  mask        Device byte mask of length `num_rows` (1 = matched).
  * @param[in]  num_rows    Number of mask entries.
  * @param[out] out_indices Device buffer sized at least `num_rows` to receive selected indices.
  * @param[out] out_count   Device counter, pre-initialized to 0, receiving the number selected.
+ * @param[in]  polarity    Whether to select matched (`match`) or unmatched (`no_match`) entries.
  * @param[in]  stream      CUDA stream the kernel is launched on.
  */
 void launch_compact_mask(uint8_t const* mask,
                          SizeType num_rows,
                          SizeType* out_indices,
                          SizeType* out_count,
+                         MaskPolarity polarity,
                          rmm::cuda_stream_view stream);
 
-}  // namespace dbcompiler::semi_join
+}  // namespace dbcompiler::join_common

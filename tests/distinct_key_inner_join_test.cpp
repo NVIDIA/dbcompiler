@@ -175,6 +175,32 @@ TEST_F(DistinctKeyInnerJoinTest, UnmatchedProbeRowsDropped)
   EXPECT_EQ(zip_sorted(gathered[0], gathered[1]), (std::vector<Int32Pair>{{1, 10}}));
 }
 
+// An empty build_output makes the join a pure existence filter: matched probe rows are emitted with
+// only the probe columns (no build columns appended).
+TEST_F(DistinctKeyInnerJoinTest, EmptyBuildOutputEmitsProbeColumnsOnly)
+{
+  JoinBuildCodeContainer build_code(join::int32_right_hasher(), JoinBuildSide::right);
+  JoinBuildConcatenateOperator build(&build_code, /*build_output=*/{}, /*types=*/{});
+  std::unique_ptr<Table> ignored;
+  build.execute(
+    join::make_int32_table({{10, 20, 30}, {100, 200, 300}}, stream()), ignored, stream(), mr());
+  build.finalize(stream(), mr());
+
+  DistinctKeyInnerJoinProbeCodeContainer probe_code(join::int32_left_hasher(),
+                                                    join::int32_equality_predicate());
+  DistinctKeyInnerJoinProbeOperator probe(&probe_code, &build);
+  std::unique_ptr<Table> output;
+  OperatorState const state = probe.execute(
+    join::make_int32_table({{10, 20, 20, 40}, {1, 2, 3, 4}}, stream()), output, stream(), mr());
+  EXPECT_EQ(state, OperatorState::finished);
+  ASSERT_NE(output, nullptr);
+  // Only the two probe columns are emitted; the unmatched probe key 40 is dropped.
+  EXPECT_EQ(static_cast<int>(output->num_columns()), 2);
+  auto const keys = join::gather_pos_list_column<int32_t>(output->column(0), stream());
+  auto const ids  = join::gather_pos_list_column<int32_t>(output->column(1), stream());
+  EXPECT_EQ(zip_sorted(keys, ids), (std::vector<Int32Pair>{{10, 1}, {20, 2}, {20, 3}}));
+}
+
 TEST_F(DistinctKeyInnerJoinTest, EmptyBuild)
 {
   auto build = one_chunk(join::make_int32_table({{}, {}}, stream()));  // 0 rows, schema preserved

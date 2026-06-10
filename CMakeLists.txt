@@ -71,15 +71,16 @@ add_library(dbcompiler
   src/catalog.cpp
   src/ltoir_module.cpp
   src/operator/filter/filter.cpp
+  src/operator/anti_join/anti_join.cpp
   src/operator/inner_join/distinct_key_inner_join.cpp
   src/operator/global_groupby/global_groupby.cpp
   src/operator/groupby_common/helper.cpp
   src/operator/groupby_common/varlen_gather.cu
   src/operator/join_build/join_build.cpp
+  src/operator/join_common/mask_compaction.cu
   src/operator/join_common/routing_shim.cpp
   src/operator/local_groupby/local_groupby.cpp
   src/operator/materialize/materialize.cpp
-  src/operator/semi_join/helper.cu
   src/operator/semi_join/semi_join.cpp
   src/operator/sort/sort.cpp
   src/operator/sort/sort_helper.cu
@@ -126,6 +127,7 @@ target_link_libraries(dbcompiler PRIVATE ${NVJITLINK_LIB})
 # runtime by the JIT pipeline against the user-supplied predicate / expression sources.
 
 add_library(dbcompiler_ltoir STATIC
+  src/operator/anti_join/anti_join_build_right_probe_kernel.cu
   src/operator/filter/filter_kernel.cu
   src/operator/global_groupby/global_groupby_accumulate_kernel.cu
   src/operator/global_groupby/global_groupby_extract_kernel.cu
@@ -188,6 +190,8 @@ set(GLOBAL_GROUPBY_EXTRACT_LTOIR_PATH
   "${CMAKE_CURRENT_BINARY_DIR}/CMakeFiles/dbcompiler_ltoir.dir/src/operator/global_groupby/global_groupby_extract_kernel.cu.o")
 set(JOIN_BUILD_LTOIR_PATH
   "${CMAKE_CURRENT_BINARY_DIR}/CMakeFiles/dbcompiler_ltoir.dir/src/operator/join_build/join_build_kernel.cu.o")
+set(ANTI_JOIN_BUILD_RIGHT_PROBE_LTOIR_PATH
+  "${CMAKE_CURRENT_BINARY_DIR}/CMakeFiles/dbcompiler_ltoir.dir/src/operator/anti_join/anti_join_build_right_probe_kernel.cu.o")
 set(SEMI_JOIN_BUILD_RIGHT_PROBE_LTOIR_PATH
   "${CMAKE_CURRENT_BINARY_DIR}/CMakeFiles/dbcompiler_ltoir.dir/src/operator/semi_join/semi_join_build_right_probe_kernel.cu.o")
 set(SEMI_JOIN_BUILD_LEFT_PROBE_LTOIR_PATH
@@ -215,6 +219,7 @@ target_compile_definitions(dbcompiler PRIVATE
   GLOBAL_GROUPBY_ACCUMULATE_LTOIR_PATH="${GLOBAL_GROUPBY_ACCUMULATE_LTOIR_PATH}"
   GLOBAL_GROUPBY_EXTRACT_LTOIR_PATH="${GLOBAL_GROUPBY_EXTRACT_LTOIR_PATH}"
   JOIN_BUILD_LTOIR_PATH="${JOIN_BUILD_LTOIR_PATH}"
+  ANTI_JOIN_BUILD_RIGHT_PROBE_LTOIR_PATH="${ANTI_JOIN_BUILD_RIGHT_PROBE_LTOIR_PATH}"
   SEMI_JOIN_BUILD_RIGHT_PROBE_LTOIR_PATH="${SEMI_JOIN_BUILD_RIGHT_PROBE_LTOIR_PATH}"
   SEMI_JOIN_BUILD_LEFT_PROBE_LTOIR_PATH="${SEMI_JOIN_BUILD_LEFT_PROBE_LTOIR_PATH}"
   DISTINCT_KEY_INNER_JOIN_PROBE_LTOIR_PATH="${DISTINCT_KEY_INNER_JOIN_PROBE_LTOIR_PATH}"

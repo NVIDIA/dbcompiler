@@ -11,8 +11,8 @@
  */
 
 #include "../join_common/join_config.hpp"
+#include "../join_common/mask_compaction.hpp"
 #include "../join_common/routing_shim.hpp"
-#include "helper.hpp"
 
 #include <dbcompiler/error.hpp>
 #include <dbcompiler/operator/semi_join.hpp>
@@ -285,8 +285,12 @@ OperatorState SemiJoinBuildLeftEmitOperator::execute(std::unique_ptr<Table> inpu
   // position list over a non-owning view of the build chunk (which the build operator still owns).
   auto local_indices = std::make_shared<rmm::device_uvector<SizeType>>(chunk_rows, stream, mr);
   rmm::device_scalar<SizeType> match_count(0, stream, mr);
-  semi_join::launch_compact_mask(
-    probe_->chunk_mask(chunk_idx), chunk_rows, local_indices->data(), match_count.data(), stream);
+  join_common::launch_compact_mask(probe_->chunk_mask(chunk_idx),
+                                   chunk_rows,
+                                   local_indices->data(),
+                                   match_count.data(),
+                                   join_common::MaskPolarity::match,
+                                   stream);
 
   SizeType const matched = match_count.value(stream);
   local_indices->resize(matched, stream);

@@ -26,12 +26,12 @@ namespace dbcompiler {
  * @brief Concatenates multiple tables into a single contiguous table, in input order.
  *
  * All input tables must have the same number of columns, and each column must have an
- * identical DataType across tables (type_id, nullability, and decimal scale). When more than
- * one table is concatenated, columns carrying a position list are gathered through it into
- * the contiguous result. A single input table is returned unchanged and may keep its position
- * list; being position-list-free is an implementation detail of the multi-input path, not a
- * guarantee. A column's output validity mask is materialized iff at least one input chunk has
- * a materialized mask.
+ * identical DataType across tables (type_id, nullability, and decimal scale). Whether the result
+ * carries position lists is unspecified and must not be relied on: a column with a position list in
+ * an input may or may not have one in the result, so callers must handle either. (As a
+ * non-contractual implementation detail that may change, a single input table is moved through
+ * unchanged while multiple inputs are gathered into contiguous storage.) A column's output validity
+ * mask is materialized iff at least one input chunk has a materialized mask.
  *
  * @throw LogicError if column counts or column types do not match across tables.
  * @throw NotImplementedError if a fixed-width element size is unsupported by the gather path.

@@ -129,9 +129,9 @@ OperatorState DistinctKeyInnerJoinProbeOperator::execute(std::unique_ptr<Table> 
   probe_indices->resize(matched, stream);
   build_indices->resize(matched, stream);
 
-  // Assemble output in logical left-then-right order: the probe (left) columns materialized over
-  // the input chunk, followed by the build (right) output columns materialized over a non-owning
-  // view of the concatenated build table (which the build operator continues to own).
+  // Assemble output in logical left-then-right order: the probe (left) columns over the input
+  // chunk, followed by the build (right) output columns over a non-owning view of the concatenated
+  // build table (which the build operator continues to own).
   auto left_table = compose_table_pos_list(std::move(input), probe_indices, stream, mr);
 
   std::vector<std::unique_ptr<Column>> output_columns;
@@ -140,19 +140,23 @@ OperatorState DistinctKeyInnerJoinProbeOperator::execute(std::unique_ptr<Table> 
     output_columns.push_back(std::move(column));
   }
 
-  Table const* concatenated_build = build_->concatenated_build();
-  if (concatenated_build->num_columns() == 0) {
-    // The build stream was empty: no chunk ever arrived, so the concatenated build carries no
-    // schema and projecting the absent build columns via view() would throw, so emit the
-    // build-side output columns empty, typed from the build operator's declared output types.
-    for (DataType const type : build_->build_output_column_types()) {
-      output_columns.push_back(std::make_unique<Column>(type, /*num_rows=*/0, Buffer{}));
-    }
-  } else {
-    auto build_view  = concatenated_build->view(build_->build_output_column_indices());
-    auto right_table = compose_table_pos_list(std::move(build_view), build_indices, stream, mr);
-    for (auto& column : right_table->release()) {
-      output_columns.push_back(std::move(column));
+  // Append the build (right) output columns named by `build_output_column_indices`.
+  std::vector<SizeType> const& build_output_indices = build_->build_output_column_indices();
+  if (!build_output_indices.empty()) {
+    Table const* concatenated_build = build_->concatenated_build();
+    if (concatenated_build->num_columns() == 0) {
+      // The build stream was empty: no chunk ever arrived, so the concatenated build carries no
+      // schema and projecting the absent build columns via view() would throw, so emit the
+      // build-side output columns empty, typed from the build operator's declared output types.
+      for (DataType const type : build_->build_output_column_types()) {
+        output_columns.push_back(std::make_unique<Column>(type, /*num_rows=*/0, Buffer{}));
+      }
+    } else {
+      auto build_view  = concatenated_build->view(build_output_indices);
+      auto right_table = compose_table_pos_list(std::move(build_view), build_indices, stream, mr);
+      for (auto& column : right_table->release()) {
+        output_columns.push_back(std::move(column));
+      }
     }
   }
 

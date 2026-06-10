@@ -10,7 +10,7 @@
  * its affiliates is strictly prohibited.
  */
 
-#include "helper.hpp"
+#include "mask_compaction.hpp"
 
 #include <dbcompiler/error.hpp>
 #include <dbcompiler/utilities/helper.hpp>
@@ -22,17 +22,16 @@
 // TODO: This looks similar to the filter kernel, but worse. Could we leverage the filter kernel
 // somehow?
 
-namespace dbcompiler::semi_join {
+namespace dbcompiler::join_common {
 
 namespace {
 
 constexpr SizeType block_size    = 128;
 constexpr SizeType max_grid_size = 10000;
 
-// Grid-stride BlockScan compaction: writes the index of every set mask entry into `out_indices`.
-// Mirrors the in-kernel compaction in the probe kernels and the groupby extract kernel.
 __global__ void compact_mask_kernel(uint8_t const* __restrict__ mask,
                                     SizeType num_rows,
+                                    bool select_set,
                                     SizeType* __restrict__ out_indices,
                                     SizeType* __restrict__ out_count)
 {
@@ -43,7 +42,11 @@ __global__ void compact_mask_kernel(uint8_t const* __restrict__ mask,
   for (SizeType base_idx = blockIdx.x * blockDim.x; base_idx < num_rows;
        base_idx += gridDim.x * blockDim.x) {
     SizeType const row_idx = base_idx + threadIdx.x;
-    bool const selected    = (row_idx < num_rows) && (mask[row_idx] != 0);
+    bool selected          = false;
+    if (row_idx < num_rows) {
+      bool const is_set = mask[row_idx] != 0;
+      selected          = select_set ? is_set : !is_set;
+    }
 
     SizeType thread_prefix;
     SizeType block_aggregate;
@@ -64,13 +67,14 @@ void launch_compact_mask(uint8_t const* mask,
                          SizeType num_rows,
                          SizeType* out_indices,
                          SizeType* out_count,
+                         MaskPolarity polarity,
                          rmm::cuda_stream_view stream)
 {
   if (num_rows == 0 || mask == nullptr) { return; }
   SizeType const grid_size = std::min(divide_round_up(num_rows, block_size), max_grid_size);
   compact_mask_kernel<<<grid_size, block_size, 0, stream.value()>>>(
-    mask, num_rows, out_indices, out_count);
+    mask, num_rows, polarity == MaskPolarity::match, out_indices, out_count);
   DBCOMPILER_CUDA_TRY(cudaGetLastError());
 }
 
-}  // namespace dbcompiler::semi_join
+}  // namespace dbcompiler::join_common

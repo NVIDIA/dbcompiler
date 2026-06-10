@@ -73,6 +73,7 @@ struct CmdArguments {
  * @param[in] column_names Output column names, one per table column.
  * @param[in] stream       CUDA stream used for conversion and writing.
  * @param[in] mr           Device memory resource used for conversion allocations.
+ * @param[in] limit        Optional row limit. When set, only the first `limit` rows are written.
  *
  * @throw LogicError if `table` is null or `column_names` does not match the table width.
  */
@@ -80,7 +81,8 @@ void write_table_to_parquet(std::unique_ptr<Table> table,
                             std::string const& path,
                             std::vector<std::string> const& column_names,
                             rmm::cuda_stream_view stream,
-                            rmm::device_async_resource_ref mr);
+                            rmm::device_async_resource_ref mr,
+                            std::optional<SizeType> limit = std::nullopt);
 
 /**
  * @brief Writes a cudf table to a Parquet file, naming each output column.

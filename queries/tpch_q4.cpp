@@ -47,15 +47,12 @@ order by
 #include <dbcompiler/operator/local_groupby.hpp>
 #include <dbcompiler/operator/materialize.hpp>
 #include <dbcompiler/operator/semi_join.hpp>
+#include <dbcompiler/operator/single_emitter.hpp>
+#include <dbcompiler/operator/sort.hpp>
 #include <dbcompiler/operator/table_scan.hpp>
 #include <dbcompiler/runtime/execute.hpp>
-#include <dbcompiler/table/cudf_conversion.hpp>
+#include <dbcompiler/table/table.hpp>
 #include <dbcompiler/types.hpp>
-
-#include <cudf/sorting.hpp>
-#include <cudf/table/table.hpp>
-#include <cudf/table/table_view.hpp>
-#include <cudf/types.hpp>
 
 #include <rmm/cuda_stream_view.hpp>
 #include <rmm/mr/cuda_memory_resource.hpp>
@@ -286,6 +283,19 @@ extern "C" __device__ void aggregate_extract(void const* const* input_columns,
 }
 )";
 
+// ORDER BY o_orderpriority (output key column 0), ascending.
+std::string const sort_less_src = R"(
+#include <dbcompiler/nvrtc/row_comparator.cuh>
+
+using namespace dbcompiler;
+
+extern "C" __device__ bool sort_less(void const* const* columns,
+                                     unsigned int lhs_row_idx,
+                                     unsigned int rhs_row_idx) {
+  return string_column_compare(columns, 0, lhs_row_idx, columns, 0, rhs_row_idx) < 0;
+}
+)";
+
 double to_ms(std::chrono::steady_clock::duration duration)
 { return std::chrono::duration_cast<std::chrono::microseconds>(duration).count() / 1e3; }
 
@@ -354,6 +364,7 @@ int main(int argc, char** argv)
     dbcompiler::NvrtcSource{count_init_src, "aggregate_init.cu"},
     dbcompiler::NvrtcSource{count_global_update_src, "aggregate_update.cu"},
     dbcompiler::NvrtcSource{global_groupby_extract_src, "aggregate_extract.cu"});
+  dbcompiler::SortCodeContainer sort_code(dbcompiler::NvrtcSource{sort_less_src, "sort_less.cu"});
 
   auto const jit_end = std::chrono::steady_clock::now();
 
@@ -406,21 +417,18 @@ int main(int argc, char** argv)
       dbcompiler::execute_single_thread(groupby_pipeline, stream, mr);
     }
 
-    result = global_groupby.release_result();
+    // ORDER BY o_orderpriority.
+    dbcompiler::SingleEmitter<dbcompiler::GlobalGroupbyOperator> emit_groupby(&global_groupby);
+    dbcompiler::GlobalSortOperator global_sort(&sort_code);
+    dbcompiler::Operator* sort_pipeline[] = {&emit_groupby, &global_sort};
+    dbcompiler::execute_single_thread(sort_pipeline, stream, mr);
+
+    result = global_sort.release_result();
     stream.synchronize();
   });
 
-  // ORDER BY o_orderpriority: the result is one row per priority, so sort it with libcudf.
-  auto cudf_result = dbcompiler::to_cudf(std::move(result), stream, mr);
-  auto sorted_result =
-    cudf::sort(cudf_result->view(),
-               std::vector<cudf::order>(cudf_result->num_columns(), cudf::order::ASCENDING),
-               std::vector<cudf::null_order>(cudf_result->num_columns(), cudf::null_order::AFTER),
-               stream,
-               mr);
-
-  dbcompiler::queries::write_cudf_table_to_parquet(
-    std::move(sorted_result), "tpch_q4.parquet", {"o_orderpriority", "order_count"}, stream);
+  dbcompiler::queries::write_table_to_parquet(
+    std::move(result), "tpch_q4.parquet", {"o_orderpriority", "order_count"}, stream, mr);
   dbcompiler::queries::report_run_timings(to_ms(jit_end - jit_start), exec_ms);
 
   return 0;

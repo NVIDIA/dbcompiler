@@ -22,6 +22,8 @@
 #include <cuda.h>
 
 #include <memory>
+#include <mutex>
+#include <vector>
 
 namespace dbcompiler {
 
@@ -114,6 +116,66 @@ class SortOperator : public Operator {
 
  private:
   SortCodeContainer const* code_;
+};
+
+/**
+ * @brief Sink operator that performs a global sort across all input chunks.
+ *
+ * Buffers every non-null input chunk passed to execute(), then in finalize() concatenates the
+ * buffered chunks into one contiguous table and sorts it by constructing a SortOperator over the
+ * same SortCodeContainer and invoking SortOperator::execute(). The sorted result is exposed through
+ * release_result(). Callers must ensure no execute() call is in flight when finalize() starts.
+ */
+class GlobalSortOperator : public Operator {
+ public:
+  /**
+   * @brief Constructs a global sort sink.
+   *
+   * @param[in] code The compiled sort code container (must outlive this object).
+   */
+  explicit GlobalSortOperator(SortCodeContainer const* code);
+
+  /**
+   * @brief Buffers one input chunk for sorting during finalize().
+   *
+   * Safe to call concurrently from multiple worker threads. Throws if finalize() has already been
+   * called.
+   *
+   * @param[in]  input  Input table; consumed by the call.
+   * @param[out] output Always set to nullptr; the result is exposed via release_result().
+   * @param[in]  stream Unused by execute(); accepted for Operator interface compatibility.
+   * @param[in]  mr     Unused by execute(); accepted for Operator interface compatibility.
+   * @return Always returns OperatorState::finished.
+   */
+  OperatorState execute(std::unique_ptr<Table> input,
+                        std::unique_ptr<Table>& output,
+                        rmm::cuda_stream_view stream,
+                        rmm::device_async_resource_ref mr) override;
+
+  /**
+   * @brief Concatenates all buffered chunks and sorts them into the final result.
+   *
+   * Single-use: further execute()/finalize() calls throw.
+   *
+   * @param[in] stream CUDA stream on which concatenation and the sort kernel are launched.
+   * @param[in] mr     Device memory resource used for temporary and result allocations.
+   */
+  void finalize(rmm::cuda_stream_view stream, rmm::device_async_resource_ref mr) override;
+
+  /**
+   * @brief Releases the sorted result table produced by finalize().
+   *
+   * One-shot transfer of ownership. Returns nullptr if no input chunk was buffered. Throws if
+   * finalize() has not been called.
+   */
+  [[nodiscard]] std::unique_ptr<Table> release_result();
+
+ private:
+  SortCodeContainer const* code_;
+  std::mutex chunks_mutex_;
+  std::vector<std::unique_ptr<Table>> chunks_;
+  bool finalized_{false};
+  std::unique_ptr<Table> result_;
 };
 
 }  // namespace dbcompiler

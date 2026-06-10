@@ -43,7 +43,7 @@ order by
 #include <dbcompiler/operator/base.hpp>
 #include <dbcompiler/operator/global_groupby.hpp>
 #include <dbcompiler/operator/local_groupby.hpp>
-#include <dbcompiler/operator/materialize.hpp>
+#include <dbcompiler/operator/single_emitter.hpp>
 #include <dbcompiler/operator/sort.hpp>
 #include <dbcompiler/operator/table_scan.hpp>
 #include <dbcompiler/runtime/execute.hpp>
@@ -58,10 +58,8 @@ order by
 #include <cuda_runtime.h>
 
 #include <chrono>
-#include <cmath>
 #include <cstddef>
 #include <cstdint>
-#include <iostream>
 #include <memory>
 #include <string>
 #include <utility>
@@ -356,8 +354,7 @@ int main(int argc, char** argv)
     dbcompiler::NvrtcSource{init_src, "aggregate_init.cu"},
     dbcompiler::NvrtcSource{global_update_src, "aggregate_update.cu"},
     dbcompiler::NvrtcSource{global_extract_src, "aggregate_extract.cu"});
-  dbcompiler::SortCodeContainer sort_code(
-    dbcompiler::NvrtcSource{sort_less_src, "sort_less.cu"});
+  dbcompiler::SortCodeContainer sort_code(dbcompiler::NvrtcSource{sort_less_src, "sort_less.cu"});
   auto const jit_end = std::chrono::steady_clock::now();
 
   // We choose to keep materialization outside the timing loop.
@@ -371,19 +368,19 @@ int main(int argc, char** argv)
       &global_code, sizeof(int64_t) * 6, {0u, 1u}, key_column_types, final_agg_column_types);
     dbcompiler::Operator* pipeline_ops[] = {&scan, &local_groupby, &global_groupby};
     dbcompiler::execute_single_thread(pipeline_ops, stream, mr);
-    auto unsorted = global_groupby.release_result();
 
-    dbcompiler::SortOperator sort_op(&sort_code);
-    sort_op.execute(std::move(unsorted), result, stream, mr);
+    dbcompiler::SingleEmitter<dbcompiler::GlobalGroupbyOperator> emit_groupby(&global_groupby);
+    dbcompiler::GlobalSortOperator global_sort(&sort_code);
+    dbcompiler::Operator* sort_pipeline[] = {&emit_groupby, &global_sort};
+    dbcompiler::execute_single_thread(sort_pipeline, stream, mr);
+    result = global_sort.release_result();
 
     stream.synchronize();
   });
 
-  dbcompiler::MaterializeOperator materialize_op({0u, 1u, 2u, 3u, 4u, 5u, 6u, 7u, 8u, 9u});
-  std::unique_ptr<dbcompiler::Table> materialized;
-  materialize_op.execute(std::move(result), materialized, stream, mr);
-
-  dbcompiler::queries::write_table_to_parquet(std::move(materialized),
+  // result is already sorted; write_table_to_parquet's to_cudf conversion resolves the sort's
+  // position list.
+  dbcompiler::queries::write_table_to_parquet(std::move(result),
                                               "tpch_q1.parquet",
                                               {"l_returnflag",
                                                "l_linestatus",
@@ -397,19 +394,6 @@ int main(int argc, char** argv)
                                                "count_order"},
                                               stream,
                                               mr);
-  auto get_stats = [](const std::vector<double> &times) {
-    double m = 0;
-    double m2 = 0;
-    for (double t : times) {
-      m += t;
-      m2 += t*t;
-    }
-    m /= times.size();
-    m2 /= times.size();
-    return std::make_pair(m, sqrt(m2 - m*m));
-  };
-
-  auto stats = get_stats(exec_ms);
-  std::cout << "jit_ms=" << to_ms(jit_end - jit_start) << " exec_ms ~ m:" << stats.first << " s:" << stats.second << '\n';
+  dbcompiler::queries::report_run_timings(to_ms(jit_end - jit_start), exec_ms);
   return 0;
 }

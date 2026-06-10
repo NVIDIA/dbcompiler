@@ -16,6 +16,7 @@
 #include <dbcompiler/table/cudf_conversion.hpp>
 #include <dbcompiler/utilities/helper.hpp>
 
+#include <cudf/copying.hpp>
 #include <cudf/io/parquet.hpp>
 #include <cudf/table/table.hpp>
 #include <cudf/table/table_view.hpp>
@@ -89,13 +90,25 @@ void write_table_to_parquet(std::unique_ptr<Table> table,
                             std::string const& path,
                             std::vector<std::string> const& column_names,
                             rmm::cuda_stream_view stream,
-                            rmm::device_async_resource_ref mr)
+                            rmm::device_async_resource_ref mr,
+                            std::optional<SizeType> limit)
 {
   DBCOMPILER_EXPECTS(table != nullptr, "write_table_to_parquet: table must not be null");
   DBCOMPILER_EXPECTS(column_names.size() == static_cast<std::size_t>(table->num_columns()),
                      "write_table_to_parquet: column_names size must match the table column count");
 
-  write_cudf_table_to_parquet(to_cudf(std::move(table), stream, mr), path, column_names, stream);
+  auto cudf_table = to_cudf(std::move(table), stream, mr);
+
+  // Optional LIMIT: keep the first `limit` rows. The caller is expected to have ordered the table.
+  if (limit.has_value()) {
+    auto const limit_rows = static_cast<cudf::size_type>(*limit);
+    if (limit_rows < cudf_table->num_rows()) {
+      cudf::table_view const top = cudf::slice(cudf_table->view(), {0, limit_rows}).front();
+      cudf_table                 = std::make_unique<cudf::table>(top, stream, mr);
+    }
+  }
+
+  write_cudf_table_to_parquet(std::move(cudf_table), path, column_names, stream);
 }
 
 void report_run_timings(double jit_ms, std::vector<double> const& exec_ms)

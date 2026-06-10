@@ -25,3 +25,6 @@ dependencies:
   # LibXml2::LibXml2, so the dev packages must be present for find_package(LLVM) to import.
   - zlib
   - libxml2-devel
+  # Reference query engines for verifying results.
+  - duckdb
+  - polars

@@ -125,11 +125,14 @@ RUN sh -c "$(curl -fsSL https://github.com/deluan/zsh-in-docker/releases/downloa
   -p git \
   -x
 
-# Copy zsh configuration
+# Copy shell configuration
 COPY --chown=vscode:vscode .zshrc /home/vscode/.zshrc.custom
+COPY --chown=vscode:vscode conda-init.sh /home/vscode/.conda-init.sh
 
-# Append custom zshrc to the main one
-RUN echo 'source ~/.zshrc.custom' >> /home/vscode/.zshrc
+# Hook the custom configs into the shells. .zshrc.custom sources the conda snippet
+# itself; bash needs it wired in here so interactive bash activates the env too.
+RUN echo 'source ~/.zshrc.custom' >> /home/vscode/.zshrc && \
+  echo 'source ~/.conda-init.sh' >> /home/vscode/.bashrc
 
 # Copy post_install script
 COPY --chown=vscode:vscode post_install.py /opt/post_install.py

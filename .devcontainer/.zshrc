@@ -9,14 +9,9 @@ export FNM_DIR="$HOME/.fnm"
 export PATH="$FNM_DIR:$PATH"
 eval "$(fnm env --use-on-cd)"
 
-# Conda (Miniforge) — sourced manually so we don't have to run `conda init` and dirty .zshrc
-export CONDA_DIR="/opt/miniforge3"
-if [ -f "$CONDA_DIR/etc/profile.d/conda.sh" ]; then
-    . "$CONDA_DIR/etc/profile.d/conda.sh"
-    [ -f "$CONDA_DIR/etc/profile.d/mamba.sh" ] && . "$CONDA_DIR/etc/profile.d/mamba.sh"
-    # Auto-activate the project env if it has been created
-    conda activate dbcompiler 2>/dev/null || true
-fi
+# Conda (Miniforge) — shared snippet, sourced after the PATH/fnm exports above so
+# the activated project env takes precedence over ~/.local/bin.
+source ~/.conda-init.sh
 
 # History settings
 export HISTFILE=/commandhistory/.zsh_history

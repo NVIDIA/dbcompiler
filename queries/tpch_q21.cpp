@@ -52,16 +52,12 @@ limit 100;
 #include <dbcompiler/operator/local_groupby.hpp>
 #include <dbcompiler/operator/materialize.hpp>
 #include <dbcompiler/operator/semi_join.hpp>
+#include <dbcompiler/operator/single_emitter.hpp>
+#include <dbcompiler/operator/sort.hpp>
 #include <dbcompiler/operator/table_scan.hpp>
 #include <dbcompiler/runtime/execute.hpp>
-#include <dbcompiler/table/cudf_conversion.hpp>
+#include <dbcompiler/table/table.hpp>
 #include <dbcompiler/types.hpp>
-
-#include <cudf/copying.hpp>
-#include <cudf/sorting.hpp>
-#include <cudf/table/table.hpp>
-#include <cudf/table/table_view.hpp>
-#include <cudf/types.hpp>
 
 #include <rmm/cuda_stream_view.hpp>
 #include <rmm/mr/cuda_memory_resource.hpp>
@@ -359,6 +355,23 @@ extern "C" __device__ void aggregate_extract(void const* const* input_columns,
 }
 )";
 
+// ORDER BY numwait DESC (output column 1, INT64), then s_name ASC (output key column 0).
+std::string const sort_less_src = R"(
+#include <dbcompiler/nvrtc/row_comparator.cuh>
+
+using namespace dbcompiler;
+
+extern "C" __device__ bool sort_less(void const* const* columns,
+                                     unsigned int lhs_row_idx,
+                                     unsigned int rhs_row_idx) {
+  auto const* numwait         = static_cast<long long const*>(column_data(columns, 1));
+  long long const lhs_numwait = numwait[lhs_row_idx];
+  long long const rhs_numwait = numwait[rhs_row_idx];
+  if (lhs_numwait != rhs_numwait) { return lhs_numwait > rhs_numwait; }
+  return string_column_compare(columns, 0, lhs_row_idx, columns, 0, rhs_row_idx) < 0;
+}
+)";
+
 double to_ms(std::chrono::steady_clock::duration duration)
 { return std::chrono::duration_cast<std::chrono::microseconds>(duration).count() / 1e3; }
 
@@ -462,6 +475,7 @@ int main(int argc, char** argv)
     NvrtcSource{count_init_src, "aggregate_init.cu"},
     NvrtcSource{count_global_update_src, "aggregate_update.cu"},
     NvrtcSource{global_groupby_extract_src, "aggregate_extract.cu"});
+  dbcompiler::SortCodeContainer sort_code(NvrtcSource{sort_less_src, "sort_less.cu"});
 
   auto const jit_end = std::chrono::steady_clock::now();
 
@@ -476,6 +490,7 @@ int main(int argc, char** argv)
     using dbcompiler::DistinctKeyInnerJoinProbeOperator;
     using dbcompiler::FilterOperator;
     using dbcompiler::GlobalGroupbyOperator;
+    using dbcompiler::GlobalSortOperator;
     using dbcompiler::JoinBuildConcatenateOperator;
     using dbcompiler::JoinBuildMultiChunkOperator;
     using dbcompiler::LocalGroupbyOperator;
@@ -483,6 +498,7 @@ int main(int argc, char** argv)
     using dbcompiler::Operator;
     using dbcompiler::SemiJoinBuildLeftEmitOperator;
     using dbcompiler::SemiJoinBuildLeftProbeOperator;
+    using dbcompiler::SingleEmitter;
     using dbcompiler::TableScanOperator;
 
     JoinBuildConcatenateOperator build_nation(
@@ -590,30 +606,21 @@ int main(int argc, char** argv)
       dbcompiler::execute_single_thread(pipeline, stream, mr);
     }
 
+    // ORDER BY numwait DESC, s_name ASC.
+    SingleEmitter<GlobalGroupbyOperator> emit_groupby(&global_groupby);
+    GlobalSortOperator global_sort(&sort_code);
+    Operator* sort_pipeline[] = {&emit_groupby, &global_sort};
+    dbcompiler::execute_single_thread(sort_pipeline, stream, mr);
+
+    result = global_sort.release_result();
     // build_supplier owns the bytes s_name's words reference, so move it into the holder to keep
-    // them alive for the untimed conversion below.
-    result                = global_groupby.release_result();
+    // them alive for the write below.
     build_supplier_holder = std::move(build_supplier);
     stream.synchronize();
   });
 
-  // The cuDF conversion, ORDER BY numwait DESC, s_name ASC, and LIMIT 100 are output formatting,
-  // not query execution, so they run outside the timed loop (build_supplier_holder keeps s_name's
-  // bytes alive). result columns: 0 = s_name (STRING), 1 = numwait (INT64).
-  auto cudf_result = dbcompiler::to_cudf(std::move(result), stream, mr);
-  cudf::table_view const sort_keys{{cudf_result->view().column(1), cudf_result->view().column(0)}};
-  auto sorted                = cudf::sort_by_key(cudf_result->view(),
-                                                 sort_keys,
-                                                 {cudf::order::DESCENDING, cudf::order::ASCENDING},
-                                                 {cudf::null_order::AFTER, cudf::null_order::AFTER},
-                                                 stream,
-                                                 mr);
-  auto const limit           = std::min<cudf::size_type>(100, sorted->num_rows());
-  cudf::table_view const top = cudf::slice(sorted->view(), {0, limit}).front();
-  auto output                = std::make_unique<cudf::table>(top, stream, mr);
-
-  dbcompiler::queries::write_cudf_table_to_parquet(
-    std::move(output), "tpch_q21.parquet", {"s_name", "numwait"}, stream);
+  dbcompiler::queries::write_table_to_parquet(
+    std::move(result), "tpch_q21.parquet", {"s_name", "numwait"}, stream, mr, /*limit=*/100);
   dbcompiler::queries::report_run_timings(to_ms(jit_end - jit_start), exec_ms);
 
   return 0;

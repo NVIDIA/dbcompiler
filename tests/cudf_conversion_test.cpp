@@ -870,21 +870,29 @@ TEST_F(CudfConversionTest, FromCudfZeroesPaddingAtMaxStringLength)
   EXPECT_EQ(host_varlen[offset + 65535], std::uint8_t{0}) << "padding byte at slot index 65535";
 }
 
-TEST_F(CudfConversionTest, ToCudfRejectsPositionList)
+TEST_F(CudfConversionTest, ToCudfMaterializesPositionList)
 {
   std::vector<int32_t> data = {1, 2, 3};
   auto col                  = make_column(DataType{DataType::INT32}, data, stream);
-  auto const num_rows       = static_cast<SizeType>(data.size());
 
+  // Reindex to logical rows [data[0], data[2]] = {1, 3} via a position list. to_cudf must resolve
+  // the position list (materialize) rather than reject it.
   std::vector<SizeType> indices_h = {0, 2};
   col->reindex(dbcompiler::test::make_pos_list(indices_h, stream, mr()));
 
   std::vector<std::unique_ptr<dbcompiler::Column>> columns;
   columns.push_back(std::move(col));
-  auto table = std::make_unique<dbcompiler::Table>(static_cast<SizeType>(indices_h.size()),
-                                                   std::move(columns));
-  (void)num_rows;
+  auto const num_rows = static_cast<SizeType>(indices_h.size());
+  auto table          = std::make_unique<dbcompiler::Table>(num_rows, std::move(columns));
 
-  EXPECT_THROW(dbcompiler::to_cudf(std::move(table), stream, mr()),
-               dbcompiler::NotImplementedError);
+  auto cudf_table     = dbcompiler::to_cudf(std::move(table), stream, mr());
+  auto const col_view = cudf_table->view().column(0);
+  ASSERT_EQ(col_view.size(), static_cast<cudf::size_type>(num_rows));
+  EXPECT_EQ(col_view.type().id(), cudf::type_id::INT32);
+
+  std::vector<int32_t> host_data(num_rows);
+  DBCOMPILER_CUDA_TRY(cudaMemcpy(
+    host_data.data(), col_view.head(), num_rows * sizeof(int32_t), cudaMemcpyDeviceToHost));
+  EXPECT_EQ(host_data[0], 1);
+  EXPECT_EQ(host_data[1], 3);
 }

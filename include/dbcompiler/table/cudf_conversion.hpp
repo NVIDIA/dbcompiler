@@ -132,9 +132,6 @@ std::unique_ptr<Table> from_cudf(std::unique_ptr<cudf::table> cudf_table,
  * buffers are moved into the cudf output, while non-owning buffers are copied using `stream` and
  * `mr`.
  *
- * @throw NotImplementedError if any column has an attached position list (rows must be
- *        materialized before conversion).
- *
  * @param[in] table  The dbcompiler Table to convert (ownership is taken)
  * @param[in] stream CUDA stream for kernel launches and allocations
  * @param[in] mr     Device memory resource for allocations

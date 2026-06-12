@@ -208,24 +208,25 @@ int main(int argc, char** argv)
   auto const jit_end = std::chrono::steady_clock::now();
 
   std::unique_ptr<dbcompiler::Table> result;
-  auto const exec_ms = dbcompiler::queries::time_runs(/*num_runs=*/5, [&] {
-    dbcompiler::TableScanOperator scan(
-      &catalog, "lineitem", {0u, 1u, 2u, 3u, 4u, 5u, 6u}, chunk_size);
-    dbcompiler::LocalGroupbyOperator local_groupby(&local_code,
-                                                   local_bitcode.state_size,
-                                                   local_bitcode.key_input_column_indices,
-                                                   local_bitcode.key_column_types,
-                                                   local_bitcode.partial_column_types);
-    dbcompiler::GlobalGroupbyOperator global_groupby(&global_code,
-                                                     global_bitcode.state_size,
-                                                     global_bitcode.key_input_column_indices,
-                                                     global_bitcode.key_column_types,
-                                                     global_bitcode.final_column_types);
-    dbcompiler::Operator* pipeline_ops[] = {&scan, &local_groupby, &global_groupby};
-    dbcompiler::execute_single_thread(pipeline_ops, stream, mr);
-    result = global_groupby.release_result();
-    stream.synchronize();
-  });
+  auto const exec_ms =
+    dbcompiler::queries::time_runs(/*num_runs=*/5, /*query_id=*/"TPC-H Q1 LLVM", [&] {
+      dbcompiler::TableScanOperator scan(
+        &catalog, "lineitem", {0u, 1u, 2u, 3u, 4u, 5u, 6u}, chunk_size);
+      dbcompiler::LocalGroupbyOperator local_groupby(&local_code,
+                                                     local_bitcode.state_size,
+                                                     local_bitcode.key_input_column_indices,
+                                                     local_bitcode.key_column_types,
+                                                     local_bitcode.partial_column_types);
+      dbcompiler::GlobalGroupbyOperator global_groupby(&global_code,
+                                                       global_bitcode.state_size,
+                                                       global_bitcode.key_input_column_indices,
+                                                       global_bitcode.key_column_types,
+                                                       global_bitcode.final_column_types);
+      dbcompiler::Operator* pipeline_ops[] = {&scan, &local_groupby, &global_groupby};
+      dbcompiler::execute_single_thread(pipeline_ops, stream, mr);
+      result = global_groupby.release_result();
+      stream.synchronize();
+    });
 
   auto cudf_result = dbcompiler::to_cudf(std::move(result), stream, mr);
   auto sorted_result =

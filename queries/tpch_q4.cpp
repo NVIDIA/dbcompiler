@@ -369,7 +369,7 @@ int main(int argc, char** argv)
   auto const jit_end = std::chrono::steady_clock::now();
 
   std::unique_ptr<dbcompiler::Table> result;
-  auto const exec_ms = dbcompiler::queries::time_runs(/*num_runs=*/5, [&] {
+  auto const exec_ms = dbcompiler::queries::time_runs(/*num_runs=*/5, /*query_id=*/"TPC-H Q4", [&] {
     // Pipeline 1: scan + date-filter orders, then build the semi-join hash table and Bloom filter
     // over the qualifying orders (build_output_column 2 = o_orderpriority, emitted by the emit
     // source).

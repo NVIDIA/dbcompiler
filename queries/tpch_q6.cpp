@@ -179,7 +179,7 @@ int main(int argc, char** argv)
   auto const jit_end = std::chrono::steady_clock::now();
 
   std::unique_ptr<dbcompiler::Table> result;
-  auto const exec_ms = dbcompiler::queries::time_runs(/*num_runs=*/5, [&] {
+  auto const exec_ms = dbcompiler::queries::time_runs(/*num_runs=*/5, /*query_id=*/"TPC-H Q6", [&] {
     // 3. Build the scan / reduce pipeline. Preload only l_shipdate (col 3) via TMA -- the narrowest
     // (4 B) and most selective predicate column -- to keep the shared tile small; all other columns
     // stay in global memory.

@@ -13,6 +13,7 @@
 #pragma once
 
 #include <dbcompiler/table/table.hpp>
+#include <dbcompiler/utilities/nvtx.hpp>
 
 #include <rmm/cuda_stream_view.hpp>
 #include <rmm/resource_ref.hpp>
@@ -54,6 +55,27 @@ struct CmdArguments {
  */
 [[nodiscard]] std::string tpch_table_path(std::string const& dataset_path,
                                           std::string const& table_file_name);
+
+/**
+ * @brief Builds NVRTC source for a single-column INT64 join-key hasher.
+ *
+ * Emits a device function named `function_name` with the standard hasher signature
+ * `(void const* const* columns, unsigned int row_idx)` that hashes the INT64 key in column
+ * `column_idx` with `xxhash32` (seed 0). Build and probe sides must hash the matching key column so
+ * equal keys hash equally.
+ *
+ * When `resolve_pos_list` is true the function reads the column's position list and indexes through
+ * it, so it works on late-materialized input (e.g. a filter or join-probe result). Pass false only
+ * when the column is known to be dense, which skips the indirection.
+ *
+ * @param[in] function_name    Name of the emitted `extern "C" __device__` hasher.
+ * @param[in] column_idx       Index of the column holding the INT64 key.
+ * @param[in] resolve_pos_list Whether to resolve the column's position list before reading the key.
+ * @return NVRTC source defining the hasher.
+ */
+[[nodiscard]] std::string make_int64_join_hasher_src(std::string const& function_name,
+                                                     unsigned int column_idx,
+                                                     bool resolve_pos_list);
 
 /**
  * @brief Returns 90% of the current device's total memory, rounded up to 256 bytes.
@@ -107,16 +129,19 @@ void write_cudf_table_to_parquet(std::unique_ptr<cudf::table> table,
  * includes the device work. Build a fresh set of operators inside `run` on every call.
  *
  * @param[in] num_runs Number of timed runs.
+ * @param[in] query_id Query identifier used to label the per-run NVTX range, e.g. `"TPC-H Q6"`.
  * @param[in] run      Callable invoked once per run.
  *
  * @return One elapsed time in milliseconds per run, in run order.
  */
 template <typename Fn>
-[[nodiscard]] std::vector<double> time_runs(int num_runs, Fn&& run)
+[[nodiscard]] std::vector<double> time_runs(int num_runs, std::string const& query_id, Fn&& run)
 {
   std::vector<double> samples_ms;
   samples_ms.reserve(static_cast<std::size_t>(num_runs > 0 ? num_runs : 0));
+  std::string const run_range_name = "Run " + query_id;
   for (int run_idx = 0; run_idx < num_runs; ++run_idx) {
+    ScopedRange const run_range{run_range_name};
     auto const start = std::chrono::steady_clock::now();
     run();
     auto const end = std::chrono::steady_clock::now();

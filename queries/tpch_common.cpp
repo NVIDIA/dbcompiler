@@ -64,6 +64,36 @@ std::unordered_map<std::string, DataType> orders_schema(DataType::TypeId identif
   };
 }
 
+std::unordered_map<std::string, DataType> part_schema(DataType::TypeId identifier_type)
+{
+  DBCOMPILER_EXPECTS(identifier_type == DataType::INT32 || identifier_type == DataType::INT64,
+                     "register_and_load_tpch: identifier_type must be INT32 or INT64");
+  return {
+    {"p_partkey", DataType{identifier_type}},
+    {"p_name", DataType{DataType::STRING}},
+    {"p_mfgr", DataType{DataType::STRING}},
+    {"p_brand", DataType{DataType::STRING}},
+    {"p_type", DataType{DataType::STRING}},
+    {"p_size", DataType{DataType::INT32}},
+    {"p_container", DataType{DataType::STRING}},
+    {"p_retailprice", DataType{DataType::DECIMAL64, /*scale=*/2}},
+    {"p_comment", DataType{DataType::STRING}},
+  };
+}
+
+std::unordered_map<std::string, DataType> partsupp_schema(DataType::TypeId identifier_type)
+{
+  DBCOMPILER_EXPECTS(identifier_type == DataType::INT32 || identifier_type == DataType::INT64,
+                     "register_and_load_tpch: identifier_type must be INT32 or INT64");
+  return {
+    {"ps_partkey", DataType{identifier_type}},
+    {"ps_suppkey", DataType{identifier_type}},
+    {"ps_availqty", DataType{DataType::INT32}},
+    {"ps_supplycost", DataType{DataType::DECIMAL64, /*scale=*/2}},
+    {"ps_comment", DataType{DataType::STRING}},
+  };
+}
+
 std::unordered_map<std::string, DataType> supplier_schema(DataType::TypeId identifier_type)
 {
   DBCOMPILER_EXPECTS(identifier_type == DataType::INT32 || identifier_type == DataType::INT64,
@@ -96,6 +126,8 @@ std::unordered_map<std::string, DataType> schema_for_table(std::string const& ta
 {
   if (table_name == "lineitem") { return lineitem_schema(identifier_type); }
   if (table_name == "orders") { return orders_schema(identifier_type); }
+  if (table_name == "part") { return part_schema(identifier_type); }
+  if (table_name == "partsupp") { return partsupp_schema(identifier_type); }
   if (table_name == "supplier") { return supplier_schema(identifier_type); }
   if (table_name == "nation") { return nation_schema(identifier_type); }
   throw LogicError{"register_and_load_tpch: unsupported TPC-H table '" + table_name + "'"};

@@ -73,6 +73,8 @@ add_library(dbcompiler
   src/operator/filter/filter.cpp
   src/operator/anti_join/anti_join.cpp
   src/operator/inner_join/distinct_key_inner_join.cpp
+  src/operator/inner_join/generic_inner_join.cpp
+  src/operator/inner_join/helper.cu
   src/operator/global_groupby/global_groupby.cpp
   src/operator/groupby_common/helper.cpp
   src/operator/groupby_common/varlen_gather.cu
@@ -81,6 +83,7 @@ add_library(dbcompiler
   src/operator/join_common/routing_shim.cpp
   src/operator/local_groupby/local_groupby.cpp
   src/operator/materialize/materialize.cpp
+  src/operator/project/project.cpp
   src/operator/semi_join/semi_join.cpp
   src/operator/sort/sort.cpp
   src/operator/sort/sort_helper.cu
@@ -133,6 +136,7 @@ add_library(dbcompiler_ltoir STATIC
   src/operator/global_groupby/global_groupby_extract_kernel.cu
   src/operator/groupby_common/groupby_init_kernel.cu
   src/operator/inner_join/distinct_key_inner_join_probe_kernel.cu
+  src/operator/inner_join/generic_inner_join_kernel.cu
   src/operator/join_build/join_build_kernel.cu
   src/operator/semi_join/semi_join_build_left_probe_kernel.cu
   src/operator/semi_join/semi_join_build_right_probe_kernel.cu
@@ -198,6 +202,8 @@ set(SEMI_JOIN_BUILD_LEFT_PROBE_LTOIR_PATH
   "${CMAKE_CURRENT_BINARY_DIR}/CMakeFiles/dbcompiler_ltoir.dir/src/operator/semi_join/semi_join_build_left_probe_kernel.cu.o")
 set(DISTINCT_KEY_INNER_JOIN_PROBE_LTOIR_PATH
   "${CMAKE_CURRENT_BINARY_DIR}/CMakeFiles/dbcompiler_ltoir.dir/src/operator/inner_join/distinct_key_inner_join_probe_kernel.cu.o")
+set(GENERIC_INNER_JOIN_PROBE_LTOIR_PATH
+  "${CMAKE_CURRENT_BINARY_DIR}/CMakeFiles/dbcompiler_ltoir.dir/src/operator/inner_join/generic_inner_join_kernel.cu.o")
 set(SORT_KERNEL_LTOIR_PATH
   "${CMAKE_CURRENT_BINARY_DIR}/CMakeFiles/dbcompiler_ltoir.dir/src/operator/sort/sort_kernel.cu.o")
 
@@ -223,6 +229,7 @@ target_compile_definitions(dbcompiler PRIVATE
   SEMI_JOIN_BUILD_RIGHT_PROBE_LTOIR_PATH="${SEMI_JOIN_BUILD_RIGHT_PROBE_LTOIR_PATH}"
   SEMI_JOIN_BUILD_LEFT_PROBE_LTOIR_PATH="${SEMI_JOIN_BUILD_LEFT_PROBE_LTOIR_PATH}"
   DISTINCT_KEY_INNER_JOIN_PROBE_LTOIR_PATH="${DISTINCT_KEY_INNER_JOIN_PROBE_LTOIR_PATH}"
+  GENERIC_INNER_JOIN_PROBE_LTOIR_PATH="${GENERIC_INNER_JOIN_PROBE_LTOIR_PATH}"
   SORT_KERNEL_LTOIR_PATH="${SORT_KERNEL_LTOIR_PATH}")
 add_dependencies(dbcompiler dbcompiler_ltoir)
 

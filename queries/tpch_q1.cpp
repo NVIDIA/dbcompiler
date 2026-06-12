@@ -359,7 +359,7 @@ int main(int argc, char** argv)
 
   // We choose to keep materialization outside the timing loop.
   std::unique_ptr<dbcompiler::Table> result;
-  auto const exec_ms = dbcompiler::queries::time_runs(/*num_runs=*/5, [&] {
+  auto const exec_ms = dbcompiler::queries::time_runs(/*num_runs=*/5, /*query_id=*/"TPC-H Q1", [&] {
     dbcompiler::TableScanOperator scan(
       &catalog, "lineitem", {0u, 1u, 2u, 3u, 4u, 5u, 6u}, chunk_size);
     dbcompiler::LocalGroupbyOperator local_groupby(

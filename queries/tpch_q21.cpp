@@ -80,35 +80,10 @@ namespace {
 constexpr dbcompiler::SizeType chunk_size = 200'000'000;
 
 // ---------------------------------------------------------------------------------------------
-// Key hashers. All join keys are INT64.
+// Key hashers. All join keys are INT64. The source builder is shared via helper.hpp.
 // ---------------------------------------------------------------------------------------------
 
-std::string make_int64_join_hasher_src(std::string const& function_name,
-                                       unsigned int column_idx,
-                                       bool resolve_pos_list)
-{
-  std::string const column = std::to_string(column_idx);
-  std::string src          = R"(
-#include <dbcompiler/nvrtc/row_hasher.cuh>
-#include <dbcompiler/nvrtc/table.cuh>
-
-using namespace dbcompiler;
-
-extern "C" __device__ unsigned int )" +
-                             function_name + R"((void const* const* columns,
-                                                 unsigned int row_idx) {
-)";
-  if (resolve_pos_list) {
-    src += "  unsigned int const* pos    = column_pos_list(columns, " + column + ");\n";
-    src += "  unsigned int const key_row = pos ? pos[row_idx] : row_idx;\n";
-  }
-  src += "  auto const* keys = static_cast<unsigned long long const*>(column_data(columns, " +
-         column + "));\n";
-  src += "  return xxhash32(keys[";
-  src += resolve_pos_list ? "key_row" : "row_idx";
-  src += "], 0u);\n}\n";
-  return src;
-}
+using dbcompiler::queries::make_int64_join_hasher_src;
 
 std::string const hash_right_col0_src =
   make_int64_join_hasher_src("row_hash_right", 0u, /*resolve_pos_list=*/false);
@@ -484,140 +459,141 @@ int main(int argc, char** argv)
   // the loop so that the untimed cuDF conversion below can read its s_name.
   std::unique_ptr<dbcompiler::JoinBuildConcatenateOperator> build_supplier_holder;
   std::unique_ptr<dbcompiler::Table> result;
-  auto const exec_ms = dbcompiler::queries::time_runs(/*num_runs=*/5, [&] {
-    using dbcompiler::AntiJoinBuildLeftEmitOperator;
-    using dbcompiler::AntiJoinBuildLeftProbeOperator;
-    using dbcompiler::DistinctKeyInnerJoinProbeOperator;
-    using dbcompiler::FilterOperator;
-    using dbcompiler::GlobalGroupbyOperator;
-    using dbcompiler::GlobalSortOperator;
-    using dbcompiler::JoinBuildConcatenateOperator;
-    using dbcompiler::JoinBuildMultiChunkOperator;
-    using dbcompiler::LocalGroupbyOperator;
-    using dbcompiler::MaterializeOperator;
-    using dbcompiler::Operator;
-    using dbcompiler::SemiJoinBuildLeftEmitOperator;
-    using dbcompiler::SemiJoinBuildLeftProbeOperator;
-    using dbcompiler::SingleEmitter;
-    using dbcompiler::TableScanOperator;
+  auto const exec_ms =
+    dbcompiler::queries::time_runs(/*num_runs=*/5, /*query_id=*/"TPC-H Q21", [&] {
+      using dbcompiler::AntiJoinBuildLeftEmitOperator;
+      using dbcompiler::AntiJoinBuildLeftProbeOperator;
+      using dbcompiler::DistinctKeyInnerJoinProbeOperator;
+      using dbcompiler::FilterOperator;
+      using dbcompiler::GlobalGroupbyOperator;
+      using dbcompiler::GlobalSortOperator;
+      using dbcompiler::JoinBuildConcatenateOperator;
+      using dbcompiler::JoinBuildMultiChunkOperator;
+      using dbcompiler::LocalGroupbyOperator;
+      using dbcompiler::MaterializeOperator;
+      using dbcompiler::Operator;
+      using dbcompiler::SemiJoinBuildLeftEmitOperator;
+      using dbcompiler::SemiJoinBuildLeftProbeOperator;
+      using dbcompiler::SingleEmitter;
+      using dbcompiler::TableScanOperator;
 
-    JoinBuildConcatenateOperator build_nation(
-      &right_build_code, /*build_output=*/{}, {}, /*bloom=*/true);
-    std::unique_ptr<JoinBuildConcatenateOperator> build_supplier(new JoinBuildConcatenateOperator(
-      &right_build_code, /*build_output=*/{1u}, {DataType{DataType::STRING}}, /*bloom=*/true));
+      JoinBuildConcatenateOperator build_nation(
+        &right_build_code, /*build_output=*/{}, {}, /*bloom=*/true);
+      std::unique_ptr<JoinBuildConcatenateOperator> build_supplier(new JoinBuildConcatenateOperator(
+        &right_build_code, /*build_output=*/{1u}, {DataType{DataType::STRING}}, /*bloom=*/true));
 
-    // l1 carries (l_orderkey, l_suppkey, s_name).
-    std::vector<DataType> const l1_build_types = {
-      DataType{DataType::INT64}, DataType{DataType::INT64}, DataType{DataType::STRING}};
-    JoinBuildMultiChunkOperator build_l1_anti(
-      &l1_build_code, /*build_output=*/{0u, 1u, 4u}, l1_build_types, /*bloom=*/true);
-    AntiJoinBuildLeftProbeOperator not_exists_probe(&not_exists_probe_code, &build_l1_anti);
+      // l1 carries (l_orderkey, l_suppkey, s_name).
+      std::vector<DataType> const l1_build_types = {
+        DataType{DataType::INT64}, DataType{DataType::INT64}, DataType{DataType::STRING}};
+      JoinBuildMultiChunkOperator build_l1_anti(
+        &l1_build_code, /*build_output=*/{0u, 1u, 4u}, l1_build_types, /*bloom=*/true);
+      AntiJoinBuildLeftProbeOperator not_exists_probe(&not_exists_probe_code, &build_l1_anti);
 
-    // The NOT EXISTS survivors, keyed on l_orderkey, carrying (l_orderkey, l_suppkey, s_name). This
-    // is what the orders semi-join probes.
-    JoinBuildMultiChunkOperator build_orders_semi(
-      &l1_build_code, /*build_output=*/{0u, 1u, 2u}, l1_build_types, /*bloom=*/true);
-    SemiJoinBuildLeftProbeOperator orders_semi_probe(&orders_semi_probe_code, &build_orders_semi);
+      // The NOT EXISTS survivors, keyed on l_orderkey, carrying (l_orderkey, l_suppkey, s_name).
+      // This is what the orders semi-join probes.
+      JoinBuildMultiChunkOperator build_orders_semi(
+        &l1_build_code, /*build_output=*/{0u, 1u, 2u}, l1_build_types, /*bloom=*/true);
+      SemiJoinBuildLeftProbeOperator orders_semi_probe(&orders_semi_probe_code, &build_orders_semi);
 
-    JoinBuildMultiChunkOperator build_l1_semi(
-      &l1_build_code, /*build_output=*/{2u}, {DataType{DataType::STRING}}, /*bloom=*/true);
-    SemiJoinBuildLeftProbeOperator exists_probe(&exists_probe_code, &build_l1_semi);
+      JoinBuildMultiChunkOperator build_l1_semi(
+        &l1_build_code, /*build_output=*/{2u}, {DataType{DataType::STRING}}, /*bloom=*/true);
+      SemiJoinBuildLeftProbeOperator exists_probe(&exists_probe_code, &build_l1_semi);
 
-    // 1. build_nation: scan nation, filter n_name = 'SAUDI ARABIA', and hash
-    //    n_nationkey. Materialize n_nationkey before the build.
-    {
-      TableScanOperator scan(&catalog, "nation", {0u, 1u}, chunk_size);
-      FilterOperator filter(&nation_filter_code);
-      MaterializeOperator materialize({0u});
-      Operator* pipeline[] = {&scan, &filter, &materialize, &build_nation};
-      dbcompiler::execute_single_thread(pipeline, stream, mr);
-    }
-    // 2. build_supplier: scan supplier, inner join nation (s_nationkey == n_nationkey).
-    {
-      TableScanOperator scan(&catalog, "supplier", {0u, 1u, 2u}, chunk_size);
-      DistinctKeyInnerJoinProbeOperator join(&supplier_nation_probe_code, &build_nation);
-      MaterializeOperator materialize({0u, 1u});
-      Operator* pipeline[] = {&scan, &join, &materialize, build_supplier.get()};
-      dbcompiler::execute_single_thread(pipeline, stream, mr);
-    }
-    // 3. build_l1_anti: scan lineitem, inner join supplier on l_suppkey == s_suppkey with the
-    //    (l_receiptdate > l_commitdate) predicate fused in, and hash l_orderkey. l_orderkey and
-    //    l_suppkey are materialized before the build.
-    {
-      TableScanOperator scan(&catalog, "lineitem", {0u, 1u, 2u, 3u}, chunk_size);
-      DistinctKeyInnerJoinProbeOperator supplier_join(&lineitem_supplier_probe_code,
-                                                      build_supplier.get());
-      MaterializeOperator l1_materialize({0u, 1u});
-      Operator* pipeline[] = {&scan, &supplier_join, &l1_materialize, &build_l1_anti};
-      dbcompiler::execute_single_thread(pipeline, stream, mr);
-    }
-    // 4. NOT EXISTS: anti-probe candidate l1 with all lineitem on
-    // (l3.l_orderkey = l1.l_orderkey, l3.l_suppkey != l1.l_suppkey, l3.l_receiptdate >
-    // l3.l_commitdate).
-    {
-      TableScanOperator scan(&catalog, "lineitem", {0u, 1u, 2u, 3u}, chunk_size);
-      Operator* pipeline[] = {&scan, &not_exists_probe};
-      dbcompiler::execute_single_thread(pipeline, stream, mr);
-    }
-    // 5a. Build the NOT EXISTS survivors into a semi join keyed on l_orderkey, carrying l_suppkey
-    //     and s_name. Materialize l_orderkey.
-    {
-      AntiJoinBuildLeftEmitOperator emit(&build_l1_anti, &not_exists_probe);
-      MaterializeOperator materialize({0u});
-      Operator* pipeline[] = {&emit, &materialize, &build_orders_semi};
-      dbcompiler::execute_single_thread(pipeline, stream, mr);
-    }
-    // 5b. Semi-join with the orders table: scan orders and probe the candidate on
-    //     (l1.l_orderkey == o_orderkey and o_orderstatus = 'F').
-    {
-      TableScanOperator scan(&catalog, "orders", {0u, 1u}, chunk_size);
-      Operator* pipeline[] = {&scan, &orders_semi_probe};
-      dbcompiler::execute_single_thread(pipeline, stream, mr);
-    }
-    // 5c. Emit the orders semi join results and rebuild on l_orderkey for the EXISTS probe.
-    {
-      SemiJoinBuildLeftEmitOperator emit(&build_orders_semi, &orders_semi_probe);
-      MaterializeOperator materialize({0u, 1u});
-      Operator* pipeline[] = {&emit, &materialize, &build_l1_semi};
-      dbcompiler::execute_single_thread(pipeline, stream, mr);
-    }
-    // 6. EXISTS: semi-probe l1_semi with all lineitem on (l_orderkey ==, l_suppkey !=).
-    {
-      TableScanOperator scan(&catalog, "lineitem", {0u, 1u}, chunk_size);
-      Operator* pipeline[] = {&scan, &exists_probe};
-      dbcompiler::execute_single_thread(pipeline, stream, mr);
-    }
-    // 7. Emit the surviving EXISTS rows and group by s_name, count(*).
-    constexpr dbcompiler::SizeType count_state_size = sizeof(int64_t);
-    GlobalGroupbyOperator global_groupby(&global_code,
-                                         count_state_size,
-                                         {0u},
-                                         {DataType{DataType::STRING}},
-                                         {DataType{DataType::INT64}});
-    {
-      SemiJoinBuildLeftEmitOperator emit(&build_l1_semi, &exists_probe);
-      MaterializeOperator materialize({0u});
-      LocalGroupbyOperator local_groupby(&local_code,
-                                         count_state_size,
-                                         {0u},
-                                         {DataType{DataType::STRING}},
-                                         {DataType{DataType::INT64}});
-      Operator* pipeline[] = {&emit, &materialize, &local_groupby, &global_groupby};
-      dbcompiler::execute_single_thread(pipeline, stream, mr);
-    }
+      // 1. build_nation: scan nation, filter n_name = 'SAUDI ARABIA', and hash
+      //    n_nationkey. Materialize n_nationkey before the build.
+      {
+        TableScanOperator scan(&catalog, "nation", {0u, 1u}, chunk_size);
+        FilterOperator filter(&nation_filter_code);
+        MaterializeOperator materialize({0u});
+        Operator* pipeline[] = {&scan, &filter, &materialize, &build_nation};
+        dbcompiler::execute_single_thread(pipeline, stream, mr);
+      }
+      // 2. build_supplier: scan supplier, inner join nation (s_nationkey == n_nationkey).
+      {
+        TableScanOperator scan(&catalog, "supplier", {0u, 1u, 2u}, chunk_size);
+        DistinctKeyInnerJoinProbeOperator join(&supplier_nation_probe_code, &build_nation);
+        MaterializeOperator materialize({0u, 1u});
+        Operator* pipeline[] = {&scan, &join, &materialize, build_supplier.get()};
+        dbcompiler::execute_single_thread(pipeline, stream, mr);
+      }
+      // 3. build_l1_anti: scan lineitem, inner join supplier on l_suppkey == s_suppkey with the
+      //    (l_receiptdate > l_commitdate) predicate fused in, and hash l_orderkey. l_orderkey and
+      //    l_suppkey are materialized before the build.
+      {
+        TableScanOperator scan(&catalog, "lineitem", {0u, 1u, 2u, 3u}, chunk_size);
+        DistinctKeyInnerJoinProbeOperator supplier_join(&lineitem_supplier_probe_code,
+                                                        build_supplier.get());
+        MaterializeOperator l1_materialize({0u, 1u});
+        Operator* pipeline[] = {&scan, &supplier_join, &l1_materialize, &build_l1_anti};
+        dbcompiler::execute_single_thread(pipeline, stream, mr);
+      }
+      // 4. NOT EXISTS: anti-probe candidate l1 with all lineitem on
+      // (l3.l_orderkey = l1.l_orderkey, l3.l_suppkey != l1.l_suppkey, l3.l_receiptdate >
+      // l3.l_commitdate).
+      {
+        TableScanOperator scan(&catalog, "lineitem", {0u, 1u, 2u, 3u}, chunk_size);
+        Operator* pipeline[] = {&scan, &not_exists_probe};
+        dbcompiler::execute_single_thread(pipeline, stream, mr);
+      }
+      // 5a. Build the NOT EXISTS survivors into a semi join keyed on l_orderkey, carrying l_suppkey
+      //     and s_name. Materialize l_orderkey.
+      {
+        AntiJoinBuildLeftEmitOperator emit(&build_l1_anti, &not_exists_probe);
+        MaterializeOperator materialize({0u});
+        Operator* pipeline[] = {&emit, &materialize, &build_orders_semi};
+        dbcompiler::execute_single_thread(pipeline, stream, mr);
+      }
+      // 5b. Semi-join with the orders table: scan orders and probe the candidate on
+      //     (l1.l_orderkey == o_orderkey and o_orderstatus = 'F').
+      {
+        TableScanOperator scan(&catalog, "orders", {0u, 1u}, chunk_size);
+        Operator* pipeline[] = {&scan, &orders_semi_probe};
+        dbcompiler::execute_single_thread(pipeline, stream, mr);
+      }
+      // 5c. Emit the orders semi join results and rebuild on l_orderkey for the EXISTS probe.
+      {
+        SemiJoinBuildLeftEmitOperator emit(&build_orders_semi, &orders_semi_probe);
+        MaterializeOperator materialize({0u, 1u});
+        Operator* pipeline[] = {&emit, &materialize, &build_l1_semi};
+        dbcompiler::execute_single_thread(pipeline, stream, mr);
+      }
+      // 6. EXISTS: semi-probe l1_semi with all lineitem on (l_orderkey ==, l_suppkey !=).
+      {
+        TableScanOperator scan(&catalog, "lineitem", {0u, 1u}, chunk_size);
+        Operator* pipeline[] = {&scan, &exists_probe};
+        dbcompiler::execute_single_thread(pipeline, stream, mr);
+      }
+      // 7. Emit the surviving EXISTS rows and group by s_name, count(*).
+      constexpr dbcompiler::SizeType count_state_size = sizeof(int64_t);
+      GlobalGroupbyOperator global_groupby(&global_code,
+                                           count_state_size,
+                                           {0u},
+                                           {DataType{DataType::STRING}},
+                                           {DataType{DataType::INT64}});
+      {
+        SemiJoinBuildLeftEmitOperator emit(&build_l1_semi, &exists_probe);
+        MaterializeOperator materialize({0u});
+        LocalGroupbyOperator local_groupby(&local_code,
+                                           count_state_size,
+                                           {0u},
+                                           {DataType{DataType::STRING}},
+                                           {DataType{DataType::INT64}});
+        Operator* pipeline[] = {&emit, &materialize, &local_groupby, &global_groupby};
+        dbcompiler::execute_single_thread(pipeline, stream, mr);
+      }
 
-    // ORDER BY numwait DESC, s_name ASC.
-    SingleEmitter<GlobalGroupbyOperator> emit_groupby(&global_groupby);
-    GlobalSortOperator global_sort(&sort_code);
-    Operator* sort_pipeline[] = {&emit_groupby, &global_sort};
-    dbcompiler::execute_single_thread(sort_pipeline, stream, mr);
+      // ORDER BY numwait DESC, s_name ASC.
+      SingleEmitter<GlobalGroupbyOperator> emit_groupby(&global_groupby);
+      GlobalSortOperator global_sort(&sort_code);
+      Operator* sort_pipeline[] = {&emit_groupby, &global_sort};
+      dbcompiler::execute_single_thread(sort_pipeline, stream, mr);
 
-    result = global_sort.release_result();
-    // build_supplier owns the bytes s_name's words reference, so move it into the holder to keep
-    // them alive for the write below.
-    build_supplier_holder = std::move(build_supplier);
-    stream.synchronize();
-  });
+      result = global_sort.release_result();
+      // build_supplier owns the bytes s_name's words reference, so move it into the holder to keep
+      // them alive for the write below.
+      build_supplier_holder = std::move(build_supplier);
+      stream.synchronize();
+    });
 
   dbcompiler::queries::write_table_to_parquet(
     std::move(result), "tpch_q21.parquet", {"s_name", "numwait"}, stream, mr, /*limit=*/100);

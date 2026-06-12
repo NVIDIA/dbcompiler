@@ -1,0 +1,207 @@
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights
+ * reserved. SPDX-License-Identifier: LicenseRef-NvidiaProprietary
+ *
+ * NVIDIA CORPORATION, its affiliates and licensors retain all intellectual
+ * property and proprietary rights in and to this material, related
+ * documentation and any modifications thereto. Any use, reproduction,
+ * disclosure or distribution of this material and related documentation
+ * without an express license agreement from NVIDIA CORPORATION or
+ * its affiliates is strictly prohibited.
+ */
+
+#include "../join_common/join_config.hpp"
+#include "../join_common/routing_shim.hpp"
+#include "helper.hpp"
+
+#include <dbcompiler/error.hpp>
+#include <dbcompiler/operator/inner_join.hpp>
+#include <dbcompiler/table/column.hpp>
+#include <dbcompiler/table/pos_list.hpp>
+#include <dbcompiler/utilities/helper.hpp>
+
+#include <rmm/device_uvector.hpp>
+
+#include <cuda.h>
+
+#include <algorithm>
+#include <memory>
+#include <utility>
+#include <vector>
+
+namespace dbcompiler {
+
+namespace {
+
+// Probe sources for the generic inner join: the logical left hasher routed into `row_hash_probe`,
+std::vector<NvrtcSource> generic_inner_probe_sources(NvrtcSource left_hasher, NvrtcSource predicate)
+{
+  std::vector<NvrtcSource> sources;
+  sources.reserve(3);
+  sources.push_back(std::move(left_hasher));
+  sources.push_back(std::move(predicate));
+  sources.push_back(join_common::make_hash_routing_shim("row_hash_probe", "row_hash_left"));
+  return sources;
+}
+
+}  // namespace
+
+GenericInnerJoinProbeCodeContainer::GenericInnerJoinProbeCodeContainer(NvrtcSource left_hasher,
+                                                                       NvrtcSource predicate)
+  : ltoir_module_{
+      generic_inner_probe_sources(std::move(left_hasher), std::move(predicate)),
+      {},
+      {KernelObject{GENERIC_INNER_JOIN_PROBE_LTOIR_PATH, "generic_inner_join_probe_kernel"}}},
+    count_kernel_{ltoir_module_.get_function("generic_inner_join_count_kernel")},
+    emit_kernel_{ltoir_module_.get_function("generic_inner_join_emit_kernel")}
+{
+}
+
+JitTimings const& GenericInnerJoinProbeCodeContainer::jit_timings() const
+{ return ltoir_module_.jit_timings(); }
+
+CUfunction GenericInnerJoinProbeCodeContainer::count_kernel() const { return count_kernel_; }
+
+CUfunction GenericInnerJoinProbeCodeContainer::emit_kernel() const { return emit_kernel_; }
+
+GenericInnerJoinProbeOperator::GenericInnerJoinProbeOperator(
+  GenericInnerJoinProbeCodeContainer const* code, JoinBuildConcatenateOperator const* build)
+  : code_{code}, build_{build}
+{
+  DBCOMPILER_EXPECTS(code_ != nullptr, "GenericInnerJoinProbeOperator: code must not be null");
+  DBCOMPILER_EXPECTS(build_ != nullptr, "GenericInnerJoinProbeOperator: build must not be null");
+}
+
+OperatorState GenericInnerJoinProbeOperator::execute(std::unique_ptr<Table> input,
+                                                     std::unique_ptr<Table>& output,
+                                                     rmm::cuda_stream_view stream,
+                                                     rmm::device_async_resource_ref mr)
+{
+  DBCOMPILER_EXPECTS(input != nullptr,
+                     "GenericInnerJoinProbeOperator::execute: input must not be null");
+
+  SizeType const num_rows      = input->num_rows();
+  auto const probe_column_ptrs = input->column_device_ptrs(stream, mr);
+
+  // The output count is unbounded, so the index arrays are sized exactly after the counting pass
+  // rather than presized to the probe row count.
+  auto probe_indices     = std::make_shared<rmm::device_uvector<SizeType>>(0, stream, mr);
+  auto build_indices     = std::make_shared<rmm::device_uvector<SizeType>>(0, stream, mr);
+  SizeType total_matches = 0;
+
+  if (num_rows > 0) {
+    SizeType const grid_size =
+      std::min(divide_round_up(num_rows, join_internal::block_size), join_internal::max_grid_size);
+
+    // The offsets array carries one trailing entry beyond the per-block offsets so the scan can
+    // deposit the grand total there.
+    rmm::device_uvector<SizeType> block_match_counts(grid_size, stream, mr);
+    rmm::device_uvector<SizeType> block_output_offsets(grid_size + 1, stream, mr);
+
+    void const* const* probe_ptr      = probe_column_ptrs->data();
+    SizeType num_rows_arg             = num_rows;
+    hash_map::Slot const* slots_ptr   = build_->slots();
+    SizeType capacity_arg             = build_->capacity();
+    void const* const* build_cols_ptr = build_->build_columns();
+    SizeType* block_counts_ptr        = block_match_counts.data();
+    uint32_t const* bloom_ptr         = build_->bloom_filter();
+    SizeType bloom_num_words_arg      = build_->bloom_num_words();
+
+    // Pass 1: count matches per block.
+    void* count_args[] = {&probe_ptr,
+                          &num_rows_arg,
+                          &slots_ptr,
+                          &capacity_arg,
+                          &build_cols_ptr,
+                          &block_counts_ptr,
+                          &bloom_ptr,
+                          &bloom_num_words_arg};
+    DBCOMPILER_CU_TRY(cuLaunchKernel(code_->count_kernel(),
+                                     grid_size,
+                                     1,
+                                     1,
+                                     join_internal::block_size,
+                                     1,
+                                     1,
+                                     0,
+                                     stream.value(),
+                                     count_args,
+                                     nullptr));
+
+    // Turn the per-block counts into exclusive per-block output offsets, with the grand total in
+    // the trailing entry.
+    inner_join::launch_block_offsets_scan(
+      block_counts_ptr, grid_size, block_output_offsets.data(), stream, mr);
+
+    // Read the total back from the trailing offsets entry and size the two output index arrays to
+    // exactly the match count.
+    total_matches = block_output_offsets.back_element(stream);
+    probe_indices->resize(total_matches, stream);
+    build_indices->resize(total_matches, stream);
+
+    if (total_matches > 0) {
+      // Pass 2: re-walk the same rows with the same grid and emit each pair into its block's
+      // region.
+      SizeType* block_offsets_ptr = block_output_offsets.data();
+      SizeType* probe_indices_ptr = probe_indices->data();
+      SizeType* build_indices_ptr = build_indices->data();
+      void* emit_args[]           = {&probe_ptr,
+                                     &num_rows_arg,
+                                     &slots_ptr,
+                                     &capacity_arg,
+                                     &build_cols_ptr,
+                                     &block_offsets_ptr,
+                                     &probe_indices_ptr,
+                                     &build_indices_ptr,
+                                     &bloom_ptr,
+                                     &bloom_num_words_arg};
+      DBCOMPILER_CU_TRY(cuLaunchKernel(code_->emit_kernel(),
+                                       grid_size,
+                                       1,
+                                       1,
+                                       join_internal::block_size,
+                                       1,
+                                       1,
+                                       0,
+                                       stream.value(),
+                                       emit_args,
+                                       nullptr));
+    }
+  }
+
+  // Assemble output in logical left-then-right order: the probe (left) columns over the input chunk
+  // through out_probe_indices, followed by the build (right) output columns over a non-owning view
+  // of the concatenated build through out_build_indices.
+  auto left_table = compose_table_pos_list(std::move(input), probe_indices, stream, mr);
+
+  std::vector<std::unique_ptr<Column>> output_columns;
+  output_columns.reserve(left_table->num_columns() + build_->build_output_column_indices().size());
+  for (auto& column : left_table->release()) {
+    output_columns.push_back(std::move(column));
+  }
+
+  // Append the build (right) output columns named by `build_output_column_indices`.
+  std::vector<SizeType> const& build_output_indices = build_->build_output_column_indices();
+  if (!build_output_indices.empty()) {
+    Table const* concatenated_build = build_->concatenated_build();
+    if (concatenated_build->num_columns() == 0) {
+      // The build stream was empty: no chunk ever arrived, so the concatenated build carries no
+      // schema and projecting the absent build columns via view() would throw, so emit the
+      // build-side output columns empty, typed from the build operator's declared output types.
+      for (DataType const type : build_->build_output_column_types()) {
+        output_columns.push_back(std::make_unique<Column>(type, /*num_rows=*/0, Buffer{}));
+      }
+    } else {
+      auto build_view  = concatenated_build->view(build_output_indices);
+      auto right_table = compose_table_pos_list(std::move(build_view), build_indices, stream, mr);
+      for (auto& column : right_table->release()) {
+        output_columns.push_back(std::move(column));
+      }
+    }
+  }
+
+  output = std::make_unique<Table>(total_matches, std::move(output_columns));
+  return OperatorState::finished;
+}
+
+}  // namespace dbcompiler

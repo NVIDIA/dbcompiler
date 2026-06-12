@@ -88,6 +88,10 @@ add_executable(distinct_key_inner_join_test distinct_key_inner_join_test.cpp)
 target_link_libraries(distinct_key_inner_join_test PRIVATE dbcompiler GTest::gtest_main)
 gtest_discover_tests(distinct_key_inner_join_test)
 
+add_executable(generic_inner_join_test generic_inner_join_test.cpp)
+target_link_libraries(generic_inner_join_test PRIVATE dbcompiler GTest::gtest_main)
+gtest_discover_tests(generic_inner_join_test)
+
 add_executable(semi_join_build_left_test semi_join_build_left_test.cpp)
 target_link_libraries(semi_join_build_left_test PRIVATE dbcompiler GTest::gtest_main)
 gtest_discover_tests(semi_join_build_left_test)
@@ -115,6 +119,10 @@ gtest_discover_tests(concatenate_test WORKING_DIRECTORY ${CMAKE_RUNTIME_OUTPUT_D
 add_executable(table_view_test table_view_test.cpp)
 target_link_libraries(table_view_test PRIVATE dbcompiler GTest::gtest_main)
 gtest_discover_tests(table_view_test)
+
+add_executable(project_test project_test.cpp)
+target_link_libraries(project_test PRIVATE dbcompiler GTest::gtest_main)
+gtest_discover_tests(project_test)
 
 add_executable(table_scan_test table_scan_test.cpp)
 target_link_libraries(table_scan_test PRIVATE dbcompiler GTest::gtest_main)

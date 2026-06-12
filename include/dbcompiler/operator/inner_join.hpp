@@ -90,4 +90,70 @@ class DistinctKeyInnerJoinProbeOperator : public Operator {
   JoinBuildConcatenateOperator const* build_;
 };
 
+/**
+ * @brief Compiled fragments for the generic inner join probe.
+ *
+ * The build is the logical right and the probe is the logical left, so the caller's `row_hash_left`
+ * is routed into `row_hash_probe`.
+ */
+class GenericInnerJoinProbeCodeContainer {
+ public:
+  /**
+   * @brief Compiles the probe fragments and links them with the generic-inner probe kernels.
+   *
+   * @param[in] left_hasher Source defining `row_hash_left` (the probe side).
+   * @param[in] predicate   Source defining `row_predicate(left, right)`.
+   */
+  GenericInnerJoinProbeCodeContainer(NvrtcSource left_hasher, NvrtcSource predicate);
+
+  [[nodiscard]] JitTimings const& jit_timings() const;
+  [[nodiscard]] CUfunction count_kernel() const;
+  [[nodiscard]] CUfunction emit_kernel() const;
+
+  GenericInnerJoinProbeCodeContainer(GenericInnerJoinProbeCodeContainer const&)            = delete;
+  GenericInnerJoinProbeCodeContainer& operator=(GenericInnerJoinProbeCodeContainer const&) = delete;
+
+ private:
+  LTOIRModule ltoir_module_;
+  CUfunction count_kernel_;
+  CUfunction emit_kernel_;
+};
+
+/**
+ * @brief A streaming operator for generic inner join probing.
+ *
+ * Probes one left chunk per execute() against a finalized concatenate-mode build and emits output
+ * columns in logical probe-then-build order, all late-materialized. Because the output is
+ * unbounded, execute() runs two passes over the chunk: a counting pass sizes the output exactly,
+ * then an emit pass fills it. Output row order is unspecified.
+ *
+ * Before the first execute(), the referenced build must be finalized and must outlive this operator
+ * and any output it backs.
+ */
+class GenericInnerJoinProbeOperator : public Operator {
+ public:
+  /**
+   * @brief Constructs the generic inner join probe.
+   *
+   * @param[in] code  Compiled probe fragments and kernels; must outlive this object.
+   * @param[in] build Finalized concatenate build operator over the right table; must outlive this
+   *                  object and any output it backs.
+   */
+  GenericInnerJoinProbeOperator(GenericInnerJoinProbeCodeContainer const* code,
+                                JoinBuildConcatenateOperator const* build);
+
+  /**
+   * @brief Probes one left chunk and emits a table pairing each probe row with every matched build
+   * row.
+   */
+  OperatorState execute(std::unique_ptr<Table> input,
+                        std::unique_ptr<Table>& output,
+                        rmm::cuda_stream_view stream,
+                        rmm::device_async_resource_ref mr) override;
+
+ private:
+  GenericInnerJoinProbeCodeContainer const* code_;
+  JoinBuildConcatenateOperator const* build_;
+};
+
 }  // namespace dbcompiler

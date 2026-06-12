@@ -14,6 +14,7 @@
 #include <dbcompiler/operator/base.hpp>
 #include <dbcompiler/runtime/execute.hpp>
 #include <dbcompiler/table/table.hpp>
+#include <dbcompiler/utilities/nvtx.hpp>
 
 #include <cstddef>
 #include <memory>
@@ -25,6 +26,8 @@ void execute_single_thread(std::span<Operator* const> pipeline,
                            rmm::cuda_stream_view stream,
                            rmm::device_async_resource_ref mr)
 {
+  DBCOMPILER_FUNC_RANGE();
+
   DBCOMPILER_EXPECTS(
     pipeline.size() >= 2,
     "execute_single_thread: pipeline must have at least 2 operators (source + sink)");

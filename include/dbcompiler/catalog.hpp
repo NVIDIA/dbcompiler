@@ -28,6 +28,7 @@ namespace dbcompiler {
 struct CatalogColumnSchema {
   std::string name;
   DataType type;
+  bool is_dict_encoded;
 };
 
 /**

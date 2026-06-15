@@ -312,6 +312,7 @@ int main(int argc, char** argv)
      "l_tax",
      "l_shipdate"},
     {dbcompiler::queries::tpch_table_path(cmd_arguments->dataset_path, "lineitem.parquet")},
+    {true, true, false, false, false, false, false},
     /*soft_row_limit=*/chunk_size,
     /*identifier_type=*/DataType::INT32,
     stream,

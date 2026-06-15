@@ -139,6 +139,7 @@ void register_and_load_tpch(Catalog* catalog,
                             std::string const& table_name,
                             std::vector<std::string> const& column_names,
                             std::vector<std::string> const& parquet_paths,
+                            std::vector<bool> const& is_dict_encoded,
                             std::size_t soft_row_limit,
                             DataType::TypeId identifier_type,
                             rmm::cuda_stream_view stream,
@@ -153,11 +154,12 @@ void register_and_load_tpch(Catalog* catalog,
 
   std::vector<CatalogColumnSchema> catalog_schema;
   catalog_schema.reserve(column_names.size());
-  for (auto const& col_name : column_names) {
+  for (size_t i = 0; i < column_names.size(); ++i) {
+    auto const& col_name = column_names[i];
     auto const it = table_schema.find(col_name);
     DBCOMPILER_EXPECTS(it != table_schema.end(),
                        "register_and_load_tpch: column name is not part of the TPC-H table");
-    catalog_schema.push_back({col_name, it->second});
+    catalog_schema.push_back({col_name, it->second, is_dict_encoded[i]});
   }
 
   catalog->register_table(table_name, std::move(catalog_schema));

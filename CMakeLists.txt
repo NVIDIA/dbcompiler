@@ -99,6 +99,8 @@ add_library(dbcompiler
   src/table/buffer.cpp
   src/table/column.cpp
   src/table/cudf_conversion.cpp
+  src/table/encode.cpp
+  src/table/build_dict.cu
   src/table/pos_list.cu
   src/table/string_conversion.cu
   src/table/table.cpp

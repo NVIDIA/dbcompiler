@@ -157,6 +157,7 @@ int main(int argc, char** argv)
     "lineitem",
     {"l_quantity", "l_extendedprice", "l_discount", "l_shipdate"},
     {dbcompiler::queries::tpch_table_path(cmd_arguments->dataset_path, "lineitem.parquet")},
+    {false, false, false, false},
     /*soft_row_limit=*/100'000'000,
     /*identifier_type=*/DataType::INT32,
     stream,

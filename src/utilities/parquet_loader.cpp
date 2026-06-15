@@ -13,6 +13,7 @@
 #include <dbcompiler/error.hpp>
 #include <dbcompiler/table/column.hpp>
 #include <dbcompiler/table/cudf_conversion.hpp>
+#include <dbcompiler/table/encode.hpp>
 #include <dbcompiler/table/table.hpp>
 #include <dbcompiler/utilities/parquet_loader.hpp>
 
@@ -241,6 +242,7 @@ void load_parquet_to_catalog(Catalog& catalog,
     cudf_table      = cast_and_strip_columns(std::move(cudf_table), schema, stream, mr);
     auto partition  = from_cudf(std::move(cudf_table), stream, mr);
     partition       = bump_nullability_to_match_catalog(std::move(partition), schema);
+    partition       = apply_encoding(schema, std::move(partition), stream, mr);
     catalog.append_partition(table_name, std::move(partition));
   }
 }

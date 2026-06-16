@@ -168,7 +168,7 @@ TEST_F(TableViewTest, RejectsOutOfRangeProjection)
   EXPECT_THROW((void)table.view({1u}), dbcompiler::LogicError);
 }
 
-TEST_F(TableViewTest, RejectsPosListColumn)
+TEST_F(TableViewTest, RowSliceWithPositionListBorrowsSlicedPositionList)
 {
   std::vector<int32_t> data(5);
   std::iota(data.begin(), data.end(), 0);
@@ -176,11 +176,21 @@ TEST_F(TableViewTest, RejectsPosListColumn)
   columns.push_back(make_int32_column(data, stream()));
   Table table(5u, std::move(columns));
 
-  // Attach a position list to the column so the projected-view path must reject it.
   std::vector<SizeType> pos_list_host{0u, 2u, 4u};
-  table.column(0)->reindex(make_pos_list(pos_list_host, stream(), mr()));
+  auto pos_list = make_pos_list(pos_list_host, stream(), mr());
+  table.column(0)->reindex(pos_list);
 
-  EXPECT_THROW((void)table.view(0u, 3u, {0u}), dbcompiler::NotImplementedError);
+  auto view = table.view(1u, 3u, {0u});
+
+  ASSERT_EQ(view->num_rows(), 2u);
+  ASSERT_EQ(view->num_columns(), 1);
+  ASSERT_NE(view->column(0)->pos_list(), nullptr);
+  EXPECT_EQ(view->column(0)->data(), table.column(0)->data());
+  EXPECT_EQ(view->column(0)->pos_list()->data(), pos_list->data() + 1);
+  EXPECT_FALSE(view->column(0)->pos_list()->owns());
+
+  view->column(0)->materialize(stream(), mr());
+  EXPECT_EQ(read_int32_column(view->column(0), 2u, stream()), (std::vector<int32_t>{2, 4}));
 }
 
 }  // namespace

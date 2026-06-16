@@ -10,11 +10,11 @@
  * its affiliates is strictly prohibited.
  */
 
+#include <dbcompiler/compression/dictionary.hpp>
 #include <dbcompiler/error.hpp>
 #include <dbcompiler/nvrtc/row_comparator.cuh>
 #include <dbcompiler/nvrtc/row_hasher.cuh>
 #include <dbcompiler/table/column.hpp>
-#include <dbcompiler/table/encode.hpp>
 #include <dbcompiler/table/pos_list.hpp>
 #include <dbcompiler/table/table.hpp>
 #include <dbcompiler/types.hpp>
@@ -34,7 +34,6 @@
 
 namespace dbcompiler {
 
-// Follow the design in compressed-processing/include/compproc/dictionary.cuh
 // We maintain a hash table (of size cardinality_upper_bound * (1/load_factor)), and a counter,
 // in additional state.
 //
@@ -44,16 +43,7 @@ namespace dbcompiler {
 // Else, we CAS the slot to reserved_sentinel value, and then fetchAndAdd() the counter to get
 // the next dictionary index. We then proceed to write our key into the fixed/varlen buffers as
 // appropriate. Finally, we write the index, however we obtained it, into the pos list buffer.
-//
-// Since dict encoding is usually used for low-cardinality columns, we should assume that the
-// actual hash table update is rare, and mostly we just need to lookup / write the pos list.
-// If table build-time probing is done pre-thread, its loads are bound to be uncoalesced I think
-// (this could maybe be optimized, depending on the expected probe length, but not worth it
-// maybe...)
-//
-// This function is called at table load, so there shouldn't be an incoming position list
-// (for now)?
-//
+
 struct build_dict_args_t {
   unsigned n_rows;
   const void* __restrict data;
@@ -189,8 +179,8 @@ void build_dict(Column* col, rmm::cuda_stream_view stream, rmm::device_async_res
 
   auto new_dict_data =
     std::make_unique<rmm::device_buffer>(cardinality_upper_bound * el_size, stream, mr);
-  auto new_varlen   = std::make_unique<rmm::device_buffer>(chars_upper_bound, stream, mr);
-  auto new_pos_list = std::make_shared<rmm::device_uvector<uint32_t>>(col->num_rows(), stream, mr);
+  auto new_varlen = std::make_unique<rmm::device_buffer>(chars_upper_bound, stream, mr);
+  rmm::device_uvector<uint32_t> new_pos_list(col->num_rows(), stream, mr);
 
   build_dict_args_t args = {
     col->num_rows(),
@@ -202,7 +192,7 @@ void build_dict(Column* col, rmm::cuda_stream_view stream, rmm::device_async_res
     dict_varlen_ctr.data(),
     new_dict_data->data(),
     static_cast<char*>(new_varlen->data()),
-    new_pos_list->data(),
+    new_pos_list.data(),
     cardinality_upper_bound,
     chars_upper_bound,
   };
@@ -230,11 +220,11 @@ void build_dict(Column* col, rmm::cuda_stream_view stream, rmm::device_async_res
 
   ColumnContents contents = col->release();
   *col                    = Column(contents.type,
-                contents.num_rows,
-                Buffer{std::move(new_dict_data)},
-                Buffer{},
-                Buffer{std::move(new_varlen)},
-                new_pos_list);
+                                   contents.num_rows,
+                                   Buffer{std::move(new_dict_data)},
+                                   Buffer{},
+                                   Buffer{std::move(new_varlen)},
+                                   PositionList::from_device_uvector(std::move(new_pos_list)));
 }
 
 }  // namespace dbcompiler

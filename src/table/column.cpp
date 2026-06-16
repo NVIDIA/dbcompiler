@@ -28,7 +28,7 @@ void check_buffer_invariants(DataType type,
                              Buffer const& data,
                              Buffer const& varlen,
                              Buffer const& validity,
-                             std::shared_ptr<rmm::device_uvector<SizeType>> const& pos_list)
+                             std::shared_ptr<PositionList> const& pos_list)
 {
   DBCOMPILER_EXPECTS(num_rows == 0 || !data.empty(),
                      "Column data buffer must not be empty when num_rows is positive");
@@ -90,7 +90,7 @@ Column::Column(DataType type,
                Buffer data,
                Buffer validity,
                Buffer varlen,
-               std::shared_ptr<rmm::device_uvector<SizeType>> pos_list)
+               std::shared_ptr<PositionList> pos_list)
   : type_(type),
     num_rows_(num_rows),
     data_(std::move(data)),
@@ -141,7 +141,7 @@ void* Column::mutable_data()
   return data_.mutable_data();
 }
 
-void Column::reindex(std::shared_ptr<rmm::device_uvector<SizeType>> pos_list)
+void Column::reindex(std::shared_ptr<PositionList> pos_list)
 {
   DBCOMPILER_EXPECTS(pos_list != nullptr, "reindex: pos_list must not be null");
   DBCOMPILER_EXPECTS(

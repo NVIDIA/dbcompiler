@@ -86,7 +86,7 @@ OperatorState SemiJoinBuildRightProbeOperator::execute(std::unique_ptr<Table> in
   auto const probe_column_ptrs = input->column_device_ptrs(stream, mr);
 
   // Worst case every probe row matches, so size the output to num_rows.
-  auto output_indices = std::make_shared<rmm::device_uvector<SizeType>>(num_rows, stream, mr);
+  rmm::device_uvector<SizeType> output_indices(num_rows, stream, mr);
   rmm::device_scalar<SizeType> output_count(0, stream, mr);
 
   if (num_rows > 0) {
@@ -98,7 +98,7 @@ OperatorState SemiJoinBuildRightProbeOperator::execute(std::unique_ptr<Table> in
     hash_map::Slot const* slots_ptr            = build_->slots();
     SizeType capacity_arg                      = build_->capacity();
     void const* const* const* build_chunks_ptr = build_->chunk_columns_array();
-    SizeType* out_indices_ptr                  = output_indices->data();
+    SizeType* out_indices_ptr                  = output_indices.data();
     SizeType* out_count_ptr                    = output_count.data();
     uint32_t const* bloom_ptr                  = build_->bloom_filter();
     SizeType bloom_num_words_arg               = build_->bloom_num_words();
@@ -127,8 +127,9 @@ OperatorState SemiJoinBuildRightProbeOperator::execute(std::unique_ptr<Table> in
   // Read back the match count (synchronizes), shrink the index buffer, and late-materialize the
   // matched probe rows as a position list over the input chunk's columns.
   SizeType const matched = output_count.value(stream);
-  output_indices->resize(matched, stream);
-  output = compose_table_pos_list(std::move(input), output_indices, stream, mr);
+  output_indices.resize(matched, stream);
+  output = compose_table_pos_list(
+    std::move(input), PositionList::from_device_uvector(std::move(output_indices)), stream, mr);
   return OperatorState::finished;
 }
 
@@ -283,20 +284,21 @@ OperatorState SemiJoinBuildLeftEmitOperator::execute(std::unique_ptr<Table> inpu
 
   // Compact this chunk's mask slice into local matched row indices, then late-materialize them as a
   // position list over a non-owning view of the build chunk (which the build operator still owns).
-  auto local_indices = std::make_shared<rmm::device_uvector<SizeType>>(chunk_rows, stream, mr);
+  rmm::device_uvector<SizeType> local_indices(chunk_rows, stream, mr);
   rmm::device_scalar<SizeType> match_count(0, stream, mr);
   join_common::launch_compact_mask(probe_->chunk_mask(chunk_idx),
                                    chunk_rows,
-                                   local_indices->data(),
+                                   local_indices.data(),
                                    match_count.data(),
                                    join_common::MaskPolarity::match,
                                    stream);
 
   SizeType const matched = match_count.value(stream);
-  local_indices->resize(matched, stream);
+  local_indices.resize(matched, stream);
 
   auto build_view = build_chunk->view(build_->build_output_column_indices());
-  output          = compose_table_pos_list(std::move(build_view), local_indices, stream, mr);
+  output          = compose_table_pos_list(
+    std::move(build_view), PositionList::from_device_uvector(std::move(local_indices)), stream, mr);
 
   return chunk_idx + 1 < num_chunks ? OperatorState::has_more_output : OperatorState::finished;
 }

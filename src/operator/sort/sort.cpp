@@ -90,7 +90,7 @@ OperatorState SortOperator::execute(std::unique_ptr<Table> input,
 {
   SizeType const num_rows       = input->num_rows();
   auto const device_column_ptrs = input->column_device_ptrs(stream, mr);
-  auto output_indices = std::make_shared<rmm::device_uvector<SizeType>>(num_rows, stream, mr);
+  rmm::device_uvector<SizeType> output_indices(num_rows, stream, mr);
 
   if (num_rows > 0) {
     // Bitonic sort requires power-of-two length and at least one full tile. We pad the index
@@ -170,14 +170,15 @@ OperatorState SortOperator::execute(std::unique_ptr<Table> input,
       (n_phases(pad_n_rows) % 2 == 1) ? buf_out.data() : buf_in.data();
 
     // The padded indices past num_rows are not needed downstream
-    DBCOMPILER_CUDA_TRY(cudaMemcpyAsync(output_indices->data(),
+    DBCOMPILER_CUDA_TRY(cudaMemcpyAsync(output_indices.data(),
                                         result_buffer,
                                         num_rows * sizeof(SizeType),
                                         cudaMemcpyDeviceToDevice,
                                         stream.value()));
   }
 
-  output = compose_table_pos_list(std::move(input), output_indices, stream, mr);
+  output = compose_table_pos_list(
+    std::move(input), PositionList::from_device_uvector(std::move(output_indices)), stream, mr);
   return OperatorState::finished;
 }
 

@@ -12,6 +12,7 @@
 
 #pragma once
 
+#include <dbcompiler/table/buffer.hpp>
 #include <dbcompiler/types.hpp>
 
 #include <rmm/cuda_stream_view.hpp>
@@ -26,6 +27,70 @@ namespace dbcompiler {
 class Table;
 
 /**
+ * @brief Class representing a position list.
+ *
+ * The indices are held in a `Buffer`, so they may be owning or non-owning. The element type is
+ * always `SizeType`.
+ *
+ * Position lists are shared across columns through `std::shared_ptr<PositionList>`. The inner
+ * `Buffer` decides ownership of the bytes. For a non-owning position list the caller must ensure
+ * the pointed-to memory outlives every column that references it.
+ */
+class PositionList {
+ public:
+  /**
+   * @brief Creates a position list from an owning device vector, taking over its storage.
+   *
+   * @param[in] indices Index vector to consume.
+   *
+   * @return A shared owning position list over `indices`' storage.
+   */
+  [[nodiscard]] static std::shared_ptr<PositionList> from_device_uvector(
+    rmm::device_uvector<SizeType> indices);
+
+  /**
+   * @brief Creates a non-owning position list over externally owned indices.
+   *
+   * The caller must ensure the pointed-to memory outlives every column that references the
+   * returned position list.
+   *
+   * @param[in] data  Device pointer to the indices.
+   * @param[in] count Number of indices.
+   *
+   * @return A shared non-owning position list.
+   */
+  [[nodiscard]] static std::shared_ptr<PositionList> borrow(SizeType const* data, SizeType count);
+
+  /**
+   * @brief Returns a device pointer to the indices.
+   */
+  [[nodiscard]] SizeType const* data() const { return static_cast<SizeType const*>(data_.data()); }
+
+  /**
+   * @brief Returns the number of indices.
+   */
+  [[nodiscard]] SizeType size() const { return count_; }
+
+  /**
+   * @brief Returns whether this position list owns its index bytes.
+   */
+  [[nodiscard]] bool owns() const { return data_.owns(); }
+
+ private:
+  /**
+   * @brief Construct from index bytes and their element count.
+   *
+   * @param[in] data  Index bytes (owning or non-owning). Its size must be at least
+   *                  `count * sizeof(SizeType)`.
+   * @param[in] count Number of indices.
+   */
+  PositionList(Buffer data, SizeType count);
+
+  Buffer data_;
+  SizeType count_ = 0;
+};
+
+/**
  * @brief Composes a position list by gathering through an existing position list.
  *
  * Produces a new position list where `output[i] = existing[map[i]]`.
@@ -37,9 +102,9 @@ class Table;
  *
  * @return Composed position list
  */
-std::shared_ptr<rmm::device_uvector<SizeType>> compose_pos_list(
-  rmm::device_uvector<SizeType> const* existing,
-  rmm::device_uvector<SizeType> const* map,
+std::shared_ptr<PositionList> compose_pos_list(
+  PositionList const* existing,
+  PositionList const* map,
   rmm::cuda_stream_view stream,
   rmm::device_async_resource_ref mr = rmm::mr::get_current_device_resource_ref());
 
@@ -63,7 +128,7 @@ std::shared_ptr<rmm::device_uvector<SizeType>> compose_pos_list(
  */
 std::unique_ptr<Table> compose_table_pos_list(
   std::unique_ptr<Table> input,
-  std::shared_ptr<rmm::device_uvector<SizeType>> const& new_indices,
+  std::shared_ptr<PositionList> const& new_indices,
   rmm::cuda_stream_view stream,
   rmm::device_async_resource_ref mr = rmm::mr::get_current_device_resource_ref());
 

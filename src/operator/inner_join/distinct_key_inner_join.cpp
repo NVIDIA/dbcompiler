@@ -84,8 +84,8 @@ OperatorState DistinctKeyInnerJoinProbeOperator::execute(std::unique_ptr<Table> 
   auto const probe_column_ptrs = input->column_device_ptrs(stream, mr);
 
   // Worst case every probe row matches its one build row, so size both index arrays to num_rows.
-  auto probe_indices = std::make_shared<rmm::device_uvector<SizeType>>(num_rows, stream, mr);
-  auto build_indices = std::make_shared<rmm::device_uvector<SizeType>>(num_rows, stream, mr);
+  rmm::device_uvector<SizeType> probe_indices(num_rows, stream, mr);
+  rmm::device_uvector<SizeType> build_indices(num_rows, stream, mr);
   rmm::device_scalar<SizeType> output_count(0, stream, mr);
 
   if (num_rows > 0) {
@@ -97,8 +97,8 @@ OperatorState DistinctKeyInnerJoinProbeOperator::execute(std::unique_ptr<Table> 
     hash_map::Slot const* slots_ptr   = build_->slots();
     SizeType capacity_arg             = build_->capacity();
     void const* const* build_cols_ptr = build_->build_columns();
-    SizeType* probe_indices_ptr       = probe_indices->data();
-    SizeType* build_indices_ptr       = build_indices->data();
+    SizeType* probe_indices_ptr       = probe_indices.data();
+    SizeType* build_indices_ptr       = build_indices.data();
     SizeType* out_count_ptr           = output_count.data();
     uint32_t const* bloom_ptr         = build_->bloom_filter();
     SizeType bloom_num_words_arg      = build_->bloom_num_words();
@@ -126,13 +126,14 @@ OperatorState DistinctKeyInnerJoinProbeOperator::execute(std::unique_ptr<Table> 
   }
 
   SizeType const matched = output_count.value(stream);
-  probe_indices->resize(matched, stream);
-  build_indices->resize(matched, stream);
+  probe_indices.resize(matched, stream);
+  build_indices.resize(matched, stream);
 
   // Assemble output in logical left-then-right order: the probe (left) columns over the input
   // chunk, followed by the build (right) output columns over a non-owning view of the concatenated
   // build table (which the build operator continues to own).
-  auto left_table = compose_table_pos_list(std::move(input), probe_indices, stream, mr);
+  auto left_table = compose_table_pos_list(
+    std::move(input), PositionList::from_device_uvector(std::move(probe_indices)), stream, mr);
 
   std::vector<std::unique_ptr<Column>> output_columns;
   output_columns.reserve(left_table->num_columns() + build_->build_output_column_indices().size());
@@ -152,8 +153,12 @@ OperatorState DistinctKeyInnerJoinProbeOperator::execute(std::unique_ptr<Table> 
         output_columns.push_back(std::make_unique<Column>(type, /*num_rows=*/0, Buffer{}));
       }
     } else {
-      auto build_view  = concatenated_build->view(build_output_indices);
-      auto right_table = compose_table_pos_list(std::move(build_view), build_indices, stream, mr);
+      auto build_view = concatenated_build->view(build_output_indices);
+      auto right_table =
+        compose_table_pos_list(std::move(build_view),
+                               PositionList::from_device_uvector(std::move(build_indices)),
+                               stream,
+                               mr);
       for (auto& column : right_table->release()) {
         output_columns.push_back(std::move(column));
       }

@@ -13,6 +13,7 @@
 #pragma once
 
 #include <dbcompiler/table/buffer.hpp>
+#include <dbcompiler/table/pos_list.hpp>
 #include <dbcompiler/types.hpp>
 
 #include <rmm/cuda_stream_view.hpp>
@@ -31,12 +32,12 @@ namespace dbcompiler {
  * preserves whatever state was held when the column was constructed.
  */
 struct ColumnContents {
-  DataType type;                                            ///< Element data type.
-  SizeType num_rows;                                        ///< Number of rows.
-  Buffer data;                                              ///< Fixed-width data.
-  Buffer varlen;                                            ///< Variable-width data (strings).
-  std::shared_ptr<rmm::device_uvector<SizeType>> pos_list;  ///< Position list into `data`.
-  Buffer validity;                                          ///< Validity mask (1 byte per row).
+  DataType type;                           ///< Element data type.
+  SizeType num_rows;                       ///< Number of rows.
+  Buffer data;                             ///< Fixed-width data.
+  Buffer varlen;                           ///< Variable-width data (strings).
+  std::shared_ptr<PositionList> pos_list;  ///< Position list into `data`.
+  Buffer validity;                         ///< Validity mask (1 byte per row).
 };
 
 /**
@@ -67,9 +68,9 @@ class Column {
   Column(DataType type,
          SizeType num_rows,
          Buffer data,
-         Buffer validity                                         = {},
-         Buffer varlen                                           = {},
-         std::shared_ptr<rmm::device_uvector<SizeType>> pos_list = nullptr);
+         Buffer validity                        = {},
+         Buffer varlen                          = {},
+         std::shared_ptr<PositionList> pos_list = nullptr);
 
   /**
    * @brief Construct a column from its constituent parts.
@@ -166,8 +167,7 @@ class Column {
    *
    * @return Shared pointer to the position list, or nullptr if rows index `data` directly.
    */
-  [[nodiscard]] std::shared_ptr<rmm::device_uvector<SizeType>> const& pos_list() const
-  { return pos_list_; }
+  [[nodiscard]] std::shared_ptr<PositionList> const& pos_list() const { return pos_list_; }
 
   /**
    * @brief Returns a raw device pointer to the validity mask.
@@ -215,7 +215,7 @@ class Column {
    *
    * @param[in] pos_list New position list used to infer the new row count.
    */
-  void reindex(std::shared_ptr<rmm::device_uvector<SizeType>> pos_list);
+  void reindex(std::shared_ptr<PositionList> pos_list);
 
   /**
    * @brief Resolves the position list in place, turning a late-materialized column into a plain
@@ -250,7 +250,7 @@ class Column {
   Buffer data_;
   Buffer varlen_;
   Buffer validity_;
-  std::shared_ptr<rmm::device_uvector<SizeType>> pos_list_;
+  std::shared_ptr<PositionList> pos_list_;
 };
 
 }  // namespace dbcompiler

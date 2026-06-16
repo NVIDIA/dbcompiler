@@ -57,7 +57,7 @@ OperatorState FilterOperator::execute(std::unique_ptr<Table> input,
   auto const device_column_ptrs = input->column_device_ptrs(stream, mr);
 
   // Allocate output indices (worst case = num_rows) and counter.
-  auto output_indices = std::make_shared<rmm::device_uvector<SizeType>>(num_rows, stream, mr);
+  rmm::device_uvector<SizeType> output_indices(num_rows, stream, mr);
   rmm::device_scalar<SizeType> device_output_count(0, stream, mr);
 
   // Launch kernel.
@@ -68,7 +68,7 @@ OperatorState FilterOperator::execute(std::unique_ptr<Table> input,
 
     auto columns_ptr  = device_column_ptrs->data();
     auto num_rows_arg = num_rows;
-    auto indices_ptr  = output_indices->data();
+    auto indices_ptr  = output_indices.data();
     auto count_ptr    = device_output_count.data();
     void* args[]      = {&columns_ptr, &num_rows_arg, &indices_ptr, &count_ptr};
 
@@ -89,10 +89,11 @@ OperatorState FilterOperator::execute(std::unique_ptr<Table> input,
   SizeType const output_count = device_output_count.value(stream);
 
   // Resize indices to actual count.
-  output_indices->resize(output_count, stream);
+  output_indices.resize(output_count, stream);
 
   // Build output table by composing each column's position list with the selected row indices.
-  output = compose_table_pos_list(std::move(input), output_indices, stream, mr);
+  output = compose_table_pos_list(
+    std::move(input), PositionList::from_device_uvector(std::move(output_indices)), stream, mr);
   return OperatorState::finished;
 }
 

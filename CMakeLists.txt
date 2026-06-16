@@ -70,6 +70,7 @@ include(GoogleTest)
 add_library(dbcompiler
   src/catalog.cpp
   src/compression/codec_host.cpp
+  src/compression/dictionary.cu
   src/compression/for_bitpack.cu
   src/ltoir_module.cpp
   src/operator/filter/filter.cpp
@@ -101,7 +102,6 @@ add_library(dbcompiler
   src/table/buffer.cpp
   src/table/column.cpp
   src/table/cudf_conversion.cpp
-  src/table/build_dict.cu
   src/table/pos_list.cu
   src/table/string_conversion.cu
   src/table/table.cpp

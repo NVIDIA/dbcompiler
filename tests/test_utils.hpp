@@ -14,6 +14,7 @@
 
 #include <dbcompiler/error.hpp>
 #include <dbcompiler/table/column.hpp>
+#include <dbcompiler/table/pos_list.hpp>
 #include <dbcompiler/table/string_conversion.hpp>
 #include <dbcompiler/table/table.hpp>
 #include <dbcompiler/types.hpp>
@@ -143,11 +144,10 @@ inline std::unique_ptr<Column> make_string_column(std::vector<std::string> const
 }
 
 /// Copies a host index vector into a device position list.
-inline std::shared_ptr<rmm::device_uvector<SizeType>> make_pos_list(
-  std::vector<SizeType> const& indices,
-  rmm::cuda_stream_view stream,
-  rmm::device_async_resource_ref mr)
-{ return std::shared_ptr<rmm::device_uvector<SizeType>>(copy_to_device(indices, stream, mr)); }
+inline std::shared_ptr<PositionList> make_pos_list(std::vector<SizeType> const& indices,
+                                                   rmm::cuda_stream_view stream,
+                                                   rmm::device_async_resource_ref mr)
+{ return PositionList::from_device_uvector(std::move(*copy_to_device(indices, stream, mr))); }
 
 /// Builds a single-column int32 input table.
 inline std::unique_ptr<Table> make_int32_table(std::vector<int32_t> const& host_data,

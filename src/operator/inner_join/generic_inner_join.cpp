@@ -85,8 +85,8 @@ OperatorState GenericInnerJoinProbeOperator::execute(std::unique_ptr<Table> inpu
 
   // The output count is unbounded, so the index arrays are sized exactly after the counting pass
   // rather than presized to the probe row count.
-  auto probe_indices     = std::make_shared<rmm::device_uvector<SizeType>>(0, stream, mr);
-  auto build_indices     = std::make_shared<rmm::device_uvector<SizeType>>(0, stream, mr);
+  rmm::device_uvector<SizeType> probe_indices(0, stream, mr);
+  rmm::device_uvector<SizeType> build_indices(0, stream, mr);
   SizeType total_matches = 0;
 
   if (num_rows > 0) {
@@ -136,15 +136,15 @@ OperatorState GenericInnerJoinProbeOperator::execute(std::unique_ptr<Table> inpu
     // Read the total back from the trailing offsets entry and size the two output index arrays to
     // exactly the match count.
     total_matches = block_output_offsets.back_element(stream);
-    probe_indices->resize(total_matches, stream);
-    build_indices->resize(total_matches, stream);
+    probe_indices.resize(total_matches, stream);
+    build_indices.resize(total_matches, stream);
 
     if (total_matches > 0) {
       // Pass 2: re-walk the same rows with the same grid and emit each pair into its block's
       // region.
       SizeType* block_offsets_ptr = block_output_offsets.data();
-      SizeType* probe_indices_ptr = probe_indices->data();
-      SizeType* build_indices_ptr = build_indices->data();
+      SizeType* probe_indices_ptr = probe_indices.data();
+      SizeType* build_indices_ptr = build_indices.data();
       void* emit_args[]           = {&probe_ptr,
                                      &num_rows_arg,
                                      &slots_ptr,
@@ -172,7 +172,8 @@ OperatorState GenericInnerJoinProbeOperator::execute(std::unique_ptr<Table> inpu
   // Assemble output in logical left-then-right order: the probe (left) columns over the input chunk
   // through out_probe_indices, followed by the build (right) output columns over a non-owning view
   // of the concatenated build through out_build_indices.
-  auto left_table = compose_table_pos_list(std::move(input), probe_indices, stream, mr);
+  auto left_table = compose_table_pos_list(
+    std::move(input), PositionList::from_device_uvector(std::move(probe_indices)), stream, mr);
 
   std::vector<std::unique_ptr<Column>> output_columns;
   output_columns.reserve(left_table->num_columns() + build_->build_output_column_indices().size());
@@ -192,8 +193,12 @@ OperatorState GenericInnerJoinProbeOperator::execute(std::unique_ptr<Table> inpu
         output_columns.push_back(std::make_unique<Column>(type, /*num_rows=*/0, Buffer{}));
       }
     } else {
-      auto build_view  = concatenated_build->view(build_output_indices);
-      auto right_table = compose_table_pos_list(std::move(build_view), build_indices, stream, mr);
+      auto build_view = concatenated_build->view(build_output_indices);
+      auto right_table =
+        compose_table_pos_list(std::move(build_view),
+                               PositionList::from_device_uvector(std::move(build_indices)),
+                               stream,
+                               mr);
       for (auto& column : right_table->release()) {
         output_columns.push_back(std::move(column));
       }

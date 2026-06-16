@@ -10,11 +10,11 @@
  * its affiliates is strictly prohibited.
  */
 
+#include <dbcompiler/compression/dictionary.hpp>
 #include <dbcompiler/compression/for_bitpack.hpp>
 #include <dbcompiler/error.hpp>
 #include <dbcompiler/table/column.hpp>
 #include <dbcompiler/table/cudf_conversion.hpp>
-#include <dbcompiler/table/encode.hpp>
 #include <dbcompiler/table/table.hpp>
 #include <dbcompiler/utilities/parquet_loader.hpp>
 
@@ -243,8 +243,6 @@ std::unique_ptr<Table> compress_partition(std::unique_ptr<Table> partition,
 
     if (compression_format == Compression::DICT) {
       build_dict(columns[col_idx].get(), stream, mr);
-      // TableScan doesn't support position lists yet, so without this things will crash.
-      columns[col_idx]->materialize(stream, mr);
       continue;
     }
 

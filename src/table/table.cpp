@@ -111,10 +111,17 @@ std::unique_ptr<Table> Table::view(SizeType start_idx,
       continue;
     }
 
-    DBCOMPILER_EXPECTS(col->pos_list() == nullptr,
-                       "Table::view: projecting a position-list-backed column is not yet "
-                       "supported",
-                       NotImplementedError);
+    if (auto const& pos_list = col->pos_list()) {
+      SizeType const* pos_list_data = slice_rows > 0 ? pos_list->data() + start_idx : nullptr;
+      view_columns.push_back(
+        std::make_unique<Column>(col->type(),
+                                 slice_rows,
+                                 Buffer{col->data(), col->data_size()},
+                                 Buffer{col->validity(), col->validity_size()},
+                                 Buffer{col->varlen(), col->varlen_size()},
+                                 PositionList::borrow(pos_list_data, slice_rows)));
+      continue;
+    }
 
     std::size_t const elem_size = fixed_element_size(col->type().type_id());
 

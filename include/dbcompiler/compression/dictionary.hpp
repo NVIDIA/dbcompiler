@@ -20,13 +20,12 @@
 namespace dbcompiler {
 
 /**
- * @brief Replace `col`'s buffers in place with a dictionary-encoded representation.
+ * @brief Replace a column's buffers in place with a dictionary-encoded representation.
  *
  * This works by effectively de-duplicating the values in the old column (across
- * fix-len/var-len buffers), and writing the de-dup'ed values, e.g. the dictionary,
- * into the new fix-len/var-len buffers. We then create a new pos_list, which for each
- * old row in the column, instead stores an index into the dictionary.
- * (E.g., this is a form of late materialization).
+ * fix-len/var-len buffers), and writing the de-dup'ed values, the dictionary, into the new
+ * fix-len/var-len buffers. We then create a new pos_list, which for each old row in the column,
+ * instead stores an index into the dictionary.
  *
  * @param[in,out] col    Column to encode in place.
  * @param[in] stream     CUDA stream the gather kernel + allocations run on.

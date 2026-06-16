@@ -15,6 +15,7 @@
 #include "reduce_config.hpp"
 
 #include <dbcompiler/types.hpp>
+#include <dbcompiler/utilities/helper.hpp>
 
 #include <cstddef>
 #include <cstdint>
@@ -38,6 +39,9 @@
 #endif
 
 #if DBCOMPILER_REDUCE_WITH_PRELOAD
+
+#include <dbcompiler/nvrtc/table.hpp>
+
 // libcu++ wrappers for the TMA (cp.async.bulk) + mbarrier handshake. Pulled in only for the
 // preload kernel variant so the filtered/unfiltered objects keep their lean include set.
 #include <cuda/barrier>
@@ -55,13 +59,17 @@ extern "C" __device__ void aggregate_extract(void const* state, void** output_co
 
 #if DBCOMPILER_REDUCE_WITH_PRELOAD
 // Preload variant: fragments are preload-aware and take two indices. They read preloaded columns
-// from the shared tile buffer at `local_idx` and non-preloaded columns from global memory at
+// from the shared memory tile buffer at `local_idx` and non-preloaded columns from global memory at
 // `global_idx`; codegen picks the index per column based on whether it is staged.
-extern "C" __device__ void aggregate_update(void const* const* columns,
+extern "C" __device__ void aggregate_update(ColumnLayout const* cols,
+                                            CompressionMetadata const* meta,
+                                            void const* shared_base,
                                             SizeType local_idx,
                                             SizeType global_idx,
                                             void* aggregate);
-extern "C" __device__ bool filter_predicate(void const* const* columns,
+extern "C" __device__ bool filter_predicate(ColumnLayout const* cols,
+                                            CompressionMetadata const* meta,
+                                            void const* shared_base,
                                             SizeType local_idx,
                                             SizeType global_idx);
 #else
@@ -91,40 +99,87 @@ extern "C" __global__ void reduce_extract_kernel(void const* global_state, void*
 
 #if DBCOMPILER_REDUCE_WITH_PRELOAD
 
-/// TMA-preload filtered accumulate kernel.
+/// Bytes one staged column contributes to this tile's bulk copy, padded to cp.async.bulk's 16B
+/// granularity. Codec-independent: `bit_width` is the bits per stored value (the FOR packed width,
+/// or `8 * elem_size` for an uncompressed column).
+__device__ __forceinline__ unsigned preload_tile_bytes(unsigned bit_width, SizeType tile_num_rows)
+{
+  unsigned const col_bytes = static_cast<unsigned>(
+    divide_round_up(static_cast<unsigned long long>(tile_num_rows) * bit_width, 8ull));
+  return (col_bytes + 15u) & ~15u;
+}
+
+/// Stages this tile's preloaded column slices from global into the shared tile buffer: thread 0
+/// issues one cp.async.bulk per staged column and registers the total transaction bytes on `bar`
+/// (other threads just arrive), returning the token to wait on. The over-read stays inside the
+/// >=256B-aligned source allocation and the tile buffer's +16B slack.
+__device__ __forceinline__ cuda::barrier<cuda::thread_scope_block>::arrival_token stage_tile(
+  cuda::barrier<cuda::thread_scope_block>& bar,
+  std::byte* tile_buffer,
+  ColumnLayout const& cols,
+  SizeType num_cols,
+  SizeType tile_start_row,
+  SizeType tile_num_rows)
+{
+  if (threadIdx.x != 0) { return bar.arrive(); }
+
+  // The barrier needs the total padded transaction bytes before any copy is issued.
+  unsigned total_bytes = 0;
+  for (SizeType col = 0; col < num_cols; ++col) {
+    if (cols.shared_offset[4 * col] == column_layout_not_preloaded) { continue; }
+    total_bytes += preload_tile_bytes(cols.comp_metadata[4 * col].bit_width, tile_num_rows);
+  }
+  cuda::barrier<cuda::thread_scope_block>::arrival_token token =
+    cuda::device::barrier_arrive_tx(bar, 1, total_bytes);
+
+  // Issue one bulk copy per staged column into its slot in the shared tile buffer.
+  for (SizeType col = 0; col < num_cols; ++col) {
+    if (cols.shared_offset[4 * col] == column_layout_not_preloaded) { continue; }
+    unsigned const bit_width  = cols.comp_metadata[4 * col].bit_width;
+    unsigned const bulk_bytes = preload_tile_bytes(bit_width, tile_num_rows);
+    if (bulk_bytes == 0) { continue; }
+    void const* src = static_cast<std::byte const*>(cols.buffer_ptr[4 * col]) +
+                      static_cast<std::size_t>(tile_start_row) * bit_width / 8;
+    cuda::ptx::cp_async_bulk(cuda::ptx::space_shared,
+                             cuda::ptx::space_global,
+                             tile_buffer + cols.shared_offset[4 * col],
+                             src,
+                             bulk_bytes,
+                             cuda::device::barrier_native_handle(bar));
+  }
+  return token;
+}
+
+/// TMA-preload, codec-independent, tile-stride filtered accumulate kernel.
 ///
-/// Advances over the input in `tile_rows`-row tiles with grid-stride scheduling. A per-CTA
-/// interleaved `columns[]` view is built once up front: preloaded columns point at their shared
-/// tile buffer, the rest at global memory. Each tile's lead thread then bulk-copies every
-/// preloaded column (`preload_elem_bytes[col] != 0`) into its tile buffer via cp.async.bulk, and
-/// all threads fold the tile's rows -- reading preloaded columns at the tile-local row and the
-/// rest at the global row.
-extern "C" __global__ void reduce_accumulate_kernel(void const* const* columns,
-                                                    unsigned char const* preload_elem_bytes,
+/// Grid-stride over `tile_rows`-row tiles: the lead thread bulk-copies each preloaded column's
+/// slice into its shared tile buffer, then all threads fold the rows -- preloaded columns at the
+/// tile-local row, others at the global row.
+///
+/// The `__grid_constant__` descriptor ensures that the `cols` (buffer bases, staged-tile offsets,
+/// and per-column compression metadata) is located in the constant bank to mitigate LSU-pipe
+/// utilization. The kernel itself is codec-independent. It stages `bit_width` bits per value and
+/// never decodes; the JIT fragments do the codec-specific decode.
+///
+/// A column is preloaded iff `cols.shared_offset[4 * col] != column_layout_not_preloaded`; the host
+/// sizes the matching tile-buffer reservation from `bit_width` and `tile_rows` (the two must
+/// agree). `tile_rows` is the shared tile size (positive multiple of 128).
+extern "C" __global__ void reduce_accumulate_kernel(__grid_constant__ const ColumnLayout cols,
                                                     SizeType num_cols,
                                                     SizeType num_rows,
+                                                    SizeType tile_rows,
                                                     void* global_state,
                                                     SizeType agg_state_size)
 {
-  extern __shared__ __align__(16) std::byte shared_states[];  // agg slots, tile buffers, view
+  extern __shared__ __align__(16) std::byte shared_states[];  // agg slots, then tile buffers
 
-  // Initialize all shared copies. Threads 0..num_agg_locations-1 each init one slot.
-  for (SizeType loc = threadIdx.x; loc < reduce_internal::num_agg_locations; loc += blockDim.x) {
-    aggregate_init(shared_states + loc * agg_state_size);
-  }
-
-  // TMA scratch carved out right after the aggregate slots (must match ReduceOperator::execute's
-  // smem_bytes computation): one 16B-aligned tile buffer per preloaded column, then the per-CTA
-  // interleaved 4*num_cols pointer view rebuilt each tile. The mbarrier is the separate static
-  // __shared__ `bar` object below, not carved from here.
-  std::size_t offset = reduce_internal::align_up(
-    static_cast<std::size_t>(reduce_internal::num_agg_locations) * agg_state_size, std::size_t{16});
-  std::byte* const tile_buffer = shared_states + offset;
-  for (SizeType col = 0; col < num_cols; ++col) {
-    offset += static_cast<std::size_t>(preload_elem_bytes[col]) * reduce_internal::tile_rows;
-  }
-  offset                         = reduce_internal::align_up(offset, std::size_t{8});
-  void const** const column_view = reinterpret_cast<void const**>(shared_states + offset);
+  // Shared layout (must match ReduceOperator::launch_preload's smem_bytes): one aggregate slot per
+  // thread (accumulated in place by the hot loop, then tree-reduced at block end), then a 16B-
+  // aligned tile buffer per preloaded column. The mbarrier is the separate static __shared__ `bar`
+  // below.
+  std::size_t const tile_offset = reduce_internal::align_up(
+    static_cast<std::size_t>(blockDim.x) * agg_state_size, std::size_t{16});
+  std::byte* const tile_buffer = shared_states + tile_offset;
 
   // cuda::barrier has a non-trivial constructor, which nvcc flags in __shared__ memory. We init it
   // explicitly here, so the (skipped) dynamic initialization is benign.
@@ -134,98 +189,48 @@ extern "C" __global__ void reduce_accumulate_kernel(void const* const* columns,
     init(&bar, blockDim.x);
     // Order the generic-proxy barrier init before the async-proxy cp.async.bulk that consumes it.
     cuda::ptx::fence_proxy_async(cuda::ptx::space_shared);
-
-    // Build the per-CTA column view once: the tile buffer is single-buffered, so a preloaded
-    // column always resolves to the same shared address (read at local_row), the rest to global.
-    std::byte* base = tile_buffer;
-    for (SizeType col = 0; col < num_cols; ++col) {
-      unsigned const elem = preload_elem_bytes[col];
-      if (elem != 0) {
-        column_view[4 * col + 0] = base;
-        column_view[4 * col + 3] = nullptr;
-        base += static_cast<std::size_t>(elem) * reduce_internal::tile_rows;
-      } else {
-        column_view[4 * col + 0] = columns[4 * col + 0];
-        column_view[4 * col + 3] = columns[4 * col + 3];
-      }
-      column_view[4 * col + 1] = nullptr;  // varlen / pos_list unused in scope A
-      column_view[4 * col + 2] = nullptr;
-    }
   }
   __syncthreads();
 
-  // Each thread maps to one slot for the entire accumulate loop.
-  SizeType const my_location = threadIdx.x % reduce_internal::num_agg_locations;
-  std::byte* my_slot         = shared_states + my_location * agg_state_size;
+  // Each thread accumulates into its own shared slot (one per thread, so the per-row update is a
+  // plain add -- no atomics and no contention), reused by the end-of-block tree reduction below. A
+  // private stack accumulator would instead spill to local memory under the fragment's `void*` ABI
+  // (its address escapes to the LTO-inlined fragment), which the hot fold loop pays for; the shared
+  // slot keeps the accumulator off local memory.
+  std::byte* const my_slot = shared_states + static_cast<std::size_t>(threadIdx.x) * agg_state_size;
+  aggregate_init(my_slot);
 
-  // Accumulate loop. The only structural difference from the plain kernel: instead of a grid-stride
-  // row loop, it strides in tile_rows-row TMA tiles, bulk-copying each preloaded column into its
-  // tile buffer before folding the tile's rows. Everything around this loop matches the plain
-  // kernel.
-  SizeType const num_tiles =
-    (num_rows + reduce_internal::tile_rows - 1) / reduce_internal::tile_rows;
-
+  SizeType const num_tiles = (num_rows + tile_rows - 1) / tile_rows;
   for (SizeType tile_idx = blockIdx.x; tile_idx < num_tiles; tile_idx += gridDim.x) {
-    SizeType const tile_start_row = tile_idx * reduce_internal::tile_rows;
-    SizeType const tile_end_row   = min(tile_start_row + reduce_internal::tile_rows, num_rows);
-    SizeType const tile_num_rows  = tile_end_row - tile_start_row;
+    SizeType const tile_start_row = tile_idx * tile_rows;
+    SizeType const tile_num_rows  = min(tile_rows, num_rows - tile_start_row);
 
-    // Thread 0 TMA-loads this tile's preloaded columns into the tile buffer; all threads meet at
-    // the barrier. The copy byte count is rounded *up* to cp.async.bulk's 16B granularity. On a
-    // ragged final tile this over-reads < 16B past a column's end, which is safe: device
-    // allocations are >= 256B aligned, so the over-read stays within the column's allocation, and
-    // the extra bytes land in tile-buffer slots past tile_num_rows that the fold loop never reads.
-    cuda::barrier<cuda::thread_scope_block>::arrival_token token;
-    if (threadIdx.x == 0) {
-      unsigned total_bytes = 0;
-      for (SizeType col = 0; col < num_cols; ++col) {
-        unsigned const col_bytes = static_cast<unsigned>(tile_num_rows) * preload_elem_bytes[col];
-        total_bytes += (col_bytes + 15u) & ~15u;
-      }
-      token          = cuda::device::barrier_arrive_tx(bar, 1, total_bytes);
-      std::byte* dst = tile_buffer;
-      for (SizeType col = 0; col < num_cols; ++col) {
-        unsigned const elem       = preload_elem_bytes[col];
-        unsigned const bulk_bytes = (static_cast<unsigned>(tile_num_rows) * elem + 15u) & ~15u;
-        if (bulk_bytes != 0) {
-          std::byte const* src = static_cast<std::byte const*>(columns[4 * col]) +
-                                 static_cast<std::size_t>(tile_start_row) * elem;
-          cuda::ptx::cp_async_bulk(cuda::ptx::space_shared,
-                                   cuda::ptx::space_global,
-                                   dst,
-                                   src,
-                                   bulk_bytes,
-                                   cuda::device::barrier_native_handle(bar));
-        }
-        dst += static_cast<std::size_t>(elem) * reduce_internal::tile_rows;
-      }
-    } else {
-      token = bar.arrive();
-    }
+    // Stage this tile's column slices into shared, then wait for the bulk copies to land.
+    cuda::barrier<cuda::thread_scope_block>::arrival_token token =
+      stage_tile(bar, tile_buffer, cols, num_cols, tile_start_row, tile_num_rows);
     bar.wait(std::move(token));
 
-    // Filter and fold this tile's rows: preloaded columns are read at local_row, the rest (e.g. the
-    // aggregate's payload column) at global_row.
+    // Fold this tile's rows: preloaded columns read at the tile-local row; non-preloaded columns at
+    // the global row (dense, or compressed whole-column decoded at `global_idx`).
     for (SizeType local_row = threadIdx.x; local_row < tile_num_rows; local_row += blockDim.x) {
       SizeType const global_row = tile_start_row + local_row;
-      if (filter_predicate(column_view, local_row, global_row)) {
-        aggregate_update(column_view, local_row, global_row, my_slot);
+      if (filter_predicate(&cols, cols.comp_metadata, tile_buffer, local_row, global_row)) {
+        aggregate_update(&cols, cols.comp_metadata, tile_buffer, local_row, global_row, my_slot);
       }
     }
     __syncthreads();  // finish reading the tile buffer before the next tile reuses it
   }
 
-  // Tree-reduce the num_agg_locations copies down to slot 0. Five iterations for M=32.
-#pragma unroll
-  for (SizeType stride = reduce_internal::num_agg_locations / 2; stride > 0; stride /= 2) {
+  // Tree-reduce the per-thread shared slots down to slot 0 (blockDim is a power of two), then one
+  // thread merges slot 0 into the global state.
+  __syncthreads();
+  for (SizeType stride = blockDim.x / 2; stride > 0; stride /= 2) {
     if (threadIdx.x < stride) {
       aggregate_merge(shared_states + threadIdx.x * agg_state_size,
                       shared_states + (threadIdx.x + stride) * agg_state_size);
     }
     __syncthreads();
   }
-
-  // One thread atomically merges this block's state into the global state.
   if (threadIdx.x == 0) { aggregate_merge(global_state, shared_states); }
 }
 

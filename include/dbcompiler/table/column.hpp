@@ -136,6 +136,11 @@ class Column {
   [[nodiscard]] std::size_t data_size() const { return data_.size(); }
 
   /**
+   * @brief Returns the compression scheme of the fixed-width data buffer.
+   */
+  [[nodiscard]] Compression data_compression() const { return data_.compression(); }
+
+  /**
    * @brief Returns a raw device pointer to the variable-length data buffer.
    *
    * @return Pointer to the varlen data on device, or nullptr if this is not a string column.

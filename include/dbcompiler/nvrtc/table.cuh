@@ -12,6 +12,8 @@
 
 #pragma once
 
+#include <dbcompiler/nvrtc/table.hpp>
+
 namespace dbcompiler {
 
 // Device code receives a table as an interleaved pointer array with four entries per column:
@@ -70,5 +72,22 @@ __device__ inline char* column_varlen(void** columns, unsigned int col_idx)
  */
 __device__ inline signed char* column_validity(void** columns, unsigned int col_idx)
 { return static_cast<signed char*>(columns[4 * col_idx + 3]); }
+
+// --- TMA-preload contract helpers -------------------------------------------------------------
+
+/// Base of column `col_idx`'s staged slice within the preloaded shared tile (`shared_base +
+/// offset`).
+__device__ inline void const* preload_column_data(ColumnLayout const* cols,
+                                                  void const* shared_base,
+                                                  unsigned int col_idx)
+{ return static_cast<unsigned char const*>(shared_base) + cols->shared_offset[4 * col_idx]; }
+
+/// Typed pointer to column `col_idx`'s staged slice, for dense (uncompressed) staged columns:
+/// `preload_column_data<T>(cols, shared_base, col_idx)[local_idx]`.
+template <typename T>
+__device__ inline T const* preload_column_data(ColumnLayout const* cols,
+                                               void const* shared_base,
+                                               unsigned int col_idx)
+{ return static_cast<T const*>(preload_column_data(cols, shared_base, col_idx)); }
 
 }  // namespace dbcompiler

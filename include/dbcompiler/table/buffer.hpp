@@ -12,6 +12,8 @@
 
 #pragma once
 
+#include <dbcompiler/compression/compression.hpp>
+
 #include <rmm/device_buffer.hpp>
 
 #include <cstddef>
@@ -41,19 +43,23 @@ class Buffer {
    * This constructor is intentionally implicit so callers can pass a
    * `std::unique_ptr<rmm::device_buffer>` directly to any function or constructor that takes a
    * `Buffer` parameter.
+   *
+   * @param[in] storage     Owning device storage.
+   * @param[in] compression Compression scheme of the bytes in `storage`.
    */
-  Buffer(std::unique_ptr<rmm::device_buffer> storage);
+  Buffer(std::unique_ptr<rmm::device_buffer> storage, Compression compression = Compression::NONE);
 
   /**
    * @brief Construct a non-owning buffer from a raw device pointer.
    *
    * The caller must ensure the pointed-to memory outlives this Buffer.
    *
-   * @param[in] data Raw device pointer to the buffer contents. May be nullptr, in which
-   *                 case `size` must be 0 and the constructed Buffer is empty.
-   * @param[in] size Size in bytes of the buffer.
+   * @param[in] data        Raw device pointer to the buffer contents. May be nullptr, in which
+   *                        case `size` must be 0 and the constructed Buffer is empty.
+   * @param[in] size        Size in bytes of the buffer.
+   * @param[in] compression Compression scheme of the pointed-to bytes.
    */
-  Buffer(void const* data, std::size_t size);
+  Buffer(void const* data, std::size_t size, Compression compression = Compression::NONE);
 
   /**
    * @brief Returns the device pointer.
@@ -69,6 +75,11 @@ class Buffer {
    * @brief Returns the buffer size in bytes.
    */
   [[nodiscard]] std::size_t size() const { return size_; }
+
+  /**
+   * @brief Returns the compression scheme of the buffer contents.
+   */
+  [[nodiscard]] Compression compression() const { return compression_; }
 
   /**
    * @brief Returns whether this buffer owns its storage.
@@ -89,8 +100,9 @@ class Buffer {
 
  private:
   std::unique_ptr<rmm::device_buffer> storage_;  ///< nullptr <-> non-owning.
-  void const* data_ = nullptr;
-  std::size_t size_ = 0;
+  void const* data_        = nullptr;
+  std::size_t size_        = 0;
+  Compression compression_ = Compression::NONE;
 };
 
 }  // namespace dbcompiler

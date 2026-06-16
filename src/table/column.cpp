@@ -40,6 +40,29 @@ void check_buffer_invariants(DataType type,
   auto const elem_size    = fixed_element_size(type.type_id());
   bool const has_pos_list = pos_list != nullptr;
 
+  // Compression is only supported on the fixed-width data buffer for now.
+  DBCOMPILER_EXPECTS(
+    varlen.compression() == Compression::NONE && validity.compression() == Compression::NONE,
+    "Only the data buffer may be compressed",
+    NotImplementedError);
+
+  if (data.compression() == Compression::FOR_BITPACK) {
+    // The blob is self-describing (header + packed words), so it is smaller than the dense layout;
+    // skip the dense size check and guard the supported scope instead.
+    auto const type_id = type.type_id();
+    DBCOMPILER_EXPECTS(type_id == DataType::INT32 || type_id == DataType::DATE ||
+                         type_id == DataType::INT64 || type_id == DataType::DECIMAL64,
+                       "FOR_BITPACK supports only INT32/DATE/INT64/DECIMAL64 columns",
+                       NotImplementedError);
+    DBCOMPILER_EXPECTS(
+      !type.nullable(), "FOR_BITPACK columns must be non-nullable", NotImplementedError);
+    DBCOMPILER_EXPECTS(
+      validity.empty(), "FOR_BITPACK columns must not carry a validity mask", NotImplementedError);
+    DBCOMPILER_EXPECTS(
+      !has_pos_list, "FOR_BITPACK columns must not carry a position list", NotImplementedError);
+    return;
+  }
+
   // pos_list, when present, indexes the physical data buffer once per logical row.
   if (has_pos_list) {
     DBCOMPILER_EXPECTS(pos_list->size() == static_cast<std::size_t>(num_rows),
@@ -106,7 +129,7 @@ std::unique_ptr<Column> Column::view() const
 {
   return std::make_unique<Column>(type_,
                                   num_rows_,
-                                  Buffer{data(), data_size()},
+                                  Buffer{data(), data_size(), data_.compression()},
                                   Buffer{validity(), validity_size()},
                                   Buffer{varlen(), varlen_size()},
                                   pos_list_);

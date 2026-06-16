@@ -12,9 +12,11 @@
 
 #pragma once
 
+#include <dbcompiler/compression/compression.hpp>
 #include <dbcompiler/table/table.hpp>
 #include <dbcompiler/types.hpp>
 
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -23,12 +25,18 @@
 namespace dbcompiler {
 
 /**
- * @brief Schema entry: a column name plus its data type.
+ * @brief Schema entry: a column name, its data type, and how its data is compressed/encoded.
+ *
+ * `compression_format` is the encoding intent recorded at `register_table` time (before any Buffer
+ * exists); the parquet loader applies it on the device while ingesting. `NONE` keeps the column
+ * dense; `FOR_BITPACK` encodes the whole column with a single reference and bit width; `DICT`
+ * dictionary-encodes it (a dictionary plus a position list of codes); `DICT_FOR_BITPACK`
+ * additionally FOR-bitpacks the codes.
  */
 struct CatalogColumnSchema {
   std::string name;
   DataType type;
-  bool is_dict_encoded;
+  Compression compression_format = Compression::NONE;
 };
 
 /**

@@ -75,14 +75,18 @@ std::string const filter_src = R"(
 
 using namespace dbcompiler;
 
-extern "C" __device__ bool filter_predicate(void const* const* columns,
+extern "C" __device__ bool filter_predicate(ColumnLayout const* cols,
+                                            CompressionMetadata const* meta,
+                                            void const* shared_base,
                                             unsigned int local_idx,
                                             unsigned int global_idx) {
-  int const shipdate = static_cast<int const*>(column_data(columns, 3))[local_idx];
+  int const shipdate = preload_column_data<int>(cols, shared_base, 3u)[local_idx];
   if (!(shipdate >= 8766 && shipdate < 9131)) { return false; }
-  long long const discount = static_cast<long long const*>(column_data(columns, 2))[global_idx];
+  long long const discount =
+      static_cast<long long const*>(column_data(cols->buffer_ptr, 2))[global_idx];
   if (!(discount >= 5 && discount <= 7)) { return false; }
-  long long const quantity = static_cast<long long const*>(column_data(columns, 0))[global_idx];
+  long long const quantity =
+      static_cast<long long const*>(column_data(cols->buffer_ptr, 0))[global_idx];
   return quantity < 2400;
 }
 )";
@@ -100,15 +104,19 @@ std::string const update_src = R"(
 
 using namespace dbcompiler;
 
-extern "C" __device__ void aggregate_update(void const* const* columns,
+extern "C" __device__ void aggregate_update(ColumnLayout const* cols,
+                                            CompressionMetadata const* meta,
+                                            void const* shared_base,
                                             unsigned int local_idx,
                                             unsigned int global_idx,
                                             void* aggregate) {
-  long long const extendedprice = static_cast<long long const*>(column_data(columns, 1))[global_idx];
-  long long const discount      = static_cast<long long const*>(column_data(columns, 2))[global_idx];
-  long long const product       = extendedprice * discount;
-  atomicAdd(static_cast<unsigned long long*>(aggregate),
-            static_cast<unsigned long long>(product));
+  long long const extendedprice =
+      static_cast<long long const*>(column_data(cols->buffer_ptr, 1))[global_idx];
+  long long const discount =
+      static_cast<long long const*>(column_data(cols->buffer_ptr, 2))[global_idx];
+  // The preload kernel hands each thread its own (uncontended) accumulator slot, so the per-row
+  // update is a plain add; cross-thread/-block combination happens in aggregate_merge.
+  *static_cast<long long*>(aggregate) += extendedprice * discount;
 }
 )";
 
@@ -132,6 +140,15 @@ extern "C" __device__ void aggregate_extract(void const* state, void** output_co
 
 double to_ms(std::chrono::steady_clock::duration duration)
 { return std::chrono::duration_cast<std::chrono::microseconds>(duration).count() / 1e3; }
+
+// Shared-memory sub-tile size for the preload path, tuned for this (uncompressed) query. Must be a
+// positive multiple of 128; tune independently from the compressed q6 variant.
+constexpr dbcompiler::SizeType preload_tile_rows = 1024;
+
+// Thread-block size for the preload kernel. The dense path reads most columns straight from global
+// memory and is fastest with the narrower 128-thread block the pre-compression kernel used; the
+// compressed q6 variant keeps the wider default (256). Per-query, so it does not affect that path.
+constexpr dbcompiler::SizeType block_size = 128;
 
 }  // namespace
 
@@ -190,7 +207,9 @@ int main(int argc, char** argv)
                                       {DataType{DataType::DECIMAL64, /*scale=*/4}},
                                       stream,
                                       mr,
-                                      /*preload_columns=*/{3u});
+                                      /*preload_columns=*/{3u},
+                                      preload_tile_rows,
+                                      block_size);
     dbcompiler::Operator* pipeline_ops[] = {&scan, &reduce};
     dbcompiler::execute_single_thread(pipeline_ops, stream, mr);
     result = reduce.release_result();

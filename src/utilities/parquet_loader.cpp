@@ -10,6 +10,7 @@
  * its affiliates is strictly prohibited.
  */
 
+#include <dbcompiler/compression/for_bitpack.hpp>
 #include <dbcompiler/error.hpp>
 #include <dbcompiler/table/column.hpp>
 #include <dbcompiler/table/cudf_conversion.hpp>
@@ -18,16 +19,21 @@
 #include <dbcompiler/utilities/parquet_loader.hpp>
 
 #include <cudf/column/column.hpp>
+#include <cudf/column/column_view.hpp>
 #include <cudf/io/parquet.hpp>
 #include <cudf/io/parquet_metadata.hpp>
 #include <cudf/io/types.hpp>
 #include <cudf/table/table.hpp>
+#include <cudf/table/table_view.hpp>
 #include <cudf/types.hpp>
 #include <cudf/unary.hpp>
 
 #include <rmm/device_buffer.hpp>
 
+#include <cuda_runtime.h>
+
 #include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -209,6 +215,73 @@ std::unique_ptr<Table> bump_nullability_to_match_catalog(
   return std::make_unique<Table>(num_rows, std::move(columns));
 }
 
+// Compresses/encodes, on the device, each column whose schema requests it. FOR_BITPACK replaces the
+// dense data buffer with a whole-column FOR + bit-packing blob (non-nullable INT32/DATE/INT64/
+// DECIMAL64 only). DICT dictionary-encodes the column in place (dictionary data plus a position
+// list of codes). DICT_FOR_BITPACK (dict then bit-pack the codes) is not yet implemented. Encoding
+// consumes the column's existing device pointers directly (no D2H/H2D); unsupported cases fail
+// loudly.
+std::unique_ptr<Table> compress_partition(std::unique_ptr<Table> partition,
+                                          std::vector<CatalogColumnSchema> const& schema,
+                                          rmm::cuda_stream_view stream,
+                                          rmm::device_async_resource_ref mr)
+{
+  bool any_compressed = false;
+  for (auto const& column_schema : schema) {
+    if (column_schema.compression_format != Compression::NONE) {
+      any_compressed = true;
+      break;
+    }
+  }
+  if (!any_compressed) { return partition; }
+
+  auto const num_rows = partition->num_rows();
+  auto columns        = partition->release();
+  for (std::size_t col_idx = 0; col_idx < columns.size(); ++col_idx) {
+    Compression const compression_format = schema[col_idx].compression_format;
+    if (compression_format == Compression::NONE) { continue; }
+
+    if (compression_format == Compression::DICT) {
+      build_dict(columns[col_idx].get(), stream, mr);
+      // TableScan doesn't support position lists yet, so without this things will crash.
+      columns[col_idx]->materialize(stream, mr);
+      continue;
+    }
+
+    if (compression_format == Compression::FOR_BITPACK) {
+      // FOR_BITPACK: whole-column frame-of-reference bit-packing of the dense data buffer.
+      Column const* column = columns[col_idx].get();
+      DBCOMPILER_EXPECTS(
+        !column->type().nullable() && !column->has_validity_mask() && column->pos_list() == nullptr,
+        "load_parquet_to_catalog: FOR_BITPACK columns must be non-nullable, mask-free, and without "
+        "a position list",
+        NotImplementedError);
+
+      auto const type_id = column->type().type_id();
+      std::unique_ptr<rmm::device_buffer> blob;
+      if (type_id == DataType::INT32 || type_id == DataType::DATE) {
+        blob = encode_for_bitpack<int32_t>(
+          static_cast<int32_t const*>(column->data()), num_rows, stream, mr);
+      } else if (type_id == DataType::INT64 || type_id == DataType::DECIMAL64) {
+        blob = encode_for_bitpack<int64_t>(
+          static_cast<int64_t const*>(column->data()), num_rows, stream, mr);
+      } else {
+        throw NotImplementedError{
+          "load_parquet_to_catalog: FOR_BITPACK supports only INT32/DATE/INT64/DECIMAL64 columns"};
+      }
+      columns[col_idx] = std::make_unique<Column>(
+        column->type(), num_rows, Buffer{std::move(blob), Compression::FOR_BITPACK});
+      continue;
+    }
+
+    // DICT_FOR_BITPACK (and any other scheme) is not yet implemented. A faithful DICT_FOR_BITPACK
+    // needs the position list to carry a FOR_BITPACK buffer while keeping the dictionary, which the
+    // Column layout cannot express yet.
+    throw NotImplementedError{"load_parquet_to_catalog: compression scheme is not yet implemented"};
+  }
+  return std::make_unique<Table>(num_rows, std::move(columns));
+}
+
 }  // namespace
 
 void load_parquet_to_catalog(Catalog& catalog,
@@ -242,7 +315,7 @@ void load_parquet_to_catalog(Catalog& catalog,
     cudf_table      = cast_and_strip_columns(std::move(cudf_table), schema, stream, mr);
     auto partition  = from_cudf(std::move(cudf_table), stream, mr);
     partition       = bump_nullability_to_match_catalog(std::move(partition), schema);
-    partition       = apply_encoding(schema, std::move(partition), stream, mr);
+    partition       = compress_partition(std::move(partition), schema, stream, mr);
     catalog.append_partition(table_name, std::move(partition));
   }
 }

@@ -18,6 +18,9 @@ target_link_libraries(tpch_q1 PRIVATE query_common)
 add_executable(tpch_q6 tpch_q6.cpp)
 target_link_libraries(tpch_q6 PRIVATE query_common)
 
+add_executable(tpch_q6_for_bitpack tpch_q6_for_bitpack.cpp)
+target_link_libraries(tpch_q6_for_bitpack PRIVATE query_common)
+
 add_executable(tpch_q4 tpch_q4.cpp)
 target_link_libraries(tpch_q4 PRIVATE query_common)
 

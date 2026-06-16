@@ -23,6 +23,7 @@
 
 #include <cuda.h>
 
+#include <cstddef>
 #include <memory>
 #include <string>
 #include <vector>
@@ -38,6 +39,18 @@ namespace dbcompiler {
  * the dual-index ABI (`local_idx`, `global_idx`); see ReduceCodeContainer's preload ctor.
  */
 struct ReducePreloadTag {};
+
+/**
+ * @brief Default shared-memory sub-tile size (in rows) for the TMA-preload accumulate path.
+ *
+ * A sub-tile is the unit a block stages into shared memory per cp.async.bulk; the tradeoff is
+ * per-tile barrier/sync overhead (favoring larger tiles) against shared-memory occupancy (favoring
+ * smaller tiles). The optimal point is query-dependent -- it grows as fewer or narrower columns are
+ * preloaded, or once columns are bit-packed -- so each `ReduceOperator` may override it. The value
+ * must be a positive multiple of 128 so that, for 4B/8B elements, every tile slice starts on the
+ * 16B boundary cp.async.bulk requires.
+ */
+constexpr SizeType default_preload_tile_rows = 1024;
 
 /**
  * @brief Compiled reduce aggregate fragments linked with the precompiled reduce kernels.
@@ -140,16 +153,18 @@ class ReduceCodeContainer {
    * TMA-preload accumulate kernel variant, then links them with that kernel's LTO IR.
    *
    * Unlike the plain filtered ctor, the linked kernel stages selected columns into shared memory
-   * via cp.async.bulk and invokes the fragments with the dual-index ABI. The fragments must
-   * therefore define:
+   * via cp.async.bulk and invokes the fragments with the preload ABI. The fragments must therefore
+   * define:
    * @code
-   * bool filter_predicate(void const* const* columns, unsigned local_idx, unsigned global_idx);
-   * void aggregate_update(void const* const* columns, unsigned local_idx, unsigned global_idx,
+   * bool filter_predicate(ColumnLayout const* cols, CompressionMetadata const* meta,
+   *                       void const* shared_base, unsigned local_idx, unsigned global_idx);
+   * void aggregate_update(ColumnLayout const* cols, CompressionMetadata const* meta,
+   *                       void const* shared_base, unsigned local_idx, unsigned global_idx,
    *                       void* aggregate);
    * @endcode
-   * For each column the fragment indexes `local_idx` when the column is preloaded (its data slot
-   * points at the shared tile buffer) and `global_idx` otherwise (the slot points at global
-   * memory). The set of preloaded columns is supplied separately via `ReduceOperator`.
+   * A preloaded column is read from `shared_base` at `local_idx`; a non-preloaded column from its
+   * global base at `global_idx`. The set of preloaded columns is supplied separately via
+   * `ReduceOperator`.
    *
    * @param[in] init_source    NVRTC source defining `aggregate_init`.
    * @param[in] update_source  NVRTC source defining the dual-index `aggregate_update`.
@@ -229,13 +244,23 @@ class ReduceOperator : public Operator {
    *                                `code` must link the preload kernel variant (see
    *                                ReduceCodeContainer's preload ctor); each execute() then stages
    *                                exactly these columns and reads them at `local_idx`.
+   * @param[in] preload_tile_rows   Shared-memory sub-tile size (rows) for the preload path; this is
+   *                                the per-query tuning knob. Must be a positive multiple of 128.
+   *                                Ignored when `preload_columns` is empty.
+   * @param[in] block_size          Preload-kernel thread-block size; per-query tuning knob (dense
+   *                                prefers 128, compressed 256). Must be a power of two, a multiple
+   *                                of 32, `<= preload_tile_rows`, and
+   *                                `<= reduce_internal::block_size_ceiling`. Ignored when
+   *                                `preload_columns` is empty.
    */
   ReduceOperator(ReduceCodeContainer const* code,
                  SizeType agg_state_size,
                  std::vector<DataType> output_column_types,
                  rmm::cuda_stream_view stream,
                  rmm::device_async_resource_ref mr,
-                 std::vector<SizeType> preload_columns = {});
+                 std::vector<SizeType> preload_columns = {},
+                 SizeType preload_tile_rows            = default_preload_tile_rows,
+                 SizeType block_size                   = 256);
 
   /**
    * @brief Folds the input table into the operator's global aggregate state.
@@ -280,10 +305,8 @@ class ReduceOperator : public Operator {
 
  private:
   /// Stages `preload_columns_` into shared memory and launches the preload accumulate kernel.
-  /// `columns_ptr` is the device-resident interleaved column-pointer array for `input`.
   void launch_preload(std::unique_ptr<Table> input,
                       SizeType num_rows,
-                      void const* const* columns_ptr,
                       rmm::cuda_stream_view stream,
                       rmm::device_async_resource_ref mr);
 
@@ -292,6 +315,8 @@ class ReduceOperator : public Operator {
   std::vector<DataType> output_column_types_;
   rmm::device_buffer global_state_;        ///< agg_state_size_ bytes
   std::vector<SizeType> preload_columns_;  ///< Columns to TMA-stage; empty => plain accumulate.
+  SizeType preload_tile_rows_;             ///< Per-query shared-memory sub-tile size (rows).
+  SizeType block_size_;                    ///< Per-query preload-kernel thread-block size.
   bool finalized_{false};                  ///< Set by finalize(); blocks further execute().
   std::unique_ptr<Table> result_;  ///< Populated by finalize(); moved out by release_result().
 };

@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Run the supported dbcompiler TPC-H queries, verify them, and write a Markdown report.
 
-Discovers every built query executable in ``<build-dir>/queries`` (any ``tpch_q<N>``
-or ``tpch_q<N>_llvm``), runs each one against a dataset directory, and compares the
-parquet it produces against the matching reference in the reference directory (the
-parquet files produced by ``gen_tpch_reference.py``).
+Discovers every built query executable in ``<build-dir>/queries`` (``tpch_q<N>`` with an
+optional variant suffix such as ``_llvm`` or ``_for_bitpack``), runs each one against a
+dataset directory, and compares the parquet it produces against the matching reference in
+the reference directory (the parquet files produced by ``gen_tpch_reference.py``).
 
 The comparison is order-sensitive and tolerant: the two tables must have the same
 shape and, row for row, every cell must match -- numeric cells within a tolerance
@@ -33,9 +33,11 @@ from pathlib import Path
 import polars as pl
 
 
-# Matches the supported query binaries, e.g. ``tpch_q6`` or ``tpch_q1_llvm``, and
-# captures the TPC-H query number so the reference file ``q<NN>.parquet`` can be found.
-query_binary_re = re.compile(r"^tpch_q(\d+)(_llvm)?$")
+# Matches any query binary that starts with ``tpch_q<N>``, with an optional variant suffix
+# such as ``_llvm`` or ``_for_bitpack`` (e.g. ``tpch_q6``, ``tpch_q1_llvm``, ``tpch_q6_for_bitpack``).
+# Captures the TPC-H query number so the reference file ``q<NN>.parquet`` can be found; all
+# variants of a query share the same reference.
+query_binary_re = re.compile(r"^tpch_q(\d+)(_\w+)?$")
 
 status_correct = "CORRECT"
 status_incorrect = "INCORRECT"
@@ -86,7 +88,8 @@ class QueryReport:
 def discover_query_binaries(build_dir: Path) -> list[tuple[Path, int, str]]:
     """Return ``(path, query_number, variant)`` for each runnable query binary, sorted.
 
-    ``variant`` is ``""`` for the default codegen path and ``"_llvm"`` for the LLVM one.
+    ``variant`` is ``""`` for the default codegen path and the trailing suffix otherwise,
+    e.g. ``"_llvm"`` for the LLVM path or ``"_for_bitpack"`` for the bit-packed variant.
     """
     queries_dir = build_dir / "queries"
     found: list[tuple[Path, int, str]] = []

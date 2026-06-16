@@ -12,15 +12,10 @@
 
 #pragma once
 
-#include <dbcompiler/catalog.hpp>
 #include <dbcompiler/table/column.hpp>
-#include <dbcompiler/table/table.hpp>
 
 #include <rmm/cuda_stream_view.hpp>
-#include <rmm/device_buffer.hpp>
 #include <rmm/resource_ref.hpp>
-
-#include <memory>
 
 namespace dbcompiler {
 
@@ -38,21 +33,5 @@ namespace dbcompiler {
  * @param[in] mr         Device memory resource for the new buffers.
  */
 void build_dict(Column* col, rmm::cuda_stream_view stream, rmm::device_async_resource_ref mr);
-
-/**
- * @brief A driver method to execute all the encodings we want, on the table after load,
- * but prior to query execution.
- *
- * Currently, this just does dictionary encoding as per what the schema mandated.
- *
- * @param[in] schema     The table schema.
- * @param[in] table      The input table.
- * @param[in] stream     CUDA stream the gather kernel + allocations run on.
- * @param[in] mr         Device memory resource for the new buffers.
- */
-std::unique_ptr<Table> apply_encoding(std::vector<CatalogColumnSchema> const& schema,
-                                      std::unique_ptr<Table> table,
-                                      rmm::cuda_stream_view stream,
-                                      rmm::device_async_resource_ref mr);
 
 }  // namespace dbcompiler

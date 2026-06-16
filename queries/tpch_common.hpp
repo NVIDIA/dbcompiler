@@ -55,6 +55,9 @@ void register_and_load_tpch(Catalog* catalog,
                             std::string const& table_name,
                             std::vector<std::string> const& column_names,
                             std::vector<std::string> const& parquet_paths,
+                            // TODO: temporary bool switch; replace with std::vector<Compression>
+                            // to unify with CatalogColumnSchema::compression_format (FOR_BITPACK /
+                            // DICT_FOR_BITPACK) and update all callers.
                             std::vector<bool> const& is_dict_encoded,
                             std::size_t soft_row_limit,
                             DataType::TypeId identifier_type,

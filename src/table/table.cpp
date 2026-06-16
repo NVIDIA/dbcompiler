@@ -99,6 +99,18 @@ std::unique_ptr<Table> Table::view(SizeType start_idx,
   view_columns.reserve(projection.size());
   for (SizeType const col_idx : projection) {
     Column const* col = columns_[col_idx].get();
+
+    // A compressed column's data buffer is a self-describing blob, not a dense array, so it cannot
+    // be row-sliced; only whole-partition views are supported. The view carries the full blob and
+    // its compression tag through unchanged.
+    if (col->data_compression() != Compression::NONE) {
+      DBCOMPILER_EXPECTS(start_idx == 0 && end_idx == num_rows_,
+                         "Table::view: row-slicing a compressed column is not yet supported",
+                         NotImplementedError);
+      view_columns.push_back(col->view());
+      continue;
+    }
+
     DBCOMPILER_EXPECTS(col->pos_list() == nullptr,
                        "Table::view: projecting a position-list-backed column is not yet "
                        "supported",

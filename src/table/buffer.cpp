@@ -17,14 +17,16 @@
 
 namespace dbcompiler {
 
-Buffer::Buffer(std::unique_ptr<rmm::device_buffer> storage)
+Buffer::Buffer(std::unique_ptr<rmm::device_buffer> storage, Compression compression)
   : storage_(std::move(storage)),
     data_(storage_ ? storage_->data() : nullptr),
-    size_(storage_ ? storage_->size() : 0)
+    size_(storage_ ? storage_->size() : 0),
+    compression_(compression)
 {
 }
 
-Buffer::Buffer(void const* data, std::size_t size) : data_(data), size_(size)
+Buffer::Buffer(void const* data, std::size_t size, Compression compression)
+  : data_(data), size_(size), compression_(compression)
 {
   DBCOMPILER_EXPECTS(data != nullptr || size == 0,
                      "Buffer: size must be 0 when the data pointer is null");

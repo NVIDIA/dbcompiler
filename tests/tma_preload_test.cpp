@@ -87,11 +87,13 @@ extern "C" __device__ void aggregate_init(void* aggregate) {
 
 using namespace dbcompiler;
 
-extern "C" __device__ void aggregate_update(void const* const* columns,
+extern "C" __device__ void aggregate_update(ColumnLayout const* cols,
+                                            CompressionMetadata const* meta,
+                                            void const* shared_base,
                                             unsigned int local_idx,
                                             unsigned int global_idx,
                                             void* aggregate) {
-  auto const* value_col = static_cast<int const*>(column_data(columns, 1));
+  auto const* value_col = static_cast<int const*>(column_data(cols->buffer_ptr, 1));
   atomicAdd(static_cast<unsigned long long*>(aggregate),
             static_cast<unsigned long long>(static_cast<long long>(value_col[global_idx])));
 }
@@ -118,10 +120,12 @@ extern "C" __device__ void aggregate_extract(void const* state, void** output_co
 
 using namespace dbcompiler;
 
-extern "C" __device__ bool filter_predicate(void const* const* columns,
+extern "C" __device__ bool filter_predicate(ColumnLayout const* cols,
+                                            CompressionMetadata const* meta,
+                                            void const* shared_base,
                                             unsigned int local_idx,
                                             unsigned int global_idx) {
-  auto const* filter_col = static_cast<int const*>(column_data(columns, 0));
+  auto const* filter_col = preload_column_data<int>(cols, shared_base, 0u);
   return (filter_col[local_idx] % 3) == 0;
 }
 )";

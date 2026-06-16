@@ -44,7 +44,23 @@ TableScanOperator::TableScanOperator(Catalog const* catalog,
 
   for (SizeType partition_idx = 0; partition_idx < partitions_.size(); ++partition_idx) {
     SizeType const partition_rows = partitions_[partition_idx]->num_rows();
-    SizeType const num_chunks     = divide_round_up(partition_rows, chunk_size_);
+
+    // Compressed columns can only be viewed as a whole partition (row-level slicing of a
+    // FOR_BITPACK blob is future work), so a partition that projects any compressed column is
+    // emitted as a single chunk regardless of chunk_size.
+    bool partition_has_compressed = false;
+    for (auto const col_idx : projection_) {
+      if (partitions_[partition_idx]->column(col_idx)->data_compression() != Compression::NONE) {
+        partition_has_compressed = true;
+        break;
+      }
+    }
+    if (partition_has_compressed) {
+      chunks_.push_back({partition_idx, 0, partition_rows});
+      continue;
+    }
+
+    SizeType const num_chunks = divide_round_up(partition_rows, chunk_size_);
     for (SizeType chunk_idx = 0; chunk_idx < num_chunks; ++chunk_idx) {
       SizeType const row_start = chunk_idx * chunk_size_;
       SizeType const num_rows  = std::min(chunk_size_, partition_rows - row_start);

@@ -12,10 +12,10 @@
 
 #pragma once
 
-// Host-side codec interface for the reduce preload launch. `launch_preload` calls these hooks,
-// dispatched on the column's `Compression` scheme, instead of any FOR-specific code, so it stays
-// codec agnostic. The accumulate kernel is codec-independent (it stages `bit_width` bits per value
-// and never decodes); a codec's decode lives in its NVRTC fragment helpers (e.g.
+// Host-side codec interface for opeartors. Operators call these hooks, dispatched on the column's
+// `Compression` scheme, instead of any compression-specific code, so they stay codec agnostic. The
+// operator kernel is codec-independent (it stages `bit_width` bits per value and never decodes);
+// a codec's decode lives in its NVRTC/LLVM fragment helpers (e.g.
 // `compression/for_bitpack_device.cuh`). Adding a codec means implementing its branch here in
 // codec_host.cpp and its decode helpers in the device header.
 

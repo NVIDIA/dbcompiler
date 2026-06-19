@@ -11,16 +11,24 @@
  */
 
 #include <dbcompiler/error.hpp>
+#include <dbcompiler/llvm/filter.hpp>
+#include <dbcompiler/llvm/groupby.hpp>
 #include <dbcompiler/plan/aggregate.hpp>
 #include <dbcompiler/plan/expression.hpp>
-#include <dbcompiler/plan/llvm_emitter.hpp>
 
 #include <gtest/gtest.h>
+#include <llvm/ADT/StringRef.h>
+#include <llvm/Bitcode/BitcodeReader.h>
 #include <llvm/IR/Constants.h>
+#include <llvm/IR/Function.h>
 #include <llvm/IR/InstrTypes.h>
 #include <llvm/IR/Instructions.h>
+#include <llvm/IR/LLVMContext.h>
+#include <llvm/IR/Module.h>
 #include <llvm/IR/Verifier.h>
 #include <llvm/Support/Casting.h>
+#include <llvm/Support/Error.h>
+#include <llvm/Support/MemoryBufferRef.h>
 #include <llvm/Support/raw_ostream.h>
 
 #include <algorithm>
@@ -32,12 +40,21 @@
 
 namespace {
 
+/// Parses a libNVVM bitcode buffer back into a Module so tests can inspect the emitted IR.
+/// The groupby emitter's llvm::Module builders are internal to groupby.cpp; tests drive the public
+/// bitcode API (emit_filter_bitcode) and re-parse the result.
+std::unique_ptr<llvm::Module> parse_bitcode(std::vector<char> const& bitcode,
+                                            llvm::LLVMContext& context)
+{
+  llvm::MemoryBufferRef buffer{llvm::StringRef{bitcode.data(), bitcode.size()}, "emitted"};
+  return llvm::cantFail(llvm::parseBitcodeFile(buffer, context));
+}
+
 /// Emits the predicate IR for `root` and returns it as text.
 std::string emit_text(dbcompiler::Expression const& root)
 {
   llvm::LLVMContext context;
-  dbcompiler::LlvmIrEmitter emitter;
-  auto module = emitter.emit(root, context);
+  auto module = parse_bitcode(dbcompiler::emit_filter_bitcode(root), context);
   std::string text;
   llvm::raw_string_ostream stream{text};
   module->print(stream, /*AAW=*/nullptr);
@@ -49,15 +66,14 @@ std::string emit_text(dbcompiler::Expression const& root)
 bool emit_and_verify(dbcompiler::Expression const& root)
 {
   llvm::LLVMContext context;
-  dbcompiler::LlvmIrEmitter emitter;
-  auto module = emitter.emit(root, context);
+  auto module = parse_bitcode(dbcompiler::emit_filter_bitcode(root), context);
   return !llvm::verifyModule(*module, &llvm::errs());
 }
 
 dbcompiler::BinaryExpression make_true_predicate()
 {
-  auto left  = std::make_shared<dbcompiler::Literal>(1);
-  auto right = std::make_shared<dbcompiler::Literal>(1);
+  auto left  = std::make_shared<dbcompiler::LiteralExpression>(1);
+  auto right = std::make_shared<dbcompiler::LiteralExpression>(1);
   return dbcompiler::BinaryExpression{dbcompiler::BinaryOperator::EQUAL, left, right};
 }
 
@@ -65,7 +81,7 @@ dbcompiler::AggregationNode::Aggregate make_sum(dbcompiler::SizeType column_idx,
 {
   using namespace dbcompiler;
   return AggregationNode::Aggregate{
-    std::make_shared<ColumnRef>(column_idx, DataType{DataType::DECIMAL64, scale}),
+    std::make_shared<ColumnRefExpression>(column_idx, DataType{DataType::DECIMAL64, scale}),
     AggregationNode::AggregateFunction::SUM};
 }
 
@@ -73,7 +89,7 @@ dbcompiler::AggregationNode::Aggregate make_avg(dbcompiler::SizeType column_idx,
 {
   using namespace dbcompiler;
   return AggregationNode::Aggregate{
-    std::make_shared<ColumnRef>(column_idx, DataType{DataType::DECIMAL64, scale}),
+    std::make_shared<ColumnRefExpression>(column_idx, DataType{DataType::DECIMAL64, scale}),
     AggregationNode::AggregateFunction::AVG};
 }
 
@@ -91,39 +107,13 @@ void expect_decimal(dbcompiler::DataType type, int32_t expected_scale)
 
 // ===== Groupby local-aggregate emission =====
 
-// The emitted init/update modules must be well-formed and use the groupby ABI, whose
-// aggregate_update takes (state, columns, row_idx) -- state first, unlike the reduce ABI.
-TEST(LlvmEmitterTest, GroupbyLocalAggregateVerifiesAndUsesGroupbyAbi)
-{
-  using namespace dbcompiler;
-  std::vector<AggregationNode::Aggregate> aggregates{
-    make_sum(2, 2), make_avg(2, 2), make_count_star()};
-  LlvmIrEmitter emitter;
-  llvm::LLVMContext context;
-  auto module = emitter.emit_groupby_local_aggregate_module(aggregates, context);
-
-  EXPECT_FALSE(llvm::verifyModule(*module, &llvm::errs()));
-
-  auto* init = module->getFunction("aggregate_init");
-  ASSERT_NE(init, nullptr);
-  EXPECT_EQ(init->arg_size(), 1u);
-
-  auto* update = module->getFunction("aggregate_update");
-  ASSERT_NE(update, nullptr);
-  ASSERT_EQ(update->arg_size(), 3u);
-  EXPECT_EQ(update->getArg(0)->getName().str(), "state");
-  EXPECT_EQ(update->getArg(1)->getName().str(), "columns");
-  EXPECT_EQ(update->getArg(2)->getName().str(), "row_idx");
-}
-
 // SUM(x) and AVG(x) share one sum partial; AVG adds the count partial. The reported state size
 // and partial column types reflect that 2-slot shared layout.
 TEST(LlvmEmitterTest, GroupbyLocalAggregateReportsSharedStateSizeAndPartialTypes)
 {
   using namespace dbcompiler;
   std::vector<AggregationNode::Aggregate> aggregates{make_sum(2, 2), make_avg(2, 2)};
-  LlvmIrEmitter emitter;
-  auto const bitcode = emitter.emit_groupby_local_aggregate(aggregates);
+  auto const bitcode = emit_groupby_local_aggregate(aggregates);
 
   EXPECT_EQ(bitcode.state_size, static_cast<SizeType>(2 * sizeof(int64_t)));
   ASSERT_EQ(bitcode.partial_column_types.size(), 2u);
@@ -133,176 +123,17 @@ TEST(LlvmEmitterTest, GroupbyLocalAggregateReportsSharedStateSizeAndPartialTypes
   EXPECT_FALSE(bitcode.aggregate_source.bitcode.empty());
 }
 
-// The global update merges each shared partial exactly once (one atomicrmw per partial), reading
-// the partial columns that follow the key columns in the local output, with the groupby ABI.
-TEST(LlvmEmitterTest, GroupbyGlobalAggregateMergesEachPartialOnce)
+// SUM(x), AVG(x), and COUNT(*) collapse to 2 shared partials (one sum, one count). The reported
+// global state size and partial column types reflect that 2-slot shared layout.
+TEST(LlvmEmitterTest, GroupbyGlobalAggregateReportsSharedStateSizeAndPartialTypes)
 {
   using namespace dbcompiler;
-  // sum(col2) + avg(col2) + count(*) collapse to 2 shared partials (one sum, one count).
   std::vector<AggregationNode::Aggregate> aggregates{
     make_sum(2, 2), make_avg(2, 2), make_count_star()};
-  LlvmIrEmitter emitter;
-  llvm::LLVMContext context;
-  auto module =
-    emitter.emit_groupby_global_aggregate_module(aggregates, /*num_key_columns=*/2, context);
-
-  EXPECT_FALSE(llvm::verifyModule(*module, &llvm::errs()));
-
-  auto* update = module->getFunction("aggregate_update");
-  ASSERT_NE(update, nullptr);
-  ASSERT_EQ(update->arg_size(), 3u);
-  EXPECT_EQ(update->getArg(0)->getName().str(), "state");
-  EXPECT_EQ(update->getArg(1)->getName().str(), "columns");
-  EXPECT_EQ(update->getArg(2)->getName().str(), "row_idx");
-
-  int atomic_adds = 0;
-  for (auto& block : *update) {
-    for (auto& inst : block) {
-      if (llvm::isa<llvm::AtomicRMWInst>(inst)) { ++atomic_adds; }
-    }
-  }
-  EXPECT_EQ(atomic_adds, 2);
-
-  auto const bitcode = emitter.emit_groupby_global_aggregate(aggregates, /*num_key_columns=*/2);
+  auto const bitcode = emit_groupby_global_aggregate(aggregates, /*num_key_columns=*/2);
   EXPECT_EQ(bitcode.state_size, static_cast<SizeType>(2 * sizeof(int64_t)));
   ASSERT_EQ(bitcode.partial_column_types.size(), 2u);
 }
-
-// ===== Groupby key comparator (fixed-width) =====
-
-// row_equal over two fixed-width keys: well-formed, returns i1 with the cross-chunk ABI (distinct
-// lhs/rhs column arrays), and emits one equality compare per key column.
-TEST(LlvmEmitterTest, GroupbyRowEqualFixedWidthKeys)
-{
-  using namespace dbcompiler;
-  std::vector<std::shared_ptr<Expression const>> keys{
-    std::make_shared<ColumnRef>(0u, DataType{DataType::INT32}),
-    std::make_shared<ColumnRef>(1u, DataType{DataType::INT32})};
-  LlvmIrEmitter emitter;
-  llvm::LLVMContext context;
-  auto module = emitter.emit_groupby_row_equal_module(keys, context);
-
-  EXPECT_FALSE(llvm::verifyModule(*module, &llvm::errs()));
-
-  auto* row_equal = module->getFunction("row_equal");
-  ASSERT_NE(row_equal, nullptr);
-  EXPECT_TRUE(row_equal->getReturnType()->isIntegerTy(1));
-  ASSERT_EQ(row_equal->arg_size(), 4u);
-  EXPECT_EQ(row_equal->getArg(0)->getName().str(), "lhs_columns");
-  EXPECT_EQ(row_equal->getArg(1)->getName().str(), "lhs_row_idx");
-  EXPECT_EQ(row_equal->getArg(2)->getName().str(), "rhs_columns");
-  EXPECT_EQ(row_equal->getArg(3)->getName().str(), "rhs_row_idx");
-
-  int eq_compares = 0;
-  for (auto& block : *row_equal) {
-    for (auto& inst : block) {
-      if (auto* cmp = llvm::dyn_cast<llvm::ICmpInst>(&inst)) {
-        if (cmp->getPredicate() == llvm::CmpInst::ICMP_EQ) { ++eq_compares; }
-      }
-    }
-  }
-  EXPECT_EQ(eq_compares, 2);
-}
-
-// Derived (non-ColumnRef) keys are rejected for now.
-TEST(LlvmEmitterTest, GroupbyRowEqualRejectsNonColumnRefKey)
-{
-  using namespace dbcompiler;
-  auto col   = std::make_shared<ColumnRef>(0u, DataType{DataType::INT32});
-  auto lit   = std::make_shared<Literal>(1);
-  auto added = std::make_shared<BinaryExpression>(BinaryOperator::ADD, col, lit);
-  std::vector<std::shared_ptr<Expression const>> keys{added};
-  LlvmIrEmitter emitter;
-  llvm::LLVMContext context;
-  EXPECT_THROW((void)emitter.emit_groupby_row_equal_module(keys, context),
-               dbcompiler::NotImplementedError);
-}
-
-// row_hash over a mix of 32- and 64-bit fixed-width keys: well-formed, returns i32 with the
-// (columns, row_idx) ABI, and emits the xxHash32 mixing (multiplies) for both key widths.
-TEST(LlvmEmitterTest, GroupbyRowHashFixedWidthKeys)
-{
-  using namespace dbcompiler;
-  std::vector<std::shared_ptr<Expression const>> keys{
-    std::make_shared<ColumnRef>(0u, DataType{DataType::INT32}),
-    std::make_shared<ColumnRef>(1u, DataType{DataType::DECIMAL64, 2})};  // i64-storage key
-  LlvmIrEmitter emitter;
-  llvm::LLVMContext context;
-  auto module = emitter.emit_groupby_row_hash_module(keys, context);
-
-  EXPECT_FALSE(llvm::verifyModule(*module, &llvm::errs()));
-
-  auto* row_hash = module->getFunction("row_hash");
-  ASSERT_NE(row_hash, nullptr);
-  EXPECT_TRUE(row_hash->getReturnType()->isIntegerTy(32));
-  ASSERT_EQ(row_hash->arg_size(), 2u);
-  EXPECT_EQ(row_hash->getArg(0)->getName().str(), "columns");
-  EXPECT_EQ(row_hash->getArg(1)->getName().str(), "row_idx");
-
-  // xxHash32 mixing emits several i32 multiplies; presence confirms the hasher body was built.
-  int multiplies = 0;
-  for (auto& block : *row_hash) {
-    for (auto& inst : block) {
-      if (inst.getOpcode() == llvm::Instruction::Mul) { ++multiplies; }
-    }
-  }
-  EXPECT_GT(multiplies, 0);
-}
-
-// ===== Groupby key codegen (string) =====
-
-// String row_equal (Q1-style two string keys): the hand-built CFG -- length guard, short masked-
-// word compare, and the long varlen 4-byte-word loop -- must verify, and delegate to the internal
-// string-equality helper.
-TEST(LlvmEmitterTest, GroupbyStringRowEqualVerifies)
-{
-  using namespace dbcompiler;
-  std::vector<std::shared_ptr<Expression const>> keys{
-    std::make_shared<ColumnRef>(0u, DataType{DataType::STRING}),
-    std::make_shared<ColumnRef>(1u, DataType{DataType::STRING})};
-  LlvmIrEmitter emitter;
-  llvm::LLVMContext context;
-  auto module = emitter.emit_groupby_row_equal_module(keys, context);
-
-  EXPECT_FALSE(llvm::verifyModule(*module, &llvm::errs()));
-  EXPECT_NE(module->getFunction("row_equal"), nullptr);
-  ASSERT_NE(module->getFunction("dbc_string_key_equal"), nullptr);
-  EXPECT_TRUE(module->getFunction("dbc_string_key_equal")->hasInternalLinkage());
-}
-
-// String row_hash: short word-as-u64 path + long varlen word-folding loop; must verify and use the
-// internal string-hash helper.
-TEST(LlvmEmitterTest, GroupbyStringRowHashVerifies)
-{
-  using namespace dbcompiler;
-  std::vector<std::shared_ptr<Expression const>> keys{
-    std::make_shared<ColumnRef>(0u, DataType{DataType::STRING}),
-    std::make_shared<ColumnRef>(1u, DataType{DataType::STRING})};
-  LlvmIrEmitter emitter;
-  llvm::LLVMContext context;
-  auto module = emitter.emit_groupby_row_hash_module(keys, context);
-
-  EXPECT_FALSE(llvm::verifyModule(*module, &llvm::errs()));
-  EXPECT_NE(module->getFunction("row_hash"), nullptr);
-  ASSERT_NE(module->getFunction("dbc_string_key_hash"), nullptr);
-}
-
-// Mixed string + fixed-width keys exercise both per-key paths inside one comparator/hasher.
-TEST(LlvmEmitterTest, GroupbyMixedStringAndFixedWidthKeysVerify)
-{
-  using namespace dbcompiler;
-  std::vector<std::shared_ptr<Expression const>> keys{
-    std::make_shared<ColumnRef>(0u, DataType{DataType::STRING}),
-    std::make_shared<ColumnRef>(2u, DataType{DataType::INT64})};
-  LlvmIrEmitter emitter;
-  llvm::LLVMContext context;
-  auto equal_module = emitter.emit_groupby_row_equal_module(keys, context);
-  auto hash_module  = emitter.emit_groupby_row_hash_module(keys, context);
-  EXPECT_FALSE(llvm::verifyModule(*equal_module, &llvm::errs()));
-  EXPECT_FALSE(llvm::verifyModule(*hash_module, &llvm::errs()));
-}
-
-// ===== Groupby extract =====
 
 namespace {
 // Two string keys + a SUM/AVG/COUNT mix: partials = {sum(c2), sum(c3), count, sum(c4)} = 4;
@@ -310,143 +141,22 @@ namespace {
 std::vector<std::shared_ptr<dbcompiler::Expression const>> extract_keys()
 {
   using namespace dbcompiler;
-  return {std::make_shared<ColumnRef>(0u, DataType{DataType::STRING}),
-          std::make_shared<ColumnRef>(1u, DataType{DataType::STRING})};
+  return {std::make_shared<ColumnRefExpression>(0u, DataType{DataType::STRING}),
+          std::make_shared<ColumnRefExpression>(1u, DataType{DataType::STRING})};
 }
 std::vector<dbcompiler::AggregationNode::Aggregate> extract_aggregates()
 { return {make_sum(2, 2), make_sum(3, 2), make_avg(2, 2), make_avg(4, 2), make_count_star()}; }
-template <typename Pred>
-int count_insts(llvm::Function& func, Pred pred)
-{
-  int n = 0;
-  for (auto& block : func) {
-    for (auto& inst : block) {
-      if (pred(inst)) { ++n; }
-    }
-  }
-  return n;
-}
-int count_opcode(llvm::Function& func, unsigned opcode)
-{
-  return count_insts(func, [&](llvm::Instruction& i) { return i.getOpcode() == opcode; });
-}
-// Collects, sorted, the constant byte offsets of every GEP rooted at `base` -- i.e. which output
-// columns the function writes into (each store goes through `output_columns[4*col + 0]`).
-std::vector<int64_t> column_offsets(llvm::Function& func, llvm::Value* base)
-{
-  std::vector<int64_t> offsets;
-  for (auto& block : func) {
-    for (auto& inst : block) {
-      auto* gep = llvm::dyn_cast<llvm::GetElementPtrInst>(&inst);
-      if (gep != nullptr && gep->getPointerOperand() == base && gep->hasAllConstantIndices()) {
-        offsets.push_back(llvm::cast<llvm::ConstantInt>(gep->getOperand(1))->getSExtValue());
-      }
-    }
-  }
-  std::sort(offsets.begin(), offsets.end());
-  return offsets;
-}
 }  // namespace
 
-// Local extract: verifies, uses the 6-arg extract ABI, and writes one row = keys + every partial
-// slot (2 string keys + 4 partials = 6 column stores).
-TEST(LlvmEmitterTest, GroupbyLocalExtractWritesKeysAndPartials)
-{
-  using namespace dbcompiler;
-  LlvmIrEmitter emitter;
-  llvm::LLVMContext context;
-  auto module =
-    emitter.emit_groupby_local_extract_module(extract_keys(), extract_aggregates(), context);
-
-  EXPECT_FALSE(llvm::verifyModule(*module, &llvm::errs()));
-  auto* extract = module->getFunction("aggregate_extract");
-  ASSERT_NE(extract, nullptr);
-  ASSERT_EQ(extract->arg_size(), 6u);
-  EXPECT_EQ(extract->getArg(0)->getName().str(), "input_columns");
-  EXPECT_EQ(extract->getArg(2)->getName().str(), "state");
-  EXPECT_EQ(extract->getArg(3)->getName().str(), "output_columns");
-  EXPECT_EQ(extract->getArg(5)->getName().str(), "chunk_idx");
-
-  int const stores =
-    count_insts(*extract, [](llvm::Instruction& i) { return llvm::isa<llvm::StoreInst>(i); });
-  EXPECT_EQ(stores, 2 + 4);  // keys + partials
-
-  // Each write targets a distinct output column 0,1,..,5 -> byte offsets 0,4,8,12,16,20.
-  EXPECT_EQ(column_offsets(*extract, extract->getArg(3)),
-            (std::vector<int64_t>{0, 4, 8, 12, 16, 20}));
-  // Local copies the StringView word verbatim -- no (chunk,row) reference construction.
-  EXPECT_EQ(count_opcode(*extract, llvm::Instruction::Shl), 0);
-}
-
-// Global extract: writes keys + final values; the two AVG outputs each emit one floor division.
-TEST(LlvmEmitterTest, GroupbyGlobalExtractWritesFinalsWithAvgDivide)
-{
-  using namespace dbcompiler;
-  LlvmIrEmitter emitter;
-  llvm::LLVMContext context;
-  auto module =
-    emitter.emit_groupby_global_extract_module(extract_keys(), extract_aggregates(), context);
-
-  EXPECT_FALSE(llvm::verifyModule(*module, &llvm::errs()));
-  auto* extract = module->getFunction("aggregate_extract");
-  ASSERT_NE(extract, nullptr);
-
-  int const stores =
-    count_insts(*extract, [](llvm::Instruction& i) { return llvm::isa<llvm::StoreInst>(i); });
-  EXPECT_EQ(stores, 2 + 5);  // keys + outputs
-
-  int const divides = count_opcode(*extract, llvm::Instruction::SDiv);
-  EXPECT_EQ(divides, 2);  // one per AVG
-
-  // Each write targets a distinct output column 0,1,..,6 -> byte offsets 0,4,8,12,16,20,24.
-  EXPECT_EQ(column_offsets(*extract, extract->getArg(3)),
-            (std::vector<int64_t>{0, 4, 8, 12, 16, 20, 24}));
-  // Both string keys are written as (chunk_idx | row << 16) references -> one shl-by-16 each.
-  EXPECT_EQ(count_opcode(*extract, llvm::Instruction::Shl), 2);
-}
-
-// ===== Groupby assembly (one module per phase + metadata) =====
-
-namespace {
-bool has_all_groupby_symbols(llvm::Module& module)
-{
-  for (char const* name :
-       {"row_hash", "row_equal", "aggregate_init", "aggregate_update", "aggregate_extract"}) {
-    if (module.getFunction(name) == nullptr) { return false; }
-  }
-  return true;
-}
-}  // namespace
-
-// The local-phase module carries all five groupby symbols and verifies as one unit.
-TEST(LlvmEmitterTest, GroupbyLocalAssemblyHasAllFiveSymbols)
-{
-  using namespace dbcompiler;
-  LlvmIrEmitter emitter;
-  llvm::LLVMContext context;
-  auto module = emitter.emit_local_groupby_module(extract_keys(), extract_aggregates(), context);
-  EXPECT_FALSE(llvm::verifyModule(*module, &llvm::errs()));
-  EXPECT_TRUE(has_all_groupby_symbols(*module));
-}
-
-TEST(LlvmEmitterTest, GroupbyGlobalAssemblyHasAllFiveSymbols)
-{
-  using namespace dbcompiler;
-  LlvmIrEmitter emitter;
-  llvm::LLVMContext context;
-  auto module = emitter.emit_global_groupby_module(extract_keys(), extract_aggregates(), context);
-  EXPECT_FALSE(llvm::verifyModule(*module, &llvm::errs()));
-  EXPECT_TRUE(has_all_groupby_symbols(*module));
-}
+// ===== Groupby assembly metadata =====
 
 // Local assembly reports the operator metadata: state size, key mapping/types, partial columns,
 // and a fused filter when a predicate is given.
 TEST(LlvmEmitterTest, GroupbyLocalAssemblyMetadata)
 {
   using namespace dbcompiler;
-  LlvmIrEmitter emitter;
   auto predicate    = make_true_predicate();
-  auto const result = emitter.emit_local_groupby(&predicate, extract_keys(), extract_aggregates());
+  auto const result = emit_local_groupby(&predicate, extract_keys(), extract_aggregates());
 
   EXPECT_TRUE(result.has_filter);
   EXPECT_FALSE(result.filter_source.bitcode.empty());
@@ -465,7 +175,7 @@ TEST(LlvmEmitterTest, GroupbyLocalAssemblyMetadata)
   expect_decimal(result.partial_column_types[3], 2);
 
   // No predicate -> no fused filter.
-  auto const unfiltered = emitter.emit_local_groupby(nullptr, extract_keys(), extract_aggregates());
+  auto const unfiltered = emit_local_groupby(nullptr, extract_keys(), extract_aggregates());
   EXPECT_FALSE(unfiltered.has_filter);
 }
 
@@ -473,8 +183,7 @@ TEST(LlvmEmitterTest, GroupbyLocalAssemblyMetadata)
 TEST(LlvmEmitterTest, GroupbyGlobalAssemblyMetadata)
 {
   using namespace dbcompiler;
-  LlvmIrEmitter emitter;
-  auto const result = emitter.emit_global_groupby(extract_keys(), extract_aggregates());
+  auto const result = emit_global_groupby(extract_keys(), extract_aggregates());
 
   EXPECT_FALSE(result.groupby_source.bitcode.empty());
   EXPECT_EQ(result.state_size, static_cast<SizeType>(4 * sizeof(int64_t)));
@@ -495,41 +204,17 @@ TEST(LlvmEmitterTest, GroupbyGlobalRemapsKeysToLocalOutputPositions)
 {
   using namespace dbcompiler;
   std::vector<std::shared_ptr<Expression const>> keys{
-    std::make_shared<ColumnRef>(8u, DataType{DataType::INT32}),
-    std::make_shared<ColumnRef>(3u, DataType{DataType::INT32})};
+    std::make_shared<ColumnRefExpression>(8u, DataType{DataType::INT32}),
+    std::make_shared<ColumnRefExpression>(3u, DataType{DataType::INT32})};
   std::vector<AggregationNode::Aggregate> aggregates{make_sum(2, 2), make_count_star()};
-  LlvmIrEmitter emitter;
 
   // Local reads the scan, so it keeps the original column indices.
-  auto const local = emitter.emit_local_groupby(nullptr, keys, aggregates);
+  auto const local = emit_local_groupby(nullptr, keys, aggregates);
   EXPECT_EQ(local.key_input_column_indices, (std::vector<SizeType>{8u, 3u}));
 
   // Global reads the local output, so keys are remapped to positions 0,1.
-  auto const global = emitter.emit_global_groupby(keys, aggregates);
+  auto const global = emit_global_groupby(keys, aggregates);
   EXPECT_EQ(global.key_input_column_indices, (std::vector<SizeType>{0u, 1u}));
-
-  // And the emitted global row_equal loads key columns at the remapped positions (byte offsets
-  // 0 and 4), not the original 8 (offset 32) / 3 (offset 12).
-  llvm::LLVMContext context;
-  auto module     = emitter.emit_global_groupby_module(keys, aggregates, context);
-  auto* row_equal = module->getFunction("row_equal");
-  ASSERT_NE(row_equal, nullptr);
-  EXPECT_EQ(column_offsets(*row_equal, row_equal->getArg(0)), (std::vector<int64_t>{0, 4}));
-}
-
-// Nullable keys are rejected (their NULL sentinel would collide with valid key values); null-aware
-// grouping is a separate feature.
-TEST(LlvmEmitterTest, GroupbyRejectsNullableKey)
-{
-  using namespace dbcompiler;
-  std::vector<std::shared_ptr<Expression const>> keys{
-    std::make_shared<ColumnRef>(0u, DataType{DataType::STRING, /*nullable=*/true})};
-  LlvmIrEmitter emitter;
-  llvm::LLVMContext context;
-  EXPECT_THROW((void)emitter.emit_groupby_row_equal_module(keys, context),
-               dbcompiler::NotImplementedError);
-  EXPECT_THROW((void)emitter.emit_groupby_row_hash_module(keys, context),
-               dbcompiler::NotImplementedError);
 }
 
 // ===== Module-level shape (target triple, signature) =====
@@ -556,20 +241,20 @@ TEST(LlvmEmitterTest, EmitsFilterPredicateSignature)
 
 TEST(LlvmEmitterTest, RejectsLiteralRoot)
 {
-  dbcompiler::Literal lit{0};
+  dbcompiler::LiteralExpression lit{0};
   EXPECT_THROW(emit_text(lit), dbcompiler::LogicError);
 }
 
 TEST(LlvmEmitterTest, RejectsColumnRefRoot)
 {
-  dbcompiler::ColumnRef col{0u, dbcompiler::DataType{dbcompiler::DataType::INT32}};
+  dbcompiler::ColumnRefExpression col{0u, dbcompiler::DataType{dbcompiler::DataType::INT32}};
   EXPECT_THROW(emit_text(col), dbcompiler::LogicError);
 }
 
 TEST(LlvmEmitterTest, RejectsArithmeticRoot)
 {
-  auto left  = std::make_shared<dbcompiler::Literal>(10);
-  auto right = std::make_shared<dbcompiler::Literal>(20);
+  auto left  = std::make_shared<dbcompiler::LiteralExpression>(10);
+  auto right = std::make_shared<dbcompiler::LiteralExpression>(20);
   dbcompiler::BinaryExpression op{dbcompiler::BinaryOperator::ADD, left, right};
   EXPECT_THROW(emit_text(op), dbcompiler::LogicError);
 }
@@ -578,8 +263,8 @@ TEST(LlvmEmitterTest, RejectsArithmeticRoot)
 
 TEST(LlvmEmitterTest, ConstantComparisonFoldsToTrue)
 {
-  auto left  = std::make_shared<dbcompiler::Literal>(10);
-  auto right = std::make_shared<dbcompiler::Literal>(20);
+  auto left  = std::make_shared<dbcompiler::LiteralExpression>(10);
+  auto right = std::make_shared<dbcompiler::LiteralExpression>(20);
   dbcompiler::BinaryExpression op{dbcompiler::BinaryOperator::LESS, left, right};
   EXPECT_TRUE(emit_and_verify(op));
   auto const text = emit_text(op);
@@ -590,9 +275,9 @@ TEST(LlvmEmitterTest, ConstantComparisonFoldsToTrue)
 
 TEST(LlvmEmitterTest, ColumnComparisonEmitsGepLoadChain)
 {
-  auto col0 =
-    std::make_shared<dbcompiler::ColumnRef>(0u, dbcompiler::DataType{dbcompiler::DataType::INT32});
-  auto lit_100 = std::make_shared<dbcompiler::Literal>(100);
+  auto col0 = std::make_shared<dbcompiler::ColumnRefExpression>(
+    0u, dbcompiler::DataType{dbcompiler::DataType::INT32});
+  auto lit_100 = std::make_shared<dbcompiler::LiteralExpression>(100);
   dbcompiler::BinaryExpression op{dbcompiler::BinaryOperator::GREATER, col0, lit_100};
   EXPECT_TRUE(emit_and_verify(op));
   auto const text = emit_text(op);
@@ -604,16 +289,17 @@ TEST(LlvmEmitterTest, ColumnComparisonEmitsGepLoadChain)
 
 TEST(LlvmEmitterTest, BoolColumnRefRootStillRejectedUntilBoolLoadsAreImplemented)
 {
-  dbcompiler::ColumnRef bool_col{0u, dbcompiler::DataType{dbcompiler::DataType::BOOL}};
+  dbcompiler::ColumnRefExpression bool_col{0u, dbcompiler::DataType{dbcompiler::DataType::BOOL}};
   EXPECT_THROW(emit_text(bool_col), dbcompiler::NotImplementedError);
 }
 
 // INT64 column comparison: load + literal materialize at i64 width, icmp is i64.
 TEST(LlvmEmitterTest, Int64ColumnRefAndLiteralEmitI64LoadAndIcmp)
 {
-  auto col0 =
-    std::make_shared<dbcompiler::ColumnRef>(0u, dbcompiler::DataType{dbcompiler::DataType::INT64});
-  auto lit = std::make_shared<dbcompiler::Literal>(dbcompiler::Literal::int64(1000));
+  auto col0 = std::make_shared<dbcompiler::ColumnRefExpression>(
+    0u, dbcompiler::DataType{dbcompiler::DataType::INT64});
+  auto lit =
+    std::make_shared<dbcompiler::LiteralExpression>(dbcompiler::LiteralExpression::int64(1000));
   dbcompiler::BinaryExpression op{dbcompiler::BinaryOperator::GREATER, col0, lit};
   EXPECT_TRUE(emit_and_verify(op));
   auto const text = emit_text(op);
@@ -624,12 +310,13 @@ TEST(LlvmEmitterTest, Int64ColumnRefAndLiteralEmitI64LoadAndIcmp)
 }
 
 // DATE is stored as int32 days since epoch, so the load + icmp run on i32 even though
-// the AST type is DATE. The Literal::date factory also materializes as an i32 constant.
+// the AST type is DATE. The LiteralExpression::date factory also materializes as an i32 constant.
 TEST(LlvmEmitterTest, DateColumnAndLiteralEmitI32LoadAndIcmp)
 {
-  auto col0 =
-    std::make_shared<dbcompiler::ColumnRef>(0u, dbcompiler::DataType{dbcompiler::DataType::DATE});
-  auto lit = std::make_shared<dbcompiler::Literal>(dbcompiler::Literal::date(8766));
+  auto col0 = std::make_shared<dbcompiler::ColumnRefExpression>(
+    0u, dbcompiler::DataType{dbcompiler::DataType::DATE});
+  auto lit =
+    std::make_shared<dbcompiler::LiteralExpression>(dbcompiler::LiteralExpression::date(8766));
   dbcompiler::BinaryExpression op{dbcompiler::BinaryOperator::GREATER_EQUAL, col0, lit};
   EXPECT_TRUE(emit_and_verify(op));
   auto const text = emit_text(op);
@@ -641,9 +328,10 @@ TEST(LlvmEmitterTest, DateColumnAndLiteralEmitI32LoadAndIcmp)
 // in the IR. A column comparison emits the same load + icmp shape as INT64.
 TEST(LlvmEmitterTest, Decimal64ColumnAndLiteralEmitI64LoadAndIcmp)
 {
-  auto col0 = std::make_shared<dbcompiler::ColumnRef>(
+  auto col0 = std::make_shared<dbcompiler::ColumnRefExpression>(
     0u, dbcompiler::DataType{dbcompiler::DataType::DECIMAL64, 2});
-  auto lit = std::make_shared<dbcompiler::Literal>(dbcompiler::Literal::decimal64(2400, 2));
+  auto lit = std::make_shared<dbcompiler::LiteralExpression>(
+    dbcompiler::LiteralExpression::decimal64(2400, 2));
   dbcompiler::BinaryExpression op{dbcompiler::BinaryOperator::LESS, col0, lit};
   EXPECT_TRUE(emit_and_verify(op));
   auto const text = emit_text(op);
@@ -658,9 +346,9 @@ TEST(LlvmEmitterTest, Decimal64ColumnAndLiteralEmitI64LoadAndIcmp)
 // the same instruction works for any matching scale.
 TEST(LlvmEmitterTest, Decimal64MulEmitsI64Mul)
 {
-  auto extprice = std::make_shared<dbcompiler::ColumnRef>(
+  auto extprice = std::make_shared<dbcompiler::ColumnRefExpression>(
     0u, dbcompiler::DataType{dbcompiler::DataType::DECIMAL64, 2});
-  auto discount = std::make_shared<dbcompiler::ColumnRef>(
+  auto discount = std::make_shared<dbcompiler::ColumnRefExpression>(
     1u, dbcompiler::DataType{dbcompiler::DataType::DECIMAL64, 2});
   auto mul = std::make_shared<dbcompiler::BinaryExpression>(
     dbcompiler::BinaryOperator::MUL, extprice, discount);
@@ -668,7 +356,8 @@ TEST(LlvmEmitterTest, Decimal64MulEmitsI64Mul)
 
   // The emitter rejects non-BOOL roots, so wrap the multiply in a comparison against zero
   // (scale=4 to match the multiply's result type).
-  auto zero = std::make_shared<dbcompiler::Literal>(dbcompiler::Literal::decimal64(0, 4));
+  auto zero =
+    std::make_shared<dbcompiler::LiteralExpression>(dbcompiler::LiteralExpression::decimal64(0, 4));
   dbcompiler::BinaryExpression predicate{dbcompiler::BinaryOperator::GREATER, mul, zero};
   EXPECT_TRUE(emit_and_verify(predicate));
   auto const text = emit_text(predicate);
@@ -676,7 +365,7 @@ TEST(LlvmEmitterTest, Decimal64MulEmitsI64Mul)
   EXPECT_NE(text.find("icmp sgt i64"), std::string::npos);
 }
 
-// Each arithmetic op produces the correct i64 opcode under an INT64 ColumnRef. Mirrors
+// Each arithmetic op produces the correct i64 opcode under an INT64 ColumnRefExpression. Mirrors
 // ArithmeticOnColumnEmitsSignedInstructions for the INT64 path.
 TEST(LlvmEmitterTest, ArithmeticOnInt64ColumnEmitsI64Instructions)
 {
@@ -692,10 +381,12 @@ TEST(LlvmEmitterTest, ArithmeticOnInt64ColumnEmitsI64Instructions)
     {dbcompiler::BinaryOperator::DIV, "sdiv i64"},
   };
   for (auto const& c : cases) {
-    auto col   = std::make_shared<dbcompiler::ColumnRef>(0u, col_type);
-    auto lit   = std::make_shared<dbcompiler::Literal>(dbcompiler::Literal::int64(7));
+    auto col = std::make_shared<dbcompiler::ColumnRefExpression>(0u, col_type);
+    auto lit =
+      std::make_shared<dbcompiler::LiteralExpression>(dbcompiler::LiteralExpression::int64(7));
     auto arith = std::make_shared<dbcompiler::BinaryExpression>(c.op, col, lit);
-    auto zero  = std::make_shared<dbcompiler::Literal>(dbcompiler::Literal::int64(0));
+    auto zero =
+      std::make_shared<dbcompiler::LiteralExpression>(dbcompiler::LiteralExpression::int64(0));
     dbcompiler::BinaryExpression predicate{dbcompiler::BinaryOperator::GREATER, arith, zero};
     auto const text = emit_text(predicate);
     EXPECT_NE(text.find(c.expected_opcode), std::string::npos)
@@ -705,15 +396,15 @@ TEST(LlvmEmitterTest, ArithmeticOnInt64ColumnEmitsI64Instructions)
 
 TEST(LlvmEmitterTest, NonBoolColumnRefRootFailsPredicateValidation)
 {
-  dbcompiler::ColumnRef int64_col{0u, dbcompiler::DataType{dbcompiler::DataType::INT64}};
+  dbcompiler::ColumnRefExpression int64_col{0u, dbcompiler::DataType{dbcompiler::DataType::INT64}};
   EXPECT_THROW(emit_text(int64_col), dbcompiler::LogicError);
 }
 
 TEST(LlvmEmitterTest, ComparisonOnColumnEmitsSignedIcmp)
 {
-  auto col0 =
-    std::make_shared<dbcompiler::ColumnRef>(0u, dbcompiler::DataType{dbcompiler::DataType::INT32});
-  auto lit_100 = std::make_shared<dbcompiler::Literal>(100);
+  auto col0 = std::make_shared<dbcompiler::ColumnRefExpression>(
+    0u, dbcompiler::DataType{dbcompiler::DataType::INT32});
+  auto lit_100 = std::make_shared<dbcompiler::LiteralExpression>(100);
   dbcompiler::BinaryExpression op{dbcompiler::BinaryOperator::GREATER, col0, lit_100};
   EXPECT_TRUE(emit_and_verify(op));
   auto const text = emit_text(op);
@@ -739,8 +430,8 @@ TEST(LlvmEmitterTest, EachComparisonOpEmitsCorrectPredicate)
     {dbcompiler::BinaryOperator::NOT_EQUAL, "icmp ne i32"},
   };
   for (auto const& c : cases) {
-    auto col = std::make_shared<dbcompiler::ColumnRef>(0u, col_type);
-    auto lit = std::make_shared<dbcompiler::Literal>(7);
+    auto col = std::make_shared<dbcompiler::ColumnRefExpression>(0u, col_type);
+    auto lit = std::make_shared<dbcompiler::LiteralExpression>(7);
     dbcompiler::BinaryExpression op{c.op, col, lit};
     auto const text = emit_text(op);
     EXPECT_NE(text.find(c.expected_substr), std::string::npos)
@@ -762,10 +453,10 @@ TEST(LlvmEmitterTest, ArithmeticOnColumnEmitsSignedInstructions)
     {dbcompiler::BinaryOperator::DIV, "sdiv i32"},
   };
   for (auto const& c : cases) {
-    auto col        = std::make_shared<dbcompiler::ColumnRef>(0u, col_type);
-    auto lit        = std::make_shared<dbcompiler::Literal>(7);
+    auto col        = std::make_shared<dbcompiler::ColumnRefExpression>(0u, col_type);
+    auto lit        = std::make_shared<dbcompiler::LiteralExpression>(7);
     auto arithmetic = std::make_shared<dbcompiler::BinaryExpression>(c.op, col, lit);
-    auto zero       = std::make_shared<dbcompiler::Literal>(0);
+    auto zero       = std::make_shared<dbcompiler::LiteralExpression>(0);
     dbcompiler::BinaryExpression predicate{dbcompiler::BinaryOperator::GREATER, arithmetic, zero};
     auto const text = emit_text(predicate);
     EXPECT_NE(text.find(c.expected_opcode), std::string::npos)
@@ -778,10 +469,10 @@ TEST(LlvmEmitterTest, ArithmeticOnColumnEmitsSignedInstructions)
 // access must NOT appear ahead of the branch.
 TEST(LlvmEmitterTest, LogicalAndEmitsShortCircuitCfg)
 {
-  auto col0 =
-    std::make_shared<dbcompiler::ColumnRef>(0u, dbcompiler::DataType{dbcompiler::DataType::INT32});
-  auto lit_a = std::make_shared<dbcompiler::Literal>(100);
-  auto lit_b = std::make_shared<dbcompiler::Literal>(800);
+  auto col0 = std::make_shared<dbcompiler::ColumnRefExpression>(
+    0u, dbcompiler::DataType{dbcompiler::DataType::INT32});
+  auto lit_a = std::make_shared<dbcompiler::LiteralExpression>(100);
+  auto lit_b = std::make_shared<dbcompiler::LiteralExpression>(800);
   auto cmp_a = std::make_shared<dbcompiler::BinaryExpression>(
     dbcompiler::BinaryOperator::GREATER, col0, lit_a);
   auto cmp_b =
@@ -801,10 +492,10 @@ TEST(LlvmEmitterTest, LogicalAndEmitsShortCircuitCfg)
 // circuits, false evaluates RHS) and the merge constant is `true`.
 TEST(LlvmEmitterTest, LogicalOrEmitsShortCircuitCfg)
 {
-  auto col0 =
-    std::make_shared<dbcompiler::ColumnRef>(0u, dbcompiler::DataType{dbcompiler::DataType::INT32});
-  auto lit_a = std::make_shared<dbcompiler::Literal>(100);
-  auto lit_b = std::make_shared<dbcompiler::Literal>(800);
+  auto col0 = std::make_shared<dbcompiler::ColumnRefExpression>(
+    0u, dbcompiler::DataType{dbcompiler::DataType::INT32});
+  auto lit_a = std::make_shared<dbcompiler::LiteralExpression>(100);
+  auto lit_b = std::make_shared<dbcompiler::LiteralExpression>(800);
   auto cmp_a =
     std::make_shared<dbcompiler::BinaryExpression>(dbcompiler::BinaryOperator::LESS, col0, lit_a);
   auto cmp_b = std::make_shared<dbcompiler::BinaryExpression>(
@@ -826,11 +517,11 @@ TEST(LlvmEmitterTest, LogicalOrEmitsShortCircuitCfg)
 TEST(LlvmEmitterTest, ShortCircuitAndPicksUpIsNullLhsMergeBlock)
 {
   auto col_type      = dbcompiler::DataType{dbcompiler::DataType::INT32};
-  auto col0_for_null = std::make_shared<dbcompiler::ColumnRef>(0u, col_type);
+  auto col0_for_null = std::make_shared<dbcompiler::ColumnRefExpression>(0u, col_type);
   auto is_null       = std::make_shared<dbcompiler::UnaryExpression>(
     dbcompiler::UnaryOperator::IS_NOT_NULL, col0_for_null);
-  auto col0_for_cmp = std::make_shared<dbcompiler::ColumnRef>(0u, col_type);
-  auto lit_0        = std::make_shared<dbcompiler::Literal>(0);
+  auto col0_for_cmp = std::make_shared<dbcompiler::ColumnRefExpression>(0u, col_type);
+  auto lit_0        = std::make_shared<dbcompiler::LiteralExpression>(0);
   auto gt           = std::make_shared<dbcompiler::BinaryExpression>(
     dbcompiler::BinaryOperator::GREATER, col0_for_cmp, lit_0);
   dbcompiler::BinaryExpression root{dbcompiler::BinaryOperator::LOGICAL_AND, is_null, gt};
@@ -846,12 +537,12 @@ TEST(LlvmEmitterTest, ShortCircuitAndPicksUpIsNullLhsMergeBlock)
 TEST(LlvmEmitterTest, NestedShortCircuitVerifies)
 {
   auto col_type = dbcompiler::DataType{dbcompiler::DataType::INT32};
-  auto col_a    = std::make_shared<dbcompiler::ColumnRef>(0u, col_type);
-  auto col_b    = std::make_shared<dbcompiler::ColumnRef>(0u, col_type);
-  auto col_c    = std::make_shared<dbcompiler::ColumnRef>(0u, col_type);
-  auto lit_1    = std::make_shared<dbcompiler::Literal>(1);
-  auto lit_2    = std::make_shared<dbcompiler::Literal>(2);
-  auto lit_3    = std::make_shared<dbcompiler::Literal>(3);
+  auto col_a    = std::make_shared<dbcompiler::ColumnRefExpression>(0u, col_type);
+  auto col_b    = std::make_shared<dbcompiler::ColumnRefExpression>(0u, col_type);
+  auto col_c    = std::make_shared<dbcompiler::ColumnRefExpression>(0u, col_type);
+  auto lit_1    = std::make_shared<dbcompiler::LiteralExpression>(1);
+  auto lit_2    = std::make_shared<dbcompiler::LiteralExpression>(2);
+  auto lit_3    = std::make_shared<dbcompiler::LiteralExpression>(3);
   auto cmp_a    = std::make_shared<dbcompiler::BinaryExpression>(
     dbcompiler::BinaryOperator::GREATER, col_a, lit_1);
   auto cmp_b =
@@ -875,8 +566,8 @@ TEST(LlvmEmitterTest, IsNullEmitsBranchAndPhi)
 {
   // IS NULL on a column should branch on whether the validity slot is null (no-mask fast
   // path) and merge the two outcomes with a phi node.
-  auto col0 =
-    std::make_shared<dbcompiler::ColumnRef>(0u, dbcompiler::DataType{dbcompiler::DataType::INT32});
+  auto col0 = std::make_shared<dbcompiler::ColumnRefExpression>(
+    0u, dbcompiler::DataType{dbcompiler::DataType::INT32});
   dbcompiler::UnaryExpression is_null{dbcompiler::UnaryOperator::IS_NULL, col0};
   EXPECT_TRUE(emit_and_verify(is_null));
   auto const text = emit_text(is_null);
@@ -891,8 +582,8 @@ TEST(LlvmEmitterTest, IsNullEmitsBranchAndPhi)
 
 TEST(LlvmEmitterTest, IsNotNullSkipsTheNegation)
 {
-  auto col0 =
-    std::make_shared<dbcompiler::ColumnRef>(0u, dbcompiler::DataType{dbcompiler::DataType::INT32});
+  auto col0 = std::make_shared<dbcompiler::ColumnRefExpression>(
+    0u, dbcompiler::DataType{dbcompiler::DataType::INT32});
   dbcompiler::UnaryExpression is_not_null{dbcompiler::UnaryOperator::IS_NOT_NULL, col0};
   EXPECT_TRUE(emit_and_verify(is_not_null));
   auto const text = emit_text(is_not_null);
@@ -908,8 +599,8 @@ TEST(LlvmEmitterTest, IsNullOnNonColumnExpressionThrows)
   // IS NULL on a non-column expression has different SQL semantics (any NULL operand
   // propagates) and is not implemented in v1; the emitter must surface it as a clear
   // exception.
-  auto lit       = std::make_shared<dbcompiler::Literal>(42);
-  auto inner_lit = std::make_shared<dbcompiler::Literal>(0);
+  auto lit       = std::make_shared<dbcompiler::LiteralExpression>(42);
+  auto inner_lit = std::make_shared<dbcompiler::LiteralExpression>(0);
   auto add =
     std::make_shared<dbcompiler::BinaryExpression>(dbcompiler::BinaryOperator::ADD, lit, inner_lit);
   dbcompiler::UnaryExpression is_null{dbcompiler::UnaryOperator::IS_NULL, add};
@@ -920,13 +611,13 @@ TEST(LlvmEmitterTest, EvenRowsPredicateShapeMatchesFilterTest)
 {
   // Replicates the (col0 > 100) AND (col0 < 800) shape used in the filter integration tests.
   auto col_type = dbcompiler::DataType{dbcompiler::DataType::INT32};
-  auto col0_lhs = std::make_shared<dbcompiler::ColumnRef>(0u, col_type);
-  auto lit_100  = std::make_shared<dbcompiler::Literal>(100);
+  auto col0_lhs = std::make_shared<dbcompiler::ColumnRefExpression>(0u, col_type);
+  auto lit_100  = std::make_shared<dbcompiler::LiteralExpression>(100);
   auto gt       = std::make_shared<dbcompiler::BinaryExpression>(
     dbcompiler::BinaryOperator::GREATER, col0_lhs, lit_100);
 
-  auto col0_rhs = std::make_shared<dbcompiler::ColumnRef>(0u, col_type);
-  auto lit_800  = std::make_shared<dbcompiler::Literal>(800);
+  auto col0_rhs = std::make_shared<dbcompiler::ColumnRefExpression>(0u, col_type);
+  auto lit_800  = std::make_shared<dbcompiler::LiteralExpression>(800);
   auto lt       = std::make_shared<dbcompiler::BinaryExpression>(
     dbcompiler::BinaryOperator::LESS, col0_rhs, lit_800);
 

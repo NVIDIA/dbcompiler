@@ -10,8 +10,20 @@
  * its affiliates is strictly prohibited.
  */
 
-// TODO (2 versions -> 1 version): Revise or delete this file (folds into reduce_kernel.cu) once
-// unified to dual-index.
-#define DBCOMPILER_REDUCE_WITH_FILTER  1
-#define DBCOMPILER_REDUCE_WITH_PRELOAD 1
-#include "reduce_kernel_impl.cuh"
+#pragma once
+
+#include <dbcompiler/types.hpp>
+
+namespace llvm {
+class LLVMContext;
+class Type;
+}  // namespace llvm
+
+namespace dbcompiler {
+
+/**
+ * @brief Returns the LLVM storage type for the fixed-width buffer of a DataType.
+ */
+[[nodiscard]] llvm::Type* fixed_width_llvm_type(llvm::LLVMContext& context, DataType type);
+
+}  // namespace dbcompiler

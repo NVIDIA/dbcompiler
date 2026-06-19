@@ -91,9 +91,18 @@ add_library(dbcompiler
   src/operator/sort/sort.cpp
   src/operator/sort/sort_helper.cu
   src/operator/table_scan/table_scan.cpp
-  src/plan/aggregate_layout.cpp
-  src/plan/expression_compiler.cpp
-  src/plan/llvm_emitter.cpp
+  src/llvm/aggregate_layout.cpp
+  src/llvm/column_access.cpp
+  src/llvm/expression_compiler.cpp
+  src/llvm/filter.cpp
+  src/llvm/groupby.cpp
+  src/llvm/hash.cpp
+  src/llvm/module.cpp
+  src/llvm/reduce.cpp
+  src/llvm/row_comparator.cpp
+  src/llvm/sort.cpp
+  src/llvm/table.cpp
+  src/llvm/types.cpp
   src/operator/reduce/reduce.cpp
   src/primitive/concatenate.cu
   src/primitive/hash_map.cpp
@@ -151,9 +160,6 @@ add_library(dbcompiler_ltoir STATIC
   src/operator/local_groupby/preagg_mapping_filtered_kernel.cu
   src/operator/local_groupby/preagg_mapping_kernel.cu
   src/operator/reduce/reduce_kernel.cu
-  # TODO (2 versions -> 1 version): Revise or delete this preload-kernel source once unified to
-  # dual-index.
-  src/operator/reduce/reduce_preload_kernel.cu
   src/operator/reduce/reduce_unfiltered_kernel.cu
   src/operator/sort/sort_kernel.cu
 )
@@ -169,10 +175,6 @@ set(FILTER_KERNEL_LTOIR_PATH
   "${CMAKE_CURRENT_BINARY_DIR}/CMakeFiles/dbcompiler_ltoir.dir/src/operator/filter/filter_kernel.cu.o")
 set(REDUCE_FILTERED_KERNEL_LTOIR_PATH
   "${CMAKE_CURRENT_BINARY_DIR}/CMakeFiles/dbcompiler_ltoir.dir/src/operator/reduce/reduce_kernel.cu.o")
-# TODO (2 versions -> 1 version): Revise or delete this preload-kernel LTOIR path once unified to
-# dual-index.
-set(REDUCE_PRELOAD_KERNEL_LTOIR_PATH
-  "${CMAKE_CURRENT_BINARY_DIR}/CMakeFiles/dbcompiler_ltoir.dir/src/operator/reduce/reduce_preload_kernel.cu.o")
 set(REDUCE_UNFILTERED_KERNEL_LTOIR_PATH
   "${CMAKE_CURRENT_BINARY_DIR}/CMakeFiles/dbcompiler_ltoir.dir/src/operator/reduce/reduce_unfiltered_kernel.cu.o")
 set(GROUPBY_INIT_LTOIR_PATH
@@ -213,9 +215,6 @@ set(SORT_KERNEL_LTOIR_PATH
 target_compile_definitions(dbcompiler PRIVATE
   FILTER_KERNEL_LTOIR_PATH="${FILTER_KERNEL_LTOIR_PATH}"
   REDUCE_FILTERED_KERNEL_LTOIR_PATH="${REDUCE_FILTERED_KERNEL_LTOIR_PATH}"
-  # TODO (2 versions -> 1 version): Revise or delete this preload-kernel LTOIR define once unified
-  # to dual-index.
-  REDUCE_PRELOAD_KERNEL_LTOIR_PATH="${REDUCE_PRELOAD_KERNEL_LTOIR_PATH}"
   REDUCE_UNFILTERED_KERNEL_LTOIR_PATH="${REDUCE_UNFILTERED_KERNEL_LTOIR_PATH}"
   GROUPBY_INIT_LTOIR_PATH="${GROUPBY_INIT_LTOIR_PATH}"
   LOCAL_GROUPBY_ACCUMULATE_FILTERED_LTOIR_PATH="${LOCAL_GROUPBY_ACCUMULATE_FILTERED_LTOIR_PATH}"

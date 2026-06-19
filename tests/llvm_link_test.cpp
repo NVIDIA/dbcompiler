@@ -68,7 +68,7 @@ TEST(LlvmLinkTest, NvvmIrVersionQueryable)
   int dbg_minor = 0;
   ASSERT_EQ(nvvmIRVersion(&ir_major, &ir_minor, &dbg_major, &dbg_minor), NVVM_SUCCESS);
   // Log the actual NVVM IR version so the build output records which IR variant this
-  // libNVVM accepts. Phase 3 (LlvmIrEmitter) will emit bitcode compatible with this.
+  // libNVVM accepts. Phase 3 (the LLVM emitter) will emit bitcode compatible with this.
   std::cerr << "  [libNVVM] IR version " << ir_major << "." << ir_minor << ", debug " << dbg_major
             << "." << dbg_minor << "\n";
   EXPECT_GT(ir_major, 0);

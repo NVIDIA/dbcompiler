@@ -74,19 +74,18 @@ std::string build_filter_src()
 using namespace dbcompiler;
 
 extern "C" __device__ bool filter_predicate(ColumnLayout const* cols,
-                                            CompressionMetadata const* meta,
                                             void const* shared_base,
                                             unsigned int local_idx,
                                             unsigned int global_idx) {
-  int const ship_date = for_bitpack_staged_data<int>(cols, meta, shared_base, 3u, local_idx);
+  int const ship_date = for_bitpack_staged_data<int>(cols, shared_base, 3u, local_idx);
   if (ship_date < 8766 || ship_date > 9130) { return false; }
 
   long long const discount =
-      for_bitpack_staged_data<long long>(cols, meta, shared_base, 2u, local_idx);
+      for_bitpack_staged_data<long long>(cols, shared_base, 2u, local_idx);
   if (discount < 5 || discount > 7) { return false; }
 
   long long const quantity =
-      for_bitpack_staged_data<long long>(cols, meta, shared_base, 0u, local_idx);
+      for_bitpack_staged_data<long long>(cols, shared_base, 0u, local_idx);
   return quantity < 2400;
 }
 )";
@@ -107,14 +106,13 @@ std::string const update_src = R"(
 using namespace dbcompiler;
 
 extern "C" __device__ void aggregate_update(ColumnLayout const* cols,
-                                            CompressionMetadata const* meta,
                                             void const* shared_base,
                                             unsigned int local_idx,
                                             unsigned int global_idx,
                                             void* aggregate) {
   long long const discount =
-      for_bitpack_staged_data<long long>(cols, meta, shared_base, 2u, local_idx);
-  long long const extendedprice = for_bitpack_global_data<long long>(cols, meta, 1u, global_idx);
+      for_bitpack_staged_data<long long>(cols, shared_base, 2u, local_idx);
+  long long const extendedprice = for_bitpack_global_data<long long>(cols, 1u, global_idx);
 
   // The preload kernel hands each thread its own (uncontended) accumulator slot, so the per-row
   // update is a plain add; cross-thread/-block combination happens in aggregate_merge.
@@ -190,14 +188,13 @@ int main(int argc, char** argv)
 
   std::string const filter_src = build_filter_src();
 
-  // 2. JIT compile the four aggregate fragments and the filter predicate (preload-kernel variant).
+  // 2. JIT compile the four aggregate fragments and the filter predicate.
   auto const jit_start = std::chrono::steady_clock::now();
   dbcompiler::ReduceCodeContainer code(dbcompiler::NvrtcSource{init_src, "aggregate_init.cu"},
                                        dbcompiler::NvrtcSource{update_src, "aggregate_update.cu"},
                                        dbcompiler::NvrtcSource{merge_src, "aggregate_merge.cu"},
                                        dbcompiler::NvrtcSource{extract_src, "aggregate_extract.cu"},
-                                       dbcompiler::NvrtcSource{filter_src, "filter_predicate.cu"},
-                                       dbcompiler::ReducePreloadTag{});
+                                       dbcompiler::NvrtcSource{filter_src, "filter_predicate.cu"});
   auto const jit_end = std::chrono::steady_clock::now();
 
   std::unique_ptr<dbcompiler::Table> result;

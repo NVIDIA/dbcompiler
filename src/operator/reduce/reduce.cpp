@@ -88,31 +88,7 @@ ReduceCodeContainer::ReduceCodeContainer(NvvmSource agg_source, NvvmSource filte
 {
 }
 
-// TODO (2 versions -> 1 version): Revise or delete this preload ctor once unified to dual-index.
-ReduceCodeContainer::ReduceCodeContainer(NvrtcSource init_source,
-                                         NvrtcSource update_source,
-                                         NvrtcSource merge_source,
-                                         NvrtcSource extract_source,
-                                         NvrtcSource filter_source,
-                                         ReducePreloadTag)
-  : ltoir_module_{{std::move(init_source),
-                   std::move(update_source),
-                   std::move(merge_source),
-                   std::move(extract_source),
-                   std::move(filter_source)},
-                  {},
-                  {KernelObject{REDUCE_PRELOAD_KERNEL_LTOIR_PATH, "reduce_preload_kernel"}}},
-    init_kernel_{ltoir_module_.get_function("reduce_init_kernel")},
-    accumulate_kernel_{ltoir_module_.get_function("reduce_accumulate_kernel")},
-    extract_kernel_{ltoir_module_.get_function("reduce_extract_kernel")},
-    is_preload_{true}
-{
-}
-
 JitTimings const& ReduceCodeContainer::jit_timings() const { return ltoir_module_.jit_timings(); }
-
-// TODO (2 versions -> 1 version): Revise or delete is_preload() once unified to dual-index.
-bool ReduceCodeContainer::is_preload() const { return is_preload_; }
 
 CUfunction ReduceCodeContainer::init_kernel() const { return init_kernel_; }
 CUfunction ReduceCodeContainer::accumulate_kernel() const { return accumulate_kernel_; }
@@ -138,30 +114,21 @@ ReduceOperator::ReduceOperator(ReduceCodeContainer const* code,
     block_size_{block_size}
 {
   DBCOMPILER_EXPECTS(agg_state_size_ > 0, "ReduceOperator: agg_state_size must be positive");
+  // Each thread owns a private shared agg slot, so cap per-thread state to keep that region small.
+  DBCOMPILER_EXPECTS(
+    agg_state_size_ <= static_cast<SizeType>(reduce_internal::max_private_state_bytes),
+    "ReduceOperator: agg_state_size exceeds the per-thread private-state cap "
+    "(reduce_internal::max_private_state_bytes)");
   DBCOMPILER_EXPECTS(preload_tile_rows_ > 0 && preload_tile_rows_ % 128 == 0,
                      "ReduceOperator: preload_tile_rows must be a positive multiple of 128");
-  // Power-of-two for the tree reduction; can only narrow below the kernel's launch-bounds ceiling.
-  DBCOMPILER_EXPECTS(block_size_ >= 32 && block_size_ % 32 == 0 &&
-                       (block_size_ & (block_size_ - 1)) == 0 &&
-                       block_size_ <= reduce_internal::block_size_ceiling,
-                     "ReduceOperator: block_size must be a power of two, a multiple of 32, "
-                     "and <= the kernel launch-bounds ceiling");
+  // Power-of-two for the tree reduction.
+  DBCOMPILER_EXPECTS(
+    block_size_ >= 32 && block_size_ % 32 == 0 && (block_size_ & (block_size_ - 1)) == 0,
+    "ReduceOperator: block_size must be a power of two and a multiple of 32");
   // Tile >= block so no thread idles (each block folds one tile, grid-striding over its rows).
   DBCOMPILER_EXPECTS(preload_tile_rows_ >= block_size_,
                      "ReduceOperator: preload_tile_rows must be >= block_size so each tile fills "
                      "the block");
-  DBCOMPILER_EXPECTS(
-    static_cast<std::size_t>(reduce_internal::num_agg_locations) * agg_state_size_ <=
-      static_cast<std::size_t>(reduce_internal::max_shared_bytes),
-    "ReduceOperator: 32 * agg_state_size exceeds the shared-memory safety limit");
-  // TODO (2 versions -> 1 version): Revise or delete this preload/plain consistency check once
-  // unified to dual-index.
-  // The preload-column set and the linked kernel variant must agree: a non-empty set requires the
-  // preload kernel (dual-index fragment ABI), and the plain kernel must be paired with an empty
-  // set.
-  DBCOMPILER_EXPECTS(preload_columns_.empty() != code_->is_preload(),
-                     "ReduceOperator: preload_columns must be non-empty iff the code container "
-                     "links the preload kernel variant");
 
   // Initialize the global aggregate state via the JIT-linked aggregate_init fragment.
   auto state_ptr = global_state_.data();
@@ -181,50 +148,14 @@ OperatorState ReduceOperator::execute(std::unique_ptr<Table> input,
   if (input == nullptr || input->num_rows() == 0) { return OperatorState::finished; }
 
   SizeType const num_rows = input->num_rows();
-
-  if (preload_columns_.empty()) {
-    // The plain accumulate kernel reads every column densely; compressed columns require the
-    // compression-aware preload path.
-    for (SizeType col = 0; col < input->num_columns(); ++col) {
-      DBCOMPILER_EXPECTS(input->column(col)->data_compression() == Compression::NONE,
-                         "ReduceOperator: compressed columns require a non-empty preload set",
-                         NotImplementedError);
-    }
-
-    auto const device_column_ptrs = input->column_device_ptrs(stream, mr);
-    SizeType const grid_size      = std::min(divide_round_up(num_rows, reduce_internal::block_size),
-                                             reduce_internal::max_grid_size);
-    unsigned int const shared_bytes = reduce_internal::num_agg_locations * agg_state_size_;
-
-    auto columns_ptr    = device_column_ptrs->data();
-    auto num_rows_arg   = num_rows;
-    auto state_ptr      = global_state_.data();
-    auto state_size_arg = agg_state_size_;
-    void* args[]        = {&columns_ptr, &num_rows_arg, &state_ptr, &state_size_arg};
-
-    DBCOMPILER_CU_TRY(cuLaunchKernel(code_->accumulate_kernel(),
-                                     grid_size,
-                                     1,
-                                     1,
-                                     reduce_internal::block_size,
-                                     1,
-                                     1,
-                                     shared_bytes,
-                                     stream.value(),
-                                     args,
-                                     nullptr));
-    stream.synchronize();
-    return OperatorState::finished;
-  }
-
-  launch_preload(std::move(input), num_rows, stream, mr);
+  launch(std::move(input), num_rows, stream, mr);
   return OperatorState::finished;
 }
 
-void ReduceOperator::launch_preload(std::unique_ptr<Table> input,
-                                    SizeType num_rows,
-                                    rmm::cuda_stream_view stream,
-                                    rmm::device_async_resource_ref mr)
+void ReduceOperator::launch(std::unique_ptr<Table> input,
+                            SizeType num_rows,
+                            rmm::cuda_stream_view stream,
+                            rmm::device_async_resource_ref mr)
 {
   SizeType const num_cols = input->num_columns();
   DBCOMPILER_EXPECTS(
@@ -293,18 +224,10 @@ void ReduceOperator::launch_preload(std::unique_ptr<Table> input,
     tile_buffer_bytes += reservation;
   }
 
-  // Each thread owns a private shared agg slot, so cap per-thread state to keep that region small.
-  DBCOMPILER_EXPECTS(
-    agg_state_size_ <= static_cast<SizeType>(reduce_internal::max_private_state_bytes),
-    "ReduceOperator: preload path supports aggregate state up to "
-    "max_private_state_bytes",
-    NotImplementedError);
-
   // Dynamic shared memory holds only the per-thread aggregate slots and the per-column tile
   // buffers.
   std::size_t const smem_bytes =
-    reduce_internal::align_up(static_cast<std::size_t>(block_size_) * agg_state_size_,
-                              std::size_t{16}) +
+    align_up(static_cast<std::size_t>(block_size_) * agg_state_size_, std::size_t{16}) +
     tile_buffer_bytes;
 
   int const smem_optin = max_shared_memory_per_block_optin();

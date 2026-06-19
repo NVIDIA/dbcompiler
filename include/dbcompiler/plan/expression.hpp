@@ -22,8 +22,8 @@
 
 namespace dbcompiler {
 
-class Literal;
-class ColumnRef;
+class LiteralExpression;
+class ColumnRefExpression;
 class BinaryExpression;
 class UnaryExpression;
 
@@ -35,11 +35,11 @@ class UnaryExpression;
  */
 class ExpressionVisitor {
  public:
-  virtual ~ExpressionVisitor()                = default;
-  virtual void visit(Literal const&)          = 0;
-  virtual void visit(ColumnRef const&)        = 0;
-  virtual void visit(BinaryExpression const&) = 0;
-  virtual void visit(UnaryExpression const&)  = 0;
+  virtual ~ExpressionVisitor()                   = default;
+  virtual void visit(LiteralExpression const&)   = 0;
+  virtual void visit(ColumnRefExpression const&) = 0;
+  virtual void visit(BinaryExpression const&)    = 0;
+  virtual void visit(UnaryExpression const&)     = 0;
 };
 
 /**
@@ -69,31 +69,33 @@ class Expression {
  * 10^-scale is the represented value, with the scale carried on the literal's `DataType`.
  * Each typed accessor throws `LogicError` when called on a literal of a different type.
  */
-class Literal : public Expression {
+class LiteralExpression : public Expression {
  public:
   /// INT32 literal. Existing call sites use this ctor; non-INT32 literals go through the
   /// named factories below.
-  explicit Literal(int32_t value) : Expression{DataType{DataType::INT32}}, value_{value} {}
+  explicit LiteralExpression(int32_t value) : Expression{DataType{DataType::INT32}}, value_{value}
+  {
+  }
 
   /// Constructs an INT64 literal.
-  [[nodiscard]] static Literal int64(int64_t value)
-  { return Literal{DataType{DataType::INT64}, value}; }
+  [[nodiscard]] static LiteralExpression int64(int64_t value)
+  { return LiteralExpression{DataType{DataType::INT64}, value}; }
 
   /// Constructs a DATE literal storing days since the Unix epoch (1970-01-01).
-  [[nodiscard]] static Literal date(int32_t days_since_epoch)
-  { return Literal{DataType{DataType::DATE}, days_since_epoch}; }
+  [[nodiscard]] static LiteralExpression date(int32_t days_since_epoch)
+  { return LiteralExpression{DataType{DataType::DATE}, days_since_epoch}; }
 
   /// Constructs a DECIMAL64 literal. The represented value equals `raw_value * 10^-scale`;
   /// callers must encode the scale explicitly (no implicit rescale in v1). Example: 24.00 as
   /// DECIMAL(_, scale=2) is `decimal64(2400, 2)`.
-  [[nodiscard]] static Literal decimal64(int64_t raw_value, int32_t scale)
-  { return Literal{DataType{DataType::DECIMAL64, scale}, raw_value}; }
+  [[nodiscard]] static LiteralExpression decimal64(int64_t raw_value, int32_t scale)
+  { return LiteralExpression{DataType{DataType::DECIMAL64, scale}, raw_value}; }
 
   /// Returns the INT32 value. Throws if this literal is not INT32-typed.
   [[nodiscard]] int32_t value() const
   {
     DBCOMPILER_EXPECTS(type().type_id() == DataType::INT32,
-                       "Literal::value() called on a non-INT32 literal");
+                       "LiteralExpression::value() called on a non-INT32 literal");
     return std::get<int32_t>(value_);
   }
 
@@ -101,7 +103,7 @@ class Literal : public Expression {
   [[nodiscard]] int64_t int64_value() const
   {
     DBCOMPILER_EXPECTS(type().type_id() == DataType::INT64,
-                       "Literal::int64_value() called on a non-INT64 literal");
+                       "LiteralExpression::int64_value() called on a non-INT64 literal");
     return std::get<int64_t>(value_);
   }
 
@@ -110,7 +112,7 @@ class Literal : public Expression {
   [[nodiscard]] int32_t date_value() const
   {
     DBCOMPILER_EXPECTS(type().type_id() == DataType::DATE,
-                       "Literal::date_value() called on a non-DATE literal");
+                       "LiteralExpression::date_value() called on a non-DATE literal");
     return std::get<int32_t>(value_);
   }
 
@@ -119,14 +121,17 @@ class Literal : public Expression {
   [[nodiscard]] int64_t decimal64_value() const
   {
     DBCOMPILER_EXPECTS(type().type_id() == DataType::DECIMAL64,
-                       "Literal::decimal64_value() called on a non-DECIMAL64 literal");
+                       "LiteralExpression::decimal64_value() called on a non-DECIMAL64 literal");
     return std::get<int64_t>(value_);
   }
 
   void accept(ExpressionVisitor& visitor) const override { visitor.visit(*this); }
 
  private:
-  Literal(DataType type, std::variant<int32_t, int64_t> value) : Expression{type}, value_{value} {}
+  LiteralExpression(DataType type, std::variant<int32_t, int64_t> value)
+    : Expression{type}, value_{value}
+  {
+  }
 
   std::variant<int32_t, int64_t> value_;
 };
@@ -138,9 +143,9 @@ class Literal : public Expression {
  * input schema. Construction-time validation that `column_idx` is in range is the
  * caller's responsibility.
  */
-class ColumnRef : public Expression {
+class ColumnRefExpression : public Expression {
  public:
-  ColumnRef(SizeType column_idx, DataType column_type)
+  ColumnRefExpression(SizeType column_idx, DataType column_type)
     : Expression{column_type}, column_idx_{column_idx}
   {
   }
@@ -310,7 +315,7 @@ enum class UnaryOperator : int32_t {
  * @brief Unary operation over a single child expression.
  *
  * v1 only supports NULL-testing operators (`IS NULL`, `IS NOT NULL`); both must be
- * applied directly to a `ColumnRef`. Emitting `IS NULL` over a derived expression
+ * applied directly to a `ColumnRefExpression`. Emitting `IS NULL` over a derived expression
  * (e.g. `(col0 + col1) IS NULL`) is not implemented in v1 and the LLVM emitter throws
  * `NotImplementedError` for that case. The result is always `BOOL`.
  */

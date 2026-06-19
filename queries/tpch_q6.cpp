@@ -76,7 +76,6 @@ std::string const filter_src = R"(
 using namespace dbcompiler;
 
 extern "C" __device__ bool filter_predicate(ColumnLayout const* cols,
-                                            CompressionMetadata const* meta,
                                             void const* shared_base,
                                             unsigned int local_idx,
                                             unsigned int global_idx) {
@@ -105,7 +104,6 @@ std::string const update_src = R"(
 using namespace dbcompiler;
 
 extern "C" __device__ void aggregate_update(ColumnLayout const* cols,
-                                            CompressionMetadata const* meta,
                                             void const* shared_base,
                                             unsigned int local_idx,
                                             unsigned int global_idx,
@@ -186,14 +184,11 @@ int main(int argc, char** argv)
 
   // 2. JIT compile the four aggregate fragments and the filter predicate.
   auto const jit_start = std::chrono::steady_clock::now();
-  // TODO (2 versions -> 1 version): Revise or delete the ReducePreloadTag arg once unified to
-  // dual-index.
   dbcompiler::ReduceCodeContainer code(dbcompiler::NvrtcSource{init_src, "aggregate_init.cu"},
                                        dbcompiler::NvrtcSource{update_src, "aggregate_update.cu"},
                                        dbcompiler::NvrtcSource{merge_src, "aggregate_merge.cu"},
                                        dbcompiler::NvrtcSource{extract_src, "aggregate_extract.cu"},
-                                       dbcompiler::NvrtcSource{filter_src, "filter_predicate.cu"},
-                                       dbcompiler::ReducePreloadTag{});
+                                       dbcompiler::NvrtcSource{filter_src, "filter_predicate.cu"});
   auto const jit_end = std::chrono::steady_clock::now();
 
   std::unique_ptr<dbcompiler::Table> result;

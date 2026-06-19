@@ -24,8 +24,8 @@ where
 
 Sibling of tpch_q6.cpp. That file hard-codes the 5 NVRTC fragments (init/update/merge/
 extract/filter); this file builds the same predicate and aggregate as an Expression /
-AggregationNode AST, lowers them to bitcode via `LlvmIrEmitter::emit_fused_aggregate`,
-and feeds the bitcode into ReduceCodeContainer's NVVM ctor. The scan, pipeline driver,
+AggregationNode AST, lowers them to bitcode via `emit_reduce`, and feeds the bitcode into
+ReduceCodeContainer's NVVM ctor. The scan, pipeline driver,
 and result write-out stay identical so the two binaries are byte-comparable on the same
 input.
 */
@@ -35,12 +35,12 @@ input.
 
 #include <dbcompiler/catalog.hpp>
 #include <dbcompiler/error.hpp>
+#include <dbcompiler/llvm/reduce.hpp>
 #include <dbcompiler/operator/base.hpp>
 #include <dbcompiler/operator/reduce.hpp>
 #include <dbcompiler/operator/table_scan.hpp>
 #include <dbcompiler/plan/aggregate.hpp>
 #include <dbcompiler/plan/expression.hpp>
-#include <dbcompiler/plan/llvm_emitter.hpp>
 #include <dbcompiler/runtime/execute.hpp>
 #include <dbcompiler/types.hpp>
 
@@ -63,7 +63,7 @@ double to_ms(std::chrono::steady_clock::duration duration)
 { return std::chrono::duration_cast<std::chrono::microseconds>(duration).count() / 1e3; }
 
 // Q6 projection: l_quantity, l_extendedprice, l_discount, l_shipdate. The scan emits
-// chunks with column positions matching this order, so AST ColumnRef indices are:
+// chunks with column positions matching this order, so AST ColumnRefExpression indices are:
 constexpr dbcompiler::SizeType col_quantity = 0;
 constexpr dbcompiler::SizeType col_extprice = 1;
 constexpr dbcompiler::SizeType col_discount = 2;
@@ -81,33 +81,36 @@ std::shared_ptr<dbcompiler::Expression const> build_q6_predicate()
   auto const decimal_type = DataType{DataType::DECIMAL64, scale_decimal2};
 
   // l_shipdate >= date '1994-01-01' (8766 days since epoch).
-  auto shipdate_ref_lo = std::make_shared<ColumnRef>(col_shipdate, date_type);
-  auto shipdate_lo     = std::make_shared<Literal>(Literal::date(8766));
+  auto shipdate_ref_lo = std::make_shared<ColumnRefExpression>(col_shipdate, date_type);
+  auto shipdate_lo     = std::make_shared<LiteralExpression>(LiteralExpression::date(8766));
   auto shipdate_gte =
     std::make_shared<BinaryExpression>(BinaryOperator::GREATER_EQUAL, shipdate_ref_lo, shipdate_lo);
 
   // l_shipdate < date '1995-01-01' (9131 days since epoch).
-  auto shipdate_ref_hi = std::make_shared<ColumnRef>(col_shipdate, date_type);
-  auto shipdate_hi     = std::make_shared<Literal>(Literal::date(9131));
+  auto shipdate_ref_hi = std::make_shared<ColumnRefExpression>(col_shipdate, date_type);
+  auto shipdate_hi     = std::make_shared<LiteralExpression>(LiteralExpression::date(9131));
   auto shipdate_lt =
     std::make_shared<BinaryExpression>(BinaryOperator::LESS, shipdate_ref_hi, shipdate_hi);
 
   // l_discount >= 0.05 -- DECIMAL64(scale=2) raw = 5.
-  auto discount_ref_lo = std::make_shared<ColumnRef>(col_discount, decimal_type);
-  auto discount_lo     = std::make_shared<Literal>(Literal::decimal64(5, scale_decimal2));
+  auto discount_ref_lo = std::make_shared<ColumnRefExpression>(col_discount, decimal_type);
+  auto discount_lo =
+    std::make_shared<LiteralExpression>(LiteralExpression::decimal64(5, scale_decimal2));
   auto discount_gte =
     std::make_shared<BinaryExpression>(BinaryOperator::GREATER_EQUAL, discount_ref_lo, discount_lo);
 
   // l_discount <= 0.07 -- DECIMAL64(scale=2) raw = 7.
-  auto discount_ref_hi = std::make_shared<ColumnRef>(col_discount, decimal_type);
-  auto discount_hi     = std::make_shared<Literal>(Literal::decimal64(7, scale_decimal2));
+  auto discount_ref_hi = std::make_shared<ColumnRefExpression>(col_discount, decimal_type);
+  auto discount_hi =
+    std::make_shared<LiteralExpression>(LiteralExpression::decimal64(7, scale_decimal2));
   auto discount_lte =
     std::make_shared<BinaryExpression>(BinaryOperator::LESS_EQUAL, discount_ref_hi, discount_hi);
 
   // l_quantity < 24.00 -- DECIMAL64(scale=2) raw = 2400. Strict-scale rules require the
   // literal to be encoded as DECIMAL64(2) rather than the SQL integer 24.
-  auto quantity_ref = std::make_shared<ColumnRef>(col_quantity, decimal_type);
-  auto quantity_hi  = std::make_shared<Literal>(Literal::decimal64(2400, scale_decimal2));
+  auto quantity_ref = std::make_shared<ColumnRefExpression>(col_quantity, decimal_type);
+  auto quantity_hi =
+    std::make_shared<LiteralExpression>(LiteralExpression::decimal64(2400, scale_decimal2));
   auto quantity_lt =
     std::make_shared<BinaryExpression>(BinaryOperator::LESS, quantity_ref, quantity_hi);
 
@@ -126,8 +129,8 @@ std::shared_ptr<dbcompiler::Expression const> build_q6_revenue_expression()
 {
   using namespace dbcompiler;
   auto const decimal_type = DataType{DataType::DECIMAL64, scale_decimal2};
-  auto extprice           = std::make_shared<ColumnRef>(col_extprice, decimal_type);
-  auto discount           = std::make_shared<ColumnRef>(col_discount, decimal_type);
+  auto extprice           = std::make_shared<ColumnRefExpression>(col_extprice, decimal_type);
+  auto discount           = std::make_shared<ColumnRefExpression>(col_discount, decimal_type);
   return std::make_shared<BinaryExpression>(BinaryOperator::MUL, extprice, discount);
 }
 
@@ -167,18 +170,23 @@ int main(int argc, char** argv)
   // 2. Build the Q6 plan: predicate AST + SUM(extprice * discount) wrapped in an
   // AggregationNode. The node is the plan-level data carrier; codegen happens by handing
   // its accessors to the emitter so aggregate.hpp doesn't have to depend on LLVM.
+  auto const input  = std::make_shared<dbcompiler::PlanNode>();
   auto predicate    = build_q6_predicate();
   auto revenue_expr = build_q6_revenue_expression();
   std::vector<dbcompiler::AggregationNode::Aggregate> aggregates{
     {revenue_expr, dbcompiler::AggregationNode::AggregateFunction::SUM}};
-  dbcompiler::AggregationNode agg_node{predicate, aggregates};
+  dbcompiler::AggregationNode agg_node{input, predicate, aggregates};
 
   // 3. Lower the node to libNVVM bitcode (aggregate + filter) via the LLVM emitter.
   // state_size and output_column_types come back from the emitter so the host does not
   // have to mirror the SUM-output rule (DECIMAL64(2) * DECIMAL64(2) -> DECIMAL64(4)).
   auto const jit_start = std::chrono::steady_clock::now();
-  dbcompiler::LlvmIrEmitter emitter;
-  auto bitcode = emitter.emit_fused_aggregate(*agg_node.predicate(), agg_node.aggregates());
+  // Stage only l_shipdate (col 3) -- the narrowest, most selective predicate column -- to mirror
+  // the hand-coded NVRTC path (tpch_q6.cpp). The same set must feed emit_reduce and ReduceOperator
+  // so the baked per-column routing agrees.
+  std::vector<dbcompiler::SizeType> const preload_columns{col_shipdate};
+  auto bitcode =
+    dbcompiler::emit_reduce(agg_node.predicate(), agg_node.aggregates(), preload_columns);
   dbcompiler::ReduceCodeContainer code{std::move(bitcode.aggregate_source),
                                        std::move(bitcode.filter_source)};
   auto const jit_end = std::chrono::steady_clock::now();
@@ -189,8 +197,14 @@ int main(int argc, char** argv)
       // 4. Build the scan / reduce pipeline. ReduceOperator consumes the state size and
       // output column types reported by the emitter.
       dbcompiler::TableScanOperator scan(&catalog, "lineitem", {0u, 1u, 2u, 3u});
-      dbcompiler::ReduceOperator reduce(
-        &code, bitcode.state_size, bitcode.output_column_types, stream, mr);
+      dbcompiler::ReduceOperator reduce(&code,
+                                        bitcode.state_size,
+                                        bitcode.output_column_types,
+                                        stream,
+                                        mr,
+                                        preload_columns,
+                                        dbcompiler::default_preload_tile_rows,
+                                        /*block_size=*/128);
       dbcompiler::Operator* pipeline_ops[] = {&scan, &reduce};
       dbcompiler::execute_single_thread(pipeline_ops, stream, mr);
       result = reduce.release_result();

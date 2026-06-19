@@ -14,75 +14,40 @@
 
 #include "reduce_config.hpp"
 
+#include <dbcompiler/nvrtc/table.hpp>
 #include <dbcompiler/types.hpp>
 #include <dbcompiler/utilities/helper.hpp>
 
+// libcu++ wrappers for the TMA (cp.async.bulk) + mbarrier handshake the tile-staging loop uses.
+#include <cuda/barrier>
+#include <cuda/ptx>
+
 #include <cstddef>
 #include <cstdint>
+#include <utility>
 
+// Two variants of the reduce accumulate kernel are compiled: one with a filter predicate fused in,
+// and one without. The two are linked into separate LTO IR objects but share this implementation.
 #ifndef DBCOMPILER_REDUCE_WITH_FILTER
 #error "DBCOMPILER_REDUCE_WITH_FILTER must be defined before including reduce_kernel_impl.cuh"
 #endif
 
-// TODO (2 versions -> 1 version): Revise or delete this whole DBCOMPILER_REDUCE_WITH_PRELOAD split
-// (and the #else single-index branch below) once unified to dual-index.
-// The TMA-preload accumulate kernel variant is isolated behind this flag so it links into its own
-// LTO IR object (reduce_preload_kernel.cu.o) with a distinct fragment ABI. When unset, this header
-// emits the original kernels verbatim, so the filtered/unfiltered objects and their (columns,
-// row_idx) fragment ABI are completely unaffected.
-#ifndef DBCOMPILER_REDUCE_WITH_PRELOAD
-#define DBCOMPILER_REDUCE_WITH_PRELOAD 0
-#endif
-
-#if DBCOMPILER_REDUCE_WITH_PRELOAD && !DBCOMPILER_REDUCE_WITH_FILTER
-#error "DBCOMPILER_REDUCE_WITH_PRELOAD requires DBCOMPILER_REDUCE_WITH_FILTER"
-#endif
-
-#if DBCOMPILER_REDUCE_WITH_PRELOAD
-
-#include <dbcompiler/nvrtc/table.hpp>
-
-// libcu++ wrappers for the TMA (cp.async.bulk) + mbarrier handshake. Pulled in only for the
-// preload kernel variant so the filtered/unfiltered objects keep their lean include set.
-#include <cuda/barrier>
-#include <cuda/ptx>
-
-#include <utility>
-#endif
-
 namespace dbcompiler {
 
-/// User-defined aggregate fragments shared by every variant, resolved at device link time.
+/// User-defined aggregate fragments resolved at device link time.
 extern "C" __device__ void aggregate_init(void* aggregate);
 extern "C" __device__ void aggregate_merge(void* dst, void const* src);
 extern "C" __device__ void aggregate_extract(void const* state, void** output_columns);
-
-#if DBCOMPILER_REDUCE_WITH_PRELOAD
-// Preload variant: fragments are preload-aware and take two indices. They read preloaded columns
-// from the shared memory tile buffer at `local_idx` and non-preloaded columns from global memory at
-// `global_idx`; codegen picks the index per column based on whether it is staged.
 extern "C" __device__ void aggregate_update(ColumnLayout const* cols,
-                                            CompressionMetadata const* meta,
                                             void const* shared_base,
                                             SizeType local_idx,
                                             SizeType global_idx,
                                             void* aggregate);
+#if DBCOMPILER_REDUCE_WITH_FILTER
 extern "C" __device__ bool filter_predicate(ColumnLayout const* cols,
-                                            CompressionMetadata const* meta,
                                             void const* shared_base,
                                             SizeType local_idx,
                                             SizeType global_idx);
-#else
-// TODO (2 versions -> 1 version): Revise or delete this #else single-index fragment ABI once
-// unified to dual-index.
-extern "C" __device__ void aggregate_update(void const* const* columns,
-                                            SizeType row_idx,
-                                            void* aggregate);
-#if DBCOMPILER_REDUCE_WITH_FILTER
-/// User-defined predicate fragment for filter+aggregate fusion. The signature matches
-/// filter_kernel.cu so the same source can be reused for FilterOperator.
-extern "C" __device__ bool filter_predicate(void const* const* columns, SizeType row_idx);
-#endif
 #endif
 
 /// Initializes the device-resident global aggregate state. Called once at operator construction.
@@ -96,8 +61,6 @@ extern "C" __global__ void reduce_extract_kernel(void const* global_state, void*
 {
   if (threadIdx.x == 0 && blockIdx.x == 0) { aggregate_extract(global_state, output_columns); }
 }
-
-#if DBCOMPILER_REDUCE_WITH_PRELOAD
 
 /// Bytes one staged column contributes to this tile's bulk copy, padded to cp.async.bulk's 16B
 /// granularity. Codec-independent: `bit_width` is the bits per stored value (the FOR packed width,
@@ -150,7 +113,7 @@ __device__ __forceinline__ cuda::barrier<cuda::thread_scope_block>::arrival_toke
   return token;
 }
 
-/// TMA-preload, codec-independent, tile-stride filtered accumulate kernel.
+/// TMA-staged, codec-independent accumulate kernel.
 ///
 /// Grid-stride over `tile_rows`-row tiles: the lead thread bulk-copies each preloaded column's
 /// slice into its shared tile buffer, then all threads fold the rows -- preloaded columns at the
@@ -173,12 +136,11 @@ extern "C" __global__ void reduce_accumulate_kernel(__grid_constant__ const Colu
 {
   extern __shared__ __align__(16) std::byte shared_states[];  // agg slots, then tile buffers
 
-  // Shared layout (must match ReduceOperator::launch_preload's smem_bytes): one aggregate slot per
-  // thread (accumulated in place by the hot loop, then tree-reduced at block end), then a 16B-
-  // aligned tile buffer per preloaded column. The mbarrier is the separate static __shared__ `bar`
-  // below.
-  std::size_t const tile_offset = reduce_internal::align_up(
-    static_cast<std::size_t>(blockDim.x) * agg_state_size, std::size_t{16});
+  // Shared layout (must match ReduceOperator::launch's smem_bytes): one aggregate slot per thread
+  // (accumulated in place by the hot loop, then tree-reduced at block end), then a 16B-aligned tile
+  // buffer per preloaded column. The mbarrier is the separate static __shared__ `bar` below.
+  std::size_t const tile_offset =
+    align_up(static_cast<std::size_t>(blockDim.x) * agg_state_size, std::size_t{16});
   std::byte* const tile_buffer = shared_states + tile_offset;
 
   // cuda::barrier has a non-trivial constructor, which nvcc flags in __shared__ memory. We init it
@@ -214,9 +176,13 @@ extern "C" __global__ void reduce_accumulate_kernel(__grid_constant__ const Colu
     // the global row (dense, or compressed whole-column decoded at `global_idx`).
     for (SizeType local_row = threadIdx.x; local_row < tile_num_rows; local_row += blockDim.x) {
       SizeType const global_row = tile_start_row + local_row;
-      if (filter_predicate(&cols, cols.comp_metadata, tile_buffer, local_row, global_row)) {
-        aggregate_update(&cols, cols.comp_metadata, tile_buffer, local_row, global_row, my_slot);
+#if DBCOMPILER_REDUCE_WITH_FILTER
+      if (filter_predicate(&cols, tile_buffer, local_row, global_row)) {
+        aggregate_update(&cols, tile_buffer, local_row, global_row, my_slot);
       }
+#else
+      aggregate_update(&cols, tile_buffer, local_row, global_row, my_slot);
+#endif
     }
     __syncthreads();  // finish reading the tile buffer before the next tile reuses it
   }
@@ -233,53 +199,5 @@ extern "C" __global__ void reduce_accumulate_kernel(__grid_constant__ const Colu
   }
   if (threadIdx.x == 0) { aggregate_merge(global_state, shared_states); }
 }
-
-// TODO (2 versions -> 1 version): Revise or delete the plain single-index kernel below once
-// unified to dual-index.
-#else
-
-/// Folds rows from columns into global_state.
-extern "C" __global__ void reduce_accumulate_kernel(void const* const* columns,
-                                                    SizeType num_rows,
-                                                    void* global_state,
-                                                    SizeType agg_state_size)
-{
-  extern __shared__ std::byte shared_states[];  // num_agg_locations * agg_state_size bytes
-
-  // Initialize all shared copies. Threads 0..num_agg_locations-1 each init one slot.
-  for (SizeType loc = threadIdx.x; loc < reduce_internal::num_agg_locations; loc += blockDim.x) {
-    aggregate_init(shared_states + loc * agg_state_size);
-  }
-  __syncthreads();
-
-  // Each thread maps to one slot for the entire accumulate loop.
-  SizeType const my_location = threadIdx.x % reduce_internal::num_agg_locations;
-  std::byte* my_slot         = shared_states + my_location * agg_state_size;
-
-  for (SizeType row_idx = blockIdx.x * blockDim.x + threadIdx.x; row_idx < num_rows;
-       row_idx += gridDim.x * blockDim.x) {
-#if DBCOMPILER_REDUCE_WITH_FILTER
-    if (filter_predicate(columns, row_idx)) { aggregate_update(columns, row_idx, my_slot); }
-#else
-    aggregate_update(columns, row_idx, my_slot);
-#endif
-  }
-  __syncthreads();
-
-  // Tree-reduce the num_agg_locations copies down to slot 0. Five iterations for M=32.
-#pragma unroll
-  for (SizeType stride = reduce_internal::num_agg_locations / 2; stride > 0; stride /= 2) {
-    if (threadIdx.x < stride) {
-      aggregate_merge(shared_states + threadIdx.x * agg_state_size,
-                      shared_states + (threadIdx.x + stride) * agg_state_size);
-    }
-    __syncthreads();
-  }
-
-  // One thread atomically merges this block's state into the global state.
-  if (threadIdx.x == 0) { aggregate_merge(global_state, shared_states); }
-}
-
-#endif  // DBCOMPILER_REDUCE_WITH_PRELOAD
 
 }  // namespace dbcompiler

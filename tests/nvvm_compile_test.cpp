@@ -17,9 +17,9 @@
 // real execution against data.
 
 #include <dbcompiler/error.hpp>
+#include <dbcompiler/llvm/filter.hpp>
 #include <dbcompiler/ltoir_module.hpp>
 #include <dbcompiler/plan/expression.hpp>
-#include <dbcompiler/plan/llvm_emitter.hpp>
 
 #include <cuda.h>
 #include <cuda_runtime.h>
@@ -32,14 +32,14 @@
 
 namespace {
 
-/// Compiles `root` through AST -> LlvmIrEmitter::emit_bitcode -> libNVVM -> nvJitLink ->
+/// Compiles `root` through AST -> emit_filter_bitcode -> libNVVM -> nvJitLink ->
 /// CUmodule. Returns the loaded module on success; throws on any pipeline failure.
 std::unique_ptr<dbcompiler::LTOIRModule> compile_via_nvvm(dbcompiler::Expression const& root)
 {
   return std::make_unique<dbcompiler::LTOIRModule>(
     std::vector<dbcompiler::NvrtcSource>{},
     std::vector<dbcompiler::NvvmSource>{
-      {dbcompiler::LlvmIrEmitter{}.emit_bitcode(root), "filter_predicate.bc"}},
+      {dbcompiler::emit_filter_bitcode(root), "filter_predicate.bc"}},
     std::vector<dbcompiler::KernelObject>{{FILTER_KERNEL_LTOIR_PATH, "filter_kernel"}});
 }
 
@@ -56,9 +56,9 @@ class NvvmCompileTest : public ::testing::Test {
 TEST_F(NvvmCompileTest, CompilesSimpleComparisonPredicate)
 {
   // AST: col0 > 100
-  auto col0 =
-    std::make_shared<dbcompiler::ColumnRef>(0u, dbcompiler::DataType{dbcompiler::DataType::INT32});
-  auto lit_100 = std::make_shared<dbcompiler::Literal>(100);
+  auto col0 = std::make_shared<dbcompiler::ColumnRefExpression>(
+    0u, dbcompiler::DataType{dbcompiler::DataType::INT32});
+  auto lit_100 = std::make_shared<dbcompiler::LiteralExpression>(100);
   dbcompiler::BinaryExpression root{dbcompiler::BinaryOperator::GREATER, col0, lit_100};
 
   auto ltoir = compile_via_nvvm(root);
@@ -72,13 +72,13 @@ TEST_F(NvvmCompileTest, CompilesEvenRowsPredicate)
 {
   // AST: (col0 > 100) AND (col0 < 800) -- same shape as the EvenRows filter test.
   auto col_type = dbcompiler::DataType{dbcompiler::DataType::INT32};
-  auto col0_lhs = std::make_shared<dbcompiler::ColumnRef>(0u, col_type);
-  auto lit_100  = std::make_shared<dbcompiler::Literal>(100);
+  auto col0_lhs = std::make_shared<dbcompiler::ColumnRefExpression>(0u, col_type);
+  auto lit_100  = std::make_shared<dbcompiler::LiteralExpression>(100);
   auto gt       = std::make_shared<dbcompiler::BinaryExpression>(
     dbcompiler::BinaryOperator::GREATER, col0_lhs, lit_100);
 
-  auto col0_rhs = std::make_shared<dbcompiler::ColumnRef>(0u, col_type);
-  auto lit_800  = std::make_shared<dbcompiler::Literal>(800);
+  auto col0_rhs = std::make_shared<dbcompiler::ColumnRefExpression>(0u, col_type);
+  auto lit_800  = std::make_shared<dbcompiler::LiteralExpression>(800);
   auto lt       = std::make_shared<dbcompiler::BinaryExpression>(
     dbcompiler::BinaryOperator::LESS, col0_rhs, lit_800);
 
@@ -90,9 +90,9 @@ TEST_F(NvvmCompileTest, CompilesEvenRowsPredicate)
 
 TEST_F(NvvmCompileTest, JitTimingsBreakdownIsPopulated)
 {
-  auto col0 =
-    std::make_shared<dbcompiler::ColumnRef>(0u, dbcompiler::DataType{dbcompiler::DataType::INT32});
-  auto lit = std::make_shared<dbcompiler::Literal>(100);
+  auto col0 = std::make_shared<dbcompiler::ColumnRefExpression>(
+    0u, dbcompiler::DataType{dbcompiler::DataType::INT32});
+  auto lit = std::make_shared<dbcompiler::LiteralExpression>(100);
   dbcompiler::BinaryExpression root{dbcompiler::BinaryOperator::GREATER, col0, lit};
 
   auto ltoir    = compile_via_nvvm(root);

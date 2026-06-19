@@ -46,8 +46,8 @@ class TmaPreloadTest : public dbcompiler::test::TestWithRmm {
 };
 
 // End-to-end test of the TMA-preload reduce path. It guards two things:
-//   1. the path runs: JIT-compile the fragments, link the preload kernel variant, execute, and
-//      read the result back without crashing (ASSERT_TRUE(is_preload()) pins the linked variant);
+//   1. the path runs: JIT-compile the fragments, link the filtered reduce kernel, execute, and
+//      read the result back without crashing;
 //   2. preload actually happens: the filter reads a preloaded column from the shared tile buffer
 //      at `local_idx`, while the aggregate reads a non-preloaded column at `global_idx`.
 //
@@ -88,7 +88,6 @@ extern "C" __device__ void aggregate_init(void* aggregate) {
 using namespace dbcompiler;
 
 extern "C" __device__ void aggregate_update(ColumnLayout const* cols,
-                                            CompressionMetadata const* meta,
                                             void const* shared_base,
                                             unsigned int local_idx,
                                             unsigned int global_idx,
@@ -121,7 +120,6 @@ extern "C" __device__ void aggregate_extract(void const* state, void** output_co
 using namespace dbcompiler;
 
 extern "C" __device__ bool filter_predicate(ColumnLayout const* cols,
-                                            CompressionMetadata const* meta,
                                             void const* shared_base,
                                             unsigned int local_idx,
                                             unsigned int global_idx) {
@@ -130,15 +128,11 @@ extern "C" __device__ bool filter_predicate(ColumnLayout const* cols,
 }
 )";
 
-  // TODO (2 versions -> 1 version): Revise or delete the ReducePreloadTag arg + is_preload() assert
-  // once unified to dual-index.
   dbcompiler::ReduceCodeContainer code(dbcompiler::NvrtcSource{init_src, "aggregate_init.cu"},
                                        dbcompiler::NvrtcSource{update_src, "aggregate_update.cu"},
                                        dbcompiler::NvrtcSource{merge_src, "aggregate_merge.cu"},
                                        dbcompiler::NvrtcSource{extract_src, "aggregate_extract.cu"},
-                                       dbcompiler::NvrtcSource{filter_src, "filter_predicate.cu"},
-                                       dbcompiler::ReducePreloadTag{});
-  ASSERT_TRUE(code.is_preload());
+                                       dbcompiler::NvrtcSource{filter_src, "filter_predicate.cu"});
 
   dbcompiler::ReduceOperator reduce(&code,
                                     sizeof(int64_t),

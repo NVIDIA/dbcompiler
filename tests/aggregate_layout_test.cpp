@@ -10,8 +10,8 @@
  * its affiliates is strictly prohibited.
  */
 
+#include <dbcompiler/llvm/aggregate_layout.hpp>
 #include <dbcompiler/plan/aggregate.hpp>
-#include <dbcompiler/plan/aggregate_layout.hpp>
 #include <dbcompiler/plan/expression.hpp>
 #include <dbcompiler/types.hpp>
 
@@ -26,7 +26,7 @@ namespace {
 using dbcompiler::AggregationNode;
 using dbcompiler::BinaryExpression;
 using dbcompiler::BinaryOperator;
-using dbcompiler::ColumnRef;
+using dbcompiler::ColumnRefExpression;
 using dbcompiler::DataType;
 using dbcompiler::Expression;
 using dbcompiler::PartialAccumulator;
@@ -34,7 +34,7 @@ using dbcompiler::SizeType;
 using Fn = AggregationNode::AggregateFunction;
 
 std::shared_ptr<Expression const> decimal_column(SizeType column_idx, int32_t scale)
-{ return std::make_shared<ColumnRef>(column_idx, DataType{DataType::DECIMAL64, scale}); }
+{ return std::make_shared<ColumnRefExpression>(column_idx, DataType{DataType::DECIMAL64, scale}); }
 
 AggregationNode::Aggregate sum(std::shared_ptr<Expression const> expr)
 { return AggregationNode::Aggregate{std::move(expr), Fn::SUM}; }

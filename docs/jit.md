@@ -22,7 +22,7 @@ The kernel itself handles grid-stride iteration, warp-level ballot, and atomic o
 When an operator is constructed, `LTOIRModule` (`include/dbcompiler/ltoir_module.hpp`) performs these steps:
 
 1. **NVRTC compile** -- Each runtime CUDA source string is compiled to LTO-IR using NVRTC with the `-dlto` flag, targeting the current device's compute capability (`-arch=sm_XX`).
-2. **libNVVM compile** -- Each runtime LLVM bitcode buffer is compiled to LTO-IR using libNVVM with `-gen-lto` (`-arch=compute_XX`). Bitcode is produced by `LlvmIrEmitter` walking an `Expression` AST and serializing the resulting `llvm::Module`; see [Expression AST and LLVM IR emission](#expression-ast-and-llvm-ir-emission) below.
+2. **libNVVM compile** -- Each runtime LLVM bitcode buffer is compiled to LTO-IR using libNVVM with `-gen-lto` (`-arch=compute_XX`). Bitcode is produced by the LLVM codegen entry points under `include/dbcompiler/llvm/` walking an `Expression` AST and serializing the resulting `llvm::Module`; see [Expression AST and LLVM IR emission](#expression-ast-and-llvm-ir-emission) below.
 3. **Load kernel objects** -- The precompiled kernel LTO-IR object files are read from disk.
 4. **nvJitLink** -- All LTO-IR inputs (NVRTC outputs + libNVVM outputs + kernel objects) are linked together with the `-lto` flag. This resolves the `extern "C" __device__` stubs against the runtime definitions and produces a cubin.
 5. **Module load** -- The cubin is loaded into a `CUmodule` via the CUDA driver API. Kernel function handles are extracted with `cuModuleGetFunction` (exposed via `LTOIRModule::get_function`).
@@ -33,6 +33,6 @@ When an operator is constructed, `LTOIRModule` (`include/dbcompiler/ltoir_module
 
 ## Expression AST and LLVM IR emission
 
-`ExpressionCompiler` (`include/dbcompiler/plan/expression_compiler.hpp`) is the AST lowering pass. It is an `ExpressionVisitor` that turns a validated `Expression` tree into LLVM IR for one expression, emitting into the current `IRBuilder` insertion point and returning the SSA value for the expression it just compiled.
+`ExpressionCompiler` (`include/dbcompiler/llvm/expression_compiler.hpp`) is the AST lowering pass. It is an `ExpressionVisitor` that turns a validated `Expression` tree into LLVM IR for one expression, emitting into the current `IRBuilder` insertion point and returning the SSA value for the expression it just compiled.
 
 The LLVM dependency is pinned to **21.1.0 exact** in `conda/env-{x86_64,aarch64}.yml` to match the bitcode version libNVVM in the conda env (CUDA 13.2) accepts. Bumping LLVM here without confirming the installed libNVVM accepts the new bitcode version will break IR compatibility at runtime even when the C++ build succeeds.

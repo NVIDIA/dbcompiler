@@ -12,12 +12,13 @@
 
 #pragma once
 
+#include <dbcompiler/llvm/column_access.hpp>
 #include <dbcompiler/plan/expression.hpp>
 
 // IRBuilder.h pulls in the LLVM IR core types referenced in this class declaration
 // (IRBuilder<>, LLVMContext, Value). Including it here keeps the API ergonomic at the
 // cost of pulling LLVM headers into every translation unit that #includes this file --
-// the same trade-off llvm_emitter.hpp already makes.
+// the same trade-off as the LLVM codegen headers that expose bitcode entry points.
 #include <llvm/IR/IRBuilder.h>
 #include <llvm/IR/Value.h>
 
@@ -26,34 +27,33 @@ namespace dbcompiler {
 /**
  * @brief Compiles a dbcompiler Expression AST to LLVM IR via the ExpressionVisitor pattern.
  *
- * Emits IR into the current insertion point of the IRBuilder passed at construction.
- * Column accesses follow the project-wide 4-slot column buffer layout: for each column
- * index `c` the four pointer slots in `columns` are
- *   - 4c+0: data buffer pointer (element type depends on the column's DataType)
- *   - 4c+1: varlen buffer pointer
- *   - 4c+2: position list (not yet handled by the emitter)
- *   - 4c+3: validity mask pointer (nullptr -> all rows are valid)
- * This layout is shared by every operator that consumes column buffers, so the compiler
- * can be driven from any operator's predicate / expression entry point.
+ * Emits IR during `compile()` into the current insertion point of the IRBuilder supplied to the
+ * constructor. Column and validity loads are delegated to an injected ColumnAccess strategy, so the
+ * same AST walk serves both the single-index `(columns, row_idx)` ABI (SingleIndexAccess, used by
+ * FilterOperator and the groupby fragments) and the reduce kernel's dual-index ABI
+ * (DualIndexAccess).
  *
- * v1 limitations:
- *  - ColumnRef data loads must be non-nullable and have INT32, INT64, DATE, or DECIMAL64 type.
- *  - IS NULL / IS NOT NULL is only supported on bare ColumnRef children.
+ * Current limitations:
+ *  - ColumnRefExpression data loads must be non-nullable and have INT32, INT64, DATE, or DECIMAL64
+ * type.
+ *  - IS NULL / IS NOT NULL is only supported on bare ColumnRefExpression children, and only for
+ * access strategies that implement validity (SingleIndexAccess; DualIndexAccess defers it).
  *
  * Stateful within a single AST walk -- one instance per emission:
  * @code
- *   ExpressionCompiler compiler{builder, columns, row_idx};
+ *   SingleIndexAccess access{columns, row_idx};
+ *   ExpressionCompiler compiler{builder, access};
  *   auto* value = compiler.compile(root);
  * @endcode
  */
 class ExpressionCompiler : public ExpressionVisitor {
  public:
   /**
-   * @param[in] builder  IRBuilder positioned at the insertion point to emit into.
-   * @param[in] columns  SSA value holding the operator's `columns` pointer parameter (ptr).
-   * @param[in] row_idx  SSA value holding the operator's `row_idx` parameter (LLVM i32, uint32_t).
+   * @param[in] builder IRBuilder positioned at the insertion point to emit into.
+   * @param[in] access  Column-access strategy that emits the per-column data / validity loads.
+   *                    Must outlive this ExpressionCompiler.
    */
-  ExpressionCompiler(llvm::IRBuilder<>& builder, llvm::Value* columns, llvm::Value* row_idx);
+  ExpressionCompiler(llvm::IRBuilder<>& builder, ColumnAccess const& access);
 
   /**
    * @brief Walks `expr` and emits the corresponding IR. Returns the SSA value of the expression's
@@ -62,14 +62,13 @@ class ExpressionCompiler : public ExpressionVisitor {
   [[nodiscard]] llvm::Value* compile(Expression const& expr);
 
  private:
-  void visit(Literal const& node) override;
-  void visit(ColumnRef const& node) override;
+  void visit(LiteralExpression const& node) override;
+  void visit(ColumnRefExpression const& node) override;
   void visit(BinaryExpression const& node) override;
   void visit(UnaryExpression const& node) override;
 
   llvm::IRBuilder<>& builder_;
-  llvm::Value* columns_;
-  llvm::Value* row_idx_;
+  ColumnAccess const& access_;
   llvm::Value* result_ = nullptr;
 };
 

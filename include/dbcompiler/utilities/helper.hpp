@@ -41,4 +41,20 @@ DBCOMPILER_HOST_DEVICE constexpr Type1 divide_round_up(Type1 dividend, Type2 div
   return dividend / divisor + (dividend % divisor != 0);
 }
 
+/**
+ * @brief Helper function for rounding an integer up to the next multiple of an alignment.
+ *
+ * @tparam Type1 The type of the value to align
+ * @tparam Type2 The type of the alignment
+ *
+ * @param[in] value     The value to align
+ * @param[in] alignment The alignment (must not be zero)
+ *
+ * @return The aligned value
+ */
+template <typename Type1, typename Type2>
+  requires std::integral<Type1> && std::integral<Type2>
+DBCOMPILER_HOST_DEVICE constexpr Type1 align_up(Type1 value, Type2 alignment)
+{ return divide_round_up(value, alignment) * alignment; }
+
 }  // namespace dbcompiler

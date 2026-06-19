@@ -37,7 +37,7 @@ namespace dbcompiler {
  *
  * The two constructor overloads select between the NVRTC and libNVVM compile paths via the
  * argument type. Callers that build a comparator from an Expression AST should run
- * `LlvmIrEmitter::emit_sort_bitcode` themselves and wrap the result in an NvvmSource.
+ * `emit_sort_bitcode` themselves and wrap the result in an NvvmSource.
  */
 class SortCodeContainer {
  public:
@@ -58,7 +58,7 @@ class SortCodeContainer {
    * LTO IR.
    *
    * Use this overload when the comparator is built programmatically from a query plan and
-   * lowered to LLVM bitcode by `LlvmIrEmitter::emit_sort_bitcode`. The bitcode must define
+   * lowered to LLVM bitcode by `emit_sort_bitcode`. The bitcode must define
    * the same `sort_less` symbol the NVRTC path produces.
    *
    * @param[in] source LLVM bitcode wrapped as an NvvmSource.

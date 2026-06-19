@@ -11,7 +11,7 @@
  */
 
 #include <dbcompiler/error.hpp>
-#include <dbcompiler/plan/aggregate_layout.hpp>
+#include <dbcompiler/llvm/aggregate_layout.hpp>
 #include <dbcompiler/plan/expression.hpp>
 
 #include <cstddef>
@@ -25,8 +25,8 @@ namespace {
 // the rest of the plan module already uses.
 class ColumnRefProbe : public ExpressionVisitor {
  public:
-  void visit(Literal const&) override {}
-  void visit(ColumnRef const& node) override
+  void visit(LiteralExpression const&) override {}
+  void visit(ColumnRefExpression const& node) override
   {
     is_column_ref_ = true;
     column_idx_    = node.column_idx();

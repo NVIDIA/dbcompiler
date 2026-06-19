@@ -39,6 +39,8 @@ struct CompressionMetadata {
 /// `shared_offset` is the byte offset of a preloaded buffer's slice from a shared-memory base (or
 /// `column_layout_not_preloaded`).
 /// `comp_metadata` is each buffer's compression metadata.
+/// NOTE: If this is changed, the corresponding LLVM struct type in `src/llvm/column_access.cpp`
+/// must also be updated.
 struct ColumnLayout {
   void const* buffer_ptr[4 * column_layout_max_columns];
   unsigned int shared_offset[4 * column_layout_max_columns];

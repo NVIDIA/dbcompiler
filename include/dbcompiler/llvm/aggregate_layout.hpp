@@ -82,9 +82,9 @@ struct AggregateLayout {
  * `sum`-of-e and the `count`. Two `sum` partials are merged when their input expressions are
  * equivalent (see note below), so `SUM(x)` and `AVG(x)` collapse onto one slot.
  *
- * Expression equivalence is intentionally narrow for now: two `ColumnRef`s match when they name
- * the same column index, and any other expression matches only itself (pointer identity). This
- * captures all of Q1's cross-aggregate sharing (its shared numerators are plain column
+ * Expression equivalence is intentionally narrow for now: two `ColumnRefExpression`s match when
+ * they name the same column index, and any other expression matches only itself (pointer identity).
+ * This captures all of Q1's cross-aggregate sharing (its shared numerators are plain column
  * references) without a full structural-equality pass, which is deferred.
  *
  * @param[in] aggregates Aggregates to lay out, in output order.

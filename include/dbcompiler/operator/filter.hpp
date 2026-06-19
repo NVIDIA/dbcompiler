@@ -35,7 +35,7 @@ namespace dbcompiler {
  *
  * The two constructor overloads select between the NVRTC and libNVVM compile paths via the
  * argument type. Callers that build a predicate from an Expression AST should run
- * `LlvmIrEmitter::emit_bitcode` themselves and wrap the result in an NvvmSource.
+ * `emit_filter_bitcode` themselves and wrap the result in an NvvmSource.
  */
 class FilterCodeContainer {
  public:
@@ -56,8 +56,8 @@ class FilterCodeContainer {
    * kernel LTO IR.
    *
    * Use this overload when the predicate is built programmatically from a query plan
-   * and lowered to LLVM bitcode by `LlvmIrEmitter::emit_bitcode`. The bitcode must define
-   * the same `filter_predicate` symbol the NVRTC path produces; see `LlvmIrEmitter` for the
+   * and lowered to LLVM bitcode by `emit_filter_bitcode`. The bitcode must define
+   * the same `filter_predicate` symbol the NVRTC path produces; see `emit_filter_bitcode` for the
    * current v1 scope (INT32 columns only).
    *
    * @param[in] source LLVM bitcode wrapped as an NvvmSource.

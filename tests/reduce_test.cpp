@@ -13,10 +13,10 @@
 #include "test_utils.hpp"
 
 #include <dbcompiler/error.hpp>
+#include <dbcompiler/llvm/reduce.hpp>
 #include <dbcompiler/operator/reduce.hpp>
 #include <dbcompiler/plan/aggregate.hpp>
 #include <dbcompiler/plan/expression.hpp>
-#include <dbcompiler/plan/llvm_emitter.hpp>
 #include <dbcompiler/table/column.hpp>
 #include <dbcompiler/table/table.hpp>
 #include <dbcompiler/types.hpp>
@@ -93,14 +93,21 @@ extern "C" __device__ void aggregate_init(void* aggregate) {
 }
 )";
     std::string const update_src  = R"(
-extern "C" __device__ void aggregate_update(void const* const* columns,
-                                            unsigned int row_idx,
+#include <dbcompiler/nvrtc/table.cuh>
+
+using namespace dbcompiler;
+
+extern "C" __device__ void aggregate_update(ColumnLayout const* cols,
+                                            void const* shared_base,
+                                            unsigned int local_idx,
+                                            unsigned int global_idx,
                                             void* aggregate) {
-  auto const* col = static_cast<int const*>(columns[0]);
+  // No columns are staged here, so the value column is read from global memory at global_idx.
+  auto const* col = static_cast<int const*>(column_data(cols->buffer_ptr, 0));
   // CUDA's atomicAdd has no signed-long-long overload, but unsigned long long add has
   // identical two's-complement bit semantics, so reinterpret the pointer/value.
   atomicAdd(static_cast<unsigned long long*>(aggregate),
-            static_cast<unsigned long long>(static_cast<long long>(col[row_idx])));
+            static_cast<unsigned long long>(static_cast<long long>(col[global_idx])));
 }
 )";
     std::string const merge_src   = R"(
@@ -135,12 +142,18 @@ extern "C" __device__ void aggregate_init(void* aggregate) {
 }
 )";
     std::string const update_src  = R"(
-extern "C" __device__ void aggregate_update(void const* const* columns,
-                                            unsigned int row_idx,
+#include <dbcompiler/nvrtc/table.cuh>
+
+using namespace dbcompiler;
+
+extern "C" __device__ void aggregate_update(ColumnLayout const* cols,
+                                            void const* shared_base,
+                                            unsigned int local_idx,
+                                            unsigned int global_idx,
                                             void* aggregate) {
-  auto const* col = static_cast<int const*>(columns[0]);
+  auto const* col = static_cast<int const*>(column_data(cols->buffer_ptr, 0));
   atomicAdd(static_cast<unsigned long long*>(aggregate),
-            static_cast<unsigned long long>(static_cast<long long>(col[row_idx])));
+            static_cast<unsigned long long>(static_cast<long long>(col[global_idx])));
 }
 )";
     std::string const merge_src   = R"(
@@ -177,13 +190,19 @@ extern "C" __device__ void aggregate_init(void* aggregate) {
 }
 )";
     std::string const update_src  = R"(
+#include <dbcompiler/nvrtc/table.cuh>
+
+using namespace dbcompiler;
+
 struct AggState { long long sum; int min; int pad; long long count; };
-extern "C" __device__ void aggregate_update(void const* const* columns,
-                                            unsigned int row_idx,
+extern "C" __device__ void aggregate_update(ColumnLayout const* cols,
+                                            void const* shared_base,
+                                            unsigned int local_idx,
+                                            unsigned int global_idx,
                                             void* aggregate) {
   auto* s = static_cast<AggState*>(aggregate);
-  auto const* col = static_cast<int const*>(columns[0]);
-  int const v = col[row_idx];
+  auto const* col = static_cast<int const*>(column_data(cols->buffer_ptr, 0));
+  int const v = col[global_idx];
   atomicAdd(reinterpret_cast<unsigned long long*>(&s->sum),
             static_cast<unsigned long long>(static_cast<long long>(v)));
   atomicMin(&s->min, v);
@@ -252,10 +271,16 @@ TEST_F(ReduceTest, SumInt32SingleChunk)
 TEST_F(ReduceTest, SumInt32WithPredicateNvrtc)
 {
   std::string const filter_src = R"(
-extern "C" __device__ bool filter_predicate(void const* const* columns,
-                                            unsigned int row_idx) {
-  auto const* col = static_cast<int const*>(columns[0]);
-  return (col[row_idx] % 2) == 0;
+#include <dbcompiler/nvrtc/table.cuh>
+
+using namespace dbcompiler;
+
+extern "C" __device__ bool filter_predicate(ColumnLayout const* cols,
+                                            void const* shared_base,
+                                            unsigned int local_idx,
+                                            unsigned int global_idx) {
+  auto const* col = static_cast<int const*>(column_data(cols->buffer_ptr, 0));
+  return (col[global_idx] % 2) == 0;
 }
 )";
   auto code                    = make_sum_int32_code_with_filter(filter_src);
@@ -277,18 +302,17 @@ extern "C" __device__ bool filter_predicate(void const* const* columns,
 }
 
 /// End-to-end verification for the unfiltered libNVVM reduce constructor via the dedicated
-/// emit_aggregate API. Builds only the aggregate bitcode (no filter), feeds it into the 1-arg
+/// emit_reduce API. Builds only the aggregate bitcode (no filter), feeds it into the 1-arg
 /// NVVM ReduceCodeContainer ctor which binds the filter-free accumulate kernel, and confirms
 /// SUM(col) over 1..100 includes every row.
 TEST_F(ReduceTest, SumInt32NvvmUnfiltered)
 {
-  auto col_for_agg =
-    std::make_shared<dbcompiler::ColumnRef>(0u, dbcompiler::DataType{dbcompiler::DataType::INT32});
+  auto col_for_agg = std::make_shared<dbcompiler::ColumnRefExpression>(
+    0u, dbcompiler::DataType{dbcompiler::DataType::INT32});
   std::vector<dbcompiler::AggregationNode::Aggregate> const aggregates{
     {col_for_agg, dbcompiler::AggregationNode::AggregateFunction::SUM}};
 
-  dbcompiler::LlvmIrEmitter emitter;
-  auto bitcode = emitter.emit_aggregate(aggregates);
+  auto bitcode = dbcompiler::emit_reduce(nullptr, aggregates);
 
   dbcompiler::ReduceCodeContainer code{std::move(bitcode.aggregate_source)};
   dbcompiler::ReduceOperator reduce(
@@ -309,7 +333,7 @@ TEST_F(ReduceTest, SumInt32NvvmUnfiltered)
 
 /// End-to-end verification of the full LLVM emit -> libNVVM -> filtered reduce path.
 /// Constructs a predicate (col0 > 50) and a SUM(col0) aggregate as ASTs, runs them
-/// through LlvmIrEmitter::emit_fused_aggregate to produce two NvvmSource bitcodes,
+/// through emit_reduce to produce two NvvmSource bitcodes,
 /// feeds them into the new 2-arg NVVM ReduceCodeContainer ctor, and runs the operator
 /// over 1..100. Expected SUM = 51 + 52 + ... + 100 = 3775. A wrong answer surfaces
 /// either the emitted aggregate IR (init/update/merge/extract), the emitted filter IR,
@@ -317,24 +341,23 @@ TEST_F(ReduceTest, SumInt32NvvmUnfiltered)
 TEST_F(ReduceTest, SumInt32WithPredicateNvvm)
 {
   // Predicate AST: col0 > 50.
-  auto col_for_pred =
-    std::make_shared<dbcompiler::ColumnRef>(0u, dbcompiler::DataType{dbcompiler::DataType::INT32});
-  auto threshold = std::make_shared<dbcompiler::Literal>(50);
+  auto col_for_pred = std::make_shared<dbcompiler::ColumnRefExpression>(
+    0u, dbcompiler::DataType{dbcompiler::DataType::INT32});
+  auto threshold = std::make_shared<dbcompiler::LiteralExpression>(50);
   dbcompiler::BinaryExpression predicate{
     dbcompiler::BinaryOperator::GREATER, col_for_pred, threshold};
 
-  // Aggregate AST: SUM(col0). A bare ColumnRef on the same column drives the per-row
+  // Aggregate AST: SUM(col0). A bare ColumnRefExpression on the same column drives the per-row
   // contribution that aggregate_update is built around.
-  auto col_for_agg =
-    std::make_shared<dbcompiler::ColumnRef>(0u, dbcompiler::DataType{dbcompiler::DataType::INT32});
+  auto col_for_agg = std::make_shared<dbcompiler::ColumnRefExpression>(
+    0u, dbcompiler::DataType{dbcompiler::DataType::INT32});
   std::vector<dbcompiler::AggregationNode::Aggregate> const aggregates{
     {col_for_agg, dbcompiler::AggregationNode::AggregateFunction::SUM}};
 
   // Emit aggregate + filter bitcodes, then plumb them into the filtered NVVM ctor. The
   // emitter reports the SUM-output rule via output_column_types so the test no longer
   // mirrors it manually (SUM(INT32) -> INT64 here).
-  dbcompiler::LlvmIrEmitter emitter;
-  auto bitcode = emitter.emit_fused_aggregate(predicate, aggregates);
+  auto bitcode = dbcompiler::emit_reduce(&predicate, aggregates);
   ASSERT_EQ(bitcode.output_column_types.size(), 1u);
   EXPECT_EQ(bitcode.output_column_types[0], dbcompiler::DataType{dbcompiler::DataType::INT64});
 
@@ -368,19 +391,18 @@ TEST_F(ReduceTest, SumDecimal64WithPredicateNvvm)
   auto const dec_type     = dbcompiler::DataType(dbcompiler::DataType::DECIMAL64, scale);
 
   // Predicate AST: col0 > 2.50 (raw 250 at scale 2).
-  auto col_for_pred = std::make_shared<dbcompiler::ColumnRef>(0u, dec_type);
-  auto threshold =
-    std::make_shared<dbcompiler::Literal>(dbcompiler::Literal::decimal64(/*raw=*/250, scale));
+  auto col_for_pred = std::make_shared<dbcompiler::ColumnRefExpression>(0u, dec_type);
+  auto threshold    = std::make_shared<dbcompiler::LiteralExpression>(
+    dbcompiler::LiteralExpression::decimal64(/*raw=*/250, scale));
   dbcompiler::BinaryExpression predicate{
     dbcompiler::BinaryOperator::GREATER, col_for_pred, threshold};
 
   // Aggregate AST: SUM(col0). The output type must come back as DECIMAL64(s=2).
-  auto col_for_agg = std::make_shared<dbcompiler::ColumnRef>(0u, dec_type);
+  auto col_for_agg = std::make_shared<dbcompiler::ColumnRefExpression>(0u, dec_type);
   std::vector<dbcompiler::AggregationNode::Aggregate> const aggregates{
     {col_for_agg, dbcompiler::AggregationNode::AggregateFunction::SUM}};
 
-  dbcompiler::LlvmIrEmitter emitter;
-  auto bitcode = emitter.emit_fused_aggregate(predicate, aggregates);
+  auto bitcode = dbcompiler::emit_reduce(&predicate, aggregates);
   ASSERT_EQ(bitcode.output_column_types.size(), 1u);
   EXPECT_EQ(bitcode.output_column_types[0], dec_type);
 
@@ -529,7 +551,7 @@ TEST_F(ReduceTest, ParallelExecute)
 TEST_F(ReduceTest, LargeStateSizeRejected)
 {
   auto code = make_sum_int32_code();
-  // 32 * 1024 = 32 KB which exceeds the 16 KB safety limit.
+  // 1024 bytes exceeds the per-thread private-state cap (reduce_internal::max_private_state_bytes).
   constexpr dbcompiler::SizeType too_large = 1024;
   EXPECT_THROW(
     dbcompiler::ReduceOperator(

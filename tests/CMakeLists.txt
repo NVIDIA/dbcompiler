@@ -34,9 +34,9 @@ target_link_libraries(llvm_link_test PRIVATE ${DBCOMPILER_LLVM_LIBS} ${NVVM_LIB}
                                              GTest::gtest_main)
 gtest_discover_tests(llvm_link_test WORKING_DIRECTORY ${CMAKE_RUNTIME_OUTPUT_DIRECTORY})
 
-# LlvmIrEmitter test. dbcompiler exports the emitter API, and the LLVM headers are pulled in
-# transitively via the public llvm_emitter.hpp; SYSTEM include also covers the verifyModule /
-# raw_string_ostream uses in the test itself.
+# LLVM emitter test. It drives the public bitcode APIs, then re-parses
+# the bitcode and inspects the llvm::Module directly, so it includes LLVM headers and links the LLVM
+# libs itself. SYSTEM include keeps -Werror from firing on third-party LLVM headers.
 add_executable(llvm_emitter_test llvm_emitter_test.cpp)
 target_include_directories(llvm_emitter_test SYSTEM PRIVATE ${LLVM_INCLUDE_DIRS})
 target_link_libraries(llvm_emitter_test PRIVATE dbcompiler ${DBCOMPILER_LLVM_LIBS}
@@ -47,20 +47,15 @@ gtest_discover_tests(llvm_emitter_test WORKING_DIRECTORY ${CMAKE_RUNTIME_OUTPUT_
 # Needs FILTER_KERNEL_LTOIR_PATH because it constructs LTOIRModule directly (rather than
 # going through FilterCodeContainer which internally knows the path).
 add_executable(nvvm_compile_test nvvm_compile_test.cpp)
-target_include_directories(nvvm_compile_test SYSTEM PRIVATE ${LLVM_INCLUDE_DIRS})
-target_link_libraries(nvvm_compile_test PRIVATE dbcompiler ${DBCOMPILER_LLVM_LIBS}
-                                                GTest::gtest_main)
+target_link_libraries(nvvm_compile_test PRIVATE dbcompiler GTest::gtest_main)
 target_compile_definitions(nvvm_compile_test PRIVATE
   FILTER_KERNEL_LTOIR_PATH="${FILTER_KERNEL_LTOIR_PATH}")
 gtest_discover_tests(nvvm_compile_test WORKING_DIRECTORY ${CMAKE_RUNTIME_OUTPUT_DIRECTORY})
 gtest_discover_tests(filter_test)
 
-# reduce_test now exercises LlvmIrEmitter::emit_fused_aggregate end-to-end, so it pulls
-# llvm_emitter.hpp which transitively includes LLVM headers. SYSTEM include keeps -Werror
-# from firing on third-party LLVM code; no LLVM libs are linked directly because the
-# emitter symbols come from dbcompiler.
+# reduce_test exercises emit_reduce end-to-end through the LLVM-free reduce API, so it
+# needs no LLVM headers of its own; the codegen symbols come from dbcompiler.
 add_executable(reduce_test reduce_test.cpp)
-target_include_directories(reduce_test SYSTEM PRIVATE ${LLVM_INCLUDE_DIRS})
 target_link_libraries(reduce_test PRIVATE dbcompiler GTest::gtest_main)
 gtest_discover_tests(reduce_test)
 

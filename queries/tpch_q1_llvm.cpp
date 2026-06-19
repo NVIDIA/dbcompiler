@@ -36,7 +36,7 @@ order by
 
 Sibling of tpch_q1.cpp. That file hard-codes the groupby NVRTC fragments; this file builds Q1 as an
 Expression / AggregationNode AST, lowers it to libNVVM bitcode via
-LlvmIrEmitter::emit_local_groupby / emit_global_groupby, and feeds the bitcode + reported metadata
+emit_local_groupby / emit_global_groupby, and feeds the bitcode + reported metadata
 into the Local/Global groupby operators. The scan, pipeline, sort, and result write-out stay
 identical so the two binaries are diff-comparable on the same input.
 */
@@ -46,13 +46,13 @@ identical so the two binaries are diff-comparable on the same input.
 
 #include <dbcompiler/catalog.hpp>
 #include <dbcompiler/error.hpp>
+#include <dbcompiler/llvm/groupby.hpp>
 #include <dbcompiler/operator/base.hpp>
 #include <dbcompiler/operator/global_groupby.hpp>
 #include <dbcompiler/operator/local_groupby.hpp>
 #include <dbcompiler/operator/table_scan.hpp>
 #include <dbcompiler/plan/aggregate.hpp>
 #include <dbcompiler/plan/expression.hpp>
-#include <dbcompiler/plan/llvm_emitter.hpp>
 #include <dbcompiler/runtime/execute.hpp>
 #include <dbcompiler/table/cudf_conversion.hpp>
 #include <dbcompiler/types.hpp>
@@ -96,8 +96,8 @@ constexpr dbcompiler::SizeType chunk_size = 200'000'000;
 std::shared_ptr<dbcompiler::Expression const> build_q1_predicate()
 {
   using namespace dbcompiler;
-  auto shipdate = std::make_shared<ColumnRef>(6u, DataType{DataType::DATE});
-  auto cutoff   = std::make_shared<Literal>(Literal::date(10471));
+  auto shipdate = std::make_shared<ColumnRefExpression>(6u, DataType{DataType::DATE});
+  auto cutoff   = std::make_shared<LiteralExpression>(LiteralExpression::date(10471));
   return std::make_shared<BinaryExpression>(BinaryOperator::LESS_EQUAL, shipdate, cutoff);
 }
 
@@ -105,8 +105,8 @@ std::shared_ptr<dbcompiler::Expression const> build_q1_predicate()
 std::vector<std::shared_ptr<dbcompiler::Expression const>> build_q1_keys()
 {
   using namespace dbcompiler;
-  return {std::make_shared<ColumnRef>(0u, DataType{DataType::STRING}),
-          std::make_shared<ColumnRef>(1u, DataType{DataType::STRING})};
+  return {std::make_shared<ColumnRefExpression>(0u, DataType{DataType::STRING}),
+          std::make_shared<ColumnRefExpression>(1u, DataType{DataType::STRING})};
 }
 
 // The eight aggregates, in output-column order. Decimal scales: quantity / extendedprice / discount
@@ -118,8 +118,12 @@ std::vector<dbcompiler::AggregationNode::Aggregate> build_q1_aggregates()
 {
   using namespace dbcompiler;
   auto const decimal2 = DataType{DataType::DECIMAL64, /*scale=*/2};
-  auto const column   = [&](SizeType idx) { return std::make_shared<ColumnRef>(idx, decimal2); };
-  auto const one = [&] { return std::make_shared<Literal>(Literal::decimal64(100, 2)); };  // 1.00
+  auto const column   = [&](SizeType idx) {
+    return std::make_shared<ColumnRefExpression>(idx, decimal2);
+  };
+  auto const one = [&] {
+    return std::make_shared<LiteralExpression>(LiteralExpression::decimal64(100, 2));
+  };  // 1.00
 
   auto quantity = column(2);
   auto extprice = column(3);
@@ -190,17 +194,17 @@ int main(int argc, char** argv)
   // Build the Q1 plan and lower it to libNVVM bitcode. The emitter reports the aggregate state
   // size, key mapping/types, and aggregate output column types, so this file no longer mirrors the
   // partial/final schema by hand. The predicate is fused into the local groupby.
+  auto const input      = std::make_shared<dbcompiler::PlanNode>();
   auto const predicate  = build_q1_predicate();
   auto const keys       = build_q1_keys();
   auto const aggregates = build_q1_aggregates();
-  dbcompiler::AggregationNode agg_node{predicate, aggregates, keys};
+  dbcompiler::AggregationNode agg_node{input, predicate, aggregates, keys};
 
   auto const jit_start = std::chrono::steady_clock::now();
-  dbcompiler::LlvmIrEmitter emitter;
-  auto local_bitcode = emitter.emit_local_groupby(
+  auto local_bitcode   = dbcompiler::emit_local_groupby(
     agg_node.predicate(), agg_node.key_expressions(), agg_node.aggregates());
   auto global_bitcode =
-    emitter.emit_global_groupby(agg_node.key_expressions(), agg_node.aggregates());
+    dbcompiler::emit_global_groupby(agg_node.key_expressions(), agg_node.aggregates());
 
   dbcompiler::LocalGroupbyCodeContainer local_code{std::move(local_bitcode.groupby_source),
                                                    std::move(local_bitcode.filter_source),

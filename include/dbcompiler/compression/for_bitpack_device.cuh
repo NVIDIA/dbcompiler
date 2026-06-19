@@ -89,7 +89,6 @@ __device__ inline long long for_bitpack_unpack_get_i64(void const* packed_base,
 /// primary traps; only `int` / `long long` are supported.
 template <typename T>
 __device__ inline T for_bitpack_staged_data(ColumnLayout const* /*cols*/,
-                                            CompressionMetadata const* /*meta*/,
                                             void const* /*shared_base*/,
                                             unsigned int /*col*/,
                                             unsigned int /*local_idx*/)
@@ -100,28 +99,24 @@ __device__ inline T for_bitpack_staged_data(ColumnLayout const* /*cols*/,
 
 template <>
 __device__ inline int for_bitpack_staged_data<int>(ColumnLayout const* cols,
-                                                   CompressionMetadata const* meta,
                                                    void const* shared_base,
                                                    unsigned int col,
                                                    unsigned int local_idx)
 {
-  return for_bitpack_unpack_get_i32(preload_column_data(cols, shared_base, col),
-                                    meta[4 * col].min_val,
-                                    meta[4 * col].bit_width,
-                                    local_idx);
+  CompressionMetadata const metadata = cols->comp_metadata[4 * col];
+  return for_bitpack_unpack_get_i32(
+    preload_column_data(cols, shared_base, col), metadata.min_val, metadata.bit_width, local_idx);
 }
 
 template <>
 __device__ inline long long for_bitpack_staged_data<long long>(ColumnLayout const* cols,
-                                                               CompressionMetadata const* meta,
                                                                void const* shared_base,
                                                                unsigned int col,
                                                                unsigned int local_idx)
 {
-  return for_bitpack_unpack_get_i64(preload_column_data(cols, shared_base, col),
-                                    meta[4 * col].min_val,
-                                    meta[4 * col].bit_width,
-                                    local_idx);
+  CompressionMetadata const metadata = cols->comp_metadata[4 * col];
+  return for_bitpack_unpack_get_i64(
+    preload_column_data(cols, shared_base, col), metadata.min_val, metadata.bit_width, local_idx);
 }
 
 /// Decodes a FOR-bitpacked value of type `T` at `global_idx` from column `col`'s global base
@@ -129,7 +124,6 @@ __device__ inline long long for_bitpack_staged_data<long long>(ColumnLayout cons
 /// traps.
 template <typename T>
 __device__ inline T for_bitpack_global_data(ColumnLayout const* /*cols*/,
-                                            CompressionMetadata const* /*meta*/,
                                             unsigned int /*col*/,
                                             unsigned int /*global_idx*/)
 {
@@ -139,22 +133,22 @@ __device__ inline T for_bitpack_global_data(ColumnLayout const* /*cols*/,
 
 template <>
 __device__ inline int for_bitpack_global_data<int>(ColumnLayout const* cols,
-                                                   CompressionMetadata const* meta,
                                                    unsigned int col,
                                                    unsigned int global_idx)
 {
+  CompressionMetadata const metadata = cols->comp_metadata[4 * col];
   return for_bitpack_unpack_get_i32(
-    cols->buffer_ptr[4 * col], meta[4 * col].min_val, meta[4 * col].bit_width, global_idx);
+    cols->buffer_ptr[4 * col], metadata.min_val, metadata.bit_width, global_idx);
 }
 
 template <>
 __device__ inline long long for_bitpack_global_data<long long>(ColumnLayout const* cols,
-                                                               CompressionMetadata const* meta,
                                                                unsigned int col,
                                                                unsigned int global_idx)
 {
+  CompressionMetadata const metadata = cols->comp_metadata[4 * col];
   return for_bitpack_unpack_get_i64(
-    cols->buffer_ptr[4 * col], meta[4 * col].min_val, meta[4 * col].bit_width, global_idx);
+    cols->buffer_ptr[4 * col], metadata.min_val, metadata.bit_width, global_idx);
 }
 
 }  // namespace dbcompiler

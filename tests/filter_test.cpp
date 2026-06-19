@@ -13,9 +13,9 @@
 #include "test_utils.hpp"
 
 #include <dbcompiler/error.hpp>
+#include <dbcompiler/llvm/filter.hpp>
 #include <dbcompiler/operator/filter.hpp>
 #include <dbcompiler/plan/expression.hpp>
-#include <dbcompiler/plan/llvm_emitter.hpp>
 #include <dbcompiler/table/column.hpp>
 #include <dbcompiler/table/table.hpp>
 #include <dbcompiler/types.hpp>
@@ -57,10 +57,7 @@ dbcompiler::NvrtcSource make_predicate(std::string const& body)
 /// Lowers an Expression AST to bitcode and wraps it as an NvvmSource ready to hand to
 /// FilterCodeContainer.
 dbcompiler::NvvmSource make_ast_predicate(dbcompiler::Expression const& expr)
-{
-  return dbcompiler::NvvmSource{dbcompiler::LlvmIrEmitter{}.emit_bitcode(expr),
-                                "filter_predicate.bc"};
-}
+{ return dbcompiler::NvvmSource{dbcompiler::emit_filter_bitcode(expr), "filter_predicate.bc"}; }
 
 using dbcompiler::test::make_int32_column;
 using dbcompiler::test::make_int32_column_nullable_no_mask;
@@ -508,9 +505,9 @@ TEST_F(FilterTest, SimpleGreaterThanViaAst)
   constexpr dbcompiler::SizeType num_match = 499;  // values 501..999
 
   // AST: col0 > 500
-  auto col0 =
-    std::make_shared<dbcompiler::ColumnRef>(0u, dbcompiler::DataType{dbcompiler::DataType::INT32});
-  auto lit_500 = std::make_shared<dbcompiler::Literal>(500);
+  auto col0 = std::make_shared<dbcompiler::ColumnRefExpression>(
+    0u, dbcompiler::DataType{dbcompiler::DataType::INT32});
+  auto lit_500 = std::make_shared<dbcompiler::LiteralExpression>(500);
   dbcompiler::BinaryExpression predicate{dbcompiler::BinaryOperator::GREATER, col0, lit_500};
 
   dbcompiler::FilterCodeContainer code{make_ast_predicate(predicate)};
@@ -538,7 +535,7 @@ TEST_F(FilterTest, SimpleGreaterThanViaAst)
   }
 }
 
-/// Differential equivalence: compiling the same predicate via the AST path (LlvmIrEmitter +
+/// Differential equivalence: compiling the same predicate via the AST path (emit_filter_bitcode +
 /// libNVVM) versus the source-string path (NVRTC) must produce byte-identical pos_lists.
 /// This is the central invariant the whole AST-to-cubin pipeline is built around.
 TEST_F(FilterTest, BoundedRangeViaAstDifferentialVsNvrtc)
@@ -548,12 +545,12 @@ TEST_F(FilterTest, BoundedRangeViaAstDifferentialVsNvrtc)
 
   // Build the same predicate two ways.
   auto col_type = dbcompiler::DataType{dbcompiler::DataType::INT32};
-  auto col_a    = std::make_shared<dbcompiler::ColumnRef>(0u, col_type);
-  auto lit_100  = std::make_shared<dbcompiler::Literal>(100);
+  auto col_a    = std::make_shared<dbcompiler::ColumnRefExpression>(0u, col_type);
+  auto lit_100  = std::make_shared<dbcompiler::LiteralExpression>(100);
   auto gt       = std::make_shared<dbcompiler::BinaryExpression>(
     dbcompiler::BinaryOperator::GREATER, col_a, lit_100);
-  auto col_b   = std::make_shared<dbcompiler::ColumnRef>(0u, col_type);
-  auto lit_800 = std::make_shared<dbcompiler::Literal>(800);
+  auto col_b   = std::make_shared<dbcompiler::ColumnRefExpression>(0u, col_type);
+  auto lit_800 = std::make_shared<dbcompiler::LiteralExpression>(800);
   auto lt      = std::make_shared<dbcompiler::BinaryExpression>(
     dbcompiler::BinaryOperator::LESS, col_b, lit_800);
   dbcompiler::BinaryExpression ast_predicate{dbcompiler::BinaryOperator::LOGICAL_AND, gt, lt};
@@ -604,11 +601,11 @@ TEST_F(FilterTest, SkipsNullsOnComparisonViaAst)
   constexpr dbcompiler::SizeType num_rows = 1000;
 
   auto col_type     = dbcompiler::DataType{dbcompiler::DataType::INT32};
-  auto col_for_null = std::make_shared<dbcompiler::ColumnRef>(0u, col_type);
+  auto col_for_null = std::make_shared<dbcompiler::ColumnRefExpression>(0u, col_type);
   auto is_not_null  = std::make_shared<dbcompiler::UnaryExpression>(
     dbcompiler::UnaryOperator::IS_NOT_NULL, col_for_null);
-  auto col_for_cmp = std::make_shared<dbcompiler::ColumnRef>(0u, col_type);
-  auto lit_500     = std::make_shared<dbcompiler::Literal>(500);
+  auto col_for_cmp = std::make_shared<dbcompiler::ColumnRefExpression>(0u, col_type);
+  auto lit_500     = std::make_shared<dbcompiler::LiteralExpression>(500);
   auto gt          = std::make_shared<dbcompiler::BinaryExpression>(
     dbcompiler::BinaryOperator::GREATER, col_for_cmp, lit_500);
   dbcompiler::BinaryExpression predicate{dbcompiler::BinaryOperator::LOGICAL_AND, is_not_null, gt};
@@ -647,8 +644,8 @@ TEST_F(FilterTest, IsNullKeepsOnlyNullsViaAst)
 {
   constexpr dbcompiler::SizeType num_rows = 1000;
 
-  auto col0 =
-    std::make_shared<dbcompiler::ColumnRef>(0u, dbcompiler::DataType{dbcompiler::DataType::INT32});
+  auto col0 = std::make_shared<dbcompiler::ColumnRefExpression>(
+    0u, dbcompiler::DataType{dbcompiler::DataType::INT32});
   dbcompiler::UnaryExpression predicate{dbcompiler::UnaryOperator::IS_NULL, col0};
 
   dbcompiler::FilterCodeContainer code{make_ast_predicate(predicate)};
@@ -688,11 +685,11 @@ TEST_F(FilterTest, NullableNoMaskFastPathViaAst)
   constexpr dbcompiler::SizeType num_rows = 1000;
 
   auto col_type     = dbcompiler::DataType{dbcompiler::DataType::INT32};
-  auto col_for_null = std::make_shared<dbcompiler::ColumnRef>(0u, col_type);
+  auto col_for_null = std::make_shared<dbcompiler::ColumnRefExpression>(0u, col_type);
   auto is_not_null  = std::make_shared<dbcompiler::UnaryExpression>(
     dbcompiler::UnaryOperator::IS_NOT_NULL, col_for_null);
-  auto col_for_cmp = std::make_shared<dbcompiler::ColumnRef>(0u, col_type);
-  auto lit_500     = std::make_shared<dbcompiler::Literal>(500);
+  auto col_for_cmp = std::make_shared<dbcompiler::ColumnRefExpression>(0u, col_type);
+  auto lit_500     = std::make_shared<dbcompiler::LiteralExpression>(500);
   auto gt          = std::make_shared<dbcompiler::BinaryExpression>(
     dbcompiler::BinaryOperator::GREATER, col_for_cmp, lit_500);
   dbcompiler::BinaryExpression predicate{dbcompiler::BinaryOperator::LOGICAL_AND, is_not_null, gt};
@@ -730,9 +727,9 @@ TEST_F(FilterTest, NullableNoMaskFastPathViaAst)
 /// have already warmed nvJitLink and the file cache).
 TEST_F(FilterTest, JitTimingsAstColdAndWarm)
 {
-  auto col0 =
-    std::make_shared<dbcompiler::ColumnRef>(0u, dbcompiler::DataType{dbcompiler::DataType::INT32});
-  auto lit_500 = std::make_shared<dbcompiler::Literal>(500);
+  auto col0 = std::make_shared<dbcompiler::ColumnRefExpression>(
+    0u, dbcompiler::DataType{dbcompiler::DataType::INT32});
+  auto lit_500 = std::make_shared<dbcompiler::LiteralExpression>(500);
   dbcompiler::BinaryExpression ast_predicate{dbcompiler::BinaryOperator::GREATER, col0, lit_500};
 
   dbcompiler::FilterCodeContainer ast_cold{make_ast_predicate(ast_predicate)};

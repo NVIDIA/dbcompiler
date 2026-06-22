@@ -12,6 +12,7 @@
 
 #pragma once
 
+#include "../tma_preload.cuh"
 #include "reduce_config.hpp"
 
 #include <dbcompiler/nvrtc/table.hpp>
@@ -60,57 +61,6 @@ extern "C" __global__ void reduce_init_kernel(void* global_state)
 extern "C" __global__ void reduce_extract_kernel(void const* global_state, void** output_columns)
 {
   if (threadIdx.x == 0 && blockIdx.x == 0) { aggregate_extract(global_state, output_columns); }
-}
-
-/// Bytes one staged column contributes to this tile's bulk copy, padded to cp.async.bulk's 16B
-/// granularity. Codec-independent: `bit_width` is the bits per stored value (the FOR packed width,
-/// or `8 * elem_size` for an uncompressed column).
-__device__ __forceinline__ unsigned preload_tile_bytes(unsigned bit_width, SizeType tile_num_rows)
-{
-  unsigned const col_bytes = static_cast<unsigned>(
-    divide_round_up(static_cast<unsigned long long>(tile_num_rows) * bit_width, 8ull));
-  return (col_bytes + 15u) & ~15u;
-}
-
-/// Stages this tile's preloaded column slices from global into the shared tile buffer: thread 0
-/// issues one cp.async.bulk per staged column and registers the total transaction bytes on `bar`
-/// (other threads just arrive), returning the token to wait on. The over-read stays inside the
-/// >=256B-aligned source allocation and the tile buffer's +16B slack.
-__device__ __forceinline__ cuda::barrier<cuda::thread_scope_block>::arrival_token stage_tile(
-  cuda::barrier<cuda::thread_scope_block>& bar,
-  std::byte* tile_buffer,
-  ColumnLayout const& cols,
-  SizeType num_cols,
-  SizeType tile_start_row,
-  SizeType tile_num_rows)
-{
-  if (threadIdx.x != 0) { return bar.arrive(); }
-
-  // The barrier needs the total padded transaction bytes before any copy is issued.
-  unsigned total_bytes = 0;
-  for (SizeType col = 0; col < num_cols; ++col) {
-    if (cols.shared_offset[4 * col] == column_layout_not_preloaded) { continue; }
-    total_bytes += preload_tile_bytes(cols.comp_metadata[4 * col].bit_width, tile_num_rows);
-  }
-  cuda::barrier<cuda::thread_scope_block>::arrival_token token =
-    cuda::device::barrier_arrive_tx(bar, 1, total_bytes);
-
-  // Issue one bulk copy per staged column into its slot in the shared tile buffer.
-  for (SizeType col = 0; col < num_cols; ++col) {
-    if (cols.shared_offset[4 * col] == column_layout_not_preloaded) { continue; }
-    unsigned const bit_width  = cols.comp_metadata[4 * col].bit_width;
-    unsigned const bulk_bytes = preload_tile_bytes(bit_width, tile_num_rows);
-    if (bulk_bytes == 0) { continue; }
-    void const* src = static_cast<std::byte const*>(cols.buffer_ptr[4 * col]) +
-                      static_cast<std::size_t>(tile_start_row) * bit_width / 8;
-    cuda::ptx::cp_async_bulk(cuda::ptx::space_shared,
-                             cuda::ptx::space_global,
-                             tile_buffer + cols.shared_offset[4 * col],
-                             src,
-                             bulk_bytes,
-                             cuda::device::barrier_native_handle(bar));
-  }
-  return token;
 }
 
 /// TMA-staged, codec-independent accumulate kernel.

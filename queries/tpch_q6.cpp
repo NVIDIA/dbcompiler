@@ -82,10 +82,10 @@ extern "C" __device__ bool filter_predicate(ColumnLayout const* cols,
   int const shipdate = preload_column_data<int>(cols, shared_base, 3u)[local_idx];
   if (!(shipdate >= 8766 && shipdate < 9131)) { return false; }
   long long const discount =
-      static_cast<long long const*>(column_data(cols->buffer_ptr, 2))[global_idx];
+      static_cast<long long const*>(column_data(cols, 2))[global_idx];
   if (!(discount >= 5 && discount <= 7)) { return false; }
   long long const quantity =
-      static_cast<long long const*>(column_data(cols->buffer_ptr, 0))[global_idx];
+      static_cast<long long const*>(column_data(cols, 0))[global_idx];
   return quantity < 2400;
 }
 )";
@@ -109,9 +109,9 @@ extern "C" __device__ void aggregate_update(ColumnLayout const* cols,
                                             unsigned int global_idx,
                                             void* aggregate) {
   long long const extendedprice =
-      static_cast<long long const*>(column_data(cols->buffer_ptr, 1))[global_idx];
+      static_cast<long long const*>(column_data(cols, 1))[global_idx];
   long long const discount =
-      static_cast<long long const*>(column_data(cols->buffer_ptr, 2))[global_idx];
+      static_cast<long long const*>(column_data(cols, 2))[global_idx];
   // The preload kernel hands each thread its own (uncontended) accumulator slot, so the per-row
   // update is a plain add; cross-thread/-block combination happens in aggregate_merge.
   *static_cast<long long*>(aggregate) += extendedprice * discount;
@@ -141,7 +141,7 @@ double to_ms(std::chrono::steady_clock::duration duration)
 
 // Shared-memory sub-tile size for the preload path, tuned for this (uncompressed) query. Must be a
 // positive multiple of 128; tune independently from the compressed q6 variant.
-constexpr dbcompiler::SizeType preload_tile_rows = 1024;
+constexpr dbcompiler::SizeType tile_rows = 1024;
 
 // Thread-block size for the preload kernel. The dense path reads most columns straight from global
 // memory and is fastest with the narrower 128-thread block the pre-compression kernel used; the
@@ -203,7 +203,7 @@ int main(int argc, char** argv)
                                       stream,
                                       mr,
                                       /*preload_columns=*/{3u},
-                                      preload_tile_rows,
+                                      tile_rows,
                                       block_size);
     dbcompiler::Operator* pipeline_ops[] = {&scan, &reduce};
     dbcompiler::execute_single_thread(pipeline_ops, stream, mr);

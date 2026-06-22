@@ -105,36 +105,6 @@ void expect_decimal(dbcompiler::DataType type, int32_t expected_scale)
   EXPECT_EQ(type.scale(), expected_scale);
 }
 
-// ===== Groupby local-aggregate emission =====
-
-// SUM(x) and AVG(x) share one sum partial; AVG adds the count partial. The reported state size
-// and partial column types reflect that 2-slot shared layout.
-TEST(LlvmEmitterTest, GroupbyLocalAggregateReportsSharedStateSizeAndPartialTypes)
-{
-  using namespace dbcompiler;
-  std::vector<AggregationNode::Aggregate> aggregates{make_sum(2, 2), make_avg(2, 2)};
-  auto const bitcode = emit_groupby_local_aggregate(aggregates);
-
-  EXPECT_EQ(bitcode.state_size, static_cast<SizeType>(2 * sizeof(int64_t)));
-  ASSERT_EQ(bitcode.partial_column_types.size(), 2u);
-  EXPECT_EQ(bitcode.partial_column_types[0].type_id(), DataType::DECIMAL64);  // sum(col2)
-  EXPECT_EQ(bitcode.partial_column_types[0].scale(), 2);
-  EXPECT_EQ(bitcode.partial_column_types[1].type_id(), DataType::INT64);  // count
-  EXPECT_FALSE(bitcode.aggregate_source.bitcode.empty());
-}
-
-// SUM(x), AVG(x), and COUNT(*) collapse to 2 shared partials (one sum, one count). The reported
-// global state size and partial column types reflect that 2-slot shared layout.
-TEST(LlvmEmitterTest, GroupbyGlobalAggregateReportsSharedStateSizeAndPartialTypes)
-{
-  using namespace dbcompiler;
-  std::vector<AggregationNode::Aggregate> aggregates{
-    make_sum(2, 2), make_avg(2, 2), make_count_star()};
-  auto const bitcode = emit_groupby_global_aggregate(aggregates, /*num_key_columns=*/2);
-  EXPECT_EQ(bitcode.state_size, static_cast<SizeType>(2 * sizeof(int64_t)));
-  ASSERT_EQ(bitcode.partial_column_types.size(), 2u);
-}
-
 namespace {
 // Two string keys + a SUM/AVG/COUNT mix: partials = {sum(c2), sum(c3), count, sum(c4)} = 4;
 // outputs = {sum, sum, avg, avg, count} = 5; AVGs = 2.
@@ -156,7 +126,7 @@ TEST(LlvmEmitterTest, GroupbyLocalAssemblyMetadata)
 {
   using namespace dbcompiler;
   auto predicate    = make_true_predicate();
-  auto const result = emit_local_groupby(&predicate, extract_keys(), extract_aggregates());
+  auto const result = emit_local_groupby(&predicate, extract_keys(), extract_aggregates(), {}, {});
 
   EXPECT_TRUE(result.has_filter);
   EXPECT_FALSE(result.filter_source.bitcode.empty());
@@ -175,7 +145,7 @@ TEST(LlvmEmitterTest, GroupbyLocalAssemblyMetadata)
   expect_decimal(result.partial_column_types[3], 2);
 
   // No predicate -> no fused filter.
-  auto const unfiltered = emit_local_groupby(nullptr, extract_keys(), extract_aggregates());
+  auto const unfiltered = emit_local_groupby(nullptr, extract_keys(), extract_aggregates(), {}, {});
   EXPECT_FALSE(unfiltered.has_filter);
 }
 
@@ -183,7 +153,7 @@ TEST(LlvmEmitterTest, GroupbyLocalAssemblyMetadata)
 TEST(LlvmEmitterTest, GroupbyGlobalAssemblyMetadata)
 {
   using namespace dbcompiler;
-  auto const result = emit_global_groupby(extract_keys(), extract_aggregates());
+  auto const result = emit_global_groupby(extract_keys(), extract_aggregates(), {}, {});
 
   EXPECT_FALSE(result.groupby_source.bitcode.empty());
   EXPECT_EQ(result.state_size, static_cast<SizeType>(4 * sizeof(int64_t)));
@@ -209,11 +179,11 @@ TEST(LlvmEmitterTest, GroupbyGlobalRemapsKeysToLocalOutputPositions)
   std::vector<AggregationNode::Aggregate> aggregates{make_sum(2, 2), make_count_star()};
 
   // Local reads the scan, so it keeps the original column indices.
-  auto const local = emit_local_groupby(nullptr, keys, aggregates);
+  auto const local = emit_local_groupby(nullptr, keys, aggregates, {}, {});
   EXPECT_EQ(local.key_input_column_indices, (std::vector<SizeType>{8u, 3u}));
 
   // Global reads the local output, so keys are remapped to positions 0,1.
-  auto const global = emit_global_groupby(keys, aggregates);
+  auto const global = emit_global_groupby(keys, aggregates, {}, {});
   EXPECT_EQ(global.key_input_column_indices, (std::vector<SizeType>{0u, 1u}));
 }
 

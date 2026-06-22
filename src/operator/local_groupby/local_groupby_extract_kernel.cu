@@ -14,6 +14,7 @@
 
 #include "local_groupby_config.hpp"
 
+#include <dbcompiler/nvrtc/table.hpp>
 #include <dbcompiler/primitive/hash_map.hpp>
 #include <dbcompiler/types.hpp>
 
@@ -24,16 +25,17 @@
 
 namespace dbcompiler {
 
-extern "C" __device__ void aggregate_extract(void const* const* input_columns,
-                                             SizeType input_row_idx,
+// The representative row is always read from global memory `input_cols` at `input_global_idx`.
+extern "C" __device__ void aggregate_extract(ColumnLayout const* input_cols,
+                                             SizeType input_global_idx,
                                              void const* state,
                                              void** output_columns,
                                              SizeType output_row_idx,
                                              uint16_t chunk_idx);
 
-extern "C" __global__ void local_groupby_extract_kernel(hash_map::Slot const* slots,
+extern "C" __global__ void local_groupby_extract_kernel(__grid_constant__ const ColumnLayout cols,
+                                                        hash_map::Slot const* slots,
                                                         SizeType capacity,
-                                                        void const* const* input_columns,
                                                         void const* agg_states,
                                                         SizeType agg_state_size,
                                                         void** output_columns,
@@ -66,7 +68,7 @@ extern "C" __global__ void local_groupby_extract_kernel(hash_map::Slot const* sl
 
     if (is_occupied) {
       SizeType const output_row_idx = block_offset + thread_prefix;
-      aggregate_extract(input_columns,
+      aggregate_extract(&cols,
                         slot.row_idx,
                         states + static_cast<std::size_t>(slot_idx) * agg_state_size,
                         output_columns,

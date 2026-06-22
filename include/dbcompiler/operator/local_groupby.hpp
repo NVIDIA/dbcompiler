@@ -37,15 +37,17 @@ namespace dbcompiler {
  *
  * The five required sources must define:
  * @code
- * extern "C" __device__ uint32_t row_hash(void const* const* columns, SizeType row_idx);
+ * extern "C" __device__ uint32_t row_hash(
+ *     ColumnLayout const* cols, void const* shared_base, SizeType local_idx, SizeType global_idx);
  * extern "C" __device__ bool row_equal(
- *     void const* const* lhs_columns, SizeType lhs_row_idx,
- *     void const* const* rhs_columns, SizeType rhs_row_idx);
+ *     ColumnLayout const* lhs_cols, void const* shared_base, SizeType lhs_local_idx,
+ *     SizeType lhs_global_idx, ColumnLayout const* rhs_cols, SizeType rhs_global_idx);
  * extern "C" __device__ void aggregate_init(void* state);
  * extern "C" __device__ void aggregate_update(
- *     void* state, void const* const* columns, SizeType row_idx);
+ *     void* state, ColumnLayout const* cols, void const* shared_base, SizeType local_idx,
+ *     SizeType global_idx);
  * extern "C" __device__ void aggregate_extract(
- *     void const* const* input_columns, SizeType input_row_idx, void const* state,
+ *     ColumnLayout const* input_cols, SizeType input_global_idx, void const* state,
  *     void** output_columns, SizeType output_row_idx, uint16_t chunk_idx);
  * @endcode
  * `row_hash` and `row_equal` define the grouping key. `aggregate_update` folds one input row into
@@ -54,9 +56,9 @@ namespace dbcompiler {
  * columns. For LocalGroupbyOperator, `chunk_idx` is always 0.
  *
  * The filtered constructor additionally links a source defining
- * `filter_predicate(columns, row_idx)`. Only rows for which the predicate returns true
- * participate in the groupby. Constructors with `use_preagg=true` also link the two shared-memory
- * preaggregation kernels used by LocalGroupbyOperator's low-cardinality fast path.
+ * `filter_predicate(cols, shared_base, local_idx, global_idx)`. Only rows for which the predicate
+ * returns true participate in the groupby. Constructors with `use_preagg=true` also link the two
+ * shared-memory preaggregation kernels used by LocalGroupbyOperator's low-cardinality fast path.
  */
 class LocalGroupbyCodeContainer {
  public:
@@ -193,12 +195,18 @@ class LocalGroupbyOperator : public Operator {
    * @param[in] key_input_column_indices Input column index for each output key column.
    * @param[in] key_column_types         Schema of the output key columns.
    * @param[in] output_agg_column_types  Schema of the aggregate output columns.
+   * @param[in] preload_columns          Input column indices to stage into the shared TMA tile.
+   *                                     Must match the set the fragments were emitted with.
+   * @param[in] tile_rows                Rows per processing tile. Must be a positive multiple of
+   *                                     128.
    */
   LocalGroupbyOperator(LocalGroupbyCodeContainer const* code,
                        SizeType agg_state_size,
                        std::vector<SizeType> key_input_column_indices,
                        std::vector<DataType> key_column_types,
-                       std::vector<DataType> output_agg_column_types);
+                       std::vector<DataType> output_agg_column_types,
+                       std::vector<SizeType> preload_columns = {},
+                       SizeType tile_rows                    = 1024);
 
   /**
    * @brief Groups one input table chunk and emits one partial grouped table.
@@ -227,6 +235,8 @@ class LocalGroupbyOperator : public Operator {
   std::vector<SizeType> key_input_column_indices_;
   std::vector<DataType> key_column_types_;
   std::vector<DataType> output_agg_column_types_;
+  std::vector<SizeType> preload_columns_;
+  SizeType tile_rows_;
   // Maximum number of block-local groups the preaggregation step may create before
   // spilling. A zero value disables the preaggregation fast path. This is limited by the
   // shared-memory size.

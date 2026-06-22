@@ -48,18 +48,20 @@ struct ReduceBitcode {
  *   - input type is INT32 (accumulator INT64) or DECIMAL64(s) (accumulator
  *     DECIMAL64(s) -- SUM preserves the scale).
  *   - input expression must be non-nullable.
- *   - dense (uncompressed) columns only. FOR-bitpack decode is not emitted.
  *
  * @param[in] predicate Optional root of the filter predicate AST. When non-null, must have BOOL
  * type.
  * @param[in] aggregates List of aggregates to lower.
  * @param[in] preload_columns Indices of input columns staged into shared memory. Must match the set
  * passed to ReduceOperator.
+ * @param[in] bitpacked_columns Indices of input columns whose data slot is FOR-bitpack encoded.
+ * Must match the columns the ReduceOperator fills as FOR-bitpacked.
  *
  * @return Bitcode buffers, state size, and output column types.
  */
 [[nodiscard]] ReduceBitcode emit_reduce(Expression const* predicate,
                                         std::vector<AggregationNode::Aggregate> const& aggregates,
-                                        std::vector<SizeType> const& preload_columns = {});
+                                        std::vector<SizeType> const& preload_columns   = {},
+                                        std::vector<SizeType> const& bitpacked_columns = {});
 
 }  // namespace dbcompiler

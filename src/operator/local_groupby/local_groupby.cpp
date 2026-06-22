@@ -263,20 +263,30 @@ LocalGroupbyOperator::LocalGroupbyOperator(LocalGroupbyCodeContainer const* code
                                            SizeType agg_state_size,
                                            std::vector<SizeType> key_input_column_indices,
                                            std::vector<DataType> key_column_types,
-                                           std::vector<DataType> output_agg_column_types)
+                                           std::vector<DataType> output_agg_column_types,
+                                           std::vector<SizeType> preload_columns,
+                                           SizeType tile_rows)
   : code_{code},
     agg_state_size_{agg_state_size},
     key_input_column_indices_{std::move(key_input_column_indices)},
     key_column_types_{std::move(key_column_types)},
-    output_agg_column_types_{std::move(output_agg_column_types)}
+    output_agg_column_types_{std::move(output_agg_column_types)},
+    preload_columns_{std::move(preload_columns)},
+    tile_rows_{tile_rows}
 {
   DBCOMPILER_EXPECTS(code_ != nullptr, "LocalGroupbyOperator: code must not be null");
   DBCOMPILER_EXPECTS(agg_state_size_ > 0, "LocalGroupbyOperator: agg_state_size must be positive");
   DBCOMPILER_EXPECTS(key_input_column_indices_.size() == key_column_types_.size(),
                      "LocalGroupbyOperator: key_input_column_indices size must match key column "
                      "count");
+  // TMA bulk copies need 16B-aligned source offsets and 16B-sized transfers. Requiring
+  // tile_rows to be a multiple of 128 makes each bitpacked tile start at a 16B boundary
+  // for any bit_width, while also keeping FOR decode word-aligned.
+  DBCOMPILER_EXPECTS(tile_rows_ > 0 && tile_rows_ % 128 == 0,
+                     "LocalGroupbyOperator: tile_rows must be a positive multiple of 128");
 
-  if (code_->preagg_mapping_kernel()) {
+  // TODO: Support TMA preload in the preaggregation fast path.
+  if (code_->preagg_mapping_kernel() && preload_columns_.empty()) {
     SizeType const mapping_threshold =
       compute_max_mapping_threshold(code_->preagg_mapping_kernel());
     max_agg_locations_ =
@@ -308,7 +318,8 @@ OperatorState LocalGroupbyOperator::execute(std::unique_ptr<Table> input,
     return OperatorState::finished;
   }
 
-  auto input_column_ptrs = input->column_device_ptrs(stream, mr);
+  SizeType const num_cols   = input->num_columns();
+  ColumnLayoutResult layout = input->column_layout(preload_columns_, tile_rows_, stream);
 
   // aggregate_extract materializes fixed-width StringView words, but long-string payload bytes
   // still live in the source input column selected by key_input_column_indices_. Repair the output
@@ -386,22 +397,21 @@ OperatorState LocalGroupbyOperator::execute(std::unique_ptr<Table> input,
 
     SizeType const shared_memory_hash_map_capacity = 2 * cardinality_threshold_;
     {
-      void const* const* columns_ptr = input_column_ptrs->data();
-      SizeType num_rows_arg          = num_rows;
-      uint8_t* mapping_ptr           = mapping_index.data();
-      SizeType* block_card_ptr       = block_cardinality.data();
-      SizeType* rep_rows_ptr         = rep_rows.data();
-      SizeType threshold_arg         = cardinality_threshold_;
-      SizeType capacity_arg          = shared_memory_hash_map_capacity;
-      SizeType* spilled_ptr          = spilled_flag.data();
-      void* args[]                   = {&columns_ptr,
-                                        &num_rows_arg,
-                                        &mapping_ptr,
-                                        &block_card_ptr,
-                                        &rep_rows_ptr,
-                                        &threshold_arg,
-                                        &capacity_arg,
-                                        &spilled_ptr};
+      SizeType num_rows_arg    = num_rows;
+      uint8_t* mapping_ptr     = mapping_index.data();
+      SizeType* block_card_ptr = block_cardinality.data();
+      SizeType* rep_rows_ptr   = rep_rows.data();
+      SizeType threshold_arg   = cardinality_threshold_;
+      SizeType capacity_arg    = shared_memory_hash_map_capacity;
+      SizeType* spilled_ptr    = spilled_flag.data();
+      void* args[]             = {&layout.cols,
+                                  &num_rows_arg,
+                                  &mapping_ptr,
+                                  &block_card_ptr,
+                                  &rep_rows_ptr,
+                                  &threshold_arg,
+                                  &capacity_arg,
+                                  &spilled_ptr};
       DBCOMPILER_CU_TRY(cuLaunchKernel(
         code_->preagg_mapping_kernel(),
         preagg_grid_size,
@@ -426,7 +436,6 @@ OperatorState LocalGroupbyOperator::execute(std::unique_ptr<Table> input,
       unsigned int const aggregate_shared_bytes =
         static_cast<unsigned int>(static_cast<std::size_t>(max_agg_locations_) * agg_state_size_);
       {
-        void const* const* columns_ptr = input_column_ptrs->data();
         SizeType num_rows_arg          = num_rows;
         uint8_t const* mapping_ptr     = mapping_index.data();
         SizeType const* block_card_ptr = block_cardinality.data();
@@ -436,7 +445,7 @@ OperatorState LocalGroupbyOperator::execute(std::unique_ptr<Table> input,
         SizeType state_size_arg        = agg_state_size_;
         SizeType threshold_arg         = cardinality_threshold_;
         SizeType max_locations_arg     = max_agg_locations_;
-        void* args[]                   = {&columns_ptr,
+        void* args[]                   = {&layout.cols,
                                           &num_rows_arg,
                                           &mapping_ptr,
                                           &block_card_ptr,
@@ -486,24 +495,38 @@ OperatorState LocalGroupbyOperator::execute(std::unique_ptr<Table> input,
     groupby::alloc_init_agg_states(code_->init_kernel(), capacity, agg_state_size_, stream, mr);
   rmm::device_scalar<SizeType> cardinality(0, stream, mr);
 
+  std::size_t const accumulate_smem_bytes = layout.tile_buffer_bytes;
+  if (accumulate_smem_bytes > 0) {
+    int const smem_optin = max_shared_memory_per_block_optin();
+    DBCOMPILER_EXPECTS(accumulate_smem_bytes <= static_cast<std::size_t>(smem_optin),
+                       "LocalGroupbyOperator: preload tile exceeds the per-block shared-memory "
+                       "limit; stage fewer/narrower columns or use a smaller tile_rows",
+                       NotImplementedError);
+    DBCOMPILER_CU_TRY(cuFuncSetAttribute(code_->accumulate_kernel(),
+                                         CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+                                         static_cast<int>(accumulate_smem_bytes)));
+  }
+
   {
     SizeType const grid_size =
-      std::min(divide_round_up(num_rows, local_groupby_internal::block_size),
-               local_groupby_internal::max_grid_size);
-    void const* const* columns_ptr = input_column_ptrs->data();
-    SizeType num_rows_arg          = num_rows;
-    hash_map::Slot* slots_ptr      = slots->data();
-    SizeType capacity_arg          = capacity;
-    void* agg_ptr                  = agg_states->data();
-    SizeType state_size_arg        = agg_state_size_;
-    SizeType* cardinality_ptr      = cardinality.data();
-    void* args[]                   = {&columns_ptr,
-                                      &num_rows_arg,
-                                      &slots_ptr,
-                                      &capacity_arg,
-                                      &agg_ptr,
-                                      &state_size_arg,
-                                      &cardinality_ptr};
+      std::min(divide_round_up(num_rows, tile_rows_), local_groupby_internal::max_grid_size);
+    SizeType num_cols_arg     = num_cols;
+    SizeType num_rows_arg     = num_rows;
+    SizeType tile_rows_arg    = tile_rows_;
+    hash_map::Slot* slots_ptr = slots->data();
+    SizeType capacity_arg     = capacity;
+    void* agg_ptr             = agg_states->data();
+    SizeType state_size_arg   = agg_state_size_;
+    SizeType* cardinality_ptr = cardinality.data();
+    void* args[]              = {&layout.cols,
+                                 &num_cols_arg,
+                                 &num_rows_arg,
+                                 &tile_rows_arg,
+                                 &slots_ptr,
+                                 &capacity_arg,
+                                 &agg_ptr,
+                                 &state_size_arg,
+                                 &cardinality_ptr};
     DBCOMPILER_CU_TRY(cuLaunchKernel(code_->accumulate_kernel(),
                                      grid_size,
                                      1,
@@ -511,7 +534,7 @@ OperatorState LocalGroupbyOperator::execute(std::unique_ptr<Table> input,
                                      local_groupby_internal::block_size,
                                      1,
                                      1,
-                                     0,
+                                     static_cast<unsigned int>(accumulate_smem_bytes),
                                      stream.value(),
                                      args,
                                      nullptr));
@@ -534,14 +557,13 @@ OperatorState LocalGroupbyOperator::execute(std::unique_ptr<Table> input,
                local_groupby_internal::max_grid_size);
     hash_map::Slot const* slots_ptr = slots->data();
     SizeType capacity_arg           = capacity;
-    void const* columns_ptr         = input_column_ptrs->data();
     void const* agg_ptr             = agg_states->data();
     SizeType state_size_arg         = agg_state_size_;
     void** output_cols_ptr          = output_column_ptrs->data();
     SizeType* output_count_ptr      = output_count.data();
-    void* args[]                    = {&slots_ptr,
+    void* args[]                    = {&layout.cols,
+                                       &slots_ptr,
                                        &capacity_arg,
-                                       &columns_ptr,
                                        &agg_ptr,
                                        &state_size_arg,
                                        &output_cols_ptr,

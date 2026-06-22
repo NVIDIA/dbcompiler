@@ -14,6 +14,7 @@
 
 #include "global_groupby_config.hpp"
 
+#include <dbcompiler/nvrtc/table.hpp>
 #include <dbcompiler/primitive/hash_map.hpp>
 #include <dbcompiler/types.hpp>
 
@@ -24,21 +25,21 @@
 
 namespace dbcompiler {
 
-extern "C" __device__ void aggregate_extract(void const* const* input_columns,
-                                             SizeType input_row_idx,
+// The representative row is always read from global memory `input_cols` at `input_global_idx`.
+extern "C" __device__ void aggregate_extract(ColumnLayout const* input_cols,
+                                             SizeType input_global_idx,
                                              void const* state,
                                              void** output_columns,
                                              SizeType output_row_idx,
                                              uint16_t chunk_idx);
 
-extern "C" __global__ void global_groupby_extract_kernel(
-  hash_map::Slot const* slots,
-  SizeType capacity,
-  void const* agg_states,
-  SizeType agg_state_size,
-  void const* const* const* chunk_columns_array,
-  void** output_columns,
-  SizeType* output_count)
+extern "C" __global__ void global_groupby_extract_kernel(hash_map::Slot const* slots,
+                                                         SizeType capacity,
+                                                         void const* agg_states,
+                                                         SizeType agg_state_size,
+                                                         ColumnLayout const* chunk_layouts,
+                                                         void** output_columns,
+                                                         SizeType* output_count)
 {
   using BlockScan = cub::BlockScan<SizeType, global_groupby_internal::block_size>;
   __shared__ typename BlockScan::TempStorage scan_storage;
@@ -66,11 +67,14 @@ extern "C" __global__ void global_groupby_extract_kernel(
     __syncthreads();
 
     if (is_occupied) {
-      SizeType const output_row_idx    = block_offset + thread_prefix;
-      void const* const* input_columns = chunk_columns_array[slot.chunk_idx];
-      void const* state = states + static_cast<std::size_t>(slot_idx) * agg_state_size;
-      aggregate_extract(
-        input_columns, slot.row_idx, state, output_columns, output_row_idx, slot.chunk_idx);
+      SizeType const output_row_idx = block_offset + thread_prefix;
+      void const* state             = states + static_cast<std::size_t>(slot_idx) * agg_state_size;
+      aggregate_extract(&chunk_layouts[slot.chunk_idx],
+                        slot.row_idx,
+                        state,
+                        output_columns,
+                        output_row_idx,
+                        slot.chunk_idx);
     }
 
     __syncthreads();

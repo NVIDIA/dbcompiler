@@ -85,8 +85,11 @@ std::string const filter_src = R"(
 
 using namespace dbcompiler;
 
-extern "C" __device__ bool filter_predicate(void const* const* columns, unsigned int row_idx) {
-  int const shipdate = static_cast<int const*>(column_data(columns, 6))[row_idx];
+extern "C" __device__ bool filter_predicate(ColumnLayout const* cols,
+                                            void const* shared_base,
+                                            unsigned int local_idx,
+                                            unsigned int global_idx) {
+  int const shipdate = static_cast<int const*>(column_data(cols, 6))[global_idx];
   return shipdate <= 10471;
 }
 )";
@@ -99,11 +102,17 @@ std::string const string_key_hasher_src = R"(
 
 using namespace dbcompiler;
 
-extern "C" __device__ unsigned int row_hash(void const* const* columns, unsigned int row_idx) {
-  auto const* returnflag_views = static_cast<unsigned long long const*>(column_data(columns, 0));
-  auto const* linestatus_views = static_cast<unsigned long long const*>(column_data(columns, 1));
-  unsigned int hash = xxhash32_string(returnflag_views[row_idx], column_varlen(columns, 0), 0u);
-  hash = xxhash32_string(linestatus_views[row_idx], column_varlen(columns, 1), hash);
+extern "C" __device__ unsigned int row_hash(ColumnLayout const* cols,
+                                            void const* shared_base,
+                                            unsigned int local_idx,
+                                            unsigned int global_idx) {
+  auto const* returnflag_views =
+    static_cast<unsigned long long const*>(column_data(cols, 0));
+  auto const* linestatus_views =
+    static_cast<unsigned long long const*>(column_data(cols, 1));
+  unsigned int hash =
+    xxhash32_string(returnflag_views[global_idx], column_varlen(cols, 0), 0u);
+  hash = xxhash32_string(linestatus_views[global_idx], column_varlen(cols, 1), hash);
   return hash;
 }
 )";
@@ -114,12 +123,16 @@ std::string const string_key_comparator_src = R"(
 
 using namespace dbcompiler;
 
-extern "C" __device__ bool row_equal(void const* const* lhs_columns,
-                                     unsigned int lhs_row_idx,
-                                     void const* const* rhs_columns,
-                                     unsigned int rhs_row_idx) {
-  return string_column_equal(lhs_columns, 0, lhs_row_idx, rhs_columns, 0, rhs_row_idx) &&
-         string_column_equal(lhs_columns, 1, lhs_row_idx, rhs_columns, 1, rhs_row_idx);
+extern "C" __device__ bool row_equal(ColumnLayout const* lhs_cols,
+                                     void const* shared_base,
+                                     unsigned int lhs_local_idx,
+                                     unsigned int lhs_global_idx,
+                                     ColumnLayout const* rhs_cols,
+                                     unsigned int rhs_global_idx) {
+  return string_column_equal(
+           lhs_cols, 0, lhs_global_idx, rhs_cols, 0, rhs_global_idx) &&
+         string_column_equal(
+           lhs_cols, 1, lhs_global_idx, rhs_cols, 1, rhs_global_idx);
 }
 )";
 
@@ -156,13 +169,18 @@ extern "C" __device__ void aggregate_init(void* state) {
 
 std::string const local_update_src = agg_preamble_src + R"(
 extern "C" __device__ void aggregate_update(void* state,
-                                            void const* const* columns,
-                                            unsigned int row_idx) {
+                                            ColumnLayout const* cols,
+                                            void const* shared_base,
+                                            unsigned int local_idx,
+                                            unsigned int global_idx) {
   auto* aggregate = static_cast<AggState*>(state);
-  long long const quantity = static_cast<long long const*>(column_data(columns, 2))[row_idx];
-  long long const extendedprice = static_cast<long long const*>(column_data(columns, 3))[row_idx];
-  long long const discount = static_cast<long long const*>(column_data(columns, 4))[row_idx];
-  long long const tax = static_cast<long long const*>(column_data(columns, 5))[row_idx];
+  long long const quantity =
+    static_cast<long long const*>(column_data(cols, 2))[global_idx];
+  long long const extendedprice =
+    static_cast<long long const*>(column_data(cols, 3))[global_idx];
+  long long const discount =
+    static_cast<long long const*>(column_data(cols, 4))[global_idx];
+  long long const tax = static_cast<long long const*>(column_data(cols, 5))[global_idx];
   long long const discount_multiplier = 100 - discount;
   long long const tax_multiplier = 100 + tax;
   long long const disc_price = extendedprice * discount_multiplier;
@@ -184,15 +202,23 @@ extern "C" __device__ void aggregate_update(void* state,
 
 std::string const global_update_src = agg_preamble_src + R"(
 extern "C" __device__ void aggregate_update(void* state,
-                                            void const* const* columns,
-                                            unsigned int row_idx) {
+                                            ColumnLayout const* cols,
+                                            void const* shared_base,
+                                            unsigned int local_idx,
+                                            unsigned int global_idx) {
   auto* aggregate = static_cast<AggState*>(state);
-  long long const sum_qty = static_cast<long long const*>(column_data(columns, 2))[row_idx];
-  long long const sum_base_price = static_cast<long long const*>(column_data(columns, 3))[row_idx];
-  long long const sum_disc_price = static_cast<long long const*>(column_data(columns, 4))[row_idx];
-  long long const sum_charge = static_cast<long long const*>(column_data(columns, 5))[row_idx];
-  long long const sum_discount = static_cast<long long const*>(column_data(columns, 6))[row_idx];
-  long long const count_order = static_cast<long long const*>(column_data(columns, 7))[row_idx];
+  long long const sum_qty =
+    static_cast<long long const*>(column_data(cols, 2))[global_idx];
+  long long const sum_base_price =
+    static_cast<long long const*>(column_data(cols, 3))[global_idx];
+  long long const sum_disc_price =
+    static_cast<long long const*>(column_data(cols, 4))[global_idx];
+  long long const sum_charge =
+    static_cast<long long const*>(column_data(cols, 5))[global_idx];
+  long long const sum_discount =
+    static_cast<long long const*>(column_data(cols, 6))[global_idx];
+  long long const count_order =
+    static_cast<long long const*>(column_data(cols, 7))[global_idx];
 
   atomicAdd(reinterpret_cast<unsigned long long*>(&aggregate->sum_qty),
             static_cast<unsigned long long>(sum_qty));
@@ -210,16 +236,20 @@ extern "C" __device__ void aggregate_update(void* state,
 )";
 
 std::string const local_extract_src = agg_preamble_src + R"(
-extern "C" __device__ void aggregate_extract(void const* const* input_columns,
-                                             unsigned int input_row_idx,
+extern "C" __device__ void aggregate_extract(ColumnLayout const* input_cols,
+                                             unsigned int input_global_idx,
                                              void const* state,
                                              void** output_columns,
                                              unsigned int output_row_idx,
                                              unsigned short chunk_idx) {
+  auto const* returnflag_in =
+    static_cast<unsigned long long const*>(column_data(input_cols, 0));
+  auto const* linestatus_in =
+    static_cast<unsigned long long const*>(column_data(input_cols, 1));
   static_cast<unsigned long long*>(column_data(output_columns, 0))[output_row_idx] =
-    static_cast<unsigned long long const*>(column_data(input_columns, 0))[input_row_idx];
+    returnflag_in[input_global_idx];
   static_cast<unsigned long long*>(column_data(output_columns, 1))[output_row_idx] =
-    static_cast<unsigned long long const*>(column_data(input_columns, 1))[input_row_idx];
+    linestatus_in[input_global_idx];
 
   auto const* aggregate = static_cast<AggState const*>(state);
   static_cast<long long*>(column_data(output_columns, 2))[output_row_idx] = aggregate->sum_qty;
@@ -249,18 +279,18 @@ extern "C" __device__ bool sort_less(void const* const* columns,
 )";
 
 std::string const global_extract_src = agg_preamble_src + R"(
-extern "C" __device__ void aggregate_extract(void const* const* input_columns,
-                                             unsigned int input_row_idx,
+extern "C" __device__ void aggregate_extract(ColumnLayout const* input_cols,
+                                             unsigned int input_global_idx,
                                              void const* state,
                                              void** output_columns,
                                              unsigned int output_row_idx,
                                              unsigned short chunk_idx) {
   static_cast<unsigned long long*>(column_data(output_columns, 0))[output_row_idx] =
     static_cast<unsigned long long>(chunk_idx) |
-    (static_cast<unsigned long long>(input_row_idx) << 16);
+    (static_cast<unsigned long long>(input_global_idx) << 16);
   static_cast<unsigned long long*>(column_data(output_columns, 1))[output_row_idx] =
     static_cast<unsigned long long>(chunk_idx) |
-    (static_cast<unsigned long long>(input_row_idx) << 16);
+    (static_cast<unsigned long long>(input_global_idx) << 16);
 
   auto const* aggregate = static_cast<AggState const*>(state);
   long long const count_order = aggregate->count_order;

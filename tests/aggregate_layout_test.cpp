@@ -42,6 +42,12 @@ AggregationNode::Aggregate sum(std::shared_ptr<Expression const> expr)
 AggregationNode::Aggregate avg(std::shared_ptr<Expression const> expr)
 { return AggregationNode::Aggregate{std::move(expr), Fn::AVG}; }
 
+AggregationNode::Aggregate min(std::shared_ptr<Expression const> expr)
+{ return AggregationNode::Aggregate{std::move(expr), Fn::MIN}; }
+
+AggregationNode::Aggregate max(std::shared_ptr<Expression const> expr)
+{ return AggregationNode::Aggregate{std::move(expr), Fn::MAX}; }
+
 AggregationNode::Aggregate count_star() { return AggregationNode::Aggregate{nullptr, Fn::COUNT}; }
 
 void expect_decimal(DataType type, int32_t expected_scale)
@@ -62,7 +68,7 @@ TEST(AggregateLayoutTest, SingleSumOnePartial)
 
   ASSERT_EQ(layout.outputs.size(), 1u);
   EXPECT_EQ(layout.outputs[0].function, Fn::SUM);
-  EXPECT_EQ(layout.outputs[0].sum_partial_idx, 0u);
+  EXPECT_EQ(layout.outputs[0].value_partial_idx, 0u);
   expect_decimal(layout.outputs[0].output_type, 2);
 }
 
@@ -80,7 +86,7 @@ TEST(AggregateLayoutTest, SumAndAvgOnSameColumnShareSumPartial)
 
   ASSERT_EQ(layout.outputs.size(), 2u);
   // The SUM output and the AVG output point at the same sum partial.
-  EXPECT_EQ(layout.outputs[0].sum_partial_idx, layout.outputs[1].sum_partial_idx);
+  EXPECT_EQ(layout.outputs[0].value_partial_idx, layout.outputs[1].value_partial_idx);
   EXPECT_EQ(layout.outputs[1].function, Fn::AVG);
   EXPECT_EQ(layout.outputs[1].count_partial_idx, 1u);
 }
@@ -93,7 +99,7 @@ TEST(AggregateLayoutTest, DistinctColumnsDoNotMerge)
   auto const layout = dbcompiler::build_aggregate_layout(aggregates);
 
   ASSERT_EQ(layout.partials.size(), 2u);
-  EXPECT_NE(layout.outputs[0].sum_partial_idx, layout.outputs[1].sum_partial_idx);
+  EXPECT_NE(layout.outputs[0].value_partial_idx, layout.outputs[1].value_partial_idx);
 }
 
 // COUNT(*) and every AVG share the single count partial.
@@ -138,8 +144,8 @@ TEST(AggregateLayoutTest, Q1CollapsesToSixPartials)
   ASSERT_EQ(layout.outputs.size(), 8u);
 
   // AVG(qty) reuses SUM(qty)'s partial; AVG(extprice) reuses SUM(extprice)'s partial.
-  EXPECT_EQ(layout.outputs[4].sum_partial_idx, layout.outputs[0].sum_partial_idx);
-  EXPECT_EQ(layout.outputs[5].sum_partial_idx, layout.outputs[1].sum_partial_idx);
+  EXPECT_EQ(layout.outputs[4].value_partial_idx, layout.outputs[0].value_partial_idx);
+  EXPECT_EQ(layout.outputs[5].value_partial_idx, layout.outputs[1].value_partial_idx);
 
   // All three AVGs and COUNT(*) share one count partial.
   SizeType const count_idx = layout.outputs[4].count_partial_idx;
@@ -153,6 +159,22 @@ TEST(AggregateLayoutTest, Q1CollapsesToSixPartials)
   expect_decimal(layout.outputs[3].output_type, 6);                     // sum(charge)
   EXPECT_EQ(layout.outputs[7].output_type.type_id(), DataType::INT64);  // count(*)
   expect_decimal(layout.outputs[6].output_type, 2);                     // avg(discount)
+}
+
+TEST(AggregateLayoutTest, MinAndMaxAreNotImplementedYet)
+{
+  EXPECT_THROW(
+    {
+      [[maybe_unused]] auto const layout =
+        dbcompiler::build_aggregate_layout({min(decimal_column(2, 2))});
+    },
+    dbcompiler::NotImplementedError);
+  EXPECT_THROW(
+    {
+      [[maybe_unused]] auto const layout =
+        dbcompiler::build_aggregate_layout({max(decimal_column(2, 2))});
+    },
+    dbcompiler::NotImplementedError);
 }
 
 }  // namespace

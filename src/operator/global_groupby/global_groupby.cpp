@@ -20,6 +20,7 @@
 #include <dbcompiler/table/buffer.hpp>
 #include <dbcompiler/table/column.hpp>
 #include <dbcompiler/table/table.hpp>
+#include <dbcompiler/utilities/device.hpp>
 #include <dbcompiler/utilities/helper.hpp>
 #include <dbcompiler/utilities/memory.hpp>
 
@@ -109,18 +110,24 @@ GlobalGroupbyOperator::GlobalGroupbyOperator(GlobalGroupbyCodeContainer const* c
                                              SizeType agg_state_size,
                                              std::vector<SizeType> key_input_column_indices,
                                              std::vector<DataType> key_column_types,
-                                             std::vector<DataType> output_agg_column_types)
+                                             std::vector<DataType> output_agg_column_types,
+                                             std::vector<SizeType> preload_columns,
+                                             SizeType tile_rows)
   : code_{code},
     agg_state_size_{agg_state_size},
     key_input_column_indices_{std::move(key_input_column_indices)},
     key_column_types_{std::move(key_column_types)},
-    output_agg_column_types_{std::move(output_agg_column_types)}
+    output_agg_column_types_{std::move(output_agg_column_types)},
+    preload_columns_{std::move(preload_columns)},
+    tile_rows_{tile_rows}
 {
   DBCOMPILER_EXPECTS(code_ != nullptr, "GlobalGroupbyOperator: code must not be null");
   DBCOMPILER_EXPECTS(agg_state_size_ > 0, "GlobalGroupbyOperator: agg_state_size must be positive");
   DBCOMPILER_EXPECTS(key_input_column_indices_.size() == key_column_types_.size(),
                      "GlobalGroupbyOperator: key_input_column_indices size must match key column "
                      "count");
+  DBCOMPILER_EXPECTS(tile_rows_ > 0 && tile_rows_ % 128 == 0,
+                     "GlobalGroupbyOperator: tile_rows must be a positive multiple of 128");
 }
 
 SizeType GlobalGroupbyOperator::num_key_columns() const
@@ -216,43 +223,75 @@ void GlobalGroupbyOperator::finalize(rmm::cuda_stream_view stream,
   }
   auto chunk_columns_device = copy_to_device(host_chunk_ptrs, stream, mr);
 
+  // Build one ColumnLayout per chunk. The accumulate kernel reads the current chunk's as
+  // a __grid_constant__ value (staging `preload_columns_`), resolves a representative key from
+  // `chunk_layouts[chunk_idx]` when it was inserted from another chunk, and the extract kernel
+  // reads each group's key from its chunk's layout.
+  std::vector<ColumnLayoutResult> host_layouts(num_chunks);
+  std::vector<ColumnLayout> host_layout_descriptors(num_chunks);
+  std::size_t max_tile_buffer_bytes = 0;
+  for (uint16_t chunk_idx = 0; chunk_idx < num_chunks; ++chunk_idx) {
+    host_layouts[chunk_idx] =
+      valid_chunks[chunk_idx]->column_layout(preload_columns_, tile_rows_, stream);
+    host_layout_descriptors[chunk_idx] = host_layouts[chunk_idx].cols;
+    max_tile_buffer_bytes =
+      std::max(max_tile_buffer_bytes, host_layouts[chunk_idx].tile_buffer_bytes);
+  }
+  auto chunk_layouts_device = copy_to_device(host_layout_descriptors, stream, mr);
+
+  // Opt the accumulate kernel into the largest tile-buffer size any chunk needs (per-launch sizes
+  // below are <= this). Skipped entirely when nothing is staged.
+  if (max_tile_buffer_bytes > 0) {
+    int const smem_optin = max_shared_memory_per_block_optin();
+    DBCOMPILER_EXPECTS(max_tile_buffer_bytes <= static_cast<std::size_t>(smem_optin),
+                       "GlobalGroupbyOperator: preload tile exceeds the per-block shared-memory "
+                       "limit; stage fewer/narrower columns or use a smaller tile_rows",
+                       NotImplementedError);
+    DBCOMPILER_CU_TRY(cuFuncSetAttribute(code_->accumulate_kernel(),
+                                         CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+                                         static_cast<int>(max_tile_buffer_bytes)));
+  }
+
   // Accumulate every chunk into the shared table. The accumulate kernel runs once per chunk and is
   // tagged with chunk_idx, so each new slot records which chunk its representative row lives in.
   for (uint16_t chunk_idx = 0; chunk_idx < num_chunks; ++chunk_idx) {
     SizeType const chunk_rows = valid_chunks[chunk_idx]->num_rows();
     SizeType const grid_size =
-      std::min(divide_round_up(chunk_rows, global_groupby_internal::block_size),
-               global_groupby_internal::max_grid_size);
+      std::min(divide_round_up(chunk_rows, tile_rows_), global_groupby_internal::max_grid_size);
 
-    void const* const* columns_ptr              = chunk_column_ptrs[chunk_idx]->data();
-    SizeType num_rows_arg                       = chunk_rows;
-    hash_map::Slot* slots_ptr                   = slots->data();
-    SizeType capacity_arg                       = capacity;
-    void const* const* const* chunk_columns_ptr = chunk_columns_device->data();
-    uint16_t chunk_idx_arg                      = chunk_idx;
-    void* agg_ptr                               = agg_states->data();
-    SizeType state_size_arg                     = agg_state_size_;
-    SizeType* cardinality_ptr                   = cardinality.data();
-    void* args[]                                = {&columns_ptr,
-                                                   &num_rows_arg,
-                                                   &slots_ptr,
-                                                   &capacity_arg,
-                                                   &chunk_columns_ptr,
-                                                   &chunk_idx_arg,
-                                                   &agg_ptr,
-                                                   &state_size_arg,
-                                                   &cardinality_ptr};
-    DBCOMPILER_CU_TRY(cuLaunchKernel(code_->accumulate_kernel(),
-                                     grid_size,
-                                     1,
-                                     1,
-                                     global_groupby_internal::block_size,
-                                     1,
-                                     1,
-                                     0,
-                                     stream.value(),
-                                     args,
-                                     nullptr));
+    ColumnLayout const* chunk_layouts_ptr = chunk_layouts_device->data();
+    uint16_t chunk_idx_arg                = chunk_idx;
+    SizeType num_cols_arg                 = valid_chunks[chunk_idx]->num_columns();
+    SizeType num_rows_arg                 = chunk_rows;
+    SizeType tile_rows_arg                = tile_rows_;
+    hash_map::Slot* slots_ptr             = slots->data();
+    SizeType capacity_arg                 = capacity;
+    void* agg_ptr                         = agg_states->data();
+    SizeType state_size_arg               = agg_state_size_;
+    SizeType* cardinality_ptr             = cardinality.data();
+    void* args[]                          = {&host_layout_descriptors[chunk_idx],
+                                             &chunk_layouts_ptr,
+                                             &chunk_idx_arg,
+                                             &num_cols_arg,
+                                             &num_rows_arg,
+                                             &tile_rows_arg,
+                                             &slots_ptr,
+                                             &capacity_arg,
+                                             &agg_ptr,
+                                             &state_size_arg,
+                                             &cardinality_ptr};
+    DBCOMPILER_CU_TRY(
+      cuLaunchKernel(code_->accumulate_kernel(),
+                     grid_size,
+                     1,
+                     1,
+                     global_groupby_internal::block_size,
+                     1,
+                     1,
+                     static_cast<unsigned int>(host_layouts[chunk_idx].tile_buffer_bytes),
+                     stream.value(),
+                     args,
+                     nullptr));
   }
 
   // Number of distinct groups found across all chunks; an empty result short-circuits the rest.
@@ -276,20 +315,20 @@ void GlobalGroupbyOperator::finalize(rmm::cuda_stream_view stream,
     SizeType const grid_size =
       std::min(divide_round_up(capacity, global_groupby_internal::block_size),
                global_groupby_internal::max_grid_size);
-    hash_map::Slot const* slots_ptr             = slots->data();
-    SizeType capacity_arg                       = capacity;
-    void const* agg_ptr                         = agg_states->data();
-    SizeType state_size_arg                     = agg_state_size_;
-    void const* const* const* chunk_columns_ptr = chunk_columns_device->data();
-    void** output_cols_ptr                      = output_column_ptrs->data();
-    SizeType* output_count_ptr                  = output_count.data();
-    void* args[]                                = {&slots_ptr,
-                                                   &capacity_arg,
-                                                   &agg_ptr,
-                                                   &state_size_arg,
-                                                   &chunk_columns_ptr,
-                                                   &output_cols_ptr,
-                                                   &output_count_ptr};
+    hash_map::Slot const* slots_ptr       = slots->data();
+    SizeType capacity_arg                 = capacity;
+    void const* agg_ptr                   = agg_states->data();
+    SizeType state_size_arg               = agg_state_size_;
+    ColumnLayout const* chunk_layouts_ptr = chunk_layouts_device->data();
+    void** output_cols_ptr                = output_column_ptrs->data();
+    SizeType* output_count_ptr            = output_count.data();
+    void* args[]                          = {&slots_ptr,
+                                             &capacity_arg,
+                                             &agg_ptr,
+                                             &state_size_arg,
+                                             &chunk_layouts_ptr,
+                                             &output_cols_ptr,
+                                             &output_count_ptr};
     DBCOMPILER_CU_TRY(cuLaunchKernel(code_->extract_kernel(),
                                      grid_size,
                                      1,

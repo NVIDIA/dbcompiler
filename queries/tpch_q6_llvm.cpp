@@ -203,7 +203,7 @@ int main(int argc, char** argv)
                                         stream,
                                         mr,
                                         preload_columns,
-                                        dbcompiler::default_preload_tile_rows,
+                                        dbcompiler::reduce_default_tile_rows,
                                         /*block_size=*/128);
       dbcompiler::Operator* pipeline_ops[] = {&scan, &reduce};
       dbcompiler::execute_single_thread(pipeline_ops, stream, mr);

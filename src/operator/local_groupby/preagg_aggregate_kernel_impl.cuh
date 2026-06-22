@@ -12,6 +12,7 @@
 
 #pragma once
 
+#include <dbcompiler/nvrtc/table.hpp>
 #include <dbcompiler/types.hpp>
 #include <dbcompiler/utilities/helper.hpp>
 
@@ -24,13 +25,15 @@
 
 namespace dbcompiler {
 
-// JIT-linked functions
+// JIT-linked fragments.
 extern "C" __device__ void aggregate_init(void* state);
 extern "C" __device__ void aggregate_update(void* state,
-                                            void const* const* columns,
-                                            SizeType row_idx);
-extern "C" __device__ void aggregate_extract(void const* const* input_columns,
-                                             SizeType input_row_idx,
+                                            ColumnLayout const* cols,
+                                            void const* shared_base,
+                                            SizeType local_idx,
+                                            SizeType global_idx);
+extern "C" __device__ void aggregate_extract(ColumnLayout const* input_cols,
+                                             SizeType input_global_idx,
                                              void const* state,
                                              void** output_columns,
                                              SizeType output_row_idx,
@@ -68,7 +71,7 @@ constexpr uint8_t invalid_mapping_index = 0xFFu;
  * @param[in]  cardinality_threshold   Per-block stride used to index into `rep_rows_global`.
  * @param[in]  max_agg_locations       Maximum aggregate states available in shared memory.
  */
-extern "C" __global__ void preagg_aggregate_kernel(void const* const* input_columns,
+extern "C" __global__ void preagg_aggregate_kernel(__grid_constant__ const ColumnLayout cols,
                                                    SizeType num_rows,
                                                    uint8_t const* mapping_index,
                                                    SizeType const* block_cardinality,
@@ -124,8 +127,11 @@ extern "C" __global__ void preagg_aggregate_kernel(void const* const* input_colu
 #endif
     SizeType const group_idx = static_cast<SizeType>(mapping_idx);
     SizeType const loc       = agg_location_offset + group_idx;
-    aggregate_update(
-      agg_states + static_cast<std::size_t>(loc) * agg_state_size, input_columns, row_idx);
+    aggregate_update(agg_states + static_cast<std::size_t>(loc) * agg_state_size,
+                     &cols,
+                     nullptr,
+                     row_idx,
+                     row_idx);
   }
   __syncthreads();
 
@@ -141,7 +147,7 @@ extern "C" __global__ void preagg_aggregate_kernel(void const* const* input_colu
     rep_rows_global + static_cast<std::size_t>(blockIdx.x) * cardinality_threshold;
   for (SizeType loc = threadIdx.x; loc < num_agg_locations; loc += blockDim.x) {
     SizeType const group_idx = loc % cardinality;
-    aggregate_extract(input_columns,
+    aggregate_extract(&cols,
                       block_rep_rows[group_idx],
                       agg_states + static_cast<std::size_t>(loc) * agg_state_size,
                       output_columns,

@@ -53,6 +53,35 @@ __device__ inline signed char const* column_validity(void const* const* columns,
 { return static_cast<signed char const*>(columns[4 * col_idx + 3]); }
 
 /**
+ * @brief Returns the fixed-width data pointer for a column of a ColumnLayout.
+ */
+__device__ inline void const* column_data(ColumnLayout const* cols, unsigned int col_idx)
+{ return column_data(cols->buffer_ptr, col_idx); }
+
+/**
+ * @brief Returns the varlen byte pointer for a column of a ColumnLayout.
+ */
+__device__ inline char const* column_varlen(ColumnLayout const* cols, unsigned int col_idx)
+{ return column_varlen(cols->buffer_ptr, col_idx); }
+
+/**
+ * @brief Returns the position list pointer for a column of a ColumnLayout.
+ *
+ * Returns nullptr when rows index the column data directly.
+ */
+__device__ inline unsigned int const* column_pos_list(ColumnLayout const* cols,
+                                                      unsigned int col_idx)
+{ return column_pos_list(cols->buffer_ptr, col_idx); }
+
+/**
+ * @brief Returns the validity mask pointer for a column of a ColumnLayout.
+ *
+ * Returns nullptr when no validity mask is materialized.
+ */
+__device__ inline signed char const* column_validity(ColumnLayout const* cols, unsigned int col_idx)
+{ return column_validity(cols->buffer_ptr, col_idx); }
+
+/**
  * @brief Returns a mutable fixed-width data pointer for a column from an interleaved column pointer
  * array.
  */

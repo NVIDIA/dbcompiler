@@ -75,7 +75,8 @@ std::unique_ptr<llvm::Module> emit_filter_module(Expression const& root, llvm::L
 
 void generate_dual_index_filter_predicate(llvm::Module& module,
                                           Expression const& root,
-                                          std::vector<SizeType> const& preload_columns)
+                                          std::vector<SizeType> const& preload_columns,
+                                          std::vector<SizeType> const& bitpacked_columns)
 {
   DBCOMPILER_EXPECTS(root.type().type_id() == DataType::BOOL,
                      "filter predicate root expression must have BOOL type");
@@ -103,17 +104,21 @@ void generate_dual_index_filter_predicate(llvm::Module& module,
 
   auto* entry = llvm::BasicBlock::Create(context, "entry", func);
   llvm::IRBuilder<> builder{entry};
-  DualIndexAccess access{cols, shared_base, local_idx, global_idx, preload_columns};
+  DualIndexAccess access{
+    cols, shared_base, local_idx, global_idx, preload_columns, bitpacked_columns};
   ExpressionCompiler compiler{builder, access};
   auto* result = compiler.compile(root);
   builder.CreateRet(result);
 }
 
 std::unique_ptr<llvm::Module> emit_dual_index_filter_module(
-  Expression const& root, llvm::LLVMContext& context, std::vector<SizeType> const& preload_columns)
+  Expression const& root,
+  llvm::LLVMContext& context,
+  std::vector<SizeType> const& preload_columns,
+  std::vector<SizeType> const& bitpacked_columns)
 {
   auto module = create_nvvm_module("filter_predicate_module", context);
-  generate_dual_index_filter_predicate(*module, root, preload_columns);
+  generate_dual_index_filter_predicate(*module, root, preload_columns, bitpacked_columns);
   return module;
 }
 
@@ -128,10 +133,12 @@ std::vector<char> emit_filter_bitcode(Expression const& root)
 }
 
 std::vector<char> emit_dual_index_filter_bitcode(Expression const& root,
-                                                 std::vector<SizeType> const& preload_columns)
+                                                 std::vector<SizeType> const& preload_columns,
+                                                 std::vector<SizeType> const& bitpacked_columns)
 {
   llvm::LLVMContext context;
-  auto const module = emit_dual_index_filter_module(root, context, preload_columns);
+  auto const module =
+    emit_dual_index_filter_module(root, context, preload_columns, bitpacked_columns);
   return serialize_to_bitcode(*module);
 }
 

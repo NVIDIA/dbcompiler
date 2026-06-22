@@ -144,7 +144,7 @@ double to_ms(std::chrono::steady_clock::duration duration)
 // Shared-memory tile size for the preload path. Must be a positive multiple of 128. With
 // whole-column FOR and packed-byte-sized staging, a tile x preload-count sweep on SF100 found
 // staging the three filter columns at tile_rows = 4096 fastest (~1.5 ms).
-constexpr dbcompiler::SizeType preload_tile_rows = 4096;
+constexpr dbcompiler::SizeType tile_rows = 4096;
 
 }  // namespace
 
@@ -209,7 +209,7 @@ int main(int argc, char** argv)
                                         stream,
                                         mr,
                                         /*preload_columns=*/{0u, 2u, 3u},
-                                        preload_tile_rows);
+                                        tile_rows);
       dbcompiler::Operator* pipeline_ops[] = {&scan, &reduce};
       dbcompiler::execute_single_thread(pipeline_ops, stream, mr);
       result = reduce.release_result();

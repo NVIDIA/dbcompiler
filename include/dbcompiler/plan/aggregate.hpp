@@ -32,6 +32,8 @@ class AggregationNode : public PlanNode {
     SUM,
     COUNT,  ///< COUNT(*): counts rows in the group; its `Aggregate::expression_` is ignored.
     AVG,
+    MIN,
+    MAX,
   };
 
   struct Aggregate {

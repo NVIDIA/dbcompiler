@@ -154,4 +154,32 @@ __device__ inline int string_column_compare(void const* const* lhs_columns,
   return lhs_length < rhs_length ? -1 : (lhs_length > rhs_length ? 1 : 0);
 }
 
+/**
+ * @brief ColumnLayout overload of string_column_equal.
+ */
+__device__ inline bool string_column_equal(ColumnLayout const* lhs_cols,
+                                           unsigned int lhs_col_idx,
+                                           unsigned int lhs_row_idx,
+                                           ColumnLayout const* rhs_cols,
+                                           unsigned int rhs_col_idx,
+                                           unsigned int rhs_row_idx)
+{
+  return string_column_equal(
+    lhs_cols->buffer_ptr, lhs_col_idx, lhs_row_idx, rhs_cols->buffer_ptr, rhs_col_idx, rhs_row_idx);
+}
+
+/**
+ * @brief ColumnLayout overload of string_column_compare.
+ */
+__device__ inline int string_column_compare(ColumnLayout const* lhs_cols,
+                                            unsigned int lhs_col_idx,
+                                            unsigned int lhs_row_idx,
+                                            ColumnLayout const* rhs_cols,
+                                            unsigned int rhs_col_idx,
+                                            unsigned int rhs_row_idx)
+{
+  return string_column_compare(
+    lhs_cols->buffer_ptr, lhs_col_idx, lhs_row_idx, rhs_cols->buffer_ptr, rhs_col_idx, rhs_row_idx);
+}
+
 }  // namespace dbcompiler

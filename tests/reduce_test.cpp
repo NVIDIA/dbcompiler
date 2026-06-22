@@ -17,6 +17,7 @@
 #include <dbcompiler/operator/reduce.hpp>
 #include <dbcompiler/plan/aggregate.hpp>
 #include <dbcompiler/plan/expression.hpp>
+#include <dbcompiler/table/buffer.hpp>
 #include <dbcompiler/table/column.hpp>
 #include <dbcompiler/table/table.hpp>
 #include <dbcompiler/types.hpp>
@@ -44,6 +45,8 @@
 
 namespace {
 
+using dbcompiler::test::make_for_bitpack_decimal64_column;
+using dbcompiler::test::make_for_bitpack_int32_column;
 using dbcompiler::test::make_int32_table;
 
 /// Copies the int64 scalar in row 0 of `column` back to the host.
@@ -328,6 +331,163 @@ TEST_F(ReduceTest, SumInt32NvvmUnfiltered)
   auto result = reduce.release_result();
 
   constexpr int64_t expected = 5050;
+  EXPECT_EQ(read_int64_scalar(result->column(0), stream()), expected);
+}
+
+/// SUM over a FOR-bitpacked INT32 column with no preload. Exercises the DualIndexAccess global
+/// decode branch: the emitted aggregate_update reads packed words from buffer_ptr at global_idx and
+/// reconstructs `min + delta`. A decode bug (wrong word stitch, mask, or min) changes the sum.
+TEST_F(ReduceTest, SumInt32ForBitpackGlobalNvvm)
+{
+  auto col_for_agg = std::make_shared<dbcompiler::ColumnRefExpression>(
+    0u, dbcompiler::DataType{dbcompiler::DataType::INT32});
+  std::vector<dbcompiler::AggregationNode::Aggregate> const aggregates{
+    {col_for_agg, dbcompiler::AggregationNode::AggregateFunction::SUM}};
+
+  auto bitcode = dbcompiler::emit_reduce(
+    nullptr, aggregates, /*preload_columns=*/{}, /*bitpacked_columns=*/{0u});
+  dbcompiler::ReduceCodeContainer code{std::move(bitcode.aggregate_source)};
+  dbcompiler::ReduceOperator reduce(
+    &code, bitcode.state_size, bitcode.output_column_types, stream(), mr());
+
+  // Values in [1000, 1000 + num_rows): a nonzero min so the FOR reference subtraction matters, and
+  // a bounded delta range so the encoder picks a bit_width well under 32.
+  constexpr dbcompiler::SizeType num_rows = 1000;
+  std::vector<int32_t> input_data(num_rows);
+  for (dbcompiler::SizeType row_idx = 0; row_idx < num_rows; ++row_idx) {
+    input_data[row_idx] = 1000 + static_cast<int32_t>(row_idx);
+  }
+
+  std::unique_ptr<dbcompiler::Table> dummy_output;
+  reduce.execute(
+    dbcompiler::test::single_col_table(make_for_bitpack_int32_column(input_data, stream(), mr())),
+    dummy_output,
+    stream(),
+    mr());
+  reduce.finalize(stream(), mr());
+  auto result = reduce.release_result();
+
+  int64_t const expected = std::accumulate(input_data.begin(), input_data.end(), int64_t{0});
+  EXPECT_EQ(read_int64_scalar(result->column(0), stream()), expected);
+}
+
+/// SUM over a FOR-bitpacked INT32 column that is also TMA-staged. Exercises the DualIndexAccess
+/// preload decode branch: the value is decoded from the shared tile slice at local_idx. num_rows
+/// spans several 1024-row tiles, so the later tiles have local_idx != global_idx -- a mis-staged
+/// tile or a decode that used the wrong index would miss the host reference.
+TEST_F(ReduceTest, SumInt32ForBitpackPreloadNvvm)
+{
+  auto col_for_agg = std::make_shared<dbcompiler::ColumnRefExpression>(
+    0u, dbcompiler::DataType{dbcompiler::DataType::INT32});
+  std::vector<dbcompiler::AggregationNode::Aggregate> const aggregates{
+    {col_for_agg, dbcompiler::AggregationNode::AggregateFunction::SUM}};
+
+  auto bitcode = dbcompiler::emit_reduce(
+    nullptr, aggregates, /*preload_columns=*/{0u}, /*bitpacked_columns=*/{0u});
+  dbcompiler::ReduceCodeContainer code{std::move(bitcode.aggregate_source)};
+  dbcompiler::ReduceOperator reduce(&code,
+                                    bitcode.state_size,
+                                    bitcode.output_column_types,
+                                    stream(),
+                                    mr(),
+                                    /*preload_columns=*/{0u});
+
+  constexpr dbcompiler::SizeType num_rows = 4 * 1024 + 1;
+  std::vector<int32_t> input_data(num_rows);
+  for (dbcompiler::SizeType row_idx = 0; row_idx < num_rows; ++row_idx) {
+    // Bounded, non-period-aligned delta range (997 is prime and != tile_rows) so a wrong tile or
+    // index produces a different value than the host reference below.
+    input_data[row_idx] = 1000 + static_cast<int32_t>(row_idx % 997);
+  }
+
+  std::unique_ptr<dbcompiler::Table> dummy_output;
+  reduce.execute(
+    dbcompiler::test::single_col_table(make_for_bitpack_int32_column(input_data, stream(), mr())),
+    dummy_output,
+    stream(),
+    mr());
+  reduce.finalize(stream(), mr());
+  auto result = reduce.release_result();
+
+  int64_t const expected = std::accumulate(input_data.begin(), input_data.end(), int64_t{0});
+  EXPECT_EQ(read_int64_scalar(result->column(0), stream()), expected);
+}
+
+/// SUM over a FOR-bitpacked DECIMAL64 (i64) column read from global memory. The wide value range
+/// forces a packed width (~51 bits) at which values at nonzero in-word offsets span three 32-bit
+/// words -- exercising the i64 third-word decode path that the INT32 tests above never reach.
+TEST_F(ReduceTest, SumDecimal64ForBitpackGlobalNvvm)
+{
+  constexpr int32_t scale = 2;
+  auto const dec_type     = dbcompiler::DataType(dbcompiler::DataType::DECIMAL64, scale);
+  auto col_for_agg        = std::make_shared<dbcompiler::ColumnRefExpression>(0u, dec_type);
+  std::vector<dbcompiler::AggregationNode::Aggregate> const aggregates{
+    {col_for_agg, dbcompiler::AggregationNode::AggregateFunction::SUM}};
+
+  auto bitcode = dbcompiler::emit_reduce(
+    nullptr, aggregates, /*preload_columns=*/{}, /*bitpacked_columns=*/{0u});
+  dbcompiler::ReduceCodeContainer code{std::move(bitcode.aggregate_source)};
+  dbcompiler::ReduceOperator reduce(
+    &code, bitcode.state_size, bitcode.output_column_types, stream(), mr());
+
+  constexpr dbcompiler::SizeType num_rows = 2000;
+  std::vector<int64_t> input_raw(num_rows);
+  for (dbcompiler::SizeType row_idx = 0; row_idx < num_rows; ++row_idx) {
+    // A wide, monotonic delta range forces a ~51-bit packed width (well above 32).
+    input_raw[row_idx] = static_cast<int64_t>(row_idx) << 40;
+  }
+
+  std::unique_ptr<dbcompiler::Table> dummy_output;
+  reduce.execute(dbcompiler::test::single_col_table(
+                   make_for_bitpack_decimal64_column(input_raw, scale, stream(), mr())),
+                 dummy_output,
+                 stream(),
+                 mr());
+  reduce.finalize(stream(), mr());
+  auto result = reduce.release_result();
+
+  int64_t const expected = std::accumulate(input_raw.begin(), input_raw.end(), int64_t{0});
+  EXPECT_EQ(read_int64_scalar(result->column(0), stream()), expected);
+}
+
+/// Same wide FOR-bitpacked DECIMAL64 SUM, but TMA-staged: the i64 three-word decode runs against
+/// the shared tile slice at local_idx across several tile boundaries.
+TEST_F(ReduceTest, SumDecimal64ForBitpackPreloadNvvm)
+{
+  constexpr int32_t scale = 2;
+  auto const dec_type     = dbcompiler::DataType(dbcompiler::DataType::DECIMAL64, scale);
+  auto col_for_agg        = std::make_shared<dbcompiler::ColumnRefExpression>(0u, dec_type);
+  std::vector<dbcompiler::AggregationNode::Aggregate> const aggregates{
+    {col_for_agg, dbcompiler::AggregationNode::AggregateFunction::SUM}};
+
+  auto bitcode = dbcompiler::emit_reduce(
+    nullptr, aggregates, /*preload_columns=*/{0u}, /*bitpacked_columns=*/{0u});
+  dbcompiler::ReduceCodeContainer code{std::move(bitcode.aggregate_source)};
+  dbcompiler::ReduceOperator reduce(&code,
+                                    bitcode.state_size,
+                                    bitcode.output_column_types,
+                                    stream(),
+                                    mr(),
+                                    /*preload_columns=*/{0u});
+
+  constexpr dbcompiler::SizeType num_rows = 4 * 1024 + 7;
+  std::vector<int64_t> input_raw(num_rows);
+  for (dbcompiler::SizeType row_idx = 0; row_idx < num_rows; ++row_idx) {
+    // Bounded but wide delta range so the packed width stays above 32 without overflowing the i64
+    // accumulator across all rows.
+    input_raw[row_idx] = static_cast<int64_t>(row_idx % 2000) << 40;
+  }
+
+  std::unique_ptr<dbcompiler::Table> dummy_output;
+  reduce.execute(dbcompiler::test::single_col_table(
+                   make_for_bitpack_decimal64_column(input_raw, scale, stream(), mr())),
+                 dummy_output,
+                 stream(),
+                 mr());
+  reduce.finalize(stream(), mr());
+  auto result = reduce.release_result();
+
+  int64_t const expected = std::accumulate(input_raw.begin(), input_raw.end(), int64_t{0});
   EXPECT_EQ(read_int64_scalar(result->column(0), stream()), expected);
 }
 

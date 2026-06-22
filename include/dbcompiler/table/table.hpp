@@ -12,16 +12,25 @@
 
 #pragma once
 
+#include <dbcompiler/nvrtc/table.hpp>
 #include <dbcompiler/table/column.hpp>
 
 #include <rmm/cuda_stream_view.hpp>
 #include <rmm/device_uvector.hpp>
 #include <rmm/resource_ref.hpp>
 
+#include <cstddef>
 #include <memory>
 #include <vector>
 
 namespace dbcompiler {
+
+/// Host-side result of building a kernel `ColumnLayout` descriptor for a table.
+struct ColumnLayoutResult {
+  ColumnLayout cols{};
+  /// Total shared-memory bytes reserved for preloaded per-column tile slices.
+  std::size_t tile_buffer_bytes = 0;
+};
 
 /**
  * @brief A GPU table owning a collection of columns.
@@ -88,6 +97,23 @@ class Table {
    */
   [[nodiscard]] std::unique_ptr<rmm::device_uvector<void*>> mutable_column_device_ptrs(
     rmm::cuda_stream_view stream, rmm::device_async_resource_ref mr);
+
+  /**
+   * @brief Builds the kernel `ColumnLayout` descriptor for this table.
+   *
+   * Each preloaded column must be fixed-width (<= 8 bytes), non-STRING, position-list-free, and
+   * without a materialized validity mask (throws `NotImplementedError` otherwise). The table column
+   * count must not exceed `column_layout_max_columns`.
+   *
+   * @param[in] preload_columns Input-column indices to stage into shared memory.
+   * @param[in] tile_rows       Rows per staged tile. Must be a positive multiple of 128.
+   * @param[in] stream          Stream used to read codec headers.
+   *
+   * @return The descriptor and the total tile-buffer byte size.
+   */
+  [[nodiscard]] ColumnLayoutResult column_layout(std::vector<SizeType> const& preload_columns,
+                                                 SizeType tile_rows,
+                                                 rmm::cuda_stream_view stream) const;
 
   /**
    * @brief Creates a non-owning view of this table.

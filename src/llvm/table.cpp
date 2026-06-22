@@ -18,20 +18,6 @@
 
 namespace dbcompiler {
 
-llvm::Value* emit_load_fixed_width_column(llvm::IRBuilder<>& builder,
-                                          llvm::Value* columns,
-                                          llvm::Value* row_idx,
-                                          SizeType column_idx,
-                                          llvm::Type* elem_ty,
-                                          llvm::Type* ptr_ty)
-{
-  unsigned const data_slot = 4u * column_idx;
-  auto* slot_ptr = builder.CreateConstInBoundsGEP1_32(ptr_ty, columns, data_slot, "key_col_slot");
-  auto* data_ptr = builder.CreateLoad(ptr_ty, slot_ptr, "key_col_data");
-  auto* elem_ptr = builder.CreateInBoundsGEP(elem_ty, data_ptr, row_idx, "key_col_elem");
-  return builder.CreateLoad(elem_ty, elem_ptr, "key_col_value");
-}
-
 llvm::Value* emit_load_string_word(llvm::IRBuilder<>& builder,
                                    llvm::Value* columns,
                                    llvm::Value* col,

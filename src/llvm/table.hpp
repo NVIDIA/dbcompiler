@@ -25,27 +25,6 @@ class Value;
 namespace dbcompiler {
 
 /**
- * @brief Emits IR to load a fixed-width value from a table column data slot at a row index.
- *
- * Follows the project-wide 4-slot column layout, where slot `4 * column_idx` is the data pointer.
- *
- * @param[in,out] builder IR builder positioned at the insertion point for the load sequence.
- * @param[in] columns Pointer to the table column-slot array.
- * @param[in] row_idx Row index to load.
- * @param[in] column_idx Input column index.
- * @param[in] elem_ty Element type for the data load.
- * @param[in] ptr_ty Opaque pointer type for slot loads.
- *
- * @return Loaded fixed-width value.
- */
-[[nodiscard]] llvm::Value* emit_load_fixed_width_column(llvm::IRBuilder<>& builder,
-                                                        llvm::Value* columns,
-                                                        llvm::Value* row_idx,
-                                                        SizeType column_idx,
-                                                        llvm::Type* elem_ty,
-                                                        llvm::Type* ptr_ty);
-
-/**
  * @brief Emits IR to load the 8-byte StringView word from a string column.
  *
  * The column and row are runtime i32 values so one emitted helper body can serve every string

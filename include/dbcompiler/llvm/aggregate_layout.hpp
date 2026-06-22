@@ -23,38 +23,40 @@ namespace dbcompiler {
 class Expression;
 
 /**
- * @brief One i64 slot in the shared aggregate state.
+ * @brief One slot in the shared aggregate state.
  *
  * A partial accumulator is the storage unit aggregates actually fold rows into. Several output
- * aggregates can share one partial: `SUM(x)` and `AVG(x)` share the same `SUM`-of-x partial, and
- * `COUNT(*)` and every `AVG` share the single `COUNT` partial. This sharing reproduces the compact
- * state the hand-written Q1 fragments use (e.g. one `sum_qty` slot backing both `sum(l_quantity)`
- * and `avg(l_quantity)`).
+ * aggregates can share one partial: `SUM(x)` and `AVG(x)` share the same `SUM`-of-x partial,
+ * duplicate `MIN(x)` or `MAX(x)` aggregates can share their corresponding value partials, and
+ * `COUNT(*)` and every `AVG` share the single `COUNT` partial.
  */
 struct PartialAccumulator {
   enum class Kind {
-    sum,    ///< Sum of `sum_input`'s per-row value (stored i64-wide).
+    sum,    ///< Sum of `input`'s per-row value.
     count,  ///< Count of rows in the group (stored i64-wide).
+    min,    ///< Minimum of `input`'s per-row value.
+    max,    ///< Maximum of `input`'s per-row value.
   };
 
   Kind kind;
-  /// For `sum`, the input expression whose per-row value is accumulated; `nullptr` for `count`.
-  /// Held as a shared_ptr so the layout stays valid even if it outlives the originating
-  /// `AggregationNode`/aggregate vector.
-  std::shared_ptr<Expression const> sum_input;
+  /// For value partials (`sum`, `min`, `max`), the input expression whose per-row value is folded
+  /// into the state; `nullptr` for `count`. Held as a shared_ptr so the layout stays valid even if
+  /// it outlives the originating `AggregationNode`/aggregate vector.
+  std::shared_ptr<Expression const> input;
 };
 
 /**
  * @brief How one output aggregate reads the shared partials when materializing its column.
  *
- * `sum_partial_idx` is valid for `SUM` and `AVG`; `count_partial_idx` is valid for `COUNT` and
- * `AVG`. The unused index is left as `unused_partial`.
+ * `value_partial_idx` is valid for aggregates that read one value partial (`SUM`, `MIN`, `MAX`,
+ * and the numerator side of `AVG`); `count_partial_idx` is valid for `COUNT` and `AVG`. The unused
+ * index is left as `unused_partial`.
  */
 struct AggregateOutput {
   static constexpr SizeType unused_partial = static_cast<SizeType>(-1);
 
   AggregationNode::AggregateFunction function;
-  SizeType sum_partial_idx;
+  SizeType value_partial_idx;
   SizeType count_partial_idx;
   /// Final output column type for this aggregate (e.g. SUM(DECIMAL64(s)) -> DECIMAL64(s),
   /// COUNT -> INT64, AVG(DECIMAL64(s)) -> DECIMAL64(s) via floor division at extract).
@@ -64,9 +66,9 @@ struct AggregateOutput {
 /**
  * @brief Deduplicated layout of the aggregate state and the output->partial mapping.
  *
- * `partials` lists the unique i64 slots in state order; `outputs` mirrors the input aggregate
- * list (one entry per `AggregationNode::Aggregate`, in the same order) and points each output at
- * the partial slot(s) it reads.
+ * `partials` lists the unique slots in state order; `outputs` mirrors the input aggregate list
+ * (one entry per `AggregationNode::Aggregate`, in the same order) and points each output at the
+ * partial slot(s) it reads.
  */
 struct AggregateLayout {
   std::vector<PartialAccumulator> partials;
@@ -78,14 +80,12 @@ struct AggregateLayout {
  * @brief Builds the shared-state layout for a list of aggregates.
  *
  * Decomposes each aggregate into the partials it requires and deduplicates them: `SUM(e)` needs
- * one `sum`-of-e partial, `COUNT(*)` needs the single `count` partial, and `AVG(e)` needs both a
- * `sum`-of-e and the `count`. Two `sum` partials are merged when their input expressions are
- * equivalent (see note below), so `SUM(x)` and `AVG(x)` collapse onto one slot.
+ * one `sum` partial, `COUNT(*)` needs the single `count` partial, and `AVG(e)` needs both a
+ * `sum` and the `count`. Value partials of the same kind are merged when their input
+ * expressions are equivalent (see note below), so `SUM(x)` and `AVG(x)` collapse onto one slot.
  *
  * Expression equivalence is intentionally narrow for now: two `ColumnRefExpression`s match when
  * they name the same column index, and any other expression matches only itself (pointer identity).
- * This captures all of Q1's cross-aggregate sharing (its shared numerators are plain column
- * references) without a full structural-equality pass, which is deferred.
  *
  * @param[in] aggregates Aggregates to lay out, in output order.
  * @return The deduplicated partial list, the per-aggregate output mapping, and the state size.
@@ -98,6 +98,7 @@ struct AggregateLayout {
  *
  * These are the local-phase partial output column types: a `sum` partial takes the SUM output
  * type of its input (INT32 -> INT64, DECIMAL64(s) -> DECIMAL64(s)); the `count` partial is INT64.
+ * MIN/MAX partial column types are intentionally unimplemented for now.
  */
 [[nodiscard]] std::vector<DataType> partial_column_types(AggregateLayout const& layout);
 

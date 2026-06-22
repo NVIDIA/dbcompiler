@@ -63,7 +63,8 @@ void emit_sum_aggregate_init(llvm::Module& module)
 
 void emit_sum_aggregate_update(llvm::Module& module,
                                Expression const& input_expr,
-                               std::vector<SizeType> const& preload_columns)
+                               std::vector<SizeType> const& preload_columns,
+                               std::vector<SizeType> const& bitpacked_columns)
 {
   auto& context = module.getContext();
   auto* void_ty = llvm::Type::getVoidTy(context);
@@ -95,7 +96,8 @@ void emit_sum_aggregate_update(llvm::Module& module,
   // Evaluate the input expression. The ExpressionCompiler returns an SSA value whose LLVM type
   // matches the AST type's storage: i32 for INT32, i64 for DECIMAL64. The SUM accumulator is
   // i64-wide in both cases, so INT32 needs a sign-extend.
-  DualIndexAccess access{cols, shared_base, local_idx, global_idx, preload_columns};
+  DualIndexAccess access{
+    cols, shared_base, local_idx, global_idx, preload_columns, bitpacked_columns};
   ExpressionCompiler compiler{builder, access};
   auto* value = compiler.compile(input_expr);
   llvm::Value* value_i64 =
@@ -190,7 +192,8 @@ DataType sum_output_type(DataType const input)
 
 ReduceBitcode emit_reduce(Expression const* predicate,
                           std::vector<AggregationNode::Aggregate> const& aggregates,
-                          std::vector<SizeType> const& preload_columns)
+                          std::vector<SizeType> const& preload_columns,
+                          std::vector<SizeType> const& bitpacked_columns)
 {
   // v1 validation: single SUM(INT32 or DECIMAL64) aggregate with non-nullable input.
   // Multi-aggregate state layout, other aggregate functions, and INT64/FLOAT/STRING
@@ -214,10 +217,14 @@ ReduceBitcode emit_reduce(Expression const* predicate,
   DBCOMPILER_EXPECTS(!agg.expression_->type().nullable(),
                      "emit_reduce does not support nullable aggregate input expressions",
                      NotImplementedError);
-  // Preload routing is baked per column, so each staged index must fit the ColumnLayout cap.
+  // Preload and bitpack routing are baked per column, so each index must fit the ColumnLayout cap.
   for (SizeType const col : preload_columns) {
     DBCOMPILER_EXPECTS(col < static_cast<SizeType>(column_layout_max_columns),
                        "emit_reduce: preload column index exceeds column_layout_max_columns");
+  }
+  for (SizeType const col : bitpacked_columns) {
+    DBCOMPILER_EXPECTS(col < static_cast<SizeType>(column_layout_max_columns),
+                       "emit_reduce: bitpacked column index exceeds column_layout_max_columns");
   }
 
   // Build the aggregate bitcode in its own LLVMContext, scoped to this call. The four
@@ -226,7 +233,7 @@ ReduceBitcode emit_reduce(Expression const* predicate,
   llvm::LLVMContext agg_context;
   auto agg_module = create_nvvm_module("aggregate_module", agg_context);
   emit_sum_aggregate_init(*agg_module);
-  emit_sum_aggregate_update(*agg_module, *agg.expression_, preload_columns);
+  emit_sum_aggregate_update(*agg_module, *agg.expression_, preload_columns, bitpacked_columns);
   emit_sum_aggregate_merge(*agg_module);
   emit_sum_aggregate_extract(*agg_module);
 
@@ -235,8 +242,9 @@ ReduceBitcode emit_reduce(Expression const* predicate,
                         static_cast<SizeType>(sizeof(int64_t)),
                         std::vector<DataType>{sum_output_type(agg.expression_->type())}};
   if (predicate != nullptr) {
-    bitcode.filter_source = NvvmSource{emit_dual_index_filter_bitcode(*predicate, preload_columns),
-                                       "filter_predicate.bc"};
+    bitcode.filter_source =
+      NvvmSource{emit_dual_index_filter_bitcode(*predicate, preload_columns, bitpacked_columns),
+                 "filter_predicate.bc"};
   }
   return bitcode;
 }

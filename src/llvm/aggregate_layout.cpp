@@ -42,10 +42,10 @@ class ColumnRefProbe : public ExpressionVisitor {
   SizeType column_idx_ = 0;
 };
 
-// Two SUM inputs share a partial when they are the same object, or both ColumnRefs naming the
-// same column. Differing declared types never share: two same-index ColumnRefs with different
-// scales must stay separate so their outputs keep distinct scales. Any other distinct expression
-// is treated as unique (structural equality deferred).
+// Two inputs share a partial when they are the same object, or both ColumnRefs naming the same
+// column. Differing declared types never share: two same-index ColumnRefs with different scales
+// must stay separate so their outputs keep distinct scales. Any other distinct expression is
+// treated as unique (structural equality deferred).
 bool expressions_equivalent(Expression const& lhs, Expression const& rhs)
 {
   if (&lhs == &rhs) { return true; }
@@ -89,15 +89,16 @@ AggregateLayout build_aggregate_layout(std::vector<AggregationNode::Aggregate> c
   AggregateLayout layout;
   layout.outputs.reserve(aggregates.size());
 
-  auto const get_or_add_sum = [&](std::shared_ptr<Expression const> const& input) -> SizeType {
+  auto const get_or_add_value = [&](PartialAccumulator::Kind kind,
+                                    std::shared_ptr<Expression const> const& input) -> SizeType {
     for (SizeType idx = 0; idx < static_cast<SizeType>(layout.partials.size()); ++idx) {
       PartialAccumulator const& partial = layout.partials[idx];
-      if (partial.kind == PartialAccumulator::Kind::sum && partial.sum_input != nullptr &&
-          expressions_equivalent(*partial.sum_input, *input)) {
+      if (partial.kind == kind && partial.input != nullptr &&
+          expressions_equivalent(*partial.input, *input)) {
         return idx;
       }
     }
-    layout.partials.push_back(PartialAccumulator{PartialAccumulator::Kind::sum, input});
+    layout.partials.push_back(PartialAccumulator{kind, input});
     return static_cast<SizeType>(layout.partials.size() - 1);
   };
 
@@ -121,7 +122,7 @@ AggregateLayout build_aggregate_layout(std::vector<AggregationNode::Aggregate> c
                            "nullable SUM input is not supported (NULL rows would be summed as "
                            "their sentinel value)",
                            NotImplementedError);
-        SizeType const sum_idx = get_or_add_sum(agg.expression_);
+        SizeType const sum_idx = get_or_add_value(PartialAccumulator::Kind::sum, agg.expression_);
         layout.outputs.push_back(AggregateOutput{
           Fn::SUM, sum_idx, unused_partial, sum_output_type(agg.expression_->type())});
         break;
@@ -148,12 +149,14 @@ AggregateLayout build_aggregate_layout(std::vector<AggregationNode::Aggregate> c
                            "nullable AVG input is not supported (its count would diverge from "
                            "COUNT(*))",
                            NotImplementedError);
-        SizeType const sum_idx   = get_or_add_sum(agg.expression_);
+        SizeType const sum_idx   = get_or_add_value(PartialAccumulator::Kind::sum, agg.expression_);
         SizeType const count_idx = get_or_add_count();
         layout.outputs.push_back(
           AggregateOutput{Fn::AVG, sum_idx, count_idx, avg_output_type(agg.expression_->type())});
         break;
       }
+      case Fn::MIN: throw NotImplementedError{"MIN aggregate is not implemented"};
+      case Fn::MAX: throw NotImplementedError{"MAX aggregate is not implemented"};
     }
   }
 
@@ -166,10 +169,15 @@ std::vector<DataType> partial_column_types(AggregateLayout const& layout)
   std::vector<DataType> types;
   types.reserve(layout.partials.size());
   for (PartialAccumulator const& partial : layout.partials) {
-    if (partial.kind == PartialAccumulator::Kind::count) {
-      types.push_back(DataType{DataType::INT64});
-    } else {
-      types.push_back(sum_output_type(partial.sum_input->type()));
+    switch (partial.kind) {
+      case PartialAccumulator::Kind::count: types.push_back(DataType{DataType::INT64}); break;
+      case PartialAccumulator::Kind::sum:
+        types.push_back(sum_output_type(partial.input->type()));
+        break;
+      case PartialAccumulator::Kind::min:
+        throw NotImplementedError{"MIN partial column type is not implemented"};
+      case PartialAccumulator::Kind::max:
+        throw NotImplementedError{"MAX partial column type is not implemented"};
     }
   }
   return types;

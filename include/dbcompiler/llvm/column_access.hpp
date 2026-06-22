@@ -82,9 +82,7 @@ class SingleIndexAccess : public ColumnAccess {
  * decision is baked at codegen time, so `preload_columns` must match the set handed to
  * ReduceOperator.
  *
- * v1 is dense-only: it emits plain typed loads and does not decode compressed (e.g. FOR-bitpacked)
- * columns, so the linked reduce must run on uncompressed inputs. It also does not support nullable
- * columns (emit_column_validity throws NotImplementedError).
+ * Does not support nullable columns.
  */
 class DualIndexAccess : public ColumnAccess {
  public:
@@ -93,11 +91,14 @@ class DualIndexAccess : public ColumnAccess {
   /// @param[in] local_idx   SSA value for the tile-local row index (i32).
   /// @param[in] global_idx  SSA value for the absolute row index (i32).
   /// @param[in] preload_columns Indices of input columns staged into shared memory.
+  /// @param[in] bitpacked_columns Indices of input columns whose fixed-width data buffer is
+  /// FOR-bitpack encoded.
   DualIndexAccess(llvm::Value* cols,
                   llvm::Value* shared_base,
                   llvm::Value* local_idx,
                   llvm::Value* global_idx,
-                  std::vector<SizeType> preload_columns);
+                  std::vector<SizeType> preload_columns,
+                  std::vector<SizeType> bitpacked_columns);
 
   [[nodiscard]] llvm::Value* emit_column_data(
     llvm::IRBuilder<>& builder, ColumnRefExpression const& column_ref_expr) const override;
@@ -106,12 +107,14 @@ class DualIndexAccess : public ColumnAccess {
 
  private:
   [[nodiscard]] bool is_preloaded(SizeType column_idx) const;
+  [[nodiscard]] bool is_bitpacked(SizeType column_idx) const;
 
   llvm::Value* cols_;
   llvm::Value* shared_base_;
   llvm::Value* local_idx_;
   llvm::Value* global_idx_;
   std::vector<SizeType> preload_columns_;
+  std::vector<SizeType> bitpacked_columns_;
 };
 
 }  // namespace dbcompiler

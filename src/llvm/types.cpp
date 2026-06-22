@@ -14,6 +14,7 @@
 
 #include <dbcompiler/error.hpp>
 
+#include <llvm/IR/DerivedTypes.h>
 #include <llvm/IR/Type.h>
 
 namespace dbcompiler {

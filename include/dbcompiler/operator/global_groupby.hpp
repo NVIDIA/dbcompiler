@@ -124,12 +124,19 @@ class GlobalGroupbyOperator : public Operator {
    * @param[in] key_input_column_indices Input column index for each output key column.
    * @param[in] key_column_types         Schema of the output key columns.
    * @param[in] output_agg_column_types  Schema of the aggregate output columns.
+   * @param[in] preload_columns          Input column indices to stage into the shared-memory TMA
+   *                                     tile for each chunk's accumulate. Must match the set the
+   *                                     fragments were emitted with.
+   * @param[in] tile_rows                Rows per processing tile. Must be a positive multiple of
+   *                                     128.
    */
   GlobalGroupbyOperator(GlobalGroupbyCodeContainer const* code,
                         SizeType agg_state_size,
                         std::vector<SizeType> key_input_column_indices,
                         std::vector<DataType> key_column_types,
-                        std::vector<DataType> output_agg_column_types);
+                        std::vector<DataType> output_agg_column_types,
+                        std::vector<SizeType> preload_columns = {},
+                        SizeType tile_rows                    = 1024);
 
   /**
    * @brief Stores one input chunk for merging during finalize().
@@ -177,6 +184,8 @@ class GlobalGroupbyOperator : public Operator {
   std::vector<SizeType> key_input_column_indices_;
   std::vector<DataType> key_column_types_;
   std::vector<DataType> output_agg_column_types_;
+  std::vector<SizeType> preload_columns_;
+  SizeType tile_rows_;
   std::mutex chunks_mutex_;
   std::vector<std::unique_ptr<Table>> chunks_;
   bool finalized_{false};

@@ -166,9 +166,12 @@ std::string const local_groupby_hasher_src = R"(
 
 using namespace dbcompiler;
 
-extern "C" __device__ unsigned int row_hash(void const* const* columns, unsigned int row_idx) {
-  auto const* views = static_cast<unsigned long long const*>(column_data(columns, 0));
-  return xxhash32_string(views[row_idx], column_varlen(columns, 0), 0u);
+extern "C" __device__ unsigned int row_hash(ColumnLayout const* cols,
+                                            void const* shared_base,
+                                            unsigned int local_idx,
+                                            unsigned int global_idx) {
+  auto const* views = static_cast<unsigned long long const*>(column_data(cols, 0));
+  return xxhash32_string(views[global_idx], column_varlen(cols, 0), 0u);
 }
 )";
 
@@ -178,11 +181,14 @@ std::string const local_groupby_comparator_src = R"(
 
 using namespace dbcompiler;
 
-extern "C" __device__ bool row_equal(void const* const* lhs_columns,
-                                     unsigned int lhs_row_idx,
-                                     void const* const* rhs_columns,
-                                     unsigned int rhs_row_idx) {
-  return string_column_equal(lhs_columns, 0, lhs_row_idx, rhs_columns, 0, rhs_row_idx);
+extern "C" __device__ bool row_equal(ColumnLayout const* lhs_cols,
+                                     void const* shared_base,
+                                     unsigned int lhs_local_idx,
+                                     unsigned int lhs_global_idx,
+                                     ColumnLayout const* rhs_cols,
+                                     unsigned int rhs_global_idx) {
+  return string_column_equal(
+           lhs_cols, 0, lhs_global_idx, rhs_cols, 0, rhs_global_idx);
 }
 )";
 
@@ -192,9 +198,12 @@ std::string const global_groupby_hasher_src = R"(
 
 using namespace dbcompiler;
 
-extern "C" __device__ unsigned int row_hash(void const* const* columns, unsigned int row_idx) {
-  auto const* views = static_cast<unsigned long long const*>(column_data(columns, 0));
-  return xxhash32_string(views[row_idx], column_varlen(columns, 0), 0u);
+extern "C" __device__ unsigned int row_hash(ColumnLayout const* cols,
+                                            void const* shared_base,
+                                            unsigned int local_idx,
+                                            unsigned int global_idx) {
+  auto const* views = static_cast<unsigned long long const*>(column_data(cols, 0));
+  return xxhash32_string(views[global_idx], column_varlen(cols, 0), 0u);
 }
 )";
 
@@ -203,11 +212,14 @@ std::string const global_groupby_comparator_src = R"(
 
 using namespace dbcompiler;
 
-extern "C" __device__ bool row_equal(void const* const* lhs_columns,
-                                     unsigned int lhs_row_idx,
-                                     void const* const* rhs_columns,
-                                     unsigned int rhs_row_idx) {
-  return string_column_equal(lhs_columns, 0, lhs_row_idx, rhs_columns, 0, rhs_row_idx);
+extern "C" __device__ bool row_equal(ColumnLayout const* lhs_cols,
+                                     void const* shared_base,
+                                     unsigned int lhs_local_idx,
+                                     unsigned int lhs_global_idx,
+                                     ColumnLayout const* rhs_cols,
+                                     unsigned int rhs_global_idx) {
+  return string_column_equal(
+           lhs_cols, 0, lhs_global_idx, rhs_cols, 0, rhs_global_idx);
 }
 )";
 
@@ -220,9 +232,15 @@ extern "C" __device__ void aggregate_init(void* state) {
 
 // Local update folds one matched orders row into the count.
 std::string const count_local_update_src = R"(
+#include <dbcompiler/nvrtc/table.cuh>
+
+using namespace dbcompiler;
+
 extern "C" __device__ void aggregate_update(void* state,
-                                            void const* const* columns,
-                                            unsigned int row_idx) {
+                                            ColumnLayout const* cols,
+                                            void const* shared_base,
+                                            unsigned int local_idx,
+                                            unsigned int global_idx) {
   atomicAdd(reinterpret_cast<unsigned long long*>(state), 1ULL);
 }
 )";
@@ -234,9 +252,12 @@ std::string const count_global_update_src = R"(
 using namespace dbcompiler;
 
 extern "C" __device__ void aggregate_update(void* state,
-                                            void const* const* columns,
-                                            unsigned int row_idx) {
-  long long const partial = static_cast<long long const*>(column_data(columns, 1))[row_idx];
+                                            ColumnLayout const* cols,
+                                            void const* shared_base,
+                                            unsigned int local_idx,
+                                            unsigned int global_idx) {
+  long long const partial =
+    static_cast<long long const*>(column_data(cols, 1))[global_idx];
   atomicAdd(reinterpret_cast<unsigned long long*>(state), static_cast<unsigned long long>(partial));
 }
 )";
@@ -249,14 +270,16 @@ std::string const local_groupby_extract_src = R"(
 
 using namespace dbcompiler;
 
-extern "C" __device__ void aggregate_extract(void const* const* input_columns,
-                                             unsigned int input_row_idx,
+extern "C" __device__ void aggregate_extract(ColumnLayout const* input_cols,
+                                             unsigned int input_global_idx,
                                              void const* state,
                                              void** output_columns,
                                              unsigned int output_row_idx,
                                              unsigned short chunk_idx) {
+  auto const* orderpriority =
+    static_cast<unsigned long long const*>(column_data(input_cols, 0));
   static_cast<unsigned long long*>(column_data(output_columns, 0))[output_row_idx] =
-    static_cast<unsigned long long const*>(column_data(input_columns, 0))[input_row_idx];
+    orderpriority[input_global_idx];
   static_cast<long long*>(column_data(output_columns, 1))[output_row_idx] =
     *static_cast<long long const*>(state);
 }
@@ -269,15 +292,15 @@ std::string const global_groupby_extract_src = R"(
 
 using namespace dbcompiler;
 
-extern "C" __device__ void aggregate_extract(void const* const* input_columns,
-                                             unsigned int input_row_idx,
+extern "C" __device__ void aggregate_extract(ColumnLayout const* input_cols,
+                                             unsigned int input_global_idx,
                                              void const* state,
                                              void** output_columns,
                                              unsigned int output_row_idx,
                                              unsigned short chunk_idx) {
   static_cast<unsigned long long*>(column_data(output_columns, 0))[output_row_idx] =
     static_cast<unsigned long long>(chunk_idx) |
-    (static_cast<unsigned long long>(input_row_idx) << 16);
+    (static_cast<unsigned long long>(input_global_idx) << 16);
   static_cast<long long*>(column_data(output_columns, 1))[output_row_idx] =
     *static_cast<long long const*>(state);
 }

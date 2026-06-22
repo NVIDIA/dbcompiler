@@ -10,8 +10,12 @@
  * its affiliates is strictly prohibited.
  */
 
+#include <dbcompiler/compression/codec_host.hpp>
+#include <dbcompiler/compression/compression.hpp>
 #include <dbcompiler/error.hpp>
+#include <dbcompiler/table/pos_list.hpp>
 #include <dbcompiler/table/table.hpp>
+#include <dbcompiler/utilities/helper.hpp>
 #include <dbcompiler/utilities/memory.hpp>
 
 namespace dbcompiler {
@@ -57,6 +61,84 @@ std::unique_ptr<rmm::device_uvector<void*>> Table::mutable_column_device_ptrs(
     host_ptrs[4 * col_idx + 3] = column(col_idx)->mutable_validity();
   }
   return copy_to_device(host_ptrs, stream, mr);
+}
+
+ColumnLayoutResult Table::column_layout(std::vector<SizeType> const& preload_columns,
+                                        SizeType tile_rows,
+                                        rmm::cuda_stream_view stream) const
+{
+  SizeType const num_cols = num_columns();
+  DBCOMPILER_EXPECTS(num_cols <= static_cast<SizeType>(column_layout_max_columns),
+                     "Table::column_layout: table exceeds column_layout_max_columns columns",
+                     NotImplementedError);
+  if (!preload_columns.empty()) {
+    DBCOMPILER_EXPECTS(tile_rows > 0 && tile_rows % 128 == 0,
+                       "Table::column_layout: tile_rows must be a positive multiple of 128 when "
+                       "preloading columns");
+  }
+
+  ColumnLayoutResult result;
+  ColumnLayout& cols = result.cols;
+
+  // staged[col] is true when that column should be preloaded into the shared-memory tile; false
+  // means the kernel reads it directly from global memory.
+  std::vector<bool> staged(static_cast<std::size_t>(num_cols), false);
+  for (SizeType const col : preload_columns) {
+    DBCOMPILER_EXPECTS(col < num_cols, "Table::column_layout: preload column index out of range");
+    Column const* table_column = column(col);
+    DBCOMPILER_EXPECTS(table_column->type().type_id() != DataType::STRING,
+                       "Table::column_layout: preloading variable-length columns is not supported",
+                       NotImplementedError);
+    DBCOMPILER_EXPECTS(table_column->pos_list() == nullptr,
+                       "Table::column_layout: preloading position-list-backed columns is not "
+                       "supported",
+                       NotImplementedError);
+    DBCOMPILER_EXPECTS(!table_column->has_validity_mask(),
+                       "Table::column_layout: preloading columns with a validity mask is not "
+                       "supported",
+                       NotImplementedError);
+    std::size_t const elem_size = fixed_element_size(table_column->type().type_id());
+    DBCOMPILER_EXPECTS(
+      elem_size > 0 && elem_size <= 8,
+      "Table::column_layout: preloaded columns must be fixed-width and at most 8 bytes",
+      NotImplementedError);
+    staged[col] = true;
+  }
+
+  // Fill the descriptor per column: codec metadata + buffer bases (header stripped). Non-staged
+  // columns keep the `column_layout_not_preloaded` sentinel.
+  for (SizeType col = 0; col < num_cols; ++col) {
+    Column const* table_column    = column(col);
+    Compression const compression = table_column->data_compression();
+    std::size_t const elem_size   = fixed_element_size(table_column->type().type_id());
+    CompressionMetadata const meta =
+      codec_read_column_meta(compression, table_column->data(), elem_size, stream);
+    cols.comp_metadata[4 * col]  = meta;
+    cols.buffer_ptr[4 * col + 0] = codec_packed_base(compression, table_column->data());
+    cols.buffer_ptr[4 * col + 1] = table_column->varlen();
+    // A non-staged column may carry a position list.
+    // Staged columns are asserted dense above, so their position-list slot stays null.
+    std::shared_ptr<PositionList> const& pos_list = table_column->pos_list();
+    cols.buffer_ptr[4 * col + 2]                  = pos_list ? pos_list->data() : nullptr;
+    cols.buffer_ptr[4 * col + 3]                  = table_column->validity();
+    cols.shared_offset[4 * col]                   = column_layout_not_preloaded;
+  }
+
+  // Reserve a 16B-aligned shared tile slice for each staged column: one tile's packed bytes padded
+  // to cp.async.bulk's 16B granularity, plus 16B so word-sized loads stay inside the slice.
+  unsigned int running_offset = 0;
+  for (SizeType col = 0; col < num_cols; ++col) {
+    if (!staged[col]) { continue; }
+    std::size_t const packed_bits =
+      static_cast<std::size_t>(tile_rows) * cols.comp_metadata[4 * col].bit_width;
+    std::size_t const packed_bytes = divide_round_up(packed_bits, std::size_t{8});
+    std::size_t const reservation  = ((packed_bytes + 15) & ~std::size_t{15}) + 16;
+    cols.shared_offset[4 * col]    = running_offset;
+    running_offset += static_cast<unsigned int>(reservation);
+    result.tile_buffer_bytes += reservation;
+  }
+
+  return result;
 }
 
 std::unique_ptr<Table> Table::view() const

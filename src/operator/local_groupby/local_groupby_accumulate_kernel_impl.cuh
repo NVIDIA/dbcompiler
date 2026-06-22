@@ -12,16 +12,21 @@
 
 #pragma once
 
+#include "../tma_preload.cuh"
 #include "local_groupby_config.hpp"
 
+#include <dbcompiler/nvrtc/table.hpp>
 #include <dbcompiler/primitive/hash_map.hpp>
 #include <dbcompiler/types.hpp>
 
 #include <cub/block/block_reduce.cuh>
 #include <cuda/atomic>
+#include <cuda/barrier>
+#include <cuda/ptx>
 
 #include <cstddef>
 #include <cstdint>
+#include <utility>
 
 #ifndef DBCOMPILER_LOCAL_GROUPBY_WITH_FILTER
 #error "DBCOMPILER_LOCAL_GROUPBY_WITH_FILTER must be defined before including this file"
@@ -29,40 +34,67 @@
 
 namespace dbcompiler {
 
-extern "C" __device__ uint32_t row_hash(void const* const* columns, SizeType row_idx);
-extern "C" __device__ bool row_equal(void const* const* lhs_columns,
-                                     SizeType lhs_row_idx,
-                                     void const* const* rhs_columns,
-                                     SizeType rhs_row_idx);
+extern "C" __device__ uint32_t row_hash(ColumnLayout const* cols,
+                                        void const* shared_base,
+                                        SizeType local_idx,
+                                        SizeType global_idx);
+extern "C" __device__ bool row_equal(ColumnLayout const* lhs_cols,
+                                     void const* shared_base,
+                                     SizeType lhs_local_idx,
+                                     SizeType lhs_global_idx,
+                                     ColumnLayout const* rhs_cols,
+                                     SizeType rhs_global_idx);
 extern "C" __device__ void aggregate_update(void* state,
-                                            void const* const* columns,
-                                            SizeType row_idx);
+                                            ColumnLayout const* cols,
+                                            void const* shared_base,
+                                            SizeType local_idx,
+                                            SizeType global_idx);
 
 #if DBCOMPILER_LOCAL_GROUPBY_WITH_FILTER
-extern "C" __device__ bool filter_predicate(void const* const* columns, SizeType row_idx);
+extern "C" __device__ bool filter_predicate(ColumnLayout const* cols,
+                                            void const* shared_base,
+                                            SizeType local_idx,
+                                            SizeType global_idx);
 #endif
 
 /**
  * @brief Accumulates input rows into the local groupby hash table.
  *
- * @param[in]     input_columns    Input table columns.
- * @param[in]     num_rows         Number of input rows.
- * @param[in,out] slots            Device-wide open-addressed hash table. Each occupied slot has
- *                                 one corresponding aggregate state at the same index.
- * @param[in]     capacity         Number of slots in `slots` and aggregate-state locations.
- * @param[in,out] agg_states       Contiguous aggregate-state storage, one state per hash-table
- *                                 slot.
- * @param[in]     agg_state_size   Byte stride between aggregate states.
- * @param[in,out] cardinality      Number of distinct groups inserted by this kernel.
+ * @param[in]     cols            Input table columns.
+ * @param[in]     num_cols        Number of input columns.
+ * @param[in]     num_rows        Number of input rows.
+ * @param[in]     tile_rows       Rows per processing tile (positive multiple of 128).
+ * @param[in,out] slots           Device-wide open-addressed hash table. Each occupied slot has
+ *                                one corresponding aggregate state at the same index.
+ * @param[in]     capacity        Number of slots in `slots` and aggregate-state locations.
+ * @param[in,out] agg_states      Contiguous aggregate-state storage, one state per slot.
+ * @param[in]     agg_state_size  Byte stride between aggregate states.
+ * @param[in,out] cardinality     Number of distinct groups inserted by this kernel.
  */
-extern "C" __global__ void local_groupby_accumulate_kernel(void const* const* input_columns,
+extern "C" __global__ void local_groupby_accumulate_kernel(__grid_constant__ const ColumnLayout
+                                                             cols,
+                                                           SizeType num_cols,
                                                            SizeType num_rows,
+                                                           SizeType tile_rows,
                                                            hash_map::Slot* slots,
                                                            SizeType capacity,
                                                            void* agg_states,
                                                            SizeType agg_state_size,
                                                            SizeType* cardinality)
 {
+  // Dynamic shared memory holds the preloaded columns. The hash table and aggregate
+  // states live in global memory.
+  extern __shared__ __align__(16) std::byte tile_buffer[];
+
+#pragma nv_diag_suppress static_var_with_dynamic_init
+  __shared__ cuda::barrier<cuda::thread_scope_block> bar;  // per-tile bulk-copy completion barrier
+  if (threadIdx.x == 0) {
+    init(&bar, blockDim.x);
+    // Order the generic-proxy barrier init before the async-proxy cp.async.bulk that consumes it.
+    cuda::ptx::fence_proxy_async(cuda::ptx::space_shared);
+  }
+  __syncthreads();
+
   // Reduces each thread's newly inserted group count into one cardinality update per block.
   using BlockReduce = cub::BlockReduce<SizeType, local_groupby_internal::block_size>;
   __shared__ typename BlockReduce::TempStorage reduce_storage;
@@ -71,45 +103,64 @@ extern "C" __global__ void local_groupby_accumulate_kernel(void const* const* in
   SizeType thread_group_count = 0;
   auto* states                = static_cast<std::byte*>(agg_states);
 
-  for (SizeType row_idx = blockIdx.x * blockDim.x + threadIdx.x; row_idx < num_rows;
-       row_idx += gridDim.x * blockDim.x) {
+  SizeType const num_tiles = divide_round_up(num_rows, tile_rows);
+  for (SizeType tile_idx = blockIdx.x; tile_idx < num_tiles; tile_idx += gridDim.x) {
+    SizeType const tile_start_row = tile_idx * tile_rows;
+    SizeType const tile_num_rows  = min(tile_rows, num_rows - tile_start_row);
+
+    // Stage this tile's column slices into shared, then wait for the bulk copies to land.
+    cuda::barrier<cuda::thread_scope_block>::arrival_token token =
+      stage_tile(bar, tile_buffer, cols, num_cols, tile_start_row, tile_num_rows);
+    bar.wait(std::move(token));
+
+    for (SizeType local_row = threadIdx.x; local_row < tile_num_rows; local_row += blockDim.x) {
+      SizeType const global_row = tile_start_row + local_row;
 #if DBCOMPILER_LOCAL_GROUPBY_WITH_FILTER
-    if (!filter_predicate(input_columns, row_idx)) { continue; }
+      if (!filter_predicate(&cols, tile_buffer, local_row, global_row)) { continue; }
 #endif
 
-    uint32_t const hash   = row_hash(input_columns, row_idx);
-    uint16_t const hash16 = static_cast<uint16_t>(hash);
-    // Local groupby accumulates one input chunk at a time, so chunk_idx is unused and left zero.
-    hash_map::Slot new_slot{hash16, 0, row_idx};
-    SizeType slot_idx = static_cast<SizeType>(hash % capacity);
+      uint32_t const hash   = row_hash(&cols, tile_buffer, local_row, global_row);
+      uint16_t const hash16 = static_cast<uint16_t>(hash);
+      // Local groupby accumulates one input chunk at a time, so chunk_idx is unused and left zero.
+      hash_map::Slot new_slot{hash16, 0, global_row};
+      SizeType slot_idx = static_cast<SizeType>(hash % capacity);
 
-    // Probe the device-wide hash table. A thread either claims an empty slot for a new group,
-    // finds the existing slot for the same key, or advances to the next slot on collision.
-    while (true) {
-      cuda::atomic_ref<hash_map::Slot, cuda::thread_scope_device> atomic_slot(slots[slot_idx]);
-      hash_map::Slot expected = hash_map::empty_slot;
-      if (atomic_slot.compare_exchange_strong(expected, new_slot, cuda::memory_order_relaxed)) {
-        // CAS won: this row inserted a new key. The slot index also selects the group's aggregate
-        // state, so update that state before moving on.
-        ++thread_group_count;
-        aggregate_update(
-          states + static_cast<std::size_t>(slot_idx) * agg_state_size, input_columns, row_idx);
-        break;
+      // Probe the device-wide hash table. A thread either claims an empty slot for a new group,
+      // finds the existing slot for the same key, or advances to the next slot on collision.
+      while (true) {
+        cuda::atomic_ref<hash_map::Slot, cuda::thread_scope_device> atomic_slot(slots[slot_idx]);
+        hash_map::Slot expected = hash_map::empty_slot;
+        if (atomic_slot.compare_exchange_strong(expected, new_slot, cuda::memory_order_relaxed)) {
+          // CAS won: this row inserted a new key. The slot index also selects the group's aggregate
+          // state, so update that state before moving on.
+          ++thread_group_count;
+          aggregate_update(states + static_cast<std::size_t>(slot_idx) * agg_state_size,
+                           &cols,
+                           tile_buffer,
+                           local_row,
+                           global_row);
+          break;
+        }
+
+        // CAS lost because the slot was already occupied. compare_exchange_strong wrote the slot's
+        // observed value into `expected`. If it represents the same key, update the aggregate
+        // state owned by that slot; otherwise this is a collision and we keep probing.
+        if (expected.hash_value == hash16 &&
+            row_equal(&cols, tile_buffer, local_row, global_row, &cols, expected.row_idx)) {
+          aggregate_update(states + static_cast<std::size_t>(slot_idx) * agg_state_size,
+                           &cols,
+                           tile_buffer,
+                           local_row,
+                           global_row);
+          break;
+        }
+
+        // Different key in this slot: continue linear probing until we find the key or an empty
+        // slot.
+        slot_idx = (slot_idx + 1) % capacity;
       }
-
-      // CAS lost because the slot was already occupied. compare_exchange_strong wrote the slot's
-      // observed value into `expected`. If it represents the same key, update the aggregate
-      // state owned by that slot; otherwise this is a collision and we keep probing.
-      if (expected.hash_value == hash16 &&
-          row_equal(input_columns, row_idx, input_columns, expected.row_idx)) {
-        aggregate_update(
-          states + static_cast<std::size_t>(slot_idx) * agg_state_size, input_columns, row_idx);
-        break;
-      }
-
-      // Different key in this slot: continue linear probing until we find the key or an empty slot.
-      slot_idx = (slot_idx + 1) % capacity;
     }
+    __syncthreads();  // finish reading the tile buffer before the next tile reuses it
   }
 
   // Each block performs one global cardinality increment for the groups inserted by its threads.

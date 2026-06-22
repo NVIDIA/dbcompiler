@@ -231,12 +231,15 @@ std::string const local_groupby_hasher_src = R"q9(
 
 using namespace dbcompiler;
 
-extern "C" __device__ unsigned int row_hash(void const* const* columns, unsigned int row_idx) {
+extern "C" __device__ unsigned int row_hash(ColumnLayout const* cols,
+                                            void const* shared_base,
+                                            unsigned int local_idx,
+                                            unsigned int global_idx) {
   unsigned long long const name_word =
-    static_cast<unsigned long long const*>(column_data(columns, 6))[row_idx];
-  unsigned int hash = xxhash32_string(name_word, column_varlen(columns, 6), 0u);
+    static_cast<unsigned long long const*>(column_data(cols, 6))[global_idx];
+  unsigned int hash = xxhash32_string(name_word, column_varlen(cols, 6), 0u);
   int const order_year =
-    year_from_epoch_days(static_cast<int const*>(column_data(columns, 1))[row_idx]);
+    year_from_epoch_days(static_cast<int const*>(column_data(cols, 1))[global_idx]);
   return xxhash32(static_cast<unsigned int>(order_year), hash);
 }
 )q9";
@@ -248,17 +251,20 @@ std::string const local_groupby_comparator_src = R"q9(
 
 using namespace dbcompiler;
 
-extern "C" __device__ bool row_equal(void const* const* lhs_columns,
-                                     unsigned int lhs_row_idx,
-                                     void const* const* rhs_columns,
-                                     unsigned int rhs_row_idx) {
-  if (!string_column_equal(lhs_columns, 6, lhs_row_idx, rhs_columns, 6, rhs_row_idx)) {
+extern "C" __device__ bool row_equal(ColumnLayout const* lhs_cols,
+                                     void const* shared_base,
+                                     unsigned int lhs_local_idx,
+                                     unsigned int lhs_global_idx,
+                                     ColumnLayout const* rhs_cols,
+                                     unsigned int rhs_global_idx) {
+  if (!string_column_equal(
+        lhs_cols, 6, lhs_global_idx, rhs_cols, 6, rhs_global_idx)) {
     return false;
   }
-  int const lhs_year =
-    year_from_epoch_days(static_cast<int const*>(column_data(lhs_columns, 1))[lhs_row_idx]);
-  int const rhs_year =
-    year_from_epoch_days(static_cast<int const*>(column_data(rhs_columns, 1))[rhs_row_idx]);
+  auto const* lhs_dates = static_cast<int const*>(column_data(lhs_cols, 1));
+  auto const* rhs_dates = static_cast<int const*>(column_data(rhs_cols, 1));
+  int const lhs_year = year_from_epoch_days(lhs_dates[lhs_global_idx]);
+  int const rhs_year = year_from_epoch_days(rhs_dates[rhs_global_idx]);
   return lhs_year == rhs_year;
 }
 )q9";
@@ -276,23 +282,29 @@ std::string const local_update_src = R"q9(
 using namespace dbcompiler;
 
 extern "C" __device__ void aggregate_update(void* state,
-                                            void const* const* columns,
-                                            unsigned int row_idx) {
+                                            ColumnLayout const* cols,
+                                            void const* shared_base,
+                                            unsigned int local_idx,
+                                            unsigned int global_idx) {
   // Amount inputs (cols 2-5) are left late-materialized -- only the groupby key columns are
   // materialized -- so resolve each column's position list before indexing. They can carry
   // independent lists; column_pos_list returns nullptr for an already-dense column.
-  unsigned int const* pos2 = column_pos_list(columns, 2);
-  unsigned int const* pos3 = column_pos_list(columns, 3);
-  unsigned int const* pos4 = column_pos_list(columns, 4);
-  unsigned int const* pos5 = column_pos_list(columns, 5);
+  unsigned int const* pos2 = column_pos_list(cols, 2);
+  unsigned int const* pos3 = column_pos_list(cols, 3);
+  unsigned int const* pos4 = column_pos_list(cols, 4);
+  unsigned int const* pos5 = column_pos_list(cols, 5);
+  unsigned int const row2 = pos2 ? pos2[global_idx] : global_idx;
+  unsigned int const row3 = pos3 ? pos3[global_idx] : global_idx;
+  unsigned int const row4 = pos4 ? pos4[global_idx] : global_idx;
+  unsigned int const row5 = pos5 ? pos5[global_idx] : global_idx;
   long long const extendedprice =
-    static_cast<long long const*>(column_data(columns, 2))[pos2 ? pos2[row_idx] : row_idx];
+    static_cast<long long const*>(column_data(cols, 2))[row2];
   long long const discount =
-    static_cast<long long const*>(column_data(columns, 3))[pos3 ? pos3[row_idx] : row_idx];
+    static_cast<long long const*>(column_data(cols, 3))[row3];
   long long const quantity =
-    static_cast<long long const*>(column_data(columns, 4))[pos4 ? pos4[row_idx] : row_idx];
+    static_cast<long long const*>(column_data(cols, 4))[row4];
   long long const supplycost =
-    static_cast<long long const*>(column_data(columns, 5))[pos5 ? pos5[row_idx] : row_idx];
+    static_cast<long long const*>(column_data(cols, 5))[row5];
   // extendedprice * (1 - discount) - supplycost * quantity, in scale-4 fixed point: each operand is
   // a scale-2 raw integer, (100 - discount) represents (1 - discount) at scale 2, so both products
   // are scale 4.
@@ -310,17 +322,19 @@ std::string const local_extract_src = R"q9(
 
 using namespace dbcompiler;
 
-extern "C" __device__ void aggregate_extract(void const* const* input_columns,
-                                             unsigned int input_row_idx,
+extern "C" __device__ void aggregate_extract(ColumnLayout const* input_cols,
+                                             unsigned int input_global_idx,
                                              void const* state,
                                              void** output_columns,
                                              unsigned int output_row_idx,
                                              unsigned short chunk_idx) {
+  auto const* name_in =
+    static_cast<unsigned long long const*>(column_data(input_cols, 6));
+  auto const* dates_in = static_cast<int const*>(column_data(input_cols, 1));
   static_cast<unsigned long long*>(column_data(output_columns, 0))[output_row_idx] =
-    static_cast<unsigned long long const*>(column_data(input_columns, 6))[input_row_idx];
+    name_in[input_global_idx];
   static_cast<long long*>(column_data(output_columns, 1))[output_row_idx] =
-    static_cast<long long>(
-      year_from_epoch_days(static_cast<int const*>(column_data(input_columns, 1))[input_row_idx]));
+    static_cast<long long>(year_from_epoch_days(dates_in[input_global_idx]));
   static_cast<long long*>(column_data(output_columns, 2))[output_row_idx] =
     *static_cast<long long const*>(state);
 }
@@ -334,11 +348,15 @@ std::string const global_groupby_hasher_src = R"q9(
 
 using namespace dbcompiler;
 
-extern "C" __device__ unsigned int row_hash(void const* const* columns, unsigned int row_idx) {
+extern "C" __device__ unsigned int row_hash(ColumnLayout const* cols,
+                                            void const* shared_base,
+                                            unsigned int local_idx,
+                                            unsigned int global_idx) {
   unsigned long long const name_word =
-    static_cast<unsigned long long const*>(column_data(columns, 0))[row_idx];
-  unsigned int hash = xxhash32_string(name_word, column_varlen(columns, 0), 0u);
-  long long const order_year = static_cast<long long const*>(column_data(columns, 1))[row_idx];
+    static_cast<unsigned long long const*>(column_data(cols, 0))[global_idx];
+  unsigned int hash = xxhash32_string(name_word, column_varlen(cols, 0), 0u);
+  long long const order_year =
+    static_cast<long long const*>(column_data(cols, 1))[global_idx];
   return xxhash32(static_cast<unsigned int>(order_year), hash);
 }
 )q9";
@@ -349,16 +367,19 @@ std::string const global_groupby_comparator_src = R"q9(
 
 using namespace dbcompiler;
 
-extern "C" __device__ bool row_equal(void const* const* lhs_columns,
-                                     unsigned int lhs_row_idx,
-                                     void const* const* rhs_columns,
-                                     unsigned int rhs_row_idx) {
-  if (!string_column_equal(lhs_columns, 0, lhs_row_idx, rhs_columns, 0, rhs_row_idx)) {
+extern "C" __device__ bool row_equal(ColumnLayout const* lhs_cols,
+                                     void const* shared_base,
+                                     unsigned int lhs_local_idx,
+                                     unsigned int lhs_global_idx,
+                                     ColumnLayout const* rhs_cols,
+                                     unsigned int rhs_global_idx) {
+  if (!string_column_equal(
+        lhs_cols, 0, lhs_global_idx, rhs_cols, 0, rhs_global_idx)) {
     return false;
   }
-  long long const lhs_year = static_cast<long long const*>(column_data(lhs_columns, 1))[lhs_row_idx];
-  long long const rhs_year = static_cast<long long const*>(column_data(rhs_columns, 1))[rhs_row_idx];
-  return lhs_year == rhs_year;
+  auto const* lhs_years = static_cast<long long const*>(column_data(lhs_cols, 1));
+  auto const* rhs_years = static_cast<long long const*>(column_data(rhs_cols, 1));
+  return lhs_years[lhs_global_idx] == rhs_years[rhs_global_idx];
 }
 )q9";
 
@@ -368,9 +389,12 @@ std::string const global_update_src = R"q9(
 using namespace dbcompiler;
 
 extern "C" __device__ void aggregate_update(void* state,
-                                            void const* const* columns,
-                                            unsigned int row_idx) {
-  long long const partial = static_cast<long long const*>(column_data(columns, 2))[row_idx];
+                                            ColumnLayout const* cols,
+                                            void const* shared_base,
+                                            unsigned int local_idx,
+                                            unsigned int global_idx) {
+  long long const partial =
+    static_cast<long long const*>(column_data(cols, 2))[global_idx];
   atomicAdd(reinterpret_cast<unsigned long long*>(state), static_cast<unsigned long long>(partial));
 }
 )q9";
@@ -383,17 +407,17 @@ std::string const global_extract_src = R"q9(
 
 using namespace dbcompiler;
 
-extern "C" __device__ void aggregate_extract(void const* const* input_columns,
-                                             unsigned int input_row_idx,
+extern "C" __device__ void aggregate_extract(ColumnLayout const* input_cols,
+                                             unsigned int input_global_idx,
                                              void const* state,
                                              void** output_columns,
                                              unsigned int output_row_idx,
                                              unsigned short chunk_idx) {
   static_cast<unsigned long long*>(column_data(output_columns, 0))[output_row_idx] =
     static_cast<unsigned long long>(chunk_idx) |
-    (static_cast<unsigned long long>(input_row_idx) << 16);
+    (static_cast<unsigned long long>(input_global_idx) << 16);
   static_cast<long long*>(column_data(output_columns, 1))[output_row_idx] =
-    static_cast<long long const*>(column_data(input_columns, 1))[input_row_idx];
+    static_cast<long long const*>(column_data(input_cols, 1))[input_global_idx];
   static_cast<long long*>(column_data(output_columns, 2))[output_row_idx] =
     *static_cast<long long const*>(state);
 }

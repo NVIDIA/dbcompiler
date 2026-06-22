@@ -17,10 +17,9 @@
 #include <dbcompiler/table/column.hpp>
 #include <dbcompiler/utilities/helper.hpp>
 
-#include <cuda_runtime.h>
-
 #include <cstddef>
 #include <utility>
+#include <vector>
 
 namespace dbcompiler::groupby {
 

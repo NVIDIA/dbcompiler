@@ -40,7 +40,7 @@ namespace dbcompiler {
  * must be a positive multiple of 128 so that, for 4B/8B elements, every tile slice starts on the
  * 16B boundary cp.async.bulk requires.
  */
-constexpr SizeType default_preload_tile_rows = 1024;
+constexpr SizeType reduce_default_tile_rows = 1024;
 
 /**
  * @brief Compiled reduce aggregate fragments linked with the precompiled reduce kernels.
@@ -184,11 +184,11 @@ class ReduceOperator : public Operator {
    * @param[in] stream              CUDA stream used to initialize the global state
    * @param[in] mr                  Device memory resource used for the aggregate-state allocation
    * @param[in] preload_columns     Input-column indices to stage into shared memory via TMA.
-   * @param[in] preload_tile_rows   Number of rows in the preloaded shared memory tile. Must be a
-   *                                positive multiple of 128.
+   * @param[in] tile_rows           Number of rows in each processing tile. Must be a positive
+   *                                multiple of 128.
    * @param[in] block_size          Thread-block size (dense prefers 128, compressed 256). Must be a
    *                                power of two, a multiple of 32, and
-   *                                `<= preload_tile_rows`.
+   *                                `<= tile_rows`.
    */
   ReduceOperator(ReduceCodeContainer const* code,
                  SizeType agg_state_size,
@@ -196,7 +196,7 @@ class ReduceOperator : public Operator {
                  rmm::cuda_stream_view stream,
                  rmm::device_async_resource_ref mr,
                  std::vector<SizeType> preload_columns = {},
-                 SizeType preload_tile_rows            = default_preload_tile_rows,
+                 SizeType tile_rows                    = reduce_default_tile_rows,
                  SizeType block_size                   = 256);
 
   /**
@@ -251,7 +251,7 @@ class ReduceOperator : public Operator {
   std::vector<DataType> output_column_types_;
   rmm::device_buffer global_state_;        ///< agg_state_size_ bytes
   std::vector<SizeType> preload_columns_;  ///< Columns to TMA-stage; empty => plain accumulate.
-  SizeType preload_tile_rows_;             ///< Per-query shared-memory sub-tile size (rows).
+  SizeType tile_rows_;                     ///< Per-query processing tile size in rows.
   SizeType block_size_;                    ///< Per-query preload-kernel thread-block size.
   bool finalized_{false};                  ///< Set by finalize(); blocks further execute().
   std::unique_ptr<Table> result_;  ///< Populated by finalize(); moved out by release_result().

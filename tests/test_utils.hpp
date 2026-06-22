@@ -12,6 +12,8 @@
 
 #pragma once
 
+#include <dbcompiler/compression/compression.hpp>
+#include <dbcompiler/compression/for_bitpack.hpp>
 #include <dbcompiler/error.hpp>
 #include <dbcompiler/table/column.hpp>
 #include <dbcompiler/table/pos_list.hpp>
@@ -89,6 +91,35 @@ inline std::unique_ptr<Column> make_decimal64_column(std::vector<int64_t> const&
                                   static_cast<SizeType>(host_data.size()),
                                   std::move(buffer));
 }
+
+template <typename T>
+inline std::unique_ptr<Column> make_for_bitpack_column(std::vector<T> const& host_data,
+                                                       DataType data_type,
+                                                       rmm::cuda_stream_view stream,
+                                                       rmm::device_async_resource_ref mr)
+{
+  std::unique_ptr<rmm::device_buffer> d_values = copy_host_to_device(host_data, stream);
+  stream.synchronize();
+  std::unique_ptr<rmm::device_buffer> blob = encode_for_bitpack<T>(
+    static_cast<T const*>(d_values->data()), static_cast<SizeType>(host_data.size()), stream, mr);
+  return std::make_unique<Column>(data_type,
+                                  static_cast<SizeType>(host_data.size()),
+                                  Buffer{std::move(blob), Compression::FOR_BITPACK});
+}
+
+/// Builds an owning INT32 Column whose data buffer is FOR-bitpack encoded.
+inline std::unique_ptr<Column> make_for_bitpack_int32_column(std::vector<int32_t> const& host_data,
+                                                             rmm::cuda_stream_view stream,
+                                                             rmm::device_async_resource_ref mr)
+{ return make_for_bitpack_column(host_data, DataType{DataType::INT32}, stream, mr); }
+
+/// Builds an owning DECIMAL64 Column (i64 storage) whose data buffer is FOR-bitpack encoded.
+inline std::unique_ptr<Column> make_for_bitpack_decimal64_column(
+  std::vector<int64_t> const& host_data,
+  int32_t scale,
+  rmm::cuda_stream_view stream,
+  rmm::device_async_resource_ref mr)
+{ return make_for_bitpack_column(host_data, DataType{DataType::DECIMAL64, scale}, stream, mr); }
 
 /// Builds an owning nullable int32 Column with a materialized validity mask.
 inline std::unique_ptr<Column> make_int32_column_with_validity(

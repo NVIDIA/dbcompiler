@@ -12,6 +12,7 @@
 
 #pragma once
 
+#include <dbcompiler/nvrtc/table.hpp>
 #include <dbcompiler/types.hpp>
 
 #include <cuda/atomic>
@@ -25,14 +26,22 @@
 
 namespace dbcompiler {
 
-extern "C" __device__ uint32_t row_hash(void const* const* columns, SizeType row_idx);
-extern "C" __device__ bool row_equal(void const* const* lhs_columns,
-                                     SizeType lhs_row_idx,
-                                     void const* const* rhs_columns,
-                                     SizeType rhs_row_idx);
+extern "C" __device__ uint32_t row_hash(ColumnLayout const* cols,
+                                        void const* shared_base,
+                                        SizeType local_idx,
+                                        SizeType global_idx);
+extern "C" __device__ bool row_equal(ColumnLayout const* lhs_cols,
+                                     void const* shared_base,
+                                     SizeType lhs_local_idx,
+                                     SizeType lhs_global_idx,
+                                     ColumnLayout const* rhs_cols,
+                                     SizeType rhs_global_idx);
 
 #if DBCOMPILER_PREAGG_WITH_FILTER
-extern "C" __device__ bool filter_predicate(void const* const* columns, SizeType row_idx);
+extern "C" __device__ bool filter_predicate(ColumnLayout const* cols,
+                                            void const* shared_base,
+                                            SizeType local_idx,
+                                            SizeType global_idx);
 #endif
 
 namespace {
@@ -71,7 +80,7 @@ static_assert(alignof(SharedSlot) == 8, "SharedSlot must be 8-byte aligned");
  * @param[in]  shared_capacity        Number of slots in the shared-memory hash map.
  * @param[out] spilled_flag           Set to nonzero if any block exceeds `cardinality_threshold`.
  */
-extern "C" __global__ void preagg_mapping_kernel(void const* const* input_columns,
+extern "C" __global__ void preagg_mapping_kernel(__grid_constant__ const ColumnLayout cols,
                                                  SizeType num_rows,
                                                  uint8_t* mapping_index,
                                                  SizeType* block_cardinality,
@@ -100,13 +109,13 @@ extern "C" __global__ void preagg_mapping_kernel(void const* const* input_column
        row_idx += gridDim.x * blockDim.x) {
     if (spilled) { break; }
 #if DBCOMPILER_PREAGG_WITH_FILTER
-    if (!filter_predicate(input_columns, row_idx)) {
+    if (!filter_predicate(&cols, nullptr, row_idx, row_idx)) {
       mapping_index[row_idx] = invalid_mapping_index;
       continue;
     }
 #endif
 
-    uint32_t const hash   = row_hash(input_columns, row_idx);
+    uint32_t const hash   = row_hash(&cols, nullptr, row_idx, row_idx);
     uint16_t const hash16 = static_cast<uint16_t>(hash);
     SizeType slot_idx     = static_cast<SizeType>(hash % shared_capacity);
 
@@ -150,7 +159,7 @@ extern "C" __global__ void preagg_mapping_kernel(void const* const* input_column
       // observed value into `expected`. If it represents the same key, reuse the block-local
       // group assigned by the winner; otherwise this is a collision and we keep probing.
       if (expected.hash_value == hash16 &&
-          row_equal(input_columns, row_idx, input_columns, expected.row_idx)) {
+          row_equal(&cols, nullptr, row_idx, row_idx, &cols, expected.row_idx)) {
         cuda::atomic_ref<uint16_t, cuda::thread_scope_block> group_ref(slots[slot_idx].group_idx);
         uint16_t group_idx = group_ref.load(cuda::memory_order_acquire);
         // Wait on this slot until the CAS winner has allocated and published group_idx.

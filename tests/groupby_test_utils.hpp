@@ -45,10 +45,12 @@ inline std::string const int32_hasher_source = R"(
 
 using namespace dbcompiler;
 
-extern "C" __device__ unsigned int row_hash(void const* const* columns,
-                                            unsigned int row_idx) {
-  auto const* keys = static_cast<int const*>(column_data(columns, 0));
-  return xxhash32(static_cast<unsigned int>(keys[row_idx]), 0u);
+extern "C" __device__ unsigned int row_hash(ColumnLayout const* cols,
+                                            void const* shared_base,
+                                            unsigned int local_idx,
+                                            unsigned int global_idx) {
+  auto const* keys = static_cast<int const*>(column_data(cols->buffer_ptr, 0));
+  return xxhash32(static_cast<unsigned int>(keys[global_idx]), 0u);
 }
 )";
 
@@ -57,13 +59,15 @@ inline std::string const int32_comparator_source = R"(
 
 using namespace dbcompiler;
 
-extern "C" __device__ bool row_equal(void const* const* lhs_columns,
-                                     unsigned int lhs_row_idx,
-                                     void const* const* rhs_columns,
-                                     unsigned int rhs_row_idx) {
-  auto const* lhs_keys = static_cast<int const*>(column_data(lhs_columns, 0));
-  auto const* rhs_keys = static_cast<int const*>(column_data(rhs_columns, 0));
-  return lhs_keys[lhs_row_idx] == rhs_keys[rhs_row_idx];
+extern "C" __device__ bool row_equal(ColumnLayout const* lhs_cols,
+                                     void const* shared_base,
+                                     unsigned int lhs_local_idx,
+                                     unsigned int lhs_global_idx,
+                                     ColumnLayout const* rhs_cols,
+                                     unsigned int rhs_global_idx) {
+  auto const* lhs_keys = static_cast<int const*>(column_data(lhs_cols->buffer_ptr, 0));
+  auto const* rhs_keys = static_cast<int const*>(column_data(rhs_cols->buffer_ptr, 0));
+  return lhs_keys[lhs_global_idx] == rhs_keys[rhs_global_idx];
 }
 )";
 
@@ -90,39 +94,43 @@ extern "C" __device__ void aggregate_init(void* state) {
 
 inline std::string const raw_update_source = agg_preamble_source + R"(
 extern "C" __device__ void aggregate_update(void* state,
-                                            void const* const* columns,
-                                            unsigned int row_idx) {
+                                            ColumnLayout const* cols,
+                                            void const* shared_base,
+                                            unsigned int local_idx,
+                                            unsigned int global_idx) {
   auto* agg = static_cast<AggState*>(state);
-  auto const* values = static_cast<long long const*>(column_data(columns, 1));
+  auto const* values = static_cast<long long const*>(column_data(cols->buffer_ptr, 1));
   atomicAdd(reinterpret_cast<unsigned long long*>(&agg->sum),
-            static_cast<unsigned long long>(values[row_idx]));
+            static_cast<unsigned long long>(values[global_idx]));
   atomicAdd(reinterpret_cast<unsigned long long*>(&agg->count), 1ULL);
 }
 )";
 
 inline std::string const partial_update_source = agg_preamble_source + R"(
 extern "C" __device__ void aggregate_update(void* state,
-                                            void const* const* columns,
-                                            unsigned int row_idx) {
+                                            ColumnLayout const* cols,
+                                            void const* shared_base,
+                                            unsigned int local_idx,
+                                            unsigned int global_idx) {
   auto* agg = static_cast<AggState*>(state);
-  auto const* sums = static_cast<long long const*>(column_data(columns, 1));
-  auto const* counts = static_cast<long long const*>(column_data(columns, 2));
+  auto const* sums = static_cast<long long const*>(column_data(cols->buffer_ptr, 1));
+  auto const* counts = static_cast<long long const*>(column_data(cols->buffer_ptr, 2));
   atomicAdd(reinterpret_cast<unsigned long long*>(&agg->sum),
-            static_cast<unsigned long long>(sums[row_idx]));
+            static_cast<unsigned long long>(sums[global_idx]));
   atomicAdd(reinterpret_cast<unsigned long long*>(&agg->count),
-            static_cast<unsigned long long>(counts[row_idx]));
+            static_cast<unsigned long long>(counts[global_idx]));
 }
 )";
 
 inline std::string const extract_source = agg_preamble_source + R"(
-extern "C" __device__ void aggregate_extract(void const* const* input_columns,
-                                             unsigned int input_row_idx,
+extern "C" __device__ void aggregate_extract(ColumnLayout const* input_cols,
+                                             unsigned int input_global_idx,
                                              void const* state,
                                              void** output_columns,
                                              unsigned int output_row_idx,
                                              unsigned short chunk_idx) {
   static_cast<int*>(column_data(output_columns, 0))[output_row_idx] =
-    static_cast<int const*>(column_data(input_columns, 0))[input_row_idx];
+    static_cast<int const*>(column_data(input_cols->buffer_ptr, 0))[input_global_idx];
   auto const* agg = static_cast<AggState const*>(state);
   static_cast<long long*>(column_data(output_columns, 1))[output_row_idx] = agg->sum;
   static_cast<long long*>(column_data(output_columns, 2))[output_row_idx] = agg->count;
@@ -134,10 +142,12 @@ inline std::string const even_key_filter_source = R"(
 
 using namespace dbcompiler;
 
-extern "C" __device__ bool filter_predicate(void const* const* columns,
-                                            unsigned int row_idx) {
-  auto const* keys = static_cast<int const*>(column_data(columns, 0));
-  return (keys[row_idx] % 2) == 0;
+extern "C" __device__ bool filter_predicate(ColumnLayout const* cols,
+                                            void const* shared_base,
+                                            unsigned int local_idx,
+                                            unsigned int global_idx) {
+  auto const* keys = static_cast<int const*>(column_data(cols->buffer_ptr, 0));
+  return (keys[global_idx] % 2) == 0;
 }
 )";
 
@@ -149,12 +159,16 @@ inline std::string string_key_hasher_source(SizeType source_col_idx)
 
 using namespace dbcompiler;
 
-extern "C" __device__ unsigned int row_hash(void const* const* columns,
-                                            unsigned int row_idx) {
+extern "C" __device__ unsigned int row_hash(ColumnLayout const* cols,
+                                            void const* shared_base,
+                                            unsigned int local_idx,
+                                            unsigned int global_idx) {
   constexpr unsigned int source_col_idx = )" +
          std::to_string(source_col_idx) + R"(;
-  auto const* views = static_cast<unsigned long long const*>(column_data(columns, source_col_idx));
-  return fnv1a_string(views[row_idx], column_varlen(columns, source_col_idx), 2166136261u);
+  auto const* views =
+    static_cast<unsigned long long const*>(column_data(cols->buffer_ptr, source_col_idx));
+  return fnv1a_string(
+    views[global_idx], column_varlen(cols->buffer_ptr, source_col_idx), 2166136261u);
 }
 )";
 }
@@ -163,29 +177,38 @@ inline std::string string_key_comparator_source(SizeType source_col_idx)
 {
   return R"(
 #include <dbcompiler/nvrtc/row_comparator.cuh>
+#include <dbcompiler/nvrtc/table.cuh>
 
 using namespace dbcompiler;
 
-extern "C" __device__ bool row_equal(void const* const* lhs_columns,
-                                     unsigned int lhs_row_idx,
-                                     void const* const* rhs_columns,
-                                     unsigned int rhs_row_idx) {
+extern "C" __device__ bool row_equal(ColumnLayout const* lhs_cols,
+                                     void const* shared_base,
+                                     unsigned int lhs_local_idx,
+                                     unsigned int lhs_global_idx,
+                                     ColumnLayout const* rhs_cols,
+                                     unsigned int rhs_global_idx) {
   constexpr unsigned int source_col_idx = )" +
          std::to_string(source_col_idx) + R"(;
-  return string_column_equal(
-    lhs_columns, source_col_idx, lhs_row_idx, rhs_columns, source_col_idx, rhs_row_idx);
+  return string_column_equal(lhs_cols->buffer_ptr,
+                             source_col_idx,
+                             lhs_global_idx,
+                             rhs_cols->buffer_ptr,
+                             source_col_idx,
+                             rhs_global_idx);
 }
 )";
 }
 
 inline std::string const mapped_string_raw_update_source = agg_preamble_source + R"(
 extern "C" __device__ void aggregate_update(void* state,
-                                            void const* const* columns,
-                                            unsigned int row_idx) {
+                                            ColumnLayout const* cols,
+                                            void const* shared_base,
+                                            unsigned int local_idx,
+                                            unsigned int global_idx) {
   auto* agg = static_cast<AggState*>(state);
-  auto const* values = static_cast<long long const*>(column_data(columns, 2));
+  auto const* values = static_cast<long long const*>(column_data(cols->buffer_ptr, 2));
   atomicAdd(reinterpret_cast<unsigned long long*>(&agg->sum),
-            static_cast<unsigned long long>(values[row_idx]));
+            static_cast<unsigned long long>(values[global_idx]));
   atomicAdd(reinterpret_cast<unsigned long long*>(&agg->count), 1ULL);
 }
 )";
@@ -193,8 +216,8 @@ extern "C" __device__ void aggregate_update(void* state,
 inline std::string mapped_string_local_extract_source(SizeType source_col_idx)
 {
   return agg_preamble_source + R"(
-extern "C" __device__ void aggregate_extract(void const* const* input_columns,
-                                             unsigned int input_row_idx,
+extern "C" __device__ void aggregate_extract(ColumnLayout const* input_cols,
+                                             unsigned int input_global_idx,
                                              void const* state,
                                              void** output_columns,
                                              unsigned int output_row_idx,
@@ -202,9 +225,9 @@ extern "C" __device__ void aggregate_extract(void const* const* input_columns,
   constexpr unsigned int source_col_idx = )" +
          std::to_string(source_col_idx) + R"(;
   auto const* input_views =
-    static_cast<unsigned long long const*>(column_data(input_columns, source_col_idx));
+    static_cast<unsigned long long const*>(column_data(input_cols->buffer_ptr, source_col_idx));
   static_cast<unsigned long long*>(column_data(output_columns, 0))[output_row_idx] =
-    input_views[input_row_idx];
+    input_views[input_global_idx];
   auto const* agg = static_cast<AggState const*>(state);
   static_cast<long long*>(column_data(output_columns, 1))[output_row_idx] = agg->sum;
   static_cast<long long*>(column_data(output_columns, 2))[output_row_idx] = agg->count;
@@ -213,15 +236,15 @@ extern "C" __device__ void aggregate_extract(void const* const* input_columns,
 }
 
 inline std::string const string_global_extract_source = agg_preamble_source + R"(
-extern "C" __device__ void aggregate_extract(void const* const* input_columns,
-                                             unsigned int input_row_idx,
+extern "C" __device__ void aggregate_extract(ColumnLayout const* input_cols,
+                                             unsigned int input_global_idx,
                                              void const* state,
                                              void** output_columns,
                                              unsigned int output_row_idx,
                                              unsigned short chunk_idx) {
   static_cast<unsigned long long*>(column_data(output_columns, 0))[output_row_idx] =
     static_cast<unsigned long long>(chunk_idx) |
-    (static_cast<unsigned long long>(input_row_idx) << 16);
+    (static_cast<unsigned long long>(input_global_idx) << 16);
   auto const* agg = static_cast<AggState const*>(state);
   static_cast<long long*>(column_data(output_columns, 1))[output_row_idx] = agg->sum;
   static_cast<long long*>(column_data(output_columns, 2))[output_row_idx] = agg->count;

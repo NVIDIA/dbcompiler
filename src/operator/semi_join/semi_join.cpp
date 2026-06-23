@@ -256,7 +256,7 @@ uint8_t const* SemiJoinBuildLeftProbeOperator::chunk_mask(SizeType chunk_idx) co
 }
 
 SemiJoinBuildLeftEmitOperator::SemiJoinBuildLeftEmitOperator(
-  JoinBuildMultiChunkOperator const* build, SemiJoinBuildLeftProbeOperator const* probe)
+  JoinBuildMultiChunkOperator const* build, MatchMaskSource const* probe)
   : build_{build}, probe_{probe}
 {
   DBCOMPILER_EXPECTS(build_ != nullptr, "SemiJoinBuildLeftEmitOperator: build must not be null");

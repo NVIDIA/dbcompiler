@@ -12,6 +12,7 @@
 
 #include <dbcompiler/compression/dictionary.hpp>
 #include <dbcompiler/compression/for_bitpack.hpp>
+#include <dbcompiler/compression/rle.hpp>
 #include <dbcompiler/error.hpp>
 #include <dbcompiler/table/column.hpp>
 #include <dbcompiler/table/cudf_conversion.hpp>
@@ -217,10 +218,10 @@ std::unique_ptr<Table> bump_nullability_to_match_catalog(
 
 // Compresses/encodes, on the device, each column whose schema requests it. FOR_BITPACK replaces the
 // dense data buffer with a whole-column FOR + bit-packing blob (non-nullable INT32/DATE/INT64/
-// DECIMAL64 only). DICT dictionary-encodes the column in place (dictionary data plus a position
-// list of codes). DICT_FOR_BITPACK (dict then bit-pack the codes) is not yet implemented. Encoding
-// consumes the column's existing device pointers directly (no D2H/H2D); unsupported cases fail
-// loudly.
+// DECIMAL64 only). RLE replaces it with a whole-column run-length-encoding blob (non-nullable INT64
+// only). DICT dictionary-encodes the column in place (dictionary data plus a position list of
+// codes). DICT_FOR_BITPACK (dict then bit-pack the codes) is not yet implemented. Encoding consumes
+// the column's existing device pointers directly (no D2H/H2D); unsupported cases fail loudly.
 std::unique_ptr<Table> compress_partition(std::unique_ptr<Table> partition,
                                           std::vector<CatalogColumnSchema> const& schema,
                                           rmm::cuda_stream_view stream,
@@ -269,6 +270,24 @@ std::unique_ptr<Table> compress_partition(std::unique_ptr<Table> partition,
       }
       columns[col_idx] = std::make_unique<Column>(
         column->type(), num_rows, Buffer{std::move(blob), Compression::FOR_BITPACK});
+      continue;
+    }
+
+    if (compression_format == Compression::RLE) {
+      // RLE: whole-column run-length encoding of the dense data buffer (non-nullable INT64 only).
+      Column const* column = columns[col_idx].get();
+      DBCOMPILER_EXPECTS(
+        !column->type().nullable() && !column->has_validity_mask() && column->pos_list() == nullptr,
+        "load_parquet_to_catalog: RLE columns must be non-nullable, mask-free, and without a "
+        "position list",
+        NotImplementedError);
+      DBCOMPILER_EXPECTS(column->type().type_id() == DataType::INT64,
+                         "load_parquet_to_catalog: RLE supports only INT64 columns",
+                         NotImplementedError);
+      auto blob =
+        encode_rle<int64_t>(static_cast<int64_t const*>(column->data()), num_rows, stream, mr);
+      columns[col_idx] = std::make_unique<Column>(
+        column->type(), num_rows, Buffer{std::move(blob), Compression::RLE});
       continue;
     }
 

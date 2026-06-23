@@ -53,6 +53,11 @@ CompressionMetadata codec_read_column_meta(Compression compression,
   // FOR-bitpack is whole-column: one (min, bit_width) describes the column. An uncompressed column
   // reports bit_width = 8 * elem_size so the kernel sizes its staging from the same field.
   if (compression == Compression::NONE) { return {0, static_cast<unsigned int>(8 * elem_size)}; }
+  // RLE is run-oriented, so it has no (min, bit_width) the preload/ColumnLayout path can use. Fail
+  // loudly rather than misread the RLE header as a FOR-bitpack header.
+  DBCOMPILER_EXPECTS(compression != Compression::RLE,
+                     "codec_read_column_meta: RLE columns are not preload/ColumnLayout addressable",
+                     NotImplementedError);
   return read_for_bitpack_header(column_ptr, stream);
 }
 
@@ -61,6 +66,10 @@ void const* codec_packed_base(Compression compression, void const* column_ptr)
   // FOR-bitpack stores a 16B self-describing header before the packed words; an uncompressed
   // column's data starts at the column pointer.
   if (compression == Compression::NONE) { return column_ptr; }
+  // RLE has no fixed-width packed region to point at (see codec_read_column_meta).
+  DBCOMPILER_EXPECTS(compression != Compression::RLE,
+                     "codec_packed_base: RLE columns are not preload/ColumnLayout addressable",
+                     NotImplementedError);
   return static_cast<std::byte const*>(column_ptr) + for_bitpack_packed_byte_offset;
 }
 

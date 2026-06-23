@@ -63,6 +63,18 @@ void check_buffer_invariants(DataType type,
     return;
   }
 
+  if (data.compression() == Compression::RLE) {
+    // The blob is self-describing (header + run values/lengths + per-warp anchors), so it is
+    // unrelated to the dense layout; skip the dense size check and guard the supported scope. The
+    // data buffer must be non-nullable with no validity mask and no position list.
+    DBCOMPILER_EXPECTS(!type.nullable(), "RLE columns must be non-nullable", NotImplementedError);
+    DBCOMPILER_EXPECTS(
+      validity.empty(), "RLE columns don't carry a validity mask", NotImplementedError);
+    DBCOMPILER_EXPECTS(
+      !has_pos_list, "RLE columns don't carry a position list", NotImplementedError);
+    return;
+  }
+
   // pos_list, when present, indexes the physical data buffer once per logical row.
   if (has_pos_list) {
     DBCOMPILER_EXPECTS(pos_list->size() == static_cast<std::size_t>(num_rows),

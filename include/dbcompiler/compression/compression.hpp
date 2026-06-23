@@ -18,9 +18,11 @@ namespace dbcompiler {
  * @brief Compression scheme of a `Buffer`, or the encoding intent of a catalog column.
  *
  * `NONE` is plain, uncompressed device data. `FOR_BITPACK` is a self-describing frame-of-reference
- * bit-packing blob (see `compression/for_bitpack.hpp`). Compression is a property of the buffer,
- * not the column; only the `data` buffer is compressible for now, so a `Buffer` only ever carries
- * `NONE` or `FOR_BITPACK`.
+ * bit-packing blob (see `compression/for_bitpack.hpp`). `RLE` is a self-describing run-length
+ * encoding blob (see `compression/rle.hpp`): a header followed by the per-run values, per-run
+ * lengths, and per-warp start-row anchors. Compression is a property of the buffer, not the column;
+ * only the `data` buffer is compressible for now, so a `Buffer` only ever carries `NONE`,
+ * `FOR_BITPACK`, or `RLE`.
  *
  * `DICT` and `DICT_FOR_BITPACK` are schema-level encoding intents only (see
  * `CatalogColumnSchema::compression_format`), applied by the parquet loader while ingesting: `DICT`
@@ -30,6 +32,7 @@ namespace dbcompiler {
 enum class Compression {
   NONE,
   FOR_BITPACK,
+  RLE,
   DICT,
   DICT_FOR_BITPACK,
 };

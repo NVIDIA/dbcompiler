@@ -125,6 +125,28 @@ class SemiJoinBuildLeftProbeCodeContainer {
 };
 
 /**
+ * @brief Read interface for a per-build-chunk semi-join match mask.
+ *
+ * A build-left probe sink marks which build (left) rows were matched into a byte mask and exposes
+ * it one slice per build chunk. `SemiJoinBuildLeftEmitOperator` reads the mask through this
+ * interface instead of a concrete probe type, so any probe that produces the same build-row match
+ * mask -- the row-oriented `SemiJoinBuildLeftProbeOperator` or the run-oriented
+ * `RleSemiJoinBuildLeftProbeOperator` -- can feed the same emit source.
+ */
+class MatchMaskSource {
+ public:
+  virtual ~MatchMaskSource() = default;
+
+  /**
+   * @brief Device pointer to build chunk `chunk_idx`'s slice of the match mask.
+   *
+   * Returns nullptr if no chunk was ever probed (the mask was never allocated), which the emit
+   * source treats as "no matches".
+   */
+  [[nodiscard]] virtual uint8_t const* chunk_mask(SizeType chunk_idx) const = 0;
+};
+
+/**
  * @brief A sink operator for build-left left semi join probing.
  *
  * Before the first execute(), the referenced `JoinBuildMultiChunkOperator` must be finalized so
@@ -134,7 +156,7 @@ class SemiJoinBuildLeftProbeCodeContainer {
  * contiguous `byte_mask` sized `total_build_rows()`. The matched rows are emitted later by
  * `SemiJoinBuildLeftEmitOperator`, which reads this mask.
  */
-class SemiJoinBuildLeftProbeOperator : public Operator {
+class SemiJoinBuildLeftProbeOperator : public Operator, public MatchMaskSource {
  public:
   /**
    * @brief Constructs the build-left semi-join probe sink.
@@ -159,7 +181,7 @@ class SemiJoinBuildLeftProbeOperator : public Operator {
    * Returns nullptr if no chunk was ever probed (the mask was never allocated), which the emit
    * source treats as "no matches".
    */
-  [[nodiscard]] uint8_t const* chunk_mask(SizeType chunk_idx) const;
+  [[nodiscard]] uint8_t const* chunk_mask(SizeType chunk_idx) const override;
 
  private:
   // Lazily allocates and zeros the match mask.
@@ -184,8 +206,8 @@ class SemiJoinBuildLeftProbeOperator : public Operator {
  * over a non-owning view of the build chunk (projected to the build operator's output columns).
  * Returns `has_more_output` until the build chunks are exhausted, then `finished` with a null
  * output. It depends on both phases during emit -- the build columns and per-chunk row counts from
- * the `JoinBuildMultiChunkOperator`, and the match mask from the `SemiJoinBuildLeftProbeOperator`
- * -- both of which must outlive output consumption.
+ * the `JoinBuildMultiChunkOperator`, and the match mask from a `MatchMaskSource` (the build-left
+ * probe sink) -- both of which must outlive output consumption.
  */
 class SemiJoinBuildLeftEmitOperator : public Operator {
  public:
@@ -194,10 +216,11 @@ class SemiJoinBuildLeftEmitOperator : public Operator {
    *
    * @param[in] build Finalized multi-chunk build operator over the left table; owns the build
    *                  columns the output references, so it must outlive output consumption.
-   * @param[in] probe The probe sink whose match mask is read; must outlive this object.
+   * @param[in] probe The match-mask source (a build-left probe sink) whose mask is read; must
+   *                  outlive this object.
    */
   SemiJoinBuildLeftEmitOperator(JoinBuildMultiChunkOperator const* build,
-                                SemiJoinBuildLeftProbeOperator const* probe);
+                                MatchMaskSource const* probe);
 
   /**
    * @brief Emits the next build chunk's matched rows. `input` must be null (source operator).
@@ -211,7 +234,7 @@ class SemiJoinBuildLeftEmitOperator : public Operator {
 
  private:
   JoinBuildMultiChunkOperator const* build_;
-  SemiJoinBuildLeftProbeOperator const* probe_;
+  MatchMaskSource const* probe_;
 
   std::atomic<SizeType> next_chunk_{0};
 };

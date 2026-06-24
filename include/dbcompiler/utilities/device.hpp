@@ -36,20 +36,43 @@ namespace dbcompiler {
 [[nodiscard]] int max_shared_memory_per_block_optin();
 
 /**
- * @brief Computes the maximum dynamic shared-memory budget without hurting occupancy.
+ * @brief Computes the maximum dynamic shared-memory budget for an absolute occupancy floor.
  *
- * Uses CUDA occupancy to determine how many blocks of `block_size` threads can run on one SM when
- * no dynamic shared memory is requested, then divides the per-SM shared-memory capacity across
- * those resident blocks. The returned value subtracts the kernel's statically allocated shared
- * memory, which is also written to `static_shared`. This is the maximum dynamic shared-memory we
- * can allocate without hurting occupancy.
+ * `occupancy_floor` is the absolute SM occupancy `ceil(occupancy_floor * max_warps_per_sm /
+ * warps_per_block)` resident blocks, clamped to the most blocks the kernel can keep resident with
+ * zero dynamic shared memory (its register / thread / static-shared ceiling).
+ * The returned value subtracts the kernel's statically allocated shared memory, which is also
+ * written to `static_shared`.
  *
- * @param[in]  function      CUDA driver function handle for the kernel.
- * @param[in]  block_size    Number of threads per block used for the occupancy calculation.
- * @param[out] static_shared Kernel static shared-memory usage, in bytes.
+ * @param[in]  function        CUDA driver function handle for the kernel.
+ * @param[in]  block_size      Number of threads per block used for the occupancy calculation.
+ * @param[out] static_shared   Kernel static shared-memory usage, in bytes.
+ * @param[in]  occupancy_floor Absolute SM occupancy in (0, 1] to keep reachable.
  *
  * @return Dynamic shared memory available per block, in bytes.
  */
-[[nodiscard]] int dynamic_shared_budget(CUfunction function, int block_size, int& static_shared);
+[[nodiscard]] int dynamic_shared_budget(CUfunction function,
+                                        int block_size,
+                                        int& static_shared,
+                                        double occupancy_floor);
+
+/**
+ * @brief Opts a kernel into the maximum dynamic shared memory it can use.
+ *
+ * Sets `CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES` to the per-block opt-in limit
+ * (`max_shared_memory_per_block_optin()`) minus the kernel's static shared usage, since the opt-in
+ * limit caps the *total* per-block shared memory. Afterwards the kernel may be launched with any
+ * dynamic shared-memory size up to that ceiling without re-setting the attribute -- so a kernel
+ * handle shared across concurrently executing operators needs no per-launch attribute write (which
+ * would be a data race). The attribute is only an opt-in permission ceiling. The actual L1/shared
+ * carveout still follows each launch's real shared request, so this does not by itself change
+ * occupancy or cache behavior.
+ *
+ * @param[in] function CUDA driver function handle for the kernel.
+ *
+ * @return The dynamic shared-memory ceiling set, in bytes (0 if the kernel's static shared already
+ *         meets or exceeds the opt-in limit, in which case nothing is set).
+ */
+int set_max_dynamic_shared_memory(CUfunction function);
 
 }  // namespace dbcompiler

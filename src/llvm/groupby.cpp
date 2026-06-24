@@ -632,17 +632,19 @@ void fill_key_metadata(std::vector<KeyColumn> const& key_columns,
 std::unique_ptr<llvm::Module> emit_local_groupby_module(
   std::vector<std::shared_ptr<Expression const>> const& keys,
   std::vector<AggregationNode::Aggregate> const& aggregates,
-  std::vector<SizeType> const& preload_columns,
+  std::vector<SizeType> const& mapping_preload_columns,
+  std::vector<SizeType> const& aggregate_preload_columns,
   std::vector<SizeType> const& bitpacked_columns,
   llvm::LLVMContext& context)
 {
   std::vector<KeyColumn> const key_columns = key_columns_from_expressions(keys);
   AggregateLayout const layout             = build_aggregate_layout(aggregates);
   auto module                              = create_nvvm_module("groupby_local_module", context);
-  emit_groupby_row_hash(*module, key_columns, preload_columns, bitpacked_columns);
-  emit_groupby_row_equal(*module, key_columns, preload_columns, bitpacked_columns);
+  emit_groupby_row_hash(*module, key_columns, mapping_preload_columns, bitpacked_columns);
+  emit_groupby_row_equal(*module, key_columns, mapping_preload_columns, bitpacked_columns);
   emit_groupby_aggregate_init(*module, layout);
-  emit_groupby_aggregate_update_local(*module, layout, preload_columns, bitpacked_columns);
+  emit_groupby_aggregate_update_local(
+    *module, layout, aggregate_preload_columns, bitpacked_columns);
   emit_groupby_local_extract(*module, key_columns, layout, bitpacked_columns);
   return module;
 }
@@ -652,12 +654,17 @@ std::unique_ptr<llvm::Module> emit_local_groupby_module(
 LocalGroupbyBitcode emit_local_groupby(Expression const* predicate,
                                        std::vector<std::shared_ptr<Expression const>> const& keys,
                                        std::vector<AggregationNode::Aggregate> const& aggregates,
-                                       std::vector<SizeType> const& preload_columns,
+                                       std::vector<SizeType> const& mapping_preload_columns,
+                                       std::vector<SizeType> const& aggregate_preload_columns,
                                        std::vector<SizeType> const& bitpacked_columns)
 {
   llvm::LLVMContext context;
-  auto const module =
-    emit_local_groupby_module(keys, aggregates, preload_columns, bitpacked_columns, context);
+  auto const module                        = emit_local_groupby_module(keys,
+                                                                       aggregates,
+                                                                       mapping_preload_columns,
+                                                                       aggregate_preload_columns,
+                                                                       bitpacked_columns,
+                                                                       context);
   std::vector<KeyColumn> const key_columns = key_columns_from_expressions(keys);
   AggregateLayout const layout             = build_aggregate_layout(aggregates);
 
@@ -665,9 +672,10 @@ LocalGroupbyBitcode emit_local_groupby(Expression const* predicate,
   result.groupby_source = NvvmSource{serialize_to_bitcode(*module), "groupby_local.bc"};
   result.has_filter     = predicate != nullptr;
   if (result.has_filter) {
-    result.filter_source =
-      NvvmSource{emit_dual_index_filter_bitcode(*predicate, preload_columns, bitpacked_columns),
-                 "filter_predicate.bc"};
+    // The filter runs in the mapping phase, so it stages the mapping preload set.
+    result.filter_source = NvvmSource{
+      emit_dual_index_filter_bitcode(*predicate, mapping_preload_columns, bitpacked_columns),
+      "filter_predicate.bc"};
   }
   result.state_size           = layout.state_size_bytes;
   result.partial_column_types = partial_column_types(layout);

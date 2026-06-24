@@ -62,12 +62,21 @@ struct GlobalGroupbyBitcode {
 /**
  * @brief Assembles the local groupby bitcode and metadata from a (possibly null) predicate,
  * the grouping keys, and the aggregates. A non-null predicate is lowered to a fused filter.
+ *
+ * Preload staging is configured per phase. `mapping_preload_columns` is baked into the
+ * mapping-phase fragments (`row_hash`, `row_equal`, and the filter), so it should name the key and
+ * filter columns the caller stages for the preaggregation mapping kernel.
+ * `aggregate_preload_columns` is baked into `aggregate_update`, so it should name the measure
+ * columns staged for the aggregate kernel. The non-preaggregation accumulate kernel runs both
+ * fragments in one pass, so it stages the union of the two sets. The operator must be
+ * constructed with the same two sets.
  */
 [[nodiscard]] LocalGroupbyBitcode emit_local_groupby(
   Expression const* predicate,
   std::vector<std::shared_ptr<Expression const>> const& keys,
   std::vector<AggregationNode::Aggregate> const& aggregates,
-  std::vector<SizeType> const& preload_columns,
+  std::vector<SizeType> const& mapping_preload_columns,
+  std::vector<SizeType> const& aggregate_preload_columns,
   std::vector<SizeType> const& bitpacked_columns);
 
 /**

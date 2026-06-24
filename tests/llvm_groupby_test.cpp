@@ -49,10 +49,13 @@ class LlvmGroupbyTest : public dbcompiler::test::TestWithRmm {
   void SetUp() override { DBCOMPILER_CUDA_TRY(cudaFree(nullptr)); }
 
   // Runs SUM(col1) GROUP BY col0 over `input` via the LLVM emitter and returns the partial output
-  // as a key -> sum map. `preload_columns`/`bitpacked_columns` route column access.
+  // as a key -> sum map. `mapping_preload_columns` (keys) and `aggregate_preload_columns`
+  // (measures) are staged per phase; `bitpacked_columns` marks FOR-bitpacked columns. The
+  // non-preagg path stages the union of the two preload sets.
   std::map<int32_t, int64_t> run_local_sum_groupby(
     std::unique_ptr<dbcompiler::Table> input,
-    std::vector<dbcompiler::SizeType> preload_columns,
+    std::vector<dbcompiler::SizeType> mapping_preload_columns,
+    std::vector<dbcompiler::SizeType> aggregate_preload_columns,
     std::vector<dbcompiler::SizeType> bitpacked_columns,
     bool use_preagg = false)
   {
@@ -63,8 +66,12 @@ class LlvmGroupbyTest : public dbcompiler::test::TestWithRmm {
     std::vector<AggregationNode::Aggregate> aggregates{
       {agg_expr, AggregationNode::AggregateFunction::SUM}};
 
-    auto bitcode =
-      emit_local_groupby(nullptr, keys, aggregates, preload_columns, bitpacked_columns);
+    auto bitcode = emit_local_groupby(nullptr,
+                                      keys,
+                                      aggregates,
+                                      mapping_preload_columns,
+                                      aggregate_preload_columns,
+                                      bitpacked_columns);
     LocalGroupbyCodeContainer code{std::move(bitcode.groupby_source), use_preagg};
     // Small tile (128 rows) so modest inputs still span several tiles (local_idx != global_idx).
     LocalGroupbyOperator op(&code,
@@ -72,7 +79,8 @@ class LlvmGroupbyTest : public dbcompiler::test::TestWithRmm {
                             bitcode.key_input_column_indices,
                             bitcode.key_column_types,
                             bitcode.partial_column_types,
-                            preload_columns,
+                            mapping_preload_columns,
+                            aggregate_preload_columns,
                             /*tile_rows=*/128);
 
     std::unique_ptr<Table> output;
@@ -103,7 +111,7 @@ class LlvmGroupbyTest : public dbcompiler::test::TestWithRmm {
     std::vector<AggregationNode::Aggregate> aggregates{
       {agg_expr, AggregationNode::AggregateFunction::SUM}};
 
-    auto local_bitcode = emit_local_groupby(nullptr, keys, aggregates, {}, {});
+    auto local_bitcode = emit_local_groupby(nullptr, keys, aggregates, {}, {}, {});
     LocalGroupbyCodeContainer local_code{std::move(local_bitcode.groupby_source)};
     LocalGroupbyOperator local_op(&local_code,
                                   local_bitcode.state_size,
@@ -183,7 +191,8 @@ TEST_F(LlvmGroupbyTest, DenseNoPreload)
   auto input =
     make_table(make_int32_column(keys, stream()), make_int32_column(values, stream()), num_rows);
 
-  auto const result = run_local_sum_groupby(std::move(input), /*preload=*/{}, /*bitpacked=*/{});
+  auto const result =
+    run_local_sum_groupby(std::move(input), /*mapping=*/{}, /*aggregate=*/{}, /*bitpacked=*/{});
   EXPECT_EQ(result, reference_sums(keys, values));
 }
 
@@ -197,7 +206,7 @@ TEST_F(LlvmGroupbyTest, DensePreloadAcrossTileBoundary)
     make_table(make_int32_column(keys, stream()), make_int32_column(values, stream()), num_rows);
 
   auto const result =
-    run_local_sum_groupby(std::move(input), /*preload=*/{0u, 1u}, /*bitpacked=*/{});
+    run_local_sum_groupby(std::move(input), /*mapping=*/{0u}, /*aggregate=*/{1u}, /*bitpacked=*/{});
   EXPECT_EQ(result, reference_sums(keys, values));
 }
 
@@ -213,7 +222,8 @@ TEST_F(LlvmGroupbyTest, ForBitpackValuePreloaded)
                                          make_for_bitpack_int32_column(values, stream(), mr()),
                                          num_rows);
 
-  auto const result = run_local_sum_groupby(std::move(input), /*preload=*/{1u}, /*bitpacked=*/{1u});
+  auto const result =
+    run_local_sum_groupby(std::move(input), /*mapping=*/{}, /*aggregate=*/{1u}, /*bitpacked=*/{1u});
   EXPECT_EQ(result, reference_sums(keys, values));
 }
 
@@ -226,7 +236,8 @@ TEST_F(LlvmGroupbyTest, ForBitpackValueGlobal)
                           make_for_bitpack_int32_column(values, stream(), mr()),
                           num_rows);
 
-  auto const result = run_local_sum_groupby(std::move(input), /*preload=*/{}, /*bitpacked=*/{1u});
+  auto const result =
+    run_local_sum_groupby(std::move(input), /*mapping=*/{}, /*aggregate=*/{}, /*bitpacked=*/{1u});
   EXPECT_EQ(result, reference_sums(keys, values));
 }
 
@@ -240,8 +251,8 @@ TEST_F(LlvmGroupbyTest, PreaggFastPathDense)
   auto input =
     make_table(make_int32_column(keys, stream()), make_int32_column(values, stream()), num_rows);
 
-  auto const result =
-    run_local_sum_groupby(std::move(input), /*preload=*/{}, /*bitpacked=*/{}, /*use_preagg=*/true);
+  auto const result = run_local_sum_groupby(
+    std::move(input), /*mapping=*/{}, /*aggregate=*/{}, /*bitpacked=*/{}, /*use_preagg=*/true);
   EXPECT_EQ(result, reference_sums(keys, values));
 }
 
@@ -256,7 +267,37 @@ TEST_F(LlvmGroupbyTest, PreaggFastPathForBitpackGlobal)
                           num_rows);
 
   auto const result = run_local_sum_groupby(
-    std::move(input), /*preload=*/{}, /*bitpacked=*/{1u}, /*use_preagg=*/true);
+    std::move(input), /*mapping=*/{}, /*aggregate=*/{}, /*bitpacked=*/{1u}, /*use_preagg=*/true);
+  EXPECT_EQ(result, reference_sums(keys, values));
+}
+
+// Preaggregation fast path with both phases staging: the mapping kernel stages the key column into
+// its tile (read at local_idx) and the aggregate kernel stages the value column. Low cardinality so
+// no block spills, and num_rows spans several 128-row tiles.
+TEST_F(LlvmGroupbyTest, PreaggFastPathDensePreloaded)
+{
+  constexpr dbcompiler::SizeType num_rows = 8192;
+  auto const [keys, values]               = make_key_value_data(num_rows, /*num_groups=*/4, 1000);
+  auto input =
+    make_table(make_int32_column(keys, stream()), make_int32_column(values, stream()), num_rows);
+
+  auto const result = run_local_sum_groupby(
+    std::move(input), /*mapping=*/{0u}, /*aggregate=*/{1u}, /*bitpacked=*/{}, /*use_preagg=*/true);
+  EXPECT_EQ(result, reference_sums(keys, values));
+}
+
+// Preaggregation fast path staging a FOR-bitpacked value column into the aggregate tile (staged and
+// decoded at local_idx), with the key read from global memory in the mapping phase.
+TEST_F(LlvmGroupbyTest, PreaggFastPathForBitpackPreloaded)
+{
+  constexpr dbcompiler::SizeType num_rows = 8192;
+  auto const [keys, values]               = make_key_value_data(num_rows, /*num_groups=*/9, 1000);
+  auto input = make_table(make_int32_column(keys, stream()),
+                          make_for_bitpack_int32_column(values, stream(), mr()),
+                          num_rows);
+
+  auto const result = run_local_sum_groupby(
+    std::move(input), /*mapping=*/{}, /*aggregate=*/{1u}, /*bitpacked=*/{1u}, /*use_preagg=*/true);
   EXPECT_EQ(result, reference_sums(keys, values));
 }
 

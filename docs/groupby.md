@@ -57,7 +57,9 @@ For fixed-width keys the mapping is still required so the API has one consistent
 
 `LocalGroupbyCodeContainer` can be constructed with `use_preagg=true`. The preaggregation path groups low-cardinality keys inside the shared memory and may emit multiple rows for the same key. Feed preaggregated local output into `GlobalGroupbyOperator` when unique final keys are required.
 
-The preaggregation kernels use the dual-index ABI but read every column from global memory. TMA preload is a future work. Currently, the preaggregation fast path is automatically disabled when `preload_columns` is non-empty
+The preaggregation path is two kernels that walk the input in tiles and stage preloaded columns just like the standard accumulate kernel (see [TMA Preload](#tma-preload)). A mapping kernel builds a block-local shared-memory hash table and assigns each row a block-local group id; an aggregate kernel folds each row into block-local aggregate states and emits one partial row per state per block. Both kernels use the same grid and tile walk, so a block sees the same rows in both phases and the block-local group ids stay valid across them.
+
+Preload is configured per phase. The mapping kernel stages the key and filter columns (`mapping_preload_columns`); the aggregate kernel stages the measure columns (`aggregate_preload_columns`). In each kernel the staged tile shares the shared-memory budget with the block-local structure -- the hash table in the mapping kernel, the aggregate-state copies in the aggregate kernel -- so the per-block cardinality threshold and state capacity are solved per `execute()` from the actual (possibly bit-packed) tile size. If the tile leaves no room for a viable threshold, or any block exceeds it, the operator falls back to the standard accumulate path with hash map in the global memory, which stages the union of the two preload sets.
 
 ## TMA Preload
 
@@ -69,7 +71,7 @@ The kernels process the input one tile of rows at a time. Before folding a tile,
 
 Which columns are staged is fixed when the fragments are generated, so the set the operator stages must match the set the fragments were built for.
 
-Each operator exposes two knobs: the input columns to stage (`preload_columns`) and the number of rows in each processing tile (`tile_rows`, a multiple of 128). Currently, variable-length (string), dictionary-encoded, and nullable columns cannot be staged and are always read from global memory.
+Each operator exposes knobs for the columns to stage and the number of rows in each processing tile (`tile_rows`, a multiple of 128). `GlobalGroupbyOperator` takes a single `preload_columns`; `LocalGroupbyOperator` takes `mapping_preload_columns` and `aggregate_preload_columns` (staged per phase, see [Preaggregation](#preaggregation)) plus an `occupancy_floor` (default 0.30, an absolute SM occupancy target clamped to what the kernel can achieve) that trades resident blocks for a larger staged tile and cardinality threshold. Currently, variable-length (string), dictionary-encoded, and nullable columns cannot be staged and are always read from global memory.
 
 ### Compression
 

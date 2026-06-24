@@ -80,64 +80,62 @@ SizeType mapping_dynamic_shared_mem_bytes(SizeType threshold)
 }
 
 // Computes the largest preaggregation group threshold whose mapping kernel shared-memory
-// allocation fits both the occupancy-derived budget and the per-block opt-in limit.
-SizeType compute_max_mapping_threshold(CUfunction mapping_kernel)
+// allocation, including the block-local hash table and the staged tile, fits both the
+// occupancy-derived budget at `occupancy_floor` and the per-block opt-in limit. The tile and the
+// hash table share the dynamic budget, so a larger tile lowers the threshold.
+SizeType compute_max_mapping_threshold(CUfunction mapping_kernel,
+                                       double occupancy_floor,
+                                       std::size_t tile_buffer_bytes)
 {
-  int static_shared = 0;
-  int const dynamic_budget =
-    dynamic_shared_budget(mapping_kernel, local_groupby_internal::block_size, static_shared);
-  if (dynamic_budget <= 0) { return 0; }
+  int static_shared        = 0;
+  int const dynamic_budget = dynamic_shared_budget(
+    mapping_kernel, local_groupby_internal::block_size, static_shared, occupancy_floor);
+  std::size_t const hash_table_budget =
+    dynamic_budget > static_cast<int>(tile_buffer_bytes)
+      ? static_cast<std::size_t>(dynamic_budget) - tile_buffer_bytes
+      : 0;
+  if (hash_table_budget == 0) { return 0; }
 
   // Each threshold group reserves two hash-map slots plus one representative row id in dynamic
-  // shared memory.
+  // shared memory, so the hash table's footprint is exactly threshold * bytes_per_threshold_group.
   std::size_t const bytes_per_threshold_group = 2 * sizeof(hash_map::Slot) + sizeof(SizeType);
-  // Initialize the threshold to the maximum number of groups that can fit in the dynamic budget.
-  SizeType threshold =
-    static_cast<SizeType>(static_cast<std::size_t>(dynamic_budget) / bytes_per_threshold_group);
-  while (threshold > 0 &&
-         mapping_dynamic_shared_mem_bytes(threshold) > static_cast<SizeType>(dynamic_budget)) {
-    --threshold;
-  }
+  SizeType threshold = static_cast<SizeType>(hash_table_budget / bytes_per_threshold_group);
 
-  int const block_optin_limit = max_shared_memory_per_block_optin();
-  while (threshold > 0 && mapping_dynamic_shared_mem_bytes(threshold) + static_shared >
-                            static_cast<SizeType>(block_optin_limit)) {
+  std::size_t const block_optin_limit =
+    static_cast<std::size_t>(max_shared_memory_per_block_optin());
+  while (threshold > 0 && static_cast<std::size_t>(mapping_dynamic_shared_mem_bytes(threshold)) +
+                              tile_buffer_bytes + static_cast<std::size_t>(static_shared) >
+                            block_optin_limit) {
     --threshold;
-  }
-
-  if (threshold > 0) {
-    DBCOMPILER_CU_TRY(
-      cuFuncSetAttribute(mapping_kernel,
-                         CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
-                         static_cast<int>(mapping_dynamic_shared_mem_bytes(threshold))));
   }
   return threshold;
 }
 
-// Computes the largest number of aggregate-state locations whose shared-memory allocation fits
-// both the occupancy-derived budget and the per-block opt-in limit.
-SizeType compute_max_agg_locations(CUfunction agg_kernel, SizeType agg_state_size)
+// Computes the largest number of aggregate-state locations whose shared-memory allocation -- the
+// states plus the staged tile -- fits both the occupancy-derived budget at `occupancy_floor` and
+// the per-block opt-in limit.
+SizeType compute_max_agg_locations(CUfunction agg_kernel,
+                                   SizeType agg_state_size,
+                                   double occupancy_floor,
+                                   std::size_t tile_buffer_bytes)
 {
-  int static_shared = 0;
-  int const dynamic_budget =
-    dynamic_shared_budget(agg_kernel, local_groupby_internal::block_size, static_shared);
-  if (dynamic_budget <= 0) { return 0; }
+  int static_shared        = 0;
+  int const dynamic_budget = dynamic_shared_budget(
+    agg_kernel, local_groupby_internal::block_size, static_shared, occupancy_floor);
+  std::size_t const states_budget = dynamic_budget > static_cast<int>(tile_buffer_bytes)
+                                      ? static_cast<std::size_t>(dynamic_budget) - tile_buffer_bytes
+                                      : 0;
+  if (states_budget == 0) { return 0; }
 
-  SizeType max_locations = std::min(static_cast<SizeType>(dynamic_budget / agg_state_size),
+  SizeType max_locations = std::min(static_cast<SizeType>(states_budget / agg_state_size),
                                     local_groupby_internal::block_size);
 
-  int const block_optin_limit = max_shared_memory_per_block_optin();
-  while (max_locations > 0 &&
-         static_cast<std::size_t>(max_locations) * agg_state_size + static_shared >
-           static_cast<std::size_t>(block_optin_limit)) {
+  std::size_t const block_optin_limit =
+    static_cast<std::size_t>(max_shared_memory_per_block_optin());
+  while (max_locations > 0 && static_cast<std::size_t>(max_locations) * agg_state_size +
+                                  tile_buffer_bytes + static_cast<std::size_t>(static_shared) >
+                                block_optin_limit) {
     --max_locations;
-  }
-
-  if (max_locations > 0) {
-    auto const dynamic_needed =
-      static_cast<int>(static_cast<std::size_t>(max_locations) * agg_state_size);
-    DBCOMPILER_CU_TRY(cuFuncSetAttribute(
-      agg_kernel, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, dynamic_needed));
   }
   return max_locations;
 }
@@ -184,6 +182,13 @@ LocalGroupbyCodeContainer::LocalGroupbyCodeContainer(NvrtcSource hasher_source,
     preagg_aggregate_kernel_{use_preagg ? ltoir_module_.get_function("preagg_aggregate_kernel")
                                         : nullptr}
 {
+  // Opt the dynamic-shared kernels into the per-block maximum once, here at construction, so
+  // execute() never mutates the (shared) function attribute.
+  if (accumulate_kernel_ != nullptr) { set_max_dynamic_shared_memory(accumulate_kernel_); }
+  if (preagg_mapping_kernel_ != nullptr) { set_max_dynamic_shared_memory(preagg_mapping_kernel_); }
+  if (preagg_aggregate_kernel_ != nullptr) {
+    set_max_dynamic_shared_memory(preagg_aggregate_kernel_);
+  }
 }
 
 LocalGroupbyCodeContainer::LocalGroupbyCodeContainer(NvrtcSource hasher_source,
@@ -214,6 +219,13 @@ LocalGroupbyCodeContainer::LocalGroupbyCodeContainer(NvrtcSource hasher_source,
     preagg_aggregate_kernel_{use_preagg ? ltoir_module_.get_function("preagg_aggregate_kernel")
                                         : nullptr}
 {
+  // Opt the dynamic-shared kernels into the per-block maximum once, here at construction, so
+  // execute() never mutates the (shared) function attribute.
+  if (accumulate_kernel_ != nullptr) { set_max_dynamic_shared_memory(accumulate_kernel_); }
+  if (preagg_mapping_kernel_ != nullptr) { set_max_dynamic_shared_memory(preagg_mapping_kernel_); }
+  if (preagg_aggregate_kernel_ != nullptr) {
+    set_max_dynamic_shared_memory(preagg_aggregate_kernel_);
+  }
 }
 
 LocalGroupbyCodeContainer::LocalGroupbyCodeContainer(NvvmSource groupby_source, bool use_preagg)
@@ -226,6 +238,13 @@ LocalGroupbyCodeContainer::LocalGroupbyCodeContainer(NvvmSource groupby_source, 
     preagg_aggregate_kernel_{use_preagg ? ltoir_module_.get_function("preagg_aggregate_kernel")
                                         : nullptr}
 {
+  // Opt the dynamic-shared kernels into the per-block maximum once, here at construction, so
+  // execute() never mutates the (shared) function attribute.
+  if (accumulate_kernel_ != nullptr) { set_max_dynamic_shared_memory(accumulate_kernel_); }
+  if (preagg_mapping_kernel_ != nullptr) { set_max_dynamic_shared_memory(preagg_mapping_kernel_); }
+  if (preagg_aggregate_kernel_ != nullptr) {
+    set_max_dynamic_shared_memory(preagg_aggregate_kernel_);
+  }
 }
 
 LocalGroupbyCodeContainer::LocalGroupbyCodeContainer(NvvmSource groupby_source,
@@ -242,6 +261,13 @@ LocalGroupbyCodeContainer::LocalGroupbyCodeContainer(NvvmSource groupby_source,
     preagg_aggregate_kernel_{use_preagg ? ltoir_module_.get_function("preagg_aggregate_kernel")
                                         : nullptr}
 {
+  // Opt the dynamic-shared kernels into the per-block maximum once, here at construction, so
+  // execute() never mutates the (shared) function attribute.
+  if (accumulate_kernel_ != nullptr) { set_max_dynamic_shared_memory(accumulate_kernel_); }
+  if (preagg_mapping_kernel_ != nullptr) { set_max_dynamic_shared_memory(preagg_mapping_kernel_); }
+  if (preagg_aggregate_kernel_ != nullptr) {
+    set_max_dynamic_shared_memory(preagg_aggregate_kernel_);
+  }
 }
 
 JitTimings const& LocalGroupbyCodeContainer::jit_timings() const
@@ -264,15 +290,19 @@ LocalGroupbyOperator::LocalGroupbyOperator(LocalGroupbyCodeContainer const* code
                                            std::vector<SizeType> key_input_column_indices,
                                            std::vector<DataType> key_column_types,
                                            std::vector<DataType> output_agg_column_types,
-                                           std::vector<SizeType> preload_columns,
-                                           SizeType tile_rows)
+                                           std::vector<SizeType> mapping_preload_columns,
+                                           std::vector<SizeType> aggregate_preload_columns,
+                                           SizeType tile_rows,
+                                           double occupancy_floor)
   : code_{code},
     agg_state_size_{agg_state_size},
     key_input_column_indices_{std::move(key_input_column_indices)},
     key_column_types_{std::move(key_column_types)},
     output_agg_column_types_{std::move(output_agg_column_types)},
-    preload_columns_{std::move(preload_columns)},
-    tile_rows_{tile_rows}
+    mapping_preload_columns_{std::move(mapping_preload_columns)},
+    aggregate_preload_columns_{std::move(aggregate_preload_columns)},
+    tile_rows_{tile_rows},
+    occupancy_floor_{occupancy_floor}
 {
   DBCOMPILER_EXPECTS(code_ != nullptr, "LocalGroupbyOperator: code must not be null");
   DBCOMPILER_EXPECTS(agg_state_size_ > 0, "LocalGroupbyOperator: agg_state_size must be positive");
@@ -284,24 +314,26 @@ LocalGroupbyOperator::LocalGroupbyOperator(LocalGroupbyCodeContainer const* code
   // for any bit_width, while also keeping FOR decode word-aligned.
   DBCOMPILER_EXPECTS(tile_rows_ > 0 && tile_rows_ % 128 == 0,
                      "LocalGroupbyOperator: tile_rows must be a positive multiple of 128");
+  DBCOMPILER_EXPECTS(occupancy_floor_ > 0.0 && occupancy_floor_ <= 1.0,
+                     "LocalGroupbyOperator: occupancy_floor must be in (0, 1]");
 
-  // TODO: Support TMA preload in the preaggregation fast path.
-  if (code_->preagg_mapping_kernel() && preload_columns_.empty()) {
-    SizeType const mapping_threshold =
-      compute_max_mapping_threshold(code_->preagg_mapping_kernel());
-    max_agg_locations_ =
-      compute_max_agg_locations(code_->preagg_aggregate_kernel(), agg_state_size_);
-    // The mapping kernel stores per-row group ids in uint8_t and uses 0xFF as the invalid sentinel
-    // for filtered-out rows. Capping the threshold at 255 is required for correctness: valid
-    // non-spilled group ids are strictly below the threshold, leaving 0xFF reserved.
-    constexpr SizeType max_mapping_index_value = 255;
-    cardinality_threshold_ =
-      std::min({mapping_threshold, max_agg_locations_, max_mapping_index_value});
-  }
+  // The non-preaggregation accumulate kernel runs the mapping and aggregate fragments in one pass,
+  // so it stages the union of the two per-phase preload sets.
+  union_preload_columns_ = mapping_preload_columns_;
+  union_preload_columns_.insert(union_preload_columns_.end(),
+                                aggregate_preload_columns_.begin(),
+                                aggregate_preload_columns_.end());
+  std::sort(union_preload_columns_.begin(), union_preload_columns_.end());
+  union_preload_columns_.erase(
+    std::unique(union_preload_columns_.begin(), union_preload_columns_.end()),
+    union_preload_columns_.end());
 }
 
 SizeType LocalGroupbyOperator::num_key_columns() const
 { return static_cast<SizeType>(key_column_types_.size()); }
+
+bool LocalGroupbyOperator::is_preagg_enabled() const
+{ return code_->preagg_mapping_kernel() != nullptr && code_->preagg_aggregate_kernel() != nullptr; }
 
 OperatorState LocalGroupbyOperator::execute(std::unique_ptr<Table> input,
                                             std::unique_ptr<Table>& output,
@@ -318,8 +350,7 @@ OperatorState LocalGroupbyOperator::execute(std::unique_ptr<Table> input,
     return OperatorState::finished;
   }
 
-  SizeType const num_cols   = input->num_columns();
-  ColumnLayoutResult layout = input->column_layout(preload_columns_, tile_rows_, stream);
+  SizeType const num_cols = input->num_columns();
 
   // aggregate_extract materializes fixed-width StringView words, but long-string payload bytes
   // still live in the source input column selected by key_input_column_indices_. Repair the output
@@ -376,115 +407,155 @@ OperatorState LocalGroupbyOperator::execute(std::unique_ptr<Table> input,
     output = std::make_unique<Table>(output_cardinality, std::move(output_columns));
   };
 
-  if (cardinality_threshold_ > 0) {
+  if (is_preagg_enabled()) {
+    ColumnLayoutResult mapping_layout =
+      input->column_layout(mapping_preload_columns_, tile_rows_, stream);
+    ColumnLayoutResult aggregate_layout =
+      input->column_layout(aggregate_preload_columns_, tile_rows_, stream);
+
+    SizeType const mapping_threshold = compute_max_mapping_threshold(
+      code_->preagg_mapping_kernel(), occupancy_floor_, mapping_layout.tile_buffer_bytes);
+    SizeType const max_agg_locations =
+      compute_max_agg_locations(code_->preagg_aggregate_kernel(),
+                                agg_state_size_,
+                                occupancy_floor_,
+                                aggregate_layout.tile_buffer_bytes);
+    // The mapping kernel stores per-row group ids in uint8_t and uses 0xFF as the invalid sentinel
+    // for filtered-out rows. Capping the threshold at 255 is required for correctness: valid
+    // non-spilled group ids are strictly below the threshold, leaving 0xFF reserved.
+    constexpr SizeType max_mapping_index_value = 255;
+    SizeType const cardinality_threshold =
+      std::min({mapping_threshold, max_agg_locations, max_mapping_index_value});
+
     // Try the preaggregation fast path when the per-block cardinality threshold fits in shared
     // memory. The mapping kernel builds a block-local shared-memory hash map before the aggregate
     // kernel emits one row per local group.
-    SizeType const rows_per_preagg_block =
-      local_groupby_internal::block_size * local_groupby_internal::preagg_min_rows_per_thread;
-    SizeType const preagg_grid_size = std::min(divide_round_up(num_rows, rows_per_preagg_block),
-                                               local_groupby_internal::max_grid_size);
+    if (cardinality_threshold > 0) {
+      SizeType const rows_per_preagg_block =
+        local_groupby_internal::block_size * local_groupby_internal::preagg_min_rows_per_thread;
+      SizeType const preagg_grid_size = std::min(divide_round_up(num_rows, rows_per_preagg_block),
+                                                 local_groupby_internal::max_grid_size);
 
-    // Maps each input row to its block-local group index.
-    rmm::device_uvector<uint8_t> mapping_index(num_rows, stream, mr);
-    // Stores the number of local groups found by each block.
-    rmm::device_uvector<SizeType> block_cardinality(preagg_grid_size, stream, mr);
-    // Stores one representative input row for each block-local group.
-    rmm::device_uvector<SizeType> rep_rows(
-      static_cast<std::size_t>(preagg_grid_size) * cardinality_threshold_, stream, mr);
-    // Records whether any block exceeded the preaggregation cardinality threshold.
-    rmm::device_scalar<SizeType> spilled_flag(0, stream, mr);
+      // Maps each input row to its block-local group index.
+      rmm::device_uvector<uint8_t> mapping_index(num_rows, stream, mr);
+      // Stores the number of local groups found by each block.
+      rmm::device_uvector<SizeType> block_cardinality(preagg_grid_size, stream, mr);
+      // Stores one representative input row for each block-local group.
+      rmm::device_uvector<SizeType> rep_rows(
+        static_cast<std::size_t>(preagg_grid_size) * cardinality_threshold, stream, mr);
+      // Records whether any block exceeded the preaggregation cardinality threshold.
+      rmm::device_scalar<SizeType> spilled_flag(0, stream, mr);
 
-    SizeType const shared_memory_hash_map_capacity = 2 * cardinality_threshold_;
-    {
-      SizeType num_rows_arg    = num_rows;
-      uint8_t* mapping_ptr     = mapping_index.data();
-      SizeType* block_card_ptr = block_cardinality.data();
-      SizeType* rep_rows_ptr   = rep_rows.data();
-      SizeType threshold_arg   = cardinality_threshold_;
-      SizeType capacity_arg    = shared_memory_hash_map_capacity;
-      SizeType* spilled_ptr    = spilled_flag.data();
-      void* args[]             = {&layout.cols,
-                                  &num_rows_arg,
-                                  &mapping_ptr,
-                                  &block_card_ptr,
-                                  &rep_rows_ptr,
-                                  &threshold_arg,
-                                  &capacity_arg,
-                                  &spilled_ptr};
-      DBCOMPILER_CU_TRY(cuLaunchKernel(
-        code_->preagg_mapping_kernel(),
-        preagg_grid_size,
-        1,
-        1,
-        local_groupby_internal::block_size,
-        1,
-        1,
-        static_cast<unsigned int>(mapping_dynamic_shared_mem_bytes(cardinality_threshold_)),
-        stream.value(),
-        args,
-        nullptr));
-    }
-
-    if (spilled_flag.value(stream) == 0) {
-      SizeType const max_preagg_rows = preagg_grid_size * max_agg_locations_;
-      output                         = groupby::make_output_table(
-        key_column_types_, output_agg_column_types_, max_preagg_rows, stream, mr);
-      auto output_column_ptrs = output->mutable_column_device_ptrs(stream, mr);
-      rmm::device_scalar<SizeType> output_count(0, stream, mr);
-
-      unsigned int const aggregate_shared_bytes =
-        static_cast<unsigned int>(static_cast<std::size_t>(max_agg_locations_) * agg_state_size_);
+      SizeType const shared_memory_hash_map_capacity = 2 * cardinality_threshold;
       {
-        SizeType num_rows_arg          = num_rows;
-        uint8_t const* mapping_ptr     = mapping_index.data();
-        SizeType const* block_card_ptr = block_cardinality.data();
-        SizeType const* rep_rows_ptr   = rep_rows.data();
-        void** output_cols_ptr         = output_column_ptrs->data();
-        SizeType* output_count_ptr     = output_count.data();
-        SizeType state_size_arg        = agg_state_size_;
-        SizeType threshold_arg         = cardinality_threshold_;
-        SizeType max_locations_arg     = max_agg_locations_;
-        void* args[]                   = {&layout.cols,
-                                          &num_rows_arg,
-                                          &mapping_ptr,
-                                          &block_card_ptr,
-                                          &rep_rows_ptr,
-                                          &output_cols_ptr,
-                                          &output_count_ptr,
-                                          &state_size_arg,
-                                          &threshold_arg,
-                                          &max_locations_arg};
-        DBCOMPILER_CU_TRY(cuLaunchKernel(code_->preagg_aggregate_kernel(),
+        SizeType num_cols_arg    = num_cols;
+        SizeType num_rows_arg    = num_rows;
+        SizeType tile_rows_arg   = tile_rows_;
+        SizeType tile_bytes_arg  = static_cast<SizeType>(mapping_layout.tile_buffer_bytes);
+        uint8_t* mapping_ptr     = mapping_index.data();
+        SizeType* block_card_ptr = block_cardinality.data();
+        SizeType* rep_rows_ptr   = rep_rows.data();
+        SizeType threshold_arg   = cardinality_threshold;
+        SizeType capacity_arg    = shared_memory_hash_map_capacity;
+        SizeType* spilled_ptr    = spilled_flag.data();
+        void* args[]             = {&mapping_layout.cols,
+                                    &num_cols_arg,
+                                    &num_rows_arg,
+                                    &tile_rows_arg,
+                                    &tile_bytes_arg,
+                                    &mapping_ptr,
+                                    &block_card_ptr,
+                                    &rep_rows_ptr,
+                                    &threshold_arg,
+                                    &capacity_arg,
+                                    &spilled_ptr};
+        unsigned int const mapping_shared_bytes = static_cast<unsigned int>(
+          static_cast<std::size_t>(mapping_dynamic_shared_mem_bytes(cardinality_threshold)) +
+          mapping_layout.tile_buffer_bytes);
+        DBCOMPILER_CU_TRY(cuLaunchKernel(code_->preagg_mapping_kernel(),
                                          preagg_grid_size,
                                          1,
                                          1,
                                          local_groupby_internal::block_size,
                                          1,
                                          1,
-                                         aggregate_shared_bytes,
+                                         mapping_shared_bytes,
                                          stream.value(),
                                          args,
                                          nullptr));
       }
 
-      SizeType const preagg_count = output_count.value(stream);
-      if (preagg_count == 0) {
-        output =
-          groupby::make_output_table(key_column_types_, output_agg_column_types_, 0, stream, mr);
+      if (spilled_flag.value(stream) == 0) {
+        SizeType const max_preagg_rows = preagg_grid_size * max_agg_locations;
+        output                         = groupby::make_output_table(
+          key_column_types_, output_agg_column_types_, max_preagg_rows, stream, mr);
+        auto output_column_ptrs = output->mutable_column_device_ptrs(stream, mr);
+        rmm::device_scalar<SizeType> output_count(0, stream, mr);
+
+        unsigned int const aggregate_shared_bytes =
+          static_cast<unsigned int>(static_cast<std::size_t>(max_agg_locations) * agg_state_size_ +
+                                    aggregate_layout.tile_buffer_bytes);
+        {
+          SizeType num_cols_arg      = num_cols;
+          SizeType num_rows_arg      = num_rows;
+          SizeType tile_rows_arg     = tile_rows_;
+          SizeType tile_bytes_arg    = static_cast<SizeType>(aggregate_layout.tile_buffer_bytes);
+          uint8_t const* mapping_ptr = mapping_index.data();
+          SizeType const* block_card_ptr = block_cardinality.data();
+          SizeType const* rep_rows_ptr   = rep_rows.data();
+          void** output_cols_ptr         = output_column_ptrs->data();
+          SizeType* output_count_ptr     = output_count.data();
+          SizeType state_size_arg        = agg_state_size_;
+          SizeType threshold_arg         = cardinality_threshold;
+          SizeType max_locations_arg     = max_agg_locations;
+          void* args[]                   = {&aggregate_layout.cols,
+                                            &num_cols_arg,
+                                            &num_rows_arg,
+                                            &tile_rows_arg,
+                                            &tile_bytes_arg,
+                                            &mapping_ptr,
+                                            &block_card_ptr,
+                                            &rep_rows_ptr,
+                                            &output_cols_ptr,
+                                            &output_count_ptr,
+                                            &state_size_arg,
+                                            &threshold_arg,
+                                            &max_locations_arg};
+          DBCOMPILER_CU_TRY(cuLaunchKernel(code_->preagg_aggregate_kernel(),
+                                           preagg_grid_size,
+                                           1,
+                                           1,
+                                           local_groupby_internal::block_size,
+                                           1,
+                                           1,
+                                           aggregate_shared_bytes,
+                                           stream.value(),
+                                           args,
+                                           nullptr));
+        }
+
+        SizeType const preagg_count = output_count.value(stream);
+        if (preagg_count == 0) {
+          output =
+            groupby::make_output_table(key_column_types_, output_agg_column_types_, 0, stream, mr);
+          return OperatorState::finished;
+        }
+
+        rebuild_table_row_count(output, preagg_count);
+        fixup_string_varlen(preagg_count, num_rows);
+        stream.synchronize();
         return OperatorState::finished;
       }
-
-      rebuild_table_row_count(output, preagg_count);
-      fixup_string_varlen(preagg_count, num_rows);
-      stream.synchronize();
-      return OperatorState::finished;
     }
   }
 
-  // If preaggregation is disabled or any block spills, fall back to the regular global hash-map
-  // aggregation path. This path does not use the preaggregation kernels or their block-local
-  // shared-memory hash map.
+  // The fallback path: if preaggregation is disabled, the budget left no room for a viable
+  // threshold, or a block spills, we use the regular global-memory hash-map aggregation path,
+  // staging the union of the two preload sets so both the mapping and aggregate fragments find
+  // their staged columns.
+  ColumnLayoutResult union_layout =
+    input->column_layout(union_preload_columns_, tile_rows_, stream);
+
   constexpr SizeType max_rows_for_global_hash_map =
     (std::numeric_limits<SizeType>::max() - 1u) / 2u;
   DBCOMPILER_EXPECTS(num_rows <= max_rows_for_global_hash_map,
@@ -495,16 +566,15 @@ OperatorState LocalGroupbyOperator::execute(std::unique_ptr<Table> input,
     groupby::alloc_init_agg_states(code_->init_kernel(), capacity, agg_state_size_, stream, mr);
   rmm::device_scalar<SizeType> cardinality(0, stream, mr);
 
-  std::size_t const accumulate_smem_bytes = layout.tile_buffer_bytes;
+  std::size_t const accumulate_smem_bytes = union_layout.tile_buffer_bytes;
   if (accumulate_smem_bytes > 0) {
+    // The accumulate kernel's MAX_DYNAMIC_SHARED opt-in is set once at construction; here we only
+    // validate that this chunk's tile fits within it.
     int const smem_optin = max_shared_memory_per_block_optin();
     DBCOMPILER_EXPECTS(accumulate_smem_bytes <= static_cast<std::size_t>(smem_optin),
                        "LocalGroupbyOperator: preload tile exceeds the per-block shared-memory "
                        "limit; stage fewer/narrower columns or use a smaller tile_rows",
                        NotImplementedError);
-    DBCOMPILER_CU_TRY(cuFuncSetAttribute(code_->accumulate_kernel(),
-                                         CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
-                                         static_cast<int>(accumulate_smem_bytes)));
   }
 
   {
@@ -518,7 +588,7 @@ OperatorState LocalGroupbyOperator::execute(std::unique_ptr<Table> input,
     void* agg_ptr             = agg_states->data();
     SizeType state_size_arg   = agg_state_size_;
     SizeType* cardinality_ptr = cardinality.data();
-    void* args[]              = {&layout.cols,
+    void* args[]              = {&union_layout.cols,
                                  &num_cols_arg,
                                  &num_rows_arg,
                                  &tile_rows_arg,
@@ -561,7 +631,7 @@ OperatorState LocalGroupbyOperator::execute(std::unique_ptr<Table> input,
     SizeType state_size_arg         = agg_state_size_;
     void** output_cols_ptr          = output_column_ptrs->data();
     SizeType* output_count_ptr      = output_count.data();
-    void* args[]                    = {&layout.cols,
+    void* args[]                    = {&union_layout.cols,
                                        &slots_ptr,
                                        &capacity_arg,
                                        &agg_ptr,

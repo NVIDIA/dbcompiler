@@ -45,6 +45,10 @@ ReduceCodeContainer::ReduceCodeContainer(NvrtcSource init_source,
     accumulate_kernel_{ltoir_module_.get_function("reduce_accumulate_kernel")},
     extract_kernel_{ltoir_module_.get_function("reduce_extract_kernel")}
 {
+  // Opt the accumulate kernel into its max dynamic shared memory once, at construction, so launch()
+  // never mutates the (shared) function attribute (a data race across concurrent operators). See
+  // set_max_dynamic_shared_memory.
+  set_max_dynamic_shared_memory(accumulate_kernel_);
 }
 
 ReduceCodeContainer::ReduceCodeContainer(NvvmSource source)
@@ -55,6 +59,10 @@ ReduceCodeContainer::ReduceCodeContainer(NvvmSource source)
     accumulate_kernel_{ltoir_module_.get_function("reduce_accumulate_kernel")},
     extract_kernel_{ltoir_module_.get_function("reduce_extract_kernel")}
 {
+  // Opt the accumulate kernel into its max dynamic shared memory once, at construction, so launch()
+  // never mutates the (shared) function attribute (a data race across concurrent operators). See
+  // set_max_dynamic_shared_memory.
+  set_max_dynamic_shared_memory(accumulate_kernel_);
 }
 
 ReduceCodeContainer::ReduceCodeContainer(NvrtcSource init_source,
@@ -73,6 +81,10 @@ ReduceCodeContainer::ReduceCodeContainer(NvrtcSource init_source,
     accumulate_kernel_{ltoir_module_.get_function("reduce_accumulate_kernel")},
     extract_kernel_{ltoir_module_.get_function("reduce_extract_kernel")}
 {
+  // Opt the accumulate kernel into its max dynamic shared memory once, at construction, so launch()
+  // never mutates the (shared) function attribute (a data race across concurrent operators). See
+  // set_max_dynamic_shared_memory.
+  set_max_dynamic_shared_memory(accumulate_kernel_);
 }
 
 ReduceCodeContainer::ReduceCodeContainer(NvvmSource agg_source, NvvmSource filter_source)
@@ -83,6 +95,10 @@ ReduceCodeContainer::ReduceCodeContainer(NvvmSource agg_source, NvvmSource filte
     accumulate_kernel_{ltoir_module_.get_function("reduce_accumulate_kernel")},
     extract_kernel_{ltoir_module_.get_function("reduce_extract_kernel")}
 {
+  // Opt the accumulate kernel into its max dynamic shared memory once, at construction, so launch()
+  // never mutates the (shared) function attribute (a data race across concurrent operators). See
+  // set_max_dynamic_shared_memory.
+  set_max_dynamic_shared_memory(accumulate_kernel_);
 }
 
 JitTimings const& ReduceCodeContainer::jit_timings() const { return ltoir_module_.jit_timings(); }
@@ -168,17 +184,14 @@ void ReduceOperator::launch(std::unique_ptr<Table> input,
     align_up(static_cast<std::size_t>(block_size_) * agg_state_size_, std::size_t{16}) +
     tile_buffer_bytes;
 
+  // The accumulate kernel's dynamic shared-memory opt-in is set once at construction; here we only
+  // validate that this launch's per-thread slots + tile fit within it.
   int const smem_optin = max_shared_memory_per_block_optin();
   DBCOMPILER_EXPECTS(
     smem_bytes <= static_cast<std::size_t>(smem_optin),
     "ReduceOperator: preload tile exceeds the per-block shared-memory limit; stage fewer/narrower "
     "columns or use a smaller tile_rows",
     NotImplementedError);
-
-  // Opt in to >48KB dynamic shared memory for this kernel before launching with that much.
-  DBCOMPILER_CU_TRY(cuFuncSetAttribute(code_->accumulate_kernel(),
-                                       CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
-                                       static_cast<int>(smem_bytes)));
 
   // Grid-stride over processing tiles (`tile_rows_` rows each); cap high so small tiles still
   // feed every SM.

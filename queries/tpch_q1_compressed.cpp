@@ -36,9 +36,9 @@ order by
 */
 
 #include "helper.hpp"
-#include "tpch_common.hpp"
 
 #include <dbcompiler/catalog.hpp>
+#include <dbcompiler/compression/compression.hpp>
 #include <dbcompiler/error.hpp>
 #include <dbcompiler/operator/base.hpp>
 #include <dbcompiler/operator/global_groupby.hpp>
@@ -49,6 +49,7 @@ order by
 #include <dbcompiler/runtime/execute.hpp>
 #include <dbcompiler/table/table.hpp>
 #include <dbcompiler/types.hpp>
+#include <dbcompiler/utilities/parquet_loader.hpp>
 
 #include <rmm/cuda_stream_view.hpp>
 #include <rmm/mr/cuda_memory_resource.hpp>
@@ -69,19 +70,25 @@ namespace {
 
 constexpr dbcompiler::SizeType chunk_size = 200'000'000;
 
+// Rows per TMA-preload tile for the local groupby (a positive multiple of 128). The filter column
+// and the four measure columns are staged at this granularity.
+constexpr dbcompiler::SizeType preagg_tile_rows = 2048;
+
 // Projected lineitem columns:
-//   col 0: l_returnflag     (STRING)
-//   col 1: l_linestatus     (STRING)
-//   col 2: l_quantity       (DECIMAL64 scale 2, stored as int64)
-//   col 3: l_extendedprice  (DECIMAL64 scale 2, stored as int64)
-//   col 4: l_discount       (DECIMAL64 scale 2, stored as int64)
-//   col 5: l_tax            (DECIMAL64 scale 2, stored as int64)
-//   col 6: l_shipdate       (DATE,             stored as int32 days-since-epoch)
+//   col 0: l_returnflag     (STRING,            DICT)
+//   col 1: l_linestatus     (STRING,            DICT)
+//   col 2: l_quantity       (DECIMAL64 scale 2, FOR-bitpacked int64, staged: aggregate)
+//   col 3: l_extendedprice  (DECIMAL64 scale 2, FOR-bitpacked int64, staged: aggregate)
+//   col 4: l_discount       (DECIMAL64 scale 2, FOR-bitpacked int64, staged: aggregate)
+//   col 5: l_tax            (DECIMAL64 scale 2, FOR-bitpacked int64, staged: aggregate)
+//   col 6: l_shipdate       (DATE,              FOR-bitpacked int32, staged: mapping/filter)
 
 // Filter literal:
 //   date '1998-12-01' - interval '90' day = 1998-09-02 -> days <= 10471
+// l_shipdate (col 6) is FOR-bitpacked and staged into the mapping tile, so it is decoded from the
+// shared slice at local_idx.
 std::string const filter_src = R"(
-#include <dbcompiler/nvrtc/table.cuh>
+#include <dbcompiler/compression/for_bitpack_device.cuh>
 
 using namespace dbcompiler;
 
@@ -89,7 +96,7 @@ extern "C" __device__ bool filter_predicate(ColumnLayout const* cols,
                                             void const* shared_base,
                                             unsigned int local_idx,
                                             unsigned int global_idx) {
-  int const shipdate = static_cast<int const*>(column_data(cols, 6))[global_idx];
+  int const shipdate = for_bitpack_staged_data<int>(cols, shared_base, 6u, local_idx);
   return shipdate <= 10471;
 }
 )";
@@ -183,19 +190,23 @@ extern "C" __device__ void aggregate_init(void* state) {
 )";
 
 std::string const local_update_src = agg_preamble_src + R"(
+#include <dbcompiler/compression/for_bitpack_device.cuh>
+
 extern "C" __device__ void aggregate_update(void* state,
                                             ColumnLayout const* cols,
                                             void const* shared_base,
                                             unsigned int local_idx,
                                             unsigned int global_idx) {
   auto* aggregate = static_cast<AggState*>(state);
+  // l_quantity/l_extendedprice/l_discount/l_tax (cols 2-5) are FOR-bitpacked and staged into the
+  // aggregate tile, so they are decoded from the shared slice at local_idx.
   long long const quantity =
-    static_cast<long long const*>(column_data(cols, 2))[global_idx];
+    for_bitpack_staged_data<long long>(cols, shared_base, 2u, local_idx);
   long long const extendedprice =
-    static_cast<long long const*>(column_data(cols, 3))[global_idx];
+    for_bitpack_staged_data<long long>(cols, shared_base, 3u, local_idx);
   long long const discount =
-    static_cast<long long const*>(column_data(cols, 4))[global_idx];
-  long long const tax = static_cast<long long const*>(column_data(cols, 5))[global_idx];
+    for_bitpack_staged_data<long long>(cols, shared_base, 4u, local_idx);
+  long long const tax = for_bitpack_staged_data<long long>(cols, shared_base, 5u, local_idx);
   long long const discount_multiplier = 100 - discount;
   long long const tax_multiplier = 100 + tax;
   long long const disc_price = extendedprice * discount_multiplier;
@@ -347,10 +358,26 @@ int main(int argc, char** argv)
 
   using dbcompiler::DataType;
 
+  // Register lineitem with the two string group keys dictionary-encoded and every other (non-dict)
+  // column FOR-bitpacked, then load: the parquet loader applies each column's encoding on the
+  // device while ingesting. The filter and measure columns stay packed and are decoded as they are
+  // read from the staged shared tile.
+  using dbcompiler::Compression;
   dbcompiler::Catalog catalog;
-  dbcompiler::queries::register_and_load_tpch(
-    &catalog,
+  std::vector<dbcompiler::CatalogColumnSchema> schema = {
+    {"l_returnflag", DataType{DataType::STRING}, Compression::DICT},
+    {"l_linestatus", DataType{DataType::STRING}, Compression::DICT},
+    {"l_quantity", DataType{DataType::DECIMAL64, /*scale=*/2}, Compression::FOR_BITPACK},
+    {"l_extendedprice", DataType{DataType::DECIMAL64, /*scale=*/2}, Compression::FOR_BITPACK},
+    {"l_discount", DataType{DataType::DECIMAL64, /*scale=*/2}, Compression::FOR_BITPACK},
+    {"l_tax", DataType{DataType::DECIMAL64, /*scale=*/2}, Compression::FOR_BITPACK},
+    {"l_shipdate", DataType{DataType::DATE}, Compression::FOR_BITPACK},
+  };
+  catalog.register_table("lineitem", std::move(schema));
+  dbcompiler::load_parquet_to_catalog(
+    catalog,
     "lineitem",
+    {dbcompiler::queries::tpch_table_path(cmd_arguments->dataset_path, "lineitem.parquet")},
     {"l_returnflag",
      "l_linestatus",
      "l_quantity",
@@ -358,10 +385,7 @@ int main(int argc, char** argv)
      "l_discount",
      "l_tax",
      "l_shipdate"},
-    {dbcompiler::queries::tpch_table_path(cmd_arguments->dataset_path, "lineitem.parquet")},
-    {true, true, false, false, false, false, false},
     /*soft_row_limit=*/chunk_size,
-    /*identifier_type=*/DataType::INT32,
     stream,
     mr);
   stream.synchronize();
@@ -410,8 +434,14 @@ int main(int argc, char** argv)
   auto const exec_ms = dbcompiler::queries::time_runs(/*num_runs=*/5, /*query_id=*/"TPC-H Q1", [&] {
     dbcompiler::TableScanOperator scan(
       &catalog, "lineitem", {0u, 1u, 2u, 3u, 4u, 5u, 6u}, chunk_size);
-    dbcompiler::LocalGroupbyOperator local_groupby(
-      &local_code, sizeof(int64_t) * 6, {0u, 1u}, key_column_types, local_agg_column_types);
+    dbcompiler::LocalGroupbyOperator local_groupby(&local_code,
+                                                   sizeof(int64_t) * 6,
+                                                   {0u, 1u},
+                                                   key_column_types,
+                                                   local_agg_column_types,
+                                                   /*mapping_preload_columns=*/{6u},
+                                                   /*aggregate_preload_columns=*/{2u, 3u, 4u, 5u},
+                                                   /*tile_rows=*/preagg_tile_rows);
     dbcompiler::GlobalGroupbyOperator global_groupby(
       &global_code, sizeof(int64_t) * 6, {0u, 1u}, key_column_types, final_agg_column_types);
     dbcompiler::Operator* pipeline_ops[] = {&scan, &local_groupby, &global_groupby};

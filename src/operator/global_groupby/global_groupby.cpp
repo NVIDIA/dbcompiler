@@ -82,6 +82,10 @@ GlobalGroupbyCodeContainer::GlobalGroupbyCodeContainer(NvrtcSource hasher_source
     accumulate_kernel_{ltoir_module_.get_function("global_groupby_accumulate_kernel")},
     extract_kernel_{ltoir_module_.get_function("global_groupby_extract_kernel")}
 {
+  // Opt the accumulate kernel into its max dynamic shared memory once, at construction, so the
+  // accumulate path never mutates the (shared) function attribute (a data race across concurrent
+  // operators). See set_max_dynamic_shared_memory.
+  set_max_dynamic_shared_memory(accumulate_kernel_);
 }
 
 GlobalGroupbyCodeContainer::GlobalGroupbyCodeContainer(NvvmSource groupby_source)
@@ -95,6 +99,10 @@ GlobalGroupbyCodeContainer::GlobalGroupbyCodeContainer(NvvmSource groupby_source
     accumulate_kernel_{ltoir_module_.get_function("global_groupby_accumulate_kernel")},
     extract_kernel_{ltoir_module_.get_function("global_groupby_extract_kernel")}
 {
+  // Opt the accumulate kernel into its max dynamic shared memory once, at construction, so the
+  // accumulate path never mutates the (shared) function attribute (a data race across concurrent
+  // operators). See set_max_dynamic_shared_memory.
+  set_max_dynamic_shared_memory(accumulate_kernel_);
 }
 
 JitTimings const& GlobalGroupbyCodeContainer::jit_timings() const
@@ -239,17 +247,14 @@ void GlobalGroupbyOperator::finalize(rmm::cuda_stream_view stream,
   }
   auto chunk_layouts_device = copy_to_device(host_layout_descriptors, stream, mr);
 
-  // Opt the accumulate kernel into the largest tile-buffer size any chunk needs (per-launch sizes
-  // below are <= this). Skipped entirely when nothing is staged.
+  // The accumulate kernel's dynamic shared-memory opt-in is set once at construction; here we only
+  // validate that the largest chunk's tile fits within it (per-launch sizes below are <= this).
   if (max_tile_buffer_bytes > 0) {
     int const smem_optin = max_shared_memory_per_block_optin();
     DBCOMPILER_EXPECTS(max_tile_buffer_bytes <= static_cast<std::size_t>(smem_optin),
                        "GlobalGroupbyOperator: preload tile exceeds the per-block shared-memory "
                        "limit; stage fewer/narrower columns or use a smaller tile_rows",
                        NotImplementedError);
-    DBCOMPILER_CU_TRY(cuFuncSetAttribute(code_->accumulate_kernel(),
-                                         CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
-                                         static_cast<int>(max_tile_buffer_bytes)));
   }
 
   // Accumulate every chunk into the shared table. The accumulate kernel runs once per chunk and is

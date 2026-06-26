@@ -70,10 +70,6 @@ namespace {
 
 constexpr dbcompiler::SizeType chunk_size = 200'000'000;
 
-// Rows per TMA-preload tile for the local groupby (a positive multiple of 128). The filter column
-// and the four measure columns are staged at this granularity.
-constexpr dbcompiler::SizeType preagg_tile_rows = 2048;
-
 // Projected lineitem columns:
 //   col 0: l_returnflag     (STRING,            DICT)
 //   col 1: l_linestatus     (STRING,            DICT)
@@ -440,8 +436,7 @@ int main(int argc, char** argv)
                                                    key_column_types,
                                                    local_agg_column_types,
                                                    /*mapping_preload_columns=*/{6u},
-                                                   /*aggregate_preload_columns=*/{2u, 3u, 4u, 5u},
-                                                   /*tile_rows=*/preagg_tile_rows);
+                                                   /*aggregate_preload_columns=*/{2u, 3u, 4u, 5u});
     dbcompiler::GlobalGroupbyOperator global_groupby(
       &global_code, sizeof(int64_t) * 6, {0u, 1u}, key_column_types, final_agg_column_types);
     dbcompiler::Operator* pipeline_ops[] = {&scan, &local_groupby, &global_groupby};

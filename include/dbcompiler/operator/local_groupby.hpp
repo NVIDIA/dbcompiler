@@ -220,7 +220,7 @@ class LocalGroupbyOperator : public Operator {
                        std::vector<SizeType> mapping_preload_columns   = {},
                        std::vector<SizeType> aggregate_preload_columns = {},
                        SizeType tile_rows                              = 1024,
-                       double occupancy_floor                          = 0.30);
+                       double occupancy_floor                          = 0.50);
 
   /**
    * @brief Groups one input table chunk and emits one partial grouped table.

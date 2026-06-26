@@ -413,11 +413,33 @@ OperatorState LocalGroupbyOperator::execute(std::unique_ptr<Table> input,
     ColumnLayoutResult aggregate_layout =
       input->column_layout(aggregate_preload_columns_, tile_rows_, stream);
 
+    // Pad the per-state stride to decrease shared-memory bank conflicts.
+    //
+    // When the stride in 4-byte words shares a factor with the 32 banks a given field's update
+    // collides across states. For example, if the state is 48B (12 words) and gcd(12, 32) = 4,
+    // then every same-field atomicAdd across states lands on only 8 of 32 banks -> a 4-way
+    // conflict. If we pad the stride to 56B, then gcd(14, 32) = 2, so every same-field atomicAdd
+    // across states lands on 16 of 32 banks -> a 2-way conflict. In general, we want the gcd to be
+    // as low as possible.
+    //
+    // The stride must be a multiple of the state's largest field alignment so each state stays
+    // aligned for its atomics. A state holding an 8-byte field (int64/double) is always sized to a
+    // multiple of 8, so `agg_state_size_ % 8 != 0` proves it is 4-byte-only and 4-byte alignment is
+    // enough. Choosing an *odd* number of alignment units then minimizes gcd with the 32 banks:
+    // 4-byte-only -> odd word count -> gcd 1 (conflict-free); has an 8-byte field -> odd count of
+    // 8B units -> gcd 2 (the int64 floor). Note: a 4-byte-only state whose size happens to be a
+    // multiple of 8 (e.g. 4x int32) is treated as 8-byte-aligned here and only reaches gcd 2;
+    // distinguishing it needs the field alignment, not just the byte size.
+    SizeType const agg_state_align = (agg_state_size_ % 8 == 0) ? 8 : 4;
+    SizeType agg_state_align_units = divide_round_up(agg_state_size_, agg_state_align);
+    if (agg_state_align_units % 2 == 0) { ++agg_state_align_units; }
+    SizeType const agg_state_stride = agg_state_align_units * agg_state_align;
+
     SizeType const mapping_threshold = compute_max_mapping_threshold(
       code_->preagg_mapping_kernel(), occupancy_floor_, mapping_layout.tile_buffer_bytes);
     SizeType const max_agg_locations =
       compute_max_agg_locations(code_->preagg_aggregate_kernel(),
-                                agg_state_size_,
+                                agg_state_stride,
                                 occupancy_floor_,
                                 aggregate_layout.tile_buffer_bytes);
     // The mapping kernel stores per-row group ids in uint8_t and uses 0xFF as the invalid sentinel
@@ -493,7 +515,7 @@ OperatorState LocalGroupbyOperator::execute(std::unique_ptr<Table> input,
         rmm::device_scalar<SizeType> output_count(0, stream, mr);
 
         unsigned int const aggregate_shared_bytes =
-          static_cast<unsigned int>(static_cast<std::size_t>(max_agg_locations) * agg_state_size_ +
+          static_cast<unsigned int>(static_cast<std::size_t>(max_agg_locations) * agg_state_stride +
                                     aggregate_layout.tile_buffer_bytes);
         {
           SizeType num_cols_arg      = num_cols;
@@ -505,7 +527,7 @@ OperatorState LocalGroupbyOperator::execute(std::unique_ptr<Table> input,
           SizeType const* rep_rows_ptr   = rep_rows.data();
           void** output_cols_ptr         = output_column_ptrs->data();
           SizeType* output_count_ptr     = output_count.data();
-          SizeType state_size_arg        = agg_state_size_;
+          SizeType state_size_arg        = agg_state_stride;
           SizeType threshold_arg         = cardinality_threshold;
           SizeType max_locations_arg     = max_agg_locations;
           void* args[]                   = {&aggregate_layout.cols,

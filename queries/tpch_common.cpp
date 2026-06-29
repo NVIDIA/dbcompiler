@@ -143,7 +143,8 @@ void register_and_load_tpch(Catalog* catalog,
                             std::size_t soft_row_limit,
                             DataType::TypeId identifier_type,
                             rmm::cuda_stream_view stream,
-                            rmm::device_async_resource_ref mr)
+                            rmm::device_async_resource_ref scratch_mr,
+                            rmm::device_async_resource_ref storage_mr)
 {
   DBCOMPILER_EXPECTS(catalog != nullptr, "register_and_load_tpch: catalog must not be null");
   DBCOMPILER_EXPECTS(!column_names.empty(),
@@ -164,8 +165,14 @@ void register_and_load_tpch(Catalog* catalog,
   }
 
   catalog->register_table(table_name, std::move(catalog_schema));
-  load_parquet_to_catalog(
-    *catalog, table_name, parquet_paths, column_names, soft_row_limit, stream, mr);
+  load_parquet_to_catalog(*catalog,
+                          table_name,
+                          parquet_paths,
+                          column_names,
+                          soft_row_limit,
+                          stream,
+                          scratch_mr,
+                          storage_mr);
 }
 
 }  // namespace dbcompiler::queries

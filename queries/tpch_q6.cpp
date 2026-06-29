@@ -36,8 +36,6 @@ where
 #include <dbcompiler/types.hpp>
 
 #include <rmm/cuda_stream_view.hpp>
-#include <rmm/mr/cuda_memory_resource.hpp>
-#include <rmm/mr/pool_memory_resource.hpp>
 #include <rmm/resource_ref.hpp>
 
 #include <cuda_runtime.h>
@@ -156,14 +154,11 @@ int main(int argc, char** argv)
   if (!cmd_arguments) { return 1; }
 
   // Force the primary CUDA context to initialize before any driver-API calls for LTOIRModule.
-  DBCOMPILER_CUDA_TRY(cudaFree(nullptr));
-
-  // Initialize the memory pool.
   rmm::cuda_stream_view stream = rmm::cuda_stream_default;
-  rmm::mr::cuda_memory_resource cuda_mr;
-  rmm::mr::pool_memory_resource<rmm::mr::cuda_memory_resource> pool_mr{
-    &cuda_mr, dbcompiler::queries::device_memory_pool_size()};
-  rmm::device_async_resource_ref mr{&pool_mr};
+  dbcompiler::queries::MemoryResources memory_resources =
+    dbcompiler::queries::make_query_mr(cmd_arguments->input_location);
+  rmm::device_async_resource_ref mr         = memory_resources.scratch;
+  rmm::device_async_resource_ref storage_mr = memory_resources.storage;
 
   using dbcompiler::DataType;
 
@@ -179,7 +174,8 @@ int main(int argc, char** argv)
     /*soft_row_limit=*/100'000'000,
     /*identifier_type=*/DataType::INT32,
     stream,
-    mr);
+    mr,
+    storage_mr);
   stream.synchronize();
 
   // 2. JIT compile the four aggregate fragments and the filter predicate.

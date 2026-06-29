@@ -14,6 +14,7 @@
 
 #include <dbcompiler/catalog.hpp>
 #include <dbcompiler/error.hpp>
+#include <dbcompiler/runtime/thp_host_memory_resource.hpp>
 #include <dbcompiler/types.hpp>
 #include <dbcompiler/utilities/parquet_loader.hpp>
 
@@ -199,7 +200,7 @@ TEST_F(ParquetLoaderTest, HappyPathSingleFile)
   catalog.register_table("t", {{"a", DataType{DataType::INT32}}});
 
   dbcompiler::load_parquet_to_catalog(
-    catalog, "t", {path}, {"col"}, /*soft_row_limit=*/150, stream(), mr());
+    catalog, "t", {path}, {"col"}, /*soft_row_limit=*/150, stream(), mr(), mr());
 
   EXPECT_EQ(total_rows(catalog, "t"), input_values.size());
   auto const loaded = read_all_partition_values<int32_t>(catalog, "t", 0, stream());
@@ -241,6 +242,7 @@ TEST_F(ParquetLoaderTest, HappyPathMultiFile)
                                       {"col"},
                                       /*soft_row_limit=*/175,
                                       stream(),
+                                      mr(),
                                       mr());
 
   EXPECT_EQ(total_rows(catalog, "t"), first_values.size() + second_values.size());
@@ -273,7 +275,7 @@ TEST_F(ParquetLoaderTest, OversizedRowGroup)
 
   // Soft limit smaller than the single row group.
   dbcompiler::load_parquet_to_catalog(
-    catalog, "t", {path}, {"col"}, /*soft_row_limit=*/100, stream(), mr());
+    catalog, "t", {path}, {"col"}, /*soft_row_limit=*/100, stream(), mr(), mr());
 
   EXPECT_EQ(total_rows(catalog, "t"), input_values.size());
   auto const loaded = read_all_partition_values<int32_t>(catalog, "t", 0, stream());
@@ -298,7 +300,7 @@ TEST_F(ParquetLoaderTest, CastDecimalScaleRebase)
   catalog.register_table("t", {{"a", DataType{DataType::DECIMAL64, /*scale=*/2}}});
 
   dbcompiler::load_parquet_to_catalog(
-    catalog, "t", {path}, {"col"}, /*soft_row_limit=*/100, stream(), mr());
+    catalog, "t", {path}, {"col"}, /*soft_row_limit=*/100, stream(), mr(), mr());
 
   EXPECT_EQ(total_rows(catalog, "t"), source_values.size());
   auto const loaded = read_all_partition_values<int64_t>(catalog, "t", 0, stream());
@@ -325,7 +327,7 @@ TEST_F(ParquetLoaderTest, CastWidening)
   catalog.register_table("t", {{"a", DataType{DataType::INT64}}});
 
   dbcompiler::load_parquet_to_catalog(
-    catalog, "t", {path}, {"col"}, /*soft_row_limit=*/100, stream(), mr());
+    catalog, "t", {path}, {"col"}, /*soft_row_limit=*/100, stream(), mr(), mr());
 
   EXPECT_EQ(total_rows(catalog, "t"), source_values.size());
   auto const loaded = read_all_partition_values<int64_t>(catalog, "t", 0, stream());
@@ -365,6 +367,7 @@ TEST_F(ParquetLoaderTest, RejectsMixedParquetTypesAcrossFiles)
                                                    {"col"},
                                                    /*soft_row_limit=*/100,
                                                    stream(),
+                                                   mr(),
                                                    mr()),
                dbcompiler::LogicError);
 }
@@ -384,7 +387,7 @@ TEST_F(ParquetLoaderTest, RejectsUnknownColumn)
   catalog.register_table("t", {{"a", DataType{DataType::INT32}}});
 
   EXPECT_THROW(dbcompiler::load_parquet_to_catalog(
-                 catalog, "t", {path}, {"missing"}, /*soft_row_limit=*/100, stream(), mr()),
+                 catalog, "t", {path}, {"missing"}, /*soft_row_limit=*/100, stream(), mr(), mr()),
                dbcompiler::LogicError);
 }
 
@@ -404,7 +407,7 @@ TEST_F(ParquetLoaderTest, RejectsUnsupportedCast)
   catalog.register_table("t", {{"a", DataType{DataType::STRING}}});
 
   EXPECT_THROW(dbcompiler::load_parquet_to_catalog(
-                 catalog, "t", {path}, {"col"}, /*soft_row_limit=*/100, stream(), mr()),
+                 catalog, "t", {path}, {"col"}, /*soft_row_limit=*/100, stream(), mr(), mr()),
                dbcompiler::LogicError);
 }
 
@@ -423,7 +426,7 @@ TEST_F(ParquetLoaderTest, RejectsColumnCountMismatch)
   catalog.register_table("t", {{"a", DataType{DataType::INT32}}, {"b", DataType{DataType::INT32}}});
 
   EXPECT_THROW(dbcompiler::load_parquet_to_catalog(
-                 catalog, "t", {path}, {"col"}, /*soft_row_limit=*/100, stream(), mr()),
+                 catalog, "t", {path}, {"col"}, /*soft_row_limit=*/100, stream(), mr(), mr()),
                dbcompiler::LogicError);
 }
 
@@ -445,7 +448,7 @@ TEST_F(ParquetLoaderTest, NullableCatalogAcceptsRequiredParquetColumn)
   catalog.register_table("t", {{"a", DataType{DataType::INT32, /*nullable=*/true}}});
 
   dbcompiler::load_parquet_to_catalog(
-    catalog, "t", {path}, {"col"}, /*soft_row_limit=*/100, stream(), mr());
+    catalog, "t", {path}, {"col"}, /*soft_row_limit=*/100, stream(), mr(), mr());
 
   EXPECT_EQ(total_rows(catalog, "t"), values.size());
   for (auto const& partition : catalog.get_partitions("t")) {
@@ -476,7 +479,7 @@ TEST_F(ParquetLoaderTest, NonNullableCatalogAcceptsOptionalParquetWithNoActualNu
   catalog.register_table("t", {{"a", DataType{DataType::INT32, /*nullable=*/false}}});
 
   dbcompiler::load_parquet_to_catalog(
-    catalog, "t", {path}, {"col"}, /*soft_row_limit=*/100, stream(), mr());
+    catalog, "t", {path}, {"col"}, /*soft_row_limit=*/100, stream(), mr(), mr());
 
   EXPECT_EQ(total_rows(catalog, "t"), values.size());
   for (auto const& partition : catalog.get_partitions("t")) {
@@ -504,7 +507,7 @@ TEST_F(ParquetLoaderTest, NonNullableCatalogRejectsActualNulls)
   catalog.register_table("t", {{"a", DataType{DataType::INT32, /*nullable=*/false}}});
 
   EXPECT_THROW(dbcompiler::load_parquet_to_catalog(
-                 catalog, "t", {path}, {"col"}, /*soft_row_limit=*/100, stream(), mr()),
+                 catalog, "t", {path}, {"col"}, /*soft_row_limit=*/100, stream(), mr(), mr()),
                dbcompiler::LogicError);
 }
 
@@ -525,7 +528,7 @@ TEST_F(ParquetLoaderTest, AppendsToExistingPartitions)
   catalog.append_partition("t", dbcompiler::test::make_int32_table(existing_values, stream()));
 
   dbcompiler::load_parquet_to_catalog(
-    catalog, "t", {path}, {"col"}, /*soft_row_limit=*/100, stream(), mr());
+    catalog, "t", {path}, {"col"}, /*soft_row_limit=*/100, stream(), mr(), mr());
 
   EXPECT_EQ(total_rows(catalog, "t"), existing_values.size() + new_values.size());
   auto const loaded = read_all_partition_values<int32_t>(catalog, "t", 0, stream());
@@ -534,6 +537,37 @@ TEST_F(ParquetLoaderTest, AppendsToExistingPartitions)
   expected.insert(expected.end(), existing_values.begin(), existing_values.end());
   expected.insert(expected.end(), new_values.begin(), new_values.end());
   EXPECT_EQ(loaded, expected);
+}
+
+TEST_F(ParquetLoaderTest, RelocatesToDistinctStorageResource)
+{
+  // A storage resource distinct from the scratch resource flips the relocation gate: each finished
+  // partition is copied into storage_mr (host, THP-backed where available) and the device scratch
+  // is freed. Loaded values must match a same-resource load. Declared before the catalog so it
+  // outlives the column buffers it owns.
+  dbcompiler::THPHostMemoryResource storage_mr;
+
+  std::vector<int32_t> input_values(500);
+  for (std::size_t row_idx = 0; row_idx < input_values.size(); ++row_idx) {
+    input_values[row_idx] = static_cast<int32_t>(row_idx) * 7 - 3;
+  }
+  std::string const path = make_path("relocate.parquet");
+  write_single_column_parquet(path,
+                              "col",
+                              cudf::data_type{cudf::type_id::INT32},
+                              input_values,
+                              /*row_group_size_rows=*/64,
+                              stream());
+
+  dbcompiler::Catalog catalog;
+  catalog.register_table("t", {{"a", DataType{DataType::INT32}}});
+
+  dbcompiler::load_parquet_to_catalog(
+    catalog, "t", {path}, {"col"}, /*soft_row_limit=*/100, stream(), mr(), storage_mr);
+
+  EXPECT_EQ(total_rows(catalog, "t"), input_values.size());
+  auto const loaded = read_all_partition_values<int32_t>(catalog, "t", 0, stream());
+  EXPECT_EQ(loaded, input_values);
 }
 
 }  // namespace

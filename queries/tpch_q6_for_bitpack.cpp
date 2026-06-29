@@ -42,8 +42,6 @@ revenue.
 #include <dbcompiler/utilities/parquet_loader.hpp>
 
 #include <rmm/cuda_stream_view.hpp>
-#include <rmm/mr/cuda_memory_resource.hpp>
-#include <rmm/mr/pool_memory_resource.hpp>
 #include <rmm/resource_ref.hpp>
 
 #include <cuda_runtime.h>
@@ -154,13 +152,11 @@ int main(int argc, char** argv)
   if (!cmd_arguments) { return 1; }
 
   // Force the primary CUDA context to initialize before any driver-API calls for LTOIRModule.
-  DBCOMPILER_CUDA_TRY(cudaFree(nullptr));
-
   rmm::cuda_stream_view stream = rmm::cuda_stream_default;
-  rmm::mr::cuda_memory_resource cuda_mr;
-  rmm::mr::pool_memory_resource<rmm::mr::cuda_memory_resource> pool_mr{
-    &cuda_mr, dbcompiler::queries::device_memory_pool_size()};
-  rmm::device_async_resource_ref mr{&pool_mr};
+  dbcompiler::queries::MemoryResources memory_resources =
+    dbcompiler::queries::make_query_mr(cmd_arguments->input_location);
+  rmm::device_async_resource_ref mr         = memory_resources.scratch;
+  rmm::device_async_resource_ref storage_mr = memory_resources.storage;
 
   using dbcompiler::Compression;
   using dbcompiler::DataType;
@@ -183,7 +179,8 @@ int main(int argc, char** argv)
     {"l_quantity", "l_extendedprice", "l_discount", "l_shipdate"},
     /*soft_row_limit=*/700'000'000,
     stream,
-    mr);
+    mr,
+    storage_mr);
   stream.synchronize();
 
   std::string const filter_src = build_filter_src();

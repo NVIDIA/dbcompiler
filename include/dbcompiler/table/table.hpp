@@ -160,6 +160,18 @@ class Table {
                                             std::vector<SizeType> const& projection) const;
 
   /**
+   * @brief Creates an owning deep copy of this table's buffers in `mr`.
+   *
+   * Column data, varlen, validity, and position-list buffers are copied onto `stream`. Columns that
+   * share a position list in this table share the corresponding copied position list in the result.
+   *
+   * @param[in] stream CUDA stream used for async copies.
+   * @param[in] mr     Device memory resource used for copied buffers.
+   */
+  [[nodiscard]] std::unique_ptr<Table> copy(rmm::cuda_stream_view stream,
+                                            rmm::device_async_resource_ref mr) const;
+
+  /**
    * @brief Releases all columns from this table.
    *
    * After this call the table is in a moved-from state.

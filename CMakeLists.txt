@@ -109,6 +109,7 @@ add_library(dbcompiler
   src/primitive/concatenate.cu
   src/primitive/hash_map.cpp
   src/runtime/execute.cpp
+  src/runtime/thp_host_memory_resource.cpp
   src/table/null_mask.cu
   src/table/buffer.cpp
   src/table/column.cpp

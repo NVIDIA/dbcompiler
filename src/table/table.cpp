@@ -18,7 +18,44 @@
 #include <dbcompiler/utilities/helper.hpp>
 #include <dbcompiler/utilities/memory.hpp>
 
+#include <cuda_runtime.h>
+
+#include <cstddef>
+#include <memory>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
 namespace dbcompiler {
+
+namespace {
+
+std::shared_ptr<PositionList> copy_pos_list(
+  std::shared_ptr<PositionList> const& pos_list,
+  std::unordered_map<PositionList const*, std::shared_ptr<PositionList>>& copied_by_original,
+  rmm::cuda_stream_view stream,
+  rmm::device_async_resource_ref mr)
+{
+  if (pos_list == nullptr) { return nullptr; }
+  auto const it = copied_by_original.find(pos_list.get());
+  if (it != copied_by_original.end()) { return it->second; }
+
+  SizeType const count = pos_list->size();
+  rmm::device_uvector<SizeType> indices(static_cast<std::size_t>(count), stream, mr);
+  if (count > 0) {
+    DBCOMPILER_CUDA_TRY(cudaMemcpyAsync(indices.data(),
+                                        pos_list->data(),
+                                        static_cast<std::size_t>(count) * sizeof(SizeType),
+                                        cudaMemcpyDefault,
+                                        stream.value()));
+  }
+
+  std::shared_ptr<PositionList> copied = PositionList::from_device_uvector(std::move(indices));
+  copied_by_original.emplace(pos_list.get(), copied);
+  return copied;
+}
+
+}  // namespace
 
 Table::Table(SizeType num_rows, std::vector<std::unique_ptr<Column>> columns)
   : num_rows_(num_rows), columns_(std::move(columns))
@@ -233,6 +270,31 @@ std::unique_ptr<Table> Table::view(SizeType start_idx,
                                                     std::move(varlen_view)));
   }
   return std::make_unique<Table>(slice_rows, std::move(view_columns));
+}
+
+std::unique_ptr<Table> Table::copy(rmm::cuda_stream_view stream,
+                                   rmm::device_async_resource_ref mr) const
+{
+  std::vector<std::unique_ptr<Column>> copied_columns;
+  copied_columns.reserve(columns_.size());
+  std::unordered_map<PositionList const*, std::shared_ptr<PositionList>> copied_pos_lists;
+
+  for (auto const& column : columns_) {
+    Buffer data{column->data(), column->data_size(), column->data_compression()};
+    Buffer validity{column->validity(), column->validity_size()};
+    Buffer varlen{column->varlen(), column->varlen_size()};
+    std::shared_ptr<PositionList> pos_list =
+      copy_pos_list(column->pos_list(), copied_pos_lists, stream, mr);
+
+    copied_columns.push_back(std::make_unique<Column>(column->type(),
+                                                      column->num_rows(),
+                                                      data.copy(stream, mr),
+                                                      validity.copy(stream, mr),
+                                                      varlen.copy(stream, mr),
+                                                      std::move(pos_list)));
+  }
+
+  return std::make_unique<Table>(num_rows_, std::move(copied_columns));
 }
 
 }  // namespace dbcompiler

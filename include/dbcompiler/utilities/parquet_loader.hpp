@@ -53,6 +53,12 @@ namespace dbcompiler {
  * Any partitions previously appended to `table_name` are preserved; new partitions are appended
  * to the existing list.
  *
+ * Loading uses two resources: `scratch_mr` for all transient work (the cudf parquet read, casts,
+ * and compression temporaries) and `storage_mr` for the final, persistent column buffers. When the
+ * two differ, each finished partition's buffers are copied from `scratch_mr` into `storage_mr` and
+ * the device scratch is freed, so the catalog holds the table in `storage_mr` while scratch stays
+ * on the device. Passing the same resource for both skips the copy.
+ *
  * @param[in,out] catalog        Catalog containing the registered table; must outlive the call.
  * @param[in]     table_name     Name of the registered catalog table.
  * @param[in]     parquet_paths  Parquet files to load, in order.
@@ -61,7 +67,10 @@ namespace dbcompiler {
  * @param[in]     soft_row_limit Soft upper bound on rows per emitted partition; a single row
  *                               group exceeding this value is emitted alone.
  * @param[in]     stream         CUDA stream used for device operations.
- * @param[in]     mr             Device memory resource used for allocations.
+ * @param[in]     scratch_mr     Device memory resource for transient load work (cudf read, casts,
+ *                               compression scratch).
+ * @param[in]     storage_mr     Memory resource for the persistent partition buffers. Pass the same
+ *                               resource as `scratch_mr` to keep the table where it was built.
  *
  * @throw LogicError if `table_name` is not registered, `column_names.size()` differs from the
  *        registered schema's column count, `parquet_paths` or `column_names` is empty, a name in
@@ -75,6 +84,7 @@ void load_parquet_to_catalog(Catalog& catalog,
                              std::vector<std::string> const& column_names,
                              std::size_t soft_row_limit,
                              rmm::cuda_stream_view stream,
-                             rmm::device_async_resource_ref mr);
+                             rmm::device_async_resource_ref scratch_mr,
+                             rmm::device_async_resource_ref storage_mr);
 
 }  // namespace dbcompiler

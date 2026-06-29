@@ -135,6 +135,13 @@ class CUDAError : public std::runtime_error {
 };
 
 /**
+ * @brief Exception thrown for operating system or runtime environment failures.
+ */
+class SystemError : public std::runtime_error {
+  using std::runtime_error::runtime_error;
+};
+
+/**
  * @brief Exception thrown for features that are not yet implemented.
  */
 class NotImplementedError : public std::runtime_error {

@@ -55,8 +55,6 @@ order by
 #include <dbcompiler/types.hpp>
 
 #include <rmm/cuda_stream_view.hpp>
-#include <rmm/mr/cuda_memory_resource.hpp>
-#include <rmm/mr/pool_memory_resource.hpp>
 #include <rmm/resource_ref.hpp>
 
 #include <cuda_runtime.h>
@@ -329,13 +327,11 @@ int main(int argc, char** argv)
   auto const cmd_arguments = dbcompiler::queries::parse_cmd_arguments(argc, argv);
   if (!cmd_arguments) { return 1; }
 
-  DBCOMPILER_CUDA_TRY(cudaFree(nullptr));
-
   rmm::cuda_stream_view stream = rmm::cuda_stream_default;
-  rmm::mr::cuda_memory_resource cuda_mr;
-  rmm::mr::pool_memory_resource<rmm::mr::cuda_memory_resource> pool_mr{
-    &cuda_mr, dbcompiler::queries::device_memory_pool_size()};
-  rmm::device_async_resource_ref mr{&pool_mr};
+  dbcompiler::queries::MemoryResources memory_resources =
+    dbcompiler::queries::make_query_mr(cmd_arguments->input_location);
+  rmm::device_async_resource_ref mr         = memory_resources.scratch;
+  rmm::device_async_resource_ref storage_mr = memory_resources.storage;
 
   using dbcompiler::DataType;
 
@@ -350,7 +346,8 @@ int main(int argc, char** argv)
     /*soft_row_limit=*/chunk_size,
     /*identifier_type=*/DataType::INT64,
     stream,
-    mr);
+    mr,
+    storage_mr);
   dbcompiler::queries::register_and_load_tpch(
     &catalog,
     "lineitem",
@@ -360,7 +357,8 @@ int main(int argc, char** argv)
     /*soft_row_limit=*/chunk_size,
     /*identifier_type=*/DataType::INT64,
     stream,
-    mr);
+    mr,
+    storage_mr);
   stream.synchronize();
 
   std::vector<DataType> const key_column_types    = {DataType{DataType::STRING}};

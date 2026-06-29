@@ -32,6 +32,14 @@ Buffer::Buffer(void const* data, std::size_t size, Compression compression)
                      "Buffer: size must be 0 when the data pointer is null");
 }
 
+Buffer Buffer::copy(rmm::cuda_stream_view stream, rmm::device_async_resource_ref mr) const
+{
+  if (empty()) { return Buffer{}; }
+  std::unique_ptr<rmm::device_buffer> storage =
+    std::make_unique<rmm::device_buffer>(data_, size_, stream, mr);
+  return Buffer{std::move(storage), compression_};
+}
+
 std::unique_ptr<rmm::device_buffer> Buffer::release()
 {
   DBCOMPILER_EXPECTS(storage_ != nullptr, "Buffer::release() requires an owning buffer");

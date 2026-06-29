@@ -242,6 +242,7 @@ def run_one_query(
     timeout_s: float,
     rtol: Decimal,
     atol: Decimal,
+    input_location: str,
 ) -> QueryReport:
     reference_name = f"q{query_number:02d}.parquet"
     report = QueryReport(name=binary.name, reference_name=reference_name, status=status_error)
@@ -253,10 +254,14 @@ def run_one_query(
         return report
 
     # The binary writes "<name>.parquet" into its working directory, so run it in out_dir
-    # and pass an absolute dataset path (its cwd is not the repo root).
+    # and pass an absolute dataset path (its cwd is not the repo root). Forward the input-location
+    # flag only for the non-default (host) case so device runs invoke the binary exactly as before.
+    command = [str(binary), str(dataset_dir)]
+    if input_location != "device":
+        command += ["--input-location", input_location]
     try:
         completed = subprocess.run(
-            [str(binary), str(dataset_dir)],
+            command,
             cwd=str(out_dir),
             env=run_env,
             capture_output=True,
@@ -375,6 +380,7 @@ def render_report(
     lines.append(f"- Dataset: `{meta['dataset_dir']}`")
     lines.append(f"- References: `{meta['reference_dir']}` (parquet)")
     lines.append(f"- Build dir: `{meta['build_dir']}`")
+    lines.append(f"- Input location: {meta['input_location']}")
     for gpu_line in gpu_info:
         lines.append(f"- {gpu_line}")
     lines.append("")
@@ -505,6 +511,13 @@ def main() -> int:
         action="store_true",
         help="Keep the query output parquets instead of deleting the temp dir",
     )
+    parser.add_argument(
+        "--input-location",
+        choices=("device", "host"),
+        default="device",
+        help="Where each query stages its loaded input table; forwarded to every query binary as "
+        "--input-location (default: device, which sends no flag for backward compatibility)",
+    )
     args = parser.parse_args()
 
     dataset_dir = args.dataset_dir.resolve()
@@ -560,6 +573,7 @@ def main() -> int:
                 args.timeout,
                 rtol,
                 atol,
+                args.input_location,
             )
             reports.append(report)
             summary = status_marker[report.status]
@@ -577,6 +591,7 @@ def main() -> int:
         "dataset_dir": str(dataset_dir),
         "reference_dir": str(reference_dir),
         "build_dir": str(build_dir),
+        "input_location": args.input_location,
     }
     report_text = render_report(reports, meta, collect_gpu_info())
     args.report.write_text(report_text, encoding="utf-8")

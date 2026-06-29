@@ -45,7 +45,11 @@ namespace dbcompiler::queries {
  *                                 Non-identifier integer columns (e.g. l_linenumber) are always
  *                                 INT32 regardless.
  * @param[in]     stream           CUDA stream used for device operations.
- * @param[in]     mr               Device memory resource used for allocations.
+ * @param[in]     scratch_mr       Device memory resource for transient load work (cudf read, casts,
+ *                                 compression scratch).
+ * @param[in]     storage_mr       Memory resource for the persistent partition buffers. Pass the
+ *                                 same resource as `scratch_mr` to keep the table on the device;
+ *                                 pass a host resource to stage the loaded table in host memory.
  *
  * @throw LogicError if `catalog` is null, `table_name` is not a supported TPC-H table, any name
  *        in `column_names` is not part of that table's schema, or `identifier_type` is not INT32
@@ -62,6 +66,7 @@ void register_and_load_tpch(Catalog* catalog,
                             std::size_t soft_row_limit,
                             DataType::TypeId identifier_type,
                             rmm::cuda_stream_view stream,
-                            rmm::device_async_resource_ref mr);
+                            rmm::device_async_resource_ref scratch_mr,
+                            rmm::device_async_resource_ref storage_mr);
 
 }  // namespace dbcompiler::queries

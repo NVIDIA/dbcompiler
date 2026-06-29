@@ -14,7 +14,9 @@
 
 #include <dbcompiler/compression/compression.hpp>
 
+#include <rmm/cuda_stream_view.hpp>
 #include <rmm/device_buffer.hpp>
+#include <rmm/resource_ref.hpp>
 
 #include <cstddef>
 #include <memory>
@@ -90,6 +92,14 @@ class Buffer {
    * @brief Returns whether the buffer is empty.
    */
   [[nodiscard]] bool empty() const { return data_ == nullptr; }
+
+  /**
+   * @brief Copies this buffer's bytes into `mr`, preserving the compression scheme.
+   *
+   * Empty buffers stay empty. Owning and non-owning buffers are both copied into a new owning
+   * buffer.
+   */
+  [[nodiscard]] Buffer copy(rmm::cuda_stream_view stream, rmm::device_async_resource_ref mr) const;
 
   /**
    * @brief Transfers owning storage out; the buffer becomes empty.

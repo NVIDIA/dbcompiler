@@ -13,6 +13,7 @@
 #include "helper.hpp"
 
 #include <dbcompiler/error.hpp>
+#include <dbcompiler/runtime/thp_host_memory_resource.hpp>
 #include <dbcompiler/table/cudf_conversion.hpp>
 #include <dbcompiler/utilities/helper.hpp>
 
@@ -21,10 +22,19 @@
 #include <cudf/table/table.hpp>
 #include <cudf/table/table_view.hpp>
 
+#include <rmm/mr/cuda_memory_resource.hpp>
+#include <rmm/mr/pool_memory_resource.hpp>
+
 #include <cuda_runtime.h>
+
+#include <unistd.h>
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdio>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <memory>
 #include <optional>
@@ -37,11 +47,34 @@ namespace dbcompiler::queries {
 std::optional<CmdArguments> parse_cmd_arguments(int argc, char** argv)
 {
   char const* program_name = argv != nullptr && argc > 0 && argv[0] != nullptr ? argv[0] : "query";
-  if (argv == nullptr || argc != 2 || argv[1] == nullptr || std::string{argv[1]}.empty()) {
-    std::cerr << "usage: " << program_name << " <tpch_dataset_path>\n";
+  auto const print_usage   = [&]() {
+    std::cerr << "usage: " << program_name
+              << " <tpch_dataset_path> [--input-location <device|host>]\n";
+  };
+  if (argv == nullptr || argc < 2 || argv[1] == nullptr || std::string{argv[1]}.empty()) {
+    print_usage();
     return std::nullopt;
   }
-  return CmdArguments{std::string{argv[1]}};
+
+  CmdArguments arguments{std::string{argv[1]}, InputLocation::device};
+  for (int arg_idx = 2; arg_idx < argc; ++arg_idx) {
+    std::string const arg = argv[arg_idx] != nullptr ? argv[arg_idx] : "";
+    if (arg == "--input-location" && arg_idx + 1 < argc && argv[arg_idx + 1] != nullptr) {
+      std::string const value = argv[++arg_idx];
+      if (value == "device") {
+        arguments.input_location = InputLocation::device;
+      } else if (value == "host") {
+        arguments.input_location = InputLocation::host;
+      } else {
+        print_usage();
+        return std::nullopt;
+      }
+    } else {
+      print_usage();
+      return std::nullopt;
+    }
+  }
+  return arguments;
 }
 
 std::string tpch_table_path(std::string const& dataset_path, std::string const& table_file_name)
@@ -89,6 +122,109 @@ std::size_t device_memory_pool_size()
   constexpr std::size_t pool_memory_alignment = 256;
   std::size_t const pool_size                 = dbcompiler::divide_round_up(total_bytes * 9, 10);
   return dbcompiler::divide_round_up(pool_size, pool_memory_alignment) * pool_memory_alignment;
+}
+
+namespace {
+
+// Total host memory in bytes across CPU-bearing NUMA nodes. On GH200 the GPU HBM is exposed as a
+// CPU-less NUMA node that is counted in global /proc/meminfo MemTotal. Summing only nodes that have
+// CPUs yields the true host RAM, so the host pool isn't sized against device memory.
+// Returns 0 if the NUMA sysfs is unavailable (non-NUMA system), so the caller falls back to global
+// MemTotal.
+std::size_t cpu_numa_memory_bytes()
+{
+  namespace fs = std::filesystem;
+  std::error_code ec;
+  fs::path const node_root{"/sys/devices/system/node"};
+  if (!fs::is_directory(node_root, ec)) { return 0; }
+
+  std::size_t total_kb = 0;
+  for (auto const& entry : fs::directory_iterator{node_root, ec}) {
+    if (entry.path().filename().string().rfind("node", 0) != 0) { continue; }
+
+    // CPU-less nodes (e.g. the GPU's HBM) have an empty cpulist; skip them.
+    std::ifstream cpulist_file{entry.path() / "cpulist"};
+    std::string cpulist;
+    std::getline(cpulist_file, cpulist);
+    if (cpulist.empty()) { continue; }
+
+    std::ifstream meminfo_file{entry.path() / "meminfo"};
+    std::string line;
+    while (std::getline(meminfo_file, line)) {
+      unsigned long kb = 0;
+      // Per-node line format: "Node 0 MemTotal:       493539248 kB".
+      if (std::sscanf(line.c_str(), "Node %*d MemTotal: %lu kB", &kb) == 1) {
+        total_kb += kb;
+        break;
+      }
+    }
+  }
+  return total_kb * 1024;
+}
+
+}  // namespace
+
+std::size_t host_memory_pool_size(std::size_t allocation_alignment)
+{
+  // RMM pool sizes must be 256 B-aligned; upstream THP allocations also need whole-page multiples.
+  constexpr std::size_t pool_memory_alignment = 256;
+  DBCOMPILER_EXPECTS(allocation_alignment >= pool_memory_alignment &&
+                       allocation_alignment % pool_memory_alignment == 0,
+                     "host_memory_pool_size: allocation alignment must be a multiple of 256 B");
+
+  if (char const* const override_bytes = std::getenv("DBCOMPILER_HOST_POOL_BYTES")) {
+    std::size_t const requested = std::strtoull(override_bytes, nullptr, 10);
+    DBCOMPILER_EXPECTS(requested >= allocation_alignment,
+                       "DBCOMPILER_HOST_POOL_BYTES must be at least the allocation alignment");
+    return requested / allocation_alignment * allocation_alignment;
+  }
+
+  // Size against host (CPU NUMA node) RAM, not global MemTotal: on GH200 the latter includes the
+  // GPU HBM, so 80% of it would over-reserve the host node. Fall back to global MemTotal when not
+  // on a NUMA system.
+  std::size_t host_bytes = cpu_numa_memory_bytes();
+  if (host_bytes == 0) {
+    long const num_pages = sysconf(_SC_PHYS_PAGES);
+    long const page_size = sysconf(_SC_PAGE_SIZE);
+    DBCOMPILER_EXPECTS(num_pages > 0 && page_size > 0, "host_memory_pool_size: sysconf failed");
+    host_bytes = static_cast<std::size_t>(num_pages) * static_cast<std::size_t>(page_size);
+  }
+
+  // 80% of host RAM (divide first to avoid overflow).
+  std::size_t const eighty_percent = host_bytes / 10 * 8;
+  return eighty_percent / allocation_alignment * allocation_alignment;
+}
+
+MemoryResources make_query_mr(InputLocation input_location)
+{
+  // Force CUDA context creation before sizing the device pool (cudaMemGetInfo) and before any host
+  // registration.
+  DBCOMPILER_CUDA_TRY(cudaFree(nullptr));
+
+  auto cuda_mr     = std::make_unique<rmm::mr::cuda_memory_resource>();
+  auto device_pool = std::make_unique<rmm::mr::pool_memory_resource<rmm::mr::cuda_memory_resource>>(
+    cuda_mr.get(), device_memory_pool_size());
+  rmm::device_async_resource_ref const scratch{*device_pool};
+
+  // Host input storage is opt-in: only build the pool when host is requested.
+  // With initial == maximum, the pool reserves its whole arena once.
+  std::unique_ptr<THPHostMemoryResource> host_mr;
+  std::unique_ptr<rmm::mr::pool_memory_resource<THPHostMemoryResource>> host_pool;
+  rmm::device_async_resource_ref storage = scratch;
+  if (input_location == InputLocation::host) {
+    host_mr                          = std::make_unique<THPHostMemoryResource>();
+    std::size_t const host_pool_size = host_memory_pool_size(host_mr->huge_page_size());
+    host_pool = std::make_unique<rmm::mr::pool_memory_resource<THPHostMemoryResource>>(
+      host_mr.get(), host_pool_size, host_pool_size);
+    storage = rmm::device_async_resource_ref{*host_pool};
+  }
+
+  return MemoryResources{std::move(cuda_mr),
+                         std::move(device_pool),
+                         std::move(host_mr),
+                         std::move(host_pool),
+                         scratch,
+                         storage};
 }
 
 void write_cudf_table_to_parquet(std::unique_ptr<cudf::table> table,

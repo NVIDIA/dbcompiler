@@ -12,10 +12,13 @@
 
 #pragma once
 
+#include <dbcompiler/runtime/thp_host_memory_resource.hpp>
 #include <dbcompiler/table/table.hpp>
 #include <dbcompiler/utilities/nvtx.hpp>
 
 #include <rmm/cuda_stream_view.hpp>
+#include <rmm/mr/cuda_memory_resource.hpp>
+#include <rmm/mr/pool_memory_resource.hpp>
 #include <rmm/resource_ref.hpp>
 
 #include <chrono>
@@ -31,14 +34,19 @@ class table;
 
 namespace dbcompiler::queries {
 
+/// Where the loaded input table is stored: device memory (default) or THP-backed host memory.
+enum class InputLocation { device, host };
+
 struct CmdArguments {
   std::string dataset_path;
+  InputLocation input_location = InputLocation::device;
 };
 
 /**
  * @brief Parses query executable arguments.
  *
- * Prints a short usage line to stderr and returns `std::nullopt` if the argument is missing.
+ * Accepts `<tpch_dataset_path> [--input-location <device|host>]`. Prints a short usage line to
+ * stderr and returns `std::nullopt` if the arguments are missing or invalid.
  *
  * @param[in] argc Argument count from `main`.
  * @param[in] argv Argument values from `main`.
@@ -83,6 +91,49 @@ struct CmdArguments {
  * @return Pool size in bytes.
  */
 [[nodiscard]] std::size_t device_memory_pool_size();
+
+/**
+ * @brief Returns the host-memory pool size for host-backed table storage.
+ *
+ * Defaults to 80% of total host RAM, rounded down to the upstream allocation alignment.
+ * Overridable via the `DBCOMPILER_HOST_POOL_BYTES` environment variable.
+ *
+ * @param[in] allocation_alignment Alignment/granularity used by the upstream memory resource.
+ * @return Pool size in bytes.
+ */
+[[nodiscard]] std::size_t host_memory_pool_size(std::size_t allocation_alignment);
+
+/**
+ * @brief Owns the memory resources a query uses and exposes its scratch/storage references.
+ *
+ * Always holds the device pool , used for all transient load scratch, compression temporaries, and
+ * query execution. When host input storage is requested it additionally holds the THP-backed host
+ * pool that the loaded input table is staged into.
+ *
+ * Must outlive every consumer of `scratch`/`storage`, including the catalog that owns the loaded
+ * table buffers.
+ */
+struct MemoryResources {
+  std::unique_ptr<rmm::mr::cuda_memory_resource> cuda_mr;
+  std::unique_ptr<rmm::mr::pool_memory_resource<rmm::mr::cuda_memory_resource>> device_pool;
+  /// Host THP resource and its non-growing pool. Both null unless host input storage was requested.
+  std::unique_ptr<THPHostMemoryResource> host_mr;
+  std::unique_ptr<rmm::mr::pool_memory_resource<THPHostMemoryResource>> host_pool;
+  /// Device pool for transient load scratch, compression temporaries, and all query execution.
+  rmm::device_async_resource_ref scratch;
+  /// Load target for the persistent table buffers, equals `scratch` for device input, the host THP
+  /// pool for host input.
+  rmm::device_async_resource_ref storage;
+};
+
+/**
+ * @brief Builds the device memory pool and, for host input, the host memory pool.
+ *
+ * @param[in] input_location Where the loaded input table is stored: device (default) or host.
+ *
+ * @return Owned memory resources.
+ */
+[[nodiscard]] MemoryResources make_query_mr(InputLocation input_location);
 
 /**
  * @brief Writes a dbcompiler table to a Parquet file via libcudf.

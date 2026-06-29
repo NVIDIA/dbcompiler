@@ -31,8 +31,6 @@
 
 #include <rmm/device_buffer.hpp>
 
-#include <cuda_runtime.h>
-
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -307,7 +305,8 @@ void load_parquet_to_catalog(Catalog& catalog,
                              std::vector<std::string> const& column_names,
                              std::size_t soft_row_limit,
                              rmm::cuda_stream_view stream,
-                             rmm::device_async_resource_ref mr)
+                             rmm::device_async_resource_ref scratch_mr,
+                             rmm::device_async_resource_ref storage_mr)
 {
   DBCOMPILER_EXPECTS(catalog.has_table(table_name),
                      "load_parquet_to_catalog: table_name is not registered");
@@ -328,11 +327,12 @@ void load_parquet_to_catalog(Catalog& catalog,
 
   for (auto const& chunk : chunks) {
     if (chunk.num_rows == 0) { continue; }
-    auto cudf_table = read_chunk(chunk, parquet_paths, column_names, stream, mr);
-    cudf_table      = cast_and_strip_columns(std::move(cudf_table), schema, stream, mr);
-    auto partition  = from_cudf(std::move(cudf_table), stream, mr);
+    auto cudf_table = read_chunk(chunk, parquet_paths, column_names, stream, scratch_mr);
+    cudf_table      = cast_and_strip_columns(std::move(cudf_table), schema, stream, scratch_mr);
+    auto partition  = from_cudf(std::move(cudf_table), stream, scratch_mr);
     partition       = bump_nullability_to_match_catalog(std::move(partition), schema);
-    partition       = compress_partition(std::move(partition), schema, stream, mr);
+    partition       = compress_partition(std::move(partition), schema, stream, scratch_mr);
+    if (storage_mr != scratch_mr) { partition = partition->copy(stream, storage_mr); }
     catalog.append_partition(table_name, std::move(partition));
   }
 }

@@ -272,7 +272,8 @@ std::unique_ptr<Table> compress_partition(std::unique_ptr<Table> partition,
     }
 
     if (compression_format == Compression::RLE) {
-      // RLE: whole-column run-length encoding of the dense data buffer (non-nullable INT64 only).
+      // RLE: whole-column run-length encoding of the dense data buffer (values + per-run start-row
+      // offsets); non-nullable INT64 only.
       Column const* column = columns[col_idx].get();
       DBCOMPILER_EXPECTS(
         !column->type().nullable() && !column->has_validity_mask() && column->pos_list() == nullptr,

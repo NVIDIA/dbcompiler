@@ -36,9 +36,9 @@ namespace dbcompiler {
 // (e.g. TPC-H Q4: orders is the build/left side, lineitem the probe/right side, with l_orderkey RLE
 // encoded). It mirrors `SemiJoinBuildLeftProbeOperator` / `SemiJoinBuildLeftEmitOperator` but the
 // probe consumes the key column as runs instead of rows: one warp recovers `rle_runs_per_warp` runs
-// (a `cub::WarpScan` over the run lengths plus the per-warp start-row anchor reconstructs each
-// run's first row), then probes the build hash table once per run and, on an int64 key match, marks
-// the build row if any row in the run satisfies the residual predicate (EXISTS).
+// (each run's row span is read directly from the blob's run_offsets section), then probes the build
+// hash table once per run and, on an int64 key match, marks the build row if any row in the run
+// satisfies the residual predicate (EXISTS).
 //
 // The probe is query-agnostic: the key hash and the residual predicate are JIT fragments supplied
 // through `RleSemiJoinBuildLeftProbeCodeContainer` (just like the row-oriented

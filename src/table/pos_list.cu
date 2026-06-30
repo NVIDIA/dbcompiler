@@ -10,6 +10,8 @@
  * its affiliates is strictly prohibited.
  */
 
+#include <dbcompiler/compression/compression.hpp>
+#include <dbcompiler/compression/rle.hpp>
 #include <dbcompiler/error.hpp>
 #include <dbcompiler/primitive/gather.cuh>
 #include <dbcompiler/table/column.hpp>
@@ -102,6 +104,19 @@ void Column::materialize(rmm::cuda_stream_view stream, rmm::device_async_resourc
 {
   // A column without a position list is already plain.
   if (pos_list_ == nullptr) { return; }
+
+  // Resolve a whole-column RLE blob by gather-decoding just the rows the position list names --
+  // the same role the fixed-width gather below plays for an uncompressed buffer. RLE columns are
+  // non-nullable, so there is no validity mask to bring down to the logical row count.
+  if (data_.compression() == Compression::RLE) {
+    DBCOMPILER_EXPECTS(type_.type_id() == DataType::INT64,
+                       "Column::materialize: RLE decode supports only INT64 columns",
+                       NotImplementedError);
+    auto dense = gather_decode_rle<int64_t>(data_.data(), pos_list_->data(), num_rows_, stream, mr);
+    data_      = Buffer{std::move(dense)};
+    pos_list_  = nullptr;
+    return;
+  }
 
   SizeType const* indices = pos_list_->data();
   std::size_t const width = fixed_element_size(type_.type_id());

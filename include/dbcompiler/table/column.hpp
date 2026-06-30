@@ -226,6 +226,10 @@ class Column {
    * string column's variable-length buffer is carried through unchanged: the gathered StringView
    * words still hold valid offsets into it, so no varlen copy or rebase is needed.
    *
+   * A whole-column RLE-encoded column (which is not row-indexable) is instead gather-decoded: only
+   * the rows named by the position list are decoded into a dense INT64 column, then the position
+   * list is dropped. RLE decode currently supports only INT64 columns.
+   *
    * This is a no-op when the column has no position list.
    *
    * @param[in] stream CUDA stream used for allocation and the gather kernels.

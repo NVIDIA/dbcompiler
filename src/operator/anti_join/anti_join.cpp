@@ -132,7 +132,7 @@ OperatorState AntiJoinBuildRightProbeOperator::execute(std::unique_ptr<Table> in
 }
 
 AntiJoinBuildLeftEmitOperator::AntiJoinBuildLeftEmitOperator(
-  JoinBuildMultiChunkOperator const* build, AntiJoinBuildLeftProbeOperator const* probe)
+  JoinBuildMultiChunkOperator const* build, MatchMaskSource const* probe)
   : build_{build}, probe_{probe}
 {
   DBCOMPILER_EXPECTS(build_ != nullptr, "AntiJoinBuildLeftEmitOperator: build must not be null");

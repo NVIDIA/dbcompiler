@@ -30,7 +30,7 @@ namespace dbcompiler {
  * For each configured column index, `execute()` resolves that column's position list in place via
  * `Column::materialize`, gathering its data (and validity) so that downstream operators index it
  * densely instead of resolving a position list on every access. Columns not listed pass through
- * unchanged.
+ * unchanged. (A still-RLE column is decoded by `Column::materialize`; see its docs.)
  *
  * This trades a gather pass now for cheaper repeated access later -- for example a join key read
  * once per build row and again on every probe match, or a groupby key hashed and compared many

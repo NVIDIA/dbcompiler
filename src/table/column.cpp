@@ -64,9 +64,9 @@ void check_buffer_invariants(DataType type,
   }
 
   if (data.compression() == Compression::RLE) {
-    // The blob is self-describing (header + run values/lengths + per-warp anchors), so it is
-    // unrelated to the dense layout; skip the dense size check and guard the supported scope. The
-    // data buffer must be non-nullable with no validity mask and no position list.
+    // The blob is self-describing (header + run values + start-row offsets), so it is unrelated to
+    // the dense layout; skip the dense size check and guard the supported scope. The data buffer
+    // must be non-nullable with no validity mask and no position list.
     DBCOMPILER_EXPECTS(!type.nullable(), "RLE columns must be non-nullable", NotImplementedError);
     DBCOMPILER_EXPECTS(
       validity.empty(), "RLE columns don't carry a validity mask", NotImplementedError);

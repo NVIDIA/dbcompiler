@@ -132,10 +132,12 @@ class AntiJoinBuildLeftEmitOperator : public Operator {
    *
    * @param[in] build Finalized multi-chunk build operator over the left table; owns the build
    *                  columns the output references, so it must outlive output consumption.
-   * @param[in] probe The probe sink whose match mask is read; must outlive this object.
+   * @param[in] probe The match-mask source (a build-left probe sink) whose mask is read; must
+   *                  outlive this object. Typed to `MatchMaskSource` so either the row-oriented
+   *                  `AntiJoinBuildLeftProbeOperator` or the run-oriented RLE probe can feed it.
    */
   AntiJoinBuildLeftEmitOperator(JoinBuildMultiChunkOperator const* build,
-                                AntiJoinBuildLeftProbeOperator const* probe);
+                                MatchMaskSource const* probe);
 
   /**
    * @brief Emits the next build chunk's unmatched rows. `input` must be null (source operator).
@@ -149,7 +151,7 @@ class AntiJoinBuildLeftEmitOperator : public Operator {
 
  private:
   JoinBuildMultiChunkOperator const* build_;
-  AntiJoinBuildLeftProbeOperator const* probe_;
+  MatchMaskSource const* probe_;
 
   std::atomic<SizeType> next_chunk_{0};
 };

@@ -64,6 +64,9 @@ class DistinctKeyInnerJoinProbeCodeContainer {
  * each matched probe row with its one build row. Output columns are in logical order -- the probe
  * (left) columns first, then the build columns named by the build operator's
  * `build_output_column_indices`, all late-materialized.
+ *
+ * A probe-side carried column that is still whole-column RLE passes through encoded, carrying the
+ * matched rows' position list; it is decoded downstream by `Column::materialize`.
  */
 class DistinctKeyInnerJoinProbeOperator : public Operator {
  public:

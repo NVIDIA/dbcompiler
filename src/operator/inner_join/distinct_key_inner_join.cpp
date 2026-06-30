@@ -137,6 +137,8 @@ OperatorState DistinctKeyInnerJoinProbeOperator::execute(std::unique_ptr<Table> 
 
   std::vector<std::unique_ptr<Column>> output_columns;
   output_columns.reserve(left_table->num_columns() + build_->build_output_column_indices().size());
+  // A carried probe column that is still whole-column RLE passes through encoded; a downstream
+  // `Column::materialize` decodes only its matched rows.
   for (auto& column : left_table->release()) {
     output_columns.push_back(std::move(column));
   }

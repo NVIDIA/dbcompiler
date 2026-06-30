@@ -31,22 +31,37 @@
 namespace dbcompiler {
 namespace {
 
-constexpr int anchor_block_size = 128;
+constexpr int gather_block_size = 256;
 
-// Builds the per-warp start-row anchors: `warp_start_row[w] = full_offsets[w * runs_per_warp]` for
-// `w < num_warps`, with a trailing sentinel `warp_start_row[num_warps] = num_rows`. `full_offsets`
-// is the exclusive prefix sum of the run lengths, so its value at run index r is the absolute first
-// row of run r; sampling it every `runs_per_warp` runs hands each warp tile its starting row.
-__global__ void gather_warp_anchors_kernel(SizeType const* full_offsets,
-                                           SizeType num_warps,
-                                           SizeType runs_per_warp,
-                                           SizeType num_rows,
-                                           SizeType* warp_start_row)
+// One thread per output row: decode the value of the run containing row `row_indices[output_idx]`.
+// `run_offsets` is the monotonically increasing exclusive prefix sum of the run lengths with a
+// trailing sentinel equal to num_rows, so locating an arbitrary row is a single binary search.
+template <typename T>
+__global__ void rle_gather_decode_kernel(void const* blob,
+                                         SizeType const* row_indices,
+                                         SizeType count,
+                                         T* out)
 {
-  SizeType const warp_idx = blockIdx.x * blockDim.x + threadIdx.x;
-  if (warp_idx > num_warps) { return; }
-  warp_start_row[warp_idx] =
-    warp_idx < num_warps ? full_offsets[warp_idx * runs_per_warp] : num_rows;
+  SizeType const output_idx = blockIdx.x * blockDim.x + threadIdx.x;
+  if (output_idx >= count) { return; }
+  long long const row = row_indices[output_idx];
+
+  unsigned int const num_runs = rle_num_runs(blob);
+
+  // Largest run `lo` with run_offset(lo) <= row; run_offset(num_runs) == num_rows is the upper
+  // sentinel so the search always lands on a real run.
+  unsigned int lo = 0;
+  unsigned int hi = num_runs;
+  while (hi - lo > 1) {
+    unsigned int const mid = lo + (hi - lo) / 2;
+    if (static_cast<long long>(rle_run_offset(blob, mid)) <= row) {
+      lo = mid;
+    } else {
+      hi = mid;
+    }
+  }
+
+  out[output_idx] = static_cast<T>(rle_run_value(blob, lo));
 }
 
 }  // namespace
@@ -84,21 +99,19 @@ std::unique_ptr<rmm::device_buffer> encode_rle(T const* d_values,
                                               stream.value());
   });
 
-  SizeType const num_runs  = num_runs_scalar.value(stream);  // syncs the stream
-  SizeType const num_warps = divide_round_up(num_runs, rle_runs_per_warp);
+  SizeType const num_runs = num_runs_scalar.value(stream);  // syncs the stream
 
-  // 2. Size the three sections (run_values is 8B aligned right after the 16B header; run_lengths
-  // and warp_start_row are SizeType arrays, so all section starts stay naturally aligned).
+  // 2. Size the two sections. run_values is 8B aligned right after the 16B header; run_offsets is a
+  // SizeType array of num_runs + 1 entries (the per-run start rows plus a trailing num_rows
+  // sentinel), naturally aligned after run_values. The blob stores no run_lengths and no per-warp
+  // anchors.
   std::size_t const run_values_bytes  = static_cast<std::size_t>(num_runs) * sizeof(int64_t);
-  std::size_t const run_lengths_bytes = static_cast<std::size_t>(num_runs) * sizeof(SizeType);
-  std::size_t const warp_start_row_bytes =
-    (static_cast<std::size_t>(num_warps) + 1) * sizeof(SizeType);
+  std::size_t const run_offsets_bytes = (static_cast<std::size_t>(num_runs) + 1) * sizeof(SizeType);
 
-  std::size_t const run_values_offset     = rle_header_bytes;
-  std::size_t const run_lengths_offset    = run_values_offset + run_values_bytes;
-  std::size_t const warp_start_row_offset = run_lengths_offset + run_lengths_bytes;
+  std::size_t const run_values_offset  = rle_header_bytes;
+  std::size_t const run_offsets_offset = run_values_offset + run_values_bytes;
   // Pad the tail so any vectorized over-read by a run-oriented kernel stays in bounds.
-  std::size_t const total_blob_bytes = warp_start_row_offset + warp_start_row_bytes + 16;
+  std::size_t const total_blob_bytes = run_offsets_offset + run_offsets_bytes + 16;
 
   // Inflation guard: if the blob is not smaller than the dense layout the column is too run-poor
   // for RLE to help. A dense fallback is not implemented yet, so fail loudly.
@@ -109,41 +122,34 @@ std::unique_ptr<rmm::device_buffer> encode_rle(T const* d_values,
     "implemented)",
     NotImplementedError);
 
-  // 3. Exclusive prefix sum of the run lengths, sampled into the per-warp anchors.
-  rmm::device_uvector<SizeType> full_offsets(num_runs, stream, mr);
+  // 3. Exclusive prefix sum of the run lengths gives each run's absolute start row; the entry at
+  // num_runs is the trailing sentinel equal to num_rows (the total length), which bounds the last
+  // run during lookup.
+  rmm::device_uvector<SizeType> run_offsets(static_cast<std::size_t>(num_runs) + 1, stream, mr);
   run_cub([&](void* d_temp, std::size_t& temp_bytes) {
-    return cub::DeviceScan::ExclusiveSum(d_temp,
-                                         temp_bytes,
-                                         run_lengths_scratch.data(),
-                                         full_offsets.data(),
-                                         num_runs,
-                                         stream.value());
+    return cub::DeviceScan::ExclusiveSum(
+      d_temp, temp_bytes, run_lengths_scratch.data(), run_offsets.data(), num_runs, stream.value());
   });
-
-  rmm::device_uvector<SizeType> warp_start_row(static_cast<std::size_t>(num_warps) + 1, stream, mr);
-  SizeType const anchor_grid =
-    divide_round_up(num_warps + 1, static_cast<SizeType>(anchor_block_size));
-  gather_warp_anchors_kernel<<<anchor_grid, anchor_block_size, 0, stream.value()>>>(
-    full_offsets.data(), num_warps, rle_runs_per_warp, num_rows, warp_start_row.data());
-  DBCOMPILER_CUDA_TRY(cudaGetLastError());
+  // ExclusiveSum writes entries [0, num_runs); set the sentinel at num_runs to num_rows.
+  DBCOMPILER_CUDA_TRY(cudaMemcpyAsync(run_offsets.data() + num_runs,
+                                      &num_rows,
+                                      sizeof(SizeType),
+                                      cudaMemcpyHostToDevice,
+                                      stream.value()));
 
   // 4. Assemble the self-describing blob: build the header on the host and copy it in, then copy
-  // the three device sections into place.
+  // the two device sections into place. The header stores the run_offsets section's byte offset at
+  // `rle_run_offsets_offset`.
   auto blob = std::make_unique<rmm::device_buffer>(total_blob_bytes, stream, mr);
 
   std::array<unsigned char, rle_header_bytes> header{};
-  uint32_t const num_runs_u32              = static_cast<uint32_t>(num_runs);
-  uint32_t const run_values_offset_u32     = static_cast<uint32_t>(run_values_offset);
-  uint32_t const run_lengths_offset_u32    = static_cast<uint32_t>(run_lengths_offset);
-  uint32_t const warp_start_row_offset_u32 = static_cast<uint32_t>(warp_start_row_offset);
-  std::memcpy(header.data(), &num_runs_u32, sizeof(uint32_t));
+  uint32_t const num_runs_u32           = static_cast<uint32_t>(num_runs);
+  uint32_t const run_values_offset_u32  = static_cast<uint32_t>(run_values_offset);
+  uint32_t const run_offsets_offset_u32 = static_cast<uint32_t>(run_offsets_offset);
+  std::memcpy(header.data() + rle_num_runs_offset, &num_runs_u32, sizeof(uint32_t));
   std::memcpy(
     header.data() + rle_run_values_offset_offset, &run_values_offset_u32, sizeof(uint32_t));
-  std::memcpy(
-    header.data() + rle_run_lengths_offset_offset, &run_lengths_offset_u32, sizeof(uint32_t));
-  std::memcpy(header.data() + rle_warp_start_row_offset_offset,
-              &warp_start_row_offset_u32,
-              sizeof(uint32_t));
+  std::memcpy(header.data() + rle_run_offsets_offset, &run_offsets_offset_u32, sizeof(uint32_t));
 
   auto* const blob_bytes = static_cast<unsigned char*>(blob->data());
   cudaMemcpyAsync(blob_bytes, header.data(), header.size(), cudaMemcpyHostToDevice, stream.value());
@@ -152,14 +158,9 @@ std::unique_ptr<rmm::device_buffer> encode_rle(T const* d_values,
                   run_values_bytes,
                   cudaMemcpyDeviceToDevice,
                   stream.value());
-  cudaMemcpyAsync(blob_bytes + run_lengths_offset,
-                  run_lengths_scratch.data(),
-                  run_lengths_bytes,
-                  cudaMemcpyDeviceToDevice,
-                  stream.value());
-  cudaMemcpyAsync(blob_bytes + warp_start_row_offset,
-                  warp_start_row.data(),
-                  warp_start_row_bytes,
+  cudaMemcpyAsync(blob_bytes + run_offsets_offset,
+                  run_offsets.data(),
+                  run_offsets_bytes,
                   cudaMemcpyDeviceToDevice,
                   stream.value());
   stream.synchronize();
@@ -170,5 +171,29 @@ template std::unique_ptr<rmm::device_buffer> encode_rle<int64_t>(int64_t const*,
                                                                  SizeType,
                                                                  rmm::cuda_stream_view,
                                                                  rmm::device_async_resource_ref);
+
+template <typename T>
+std::unique_ptr<rmm::device_buffer> gather_decode_rle(void const* blob,
+                                                      SizeType const* row_indices,
+                                                      SizeType count,
+                                                      rmm::cuda_stream_view stream,
+                                                      rmm::device_async_resource_ref mr)
+{
+  DBCOMPILER_EXPECTS(blob != nullptr, "gather_decode_rle: blob must not be null");
+
+  auto out =
+    std::make_unique<rmm::device_buffer>(static_cast<std::size_t>(count) * sizeof(T), stream, mr);
+  if (count == 0) { return out; }
+
+  SizeType const grid = divide_round_up(count, static_cast<SizeType>(gather_block_size));
+  rle_gather_decode_kernel<T><<<grid, gather_block_size, 0, stream.value()>>>(
+    blob, row_indices, count, static_cast<T*>(out->data()));
+  DBCOMPILER_CUDA_TRY(cudaGetLastError());
+
+  return out;
+}
+
+template std::unique_ptr<rmm::device_buffer> gather_decode_rle<int64_t>(
+  void const*, SizeType const*, SizeType, rmm::cuda_stream_view, rmm::device_async_resource_ref);
 
 }  // namespace dbcompiler

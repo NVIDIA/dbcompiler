@@ -784,6 +784,7 @@ int main(int argc, char** argv)
                                         {"l_orderkey"},
                                         /*soft_row_limit=*/std::size_t{1} << 30,
                                         stream,
+                                        mr,
                                         mr);
 
     auto const& partitions = catalog.get_partitions("lineitem");

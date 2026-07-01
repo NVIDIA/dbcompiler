@@ -95,13 +95,16 @@ std::size_t anon_huge_pages_for(void const* ptr, std::size_t size)
 
 }  // namespace
 
-THPHostMemoryResource::THPHostMemoryResource() : huge_page_size_{detect_thp_pmd_size()} {}
+THPHostMemoryResource::THPHostMemoryResource() : THPHostMemoryResource{detect_thp_pmd_size()} {}
 
 THPHostMemoryResource::THPHostMemoryResource(std::size_t huge_page_size)
   : huge_page_size_{huge_page_size}
 {
   DBCOMPILER_EXPECTS(huge_page_size_ > 0 && (huge_page_size_ & (huge_page_size_ - 1)) == 0,
                      "THPHostMemoryResource: huge_page_size must be a positive power of two");
+  std::fprintf(stderr,
+               "[dbcompiler] THPHostMemoryResource: using THP huge-page size of %zu bytes\n",
+               huge_page_size_);
 }
 
 void* THPHostMemoryResource::do_allocate(std::size_t bytes, rmm::cuda_stream_view /*stream*/)

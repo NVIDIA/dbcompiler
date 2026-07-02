@@ -20,6 +20,7 @@
 
 #include <cstddef>
 #include <memory>
+#include <optional>
 
 namespace dbcompiler {
 
@@ -48,8 +49,11 @@ class Buffer {
    *
    * @param[in] storage     Owning device storage.
    * @param[in] compression Compression scheme of the bytes in `storage`.
+   * @param[in] header      Host-side codec header for compressed buffers (empty for `NONE`).
    */
-  Buffer(std::unique_ptr<rmm::device_buffer> storage, Compression compression = Compression::NONE);
+  Buffer(std::unique_ptr<rmm::device_buffer> storage,
+         Compression compression           = Compression::NONE,
+         std::optional<CodecHeader> header = std::nullopt);
 
   /**
    * @brief Construct a non-owning buffer from a raw device pointer.
@@ -60,8 +64,12 @@ class Buffer {
    *                        case `size` must be 0 and the constructed Buffer is empty.
    * @param[in] size        Size in bytes of the buffer.
    * @param[in] compression Compression scheme of the pointed-to bytes.
+   * @param[in] header      Host-side codec header for compressed buffers (empty for `NONE`).
    */
-  Buffer(void const* data, std::size_t size, Compression compression = Compression::NONE);
+  Buffer(void const* data,
+         std::size_t size,
+         Compression compression           = Compression::NONE,
+         std::optional<CodecHeader> header = std::nullopt);
 
   /**
    * @brief Returns the device pointer.
@@ -82,6 +90,14 @@ class Buffer {
    * @brief Returns the compression scheme of the buffer contents.
    */
   [[nodiscard]] Compression compression() const { return compression_; }
+
+  /**
+   * @brief Returns the host-side codec header, if any.
+   *
+   * Present for compressed buffers (their device bytes hold only the payload); empty for
+   * uncompressed buffers.
+   */
+  [[nodiscard]] std::optional<CodecHeader> const& header() const { return header_; }
 
   /**
    * @brief Returns whether this buffer owns its storage.
@@ -113,6 +129,7 @@ class Buffer {
   void const* data_        = nullptr;
   std::size_t size_        = 0;
   Compression compression_ = Compression::NONE;
+  std::optional<CodecHeader> header_;  ///< Host-side codec header for compressed buffers.
 };
 
 }  // namespace dbcompiler

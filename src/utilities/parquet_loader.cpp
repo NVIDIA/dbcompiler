@@ -255,19 +255,21 @@ std::unique_ptr<Table> compress_partition(std::unique_ptr<Table> partition,
         NotImplementedError);
 
       auto const type_id = column->type().type_id();
-      std::unique_ptr<rmm::device_buffer> blob;
+      EncodedColumn encoded;
       if (type_id == DataType::INT32 || type_id == DataType::DATE) {
-        blob = encode_for_bitpack<int32_t>(
+        encoded = encode_for_bitpack<int32_t>(
           static_cast<int32_t const*>(column->data()), num_rows, stream, mr);
       } else if (type_id == DataType::INT64 || type_id == DataType::DECIMAL64) {
-        blob = encode_for_bitpack<int64_t>(
+        encoded = encode_for_bitpack<int64_t>(
           static_cast<int64_t const*>(column->data()), num_rows, stream, mr);
       } else {
         throw NotImplementedError{
           "load_parquet_to_catalog: FOR_BITPACK supports only INT32/DATE/INT64/DECIMAL64 columns"};
       }
       columns[col_idx] = std::make_unique<Column>(
-        column->type(), num_rows, Buffer{std::move(blob), Compression::FOR_BITPACK});
+        column->type(),
+        num_rows,
+        Buffer{std::move(encoded.blob), Compression::FOR_BITPACK, encoded.header});
       continue;
     }
 
@@ -283,10 +285,12 @@ std::unique_ptr<Table> compress_partition(std::unique_ptr<Table> partition,
       DBCOMPILER_EXPECTS(column->type().type_id() == DataType::INT64,
                          "load_parquet_to_catalog: RLE supports only INT64 columns",
                          NotImplementedError);
-      auto blob =
+      EncodedColumn encoded =
         encode_rle<int64_t>(static_cast<int64_t const*>(column->data()), num_rows, stream, mr);
-      columns[col_idx] = std::make_unique<Column>(
-        column->type(), num_rows, Buffer{std::move(blob), Compression::RLE});
+      columns[col_idx] =
+        std::make_unique<Column>(column->type(),
+                                 num_rows,
+                                 Buffer{std::move(encoded.blob), Compression::RLE, encoded.header});
       continue;
     }
 

@@ -112,9 +112,13 @@ void Column::materialize(rmm::cuda_stream_view stream, rmm::device_async_resourc
     DBCOMPILER_EXPECTS(type_.type_id() == DataType::INT64,
                        "Column::materialize: RLE decode supports only INT64 columns",
                        NotImplementedError);
-    auto dense = gather_decode_rle<int64_t>(data_.data(), pos_list_->data(), num_rows_, stream, mr);
-    data_      = Buffer{std::move(dense)};
-    pos_list_  = nullptr;
+    DBCOMPILER_EXPECTS(data_.header().has_value(),
+                       "Column::materialize: RLE column is missing its CodecHeader");
+    unsigned int const num_runs = data_.header()->num_runs;
+    auto dense =
+      gather_decode_rle<int64_t>(data_.data(), num_runs, pos_list_->data(), num_rows_, stream, mr);
+    data_     = Buffer{std::move(dense)};
+    pos_list_ = nullptr;
     return;
   }
 

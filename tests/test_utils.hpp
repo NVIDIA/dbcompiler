@@ -100,11 +100,12 @@ inline std::unique_ptr<Column> make_for_bitpack_column(std::vector<T> const& hos
 {
   std::unique_ptr<rmm::device_buffer> d_values = copy_host_to_device(host_data, stream);
   stream.synchronize();
-  std::unique_ptr<rmm::device_buffer> blob = encode_for_bitpack<T>(
+  EncodedColumn encoded = encode_for_bitpack<T>(
     static_cast<T const*>(d_values->data()), static_cast<SizeType>(host_data.size()), stream, mr);
-  return std::make_unique<Column>(data_type,
-                                  static_cast<SizeType>(host_data.size()),
-                                  Buffer{std::move(blob), Compression::FOR_BITPACK});
+  return std::make_unique<Column>(
+    data_type,
+    static_cast<SizeType>(host_data.size()),
+    Buffer{std::move(encoded.blob), Compression::FOR_BITPACK, encoded.header});
 }
 
 /// Builds an owning INT32 Column whose data buffer is FOR-bitpack encoded.

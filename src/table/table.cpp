@@ -149,9 +149,9 @@ ColumnLayoutResult Table::column_layout(std::vector<SizeType> const& preload_col
     Compression const compression = table_column->data_compression();
     std::size_t const elem_size   = fixed_element_size(table_column->type().type_id());
     CompressionMetadata const meta =
-      codec_read_column_meta(compression, table_column->data(), elem_size, stream);
-    cols.comp_metadata[4 * col]  = meta;
-    cols.buffer_ptr[4 * col + 0] = codec_packed_base(compression, table_column->data());
+      codec_column_metadata(compression, table_column->data_header(), elem_size);
+    cols.comp_metadata[4 * col] = meta;
+    cols.buffer_ptr[4 * col + 0] = table_column->data();
     cols.buffer_ptr[4 * col + 1] = table_column->varlen();
     // A non-staged column may carry a position list.
     // Staged columns are asserted dense above, so their position-list slot stays null.
@@ -219,9 +219,9 @@ std::unique_ptr<Table> Table::view(SizeType start_idx,
   for (SizeType const col_idx : projection) {
     Column const* col = columns_[col_idx].get();
 
-    // A compressed column's data buffer is a self-describing blob, not a dense array, so it cannot
-    // be row-sliced; only whole-partition views are supported. The view carries the full blob and
-    // its compression tag through unchanged.
+    // A compressed column's data buffer is a whole-column codec payload, not a dense array, so it
+    // cannot be row-sliced; only whole-partition views are supported. The view carries the full
+    // blob, its compression tag, and its host-side CodecHeader through unchanged.
     if (col->data_compression() != Compression::NONE) {
       DBCOMPILER_EXPECTS(start_idx == 0 && end_idx == num_rows_,
                          "Table::view: row-slicing a compressed column is not yet supported",

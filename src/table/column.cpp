@@ -47,8 +47,8 @@ void check_buffer_invariants(DataType type,
     NotImplementedError);
 
   if (data.compression() == Compression::FOR_BITPACK) {
-    // The blob is self-describing (header + packed words), so it is smaller than the dense layout;
-    // skip the dense size check and guard the supported scope instead.
+    DBCOMPILER_EXPECTS(data.header().has_value(),
+                       "FOR_BITPACK columns must carry a host-side CodecHeader");
     auto const type_id = type.type_id();
     DBCOMPILER_EXPECTS(type_id == DataType::INT32 || type_id == DataType::DATE ||
                          type_id == DataType::INT64 || type_id == DataType::DECIMAL64,
@@ -64,9 +64,7 @@ void check_buffer_invariants(DataType type,
   }
 
   if (data.compression() == Compression::RLE) {
-    // The blob is self-describing (header + run values + start-row offsets), so it is unrelated to
-    // the dense layout; skip the dense size check and guard the supported scope. The data buffer
-    // must be non-nullable with no validity mask and no position list.
+    DBCOMPILER_EXPECTS(data.header().has_value(), "RLE columns must carry a host-side CodecHeader");
     DBCOMPILER_EXPECTS(!type.nullable(), "RLE columns must be non-nullable", NotImplementedError);
     DBCOMPILER_EXPECTS(
       validity.empty(), "RLE columns don't carry a validity mask", NotImplementedError);
@@ -141,7 +139,7 @@ std::unique_ptr<Column> Column::view() const
 {
   return std::make_unique<Column>(type_,
                                   num_rows_,
-                                  Buffer{data(), data_size(), data_.compression()},
+                                  Buffer{data(), data_size(), data_.compression(), data_.header()},
                                   Buffer{validity(), validity_size()},
                                   Buffer{varlen(), varlen_size()},
                                   pos_list_);

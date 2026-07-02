@@ -120,8 +120,8 @@ __device__ inline long long for_bitpack_staged_data<long long>(ColumnLayout cons
 }
 
 /// Decodes a FOR-bitpacked value of type `T` at `global_idx` from column `col`'s global base
-/// (`buffer_ptr`'s data slot `4*col`, past the codec header), for non-staged columns. Primary
-/// traps.
+/// (`buffer_ptr`'s data slot `4*col`, which points straight at the packed words -- the blob is
+/// payload only), for non-staged columns. Primary traps.
 template <typename T>
 __device__ inline T for_bitpack_global_data(ColumnLayout const* /*cols*/,
                                             unsigned int /*col*/,

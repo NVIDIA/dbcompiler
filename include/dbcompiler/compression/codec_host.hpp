@@ -23,42 +23,26 @@
 #include <dbcompiler/nvrtc/table.hpp>
 #include <dbcompiler/types.hpp>
 
-#include <rmm/cuda_stream_view.hpp>
-
 #include <cstddef>
+#include <optional>
 
 namespace dbcompiler {
 
 /**
- * @brief Reads whole-column compression metadata from the base column pointer.
+ * @brief Assembles whole-column compression metadata from the host-cached codec header.
  *
- * Dispatched on `compression`: FOR-bitpack reads `(min, bit_width)` from the self-describing
- * header in one device-to-host pass; an uncompressed column reports `{0, 8 * elem_size}`.
+ * Dispatched on `compression`: FOR-bitpack takes `(min, bit_width)` straight from the cached
+ * `CodecHeader` (no device read); an uncompressed column reports `{0, 8 * elem_size}` and ignores
+ * the header. The blob is payload only, so the header must be present for a compressed column.
  *
- * @param[in] compression Compression scheme used by the column.
- * @param[in] column_ptr  Base device pointer for the column's storage.
- * @param[in] elem_size   Size of one logical column element, in bytes.
- * @param[in] stream      CUDA stream used for device-to-host metadata reads.
+ * @param[in] compression   Compression scheme used by the column.
+ * @param[in] cached_header Host-side codec header cached on the column's data buffer.
+ * @param[in] elem_size     Size of one logical column element, in bytes.
  *
  * @return Compression metadata for the whole column.
  */
-CompressionMetadata codec_read_column_meta(Compression compression,
-                                           void const* column_ptr,
-                                           std::size_t elem_size,
-                                           rmm::cuda_stream_view stream);
-
-/**
- * @brief Returns a device pointer to a column's packed/data region.
- *
- * This is the column pointer for an uncompressed column, or past the self-describing header for a
- * packed codec. The preload kernel and fragments read from this directly, so they carry no
- * codec-specific header math.
- *
- * @param[in] compression Compression scheme used by the column.
- * @param[in] column_ptr  Base device pointer for the column's storage.
- *
- * @return Device pointer to the payload region consumed by preload kernels and fragments.
- */
-void const* codec_packed_base(Compression compression, void const* column_ptr);
+CompressionMetadata codec_column_metadata(Compression compression,
+                                          std::optional<CodecHeader> const& cached_header,
+                                          std::size_t elem_size);
 
 }  // namespace dbcompiler

@@ -12,6 +12,7 @@
 
 #pragma once
 
+#include <dbcompiler/compression/compression.hpp>
 #include <dbcompiler/types.hpp>
 
 #include <rmm/cuda_stream_view.hpp>
@@ -19,27 +20,44 @@
 #include <rmm/resource_ref.hpp>
 
 #include <cstddef>
+#include <cstdint>
 #include <memory>
 
 namespace dbcompiler {
 
-// Self-describing whole-column run-length-encoding (RLE) blob layout (little-endian). A run is a
-// maximal stretch of equal values; the column is stored as the per-run value and the per-run
-// absolute start-row offset, so a run-oriented probe kernel recovers each run's row span directly
-// -- `[run_offsets[r], run_offsets[r + 1])` -- without a prefix scan or per-warp anchors at probe
-// time.
+// Whole-column run-length-encoding (RLE) payload layout (little-endian). The blob holds only the
+// payload; the header field (num_runs) lives on the host in the `Buffer`'s `CodecHeader`. Both
+// sections start at fixed offsets derived from num_runs alone:
 //
-//   Header (16 B): uint32 num_runs followed by the uint32 byte offsets of the two sections
-//   (run_values, run_offsets). 16 B keeps the run_values section that follows 8 B aligned.
-//   run_values  : int64[num_runs]        -- one value per run.
+//   run_values  : int64[num_runs]        -- one value per run, at byte offset 0.
 //   run_offsets : SizeType[num_runs + 1] -- each run's absolute first row (an exclusive prefix sum
-//                 of the run lengths), with a trailing sentinel equal to num_rows.
-//
-// The header field byte offsets and the device-side decode helpers live in the NVRTC-includable
-// `compression/rle_device.cuh`; this header owns the host encoder API and the launch geometry.
+//                 of the run lengths), with a trailing sentinel equal to num_rows, right after
+//                 run_values plus a 16 B tail pad so a run-oriented kernel's over-read stays in
+//                 bounds.
 
-/// Header size in bytes; the run_values section begins immediately after it (8 B aligned).
-constexpr std::size_t rle_header_bytes = 16;
+/**
+ * @brief Byte offset of the `run_offsets` section within a stripped RLE payload.
+ *
+ * `run_values` (int64[num_runs]) sits at offset 0, so `run_offsets` follows it. This is the single
+ * source of truth for the stripped layout, shared by the encoder, the probe operator, and the
+ * materialize path so the `num_runs * sizeof(int64)` offset is not duplicated.
+ */
+constexpr std::size_t rle_run_offsets_offset(unsigned int num_runs)
+{ return static_cast<std::size_t>(num_runs) * sizeof(int64_t); }
+
+/// Base pointers into a stripped RLE payload's two sections, derived from `num_runs`.
+struct RleSectionPointers {
+  long long const* run_values;  ///< int64[num_runs], one value per run.
+  SizeType const* run_offsets;  ///< SizeType[num_runs + 1], each run's absolute first row.
+};
+
+/// Resolves both section base pointers of a stripped RLE payload from its base and `num_runs`.
+inline RleSectionPointers rle_section_pointers(void const* blob, unsigned int num_runs)
+{
+  auto const* base = static_cast<unsigned char const*>(blob);
+  return {reinterpret_cast<long long const*>(base),
+          reinterpret_cast<SizeType const*>(base + rle_run_offsets_offset(num_runs))};
+}
 
 // Launch geometry shared by the run-oriented probe kernel (where one warp consumes
 // `rle_runs_per_warp` runs, one per lane per item). `rle_runs_per_warp` must equal
@@ -55,38 +73,37 @@ constexpr int rle_probe_warps_per_block = 4;
 constexpr int rle_probe_block_size      = rle_warp_size * rle_probe_warps_per_block;
 
 /**
- * @brief Encodes a device-resident fixed-width column into a whole-column RLE blob on the device.
+ * @brief Encodes a device-resident fixed-width column into a whole-column RLE payload on the
+ * device.
  *
- * The blob uses the self-describing `Compression::RLE` layout documented at the top of this header.
- * All work runs on `stream`; only `num_runs` is read back to the host to size the blob. `T` is
- * `int64_t` (covers INT64).
+ * The blob uses the payload-only `Compression::RLE` layout documented at the top of this header.
+ * All work runs on `stream`; only `num_runs` is read back to the host to size the blob (and
+ * returned in the `CodecHeader`). `T` is `int64_t` (covers INT64).
  *
  * @param[in] d_values  Device pointer to `num_rows` values of type `T`.
  * @param[in] num_rows  Number of values; must be positive.
  * @param[in] stream    CUDA stream for all work.
  * @param[in] mr        Device memory resource for the blob and scratch.
  *
- * @return Owning device buffer holding the self-describing blob.
+ * @return The payload-only blob and its `CodecHeader{num_runs}`.
  *
  * @throw NotImplementedError if the data is so run-poor that the RLE blob would not be smaller than
  *        the dense layout (a dense fallback is not implemented yet).
  */
 template <typename T>
-std::unique_ptr<rmm::device_buffer> encode_rle(T const* d_values,
-                                               SizeType num_rows,
-                                               rmm::cuda_stream_view stream,
-                                               rmm::device_async_resource_ref mr);
+EncodedColumn encode_rle(T const* d_values,
+                         SizeType num_rows,
+                         rmm::cuda_stream_view stream,
+                         rmm::device_async_resource_ref mr);
 
 /**
- * @brief Randomly decodes a whole-column RLE blob at a set of row indices.
+ * @brief Randomly decodes a stripped whole-column RLE payload at a set of row indices.
  *
  * Gathers only the requested rows rather than expanding the whole column: for each `row_indices[i]`
- * it binary-searches the monotonically increasing `run_offsets` to find the containing run and
- * writes that run's value to `output[i]`, with no per-run length scan. This makes it cheap to
- * materialize an RLE-encoded carried column for just the rows a selective join keeps. All work runs
- * on `stream`; `T` is `int64_t` (covers INT64).
+ * it binary-searches the `run_offsets` to find the containing run and writes the run's value to `output[i]`.
  *
- * @param[in] blob        Device pointer to a self-describing RLE blob produced by `encode_rle`.
+ * @param[in] blob        Payload-only RLE blob base (run_values at offset 0, run_offsets after).
+ * @param[in] num_runs    Number of runs (from the host-cached `CodecHeader`).
  * @param[in] row_indices Device pointer to `count` row indices into the decoded column.
  * @param[in] count       Number of rows to gather; returns an empty buffer when 0.
  * @param[in] stream      CUDA stream for all work.
@@ -96,6 +113,7 @@ std::unique_ptr<rmm::device_buffer> encode_rle(T const* d_values,
  */
 template <typename T>
 std::unique_ptr<rmm::device_buffer> gather_decode_rle(void const* blob,
+                                                      unsigned int num_runs,
                                                       SizeType const* row_indices,
                                                       SizeType count,
                                                       rmm::cuda_stream_view stream,

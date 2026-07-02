@@ -34,8 +34,8 @@ struct CompressionMetadata {
 
 /// Column layout passed to kernels and NVRTC fragments. All three arrays use the interleaved 4-slot
 /// layout (data, varlen, position list, validity).
-/// `buffer_ptr` is each buffer's global pointer, with any self-describing codec header already
-/// skipped by the host.
+/// `buffer_ptr` is each buffer's global pointer; a compressed data buffer is payload only (its
+/// codec header lives on the host), so the pointer already addresses the payload directly.
 /// `shared_offset` is the byte offset of a preloaded buffer's slice from a shared-memory base (or
 /// `column_layout_not_preloaded`).
 /// `comp_metadata` is each buffer's compression metadata.

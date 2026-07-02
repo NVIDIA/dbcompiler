@@ -20,11 +20,9 @@
 #include <thrust/system/cuda/execution_policy.h>
 
 #include <algorithm>
-#include <array>
 #include <bit>
 #include <cstddef>
 #include <cstdint>
-#include <cstring>
 #include <limits>
 #include <type_traits>
 
@@ -68,10 +66,10 @@ __global__ void pack_kernel(
 }  // namespace
 
 template <typename T>
-std::unique_ptr<rmm::device_buffer> encode_for_bitpack(T const* d_values,
-                                                       SizeType num_rows,
-                                                       rmm::cuda_stream_view stream,
-                                                       rmm::device_async_resource_ref mr)
+EncodedColumn encode_for_bitpack(T const* d_values,
+                                 SizeType num_rows,
+                                 rmm::cuda_stream_view stream,
+                                 rmm::device_async_resource_ref mr)
 {
   DBCOMPILER_EXPECTS(num_rows > 0, "encode_for_bitpack: num_rows must be positive");
 
@@ -97,37 +95,32 @@ std::unique_ptr<rmm::device_buffer> encode_for_bitpack(T const* d_values,
   unsigned long long const packed_bits = static_cast<unsigned long long>(num_rows) * bit_width;
   std::size_t const packed_words       = static_cast<std::size_t>((packed_bits + 31ull) / 32ull);
   // Pad the tail by 16 B so the 64-bit unpack's 3-word read of the final value stays in bounds.
-  std::size_t const total_blob_bytes = for_bitpack_packed_byte_offset + packed_words * 4 + 16;
+  std::size_t const total_blob_bytes = packed_words * 4 + 16;
 
   auto blob = std::make_unique<rmm::device_buffer>(total_blob_bytes, stream, mr);
   DBCOMPILER_CUDA_TRY(cudaMemsetAsync(blob->data(), 0, total_blob_bytes, stream.value()));
 
-  // Build the 16 B header on the host and copy it in: uint32 num_rows, uint32 bit_width, int64 min
-  // (the int32 codec stores its min sign-extended into the int64 field).
-  std::array<unsigned char, for_bitpack_header_bytes> header{};
-  uint32_t const num_rows_u32 = static_cast<uint32_t>(num_rows);
-  int64_t const min_i64       = static_cast<int64_t>(min_val);
-  std::memcpy(header.data(), &num_rows_u32, sizeof(uint32_t));
-  std::memcpy(header.data() + for_bitpack_bit_width_offset, &bit_width, sizeof(uint32_t));
-  std::memcpy(header.data() + for_bitpack_min_val_offset, &min_i64, sizeof(int64_t));
-  DBCOMPILER_CUDA_TRY(cudaMemcpyAsync(
-    blob->data(), header.data(), header.size(), cudaMemcpyHostToDevice, stream.value()));
-
   if (bit_width != 0u) {
-    uint32_t* const packed = reinterpret_cast<uint32_t*>(static_cast<unsigned char*>(blob->data()) +
-                                                         for_bitpack_packed_byte_offset);
+    uint32_t* const packed   = static_cast<uint32_t*>(blob->data());
     uint32_t const grid_size = static_cast<uint32_t>(std::min<std::size_t>(
       divide_round_up<std::size_t>(num_rows, encode_block_size), encode_max_grid));
     pack_kernel<T><<<grid_size, encode_block_size, 0, stream.value()>>>(
       packed, d_values, num_rows, min_val, bit_width);
   }
   stream.synchronize();
-  return blob;
+  // The int32 codec stores its min sign-extended into the int64 header field.
+  return EncodedColumn{
+    std::move(blob),
+    CodecHeader{.min_val = static_cast<long long>(min_val), .bit_width = bit_width}};
 }
 
-template std::unique_ptr<rmm::device_buffer> encode_for_bitpack<int32_t>(
-  int32_t const*, SizeType, rmm::cuda_stream_view, rmm::device_async_resource_ref);
-template std::unique_ptr<rmm::device_buffer> encode_for_bitpack<int64_t>(
-  int64_t const*, SizeType, rmm::cuda_stream_view, rmm::device_async_resource_ref);
+template EncodedColumn encode_for_bitpack<int32_t>(int32_t const*,
+                                                   SizeType,
+                                                   rmm::cuda_stream_view,
+                                                   rmm::device_async_resource_ref);
+template EncodedColumn encode_for_bitpack<int64_t>(int64_t const*,
+                                                   SizeType,
+                                                   rmm::cuda_stream_view,
+                                                   rmm::device_async_resource_ref);
 
 }  // namespace dbcompiler

@@ -54,7 +54,6 @@ the gather first becomes slower than full decode) is reported per ordering and p
 #include <dbcompiler/catalog.hpp>
 #include <dbcompiler/compression/compression.hpp>
 #include <dbcompiler/compression/rle.hpp>
-#include <dbcompiler/compression/rle_device.cuh>
 #include <dbcompiler/error.hpp>
 #include <dbcompiler/nvrtc/row_hasher.cuh>
 #include <dbcompiler/primitive/gather.cuh>
@@ -108,11 +107,39 @@ constexpr int gather_block_size = 256;
 constexpr std::array selectivities = {
   0.001, 0.005, 0.01, 0.02, 0.05, 0.1, 0.15, 0.2, 0.35, 0.5, 0.75, 1.0};
 
-// Reads a uint32 header field at `field_offset` bytes from the blob base. The benchmark reads blob
-// headers only through the repo's rle_device.cuh layout constants (the single source of truth for
-// the layout); the host needs a few fields -- num_runs to size arrays and launch grids, and the
-// section byte offsets to reach the run_lengths / run_values / run_offsets sections directly -- so
-// they are copied straight from their header slots.
+// This benchmark builds and reads its own self-describing length-format blob (and derives an
+// offset-format blob from it). The library no longer keeps an on-blob header, so the header layout
+// and device accessors that used to live in the deleted rle_device.cuh are re-homed here unchanged,
+// keeping the timed access pattern a faithful comparison. Header (16 B): uint32 num_runs, then the
+// uint32 byte offsets of the sections.
+constexpr std::size_t rle_header_bytes              = 16;  ///< run_values follows the header.
+constexpr unsigned int rle_num_runs_offset          = 0;   ///< header word: num_runs.
+constexpr unsigned int rle_run_values_offset_offset = 4;   ///< header word: run_values byte offset.
+constexpr unsigned int rle_run_offsets_offset       = 8;  ///< header word: run_offsets byte offset.
+
+/// Reads a uint32 header field at `field_offset` bytes from the blob base.
+__device__ inline unsigned int rle_header_u32(void const* blob, unsigned int field_offset)
+{
+  return *reinterpret_cast<unsigned int const*>(static_cast<unsigned char const*>(blob) +
+                                                field_offset);
+}
+
+/// Number of runs in the column.
+__device__ inline unsigned int rle_num_runs(void const* blob)
+{ return rle_header_u32(blob, rle_num_runs_offset); }
+
+/// Value of run `run_idx` (the run_values section byte offset lives in header word 1).
+__device__ inline long long rle_run_value(void const* blob, unsigned int run_idx)
+{
+  return reinterpret_cast<long long const*>(
+    static_cast<unsigned char const*>(blob) +
+    rle_header_u32(blob, rle_run_values_offset_offset))[run_idx];
+}
+
+// Reads a uint32 header field at `field_offset` bytes from the blob base. The host needs a few
+// fields -- num_runs to size arrays and launch grids, and the section byte offsets to reach the
+// run_lengths / run_values / run_offsets sections directly -- so they are copied straight from
+// their header slots.
 SizeType read_header_u32(void const* blob, unsigned int field_offset, rmm::cuda_stream_view stream)
 {
   SizeType value = 0;
@@ -126,7 +153,7 @@ SizeType read_header_u32(void const* blob, unsigned int field_offset, rmm::cuda_
 }
 
 SizeType read_num_runs(void const* blob, rmm::cuda_stream_view stream)
-{ return read_header_u32(blob, dbcompiler::rle_num_runs_offset, stream); }
+{ return read_header_u32(blob, rle_num_runs_offset, stream); }
 
 // ------------------------------------------------------------------------------------------------
 // Local length-format RLE implementation.
@@ -141,7 +168,7 @@ SizeType read_num_runs(void const* blob, rmm::cuda_stream_view stream)
 //   [header 16B] [run_values: int64[num_runs]] [run_lengths: SizeType[num_runs]]
 //   [warp_start_row: SizeType[num_warps + 1]]
 //
-// Header words [0] num_runs and [4] run_values byte offset reuse the shared rle_num_runs_offset /
+// Header words [0] num_runs and [4] run_values byte offset reuse the local rle_num_runs_offset /
 // rle_run_values_offset_offset constants; the length-only words live at [8] and [12] below.
 
 /// Byte offset of the uint32 byte-offset of the `run_lengths` section (length format only).
@@ -155,7 +182,7 @@ __device__ inline unsigned int length_run_length(void const* blob, unsigned int 
 {
   return reinterpret_cast<unsigned int const*>(
     static_cast<unsigned char const*>(blob) +
-    dbcompiler::rle_header_u32(blob, length_run_lengths_offset_offset))[run_idx];
+    rle_header_u32(blob, length_run_lengths_offset_offset))[run_idx];
 }
 
 /// Absolute first row of the first run in warp tile `warp_idx` (the exclusive-scan anchor).
@@ -163,7 +190,7 @@ __device__ inline unsigned int length_warp_start_row(void const* blob, unsigned 
 {
   return reinterpret_cast<unsigned int const*>(
     static_cast<unsigned char const*>(blob) +
-    dbcompiler::rle_header_u32(blob, length_warp_start_row_offset_offset))[warp_idx];
+    rle_header_u32(blob, length_warp_start_row_offset_offset))[warp_idx];
 }
 
 constexpr int anchor_block_size = 128;
@@ -227,7 +254,7 @@ std::unique_ptr<rmm::device_buffer> encode_rle_length(int64_t const* d_values,
   std::size_t const warp_start_row_bytes =
     (static_cast<std::size_t>(num_warps) + 1) * sizeof(SizeType);
 
-  std::size_t const run_values_offset     = dbcompiler::rle_header_bytes;
+  std::size_t const run_values_offset     = rle_header_bytes;
   std::size_t const run_lengths_offset    = run_values_offset + run_values_bytes;
   std::size_t const warp_start_row_offset = run_lengths_offset + run_lengths_bytes;
   // Pad the tail so any vectorized over-read by a run-oriented kernel stays in bounds.
@@ -255,15 +282,14 @@ std::unique_ptr<rmm::device_buffer> encode_rle_length(int64_t const* d_values,
   // the three device sections into place.
   auto blob = std::make_unique<rmm::device_buffer>(total_blob_bytes, stream, mr);
 
-  std::array<unsigned char, dbcompiler::rle_header_bytes> header{};
+  std::array<unsigned char, rle_header_bytes> header{};
   uint32_t const num_runs_u32              = static_cast<uint32_t>(num_runs);
   uint32_t const run_values_offset_u32     = static_cast<uint32_t>(run_values_offset);
   uint32_t const run_lengths_offset_u32    = static_cast<uint32_t>(run_lengths_offset);
   uint32_t const warp_start_row_offset_u32 = static_cast<uint32_t>(warp_start_row_offset);
-  std::memcpy(header.data() + dbcompiler::rle_num_runs_offset, &num_runs_u32, sizeof(uint32_t));
-  std::memcpy(header.data() + dbcompiler::rle_run_values_offset_offset,
-              &run_values_offset_u32,
-              sizeof(uint32_t));
+  std::memcpy(header.data() + rle_num_runs_offset, &num_runs_u32, sizeof(uint32_t));
+  std::memcpy(
+    header.data() + rle_run_values_offset_offset, &run_values_offset_u32, sizeof(uint32_t));
   std::memcpy(
     header.data() + length_run_lengths_offset_offset, &run_lengths_offset_u32, sizeof(uint32_t));
   std::memcpy(header.data() + length_warp_start_row_offset_offset,
@@ -304,7 +330,7 @@ __global__ void length_gather_kernel(void const* blob,
   if (output_idx >= count) { return; }
   long long const row = row_indices[output_idx];
 
-  unsigned int const num_runs = dbcompiler::rle_num_runs(blob);
+  unsigned int const num_runs = rle_num_runs(blob);
   unsigned int const num_warps =
     (num_runs + static_cast<unsigned int>(dbcompiler::rle_runs_per_warp) - 1) /
     static_cast<unsigned int>(dbcompiler::rle_runs_per_warp);
@@ -327,7 +353,7 @@ __global__ void length_gather_kernel(void const* blob,
   while (true) {
     long long const length = static_cast<long long>(length_run_length(blob, run_idx));
     if (row < cur + length) {
-      out[output_idx] = static_cast<int64_t>(dbcompiler::rle_run_value(blob, run_idx));
+      out[output_idx] = static_cast<int64_t>(rle_run_value(blob, run_idx));
       return;
     }
     cur += length;
@@ -405,7 +431,7 @@ std::unique_ptr<rmm::device_buffer> generate_synthetic_rle(SizeType num_rows,
 // lengths to recover the per-run row boundaries, then it writes the expanded values straight into
 // the tile's output row range. There is no per-row index array and no global scan, so the traffic
 // is ~ read run lengths + read run values + write the dense column, close to the memory-bandwidth
-// bound. Blob reads go through the local length accessors and the shared rle_device.cuh accessors.
+// bound. Blob reads go through the local length accessors and the local header accessors above.
 __global__ void fused_decode_kernel(void const* blob,
                                     SizeType num_runs,
                                     SizeType num_warps,
@@ -436,7 +462,7 @@ __global__ void fused_decode_kernel(void const* blob,
   if (threadIdx.x <= tile_runs) { tile_run_offsets[threadIdx.x] = my_offset; }
   if (threadIdx.x < tile_runs) {
     tile_run_values[threadIdx.x] =
-      static_cast<int64_t>(dbcompiler::rle_run_value(blob, run_begin + threadIdx.x));
+      static_cast<int64_t>(rle_run_value(blob, run_begin + threadIdx.x));
   }
   __syncthreads();
 
@@ -485,7 +511,7 @@ std::unique_ptr<rmm::device_buffer> full_decode_rle(void const* blob,
 //   [header: 3 x u32, padded to 16B] [run_values: int64 * num_runs] [run_offsets: u32 *
 //   (num_runs+1)]
 //
-// The header reuses the repo's slot offsets so read_header_u32 with the same constants finds them:
+// The header reuses the local slot offsets so read_header_u32 with the same constants finds them:
 // [0] = num_runs, [rle_run_values_offset_offset] = run_values byte offset, and header word 3
 // [rle_run_offsets_offset] holds the run_offsets byte offset. This is one-time setup (the cost of
 // having the column in offset form) and is excluded from every timed gather.
@@ -496,7 +522,7 @@ std::unique_ptr<rmm::device_buffer> build_offset_blob(void const* blob,
                                                       rmm::device_async_resource_ref mr)
 {
   SizeType const src_run_values_offset =
-    read_header_u32(blob, dbcompiler::rle_run_values_offset_offset, stream);
+    read_header_u32(blob, rle_run_values_offset_offset, stream);
   SizeType const src_run_lengths_offset =
     read_header_u32(blob, length_run_lengths_offset_offset, stream);
   int64_t const* const src_run_values = reinterpret_cast<int64_t const*>(
@@ -826,9 +852,9 @@ int main(int argc, char** argv)
   std::unique_ptr<rmm::device_buffer> offset_blob =
     build_offset_blob(blob, num_runs, num_rows, stream, mr);
   SizeType const offset_run_offsets_off =
-    read_header_u32(offset_blob->data(), dbcompiler::rle_run_offsets_offset, stream);
+    read_header_u32(offset_blob->data(), rle_run_offsets_offset, stream);
   SizeType const offset_run_values_off =
-    read_header_u32(offset_blob->data(), dbcompiler::rle_run_values_offset_offset, stream);
+    read_header_u32(offset_blob->data(), rle_run_values_offset_offset, stream);
   SizeType const* const run_offsets = reinterpret_cast<SizeType const*>(
     static_cast<unsigned char const*>(offset_blob->data()) + offset_run_offsets_off);
   int64_t const* const run_values = reinterpret_cast<int64_t const*>(

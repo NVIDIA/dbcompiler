@@ -11,7 +11,6 @@
  */
 
 #include <dbcompiler/compression/rle.hpp>
-#include <dbcompiler/compression/rle_device.cuh>
 #include <dbcompiler/nvrtc/table.cuh>
 #include <dbcompiler/primitive/bloom_filter.cuh>
 #include <dbcompiler/primitive/hash_map.hpp>
@@ -57,13 +56,11 @@ extern "C" __global__ void rle_semi_join_probe_kernel(void const* const* probe_c
                                                       void const* const* const* build_chunk_columns,
                                                       uint8_t* const* chunk_mask_ptrs,
                                                       uint32_t const* bloom_filter,
-                                                      SizeType bloom_num_words)
+                                                      SizeType bloom_num_words,
+                                                      unsigned int num_runs,
+                                                      long long const* run_values_base,
+                                                      unsigned int const* run_offsets_base)
 {
-  // Column 0 is the RLE key blob; all other probe columns are reached only by rle_probe_residual.
-  void const* const blob = column_data(probe_columns, 0);
-
-  unsigned int const num_runs = rle_num_runs(blob);
-
   int const lane          = threadIdx.x % warp_size;
   int const warp_in_block = threadIdx.x / warp_size;
   unsigned int const global_warp =
@@ -84,9 +81,9 @@ extern "C" __global__ void rle_semi_join_probe_kernel(void const* const* probe_c
     unsigned int const run_idx =
       tile_first_run + static_cast<unsigned int>(item) * warp_size + lane;
     bool const valid = run_idx < num_runs;
-    run_value[item]  = valid ? rle_run_value(blob, run_idx) : 0;
-    run_start[item]  = valid ? rle_run_offset(blob, run_idx) : 0;
-    run_end[item]    = valid ? rle_run_offset(blob, run_idx + 1) : 0;
+    run_value[item]  = valid ? run_values_base[run_idx] : 0;
+    run_start[item]  = valid ? run_offsets_base[run_idx] : 0;
+    run_end[item]    = valid ? run_offsets_base[run_idx + 1] : 0;
   }
 
   // Probe the build hash table once per run.

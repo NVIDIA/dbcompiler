@@ -27,6 +27,7 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <utility>
 #include <vector>
 
@@ -108,13 +109,16 @@ OperatorState RleSemiJoinBuildLeftProbeOperator::execute(std::unique_ptr<Table> 
   if (num_rows > 0) {
     auto const probe_column_ptrs = input->column_device_ptrs(stream, mr);
 
-    // Column 0 is the RLE key blob. Read num_runs (header offset 0) host-side to size the grid: one
-    // warp per `rle_runs_per_warp` runs, with no grid-stride loop, so the grid must cover them all.
-    void const* const probe_blob = input->column(0)->data();
-    uint32_t num_runs            = 0;
-    DBCOMPILER_CUDA_TRY(cudaMemcpyAsync(
-      &num_runs, probe_blob, sizeof(uint32_t), cudaMemcpyDeviceToHost, stream.value()));
-    stream.synchronize();
+    // Column 0 is the RLE key blob. num_runs comes from the host-cached CodecHeader; the
+    // two payload section bases are derived from it. One warp per `rle_runs_per_warp` runs with no
+    // grid-stride loop, so the grid must cover them all.
+    Column const* const probe_column               = input->column(0);
+    std::optional<CodecHeader> const& probe_header = probe_column->data_header();
+    DBCOMPILER_EXPECTS(
+      probe_header.has_value(),
+      "RleSemiJoinBuildLeftProbeOperator: RLE probe column is missing its CodecHeader");
+    unsigned int const num_runs       = probe_header->num_runs;
+    RleSectionPointers const sections = rle_section_pointers(probe_column->data(), num_runs);
 
     if (num_runs > 0) {
       SizeType const num_warps =
@@ -129,13 +133,19 @@ OperatorState RleSemiJoinBuildLeftProbeOperator::execute(std::unique_ptr<Table> 
       uint8_t* const* mask_ptrs                  = chunk_mask_ptrs_->data();
       uint32_t const* bloom_ptr                  = build_->bloom_filter();
       SizeType bloom_num_words_arg               = build_->bloom_num_words();
+      unsigned int num_runs_arg                  = num_runs;
+      long long const* run_values_base           = sections.run_values;
+      SizeType const* run_offsets_base           = sections.run_offsets;
       void* args[]                               = {&probe_ptr,
                                                     &slots_ptr,
                                                     &capacity_arg,
                                                     &build_chunks_ptr,
                                                     &mask_ptrs,
                                                     &bloom_ptr,
-                                                    &bloom_num_words_arg};
+                                                    &bloom_num_words_arg,
+                                                    &num_runs_arg,
+                                                    &run_values_base,
+                                                    &run_offsets_base};
       DBCOMPILER_CU_TRY(cuLaunchKernel(code_->probe_kernel(),
                                        grid_size,
                                        1,

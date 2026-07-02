@@ -22,6 +22,7 @@
 #include <rmm/resource_ref.hpp>
 
 #include <memory>
+#include <optional>
 
 namespace dbcompiler {
 
@@ -140,6 +141,13 @@ class Column {
    * @brief Returns the compression scheme of the fixed-width data buffer.
    */
   [[nodiscard]] Compression data_compression() const { return data_.compression(); }
+
+  /**
+   * @brief Returns the host-side codec header of the fixed-width data buffer, if any.
+   *
+   * Present for compressed columns (whose device bytes hold only the payload); empty otherwise.
+   */
+  [[nodiscard]] std::optional<CodecHeader> const& data_header() const { return data_.header(); }
 
   /**
    * @brief Returns a raw device pointer to the variable-length data buffer.

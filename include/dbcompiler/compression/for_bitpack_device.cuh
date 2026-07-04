@@ -151,4 +151,15 @@ __device__ inline long long for_bitpack_global_data<long long>(ColumnLayout cons
     cols->buffer_ptr[4 * col], metadata.min_val, metadata.bit_width, global_idx);
 }
 
+/// Decodes the FOR-bitpacked position-list entry for column `col` at logical row `idx`, returning
+/// it as an unsigned position-list index.
+__device__ inline unsigned int for_bitpack_pos_code(ColumnLayout const* cols,
+                                                    unsigned int col,
+                                                    unsigned int idx)
+{
+  CompressionMetadata const metadata = cols->comp_metadata[4 * col + 2];
+  return static_cast<unsigned int>(for_bitpack_unpack_get_i32(
+    cols->buffer_ptr[4 * col + 2], metadata.min_val, metadata.bit_width, idx));
+}
+
 }  // namespace dbcompiler

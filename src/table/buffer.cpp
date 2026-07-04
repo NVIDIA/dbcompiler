@@ -24,18 +24,48 @@ Buffer::Buffer(std::unique_ptr<rmm::device_buffer> storage,
     data_(storage_ ? storage_->data() : nullptr),
     size_(storage_ ? storage_->size() : 0),
     compression_(compression),
-    header_(header)
+    header_(header),
+    mr_(storage_ ? storage_->memory_resource() : rmm::mr::get_current_device_resource_ref())
 {
 }
 
 Buffer::Buffer(void const* data,
                std::size_t size,
+               rmm::device_async_resource_ref mr,
                Compression compression,
                std::optional<CodecHeader> header)
-  : data_(data), size_(size), compression_(compression), header_(header)
+  : data_(data), size_(size), compression_(compression), header_(header), mr_(mr)
 {
   DBCOMPILER_EXPECTS(data != nullptr || size == 0,
                      "Buffer: size must be 0 when the data pointer is null");
+}
+
+// The following explicit definitions are needed because the compiler-generated moves would leave
+// the source's raw `data_`/`size_` fields behind, so an owning source would degrade into a
+// seemingly valid non-owning view of storage it no longer owns. Resetting the source keeps the
+// invariant that a moved-from buffer is empty.
+
+Buffer::Buffer(Buffer&& other) noexcept
+  : storage_(std::move(other.storage_)),
+    data_(std::exchange(other.data_, nullptr)),
+    size_(std::exchange(other.size_, 0)),
+    compression_(std::exchange(other.compression_, Compression::NONE)),
+    header_(std::exchange(other.header_, std::nullopt)),
+    mr_(other.mr_)
+{
+}
+
+Buffer& Buffer::operator=(Buffer&& other) noexcept
+{
+  if (this != &other) {
+    storage_     = std::move(other.storage_);
+    data_        = std::exchange(other.data_, nullptr);
+    size_        = std::exchange(other.size_, 0);
+    compression_ = std::exchange(other.compression_, Compression::NONE);
+    header_      = std::exchange(other.header_, std::nullopt);
+    mr_          = other.mr_;
+  }
+  return *this;
 }
 
 Buffer Buffer::copy(rmm::cuda_stream_view stream, rmm::device_async_resource_ref mr) const
@@ -49,8 +79,10 @@ Buffer Buffer::copy(rmm::cuda_stream_view stream, rmm::device_async_resource_ref
 std::unique_ptr<rmm::device_buffer> Buffer::release()
 {
   DBCOMPILER_EXPECTS(storage_ != nullptr, "Buffer::release() requires an owning buffer");
-  data_ = nullptr;
-  size_ = 0;
+  data_        = nullptr;
+  size_        = 0;
+  compression_ = Compression::NONE;
+  header_.reset();
   return std::move(storage_);
 }
 

@@ -40,17 +40,7 @@ std::shared_ptr<PositionList> copy_pos_list(
   auto const it = copied_by_original.find(pos_list.get());
   if (it != copied_by_original.end()) { return it->second; }
 
-  SizeType const count = pos_list->size();
-  rmm::device_uvector<SizeType> indices(static_cast<std::size_t>(count), stream, mr);
-  if (count > 0) {
-    DBCOMPILER_CUDA_TRY(cudaMemcpyAsync(indices.data(),
-                                        pos_list->data(),
-                                        static_cast<std::size_t>(count) * sizeof(SizeType),
-                                        cudaMemcpyDefault,
-                                        stream.value()));
-  }
-
-  std::shared_ptr<PositionList> copied = PositionList::from_device_uvector(std::move(indices));
+  std::shared_ptr<PositionList> copied = pos_list->copy(stream, mr);
   copied_by_original.emplace(pos_list.get(), copied);
   return copied;
 }
@@ -74,10 +64,16 @@ std::unique_ptr<rmm::device_uvector<void const*>> Table::column_device_ptrs(
   auto const num_entries = 4 * num_cols;
   std::vector<void const*> host_ptrs(num_entries);
   for (SizeType col_idx = 0; col_idx < num_cols; ++col_idx) {
+    std::shared_ptr<PositionList> const& pos_list = column(col_idx)->pos_list();
+    // This interleaved-pointer path carries no per-slot codec metadata, so it cannot describe a
+    // compressed position list. Such columns must be consumed through ColumnLayout.
+    DBCOMPILER_EXPECTS(pos_list == nullptr || !pos_list->is_compressed(),
+                       "Table::column_device_ptrs: compressed position lists are not addressable "
+                       "through the interleaved-pointer path; use column_layout",
+                       NotImplementedError);
     host_ptrs[4 * col_idx]     = column(col_idx)->data();
     host_ptrs[4 * col_idx + 1] = column(col_idx)->varlen();
-    host_ptrs[4 * col_idx + 2] =
-      column(col_idx)->pos_list() ? column(col_idx)->pos_list()->data() : nullptr;
+    host_ptrs[4 * col_idx + 2] = pos_list ? pos_list->indices() : nullptr;
     host_ptrs[4 * col_idx + 3] = column(col_idx)->validity();
   }
   return copy_to_device(host_ptrs, stream, mr);
@@ -148,17 +144,27 @@ ColumnLayoutResult Table::column_layout(std::vector<SizeType> const& preload_col
     Column const* table_column    = column(col);
     Compression const compression = table_column->data_compression();
     std::size_t const elem_size   = fixed_element_size(table_column->type().type_id());
-    CompressionMetadata const meta =
-      codec_column_metadata(compression, table_column->data_header(), elem_size);
-    cols.comp_metadata[4 * col] = meta;
+    // Fixed-width data buffer. A compressed blob is payload only, so the pointer already
+    // addresses the payload and the codec metadata comes from the host-cached header.
     cols.buffer_ptr[4 * col + 0] = table_column->data();
+    cols.comp_metadata[4 * col + 0] =
+      codec_column_metadata(compression, table_column->data_header(), elem_size);
+    // Varlen buffer
     cols.buffer_ptr[4 * col + 1] = table_column->varlen();
-    // A non-staged column may carry a position list.
-    // Staged columns are asserted dense above, so their position-list slot stays null.
+    // Position list
     std::shared_ptr<PositionList> const& pos_list = table_column->pos_list();
-    cols.buffer_ptr[4 * col + 2]                  = pos_list ? pos_list->data() : nullptr;
-    cols.buffer_ptr[4 * col + 3]                  = table_column->validity();
-    cols.shared_offset[4 * col]                   = column_layout_not_preloaded;
+    if (pos_list) {
+      cols.buffer_ptr[4 * col + 2] = pos_list->raw_data();
+      cols.comp_metadata[4 * col + 2] =
+        codec_column_metadata(pos_list->compression(), pos_list->header(), sizeof(SizeType));
+    } else {
+      cols.buffer_ptr[4 * col + 2] = nullptr;
+    }
+    // Validity mask
+    cols.buffer_ptr[4 * col + 3] = table_column->validity();
+    // Initialize the shared offset for the column. If the column is preloaded, it will be set to
+    // the preloaded offset below.
+    cols.shared_offset[4 * col] = column_layout_not_preloaded;
   }
 
   // Reserve a 16B-aligned shared tile slice for each staged column: one tile's packed bytes padded
@@ -231,14 +237,23 @@ std::unique_ptr<Table> Table::view(SizeType start_idx,
     }
 
     if (auto const& pos_list = col->pos_list()) {
-      SizeType const* pos_list_data = slice_rows > 0 ? pos_list->data() + start_idx : nullptr;
-      view_columns.push_back(
-        std::make_unique<Column>(col->type(),
-                                 slice_rows,
-                                 Buffer{col->data(), col->data_size()},
-                                 Buffer{col->validity(), col->validity_size()},
-                                 Buffer{col->varlen(), col->varlen_size()},
-                                 PositionList::borrow(pos_list_data, slice_rows)));
+      if (pos_list->is_compressed()) {
+        // TODO: Support row-slicing a compressed position list. In principle, this should be
+        // possible as long as the start index lands on a byte-aligned boundary.
+        DBCOMPILER_EXPECTS(start_idx == 0 && end_idx == num_rows_,
+                           "Table::view: row-slicing a compressed position list is not supported",
+                           NotImplementedError);
+        view_columns.push_back(col->view());
+        continue;
+      }
+      SizeType const* pos_list_data = slice_rows > 0 ? pos_list->indices() + start_idx : nullptr;
+      view_columns.push_back(std::make_unique<Column>(
+        col->type(),
+        slice_rows,
+        Buffer{col->data(), col->data_size(), col->data_memory_resource()},
+        Buffer{col->validity(), col->validity_size(), col->validity_memory_resource()},
+        Buffer{col->varlen(), col->varlen_size(), col->varlen_memory_resource()},
+        PositionList::borrow(pos_list_data, slice_rows, pos_list->memory_resource())));
       continue;
     }
 
@@ -249,19 +264,20 @@ std::unique_ptr<Table> Table::view(SizeType start_idx,
     if (slice_rows > 0) {
       std::byte const* data_base = static_cast<std::byte const*>(col->data()) +
                                    static_cast<std::size_t>(start_idx) * elem_size;
-      data_view = Buffer{data_base, static_cast<std::size_t>(slice_rows) * elem_size};
+      data_view                  = Buffer{
+        data_base, static_cast<std::size_t>(slice_rows) * elem_size, col->data_memory_resource()};
     }
 
     // Slice the validity mask to the same row range when one is materialized.
     Buffer validity_view;
     if (col->has_validity_mask() && slice_rows > 0) {
       std::byte const* validity_base = static_cast<std::byte const*>(col->validity()) + start_idx;
-      validity_view                  = Buffer{validity_base, slice_rows};
+      validity_view = Buffer{validity_base, slice_rows, col->validity_memory_resource()};
     }
 
     // STRING long-form offsets are absolute into the source varlen buffer, so the slice
     // shares the full buffer unchanged. Non-string columns carry an empty varlen.
-    Buffer varlen_view{col->varlen(), col->varlen_size()};
+    Buffer varlen_view{col->varlen(), col->varlen_size(), col->varlen_memory_resource()};
 
     view_columns.push_back(std::make_unique<Column>(col->type(),
                                                     slice_rows,
@@ -280,9 +296,17 @@ std::unique_ptr<Table> Table::copy(rmm::cuda_stream_view stream,
   std::unordered_map<PositionList const*, std::shared_ptr<PositionList>> copied_pos_lists;
 
   for (auto const& column : columns_) {
-    Buffer data{column->data(), column->data_size(), column->data_compression()};
-    Buffer validity{column->validity(), column->validity_size()};
-    Buffer varlen{column->varlen(), column->varlen_size()};
+    // Construct the intermediate Buffer instances to be copied into `mr` below.
+    // Each carries the resource of the buffer it borrows from only for consistency since
+    // `Buffer::copy` allocates from `mr` regardless.
+    Buffer data{column->data(),
+                column->data_size(),
+                column->data_memory_resource(),
+                column->data_compression(),
+                column->data_header()};
+    Buffer validity{
+      column->validity(), column->validity_size(), column->validity_memory_resource()};
+    Buffer varlen{column->varlen(), column->varlen_size(), column->varlen_memory_resource()};
     std::shared_ptr<PositionList> pos_list =
       copy_pos_list(column->pos_list(), copied_pos_lists, stream, mr);
 

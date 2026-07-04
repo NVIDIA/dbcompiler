@@ -12,7 +12,7 @@
 
 #pragma once
 
-#include <dbcompiler/compression/compression.hpp>
+#include <dbcompiler/table/buffer.hpp>
 #include <dbcompiler/types.hpp>
 
 #include <rmm/cuda_stream_view.hpp>
@@ -85,22 +85,24 @@ constexpr int rle_probe_block_size      = rle_warp_size * rle_probe_warps_per_bl
  * @param[in] stream    CUDA stream for all work.
  * @param[in] mr        Device memory resource for the blob and scratch.
  *
- * @return The payload-only blob and its `CodecHeader{num_runs}`.
+ * @return An owning `Compression::RLE` buffer holding the payload-only blob, with its
+ *         `CodecHeader{num_runs}` attached.
  *
  * @throw NotImplementedError if the data is so run-poor that the RLE blob would not be smaller than
  *        the dense layout (a dense fallback is not implemented yet).
  */
 template <typename T>
-EncodedColumn encode_rle(T const* d_values,
-                         SizeType num_rows,
-                         rmm::cuda_stream_view stream,
-                         rmm::device_async_resource_ref mr);
+Buffer encode_rle(T const* d_values,
+                  SizeType num_rows,
+                  rmm::cuda_stream_view stream,
+                  rmm::device_async_resource_ref mr);
 
 /**
  * @brief Randomly decodes a stripped whole-column RLE payload at a set of row indices.
  *
  * Gathers only the requested rows rather than expanding the whole column: for each `row_indices[i]`
- * it binary-searches the `run_offsets` to find the containing run and writes the run's value to `output[i]`.
+ * it binary-searches the `run_offsets` to find the containing run and writes the run's value to
+ * `output[i]`.
  *
  * @param[in] blob        Payload-only RLE blob base (run_values at offset 0, run_offsets after).
  * @param[in] num_runs    Number of runs (from the host-cached `CodecHeader`).

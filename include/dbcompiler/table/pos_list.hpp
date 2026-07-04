@@ -21,6 +21,7 @@
 #include <rmm/resource_ref.hpp>
 
 #include <memory>
+#include <optional>
 
 namespace dbcompiler {
 
@@ -29,8 +30,8 @@ class Table;
 /**
  * @brief Class representing a position list.
  *
- * The indices are held in a `Buffer`, so they may be owning or non-owning. The element type is
- * always `SizeType`.
+ * The indices are held in a `Buffer`, so they may be owning or non-owning. Logical indices are
+ * `SizeType`; their backing bytes may be a dense array or a compressed codec blob.
  *
  * Position lists are shared across columns through `std::shared_ptr<PositionList>`. The inner
  * `Buffer` decides ownership of the bytes. For a non-owning position list the caller must ensure
@@ -56,15 +57,47 @@ class PositionList {
    *
    * @param[in] data  Device pointer to the indices.
    * @param[in] count Number of indices.
+   * @param[in] mr    Memory resource the borrowed indices reside on.
    *
    * @return A shared non-owning position list.
    */
-  [[nodiscard]] static std::shared_ptr<PositionList> borrow(SizeType const* data, SizeType count);
+  [[nodiscard]] static std::shared_ptr<PositionList> borrow(SizeType const* data,
+                                                            SizeType count,
+                                                            rmm::device_async_resource_ref mr);
 
   /**
-   * @brief Returns a device pointer to the indices.
+   * @brief Creates a position list over a compressed buffer.
+   *
+   * @param[in] buffer Buffer holding the payload-only compressed blob, tagged with its compression
+   *                   scheme (must not be `Compression::NONE`) and codec header.
+   * @param[in] count  Logical number of indices.
+   *
+   * @return A shared compressed position list.
    */
-  [[nodiscard]] SizeType const* data() const { return static_cast<SizeType const*>(data_.data()); }
+  [[nodiscard]] static std::shared_ptr<PositionList> from_compressed_buffer(Buffer buffer,
+                                                                            SizeType count);
+
+  /**
+   * @brief Returns the dense `SizeType` index array.
+   *
+   * A compressed position list is a codec blob, not a random-access index array; use `raw_data()`
+   * with `header()` and the matching codec helper for compressed indices.
+   */
+  [[nodiscard]] SizeType const* indices() const;
+
+  /**
+   * @brief Returns the raw buffer base as an untyped device pointer (the payload-only codec blob
+   *        for a compressed position list).
+   */
+  [[nodiscard]] void const* raw_data() const { return data_.data(); }
+
+  /**
+   * @brief Returns the host-side codec header of the index bytes, if any.
+   *
+   * Present for a compressed position list (whose device bytes hold only the payload); empty for
+   * a dense one.
+   */
+  [[nodiscard]] std::optional<CodecHeader> const& header() const { return data_.header(); }
 
   /**
    * @brief Returns the number of indices.
@@ -72,16 +105,60 @@ class PositionList {
   [[nodiscard]] SizeType size() const { return count_; }
 
   /**
+   * @brief Returns the size in bytes of the underlying buffer.
+   */
+  [[nodiscard]] std::size_t byte_size() const { return data_.size(); }
+
+  /**
+   * @brief Returns the compression scheme of the index bytes.
+   */
+  [[nodiscard]] Compression compression() const { return data_.compression(); }
+
+  /**
+   * @brief Returns whether the index bytes are codec-compressed (not a dense `SizeType` array).
+   */
+  [[nodiscard]] bool is_compressed() const { return data_.compression() != Compression::NONE; }
+
+  /**
    * @brief Returns whether this position list owns its index bytes.
    */
   [[nodiscard]] bool owns() const { return data_.owns(); }
+
+  /**
+   * @brief Returns the memory resource the index bytes reside on.
+   */
+  [[nodiscard]] rmm::device_async_resource_ref memory_resource() const
+  { return data_.memory_resource(); }
+
+  /**
+   * @brief Copies this position list's index bytes into `mr`.
+   *
+   * The compression scheme and logical count are carried through unchanged: a compressed blob is
+   * copied byte-for-byte and stays compressed, a dense array stays dense. The result is always
+   * owning.
+   *
+   * @param[in] stream CUDA stream used for the async copy.
+   * @param[in] mr     Device memory resource the copy is allocated from.
+   *
+   * @return A new owning position list holding a copy of the indices in `mr`.
+   */
+  [[nodiscard]] std::shared_ptr<PositionList> copy(rmm::cuda_stream_view stream,
+                                                   rmm::device_async_resource_ref mr) const;
+
+  /**
+   * @brief Retargets the stream on which the owning index storage will be deallocated.
+   *
+   * Use this to order the release of the indices after asynchronous work still reading them, such
+   * as a pending `copy` on `stream`. No-op for a non-owning position list.
+   */
+  void set_stream(rmm::cuda_stream_view stream) { data_.set_stream(stream); }
 
  private:
   /**
    * @brief Construct from index bytes and their element count.
    *
-   * @param[in] data  Index bytes (owning or non-owning). Its size must be at least
-   *                  `count * sizeof(SizeType)`.
+   * @param[in] data  Index bytes (owning or non-owning). For an uncompressed list, its size must
+   *                  be at least `count * sizeof(SizeType)`.
    * @param[in] count Number of indices.
    */
   PositionList(Buffer data, SizeType count);

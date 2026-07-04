@@ -466,7 +466,7 @@ int main(int argc, char** argv)
     "part",
     {"p_partkey", "p_name"},
     {dbcompiler::queries::tpch_table_path(dataset, "part.parquet")},
-    {false, false},
+    {dbcompiler::Compression::NONE, dbcompiler::Compression::NONE},
     chunk_size,
     DataType::INT64,
     stream,
@@ -477,7 +477,7 @@ int main(int argc, char** argv)
     "supplier",
     {"s_suppkey", "s_nationkey"},
     {dbcompiler::queries::tpch_table_path(dataset, "supplier.parquet")},
-    {false, false},
+    {dbcompiler::Compression::NONE, dbcompiler::Compression::NONE},
     chunk_size,
     DataType::INT64,
     stream,
@@ -488,7 +488,7 @@ int main(int argc, char** argv)
     "partsupp",
     {"ps_suppkey", "ps_partkey", "ps_supplycost"},
     {dbcompiler::queries::tpch_table_path(dataset, "partsupp.parquet")},
-    {false, false, false},
+    {dbcompiler::Compression::NONE, dbcompiler::Compression::NONE, dbcompiler::Compression::NONE},
     chunk_size,
     DataType::INT64,
     stream,
@@ -499,7 +499,12 @@ int main(int argc, char** argv)
     "lineitem",
     {"l_suppkey", "l_partkey", "l_orderkey", "l_extendedprice", "l_discount", "l_quantity"},
     {dbcompiler::queries::tpch_table_path(dataset, "lineitem.parquet")},
-    {false, false, false, false, false, false},
+    {dbcompiler::Compression::NONE,
+     dbcompiler::Compression::NONE,
+     dbcompiler::Compression::NONE,
+     dbcompiler::Compression::NONE,
+     dbcompiler::Compression::NONE,
+     dbcompiler::Compression::NONE},
     chunk_size,
     DataType::INT64,
     stream,
@@ -510,7 +515,7 @@ int main(int argc, char** argv)
     "orders",
     {"o_orderkey", "o_orderdate"},
     {dbcompiler::queries::tpch_table_path(dataset, "orders.parquet")},
-    {false, false},
+    {dbcompiler::Compression::NONE, dbcompiler::Compression::NONE},
     chunk_size,
     DataType::INT64,
     stream,
@@ -521,7 +526,7 @@ int main(int argc, char** argv)
     "nation",
     {"n_nationkey", "n_name"},
     {dbcompiler::queries::tpch_table_path(dataset, "nation.parquet")},
-    {false, false},
+    {dbcompiler::Compression::NONE, dbcompiler::Compression::NONE},
     chunk_size,
     DataType::INT64,
     stream,
@@ -619,7 +624,7 @@ int main(int argc, char** argv)
       FilterOperator filter(&part_filter_code);
       // After project: p_partkey(0).
       ProjectOperator project({0u});
-      MaterializeOperator materialize({0u});
+      MaterializeOperator materialize(/*preload_columns=*/{}, /*resolve_columns=*/{0u});
       Operator* pipeline[] = {&scan, &filter, &project, &materialize, &build_part};
       // Build a hash map keyed by p_partkey.
       dbcompiler::execute_single_thread(pipeline, stream, mr);
@@ -630,7 +635,7 @@ int main(int argc, char** argv)
     {
       // After scan: s_suppkey(0), s_nationkey(1).
       TableScanOperator scan(&catalog, "supplier", {0u, 1u}, chunk_size);
-      MaterializeOperator materialize({0u, 1u});
+      MaterializeOperator materialize(/*preload_columns=*/{}, /*resolve_columns=*/{0u, 1u});
       Operator* pipeline[] = {&scan, &materialize, &build_supplier};
       // Build a hash map keyed by s_suppkey.
       dbcompiler::execute_single_thread(pipeline, stream, mr);
@@ -648,7 +653,8 @@ int main(int argc, char** argv)
       DistinctKeyInnerJoinProbeOperator join1(&join1_code, &build_part);
       // After join2: ps_suppkey(0), ps_partkey(1), ps_supplycost(2), s_nationkey(3).
       DistinctKeyInnerJoinProbeOperator join2(&join2_code, &build_supplier);
-      MaterializeOperator materialize({0u, 1u, 2u, 3u});
+      MaterializeOperator materialize(/*preload_columns=*/{},
+                                      /*resolve_columns=*/{0u, 1u, 2u, 3u});
       Operator* pipeline[] = {&scan, &join1, &join2, &materialize, &build_join2};
       // Build a hash map keyed by (ps_suppkey, ps_partkey).
       dbcompiler::execute_single_thread(pipeline, stream, mr);
@@ -674,7 +680,7 @@ int main(int argc, char** argv)
       // After project: l_orderkey(0), l_extendedprice(1), l_discount(2), l_quantity(3),
       // ps_supplycost(4), s_nationkey(5). The dead compound key l_suppkey/l_partkey is dropped.
       ProjectOperator project({2u, 3u, 4u, 5u, 6u, 7u});
-      MaterializeOperator materialize({0u});
+      MaterializeOperator materialize(/*preload_columns=*/{}, /*resolve_columns=*/{0u});
       Operator* pipeline[] = {&scan, &join3, &project, &materialize, &build_join3};
       dbcompiler::execute_single_thread(pipeline, stream, mr);
     }
@@ -693,7 +699,7 @@ int main(int argc, char** argv)
       // After project: o_orderkey(0), o_orderdate(1), l_extendedprice(2), l_discount(3),
       // l_quantity(4), ps_supplycost(5), n_name(6). The dead s_nationkey (col 6) is dropped.
       ProjectOperator project({0u, 1u, 2u, 3u, 4u, 5u, 7u});
-      MaterializeOperator materialize({1u, 6u});
+      MaterializeOperator materialize(/*preload_columns=*/{}, /*resolve_columns=*/{1u, 6u});
       // After local_groupby: nation(0), o_year(1), partial_sum_profit(2).
       LocalGroupbyOperator local_groupby(
         &local_code, sum_state_size, {6u, 0u}, key_column_types, agg_column_types);

@@ -12,15 +12,11 @@
 
 #pragma once
 
-#include <dbcompiler/compression/compression.hpp>
+#include <dbcompiler/table/buffer.hpp>
 #include <dbcompiler/types.hpp>
 
 #include <rmm/cuda_stream_view.hpp>
-#include <rmm/device_buffer.hpp>
 #include <rmm/resource_ref.hpp>
-
-#include <cstddef>
-#include <memory>
 
 namespace dbcompiler {
 
@@ -43,12 +39,13 @@ namespace dbcompiler {
  * @param[in] stream    CUDA stream for all work.
  * @param[in] mr        Device memory resource for the blob and scratch.
  *
- * @return The payload-only blob and its `CodecHeader{min_val, bit_width}`.
+ * @return An owning `Compression::FOR_BITPACK` buffer holding the payload-only blob, with its
+ *         `CodecHeader{min_val, bit_width}` attached.
  */
 template <typename T>
-EncodedColumn encode_for_bitpack(T const* d_values,
-                                 SizeType num_rows,
-                                 rmm::cuda_stream_view stream,
-                                 rmm::device_async_resource_ref mr);
+Buffer encode_for_bitpack(T const* d_values,
+                          SizeType num_rows,
+                          rmm::cuda_stream_view stream,
+                          rmm::device_async_resource_ref mr);
 
 }  // namespace dbcompiler

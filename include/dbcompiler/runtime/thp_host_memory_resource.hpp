@@ -25,14 +25,16 @@ namespace dbcompiler {
  * @brief A `device_async_resource_ref`-compatible memory resource that allocates host memory
  * backed by transparent huge pages (THP) and makes it device-accessible.
  *
- * Each allocation is allocated at the huge-page size alignment, advised with
- * `madvise(MADV_HUGEPAGE)`, and pinned/mapped for the device with `cudaHostRegister`.
+ * Each allocation is allocated at the huge-page size alignment and advised with
+ * `madvise(MADV_HUGEPAGE)`. The pages are populated from the CPU so they reside in host memory.
+ * Devices that access pageable memory through host page tables (ATS) use the allocation directly;
+ * other devices pin and map it with `cudaHostRegister`.
  *
  * The huge-page size is auto-detected from the kernel's THP PMD size (2 MiB on a 4 KB-granule
  * kernel, 512 MiB on a 64 KB-granule kernel) unless overridden. If THP does not back the allocation
  * with huge pages, the allocation prints a warning but proceeds on base pages, which are
- * device-accessible and correct, just with more TLB pressure. Hard failures (allocation,
- * registration, or a broken UVA assumption) still throw.
+ * device-accessible and correct, just with more TLB pressure. Hard failures (allocation, CUDA
+ * capability detection, registration when required, or a broken UVA assumption) still throw.
  *
  * This resource requires Unified Virtual Addressing (UVA) so that allocations are valid on the
  * device at the same address as on the host.
@@ -43,6 +45,7 @@ class THPHostMemoryResource final : public rmm::mr::device_memory_resource {
    * @brief Constructs a device-accessible host memory resource with THP.
    *
    * @throw SystemError if the THP PMD size cannot be read (transparent huge pages unavailable).
+   * @throw CUDAError if querying the current device's host-page-table capability fails.
    */
   THPHostMemoryResource();
 
@@ -53,6 +56,7 @@ class THPHostMemoryResource final : public rmm::mr::device_memory_resource {
    * @param[in] huge_page_size Huge-page size in bytes. Must be a positive power of two.
    *
    * @throw LogicError if `huge_page_size` is not a positive power of two.
+   * @throw CUDAError if querying the current device's host-page-table capability fails.
    */
   explicit THPHostMemoryResource(std::size_t huge_page_size);
 
@@ -76,8 +80,7 @@ class THPHostMemoryResource final : public rmm::mr::device_memory_resource {
     rmm::mr::device_memory_resource const& other) const noexcept override;
 
   /**
-   * @brief Enables the `cuda::mr::device_accessible` property (host pages are device-accessible
-   * under UVA once registered).
+   * @brief Enables the `cuda::mr::device_accessible` property.
    */
   friend void get_property(THPHostMemoryResource const&, cuda::mr::device_accessible) noexcept {}
 
@@ -87,6 +90,7 @@ class THPHostMemoryResource final : public rmm::mr::device_memory_resource {
   friend void get_property(THPHostMemoryResource const&, cuda::mr::host_accessible) noexcept {}
 
   std::size_t huge_page_size_;
+  bool cuda_registration_required_;
 };
 
 static_assert(cuda::mr::resource_with<THPHostMemoryResource,

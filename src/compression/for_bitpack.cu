@@ -14,6 +14,8 @@
 #include <dbcompiler/error.hpp>
 #include <dbcompiler/utilities/helper.hpp>
 
+#include <rmm/device_buffer.hpp>
+
 #include <thrust/execution_policy.h>
 #include <thrust/functional.h>
 #include <thrust/reduce.h>
@@ -24,6 +26,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <memory>
 #include <type_traits>
 
 namespace dbcompiler {
@@ -66,10 +69,10 @@ __global__ void pack_kernel(
 }  // namespace
 
 template <typename T>
-EncodedColumn encode_for_bitpack(T const* d_values,
-                                 SizeType num_rows,
-                                 rmm::cuda_stream_view stream,
-                                 rmm::device_async_resource_ref mr)
+Buffer encode_for_bitpack(T const* d_values,
+                          SizeType num_rows,
+                          rmm::cuda_stream_view stream,
+                          rmm::device_async_resource_ref mr)
 {
   DBCOMPILER_EXPECTS(num_rows > 0, "encode_for_bitpack: num_rows must be positive");
 
@@ -109,18 +112,18 @@ EncodedColumn encode_for_bitpack(T const* d_values,
   }
   stream.synchronize();
   // The int32 codec stores its min sign-extended into the int64 header field.
-  return EncodedColumn{
-    std::move(blob),
-    CodecHeader{.min_val = static_cast<long long>(min_val), .bit_width = bit_width}};
+  return Buffer{std::move(blob),
+                Compression::FOR_BITPACK,
+                CodecHeader{.min_val = static_cast<long long>(min_val), .bit_width = bit_width}};
 }
 
-template EncodedColumn encode_for_bitpack<int32_t>(int32_t const*,
-                                                   SizeType,
-                                                   rmm::cuda_stream_view,
-                                                   rmm::device_async_resource_ref);
-template EncodedColumn encode_for_bitpack<int64_t>(int64_t const*,
-                                                   SizeType,
-                                                   rmm::cuda_stream_view,
-                                                   rmm::device_async_resource_ref);
+template Buffer encode_for_bitpack<int32_t>(int32_t const*,
+                                            SizeType,
+                                            rmm::cuda_stream_view,
+                                            rmm::device_async_resource_ref);
+template Buffer encode_for_bitpack<int64_t>(int64_t const*,
+                                            SizeType,
+                                            rmm::cuda_stream_view,
+                                            rmm::device_async_resource_ref);
 
 }  // namespace dbcompiler

@@ -139,7 +139,7 @@ void register_and_load_tpch(Catalog* catalog,
                             std::string const& table_name,
                             std::vector<std::string> const& column_names,
                             std::vector<std::string> const& parquet_paths,
-                            std::vector<bool> const& is_dict_encoded,
+                            std::vector<Compression> const& compression_formats,
                             std::size_t soft_row_limit,
                             DataType::TypeId identifier_type,
                             rmm::cuda_stream_view stream,
@@ -149,19 +149,20 @@ void register_and_load_tpch(Catalog* catalog,
   DBCOMPILER_EXPECTS(catalog != nullptr, "register_and_load_tpch: catalog must not be null");
   DBCOMPILER_EXPECTS(!column_names.empty(),
                      "register_and_load_tpch: column_names must not be empty");
+  DBCOMPILER_EXPECTS(compression_formats.size() == column_names.size(),
+                     "register_and_load_tpch: compression_formats must have one entry per column");
 
   std::unordered_map<std::string, DataType> const table_schema =
     schema_for_table(table_name, identifier_type);
 
   std::vector<CatalogColumnSchema> catalog_schema;
   catalog_schema.reserve(column_names.size());
-  for (size_t i = 0; i < column_names.size(); ++i) {
-    auto const& col_name = column_names[i];
+  for (std::size_t col_idx = 0; col_idx < column_names.size(); ++col_idx) {
+    auto const& col_name = column_names[col_idx];
     auto const it        = table_schema.find(col_name);
     DBCOMPILER_EXPECTS(it != table_schema.end(),
                        "register_and_load_tpch: column name is not part of the TPC-H table");
-    catalog_schema.push_back(
-      {col_name, it->second, is_dict_encoded[i] ? Compression::DICT : Compression::NONE});
+    catalog_schema.push_back({col_name, it->second, compression_formats[col_idx]});
   }
 
   catalog->register_table(table_name, std::move(catalog_schema));

@@ -10,6 +10,7 @@
  * its affiliates is strictly prohibited.
  */
 
+#include <dbcompiler/compression/codec_host.hpp>
 #include <dbcompiler/compression/compression.hpp>
 #include <dbcompiler/compression/rle.hpp>
 #include <dbcompiler/error.hpp>
@@ -30,8 +31,12 @@ namespace dbcompiler {
 
 PositionList::PositionList(Buffer data, SizeType count) : data_(std::move(data)), count_(count)
 {
-  DBCOMPILER_EXPECTS(data_.size() >= static_cast<std::size_t>(count) * sizeof(SizeType),
-                     "PositionList buffer is too small for its index count");
+  // The dense-array size invariant only applies to an uncompressed index array. A compressed blob
+  // packs `count` codes into fewer bytes, so its size is unrelated to `count * sizeof(SizeType)`.
+  if (data_.compression() == Compression::NONE) {
+    DBCOMPILER_EXPECTS(data_.size() >= static_cast<std::size_t>(count) * sizeof(SizeType),
+                       "PositionList buffer is too small for its index count");
+  }
 }
 
 std::shared_ptr<PositionList> PositionList::from_device_uvector(
@@ -42,10 +47,34 @@ std::shared_ptr<PositionList> PositionList::from_device_uvector(
     new PositionList(Buffer{std::make_unique<rmm::device_buffer>(indices.release())}, count));
 }
 
-std::shared_ptr<PositionList> PositionList::borrow(SizeType const* data, SizeType count)
+std::shared_ptr<PositionList> PositionList::borrow(SizeType const* data,
+                                                   SizeType count,
+                                                   rmm::device_async_resource_ref mr)
 {
   return std::shared_ptr<PositionList>(
-    new PositionList(Buffer{data, static_cast<std::size_t>(count) * sizeof(SizeType)}, count));
+    new PositionList(Buffer{data, static_cast<std::size_t>(count) * sizeof(SizeType), mr}, count));
+}
+
+SizeType const* PositionList::indices() const
+{
+  DBCOMPILER_EXPECTS(!is_compressed(),
+                     "PositionList::indices requires an uncompressed position list");
+  return static_cast<SizeType const*>(data_.data());
+}
+
+std::shared_ptr<PositionList> PositionList::copy(rmm::cuda_stream_view stream,
+                                                 rmm::device_async_resource_ref mr) const
+{
+  // `Buffer::copy` carries the compression tag and byte size through, so a compressed blob stays a
+  // compressed blob and a dense array stays dense.
+  return std::shared_ptr<PositionList>(new PositionList(data_.copy(stream, mr), count_));
+}
+
+std::shared_ptr<PositionList> PositionList::from_compressed_buffer(Buffer buffer, SizeType count)
+{
+  DBCOMPILER_EXPECTS(buffer.compression() != Compression::NONE,
+                     "PositionList::from_compressed_buffer requires a compressed buffer");
+  return std::shared_ptr<PositionList>(new PositionList(std::move(buffer), count));
 }
 
 std::shared_ptr<PositionList> compose_pos_list(PositionList const* existing,
@@ -55,12 +84,16 @@ std::shared_ptr<PositionList> compose_pos_list(PositionList const* existing,
 {
   DBCOMPILER_EXPECTS(existing != nullptr, "compose_pos_list expects non-null existing");
   DBCOMPILER_EXPECTS(map != nullptr, "compose_pos_list expects non-null map");
+  // Composing compressed position lists is not supported.
+  DBCOMPILER_EXPECTS(!existing->is_compressed() && !map->is_compressed(),
+                     "compose_pos_list: composing a compressed position list is not supported",
+                     NotImplementedError);
 
   auto const num_elements = static_cast<SizeType>(map->size());
   rmm::device_uvector<SizeType> output(num_elements, stream, mr);
 
   detail::launch_gather<SizeType>(
-    existing->data(), map->data(), output.data(), num_elements, stream);
+    existing->indices(), map->indices(), output.data(), num_elements, stream);
 
   return PositionList::from_device_uvector(std::move(output));
 }
@@ -85,7 +118,7 @@ std::unique_ptr<Table> compose_table_pos_list(std::unique_ptr<Table> input,
     auto const& existing = column->pos_list();
     std::shared_ptr<PositionList> composed;
     if (existing) {
-      void const* key     = existing->data();
+      void const* key     = existing->raw_data();
       auto [it, inserted] = cache.try_emplace(key);
       if (inserted) {
         it->second = compose_pos_list(existing.get(), new_indices.get(), stream, mr);
@@ -105,25 +138,63 @@ void Column::materialize(rmm::cuda_stream_view stream, rmm::device_async_resourc
   // A column without a position list is already plain.
   if (pos_list_ == nullptr) { return; }
 
+  bool const compressed = pos_list_->is_compressed();
+
   // Resolve a whole-column RLE blob by gather-decoding just the rows the position list names --
   // the same role the fixed-width gather below plays for an uncompressed buffer. RLE columns are
   // non-nullable, so there is no validity mask to bring down to the logical row count.
   if (data_.compression() == Compression::RLE) {
+    DBCOMPILER_EXPECTS(!compressed,
+                       "Column::materialize: RLE decode requires a dense (uncompressed) position "
+                       "list",
+                       NotImplementedError);
     DBCOMPILER_EXPECTS(type_.type_id() == DataType::INT64,
                        "Column::materialize: RLE decode supports only INT64 columns",
                        NotImplementedError);
     DBCOMPILER_EXPECTS(data_.header().has_value(),
                        "Column::materialize: RLE column is missing its CodecHeader");
     unsigned int const num_runs = data_.header()->num_runs;
-    auto dense =
-      gather_decode_rle<int64_t>(data_.data(), num_runs, pos_list_->data(), num_rows_, stream, mr);
+    auto dense                  = gather_decode_rle<int64_t>(
+      data_.data(), num_runs, pos_list_->indices(), num_rows_, stream, mr);
     data_     = Buffer{std::move(dense)};
     pos_list_ = nullptr;
     return;
   }
 
-  SizeType const* indices = pos_list_->data();
+  CompressionMetadata index_meta{};
+  void const* bitpacked_indices = nullptr;
+  if (compressed) {
+    DBCOMPILER_EXPECTS(pos_list_->compression() == Compression::FOR_BITPACK,
+                       "Column::materialize: only FOR_BITPACK compressed position lists are "
+                       "supported",
+                       NotImplementedError);
+    DBCOMPILER_EXPECTS(data_.compression() == Compression::NONE,
+                       "Column::materialize: gathering through a compressed position list requires "
+                       "an uncompressed data buffer",
+                       NotImplementedError);
+    // The blob is payload only; its codec header lives on the host, so no device read is needed.
+    index_meta =
+      codec_column_metadata(Compression::FOR_BITPACK, pos_list_->header(), sizeof(SizeType));
+    bitpacked_indices = pos_list_->raw_data();
+  }
+
+  SizeType const* indices = compressed ? nullptr : pos_list_->indices();
   std::size_t const width = fixed_element_size(type_.type_id());
+
+  // Gathers `num_rows_` logical rows of element type deduced from the buffer pointers.
+  auto gather_rows = [&](auto const* input, auto* output) {
+    if (compressed) {
+      detail::launch_gather_bitpacked_indices(input,
+                                              bitpacked_indices,
+                                              index_meta.min_val,
+                                              index_meta.bit_width,
+                                              output,
+                                              num_rows_,
+                                              stream);
+    } else {
+      detail::launch_gather(input, indices, output, num_rows_, stream);
+    }
+  };
 
   // Gather the fixed-width data through the position list into a fresh owning buffer. For a string
   // column this gathers the 8-byte StringView words; their offsets into `varlen_` stay valid, so
@@ -132,25 +203,16 @@ void Column::materialize(rmm::cuda_stream_view stream, rmm::device_async_resourc
     std::make_unique<rmm::device_buffer>(static_cast<std::size_t>(num_rows_) * width, stream, mr);
   switch (width) {
     case 1:
-      detail::launch_gather<uint8_t>(static_cast<uint8_t const*>(data_.data()),
-                                     indices,
-                                     static_cast<uint8_t*>(data_storage->data()),
-                                     num_rows_,
-                                     stream);
+      gather_rows(static_cast<uint8_t const*>(data_.data()),
+                  static_cast<uint8_t*>(data_storage->data()));
       break;
     case 4:
-      detail::launch_gather<uint32_t>(static_cast<uint32_t const*>(data_.data()),
-                                      indices,
-                                      static_cast<uint32_t*>(data_storage->data()),
-                                      num_rows_,
-                                      stream);
+      gather_rows(static_cast<uint32_t const*>(data_.data()),
+                  static_cast<uint32_t*>(data_storage->data()));
       break;
     case 8:
-      detail::launch_gather<uint64_t>(static_cast<uint64_t const*>(data_.data()),
-                                      indices,
-                                      static_cast<uint64_t*>(data_storage->data()),
-                                      num_rows_,
-                                      stream);
+      gather_rows(static_cast<uint64_t const*>(data_.data()),
+                  static_cast<uint64_t*>(data_storage->data()));
       break;
     default:
       throw NotImplementedError{
@@ -163,11 +225,8 @@ void Column::materialize(rmm::cuda_stream_view stream, rmm::device_async_resourc
   if (!validity_.empty()) {
     auto validity_storage =
       std::make_unique<rmm::device_buffer>(static_cast<std::size_t>(num_rows_), stream, mr);
-    detail::launch_gather<uint8_t>(static_cast<uint8_t const*>(validity_.data()),
-                                   indices,
-                                   static_cast<uint8_t*>(validity_storage->data()),
-                                   num_rows_,
-                                   stream);
+    gather_rows(static_cast<uint8_t const*>(validity_.data()),
+                static_cast<uint8_t*>(validity_storage->data()));
     materialized_validity = std::move(validity_storage);
   }
 

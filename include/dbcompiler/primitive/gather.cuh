@@ -12,6 +12,7 @@
 
 #pragma once
 
+#include <dbcompiler/compression/for_bitpack_device.cuh>
 #include <dbcompiler/types.hpp>
 #include <dbcompiler/utilities/helper.hpp>
 
@@ -65,6 +66,46 @@ void launch_gather(T const* input,
   constexpr SizeType block_size = 128;
   SizeType const grid_size      = divide_round_up(num_rows, block_size);
   gather_kernel<T><<<grid_size, block_size, 0, stream.value()>>>(input, indices, output, num_rows);
+}
+
+/**
+ * @brief Grid-stride gather kernel whose indices are FOR-bitpacked.
+ *
+ * `bitpacked_indices` points to the bitpacked payload after the header.
+ */
+template <typename T>
+__global__ void gather_bitpacked_indices_kernel(T const* __restrict__ input,
+                                                void const* __restrict__ bitpacked_indices,
+                                                long long min_val,
+                                                unsigned int bit_width,
+                                                T* __restrict__ output,
+                                                SizeType num_rows)
+{
+  for (SizeType row_idx = blockIdx.x * blockDim.x + threadIdx.x; row_idx < num_rows;
+       row_idx += blockDim.x * gridDim.x) {
+    SizeType const index = static_cast<SizeType>(
+      for_bitpack_unpack_get_i32(bitpacked_indices, min_val, bit_width, row_idx));
+    output[row_idx] = input[index];
+  }
+}
+
+/**
+ * @brief Launches `gather_bitpacked_indices_kernel<T>` with one thread per row.
+ */
+template <typename T>
+void launch_gather_bitpacked_indices(T const* input,
+                                     void const* bitpacked_indices,
+                                     long long min_val,
+                                     unsigned int bit_width,
+                                     T* output,
+                                     SizeType num_rows,
+                                     rmm::cuda_stream_view stream)
+{
+  if (num_rows == 0) { return; }
+  constexpr SizeType block_size = 128;
+  SizeType const grid_size      = divide_round_up(num_rows, block_size);
+  gather_bitpacked_indices_kernel<T><<<grid_size, block_size, 0, stream.value()>>>(
+    input, bitpacked_indices, min_val, bit_width, output, num_rows);
 }
 
 }  // namespace dbcompiler::detail

@@ -31,6 +31,7 @@
 
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <memory>
 #include <random>
@@ -568,6 +569,108 @@ TEST_F(ParquetLoaderTest, RelocatesToDistinctStorageResource)
   EXPECT_EQ(total_rows(catalog, "t"), input_values.size());
   auto const loaded = read_all_partition_values<int32_t>(catalog, "t", 0, stream());
   EXPECT_EQ(loaded, input_values);
+}
+
+TEST_F(ParquetLoaderTest, RelocatesForBitpackToDistinctStorageResource)
+{
+  dbcompiler::THPHostMemoryResource storage_mr;
+
+  std::vector<int32_t> input_values(500);
+  for (std::size_t row_idx = 0; row_idx < input_values.size(); ++row_idx) {
+    input_values[row_idx] = static_cast<int32_t>(row_idx) * 7 - 3;
+  }
+  std::string const path = make_path("relocate_for_bitpack.parquet");
+  write_single_column_parquet(path,
+                              "col",
+                              cudf::data_type{cudf::type_id::INT32},
+                              input_values,
+                              /*row_group_size_rows=*/64,
+                              stream());
+
+  dbcompiler::Catalog catalog;
+  catalog.register_table("t",
+                         {{"a", DataType{DataType::INT32}, dbcompiler::Compression::FOR_BITPACK}});
+
+  dbcompiler::load_parquet_to_catalog(
+    catalog, "t", {path}, {"col"}, /*soft_row_limit=*/100, stream(), mr(), storage_mr);
+  stream().synchronize();
+
+  std::vector<int32_t> round_tripped;
+  for (auto const& partition : catalog.get_partitions("t")) {
+    dbcompiler::Column const* column = partition->column(0);
+    EXPECT_TRUE(column->data_memory_resource() == storage_mr);
+    EXPECT_EQ(column->data_compression(), dbcompiler::Compression::FOR_BITPACK);
+    ASSERT_TRUE(column->data_header().has_value());
+
+    std::vector<unsigned char> blob(column->data_size());
+    std::memcpy(blob.data(), column->data(), blob.size());
+    std::vector<int32_t> const decoded = dbcompiler::test::host_decode_for_bitpack<int32_t>(
+      blob, *column->data_header(), partition->num_rows());
+    round_tripped.insert(round_tripped.end(), decoded.begin(), decoded.end());
+  }
+  EXPECT_EQ(round_tripped, input_values);
+}
+
+TEST_F(ParquetLoaderTest, DictForBitpackEncodesAndRoundTrips)
+{
+  // A low-cardinality column: 3 distinct values cycling across many rows. build_dict yields a
+  // 3-entry dictionary and the codes pack into 2 bits.
+  std::vector<int32_t> const distinct = {10, 20, 30};
+  std::vector<int32_t> input_values(300);
+  for (std::size_t row_idx = 0; row_idx < input_values.size(); ++row_idx) {
+    input_values[row_idx] = distinct[row_idx % distinct.size()];
+  }
+  std::string const path = make_path("dict_for_bitpack.parquet");
+  write_single_column_parquet(path,
+                              "col",
+                              cudf::data_type{cudf::type_id::INT32},
+                              input_values,
+                              /*row_group_size_rows=*/128,
+                              stream());
+
+  dbcompiler::Catalog catalog;
+  catalog.register_table(
+    "t", {{"a", DataType{DataType::INT32}, dbcompiler::Compression::DICT_FOR_BITPACK}});
+  dbcompiler::load_parquet_to_catalog(
+    catalog, "t", {path}, {"col"}, /*soft_row_limit=*/10'000, stream(), mr(), mr());
+
+  EXPECT_EQ(total_rows(catalog, "t"), input_values.size());
+
+  std::vector<int32_t> round_tripped;
+  for (auto const& partition : catalog.get_partitions("t")) {
+    auto const* column      = partition->column(0);
+    SizeType const num_rows = partition->num_rows();
+
+    // The dictionary stays uncompressed; only the codes (position list) are FOR-bitpacked.
+    EXPECT_EQ(column->data_compression(), dbcompiler::Compression::NONE);
+    ASSERT_NE(column->pos_list(), nullptr);
+    EXPECT_TRUE(column->pos_list()->is_compressed());
+    EXPECT_EQ(column->pos_list()->compression(), dbcompiler::Compression::FOR_BITPACK);
+
+    // The dictionary holds exactly the distinct values (order is build_dict's first-seen race, so
+    // the round-trip gather below — not the order — is what verifies correctness).
+    SizeType const cardinality = static_cast<SizeType>(column->data_size() / sizeof(int32_t));
+    EXPECT_EQ(cardinality, distinct.size());
+    auto const dictionary = dbcompiler::test::read_column<int32_t>(column, cardinality, stream());
+
+    // Decode the FOR-bitpacked codes on the host and gather the dictionary to reconstruct values.
+    std::vector<unsigned char> blob(column->pos_list()->byte_size());
+    DBCOMPILER_CUDA_TRY(cudaMemcpyAsync(blob.data(),
+                                        column->pos_list()->raw_data(),
+                                        blob.size(),
+                                        cudaMemcpyDeviceToHost,
+                                        stream().value()));
+    stream().synchronize();
+    ASSERT_TRUE(column->pos_list()->header().has_value());
+    auto const codes = dbcompiler::test::host_decode_for_bitpack<int32_t>(
+      blob, *column->pos_list()->header(), num_rows);
+    for (SizeType row = 0; row < num_rows; ++row) {
+      ASSERT_GE(codes[row], 0);
+      ASSERT_LT(static_cast<SizeType>(codes[row]), cardinality);
+      round_tripped.push_back(dictionary[static_cast<SizeType>(codes[row])]);
+    }
+  }
+  EXPECT_EQ(round_tripped, input_values);
 }
 
 }  // namespace

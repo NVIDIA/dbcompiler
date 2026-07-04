@@ -53,6 +53,19 @@ std::size_t detect_thp_pmd_size()
   return size;
 }
 
+// ATS devices access ordinary host allocations through the host page tables, so registering the
+// entire allocation is unnecessary. Other devices retain the registered mapped-memory path.
+bool cuda_registration_required()
+{
+  int device = 0;
+  DBCOMPILER_CUDA_TRY(cudaGetDevice(&device));
+
+  int uses_host_page_tables = 0;
+  DBCOMPILER_CUDA_TRY(cudaDeviceGetAttribute(
+    &uses_host_page_tables, cudaDevAttrPageableMemoryAccessUsesHostPageTables, device));
+  return uses_host_page_tables == 0;
+}
+
 // Returns the number of transparent-huge-page-backed bytes (the `AnonHugePages` fields) of the
 // /proc/self/smaps mappings that intersect `[ptr, ptr + size)`. Used to confirm that a freshly
 // registered region is actually huge-page-backed since a successful madvise only marks the region
@@ -98,7 +111,7 @@ std::size_t anon_huge_pages_for(void const* ptr, std::size_t size)
 THPHostMemoryResource::THPHostMemoryResource() : THPHostMemoryResource{detect_thp_pmd_size()} {}
 
 THPHostMemoryResource::THPHostMemoryResource(std::size_t huge_page_size)
-  : huge_page_size_{huge_page_size}
+  : huge_page_size_{huge_page_size}, cuda_registration_required_{cuda_registration_required()}
 {
   DBCOMPILER_EXPECTS(huge_page_size_ > 0 && (huge_page_size_ & (huge_page_size_ - 1)) == 0,
                      "THPHostMemoryResource: huge_page_size must be a positive power of two");
@@ -127,32 +140,35 @@ void* THPHostMemoryResource::do_allocate(std::size_t bytes, rmm::cuda_stream_vie
                       std::strerror(advise_errno)};
   }
 
-  // Pin and map the pages for the device.
-  cudaError_t const register_status = cudaHostRegister(ptr, size, cudaHostRegisterMapped);
-  if (register_status != cudaSuccess) {
-    cudaGetLastError();  // clear the error state so later calls are not poisoned
-    std::free(ptr);
-    throw CUDAError{std::string{"THPHostMemoryResource: cudaHostRegister failed: "} +
-                    cudaGetErrorName(register_status) + " " + cudaGetErrorString(register_status)};
-  }
+  if (cuda_registration_required_) {
+    // Devices without ATS need the host pages pinned and mapped into their address space.
+    cudaError_t const register_status = cudaHostRegister(ptr, size, cudaHostRegisterMapped);
+    if (register_status != cudaSuccess) {
+      cudaGetLastError();  // clear the error state so later calls are not poisoned
+      std::free(ptr);
+      throw CUDAError{std::string{"THPHostMemoryResource: cudaHostRegister failed: "} +
+                      cudaGetErrorName(register_status) + " " +
+                      cudaGetErrorString(register_status)};
+    }
 
-  // UVA invariant: the registered host pointer must be valid on the device at the same address.
-  void* device_ptr                    = nullptr;
-  cudaError_t const device_ptr_status = cudaHostGetDevicePointer(&device_ptr, ptr, 0);
-  if (device_ptr_status != cudaSuccess) {
-    cudaGetLastError();
-    cudaHostUnregister(ptr);
-    std::free(ptr);
-    throw CUDAError{std::string{"THPHostMemoryResource: cudaHostGetDevicePointer failed: "} +
-                    cudaGetErrorName(device_ptr_status) + " " +
-                    cudaGetErrorString(device_ptr_status)};
-  }
-  if (device_ptr != ptr) {
-    cudaHostUnregister(ptr);
-    std::free(ptr);
-    throw SystemError{
-      "THPHostMemoryResource: registered host pointer is not device-addressable at "
-      "the same address (likely because the system does not support UVA)"};
+    // UVA invariant: the registered host pointer must be valid on the device at the same address.
+    void* device_ptr                    = nullptr;
+    cudaError_t const device_ptr_status = cudaHostGetDevicePointer(&device_ptr, ptr, 0);
+    if (device_ptr_status != cudaSuccess) {
+      cudaGetLastError();
+      cudaHostUnregister(ptr);
+      std::free(ptr);
+      throw CUDAError{std::string{"THPHostMemoryResource: cudaHostGetDevicePointer failed: "} +
+                      cudaGetErrorName(device_ptr_status) + " " +
+                      cudaGetErrorString(device_ptr_status)};
+    }
+    if (device_ptr != ptr) {
+      cudaHostUnregister(ptr);
+      std::free(ptr);
+      throw SystemError{
+        "THPHostMemoryResource: registered host pointer is not device-addressable at "
+        "the same address (likely because the system does not support UVA)"};
+    }
   }
 
   // THP check: a successful madvise/register does not guarantee huge-page backing, as the kernel
@@ -179,11 +195,19 @@ void THPHostMemoryResource::do_deallocate(void* ptr,
   if (ptr == nullptr) { return; }
   // Synchronize the stream first to avoid a use-after-free.
   stream.synchronize_no_throw();
-  cudaHostUnregister(ptr);
+  if (cuda_registration_required_) { cudaHostUnregister(ptr); }
   std::free(ptr);
 }
 
 bool THPHostMemoryResource::do_is_equal(rmm::mr::device_memory_resource const& other) const noexcept
-{ return dynamic_cast<THPHostMemoryResource const*>(&other) != nullptr; }
+{
+  THPHostMemoryResource const* other_resource = dynamic_cast<THPHostMemoryResource const*>(&other);
+  // RMM equality means allocations from one resource can be deallocated by the other, not that the
+  // resources have identical allocation configuration. Deallocation only depends on whether the
+  // allocation was CUDA-registered: registered allocations must be unregistered before `free`,
+  // while ATS/page-table allocations must not.
+  return other_resource != nullptr &&
+         cuda_registration_required_ == other_resource->cuda_registration_required_;
+}
 
 }  // namespace dbcompiler

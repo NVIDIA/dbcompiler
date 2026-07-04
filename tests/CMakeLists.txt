@@ -130,3 +130,7 @@ gtest_discover_tests(table_scan_test)
 add_executable(parquet_loader_test parquet_loader_test.cpp)
 target_link_libraries(parquet_loader_test PRIVATE dbcompiler GTest::gtest_main)
 gtest_discover_tests(parquet_loader_test)
+
+add_executable(materialize_test materialize_test.cpp)
+target_link_libraries(materialize_test PRIVATE dbcompiler GTest::gtest_main)
+gtest_discover_tests(materialize_test)

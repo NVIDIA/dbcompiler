@@ -1,0 +1,267 @@
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights
+ * reserved. SPDX-License-Identifier: LicenseRef-NvidiaProprietary
+ *
+ * NVIDIA CORPORATION, its affiliates and licensors retain all intellectual
+ * property and proprietary rights in and to this material, related
+ * documentation and any modifications thereto. Any use, reproduction,
+ * disclosure or distribution of this material and related documentation
+ * without an express license agreement from NVIDIA CORPORATION or
+ * its affiliates is strictly prohibited.
+ */
+
+#include "test_utils.hpp"
+
+#include <dbcompiler/operator/base.hpp>
+#include <dbcompiler/operator/materialize.hpp>
+
+#include <rmm/cuda_stream.hpp>
+#include <rmm/device_buffer.hpp>
+#include <rmm/mr/cuda_memory_resource.hpp>
+#include <rmm/mr/device_memory_resource.hpp>
+#include <rmm/mr/pool_memory_resource.hpp>
+
+#include <cuda_runtime.h>
+
+#include <gtest/gtest.h>
+
+#include <cstddef>
+#include <memory>
+#include <utility>
+#include <vector>
+
+namespace dbcompiler {
+namespace {
+
+using dbcompiler::test::make_dict_for_bitpack_int32_column;
+using dbcompiler::test::make_for_bitpack_int32_column;
+using dbcompiler::test::make_int32_column;
+using dbcompiler::test::read_int32_column;
+using dbcompiler::test::single_col_table;
+
+// Provides a second device memory resource (a distinct pool) so tests can move a column between
+// resources and observe per-buffer residency change. A fresh pool object compares unequal to the
+// current device resource, which is what `Column::relocate`'s per-buffer skip keys off of.
+class MaterializeOperatorTest : public dbcompiler::test::TestWithRmm {
+ protected:
+  rmm::mr::cuda_memory_resource cuda_mr_{};
+  rmm::mr::pool_memory_resource<rmm::mr::cuda_memory_resource> pool_{&cuda_mr_, 1u << 20};
+
+  rmm::device_async_resource_ref pool_ref() { return pool_; }
+};
+
+// Forwards to an upstream resource and records the stream of every deallocation routed through
+// it, so tests can observe which stream `relocate` releases replaced storage on.
+class DeallocationRecordingResource final : public rmm::mr::device_memory_resource {
+ public:
+  explicit DeallocationRecordingResource(rmm::mr::device_memory_resource* upstream)
+    : upstream_{upstream}
+  {
+  }
+
+  [[nodiscard]] std::vector<cudaStream_t> const& deallocation_streams() const
+  { return deallocation_streams_; }
+
+ private:
+  void* do_allocate(std::size_t bytes, rmm::cuda_stream_view stream) override
+  { return upstream_->allocate(stream, bytes); }
+
+  void do_deallocate(void* ptr, std::size_t bytes, rmm::cuda_stream_view stream) noexcept override
+  {
+    deallocation_streams_.push_back(stream.value());
+    upstream_->deallocate(stream, ptr, bytes);
+  }
+
+  [[nodiscard]] bool do_is_equal(
+    rmm::mr::device_memory_resource const& other) const noexcept override
+  { return this == &other; }
+
+  rmm::mr::device_memory_resource* upstream_;
+  std::vector<cudaStream_t> deallocation_streams_;
+};
+
+// `relocate` copies the data buffer into the target resource, preserving the logical values, and
+// `data_memory_resource()` then reports the target.
+TEST_F(MaterializeOperatorTest, RelocatePreservesValuesAndReportsTargetResource)
+{
+  std::vector<int32_t> const values = {3, 1, 4, 1, 5, 9, 2, 6};
+  std::unique_ptr<Column> column    = make_int32_column(values, stream());
+  EXPECT_FALSE(column->data_memory_resource() == pool_ref());
+
+  column->relocate(stream(), pool_ref());
+  stream().synchronize();
+
+  EXPECT_TRUE(column->data_memory_resource() == pool_ref());
+  EXPECT_EQ(read_int32_column(column.get(), static_cast<SizeType>(values.size()), stream()),
+            values);
+}
+
+// A compressed data blob is carried through `relocate` byte-for-byte: the compression tag and size
+// survive and the buffer lands on the target resource.
+TEST_F(MaterializeOperatorTest, RelocateCarriesCompressedDataBufferThrough)
+{
+  std::vector<int32_t> const values = {100, 100, 250, 300, 100, 250};
+  std::unique_ptr<Column> column    = make_for_bitpack_int32_column(values, stream(), mr());
+  ASSERT_EQ(column->data_compression(), Compression::FOR_BITPACK);
+  std::size_t const blob_size = column->data_size();
+
+  column->relocate(stream(), pool_ref());
+  stream().synchronize();
+
+  EXPECT_TRUE(column->data_memory_resource() == pool_ref());
+  EXPECT_EQ(column->data_compression(), Compression::FOR_BITPACK);
+  EXPECT_EQ(column->data_size(), blob_size);
+}
+
+// `relocate` copies only the buffers that reside outside the target resource: with the data buffer
+// already in the pool and a freshly attached position list elsewhere, relocation moves the position
+// list but leaves the data buffer untouched (same pointer).
+TEST_F(MaterializeOperatorTest, RelocateCopiesOnlyOffResourceBuffers)
+{
+  std::unique_ptr<Column> column = make_int32_column({1, 2, 3, 4}, stream());
+  column->relocate(stream(), pool_ref());
+  stream().synchronize();
+  void const* const data_before = column->data();
+
+  column->reindex(dbcompiler::test::make_pos_list({3u, 2u, 1u, 0u}, stream(), mr()));
+  EXPECT_FALSE(column->pos_list()->memory_resource() == pool_ref());
+
+  column->relocate(stream(), pool_ref());
+  stream().synchronize();
+
+  EXPECT_TRUE(column->pos_list()->memory_resource() == pool_ref());
+  EXPECT_EQ(column->data(), data_before);
+  EXPECT_EQ(read_int32_column(column.get(), 4u, stream()), (std::vector<int32_t>{1, 2, 3, 4}));
+}
+
+// The relocation copy reads the replaced storage asynchronously on the copy stream, so `relocate`
+// must release that storage on the copy stream (ordered after the copy), not on the storage's
+// allocation stream, where the deallocation could race with the still-pending copy.
+TEST_F(MaterializeOperatorTest, RelocateReleasesReplacedStorageOnCopyStream)
+{
+  DeallocationRecordingResource recording_mr{&cuda_mr_};
+  rmm::cuda_stream allocation_stream;
+
+  std::vector<int32_t> const values = {3, 1, 4, 1, 5, 9, 2, 6};
+  auto storage                      = std::make_unique<rmm::device_buffer>(
+    values.data(), values.size() * sizeof(int32_t), allocation_stream.view(), recording_mr);
+  std::unique_ptr<Column> column = std::make_unique<Column>(
+    DataType{DataType::INT32}, static_cast<SizeType>(values.size()), std::move(storage));
+  allocation_stream.synchronize();
+
+  column->relocate(stream(), pool_ref());
+  stream().synchronize();
+
+  ASSERT_EQ(recording_mr.deallocation_streams().size(), 1u);
+  EXPECT_EQ(recording_mr.deallocation_streams().front(), stream().value());
+  EXPECT_TRUE(column->data_memory_resource() == pool_ref());
+  EXPECT_EQ(read_int32_column(column.get(), static_cast<SizeType>(values.size()), stream()),
+            values);
+}
+
+// The same ordering applies to the position list: when this column holds the last reference,
+// replacing the position list during `relocate` must release the old indices on the copy stream.
+TEST_F(MaterializeOperatorTest, RelocateReleasesReplacedPositionListOnCopyStream)
+{
+  DeallocationRecordingResource recording_mr{&cuda_mr_};
+  rmm::cuda_stream allocation_stream;
+
+  std::unique_ptr<Column> column = make_int32_column({1, 2, 3, 4}, stream());
+  column->relocate(stream(), pool_ref());
+  stream().synchronize();
+
+  column->reindex(
+    dbcompiler::test::make_pos_list({3u, 2u, 1u, 0u}, allocation_stream.view(), recording_mr));
+  allocation_stream.synchronize();
+
+  column->relocate(stream(), pool_ref());
+  stream().synchronize();
+
+  ASSERT_EQ(recording_mr.deallocation_streams().size(), 1u);
+  EXPECT_EQ(recording_mr.deallocation_streams().front(), stream().value());
+  EXPECT_TRUE(column->pos_list()->memory_resource() == pool_ref());
+}
+
+// Preload relocates a column whose buffers live on a different resource into the execution
+// resource, leaving the logical values unchanged.
+TEST_F(MaterializeOperatorTest, PreloadRelocatesColumnIntoExecuteResource)
+{
+  std::vector<int32_t> const values = {7, 8, 9, 10, 11};
+  std::unique_ptr<Table> input      = single_col_table(make_int32_column(values, stream()));
+  ASSERT_FALSE(input->column(0)->data_memory_resource() == pool_ref());
+
+  MaterializeOperator op(/*preload_columns=*/{0u}, /*resolve_columns=*/{});
+  std::unique_ptr<Table> output;
+  ASSERT_EQ(op.execute(std::move(input), output, stream(), pool_ref()), OperatorState::finished);
+  stream().synchronize();
+
+  EXPECT_TRUE(output->column(0)->data_memory_resource() == pool_ref());
+  EXPECT_EQ(read_int32_column(output->column(0), static_cast<SizeType>(values.size()), stream()),
+            values);
+}
+
+// Preload is a no-op when the column already lives on the execution resource: the data buffer is
+// not reallocated, so its device pointer is unchanged.
+TEST_F(MaterializeOperatorTest, PreloadSkipsCopyWhenAlreadyOnExecuteResource)
+{
+  std::unique_ptr<Column> column = make_int32_column({1, 2, 3, 4}, stream());
+  column->relocate(stream(), pool_ref());
+  stream().synchronize();
+  void const* const data_before = column->data();
+
+  std::unique_ptr<Table> input = single_col_table(std::move(column));
+  MaterializeOperator op(/*preload_columns=*/{0u}, /*resolve_columns=*/{});
+  std::unique_ptr<Table> output;
+  ASSERT_EQ(op.execute(std::move(input), output, stream(), pool_ref()), OperatorState::finished);
+
+  EXPECT_TRUE(output->column(0)->data_memory_resource() == pool_ref());
+  EXPECT_EQ(output->column(0)->data(), data_before);
+}
+
+// Preload then resolve: the column is staged onto the execution resource and its compressed
+// position list is resolved there, yielding dense values in that resource with no position list.
+TEST_F(MaterializeOperatorTest, PreloadThenResolveYieldsDenseValuesInExecuteResource)
+{
+  std::vector<int32_t> const dictionary = {10, 20, 30, 40};
+  std::vector<SizeType> const codes     = {0u, 2u, 1u, 3u, 2u, 0u};
+  std::vector<int32_t> const expected   = {10, 30, 20, 40, 30, 10};
+
+  std::unique_ptr<Table> input =
+    single_col_table(make_dict_for_bitpack_int32_column(dictionary, codes, stream(), mr()));
+  ASSERT_NE(input->column(0)->pos_list(), nullptr);
+
+  MaterializeOperator op(/*preload_columns=*/{0u}, /*resolve_columns=*/{0u});
+  std::unique_ptr<Table> output;
+  ASSERT_EQ(op.execute(std::move(input), output, stream(), pool_ref()), OperatorState::finished);
+  stream().synchronize();
+
+  EXPECT_EQ(output->column(0)->pos_list(), nullptr);
+  EXPECT_TRUE(output->column(0)->data_memory_resource() == pool_ref());
+  EXPECT_EQ(read_int32_column(output->column(0), static_cast<SizeType>(codes.size()), stream()),
+            expected);
+}
+
+// An empty preload set is resolve-only: the position list is resolved with the gather output
+// allocated from the execution resource, while the inputs are read in place.
+TEST_F(MaterializeOperatorTest, ResolveOnlyMaterializesIntoExecuteResource)
+{
+  std::vector<int32_t> const dictionary = {5, 15, 25};
+  std::vector<SizeType> const codes     = {2u, 0u, 1u, 1u, 2u};
+  std::vector<int32_t> const expected   = {25, 5, 15, 15, 25};
+
+  std::unique_ptr<Table> input =
+    single_col_table(make_dict_for_bitpack_int32_column(dictionary, codes, stream(), mr()));
+
+  MaterializeOperator op(/*preload_columns=*/{}, /*resolve_columns=*/{0u});
+  std::unique_ptr<Table> output;
+  ASSERT_EQ(op.execute(std::move(input), output, stream(), pool_ref()), OperatorState::finished);
+  stream().synchronize();
+
+  EXPECT_EQ(output->column(0)->pos_list(), nullptr);
+  EXPECT_TRUE(output->column(0)->data_memory_resource() == pool_ref());
+  EXPECT_EQ(read_int32_column(output->column(0), static_cast<SizeType>(codes.size()), stream()),
+            expected);
+}
+
+}  // namespace
+}  // namespace dbcompiler

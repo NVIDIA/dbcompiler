@@ -292,7 +292,7 @@ std::vector<T> gather_pos_list_column(Column const* column, rmm::cuda_stream_vie
   std::vector<SizeType> host_pos(num_rows);
   if (pos_list) {
     DBCOMPILER_CUDA_TRY(cudaMemcpyAsync(host_pos.data(),
-                                        pos_list->data(),
+                                        pos_list->indices(),
                                         static_cast<std::size_t>(num_rows) * sizeof(SizeType),
                                         cudaMemcpyDeviceToHost,
                                         stream.value()));

@@ -60,7 +60,6 @@ fragments, exactly as in tpch_q4.
 #include <dbcompiler/runtime/execute.hpp>
 #include <dbcompiler/table/table.hpp>
 #include <dbcompiler/types.hpp>
-#include <dbcompiler/utilities/parquet_loader.hpp>
 
 #include <rmm/cuda_stream_view.hpp>
 #include <rmm/resource_ref.hpp>
@@ -345,7 +344,7 @@ int main(int argc, char** argv)
     "orders",
     {"o_orderkey", "o_orderdate", "o_orderpriority"},
     {dbcompiler::queries::tpch_table_path(cmd_arguments->dataset_path, "orders.parquet")},
-    {false, false, false},
+    {dbcompiler::Compression::NONE, dbcompiler::Compression::NONE, dbcompiler::Compression::NONE},
     /*soft_row_limit=*/chunk_size,
     /*identifier_type=*/DataType::INT64,
     stream,
@@ -355,18 +354,14 @@ int main(int argc, char** argv)
   // Register lineitem with l_orderkey marked RLE, then load: the parquet loader run-length-encodes
   // the key column on the device as it ingests, so the catalog holds the RLE blob. l_commitdate and
   // l_receiptdate stay dense (the probe kernel reads them per row for the fused predicate).
-  std::vector<dbcompiler::CatalogColumnSchema> lineitem_schema = {
-    {"l_orderkey", DataType{DataType::INT64}, Compression::RLE},
-    {"l_commitdate", DataType{DataType::DATE}, Compression::NONE},
-    {"l_receiptdate", DataType{DataType::DATE}, Compression::NONE},
-  };
-  catalog.register_table("lineitem", std::move(lineitem_schema));
-  dbcompiler::load_parquet_to_catalog(
-    catalog,
+  dbcompiler::queries::register_and_load_tpch(
+    &catalog,
     "lineitem",
-    {dbcompiler::queries::tpch_table_path(cmd_arguments->dataset_path, "lineitem.parquet")},
     {"l_orderkey", "l_commitdate", "l_receiptdate"},
+    {dbcompiler::queries::tpch_table_path(cmd_arguments->dataset_path, "lineitem.parquet")},
+    {Compression::RLE, Compression::NONE, Compression::NONE},
     /*soft_row_limit=*/chunk_size,
+    /*identifier_type=*/DataType::INT64,
     stream,
     mr,
     storage_mr);
@@ -414,7 +409,8 @@ int main(int argc, char** argv)
       // build hasher and the semi-join probe predicate read it densely instead of indirecting per
       // access. The build buffers the chunk by value, so the materialized key buffer lives through
       // probe and emit.
-      dbcompiler::MaterializeOperator orders_key_materialize(/*column_indices=*/{0u});
+      dbcompiler::MaterializeOperator orders_key_materialize(/*preload_columns=*/{},
+                                                             /*resolve_columns=*/{0u});
       dbcompiler::JoinBuildMultiChunkOperator build(
         &build_code,
         /*build_output_column_indices=*/{2u},
@@ -444,7 +440,8 @@ int main(int argc, char** argv)
         // Resolve the emit's position list on the groupby key (o_orderpriority, col 0) per emitted
         // chunk, so the local groupby hashes and compares it densely. The gathered StringView words
         // keep referencing the build chunk's varlen, which outlives this pipeline.
-        dbcompiler::MaterializeOperator groupby_key_materialize(/*column_indices=*/{0u});
+        dbcompiler::MaterializeOperator groupby_key_materialize(/*preload_columns=*/{},
+                                                                /*resolve_columns=*/{0u});
         dbcompiler::LocalGroupbyOperator local_groupby(
           &local_code, count_state_size, {0u}, key_column_types, agg_column_types);
         dbcompiler::Operator* groupby_pipeline[] = {

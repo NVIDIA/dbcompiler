@@ -13,6 +13,7 @@
 #include "test_utils.hpp"
 
 #include <dbcompiler/error.hpp>
+#include <dbcompiler/table/pos_list.hpp>
 #include <dbcompiler/types.hpp>
 
 #include <gtest/gtest.h>
@@ -29,12 +30,105 @@ using dbcompiler::Column;
 using dbcompiler::DataType;
 using dbcompiler::SizeType;
 using dbcompiler::Table;
+using dbcompiler::test::make_dict_for_bitpack_int32_column;
 using dbcompiler::test::make_int32_column;
 using dbcompiler::test::make_int64_column;
 using dbcompiler::test::make_pos_list;
 using dbcompiler::test::read_int32_column;
 
 class TableViewTest : public dbcompiler::test::TestWithRmm {};
+
+// A compressed (FOR-bitpacked) position list is a self-describing codec blob, not a dense index
+// array. The dense random-access paths (row-slicing, interleaved pointers, compose) reject it;
+// Column::materialize decodes it on the fly (DICT_FOR_BITPACK columns are otherwise consumed only
+// through Table::column_layout in this scope).
+
+TEST_F(TableViewTest, CompressedPositionListAllowsWholePartitionView)
+{
+  auto column = make_dict_for_bitpack_int32_column(
+    {5, 6, 7, 8}, {0u, 1u, 2u, 3u, 0u, 1u, 2u, 3u}, stream(), mr());
+  std::vector<std::unique_ptr<Column>> columns;
+  columns.push_back(std::move(column));
+  Table table(8u, std::move(columns));
+
+  // A whole-partition view shares the blob through unchanged.
+  std::unique_ptr<Table> whole = table.view(0u, 8u, {0u});
+  ASSERT_EQ(whole->num_rows(), 8u);
+  ASSERT_NE(whole->column(0)->pos_list(), nullptr);
+  EXPECT_TRUE(whole->column(0)->pos_list()->is_compressed());
+}
+
+TEST_F(TableViewTest, CompressedPositionListRejectsDenseIndices)
+{
+  auto column = make_dict_for_bitpack_int32_column({5, 6, 7, 8}, {0u, 1u, 2u, 3u}, stream(), mr());
+
+  ASSERT_NE(column->pos_list(), nullptr);
+  EXPECT_TRUE(column->pos_list()->is_compressed());
+  EXPECT_NE(column->pos_list()->raw_data(), nullptr);
+  EXPECT_THROW((void)column->pos_list()->indices(), dbcompiler::LogicError);
+}
+
+TEST_F(TableViewTest, CompressedPositionListRejectsRowSlice)
+{
+  auto column = make_dict_for_bitpack_int32_column(
+    {5, 6, 7, 8}, {0u, 1u, 2u, 3u, 0u, 1u, 2u, 3u}, stream(), mr());
+  std::vector<std::unique_ptr<Column>> columns;
+  columns.push_back(std::move(column));
+  Table table(8u, std::move(columns));
+
+  EXPECT_THROW((void)table.view(0u, 4u, {0u}), dbcompiler::NotImplementedError);
+}
+
+TEST_F(TableViewTest, CompressedPositionListRejectsInterleavedPointers)
+{
+  auto column = make_dict_for_bitpack_int32_column({5, 6, 7, 8}, {0u, 1u, 2u, 3u}, stream(), mr());
+  std::vector<std::unique_ptr<Column>> columns;
+  columns.push_back(std::move(column));
+  Table table(4u, std::move(columns));
+
+  // The interleaved-pointer path carries no codec metadata, so it cannot describe the packed codes.
+  EXPECT_THROW((void)table.column_device_ptrs(stream(), mr()), dbcompiler::NotImplementedError);
+}
+
+TEST_F(TableViewTest, CompressedPositionListMaterializeDecodes)
+{
+  // Dictionary {10, 20, 30, 40} indexed by FOR-bitpacked codes (2-bit). materialize must decode
+  // each code and gather its dictionary value, leaving a plain position-list-free column.
+  auto column = make_dict_for_bitpack_int32_column(
+    {10, 20, 30, 40}, {0u, 1u, 2u, 3u, 3u, 2u, 1u, 0u}, stream(), mr());
+  ASSERT_NE(column->pos_list(), nullptr);
+  ASSERT_TRUE(column->pos_list()->is_compressed());
+
+  column->materialize(stream(), mr());
+
+  EXPECT_EQ(column->pos_list(), nullptr);
+  EXPECT_EQ(read_int32_column(column.get(), 8u, stream()),
+            (std::vector<int32_t>{10, 20, 30, 40, 40, 30, 20, 10}));
+}
+
+TEST_F(TableViewTest, CompressedPositionListMaterializeConstantCodes)
+{
+  // All codes equal -> bit_width 0 in the FOR-bitpack blob (no packed words). Decode must still
+  // return the single referenced dictionary entry for every row.
+  auto column = make_dict_for_bitpack_int32_column({7, 8, 9}, {2u, 2u, 2u, 2u}, stream(), mr());
+
+  column->materialize(stream(), mr());
+
+  EXPECT_EQ(column->pos_list(), nullptr);
+  EXPECT_EQ(read_int32_column(column.get(), 4u, stream()), (std::vector<int32_t>{9, 9, 9, 9}));
+}
+
+TEST_F(TableViewTest, CompressedPositionListRejectsCompose)
+{
+  auto column = make_dict_for_bitpack_int32_column({5, 6, 7, 8}, {0u, 1u, 2u, 3u}, stream(), mr());
+  std::vector<std::unique_ptr<Column>> columns;
+  columns.push_back(std::move(column));
+  auto table = std::make_unique<Table>(4u, std::move(columns));
+
+  auto new_indices = make_pos_list({0u, 2u}, stream(), mr());
+  EXPECT_THROW(dbcompiler::compose_table_pos_list(std::move(table), new_indices, stream(), mr()),
+               dbcompiler::NotImplementedError);
+}
 
 TEST_F(TableViewTest, ColumnViewPreservesPositionList)
 {
@@ -186,7 +280,7 @@ TEST_F(TableViewTest, RowSliceWithPositionListBorrowsSlicedPositionList)
   ASSERT_EQ(view->num_columns(), 1);
   ASSERT_NE(view->column(0)->pos_list(), nullptr);
   EXPECT_EQ(view->column(0)->data(), table.column(0)->data());
-  EXPECT_EQ(view->column(0)->pos_list()->data(), pos_list->data() + 1);
+  EXPECT_EQ(view->column(0)->pos_list()->indices(), pos_list->indices() + 1);
   EXPECT_FALSE(view->column(0)->pos_list()->owns());
 
   view->column(0)->materialize(stream(), mr());

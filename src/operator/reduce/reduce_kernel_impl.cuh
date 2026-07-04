@@ -112,7 +112,7 @@ extern "C" __global__ void reduce_accumulate_kernel(__grid_constant__ const Colu
   std::byte* const my_slot = shared_states + static_cast<std::size_t>(threadIdx.x) * agg_state_size;
   aggregate_init(my_slot);
 
-  SizeType const num_tiles = (num_rows + tile_rows - 1) / tile_rows;
+  SizeType const num_tiles = divide_round_up(num_rows, tile_rows);
   for (SizeType tile_idx = blockIdx.x; tile_idx < num_tiles; tile_idx += gridDim.x) {
     SizeType const tile_start_row = tile_idx * tile_rows;
     SizeType const tile_num_rows  = min(tile_rows, num_rows - tile_start_row);

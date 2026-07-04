@@ -62,10 +62,10 @@ __global__ void rle_gather_decode_kernel(long long const* run_values,
 }  // namespace
 
 template <typename T>
-EncodedColumn encode_rle(T const* d_values,
-                         SizeType num_rows,
-                         rmm::cuda_stream_view stream,
-                         rmm::device_async_resource_ref mr)
+Buffer encode_rle(T const* d_values,
+                  SizeType num_rows,
+                  rmm::cuda_stream_view stream,
+                  rmm::device_async_resource_ref mr)
 {
   DBCOMPILER_EXPECTS(num_rows > 0, "encode_rle: num_rows must be positive");
 
@@ -147,14 +147,15 @@ EncodedColumn encode_rle(T const* d_values,
                   cudaMemcpyDeviceToDevice,
                   stream.value());
   stream.synchronize();
-  return EncodedColumn{std::move(blob),
-                       CodecHeader{.num_runs = static_cast<unsigned int>(num_runs)}};
+  return Buffer{std::move(blob),
+                Compression::RLE,
+                CodecHeader{.num_runs = static_cast<unsigned int>(num_runs)}};
 }
 
-template EncodedColumn encode_rle<int64_t>(int64_t const*,
-                                           SizeType,
-                                           rmm::cuda_stream_view,
-                                           rmm::device_async_resource_ref);
+template Buffer encode_rle<int64_t>(int64_t const*,
+                                    SizeType,
+                                    rmm::cuda_stream_view,
+                                    rmm::device_async_resource_ref);
 
 template <typename T>
 std::unique_ptr<rmm::device_buffer> gather_decode_rle(void const* blob,

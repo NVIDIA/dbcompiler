@@ -36,6 +36,7 @@ order by
 */
 
 #include "helper.hpp"
+#include "tpch_common.hpp"
 
 #include <dbcompiler/catalog.hpp>
 #include <dbcompiler/compression/compression.hpp>
@@ -43,13 +44,13 @@ order by
 #include <dbcompiler/operator/base.hpp>
 #include <dbcompiler/operator/global_groupby.hpp>
 #include <dbcompiler/operator/local_groupby.hpp>
+#include <dbcompiler/operator/materialize.hpp>
 #include <dbcompiler/operator/single_emitter.hpp>
 #include <dbcompiler/operator/sort.hpp>
 #include <dbcompiler/operator/table_scan.hpp>
 #include <dbcompiler/runtime/execute.hpp>
 #include <dbcompiler/table/table.hpp>
 #include <dbcompiler/types.hpp>
-#include <dbcompiler/utilities/parquet_loader.hpp>
 
 #include <rmm/cuda_stream_view.hpp>
 #include <rmm/resource_ref.hpp>
@@ -69,8 +70,8 @@ namespace {
 constexpr dbcompiler::SizeType chunk_size = 200'000'000;
 
 // Projected lineitem columns:
-//   col 0: l_returnflag     (STRING,            DICT)
-//   col 1: l_linestatus     (STRING,            DICT)
+//   col 0: l_returnflag     (STRING,            DICT_FOR_BITPACK)
+//   col 1: l_linestatus     (STRING,            DICT_FOR_BITPACK)
 //   col 2: l_quantity       (DECIMAL64 scale 2, FOR-bitpacked int64, staged: aggregate)
 //   col 3: l_extendedprice  (DECIMAL64 scale 2, FOR-bitpacked int64, staged: aggregate)
 //   col 4: l_discount       (DECIMAL64 scale 2, FOR-bitpacked int64, staged: aggregate)
@@ -96,10 +97,11 @@ extern "C" __device__ bool filter_predicate(ColumnLayout const* cols,
 )";
 
 // Hash the two string group keys, l_returnflag (col 0) and l_linestatus (col 1), by chaining
-// xxHash32 across both StringView words. Both keys are dictionary-encoded at load time, so a
-// non-null position list holds each row's dictionary code: resolve it before indexing the
-// StringView dictionary.
+// xxHash32 across both StringView words. Both keys are DICT_FOR_BITPACK-encoded at load time. A
+// null position-list slot means the keys are already materialized (the global group-by stage reads
+// local-stage output), so the row indexes the dictionary directly.
 std::string const string_key_hasher_src = R"(
+#include <dbcompiler/compression/for_bitpack_device.cuh>
 #include <dbcompiler/nvrtc/row_hasher.cuh>
 #include <dbcompiler/nvrtc/table.cuh>
 
@@ -110,9 +112,11 @@ extern "C" __device__ unsigned int row_hash(ColumnLayout const* cols,
                                             unsigned int local_idx,
                                             unsigned int global_idx) {
   unsigned int const* returnflag_pos = column_pos_list(cols, 0);
-  unsigned int const returnflag_row  = returnflag_pos ? returnflag_pos[global_idx] : global_idx;
+  unsigned int const returnflag_row =
+    returnflag_pos ? for_bitpack_pos_code(cols, 0, global_idx) : global_idx;
   unsigned int const* linestatus_pos = column_pos_list(cols, 1);
-  unsigned int const linestatus_row  = linestatus_pos ? linestatus_pos[global_idx] : global_idx;
+  unsigned int const linestatus_row =
+    linestatus_pos ? for_bitpack_pos_code(cols, 1, global_idx) : global_idx;
   auto const* returnflag_views =
     static_cast<unsigned long long const*>(column_data(cols, 0));
   auto const* linestatus_views =
@@ -127,6 +131,7 @@ extern "C" __device__ unsigned int row_hash(ColumnLayout const* cols,
 
 // Compare the two string group keys, l_returnflag (col 0) and l_linestatus (col 1), for equality.
 std::string const string_key_comparator_src = R"(
+#include <dbcompiler/compression/for_bitpack_device.cuh>
 #include <dbcompiler/nvrtc/row_comparator.cuh>
 
 using namespace dbcompiler;
@@ -138,13 +143,17 @@ extern "C" __device__ bool row_equal(ColumnLayout const* lhs_cols,
                                      ColumnLayout const* rhs_cols,
                                      unsigned int rhs_global_idx) {
   unsigned int const* lhs_pos0 = column_pos_list(lhs_cols, 0);
-  unsigned int const lhs_row0  = lhs_pos0 ? lhs_pos0[lhs_global_idx] : lhs_global_idx;
+  unsigned int const lhs_row0 =
+    lhs_pos0 ? for_bitpack_pos_code(lhs_cols, 0, lhs_global_idx) : lhs_global_idx;
   unsigned int const* rhs_pos0 = column_pos_list(rhs_cols, 0);
-  unsigned int const rhs_row0  = rhs_pos0 ? rhs_pos0[rhs_global_idx] : rhs_global_idx;
+  unsigned int const rhs_row0 =
+    rhs_pos0 ? for_bitpack_pos_code(rhs_cols, 0, rhs_global_idx) : rhs_global_idx;
   unsigned int const* lhs_pos1 = column_pos_list(lhs_cols, 1);
-  unsigned int const lhs_row1  = lhs_pos1 ? lhs_pos1[lhs_global_idx] : lhs_global_idx;
+  unsigned int const lhs_row1 =
+    lhs_pos1 ? for_bitpack_pos_code(lhs_cols, 1, lhs_global_idx) : lhs_global_idx;
   unsigned int const* rhs_pos1 = column_pos_list(rhs_cols, 1);
-  unsigned int const rhs_row1  = rhs_pos1 ? rhs_pos1[rhs_global_idx] : rhs_global_idx;
+  unsigned int const rhs_row1 =
+    rhs_pos1 ? for_bitpack_pos_code(rhs_cols, 1, rhs_global_idx) : rhs_global_idx;
   return string_column_equal(
            lhs_cols, 0, lhs_row0, rhs_cols, 0, rhs_row0) &&
          string_column_equal(
@@ -256,18 +265,22 @@ extern "C" __device__ void aggregate_update(void* state,
 )";
 
 std::string const local_extract_src = agg_preamble_src + R"(
+#include <dbcompiler/compression/for_bitpack_device.cuh>
+
 extern "C" __device__ void aggregate_extract(ColumnLayout const* input_cols,
                                              unsigned int input_global_idx,
                                              void const* state,
                                              void** output_columns,
                                              unsigned int output_row_idx,
                                              unsigned short chunk_idx) {
+  // The input keys are DICT_FOR_BITPACK, so decode each row's FOR-bitpacked dictionary code, then
+  // copy the dictionary StringView it points at into the (materialized) local-stage output.
   unsigned int const* returnflag_pos = column_pos_list(input_cols, 0);
   unsigned int const returnflag_row =
-    returnflag_pos ? returnflag_pos[input_global_idx] : input_global_idx;
+    returnflag_pos ? for_bitpack_pos_code(input_cols, 0, input_global_idx) : input_global_idx;
   unsigned int const* linestatus_pos = column_pos_list(input_cols, 1);
   unsigned int const linestatus_row =
-    linestatus_pos ? linestatus_pos[input_global_idx] : input_global_idx;
+    linestatus_pos ? for_bitpack_pos_code(input_cols, 1, input_global_idx) : input_global_idx;
   static_cast<unsigned long long*>(column_data(output_columns, 0))[output_row_idx] =
     static_cast<unsigned long long const*>(column_data(input_cols, 0))[returnflag_row];
   static_cast<unsigned long long*>(column_data(output_columns, 1))[output_row_idx] =
@@ -356,20 +369,9 @@ int main(int argc, char** argv)
   // read from the staged shared tile.
   using dbcompiler::Compression;
   dbcompiler::Catalog catalog;
-  std::vector<dbcompiler::CatalogColumnSchema> schema = {
-    {"l_returnflag", DataType{DataType::STRING}, Compression::DICT},
-    {"l_linestatus", DataType{DataType::STRING}, Compression::DICT},
-    {"l_quantity", DataType{DataType::DECIMAL64, /*scale=*/2}, Compression::FOR_BITPACK},
-    {"l_extendedprice", DataType{DataType::DECIMAL64, /*scale=*/2}, Compression::FOR_BITPACK},
-    {"l_discount", DataType{DataType::DECIMAL64, /*scale=*/2}, Compression::FOR_BITPACK},
-    {"l_tax", DataType{DataType::DECIMAL64, /*scale=*/2}, Compression::FOR_BITPACK},
-    {"l_shipdate", DataType{DataType::DATE}, Compression::FOR_BITPACK},
-  };
-  catalog.register_table("lineitem", std::move(schema));
-  dbcompiler::load_parquet_to_catalog(
-    catalog,
+  dbcompiler::queries::register_and_load_tpch(
+    &catalog,
     "lineitem",
-    {dbcompiler::queries::tpch_table_path(cmd_arguments->dataset_path, "lineitem.parquet")},
     {"l_returnflag",
      "l_linestatus",
      "l_quantity",
@@ -377,7 +379,16 @@ int main(int argc, char** argv)
      "l_discount",
      "l_tax",
      "l_shipdate"},
+    {dbcompiler::queries::tpch_table_path(cmd_arguments->dataset_path, "lineitem.parquet")},
+    {Compression::DICT_FOR_BITPACK,
+     Compression::DICT_FOR_BITPACK,
+     Compression::FOR_BITPACK,
+     Compression::FOR_BITPACK,
+     Compression::FOR_BITPACK,
+     Compression::FOR_BITPACK,
+     Compression::FOR_BITPACK},
     /*soft_row_limit=*/chunk_size,
+    /*identifier_type=*/DataType::INT64,
     stream,
     mr,
     storage_mr);
@@ -422,21 +433,24 @@ int main(int argc, char** argv)
   dbcompiler::SortCodeContainer sort_code(dbcompiler::NvrtcSource{sort_less_src, "sort_less.cu"});
   auto const jit_end = std::chrono::steady_clock::now();
 
-  // We choose to keep materialization outside the timing loop.
   std::unique_ptr<dbcompiler::Table> result;
   auto const exec_ms = dbcompiler::queries::time_runs(/*num_runs=*/5, /*query_id=*/"TPC-H Q1", [&] {
+    // Columns: ["l_returnflag", "l_linestatus", "l_quantity", "l_extendedprice", "l_discount",
+    // "l_tax", "l_shipdate"]
     dbcompiler::TableScanOperator scan(
       &catalog, "lineitem", {0u, 1u, 2u, 3u, 4u, 5u, 6u}, chunk_size);
+    dbcompiler::MaterializeOperator preload_keys(/*preload_columns=*/{0u, 1u},
+                                                 /*resolve_columns=*/{});
     dbcompiler::LocalGroupbyOperator local_groupby(&local_code,
                                                    sizeof(int64_t) * 6,
-                                                   {0u, 1u},
+                                                   /*key_input_column_indices=*/{0u, 1u},
                                                    key_column_types,
                                                    local_agg_column_types,
                                                    /*mapping_preload_columns=*/{6u},
                                                    /*aggregate_preload_columns=*/{2u, 3u, 4u, 5u});
     dbcompiler::GlobalGroupbyOperator global_groupby(
       &global_code, sizeof(int64_t) * 6, {0u, 1u}, key_column_types, final_agg_column_types);
-    dbcompiler::Operator* pipeline_ops[] = {&scan, &local_groupby, &global_groupby};
+    dbcompiler::Operator* pipeline_ops[] = {&scan, &preload_keys, &local_groupby, &global_groupby};
     dbcompiler::execute_single_thread(pipeline_ops, stream, mr);
 
     dbcompiler::SingleEmitter<dbcompiler::GlobalGroupbyOperator> emit_groupby(&global_groupby);

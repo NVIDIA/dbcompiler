@@ -217,9 +217,10 @@ std::unique_ptr<Table> bump_nullability_to_match_catalog(
 // Compresses/encodes, on the device, each column whose schema requests it. FOR_BITPACK replaces the
 // dense data buffer with a whole-column FOR + bit-packing blob (non-nullable INT32/DATE/INT64/
 // DECIMAL64 only). RLE replaces it with a whole-column run-length-encoding blob (non-nullable INT64
-// only). DICT dictionary-encodes the column in place (dictionary data plus a position list of
-// codes). DICT_FOR_BITPACK (dict then bit-pack the codes) is not yet implemented. Encoding consumes
-// the column's existing device pointers directly (no D2H/H2D); unsupported cases fail loudly.
+// only). DICT dictionary-encodes the column in place (dictionary data plus a position list).
+// DICT_FOR_BITPACK additionally FOR-bitpacks that position list (an uncompressed dictionary plus a
+// FOR-bitpacked position list). Encoding consumes the column's existing device pointers directly
+// (no D2H/H2D); unsupported cases fail loudly.
 std::unique_ptr<Table> compress_partition(std::unique_ptr<Table> partition,
                                           std::vector<CatalogColumnSchema> const& schema,
                                           rmm::cuda_stream_view stream,
@@ -255,7 +256,7 @@ std::unique_ptr<Table> compress_partition(std::unique_ptr<Table> partition,
         NotImplementedError);
 
       auto const type_id = column->type().type_id();
-      EncodedColumn encoded;
+      Buffer encoded;
       if (type_id == DataType::INT32 || type_id == DataType::DATE) {
         encoded = encode_for_bitpack<int32_t>(
           static_cast<int32_t const*>(column->data()), num_rows, stream, mr);
@@ -266,10 +267,7 @@ std::unique_ptr<Table> compress_partition(std::unique_ptr<Table> partition,
         throw NotImplementedError{
           "load_parquet_to_catalog: FOR_BITPACK supports only INT32/DATE/INT64/DECIMAL64 columns"};
       }
-      columns[col_idx] = std::make_unique<Column>(
-        column->type(),
-        num_rows,
-        Buffer{std::move(encoded.blob), Compression::FOR_BITPACK, encoded.header});
+      columns[col_idx] = std::make_unique<Column>(column->type(), num_rows, std::move(encoded));
       continue;
     }
 
@@ -285,18 +283,33 @@ std::unique_ptr<Table> compress_partition(std::unique_ptr<Table> partition,
       DBCOMPILER_EXPECTS(column->type().type_id() == DataType::INT64,
                          "load_parquet_to_catalog: RLE supports only INT64 columns",
                          NotImplementedError);
-      EncodedColumn encoded =
-        encode_rle<int64_t>(static_cast<int64_t const*>(column->data()), num_rows, stream, mr);
-      columns[col_idx] =
-        std::make_unique<Column>(column->type(),
-                                 num_rows,
-                                 Buffer{std::move(encoded.blob), Compression::RLE, encoded.header});
+      columns[col_idx] = std::make_unique<Column>(
+        column->type(),
+        num_rows,
+        encode_rle<int64_t>(static_cast<int64_t const*>(column->data()), num_rows, stream, mr));
       continue;
     }
 
-    // DICT_FOR_BITPACK (and any other scheme) is not yet implemented. A faithful DICT_FOR_BITPACK
-    // needs the position list to carry a FOR_BITPACK buffer while keeping the dictionary, which the
-    // Column layout cannot express yet.
+    if (compression_format == Compression::DICT_FOR_BITPACK) {
+      // DICT_FOR_BITPACK: dictionary-encode the column, then FOR-bitpack the resulting position
+      // list. The dictionary's data/varlen buffers stay uncompressed.
+      Column* column = columns[col_idx].get();
+      build_dict(column, stream, mr);
+      std::shared_ptr<PositionList> const& codes = column->pos_list();
+      DBCOMPILER_EXPECTS(codes != nullptr && !codes->is_compressed(),
+                         "load_parquet_to_catalog: build_dict must produce an uncompressed "
+                         "position list of codes");
+      // Indices are technically non-negative SizeType (uint32) values. Reinterpreting them as int32
+      // is lossless for the FOR-bitpack codec.
+      Buffer encoded = encode_for_bitpack<int32_t>(
+        reinterpret_cast<int32_t const*>(codes->indices()), num_rows, stream, mr);
+      ColumnContents contents = column->release();
+      contents.pos_list       = PositionList::from_compressed_buffer(std::move(encoded), num_rows);
+      columns[col_idx]        = std::make_unique<Column>(std::move(contents));
+      continue;
+    }
+
+    // Any other scheme is not yet implemented.
     throw NotImplementedError{"load_parquet_to_catalog: compression scheme is not yet implemented"};
   }
   return std::make_unique<Table>(num_rows, std::move(columns));

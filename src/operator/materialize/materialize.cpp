@@ -19,8 +19,9 @@
 
 namespace dbcompiler {
 
-MaterializeOperator::MaterializeOperator(std::vector<SizeType> column_indices)
-  : column_indices_{std::move(column_indices)}
+MaterializeOperator::MaterializeOperator(std::vector<SizeType> preload_columns,
+                                         std::vector<SizeType> resolve_columns)
+  : preload_columns_{std::move(preload_columns)}, resolve_columns_{std::move(resolve_columns)}
 {
 }
 
@@ -29,12 +30,21 @@ OperatorState MaterializeOperator::execute(std::unique_ptr<Table> input,
                                            rmm::cuda_stream_view stream,
                                            rmm::device_async_resource_ref mr)
 {
-  DBCOMPILER_EXPECTS(input != nullptr, "MaterializeOperator::execute requires non-null input");
+  DBCOMPILER_EXPECTS(input != nullptr, "MaterializeOperator::execute requires a valid input table");
 
   SizeType const num_columns = input->num_columns();
-  for (SizeType const column_idx : column_indices_) {
+
+  // Preload first: stage each requested column into `mr`.
+  for (SizeType const column_idx : preload_columns_) {
     DBCOMPILER_EXPECTS(column_idx < num_columns,
-                       "MaterializeOperator: column index out of range for input chunk");
+                       "MaterializeOperator: preload column index out of range for input chunk");
+    input->column(column_idx)->relocate(stream, mr);
+  }
+
+  // Then resolve position lists, gathering into `mr`.
+  for (SizeType const column_idx : resolve_columns_) {
+    DBCOMPILER_EXPECTS(column_idx < num_columns,
+                       "MaterializeOperator: resolve column index out of range for input chunk");
     input->column(column_idx)->materialize(stream, mr);
   }
 

@@ -25,33 +25,47 @@
 namespace dbcompiler {
 
 /**
- * @brief A streaming operator that materializes selected late-materialized columns.
+ * @brief A streaming operator that stages and/or materializes selected columns of each chunk.
  *
- * For each configured column index, `execute()` resolves that column's position list in place via
- * `Column::materialize`, gathering its data (and validity) so that downstream operators index it
- * densely instead of resolving a position list on every access. Columns not listed pass through
- * unchanged. (A still-RLE column is decoded by `Column::materialize`; see its docs.)
+ * `execute()` runs two passes over the chunk, in order:
  *
- * This trades a gather pass now for cheaper repeated access later -- for example a join key read
+ *  1. Preload: each column in the preload set is relocated into the memory resource `mr`. Residency
+ *     is tracked per buffer, so only the buffers that live outside `mr` are copied and a column
+ *     already resident there passes through untouched. For example, this can be used to stage a
+ *     host-resident input column onto the device.
+ *  2. Resolve: each column in the resolve set has its position list resolved in place
+ *     (`Column::materialize`), gathering its data (and validity) into `mr` so downstream operators
+ *     index it densely instead of resolving a position list on every access. (A still-RLE column
+ *     is decoded by `Column::materialize`; see its docs.)
+ *
+ * A column may appear in either set or both. Because preload runs first, a column that is both
+ * preloaded and resolved is gathered from its device-resident copy; the output of both passes is
+ * allocated from `mr`. Columns in neither set pass through unchanged.
+ *
+ * This trades a copy/gather now for cheaper repeated access later -- for example a join key read
  * once per build row and again on every probe match, or a groupby key hashed and compared many
- * times. It does not change a column's logical values or row count.
+ * times. Neither pass changes a column's logical values or row count.
  */
 class MaterializeOperator : public Operator {
  public:
   /**
-   * @brief Constructs a materialize operator.
+   * @brief Constructs a materialize operator with separate preload and resolve column sets.
    *
-   * @param[in] column_indices Indices of the columns to materialize on each chunk, in any order.
+   * @param[in] preload_columns Indices of the columns to relocate into the execution memory
+   *                            resource before the resolve pass, in any order.
+   * @param[in] resolve_columns Indices of the columns whose position lists to resolve, in any
+   * order.
    */
-  explicit MaterializeOperator(std::vector<SizeType> column_indices);
+  explicit MaterializeOperator(std::vector<SizeType> preload_columns,
+                               std::vector<SizeType> resolve_columns);
 
   /**
-   * @brief Materializes the configured columns of the input chunk in place.
+   * @brief Preloads then resolves the configured columns of the input chunk in place.
    *
    * @param[in]  input  The input table (consumed by the call).
-   * @param[out] output The input table with the configured columns materialized.
-   * @param[in]  stream CUDA stream on which the gather kernels are launched.
-   * @param[in]  mr     Device memory resource used for the materialized buffers.
+   * @param[out] output The input table with the configured columns preloaded and/or materialized.
+   * @param[in]  stream CUDA stream on which the copies and gather kernels are launched.
+   * @param[in]  mr     Device memory resource used for the preloaded and materialized buffers.
    *
    * @return Always returns OperatorState::finished.
    */
@@ -61,7 +75,8 @@ class MaterializeOperator : public Operator {
                         rmm::device_async_resource_ref mr) override;
 
  private:
-  std::vector<SizeType> column_indices_;
+  std::vector<SizeType> preload_columns_;
+  std::vector<SizeType> resolve_columns_;
 };
 
 }  // namespace dbcompiler

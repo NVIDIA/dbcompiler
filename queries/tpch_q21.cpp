@@ -389,7 +389,7 @@ int main(int argc, char** argv)
     "nation",
     {"n_nationkey", "n_name"},
     {dbcompiler::queries::tpch_table_path(dataset, "nation.parquet")},
-    {false, false},
+    {dbcompiler::Compression::NONE, dbcompiler::Compression::NONE},
     chunk_size,
     DataType::INT64,
     stream,
@@ -400,7 +400,7 @@ int main(int argc, char** argv)
     "supplier",
     {"s_suppkey", "s_name", "s_nationkey"},
     {dbcompiler::queries::tpch_table_path(dataset, "supplier.parquet")},
-    {false, false, false},
+    {dbcompiler::Compression::NONE, dbcompiler::Compression::NONE, dbcompiler::Compression::NONE},
     chunk_size,
     DataType::INT64,
     stream,
@@ -411,7 +411,7 @@ int main(int argc, char** argv)
     "orders",
     {"o_orderkey", "o_orderstatus"},
     {dbcompiler::queries::tpch_table_path(dataset, "orders.parquet")},
-    {false, false},
+    {dbcompiler::Compression::NONE, dbcompiler::Compression::NONE},
     chunk_size,
     DataType::INT64,
     stream,
@@ -422,7 +422,10 @@ int main(int argc, char** argv)
     "lineitem",
     {"l_orderkey", "l_suppkey", "l_commitdate", "l_receiptdate"},
     {dbcompiler::queries::tpch_table_path(dataset, "lineitem.parquet")},
-    {false, false, false, false},
+    {dbcompiler::Compression::NONE,
+     dbcompiler::Compression::NONE,
+     dbcompiler::Compression::NONE,
+     dbcompiler::Compression::NONE},
     chunk_size,
     DataType::INT64,
     stream,
@@ -525,7 +528,7 @@ int main(int argc, char** argv)
       {
         TableScanOperator scan(&catalog, "nation", {0u, 1u}, chunk_size);
         FilterOperator filter(&nation_filter_code);
-        MaterializeOperator materialize({0u});
+        MaterializeOperator materialize(/*preload_columns=*/{}, /*resolve_columns=*/{0u});
         Operator* pipeline[] = {&scan, &filter, &materialize, &build_nation};
         dbcompiler::execute_single_thread(pipeline, stream, mr);
       }
@@ -533,7 +536,7 @@ int main(int argc, char** argv)
       {
         TableScanOperator scan(&catalog, "supplier", {0u, 1u, 2u}, chunk_size);
         DistinctKeyInnerJoinProbeOperator join(&supplier_nation_probe_code, &build_nation);
-        MaterializeOperator materialize({0u, 1u});
+        MaterializeOperator materialize(/*preload_columns=*/{}, /*resolve_columns=*/{0u, 1u});
         Operator* pipeline[] = {&scan, &join, &materialize, build_supplier.get()};
         dbcompiler::execute_single_thread(pipeline, stream, mr);
       }
@@ -544,7 +547,8 @@ int main(int argc, char** argv)
         TableScanOperator scan(&catalog, "lineitem", {0u, 1u, 2u, 3u}, chunk_size);
         DistinctKeyInnerJoinProbeOperator supplier_join(&lineitem_supplier_probe_code,
                                                         build_supplier.get());
-        MaterializeOperator l1_materialize({0u, 1u});
+        MaterializeOperator l1_materialize(/*preload_columns=*/{},
+                                           /*resolve_columns=*/{0u, 1u});
         Operator* pipeline[] = {&scan, &supplier_join, &l1_materialize, &build_l1_anti};
         dbcompiler::execute_single_thread(pipeline, stream, mr);
       }
@@ -560,7 +564,7 @@ int main(int argc, char** argv)
       //     and s_name. Materialize l_orderkey.
       {
         AntiJoinBuildLeftEmitOperator emit(&build_l1_anti, &not_exists_probe);
-        MaterializeOperator materialize({0u});
+        MaterializeOperator materialize(/*preload_columns=*/{}, /*resolve_columns=*/{0u});
         Operator* pipeline[] = {&emit, &materialize, &build_orders_semi};
         dbcompiler::execute_single_thread(pipeline, stream, mr);
       }
@@ -574,7 +578,7 @@ int main(int argc, char** argv)
       // 5c. Emit the orders semi join results and rebuild on l_orderkey for the EXISTS probe.
       {
         SemiJoinBuildLeftEmitOperator emit(&build_orders_semi, &orders_semi_probe);
-        MaterializeOperator materialize({0u, 1u});
+        MaterializeOperator materialize(/*preload_columns=*/{}, /*resolve_columns=*/{0u, 1u});
         Operator* pipeline[] = {&emit, &materialize, &build_l1_semi};
         dbcompiler::execute_single_thread(pipeline, stream, mr);
       }
@@ -593,7 +597,7 @@ int main(int argc, char** argv)
                                            {DataType{DataType::INT64}});
       {
         SemiJoinBuildLeftEmitOperator emit(&build_l1_semi, &exists_probe);
-        MaterializeOperator materialize({0u});
+        MaterializeOperator materialize(/*preload_columns=*/{}, /*resolve_columns=*/{0u});
         LocalGroupbyOperator local_groupby(&local_code,
                                            count_state_size,
                                            {0u},

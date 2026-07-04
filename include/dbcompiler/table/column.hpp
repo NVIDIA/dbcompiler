@@ -150,6 +150,12 @@ class Column {
   [[nodiscard]] std::optional<CodecHeader> const& data_header() const { return data_.header(); }
 
   /**
+   * @brief Returns the memory resource the fixed-width data buffer resides on.
+   */
+  [[nodiscard]] rmm::device_async_resource_ref data_memory_resource() const
+  { return data_.memory_resource(); }
+
+  /**
    * @brief Returns a raw device pointer to the variable-length data buffer.
    *
    * @return Pointer to the varlen data on device, or nullptr if this is not a string column.
@@ -169,6 +175,12 @@ class Column {
    * @return Size in bytes of the varlen buffer, or 0 if not a string column.
    */
   [[nodiscard]] std::size_t varlen_size() const { return varlen_.size(); }
+
+  /**
+   * @brief Returns the memory resource the variable-length data buffer resides on.
+   */
+  [[nodiscard]] rmm::device_async_resource_ref varlen_memory_resource() const
+  { return varlen_.memory_resource(); }
 
   /**
    * @brief Returns the position list mapping logical rows to entries in `data`.
@@ -195,6 +207,12 @@ class Column {
    * @brief Returns the size in bytes of the validity mask.
    */
   [[nodiscard]] std::size_t validity_size() const { return validity_.size(); }
+
+  /**
+   * @brief Returns the memory resource the validity mask resides on.
+   */
+  [[nodiscard]] rmm::device_async_resource_ref validity_memory_resource() const
+  { return validity_.memory_resource(); }
 
   /**
    * @brief Returns whether this column currently has a validity mask.
@@ -236,7 +254,12 @@ class Column {
    *
    * A whole-column RLE-encoded column (which is not row-indexable) is instead gather-decoded: only
    * the rows named by the position list are decoded into a dense INT64 column, then the position
-   * list is dropped. RLE decode currently supports only INT64 columns.
+   * list is dropped. RLE decode currently supports only INT64 columns and a dense (uncompressed)
+   * position list.
+   *
+   * A FOR_BITPACK-compressed position list is supported when the data buffer is uncompressed: the
+   * gather unpacks each index on the fly. Any other combination of a compressed data buffer and a
+   * compressed position list throws `NotImplementedError`.
    *
    * This is a no-op when the column has no position list.
    *
@@ -244,6 +267,21 @@ class Column {
    * @param[in] mr     Device memory resource used to allocate the materialized buffers.
    */
   void materialize(rmm::cuda_stream_view stream, rmm::device_async_resource_ref mr);
+
+  /**
+   * @brief Copies this column's buffers into `mr` in place, skipping buffers already there.
+   *
+   * Each buffer (data, validity, varlen) and the position list, when present, is copied only if it
+   * resides outside `mr`; already-resident buffers are left untouched, so relocation is idempotent
+   * and a partially resident column copies only what is missing. Copied buffers are owning; logical
+   * values, row count, and compression are unchanged. Unlike `materialize`, which resolves the
+   * position list, this only moves storage (for example, staging a host-resident input column onto
+   * the device).
+   *
+   * @param[in] stream CUDA stream used for the async copies.
+   * @param[in] mr     Device memory resource the buffers are copied into.
+   */
+  void relocate(rmm::cuda_stream_view stream, rmm::device_async_resource_ref mr);
 
   /**
    * @brief Transfers the column's buffers out as `ColumnContents`.

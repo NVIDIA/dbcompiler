@@ -137,12 +137,13 @@ std::unique_ptr<Column> Column::create_fixed_width_column(DataType type,
 
 std::unique_ptr<Column> Column::view() const
 {
-  return std::make_unique<Column>(type_,
-                                  num_rows_,
-                                  Buffer{data(), data_size(), data_.compression(), data_.header()},
-                                  Buffer{validity(), validity_size()},
-                                  Buffer{varlen(), varlen_size()},
-                                  pos_list_);
+  return std::make_unique<Column>(
+    type_,
+    num_rows_,
+    Buffer{data(), data_size(), data_.memory_resource(), data_.compression(), data_.header()},
+    Buffer{validity(), validity_size(), validity_.memory_resource()},
+    Buffer{varlen(), varlen_size(), varlen_.memory_resource()},
+    pos_list_);
 }
 
 void* Column::mutable_data()
@@ -159,6 +160,28 @@ void Column::reindex(std::shared_ptr<PositionList> pos_list)
     "reindex: pos_list size exceeds SizeType range");
   num_rows_ = static_cast<SizeType>(pos_list->size());
   pos_list_ = std::move(pos_list);
+}
+
+void Column::relocate(rmm::cuda_stream_view stream, rmm::device_async_resource_ref mr)
+{
+  // Residency is per buffer, so copy only the buffers that reside outside `mr` and leave the rest
+  // untouched.
+  auto relocate_buffer = [&](Buffer& buffer) {
+    if (buffer.empty() || buffer.memory_resource() == mr) { return; }
+    Buffer copied = buffer.copy(stream, mr);
+    // Retarget the deallocation onto `stream` so it is ordered after the copy.
+    buffer.set_stream(stream);
+    buffer = std::move(copied);
+  };
+  relocate_buffer(data_);
+  relocate_buffer(validity_);
+  relocate_buffer(varlen_);
+  if (pos_list_ != nullptr && pos_list_->memory_resource() != mr) {
+    std::shared_ptr<PositionList> copied = pos_list_->copy(stream, mr);
+    // Retarget `pos_list_`'s deallocation onto `stream` to order it after the pending copy.
+    pos_list_->set_stream(stream);
+    pos_list_ = std::move(copied);
+  }
 }
 
 ColumnContents Column::release()

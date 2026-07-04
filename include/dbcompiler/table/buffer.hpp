@@ -16,6 +16,7 @@
 
 #include <rmm/cuda_stream_view.hpp>
 #include <rmm/device_buffer.hpp>
+#include <rmm/mr/per_device_resource.hpp>
 #include <rmm/resource_ref.hpp>
 
 #include <cstddef>
@@ -29,6 +30,8 @@ namespace dbcompiler {
  *
  * For non-owning buffers, the caller must ensure the pointed-to memory outlives this
  * Buffer.
+ *
+ * This class is move-only. Use `copy()` for an explicit deep copy.
  */
 class Buffer {
  public:
@@ -63,13 +66,21 @@ class Buffer {
    * @param[in] data        Raw device pointer to the buffer contents. May be nullptr, in which
    *                        case `size` must be 0 and the constructed Buffer is empty.
    * @param[in] size        Size in bytes of the buffer.
+   * @param[in] mr          Memory resource `data` resides on.
    * @param[in] compression Compression scheme of the pointed-to bytes.
    * @param[in] header      Host-side codec header for compressed buffers (empty for `NONE`).
    */
   Buffer(void const* data,
          std::size_t size,
+         rmm::device_async_resource_ref mr,
          Compression compression           = Compression::NONE,
          std::optional<CodecHeader> header = std::nullopt);
+
+  /**
+   * @brief Move operations. The moved-from buffer is reset to the empty state.
+   */
+  Buffer(Buffer&& other) noexcept;
+  Buffer& operator=(Buffer&& other) noexcept;
 
   /**
    * @brief Returns the device pointer.
@@ -100,6 +111,11 @@ class Buffer {
   [[nodiscard]] std::optional<CodecHeader> const& header() const { return header_; }
 
   /**
+   * @brief Returns the memory resource the buffer's bytes reside on.
+   */
+  [[nodiscard]] rmm::device_async_resource_ref memory_resource() const { return mr_; }
+
+  /**
    * @brief Returns whether this buffer owns its storage.
    */
   [[nodiscard]] bool owns() const { return storage_ != nullptr; }
@@ -118,6 +134,18 @@ class Buffer {
   [[nodiscard]] Buffer copy(rmm::cuda_stream_view stream, rmm::device_async_resource_ref mr) const;
 
   /**
+   * @brief Retargets the stream on which the owning storage will be deallocated.
+   *
+   * Use this to order the release of the storage after asynchronous work still reading it, such
+   * as a pending `copy` on `stream`. No-op for non-owning and empty buffers, which have no
+   * storage to release.
+   */
+  void set_stream(rmm::cuda_stream_view stream)
+  {
+    if (storage_) { storage_->set_stream(stream); }
+  }
+
+  /**
    * @brief Transfers owning storage out; the buffer becomes empty.
    *
    * @throw LogicError if the buffer is not owning.
@@ -130,6 +158,8 @@ class Buffer {
   std::size_t size_        = 0;
   Compression compression_ = Compression::NONE;
   std::optional<CodecHeader> header_;  ///< Host-side codec header for compressed buffers.
+  /// Resource `data_` resides on.
+  rmm::device_async_resource_ref mr_ = rmm::mr::get_current_device_resource_ref();
 };
 
 }  // namespace dbcompiler

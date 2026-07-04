@@ -29,6 +29,7 @@ revenue.
 */
 
 #include "helper.hpp"
+#include "tpch_common.hpp"
 
 #include <dbcompiler/catalog.hpp>
 #include <dbcompiler/compression/compression.hpp>
@@ -39,7 +40,6 @@ revenue.
 #include <dbcompiler/operator/table_scan.hpp>
 #include <dbcompiler/runtime/execute.hpp>
 #include <dbcompiler/types.hpp>
-#include <dbcompiler/utilities/parquet_loader.hpp>
 
 #include <rmm/cuda_stream_view.hpp>
 #include <rmm/resource_ref.hpp>
@@ -165,19 +165,17 @@ int main(int argc, char** argv)
   // loader compresses each column on the device as it ingests, so the catalog holds packed blobs.
   // Each column is FOR-bitpacked whole-column (a single reference and bit width).
   dbcompiler::Catalog catalog;
-  std::vector<dbcompiler::CatalogColumnSchema> schema = {
-    {"l_quantity", DataType{DataType::DECIMAL64, /*scale=*/2}, Compression::FOR_BITPACK},
-    {"l_extendedprice", DataType{DataType::DECIMAL64, /*scale=*/2}, Compression::FOR_BITPACK},
-    {"l_discount", DataType{DataType::DECIMAL64, /*scale=*/2}, Compression::FOR_BITPACK},
-    {"l_shipdate", DataType{DataType::DATE}, Compression::FOR_BITPACK},
-  };
-  catalog.register_table("lineitem", std::move(schema));
-  dbcompiler::load_parquet_to_catalog(
-    catalog,
+  dbcompiler::queries::register_and_load_tpch(
+    &catalog,
     "lineitem",
-    {dbcompiler::queries::tpch_table_path(cmd_arguments->dataset_path, "lineitem.parquet")},
     {"l_quantity", "l_extendedprice", "l_discount", "l_shipdate"},
+    {dbcompiler::queries::tpch_table_path(cmd_arguments->dataset_path, "lineitem.parquet")},
+    {Compression::FOR_BITPACK,
+     Compression::FOR_BITPACK,
+     Compression::FOR_BITPACK,
+     Compression::FOR_BITPACK},
     /*soft_row_limit=*/700'000'000,
+    /*identifier_type=*/DataType::INT64,
     stream,
     mr,
     storage_mr);

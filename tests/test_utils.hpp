@@ -32,11 +32,13 @@
 
 #include <gtest/gtest.h>
 
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <memory>
 #include <numeric>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 namespace dbcompiler::test {
@@ -100,12 +102,12 @@ inline std::unique_ptr<Column> make_for_bitpack_column(std::vector<T> const& hos
 {
   std::unique_ptr<rmm::device_buffer> d_values = copy_host_to_device(host_data, stream);
   stream.synchronize();
-  EncodedColumn encoded = encode_for_bitpack<T>(
-    static_cast<T const*>(d_values->data()), static_cast<SizeType>(host_data.size()), stream, mr);
-  return std::make_unique<Column>(
-    data_type,
-    static_cast<SizeType>(host_data.size()),
-    Buffer{std::move(encoded.blob), Compression::FOR_BITPACK, encoded.header});
+  return std::make_unique<Column>(data_type,
+                                  static_cast<SizeType>(host_data.size()),
+                                  encode_for_bitpack<T>(static_cast<T const*>(d_values->data()),
+                                                        static_cast<SizeType>(host_data.size()),
+                                                        stream,
+                                                        mr));
 }
 
 /// Builds an owning INT32 Column whose data buffer is FOR-bitpack encoded.
@@ -121,6 +123,69 @@ inline std::unique_ptr<Column> make_for_bitpack_decimal64_column(
   rmm::cuda_stream_view stream,
   rmm::device_async_resource_ref mr)
 { return make_for_bitpack_column(host_data, DataType{DataType::DECIMAL64, scale}, stream, mr); }
+
+/// Host-side decode of a whole-column FOR-bitpack payload, mirroring the device unpack helpers in
+/// compression/for_bitpack_device.cuh. The blob is payload only; the codec header is passed in.
+/// Supports the 32- and 64-bit integer codecs.
+template <typename T>
+inline std::vector<T> host_decode_for_bitpack(std::vector<unsigned char> const& blob,
+                                              CodecHeader const& header,
+                                              SizeType count)
+{
+  static_assert(std::is_same_v<T, int32_t> || std::is_same_v<T, int64_t>,
+                "FOR-bitpack test decode supports int32_t and int64_t values");
+
+  uint32_t const bit_width    = header.bit_width;
+  int64_t const min_val       = header.min_val;
+  unsigned char const* packed = blob.data();
+
+  std::vector<T> values(count);
+  for (SizeType row_idx = 0; row_idx < count; ++row_idx) {
+    if constexpr (std::is_same_v<T, int32_t>) {
+      uint32_t delta = 0;
+      if (bit_width != 0) {
+        uint64_t const bit_start       = static_cast<uint64_t>(row_idx) * bit_width;
+        std::size_t const word_idx     = static_cast<std::size_t>(bit_start >> 5);
+        unsigned int const bit_in_word = static_cast<unsigned int>(bit_start & 31u);
+        uint32_t word0                 = 0;
+        uint32_t word1                 = 0;
+        std::memcpy(&word0, packed + word_idx * sizeof(uint32_t), sizeof(uint32_t));
+        std::memcpy(&word1, packed + (word_idx + 1) * sizeof(uint32_t), sizeof(uint32_t));
+        uint64_t const combined =
+          static_cast<uint64_t>(word0) | (static_cast<uint64_t>(word1) << 32);
+        uint32_t const mask = (bit_width >= 32) ? 0xFFFFFFFFu : ((1u << bit_width) - 1u);
+        delta               = static_cast<uint32_t>(combined >> bit_in_word) & mask;
+      }
+      values[row_idx] =
+        static_cast<int32_t>(static_cast<uint32_t>(static_cast<int32_t>(min_val)) + delta);
+    } else {
+      uint64_t delta = 0;
+      if (bit_width != 0) {
+        uint64_t const bit_start       = static_cast<uint64_t>(row_idx) * bit_width;
+        std::size_t const word_idx     = static_cast<std::size_t>(bit_start >> 5);
+        unsigned int const bit_in_word = static_cast<unsigned int>(bit_start & 31u);
+        uint32_t word0                 = 0;
+        uint32_t word1                 = 0;
+        std::memcpy(&word0, packed + word_idx * sizeof(uint32_t), sizeof(uint32_t));
+        std::memcpy(&word1, packed + (word_idx + 1) * sizeof(uint32_t), sizeof(uint32_t));
+        uint64_t const low_pair =
+          static_cast<uint64_t>(word0) | (static_cast<uint64_t>(word1) << 32);
+        delta                           = low_pair >> bit_in_word;
+        unsigned int const carried_bits = 64u - bit_in_word;
+        if (bit_width > carried_bits) {
+          uint32_t word2 = 0;
+          std::memcpy(&word2, packed + (word_idx + 2) * sizeof(uint32_t), sizeof(uint32_t));
+          delta |= static_cast<uint64_t>(word2) << carried_bits;
+        }
+        uint64_t const mask = (bit_width >= 64) ? ~0ull : ((1ull << bit_width) - 1ull);
+        delta &= mask;
+      }
+      values[row_idx] =
+        static_cast<int64_t>(static_cast<uint64_t>(min_val) + static_cast<uint64_t>(delta));
+    }
+  }
+  return values;
+}
 
 /// Builds an owning nullable int32 Column with a materialized validity mask.
 inline std::unique_ptr<Column> make_int32_column_with_validity(
@@ -180,6 +245,33 @@ inline std::shared_ptr<PositionList> make_pos_list(std::vector<SizeType> const& 
                                                    rmm::cuda_stream_view stream,
                                                    rmm::device_async_resource_ref mr)
 { return PositionList::from_device_uvector(std::move(*copy_to_device(indices, stream, mr))); }
+
+/// Builds an owning INT32 column with an uncompressed dictionary `data` buffer and a FOR-bitpacked
+/// position list of `codes` (one per logical row), mirroring a DICT_FOR_BITPACK-encoded column. The
+/// logical value at row i is `dictionary[codes[i]]`.
+inline std::unique_ptr<Column> make_dict_for_bitpack_int32_column(
+  std::vector<int32_t> const& dictionary,
+  std::vector<SizeType> const& codes,
+  rmm::cuda_stream_view stream,
+  rmm::device_async_resource_ref mr)
+{
+  std::unique_ptr<rmm::device_buffer> dict_buf = copy_host_to_device(dictionary, stream);
+  // Codes are non-negative; reinterpreting them as int32 is a lossless bit-pattern view for the
+  // FOR-bitpack codec (the same view the loader uses).
+  std::vector<int32_t> codes_i32(codes.begin(), codes.end());
+  std::unique_ptr<rmm::device_buffer> d_codes = copy_host_to_device(codes_i32, stream);
+  stream.synchronize();
+  Buffer encoded = encode_for_bitpack<int32_t>(
+    static_cast<int32_t const*>(d_codes->data()), static_cast<SizeType>(codes.size()), stream, mr);
+  std::shared_ptr<PositionList> pos_list =
+    PositionList::from_compressed_buffer(std::move(encoded), static_cast<SizeType>(codes.size()));
+  return std::make_unique<Column>(DataType{DataType::INT32},
+                                  static_cast<SizeType>(codes.size()),
+                                  Buffer{std::move(dict_buf)},
+                                  Buffer{},
+                                  Buffer{},
+                                  std::move(pos_list));
+}
 
 /// Builds a single-column int32 input table.
 inline std::unique_ptr<Table> make_int32_table(std::vector<int32_t> const& host_data,

@@ -12,10 +12,6 @@
 
 #pragma once
 
-#include <rmm/device_buffer.hpp>
-
-#include <memory>
-
 namespace dbcompiler {
 
 /**
@@ -56,17 +52,6 @@ struct CodecHeader {
   long long min_val      = 0;  ///< FOR_BITPACK: whole-column reference (sign-extended into int64).
   unsigned int bit_width = 0;  ///< FOR_BITPACK: bits per packed delta.
   unsigned int num_runs  = 0;  ///< RLE: number of runs.
-};
-
-/**
- * @brief Result of a whole-column encoder: the payload-only device blob and its host-side header.
- *
- * `blob` holds only the codec payload (no on-blob header); `header` carries the metadata a consumer
- * needs to interpret it (and is what a compressed `Buffer` caches).
- */
-struct EncodedColumn {
-  std::unique_ptr<rmm::device_buffer> blob;
-  CodecHeader header;
 };
 
 }  // namespace dbcompiler

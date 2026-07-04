@@ -128,7 +128,7 @@ std::vector<dbcompiler::SizeType> get_pos_list(dbcompiler::Column const* column,
   if (!pos_list || pos_list->size() == 0) { return {}; }
   std::vector<dbcompiler::SizeType> host_pos_list(pos_list->size());
   DBCOMPILER_CUDA_TRY(cudaMemcpyAsync(host_pos_list.data(),
-                                      pos_list->data(),
+                                      pos_list->indices(),
                                       pos_list->size() * sizeof(dbcompiler::SizeType),
                                       cudaMemcpyDeviceToHost,
                                       stream.value()));

@@ -166,7 +166,7 @@ std::unique_ptr<Table> concatenate(std::vector<std::unique_ptr<Table>> tables,
       if (chunk_rows == 0) { continue; }
 
       bool const has_pos_list = col->pos_list() != nullptr;
-      SizeType const* indices = has_pos_list ? col->pos_list()->data() : nullptr;
+      SizeType const* indices = has_pos_list ? col->pos_list()->indices() : nullptr;
 
       // Data: gather through the position list if present, or copy the contiguous chunk if not.
       std::byte* data_dst = static_cast<std::byte*>(output_data->data()) +

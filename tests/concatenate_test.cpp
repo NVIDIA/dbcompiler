@@ -304,7 +304,7 @@ TEST_F(ConcatenateTest, TotalRowCountOverflowThrows)
   auto make_fake_table = [&]() {
     std::vector<std::unique_ptr<Column>> columns;
     columns.push_back(std::make_unique<Column>(
-      DataType{DataType::INT32}, huge_rows, Buffer{dummy.data(), fake_size}));
+      DataType{DataType::INT32}, huge_rows, Buffer{dummy.data(), fake_size, mr()}));
     return std::make_unique<Table>(huge_rows, std::move(columns));
   };
 
@@ -395,7 +395,7 @@ TEST_F(ConcatenateTest, SingleTableWithPosListPassesThrough)
   auto column                    = make_int32_column({30, 10, 20}, stream());
   void const* const data_ptr     = column->data();
   auto pos_list                  = make_pos_list({1, 2, 0}, stream(), mr());
-  void const* const pos_list_ptr = pos_list->data();
+  void const* const pos_list_ptr = pos_list->indices();
   column->reindex(pos_list);
 
   std::vector<std::unique_ptr<Table>> tables;
@@ -405,7 +405,7 @@ TEST_F(ConcatenateTest, SingleTableWithPosListPassesThrough)
   EXPECT_EQ(result->num_rows(), 3u);
   EXPECT_EQ(result->column(0)->data(), data_ptr);
   ASSERT_NE(result->column(0)->pos_list(), nullptr);
-  EXPECT_EQ(result->column(0)->pos_list()->data(), pos_list_ptr);
+  EXPECT_EQ(result->column(0)->pos_list()->indices(), pos_list_ptr);
 }
 
 }  // namespace

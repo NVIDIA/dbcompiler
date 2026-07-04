@@ -70,7 +70,6 @@ orders semi-join, groupby, and sort stages are unchanged.
 #include <dbcompiler/runtime/execute.hpp>
 #include <dbcompiler/table/table.hpp>
 #include <dbcompiler/types.hpp>
-#include <dbcompiler/utilities/parquet_loader.hpp>
 
 #include <rmm/cuda_stream_view.hpp>
 #include <rmm/resource_ref.hpp>
@@ -414,7 +413,7 @@ int main(int argc, char** argv)
     "nation",
     {"n_nationkey", "n_name"},
     {dbcompiler::queries::tpch_table_path(dataset, "nation.parquet")},
-    {false, false},
+    {dbcompiler::Compression::NONE, dbcompiler::Compression::NONE},
     chunk_size,
     DataType::INT64,
     stream,
@@ -425,7 +424,7 @@ int main(int argc, char** argv)
     "supplier",
     {"s_suppkey", "s_name", "s_nationkey"},
     {dbcompiler::queries::tpch_table_path(dataset, "supplier.parquet")},
-    {false, false, false},
+    {dbcompiler::Compression::NONE, dbcompiler::Compression::NONE, dbcompiler::Compression::NONE},
     chunk_size,
     DataType::INT64,
     stream,
@@ -436,7 +435,7 @@ int main(int argc, char** argv)
     "orders",
     {"o_orderkey", "o_orderstatus"},
     {dbcompiler::queries::tpch_table_path(dataset, "orders.parquet")},
-    {false, false},
+    {dbcompiler::Compression::NONE, dbcompiler::Compression::NONE},
     chunk_size,
     DataType::INT64,
     stream,
@@ -448,19 +447,14 @@ int main(int argc, char** argv)
   // dense DATE. l_orderkey stays an RLE blob through every scan: the EXISTS and NOT EXISTS probes
   // consume it as runs, and the lineitem-supplier inner join decodes only the matched rows during
   // emit.
-  std::vector<dbcompiler::CatalogColumnSchema> lineitem_schema = {
-    {"l_orderkey", DataType{DataType::INT64}, Compression::RLE},
-    {"l_suppkey", DataType{DataType::INT64}, Compression::NONE},
-    {"l_commitdate", DataType{DataType::DATE}, Compression::NONE},
-    {"l_receiptdate", DataType{DataType::DATE}, Compression::NONE},
-  };
-  catalog.register_table("lineitem", std::move(lineitem_schema));
-  dbcompiler::load_parquet_to_catalog(
-    catalog,
+  dbcompiler::queries::register_and_load_tpch(
+    &catalog,
     "lineitem",
-    {dbcompiler::queries::tpch_table_path(dataset, "lineitem.parquet")},
     {"l_orderkey", "l_suppkey", "l_commitdate", "l_receiptdate"},
-    /*soft_row_limit=*/chunk_size,
+    {dbcompiler::queries::tpch_table_path(dataset, "lineitem.parquet")},
+    {Compression::RLE, Compression::NONE, Compression::NONE, Compression::NONE},
+    chunk_size,
+    DataType::INT64,
     stream,
     mr,
     storage_mr);
@@ -565,7 +559,7 @@ int main(int argc, char** argv)
       {
         TableScanOperator scan(&catalog, "nation", {0u, 1u}, chunk_size);
         FilterOperator filter(&nation_filter_code);
-        MaterializeOperator materialize({0u});
+        MaterializeOperator materialize(/*preload_columns=*/{}, /*resolve_columns=*/{0u});
         Operator* pipeline[] = {&scan, &filter, &materialize, &build_nation};
         dbcompiler::execute_single_thread(pipeline, stream, mr);
       }
@@ -573,7 +567,7 @@ int main(int argc, char** argv)
       {
         TableScanOperator scan(&catalog, "supplier", {0u, 1u, 2u}, chunk_size);
         DistinctKeyInnerJoinProbeOperator join(&supplier_nation_probe_code, &build_nation);
-        MaterializeOperator materialize({0u, 1u});
+        MaterializeOperator materialize(/*preload_columns=*/{}, /*resolve_columns=*/{0u, 1u});
         Operator* pipeline[] = {&scan, &join, &materialize, build_supplier.get()};
         dbcompiler::execute_single_thread(pipeline, stream, mr);
       }
@@ -586,7 +580,7 @@ int main(int argc, char** argv)
         TableScanOperator scan(&catalog, "lineitem", {0u, 1u, 2u, 3u}, chunk_size);
         DistinctKeyInnerJoinProbeOperator supplier_join(&lineitem_supplier_probe_code,
                                                         build_supplier.get());
-        MaterializeOperator l1_materialize({0u, 1u});
+        MaterializeOperator l1_materialize(/*preload_columns=*/{}, /*resolve_columns=*/{0u, 1u});
         Operator* pipeline[] = {&scan, &supplier_join, &l1_materialize, &build_l1_anti};
         dbcompiler::execute_single_thread(pipeline, stream, mr);
       }
@@ -604,7 +598,7 @@ int main(int argc, char** argv)
       //     and s_name. Materialize l_orderkey.
       {
         RleAntiJoinBuildLeftEmitOperator emit(&build_l1_anti, &not_exists_probe);
-        MaterializeOperator materialize({0u});
+        MaterializeOperator materialize(/*preload_columns=*/{}, /*resolve_columns=*/{0u});
         Operator* pipeline[] = {&emit, &materialize, &build_orders_semi};
         dbcompiler::execute_single_thread(pipeline, stream, mr);
       }
@@ -618,7 +612,7 @@ int main(int argc, char** argv)
       // 5c. Emit the orders semi join results and rebuild on l_orderkey for the EXISTS probe.
       {
         SemiJoinBuildLeftEmitOperator emit(&build_orders_semi, &orders_semi_probe);
-        MaterializeOperator materialize({0u, 1u});
+        MaterializeOperator materialize(/*preload_columns=*/{}, /*resolve_columns=*/{0u, 1u});
         Operator* pipeline[] = {&emit, &materialize, &build_l1_semi};
         dbcompiler::execute_single_thread(pipeline, stream, mr);
       }
@@ -638,7 +632,7 @@ int main(int argc, char** argv)
                                            {DataType{DataType::INT64}});
       {
         RleSemiJoinBuildLeftEmitOperator emit(&build_l1_semi, &exists_probe);
-        MaterializeOperator materialize({0u});
+        MaterializeOperator materialize(/*preload_columns=*/{}, /*resolve_columns=*/{0u});
         LocalGroupbyOperator local_groupby(&local_code,
                                            count_state_size,
                                            {0u},

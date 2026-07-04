@@ -398,7 +398,9 @@ OperatorState LocalGroupbyOperator::execute(std::unique_ptr<Table> input,
       } else {
         // Views produced by TableScan and other operators may borrow varlen storage. Preserve that
         // dependency as a non-owning view on the output column.
-        output_contents.varlen = Buffer{input_column->varlen(), input_column->varlen_size()};
+        output_contents.varlen = Buffer{input_column->varlen(),
+                                        input_column->varlen_size(),
+                                        input_column->varlen_memory_resource()};
       }
 
       output_columns[col_idx] = std::make_unique<Column>(std::move(output_contents));

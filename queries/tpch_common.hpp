@@ -13,6 +13,7 @@
 #pragma once
 
 #include <dbcompiler/catalog.hpp>
+#include <dbcompiler/compression/compression.hpp>
 #include <dbcompiler/types.hpp>
 
 #include <rmm/cuda_stream_view.hpp>
@@ -39,6 +40,9 @@ namespace dbcompiler::queries {
  *                                 "nation").
  * @param[in]     column_names     Canonical TPC-H column names to project.
  * @param[in]     parquet_paths    Parquet files to load, in order.
+ * @param[in]     compression_formats Per-column encoding intent applied by the loader while
+ *                                 ingesting (see `CatalogColumnSchema::compression_format`), one
+ *                                 entry per name in `column_names`.
  * @param[in]     soft_row_limit   Soft upper bound on rows per emitted partition.
  * @param[in]     identifier_type  Width to use for identifier columns (l_orderkey, l_partkey,
  *                                 l_suppkey). Must be `DataType::INT32` or `DataType::INT64`.
@@ -52,17 +56,14 @@ namespace dbcompiler::queries {
  *                                 pass a host resource to stage the loaded table in host memory.
  *
  * @throw LogicError if `catalog` is null, `table_name` is not a supported TPC-H table, any name
- *        in `column_names` is not part of that table's schema, or `identifier_type` is not INT32
- *        or INT64.
+ *        in `column_names` is not part of that table's schema, `compression_formats` does not have
+ *        one entry per column name, or `identifier_type` is not INT32 or INT64.
  */
 void register_and_load_tpch(Catalog* catalog,
                             std::string const& table_name,
                             std::vector<std::string> const& column_names,
                             std::vector<std::string> const& parquet_paths,
-                            // TODO: temporary bool switch; replace with std::vector<Compression>
-                            // to unify with CatalogColumnSchema::compression_format (FOR_BITPACK /
-                            // DICT_FOR_BITPACK) and update all callers.
-                            std::vector<bool> const& is_dict_encoded,
+                            std::vector<Compression> const& compression_formats,
                             std::size_t soft_row_limit,
                             DataType::TypeId identifier_type,
                             rmm::cuda_stream_view stream,

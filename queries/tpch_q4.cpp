@@ -342,7 +342,7 @@ int main(int argc, char** argv)
     "orders",
     {"o_orderkey", "o_orderdate", "o_orderpriority"},
     {dbcompiler::queries::tpch_table_path(cmd_arguments->dataset_path, "orders.parquet")},
-    {false, false, false},
+    {dbcompiler::Compression::NONE, dbcompiler::Compression::NONE, dbcompiler::Compression::NONE},
     /*soft_row_limit=*/chunk_size,
     /*identifier_type=*/DataType::INT64,
     stream,
@@ -353,7 +353,7 @@ int main(int argc, char** argv)
     "lineitem",
     {"l_orderkey", "l_commitdate", "l_receiptdate"},
     {dbcompiler::queries::tpch_table_path(cmd_arguments->dataset_path, "lineitem.parquet")},
-    {false, false, false},
+    {dbcompiler::Compression::NONE, dbcompiler::Compression::NONE, dbcompiler::Compression::NONE},
     /*soft_row_limit=*/chunk_size,
     /*identifier_type=*/DataType::INT64,
     stream,
@@ -402,7 +402,8 @@ int main(int argc, char** argv)
     // build hasher and the semi-join probe predicate read it densely instead of indirecting per
     // access. The build buffers the chunk by value, so the materialized key buffer lives through
     // probe and emit.
-    dbcompiler::MaterializeOperator orders_key_materialize(/*column_indices=*/{0u});
+    dbcompiler::MaterializeOperator orders_key_materialize(/*preload_columns=*/{},
+                                                           /*resolve_columns=*/{0u});
     dbcompiler::JoinBuildMultiChunkOperator build(
       &build_code,
       /*build_output_column_indices=*/{2u},
@@ -432,7 +433,8 @@ int main(int argc, char** argv)
       // Resolve the emit's position list on the groupby key (o_orderpriority, col 0) per emitted
       // chunk, so the local groupby hashes and compares it densely. The gathered StringView words
       // keep referencing the build chunk's varlen, which outlives this pipeline.
-      dbcompiler::MaterializeOperator groupby_key_materialize(/*column_indices=*/{0u});
+      dbcompiler::MaterializeOperator groupby_key_materialize(/*preload_columns=*/{},
+                                                              /*resolve_columns=*/{0u});
       dbcompiler::LocalGroupbyOperator local_groupby(
         &local_code, count_state_size, {0u}, key_column_types, agg_column_types);
       dbcompiler::Operator* groupby_pipeline[] = {

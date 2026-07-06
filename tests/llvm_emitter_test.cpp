@@ -11,6 +11,7 @@
  */
 
 #include <dbcompiler/error.hpp>
+#include <dbcompiler/llvm/column_access.hpp>
 #include <dbcompiler/llvm/filter.hpp>
 #include <dbcompiler/llvm/groupby.hpp>
 #include <dbcompiler/plan/aggregate.hpp>
@@ -125,9 +126,9 @@ std::vector<dbcompiler::AggregationNode::Aggregate> extract_aggregates()
 TEST(LlvmEmitterTest, GroupbyLocalAssemblyMetadata)
 {
   using namespace dbcompiler;
-  auto predicate = make_true_predicate();
-  auto const result =
-    emit_local_groupby(&predicate, extract_keys(), extract_aggregates(), {}, {}, {});
+  auto predicate    = make_true_predicate();
+  auto const result = emit_local_groupby(
+    &predicate, extract_keys(), extract_aggregates(), /*num_input_columns=*/5u, {}, {}, {});
 
   EXPECT_TRUE(result.has_filter);
   EXPECT_FALSE(result.filter_source.bitcode.empty());
@@ -146,8 +147,8 @@ TEST(LlvmEmitterTest, GroupbyLocalAssemblyMetadata)
   expect_decimal(result.partial_column_types[3], 2);
 
   // No predicate -> no fused filter.
-  auto const unfiltered =
-    emit_local_groupby(nullptr, extract_keys(), extract_aggregates(), {}, {}, {});
+  auto const unfiltered = emit_local_groupby(
+    nullptr, extract_keys(), extract_aggregates(), /*num_input_columns=*/5u, {}, {}, {});
   EXPECT_FALSE(unfiltered.has_filter);
 }
 
@@ -155,7 +156,9 @@ TEST(LlvmEmitterTest, GroupbyLocalAssemblyMetadata)
 TEST(LlvmEmitterTest, GroupbyGlobalAssemblyMetadata)
 {
   using namespace dbcompiler;
-  auto const result = emit_global_groupby(extract_keys(), extract_aggregates(), {}, {});
+  // The global input is the local output: 2 keys ++ 4 partials.
+  auto const result =
+    emit_global_groupby(extract_keys(), extract_aggregates(), /*num_input_columns=*/6u, {}, {});
 
   EXPECT_FALSE(result.groupby_source.bitcode.empty());
   EXPECT_EQ(result.state_size, static_cast<SizeType>(4 * sizeof(int64_t)));
@@ -181,11 +184,12 @@ TEST(LlvmEmitterTest, GroupbyGlobalRemapsKeysToLocalOutputPositions)
   std::vector<AggregationNode::Aggregate> aggregates{make_sum(2, 2), make_count_star()};
 
   // Local reads the scan, so it keeps the original column indices.
-  auto const local = emit_local_groupby(nullptr, keys, aggregates, {}, {}, {});
+  auto const local =
+    emit_local_groupby(nullptr, keys, aggregates, /*num_input_columns=*/9u, {}, {}, {});
   EXPECT_EQ(local.key_input_column_indices, (std::vector<SizeType>{8u, 3u}));
 
-  // Global reads the local output, so keys are remapped to positions 0,1.
-  auto const global = emit_global_groupby(keys, aggregates, {}, {});
+  // Global reads the local output (2 keys ++ 2 partials), so keys are remapped to positions 0,1.
+  auto const global = emit_global_groupby(keys, aggregates, /*num_input_columns=*/4u, {}, {});
   EXPECT_EQ(global.key_input_column_indices, (std::vector<SizeType>{0u, 1u}));
 }
 

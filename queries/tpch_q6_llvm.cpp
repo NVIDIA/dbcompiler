@@ -185,8 +185,8 @@ int main(int argc, char** argv)
   // the hand-coded NVRTC path (tpch_q6.cpp). The same set must feed emit_reduce and ReduceOperator
   // so the baked per-column routing agrees.
   std::vector<dbcompiler::SizeType> const preload_columns{col_shipdate};
-  auto bitcode =
-    dbcompiler::emit_reduce(agg_node.predicate(), agg_node.aggregates(), preload_columns);
+  auto bitcode = dbcompiler::emit_reduce(
+    agg_node.predicate(), agg_node.aggregates(), /*num_input_columns=*/4u, preload_columns);
   dbcompiler::ReduceCodeContainer code{std::move(bitcode.aggregate_source),
                                        std::move(bitcode.filter_source)};
   auto const jit_end = std::chrono::steady_clock::now();

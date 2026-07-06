@@ -287,4 +287,59 @@ TEST_F(TableViewTest, RowSliceWithPositionListBorrowsSlicedPositionList)
   EXPECT_EQ(read_int32_column(view->column(0), 2u, stream()), (std::vector<int32_t>{2, 4}));
 }
 
+TEST_F(TableViewTest, RowSliceWithMisalignedPositionListRejectsPreloadLayout)
+{
+  std::vector<std::unique_ptr<Column>> columns;
+  columns.push_back(make_int32_column({10, 20, 30, 40, 50}, stream()));
+  Table table(5u, std::move(columns));
+
+  std::shared_ptr<dbcompiler::PositionList> const pos_list =
+    make_pos_list({0u, 1u, 2u, 3u, 4u}, stream(), mr());
+  table.column(0)->reindex(pos_list);
+
+  // SizeType is four bytes, so slicing from row 1 moves the otherwise aligned position-list base
+  // four bytes forward and violates cp.async.bulk's 16-byte source-alignment requirement.
+  std::unique_ptr<Table> view = table.view(1u, 5u, {0u});
+
+  EXPECT_THROW((void)view->column_layout({0u}, 128u, stream()), dbcompiler::LogicError);
+}
+
+// Columns that alias one position list (the standard shape after a filter) must share one staged
+// slice: the aliasing slot carries the owning slot's offset tagged with column_layout_alias_flag
+// and the tile reserves that slice once. A column carrying a different position list still gets
+// its own slice.
+TEST_F(TableViewTest, PreloadLayoutSharesStagedSliceAcrossPositionListAliases)
+{
+  std::vector<std::unique_ptr<Column>> columns;
+  columns.push_back(make_int32_column({10, 20, 30, 40, 50}, stream()));
+  columns.push_back(make_int32_column({1, 2, 3, 4, 5}, stream()));
+  columns.push_back(make_int32_column({7, 8, 9, 10, 11}, stream()));
+
+  std::shared_ptr<dbcompiler::PositionList> const shared_pos_list =
+    make_pos_list({0u, 2u, 4u, 1u, 3u, 0u, 2u, 4u}, stream(), mr());
+  std::shared_ptr<dbcompiler::PositionList> const other_pos_list =
+    make_pos_list({1u, 3u, 0u, 2u, 4u, 1u, 3u, 0u}, stream(), mr());
+  columns[0]->reindex(shared_pos_list);
+  columns[1]->reindex(shared_pos_list);
+  columns[2]->reindex(other_pos_list);
+  Table table(8u, std::move(columns));
+
+  dbcompiler::ColumnLayoutResult const layout = table.column_layout({0u, 1u, 2u}, 128u, stream());
+
+  unsigned int const col0_offset = layout.cols.shared_offset[4 * 0 + 2];
+  unsigned int const col1_offset = layout.cols.shared_offset[4 * 1 + 2];
+  unsigned int const col2_offset = layout.cols.shared_offset[4 * 2 + 2];
+  // Columns 0 and 2 own their slices, so their offsets are plain (alias flag clear) and distinct.
+  // Column 1 aliases column 0's buffer: it carries column 0's offset tagged with the alias flag,
+  // which tells stage_tile to skip the copy.
+  EXPECT_EQ(col0_offset & dbcompiler::column_layout_alias_flag, 0u);
+  EXPECT_EQ(col2_offset & dbcompiler::column_layout_alias_flag, 0u);
+  EXPECT_NE(col2_offset, col0_offset);
+  EXPECT_EQ(col1_offset, col0_offset | dbcompiler::column_layout_alias_flag);
+
+  // One reservation per unique staged buffer: 128 rows * 4B = 512B (16B-aligned already) plus the
+  // 16B word-load slack, for two unique position lists.
+  EXPECT_EQ(layout.tile_buffer_bytes, 2 * (512u + 16u));
+}
+
 }  // namespace

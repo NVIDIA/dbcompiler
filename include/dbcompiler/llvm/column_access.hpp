@@ -74,13 +74,42 @@ class SingleIndexAccess : public ColumnAccess {
 };
 
 /**
- * @brief Dual-index column access for the reduce kernel's TMA-preload ABI.
+ * @brief Per-column codegen routing for DualIndexAccess, mirroring `ColumnLayout`'s per-slot
+ * state. Emitters carry one descriptor per input column, indexed by column index.
+ */
+struct ColumnAccessInfo {
+  bool has_pos_list       = false;  ///< Need to gather through position list.
+  bool data_bitpacked     = false;  ///< The data buffer is FOR-bitpack encoded.
+  bool data_preloaded     = false;  ///< The data buffer is staged into the shared memory.
+  bool pos_list_bitpacked = false;  ///< The position list is FOR-bitpack encoded.
+  bool pos_list_preloaded = false;  ///< The position list is staged into the shared memory.
+};
+
+/**
+ * @brief Builds the dense per-column descriptors from the emitters' compact index-set form.
  *
- * For a column in `preload_columns` the value is read from the shared tile buffer at
- * `shared_base + cols->shared_offset[4 * col]`, indexed by `local_idx`; every other column is read
- * from its global base `cols->buffer_ptr[4 * col]`, indexed by `global_idx`. The preloaded/global
- * decision is baked at codegen time, so `preload_columns` must match the set handed to
- * ReduceOperator.
+ * A column in `pos_list_columns` maps its `preload_columns`/`bitpacked_columns` membership onto
+ * its position-list slot; any other column maps it onto its data slot.
+ *
+ * @note This function is a temporary adapter so that we don't have to change the current emitters
+ * too much. This function will be removed once the emitters are updated to use ColumnAccessInfo
+ * directly.
+ *
+ * @param[in] num_columns       Number of columns in the input table.
+ * @param[in] preload_columns   Indices of input columns staged into shared memory.
+ * @param[in] bitpacked_columns Indices of FOR-bitpack encoded input columns.
+ * @param[in] pos_list_columns  Indices of input columns read through a position list.
+ *
+ * @return `num_columns` descriptors.
+ */
+[[nodiscard]] std::vector<ColumnAccessInfo> make_column_access_info(
+  SizeType num_columns,
+  std::vector<SizeType> const& preload_columns,
+  std::vector<SizeType> const& bitpacked_columns,
+  std::vector<SizeType> const& pos_list_columns);
+
+/**
+ * @brief Dual-index column access for the kernel's TMA-preload ABI.
  *
  * Does not support nullable columns.
  */
@@ -90,15 +119,12 @@ class DualIndexAccess : public ColumnAccess {
   /// @param[in] shared_base SSA value for the `void const* shared_base` parameter (ptr).
   /// @param[in] local_idx   SSA value for the tile-local row index (i32).
   /// @param[in] global_idx  SSA value for the absolute row index (i32).
-  /// @param[in] preload_columns Indices of input columns staged into shared memory.
-  /// @param[in] bitpacked_columns Indices of input columns whose fixed-width data buffer is
-  /// FOR-bitpack encoded.
+  /// @param[in] access_info Per-column routing descriptors.
   DualIndexAccess(llvm::Value* cols,
                   llvm::Value* shared_base,
                   llvm::Value* local_idx,
                   llvm::Value* global_idx,
-                  std::vector<SizeType> preload_columns,
-                  std::vector<SizeType> bitpacked_columns);
+                  std::vector<ColumnAccessInfo> access_info);
 
   [[nodiscard]] llvm::Value* emit_column_data(
     llvm::IRBuilder<>& builder, ColumnRefExpression const& column_ref_expr) const override;
@@ -106,15 +132,22 @@ class DualIndexAccess : public ColumnAccess {
     llvm::IRBuilder<>& builder, ColumnRefExpression const& column_ref_expr) const override;
 
  private:
-  [[nodiscard]] bool is_preloaded(SizeType column_idx) const;
-  [[nodiscard]] bool is_bitpacked(SizeType column_idx) const;
+  [[nodiscard]] ColumnAccessInfo const& column_info(SizeType column_idx) const;
+
+  /// Emits IR loading the element of the buffer in slot `slot_idx` at the current row: from its
+  /// shared tile slice at `local_idx` when `preloaded`, from its global base at `global_idx`
+  /// otherwise, and FOR-bitpack decoded when `bitpacked`.
+  [[nodiscard]] llvm::Value* emit_slot_value(llvm::IRBuilder<>& builder,
+                                             unsigned slot_idx,
+                                             bool preloaded,
+                                             bool bitpacked,
+                                             llvm::Type* elem_ty) const;
 
   llvm::Value* cols_;
   llvm::Value* shared_base_;
   llvm::Value* local_idx_;
   llvm::Value* global_idx_;
-  std::vector<SizeType> preload_columns_;
-  std::vector<SizeType> bitpacked_columns_;
+  std::vector<ColumnAccessInfo> access_info_;
 };
 
 }  // namespace dbcompiler

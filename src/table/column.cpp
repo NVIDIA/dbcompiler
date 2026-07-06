@@ -162,10 +162,12 @@ void Column::reindex(std::shared_ptr<PositionList> pos_list)
   pos_list_ = std::move(pos_list);
 }
 
-void Column::relocate(rmm::cuda_stream_view stream, rmm::device_async_resource_ref mr)
+void Column::relocate(rmm::cuda_stream_view stream,
+                      rmm::device_async_resource_ref mr,
+                      BufferMask buffers)
 {
-  // Residency is per buffer, so copy only the buffers that reside outside `mr` and leave the rest
-  // untouched.
+  // Residency is per buffer, so copy only the selected buffers that reside outside `mr` and leave
+  // the rest untouched.
   auto relocate_buffer = [&](Buffer& buffer) {
     if (buffer.empty() || buffer.memory_resource() == mr) { return; }
     Buffer copied = buffer.copy(stream, mr);
@@ -173,10 +175,11 @@ void Column::relocate(rmm::cuda_stream_view stream, rmm::device_async_resource_r
     buffer.set_stream(stream);
     buffer = std::move(copied);
   };
-  relocate_buffer(data_);
-  relocate_buffer(validity_);
-  relocate_buffer(varlen_);
-  if (pos_list_ != nullptr && pos_list_->memory_resource() != mr) {
+  if ((buffers & data_buffer) != 0) { relocate_buffer(data_); }
+  if ((buffers & validity_buffer) != 0) { relocate_buffer(validity_); }
+  if ((buffers & varlen_buffer) != 0) { relocate_buffer(varlen_); }
+  if ((buffers & pos_list_buffer) != 0 && pos_list_ != nullptr &&
+      pos_list_->memory_resource() != mr) {
     std::shared_ptr<PositionList> copied = pos_list_->copy(stream, mr);
     // Retarget `pos_list_`'s deallocation onto `stream` to order it after the pending copy.
     pos_list_->set_stream(stream);

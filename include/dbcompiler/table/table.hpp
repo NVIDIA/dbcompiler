@@ -101,9 +101,11 @@ class Table {
   /**
    * @brief Builds the kernel `ColumnLayout` descriptor for this table.
    *
-   * Each preloaded column must be fixed-width (<= 8 bytes), non-STRING, position-list-free, and
-   * without a materialized validity mask (throws `NotImplementedError` otherwise). The table column
-   * count must not exceed `column_layout_max_columns`.
+   * A preloaded column stages its fixed-width data buffer or, when position-list-backed, its
+   * position list. Each preloaded column must be fixed-width (<= 8 bytes), non-STRING, and without
+   * a validity mask (throws `NotImplementedError` otherwise).
+   *
+   * The number of columns must not exceed `column_layout_max_columns`.
    *
    * @param[in] preload_columns Input-column indices to stage into shared memory.
    * @param[in] tile_rows       Rows per staged tile. Must be a positive multiple of 128.
@@ -148,10 +150,11 @@ class Table {
    * returned view.
    *
    * @throw LogicError for invalid ranges or projection indices.
-   * @throw NotImplementedError if any projected column has a position list; logical row
-   *        slicing of position-list-backed columns is deferred to future work.
+   * @throw NotImplementedError when row-slicing a compressed data buffer or compressed position
+   *        list; whole-partition views preserve those buffers unchanged.
    *
-   * @param[in] start_idx  Inclusive row start.
+   * @param[in] start_idx  Inclusive row start. A multiple of 128 is recommended so the view can
+   *                       be consumed by an operator that uses TMA preloading.
    * @param[in] end_idx    Exclusive row end.
    * @param[in] projection Column indices to include, in output order.
    */

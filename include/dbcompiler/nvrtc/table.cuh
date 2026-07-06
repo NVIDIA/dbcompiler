@@ -104,19 +104,29 @@ __device__ inline signed char* column_validity(void** columns, unsigned int col_
 
 // --- TMA-preload contract helpers -------------------------------------------------------------
 
-/// Base of column `col_idx`'s staged slice within the preloaded shared tile (`shared_base +
-/// offset`).
+/// Base of column `col_idx`'s staged data buffer slice within the preloaded shared tile
 __device__ inline void const* preload_column_data(ColumnLayout const* cols,
                                                   void const* shared_base,
                                                   unsigned int col_idx)
-{ return static_cast<unsigned char const*>(shared_base) + cols->shared_offset[4 * col_idx]; }
+{
+  return static_cast<unsigned char const*>(shared_base) +
+         (cols->shared_offset[4 * col_idx] & ~column_layout_alias_flag);
+}
 
-/// Typed pointer to column `col_idx`'s staged slice, for dense (uncompressed) staged columns:
-/// `preload_column_data<T>(cols, shared_base, col_idx)[local_idx]`.
+/// Typed pointer to column `col_idx`'s staged data buffer slice
 template <typename T>
 __device__ inline T const* preload_column_data(ColumnLayout const* cols,
                                                void const* shared_base,
                                                unsigned int col_idx)
 { return static_cast<T const*>(preload_column_data(cols, shared_base, col_idx)); }
+
+/// Base of column `col_idx`'s staged position-list buffer slice within the preloaded shared tile
+__device__ inline void const* preload_column_pos_list(ColumnLayout const* cols,
+                                                      void const* shared_base,
+                                                      unsigned int col_idx)
+{
+  return static_cast<unsigned char const*>(shared_base) +
+         (cols->shared_offset[4 * col_idx + 2] & ~column_layout_alias_flag);
+}
 
 }  // namespace dbcompiler

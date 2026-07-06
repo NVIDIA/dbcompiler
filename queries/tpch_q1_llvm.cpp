@@ -203,11 +203,18 @@ int main(int argc, char** argv)
   auto const aggregates = build_q1_aggregates();
   dbcompiler::AggregationNode agg_node{input, predicate, aggregates, keys};
 
-  auto const jit_start = std::chrono::steady_clock::now();
-  auto local_bitcode   = dbcompiler::emit_local_groupby(
-    agg_node.predicate(), agg_node.key_expressions(), agg_node.aggregates(), {}, {}, {});
-  auto global_bitcode =
-    dbcompiler::emit_global_groupby(agg_node.key_expressions(), agg_node.aggregates(), {}, {});
+  auto const jit_start                = std::chrono::steady_clock::now();
+  auto local_bitcode                  = dbcompiler::emit_local_groupby(agg_node.predicate(),
+                                                                       agg_node.key_expressions(),
+                                                                       agg_node.aggregates(),
+                                                                       /*num_input_columns=*/7u,
+                                                                       {},
+                                                                       {},
+                                                                       {});
+  auto const num_local_output_columns = static_cast<dbcompiler::SizeType>(
+    local_bitcode.key_column_types.size() + local_bitcode.partial_column_types.size());
+  auto global_bitcode = dbcompiler::emit_global_groupby(
+    agg_node.key_expressions(), agg_node.aggregates(), num_local_output_columns, {}, {});
 
   dbcompiler::LocalGroupbyCodeContainer local_code{std::move(local_bitcode.groupby_source),
                                                    std::move(local_bitcode.filter_source),

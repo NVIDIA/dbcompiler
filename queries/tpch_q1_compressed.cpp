@@ -72,7 +72,7 @@ constexpr dbcompiler::SizeType chunk_size = 200'000'000;
 // Projected lineitem columns:
 //   col 0: l_returnflag     (STRING,            DICT_FOR_BITPACK)
 //   col 1: l_linestatus     (STRING,            DICT_FOR_BITPACK)
-//   col 2: l_quantity       (DECIMAL64 scale 2, FOR-bitpacked int64, staged: aggregate)
+//   col 2: l_quantity       (DECIMAL64 scale 2, DICT_FOR_BITPACK, staged indices: aggregate)
 //   col 3: l_extendedprice  (DECIMAL64 scale 2, FOR-bitpacked int64, staged: aggregate)
 //   col 4: l_discount       (DECIMAL64 scale 2, FOR-bitpacked int64, staged: aggregate)
 //   col 5: l_tax            (DECIMAL64 scale 2, FOR-bitpacked int64, staged: aggregate)
@@ -91,7 +91,7 @@ extern "C" __device__ bool filter_predicate(ColumnLayout const* cols,
                                             void const* shared_base,
                                             unsigned int local_idx,
                                             unsigned int global_idx) {
-  int const shipdate = for_bitpack_staged_data<int>(cols, shared_base, 6u, local_idx);
+  int const shipdate = decode_for_bitpack_staged_data<int>(cols, shared_base, 6u, local_idx);
   return shipdate <= 10471;
 }
 )";
@@ -113,10 +113,10 @@ extern "C" __device__ unsigned int row_hash(ColumnLayout const* cols,
                                             unsigned int global_idx) {
   unsigned int const* returnflag_pos = column_pos_list(cols, 0);
   unsigned int const returnflag_row =
-    returnflag_pos ? for_bitpack_pos_code(cols, 0, global_idx) : global_idx;
+    returnflag_pos ? decode_for_bitpack_global_pos_list(cols, 0, global_idx) : global_idx;
   unsigned int const* linestatus_pos = column_pos_list(cols, 1);
   unsigned int const linestatus_row =
-    linestatus_pos ? for_bitpack_pos_code(cols, 1, global_idx) : global_idx;
+    linestatus_pos ? decode_for_bitpack_global_pos_list(cols, 1, global_idx) : global_idx;
   auto const* returnflag_views =
     static_cast<unsigned long long const*>(column_data(cols, 0));
   auto const* linestatus_views =
@@ -144,16 +144,16 @@ extern "C" __device__ bool row_equal(ColumnLayout const* lhs_cols,
                                      unsigned int rhs_global_idx) {
   unsigned int const* lhs_pos0 = column_pos_list(lhs_cols, 0);
   unsigned int const lhs_row0 =
-    lhs_pos0 ? for_bitpack_pos_code(lhs_cols, 0, lhs_global_idx) : lhs_global_idx;
+    lhs_pos0 ? decode_for_bitpack_global_pos_list(lhs_cols, 0, lhs_global_idx) : lhs_global_idx;
   unsigned int const* rhs_pos0 = column_pos_list(rhs_cols, 0);
   unsigned int const rhs_row0 =
-    rhs_pos0 ? for_bitpack_pos_code(rhs_cols, 0, rhs_global_idx) : rhs_global_idx;
+    rhs_pos0 ? decode_for_bitpack_global_pos_list(rhs_cols, 0, rhs_global_idx) : rhs_global_idx;
   unsigned int const* lhs_pos1 = column_pos_list(lhs_cols, 1);
   unsigned int const lhs_row1 =
-    lhs_pos1 ? for_bitpack_pos_code(lhs_cols, 1, lhs_global_idx) : lhs_global_idx;
+    lhs_pos1 ? decode_for_bitpack_global_pos_list(lhs_cols, 1, lhs_global_idx) : lhs_global_idx;
   unsigned int const* rhs_pos1 = column_pos_list(rhs_cols, 1);
   unsigned int const rhs_row1 =
-    rhs_pos1 ? for_bitpack_pos_code(rhs_cols, 1, rhs_global_idx) : rhs_global_idx;
+    rhs_pos1 ? decode_for_bitpack_global_pos_list(rhs_cols, 1, rhs_global_idx) : rhs_global_idx;
   return string_column_equal(
            lhs_cols, 0, lhs_row0, rhs_cols, 0, rhs_row0) &&
          string_column_equal(
@@ -201,15 +201,19 @@ extern "C" __device__ void aggregate_update(void* state,
                                             unsigned int local_idx,
                                             unsigned int global_idx) {
   auto* aggregate = static_cast<AggState*>(state);
-  // l_quantity/l_extendedprice/l_discount/l_tax (cols 2-5) are FOR-bitpacked and staged into the
-  // aggregate tile, so they are decoded from the shared slice at local_idx.
+  // l_quantity (col 2) is dictionary-encoded. Its FOR-bitpacked dictionary indices are staged into
+  // the aggregate tile.
+  unsigned int const quantity_dictionary_idx =
+    decode_for_bitpack_staged_pos_list(cols, shared_base, 2u, local_idx);
   long long const quantity =
-    for_bitpack_staged_data<long long>(cols, shared_base, 2u, local_idx);
+    static_cast<long long const*>(column_data(cols, 2u))[quantity_dictionary_idx];
+  // l_extendedprice/l_discount/l_tax (cols 3-5) are FOR-bitpacked and staged into the aggregate
+  // tile, so they are decoded from the shared slice at local_idx.
   long long const extendedprice =
-    for_bitpack_staged_data<long long>(cols, shared_base, 3u, local_idx);
+    decode_for_bitpack_staged_data<long long>(cols, shared_base, 3u, local_idx);
   long long const discount =
-    for_bitpack_staged_data<long long>(cols, shared_base, 4u, local_idx);
-  long long const tax = for_bitpack_staged_data<long long>(cols, shared_base, 5u, local_idx);
+    decode_for_bitpack_staged_data<long long>(cols, shared_base, 4u, local_idx);
+  long long const tax = decode_for_bitpack_staged_data<long long>(cols, shared_base, 5u, local_idx);
   long long const discount_multiplier = 100 - discount;
   long long const tax_multiplier = 100 + tax;
   long long const disc_price = extendedprice * discount_multiplier;
@@ -277,10 +281,12 @@ extern "C" __device__ void aggregate_extract(ColumnLayout const* input_cols,
   // copy the dictionary StringView it points at into the (materialized) local-stage output.
   unsigned int const* returnflag_pos = column_pos_list(input_cols, 0);
   unsigned int const returnflag_row =
-    returnflag_pos ? for_bitpack_pos_code(input_cols, 0, input_global_idx) : input_global_idx;
+    returnflag_pos ? decode_for_bitpack_global_pos_list(input_cols, 0, input_global_idx)
+                   : input_global_idx;
   unsigned int const* linestatus_pos = column_pos_list(input_cols, 1);
   unsigned int const linestatus_row =
-    linestatus_pos ? for_bitpack_pos_code(input_cols, 1, input_global_idx) : input_global_idx;
+    linestatus_pos ? decode_for_bitpack_global_pos_list(input_cols, 1, input_global_idx)
+                   : input_global_idx;
   static_cast<unsigned long long*>(column_data(output_columns, 0))[output_row_idx] =
     static_cast<unsigned long long const*>(column_data(input_cols, 0))[returnflag_row];
   static_cast<unsigned long long*>(column_data(output_columns, 1))[output_row_idx] =
@@ -363,10 +369,6 @@ int main(int argc, char** argv)
 
   using dbcompiler::DataType;
 
-  // Register lineitem with the two string group keys dictionary-encoded and every other (non-dict)
-  // column FOR-bitpacked, then load: the parquet loader applies each column's encoding on the
-  // device while ingesting. The filter and measure columns stay packed and are decoded as they are
-  // read from the staged shared tile.
   using dbcompiler::Compression;
   dbcompiler::Catalog catalog;
   dbcompiler::queries::register_and_load_tpch(
@@ -382,7 +384,7 @@ int main(int argc, char** argv)
     {dbcompiler::queries::tpch_table_path(cmd_arguments->dataset_path, "lineitem.parquet")},
     {Compression::DICT_FOR_BITPACK,
      Compression::DICT_FOR_BITPACK,
-     Compression::FOR_BITPACK,
+     Compression::DICT_FOR_BITPACK,
      Compression::FOR_BITPACK,
      Compression::FOR_BITPACK,
      Compression::FOR_BITPACK,
@@ -439,8 +441,11 @@ int main(int argc, char** argv)
     // "l_tax", "l_shipdate"]
     dbcompiler::TableScanOperator scan(
       &catalog, "lineitem", {0u, 1u, 2u, 3u, 4u, 5u, 6u}, chunk_size);
-    dbcompiler::MaterializeOperator preload_keys(/*preload_columns=*/{0u, 1u},
-                                                 /*resolve_columns=*/{});
+    dbcompiler::MaterializeOperator preload_keys_and_quantity_dictionary(
+      /*preload_columns=*/{{.column_idx = 0u, .buffers = dbcompiler::all_buffers},
+                           {.column_idx = 1u, .buffers = dbcompiler::all_buffers},
+                           {.column_idx = 2u, .buffers = dbcompiler::dictionary_buffers}},
+      /*resolve_columns=*/{});
     dbcompiler::LocalGroupbyOperator local_groupby(&local_code,
                                                    sizeof(int64_t) * 6,
                                                    /*key_input_column_indices=*/{0u, 1u},
@@ -450,7 +455,8 @@ int main(int argc, char** argv)
                                                    /*aggregate_preload_columns=*/{2u, 3u, 4u, 5u});
     dbcompiler::GlobalGroupbyOperator global_groupby(
       &global_code, sizeof(int64_t) * 6, {0u, 1u}, key_column_types, final_agg_column_types);
-    dbcompiler::Operator* pipeline_ops[] = {&scan, &preload_keys, &local_groupby, &global_groupby};
+    dbcompiler::Operator* pipeline_ops[] = {
+      &scan, &preload_keys_and_quantity_dictionary, &local_groupby, &global_groupby};
     dbcompiler::execute_single_thread(pipeline_ops, stream, mr);
 
     dbcompiler::SingleEmitter<dbcompiler::GlobalGroupbyOperator> emit_groupby(&global_groupby);

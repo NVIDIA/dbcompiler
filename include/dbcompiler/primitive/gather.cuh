@@ -83,8 +83,8 @@ __global__ void gather_bitpacked_indices_kernel(T const* __restrict__ input,
 {
   for (SizeType row_idx = blockIdx.x * blockDim.x + threadIdx.x; row_idx < num_rows;
        row_idx += blockDim.x * gridDim.x) {
-    SizeType const index = static_cast<SizeType>(
-      for_bitpack_unpack_get_i32(bitpacked_indices, min_val, bit_width, row_idx));
+    SizeType const index =
+      static_cast<SizeType>(decode_for_bitpack_i32(bitpacked_indices, min_val, bit_width, row_idx));
     output[row_idx] = input[index];
   }
 }

@@ -75,6 +75,7 @@ struct GlobalGroupbyBitcode {
   Expression const* predicate,
   std::vector<std::shared_ptr<Expression const>> const& keys,
   std::vector<AggregationNode::Aggregate> const& aggregates,
+  SizeType num_input_columns,
   std::vector<SizeType> const& mapping_preload_columns,
   std::vector<SizeType> const& aggregate_preload_columns,
   std::vector<SizeType> const& bitpacked_columns);
@@ -85,6 +86,7 @@ struct GlobalGroupbyBitcode {
 [[nodiscard]] GlobalGroupbyBitcode emit_global_groupby(
   std::vector<std::shared_ptr<Expression const>> const& keys,
   std::vector<AggregationNode::Aggregate> const& aggregates,
+  SizeType num_input_columns,
   std::vector<SizeType> const& preload_columns,
   std::vector<SizeType> const& bitpacked_columns);
 

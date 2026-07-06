@@ -76,6 +76,17 @@ void expect_supported_groupby_sum_partial(PartialAccumulator const& partial)
                      NotImplementedError);
 }
 
+// Returns a copy of `access_info` with the preload routing cleared, for fragments that read rows
+// from global memory only (stored representatives and extract inputs are never staged).
+std::vector<ColumnAccessInfo> strip_preload(std::vector<ColumnAccessInfo> access_info)
+{
+  for (ColumnAccessInfo& info : access_info) {
+    info.data_preloaded     = false;
+    info.pos_list_preloaded = false;
+  }
+  return access_info;
+}
+
 // Emits `void aggregate_init(ptr state)` that zeroes every i64 partial slot.
 void emit_groupby_aggregate_init(llvm::Module& module, AggregateLayout const& layout)
 {
@@ -103,8 +114,7 @@ void emit_groupby_aggregate_init(llvm::Module& module, AggregateLayout const& la
 // i32 local_idx, i32 global_idx)` that folds one raw input row into the partial aggregate state.
 void emit_groupby_aggregate_update_local(llvm::Module& module,
                                          AggregateLayout const& layout,
-                                         std::vector<SizeType> const& preload_columns,
-                                         std::vector<SizeType> const& bitpacked_columns)
+                                         std::vector<ColumnAccessInfo> const& access_info)
 {
   auto& context = module.getContext();
   auto* void_ty = llvm::Type::getVoidTy(context);
@@ -142,8 +152,7 @@ void emit_groupby_aggregate_update_local(llvm::Module& module,
         continue;
       case PartialAccumulator::Kind::sum: {
         expect_supported_groupby_sum_partial(partial);
-        DualIndexAccess access{
-          cols, shared_base, local_idx, global_idx, preload_columns, bitpacked_columns};
+        DualIndexAccess access{cols, shared_base, local_idx, global_idx, access_info};
         ExpressionCompiler compiler{builder, access};
         auto* value = compiler.compile(*partial.input);
         llvm::Value* value_i64 =
@@ -167,8 +176,7 @@ void emit_groupby_aggregate_update_local(llvm::Module& module,
 void emit_groupby_aggregate_update_global(llvm::Module& module,
                                           AggregateLayout const& layout,
                                           SizeType num_key_columns,
-                                          std::vector<SizeType> const& preload_columns,
-                                          std::vector<SizeType> const& bitpacked_columns)
+                                          std::vector<ColumnAccessInfo> const& access_info)
 {
   auto& context = module.getContext();
   auto* void_ty = llvm::Type::getVoidTy(context);
@@ -195,8 +203,7 @@ void emit_groupby_aggregate_update_global(llvm::Module& module,
   auto* entry = llvm::BasicBlock::Create(context, "entry", func);
   llvm::IRBuilder<> builder{entry};
 
-  DualIndexAccess access{
-    cols, shared_base, local_idx, global_idx, preload_columns, bitpacked_columns};
+  DualIndexAccess access{cols, shared_base, local_idx, global_idx, access_info};
   for (SizeType slot = 0; slot < static_cast<SizeType>(layout.partials.size()); ++slot) {
     PartialAccumulator const& partial = layout.partials[slot];
     switch (partial.kind) {
@@ -283,8 +290,7 @@ std::vector<KeyColumn> key_columns_from_expressions(
 // its own ColumnLayout at rhs_global_idx.
 void emit_groupby_row_equal(llvm::Module& module,
                             std::vector<KeyColumn> const& keys,
-                            std::vector<SizeType> const& preload_columns,
-                            std::vector<SizeType> const& bitpacked_columns)
+                            std::vector<ColumnAccessInfo> const& access_info)
 {
   auto& context = module.getContext();
   auto* i1_ty   = llvm::Type::getInt1Ty(context);
@@ -312,17 +318,15 @@ void emit_groupby_row_equal(llvm::Module& module,
   auto* entry = llvm::BasicBlock::Create(context, "entry", func);
   llvm::IRBuilder<> builder{entry};
 
-  // The lhs sees the real preload set; the rhs is always global (empty preload), so its shared_base
-  // and local_idx are unused -- pass a null base and reuse the global index for the unused slot.
+  // The rhs reads the stored representative from global memory only, so its shared_base and
+  // local_idx are unused -- pass a null base and reuse the global index for the unused slot.
   // TODO: Consider making a new SingleIndexAccess that supports ColumnLayout and decompression.
-  DualIndexAccess lhs_access{
-    lhs_cols, shared_base, lhs_local_idx, lhs_global_idx, preload_columns, bitpacked_columns};
+  DualIndexAccess lhs_access{lhs_cols, shared_base, lhs_local_idx, lhs_global_idx, access_info};
   DualIndexAccess rhs_access{rhs_cols,
                              llvm::ConstantPointerNull::get(ptr_ty),
                              rhs_global_idx,
                              rhs_global_idx,
-                             /*preload_columns=*/{},
-                             bitpacked_columns};
+                             strip_preload(access_info)};
 
   llvm::Function* equal_helper = nullptr;
   llvm::Value* result          = llvm::ConstantInt::getTrue(context);
@@ -350,8 +354,7 @@ void emit_groupby_row_equal(llvm::Module& module,
 // incoming row.
 void emit_groupby_row_hash(llvm::Module& module,
                            std::vector<KeyColumn> const& keys,
-                           std::vector<SizeType> const& preload_columns,
-                           std::vector<SizeType> const& bitpacked_columns)
+                           std::vector<ColumnAccessInfo> const& access_info)
 {
   auto& context = module.getContext();
   auto* i32_ty  = llvm::Type::getInt32Ty(context);
@@ -374,8 +377,7 @@ void emit_groupby_row_hash(llvm::Module& module,
   auto* entry = llvm::BasicBlock::Create(context, "entry", func);
   llvm::IRBuilder<> builder{entry};
 
-  DualIndexAccess access{
-    cols, shared_base, local_idx, global_idx, preload_columns, bitpacked_columns};
+  DualIndexAccess access{cols, shared_base, local_idx, global_idx, access_info};
   llvm::Function* hash_helper = nullptr;
   llvm::Value* hash           = llvm::ConstantInt::get(i32_ty, 0);
   for (KeyColumn const& key : keys) {
@@ -425,7 +427,7 @@ void emit_extract_key_columns(llvm::IRBuilder<>& builder,
                               llvm::Value* output_row,
                               llvm::Value* chunk_idx,
                               bool global_phase,
-                              std::vector<SizeType> const& bitpacked_columns,
+                              std::vector<ColumnAccessInfo> const& access_info,
                               llvm::Type* i64_ty,
                               llvm::Type* ptr_ty)
 {
@@ -433,12 +435,8 @@ void emit_extract_key_columns(llvm::IRBuilder<>& builder,
   // local_idx are unused on the global branch; pass a null base and reuse the global index.
   auto* null_shared_base =
     llvm::ConstantPointerNull::get(llvm::PointerType::get(context, /*AddrSpace=*/0));
-  DualIndexAccess input_access{input_cols,
-                               null_shared_base,
-                               input_global_idx,
-                               input_global_idx,
-                               /*preload_columns=*/{},
-                               bitpacked_columns};
+  DualIndexAccess input_access{
+    input_cols, null_shared_base, input_global_idx, input_global_idx, strip_preload(access_info)};
   for (SizeType out_col = 0; out_col < static_cast<SizeType>(keys.size()); ++out_col) {
     KeyColumn const& key = keys[out_col];
     if (key.type.type_id() == DataType::STRING && global_phase) {
@@ -490,7 +488,7 @@ llvm::Function* create_aggregate_extract(llvm::Module& module, llvm::IRBuilder<>
 void emit_groupby_local_extract(llvm::Module& module,
                                 std::vector<KeyColumn> const& keys,
                                 AggregateLayout const& layout,
-                                std::vector<SizeType> const& bitpacked_columns)
+                                std::vector<ColumnAccessInfo> const& access_info)
 {
   auto& context = module.getContext();
   auto* i64_ty  = llvm::Type::getInt64Ty(context);
@@ -515,7 +513,7 @@ void emit_groupby_local_extract(llvm::Module& module,
                            output_row,
                            chunk_idx,
                            /*global_phase=*/false,
-                           bitpacked_columns,
+                           access_info,
                            i64_ty,
                            ptr_ty);
 
@@ -535,7 +533,7 @@ void emit_groupby_local_extract(llvm::Module& module,
 void emit_groupby_global_extract(llvm::Module& module,
                                  std::vector<KeyColumn> const& keys,
                                  AggregateLayout const& layout,
-                                 std::vector<SizeType> const& bitpacked_columns)
+                                 std::vector<ColumnAccessInfo> const& access_info)
 {
   auto& context = module.getContext();
   auto* i64_ty  = llvm::Type::getInt64Ty(context);
@@ -560,7 +558,7 @@ void emit_groupby_global_extract(llvm::Module& module,
                            output_row,
                            chunk_idx,
                            /*global_phase=*/true,
-                           bitpacked_columns,
+                           access_info,
                            i64_ty,
                            ptr_ty);
 
@@ -632,20 +630,18 @@ void fill_key_metadata(std::vector<KeyColumn> const& key_columns,
 std::unique_ptr<llvm::Module> emit_local_groupby_module(
   std::vector<std::shared_ptr<Expression const>> const& keys,
   std::vector<AggregationNode::Aggregate> const& aggregates,
-  std::vector<SizeType> const& mapping_preload_columns,
-  std::vector<SizeType> const& aggregate_preload_columns,
-  std::vector<SizeType> const& bitpacked_columns,
+  std::vector<ColumnAccessInfo> const& mapping_access_info,
+  std::vector<ColumnAccessInfo> const& aggregate_access_info,
   llvm::LLVMContext& context)
 {
   std::vector<KeyColumn> const key_columns = key_columns_from_expressions(keys);
   AggregateLayout const layout             = build_aggregate_layout(aggregates);
   auto module                              = create_nvvm_module("groupby_local_module", context);
-  emit_groupby_row_hash(*module, key_columns, mapping_preload_columns, bitpacked_columns);
-  emit_groupby_row_equal(*module, key_columns, mapping_preload_columns, bitpacked_columns);
+  emit_groupby_row_hash(*module, key_columns, mapping_access_info);
+  emit_groupby_row_equal(*module, key_columns, mapping_access_info);
   emit_groupby_aggregate_init(*module, layout);
-  emit_groupby_aggregate_update_local(
-    *module, layout, aggregate_preload_columns, bitpacked_columns);
-  emit_groupby_local_extract(*module, key_columns, layout, bitpacked_columns);
+  emit_groupby_aggregate_update_local(*module, layout, aggregate_access_info);
+  emit_groupby_local_extract(*module, key_columns, layout, mapping_access_info);
   return module;
 }
 
@@ -654,17 +650,19 @@ std::unique_ptr<llvm::Module> emit_local_groupby_module(
 LocalGroupbyBitcode emit_local_groupby(Expression const* predicate,
                                        std::vector<std::shared_ptr<Expression const>> const& keys,
                                        std::vector<AggregationNode::Aggregate> const& aggregates,
+                                       SizeType num_input_columns,
                                        std::vector<SizeType> const& mapping_preload_columns,
                                        std::vector<SizeType> const& aggregate_preload_columns,
                                        std::vector<SizeType> const& bitpacked_columns)
 {
+  std::vector<ColumnAccessInfo> const mapping_access_info = make_column_access_info(
+    num_input_columns, mapping_preload_columns, bitpacked_columns, /*pos_list_columns=*/{});
+  std::vector<ColumnAccessInfo> const aggregate_access_info = make_column_access_info(
+    num_input_columns, aggregate_preload_columns, bitpacked_columns, /*pos_list_columns=*/{});
+
   llvm::LLVMContext context;
-  auto const module                        = emit_local_groupby_module(keys,
-                                                                       aggregates,
-                                                                       mapping_preload_columns,
-                                                                       aggregate_preload_columns,
-                                                                       bitpacked_columns,
-                                                                       context);
+  auto const module = emit_local_groupby_module(
+    keys, aggregates, mapping_access_info, aggregate_access_info, context);
   std::vector<KeyColumn> const key_columns = key_columns_from_expressions(keys);
   AggregateLayout const layout             = build_aggregate_layout(aggregates);
 
@@ -672,10 +670,8 @@ LocalGroupbyBitcode emit_local_groupby(Expression const* predicate,
   result.groupby_source = NvvmSource{serialize_to_bitcode(*module), "groupby_local.bc"};
   result.has_filter     = predicate != nullptr;
   if (result.has_filter) {
-    // The filter runs in the mapping phase, so it stages the mapping preload set.
     result.filter_source = NvvmSource{
-      emit_dual_index_filter_bitcode(*predicate, mapping_preload_columns, bitpacked_columns),
-      "filter_predicate.bc"};
+      emit_dual_index_filter_bitcode(*predicate, mapping_access_info), "filter_predicate.bc"};
   }
   result.state_size           = layout.state_size_bytes;
   result.partial_column_types = partial_column_types(layout);
@@ -687,8 +683,7 @@ namespace {
 std::unique_ptr<llvm::Module> emit_global_groupby_module(
   std::vector<std::shared_ptr<Expression const>> const& keys,
   std::vector<AggregationNode::Aggregate> const& aggregates,
-  std::vector<SizeType> const& preload_columns,
-  std::vector<SizeType> const& bitpacked_columns,
+  std::vector<ColumnAccessInfo> const& access_info,
   llvm::LLVMContext& context)
 {
   // Global input is the local output (keys ++ partials), so keys live at positions 0..num_keys-1.
@@ -696,12 +691,12 @@ std::unique_ptr<llvm::Module> emit_global_groupby_module(
     remap_keys_to_local_output(key_columns_from_expressions(keys));
   AggregateLayout const layout = build_aggregate_layout(aggregates);
   auto module                  = create_nvvm_module("groupby_global_module", context);
-  emit_groupby_row_hash(*module, key_columns, preload_columns, bitpacked_columns);
-  emit_groupby_row_equal(*module, key_columns, preload_columns, bitpacked_columns);
+  emit_groupby_row_hash(*module, key_columns, access_info);
+  emit_groupby_row_equal(*module, key_columns, access_info);
   emit_groupby_aggregate_init(*module, layout);
   emit_groupby_aggregate_update_global(
-    *module, layout, static_cast<SizeType>(key_columns.size()), preload_columns, bitpacked_columns);
-  emit_groupby_global_extract(*module, key_columns, layout, bitpacked_columns);
+    *module, layout, static_cast<SizeType>(key_columns.size()), access_info);
+  emit_groupby_global_extract(*module, key_columns, layout, access_info);
   return module;
 }
 
@@ -709,12 +704,14 @@ std::unique_ptr<llvm::Module> emit_global_groupby_module(
 
 GlobalGroupbyBitcode emit_global_groupby(std::vector<std::shared_ptr<Expression const>> const& keys,
                                          std::vector<AggregationNode::Aggregate> const& aggregates,
+                                         SizeType num_input_columns,
                                          std::vector<SizeType> const& preload_columns,
                                          std::vector<SizeType> const& bitpacked_columns)
 {
+  std::vector<ColumnAccessInfo> const access_info = make_column_access_info(
+    num_input_columns, preload_columns, bitpacked_columns, /*pos_list_columns=*/{});
   llvm::LLVMContext context;
-  auto const module =
-    emit_global_groupby_module(keys, aggregates, preload_columns, bitpacked_columns, context);
+  auto const module = emit_global_groupby_module(keys, aggregates, access_info, context);
   // The operator consumes the local output, so the key mapping is the local-output positions
   // 0..num_keys-1, not the original scan columns.
   std::vector<KeyColumn> const key_columns =

@@ -21,6 +21,7 @@
 #include <cuda_runtime.h>
 
 #include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <unordered_map>
 #include <utility>
@@ -29,6 +30,8 @@
 namespace dbcompiler {
 
 namespace {
+
+constexpr std::uintptr_t tma_bulk_alignment = 16;
 
 std::shared_ptr<PositionList> copy_pos_list(
   std::shared_ptr<PositionList> const& pos_list,
@@ -113,18 +116,13 @@ ColumnLayoutResult Table::column_layout(std::vector<SizeType> const& preload_col
   ColumnLayoutResult result;
   ColumnLayout& cols = result.cols;
 
-  // staged[col] is true when that column should be preloaded into the shared-memory tile; false
-  // means the kernel reads it directly from global memory.
-  std::vector<bool> staged(static_cast<std::size_t>(num_cols), false);
+  // staged[slot] marks a buffer to preload into the shared-memory tile.
+  std::vector<bool> staged(static_cast<std::size_t>(4 * num_cols), false);
   for (SizeType const col : preload_columns) {
     DBCOMPILER_EXPECTS(col < num_cols, "Table::column_layout: preload column index out of range");
     Column const* table_column = column(col);
     DBCOMPILER_EXPECTS(table_column->type().type_id() != DataType::STRING,
                        "Table::column_layout: preloading variable-length columns is not supported",
-                       NotImplementedError);
-    DBCOMPILER_EXPECTS(table_column->pos_list() == nullptr,
-                       "Table::column_layout: preloading position-list-backed columns is not "
-                       "supported",
                        NotImplementedError);
     DBCOMPILER_EXPECTS(!table_column->has_validity_mask(),
                        "Table::column_layout: preloading columns with a validity mask is not "
@@ -135,7 +133,21 @@ ColumnLayoutResult Table::column_layout(std::vector<SizeType> const& preload_col
       elem_size > 0 && elem_size <= 8,
       "Table::column_layout: preloaded columns must be fixed-width and at most 8 bytes",
       NotImplementedError);
-    staged[col] = true;
+    std::shared_ptr<PositionList> const& pos_list = table_column->pos_list();
+    if (pos_list != nullptr) {
+      // Compressed dictionary is not supported.
+      DBCOMPILER_EXPECTS(table_column->data_compression() == Compression::NONE,
+                         "Table::column_layout: preloading a position-list-backed column with a "
+                         "compressed data buffer is not supported",
+                         NotImplementedError);
+      staged[4 * col + 2] = true;
+    } else {
+      staged[4 * col + 0] = true;
+    }
+    void const* staged_buffer = pos_list != nullptr ? pos_list->raw_data() : table_column->data();
+    DBCOMPILER_EXPECTS(
+      reinterpret_cast<std::uintptr_t>(staged_buffer) % tma_bulk_alignment == 0,
+      "Table::column_layout: preloaded buffer must be 16-byte aligned for cp.async.bulk");
   }
 
   // Fill the descriptor per column: codec metadata + buffer bases (header stripped). Non-staged
@@ -162,21 +174,39 @@ ColumnLayoutResult Table::column_layout(std::vector<SizeType> const& preload_col
     }
     // Validity mask
     cols.buffer_ptr[4 * col + 3] = table_column->validity();
-    // Initialize the shared offset for the column. If the column is preloaded, it will be set to
-    // the preloaded offset below.
-    cols.shared_offset[4 * col] = column_layout_not_preloaded;
+    // Initialize the shared offsets for the column's buffers. Staged buffers are set to their
+    // preloaded offsets below.
+    for (SizeType slot_idx = 0; slot_idx < 4; ++slot_idx) {
+      cols.shared_offset[4 * col + slot_idx] = column_layout_not_preloaded;
+    }
   }
 
-  // Reserve a 16B-aligned shared tile slice for each staged column: one tile's packed bytes padded
+  // Reserve a 16B-aligned shared tile slice for each staged buffer: one tile's packed bytes padded
   // to cp.async.bulk's 16B granularity, plus 16B so word-sized loads stay inside the slice.
   unsigned int running_offset = 0;
-  for (SizeType col = 0; col < num_cols; ++col) {
-    if (!staged[col]) { continue; }
-    std::size_t const packed_bits =
-      static_cast<std::size_t>(tile_rows) * cols.comp_metadata[4 * col].bit_width;
+  // Operators like join and filter produce multiple columns aliasing one position list. We want
+  // to preload the position list only once instead of once per alias. The first slot preloads the
+  // slice and later slots carry its offset tagged with `column_layout_alias_flag`, which tells
+  // stage_tile to skip the copy.
+  struct StagedSlice {
+    unsigned int shared_offset;
+    unsigned int bit_width;
+  };
+  std::unordered_map<void const*, StagedSlice> slice_by_staged_buffer;
+  for (SizeType slot = 0; slot < 4 * num_cols; ++slot) {
+    if (!staged[slot]) { continue; }
+    unsigned int const bit_width    = cols.comp_metadata[slot].bit_width;
+    auto const [slice_it, inserted] = slice_by_staged_buffer.try_emplace(
+      cols.buffer_ptr[slot], StagedSlice{running_offset, bit_width});
+    DBCOMPILER_EXPECTS(slice_it->second.bit_width == bit_width,
+                       "Table::column_layout: aliased staged buffers must agree on bit width");
+    cols.shared_offset[slot] = inserted
+                                 ? slice_it->second.shared_offset
+                                 : (slice_it->second.shared_offset | column_layout_alias_flag);
+    if (!inserted) { continue; }
+    std::size_t const packed_bits  = static_cast<std::size_t>(tile_rows) * bit_width;
     std::size_t const packed_bytes = divide_round_up(packed_bits, std::size_t{8});
     std::size_t const reservation  = ((packed_bytes + 15) & ~std::size_t{15}) + 16;
-    cols.shared_offset[4 * col]    = running_offset;
     running_offset += static_cast<unsigned int>(reservation);
     result.tile_buffer_bytes += reservation;
   }

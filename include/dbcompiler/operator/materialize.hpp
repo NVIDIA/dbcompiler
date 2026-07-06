@@ -13,6 +13,7 @@
 #pragma once
 
 #include <dbcompiler/operator/base.hpp>
+#include <dbcompiler/table/column.hpp>
 #include <dbcompiler/table/table.hpp>
 #include <dbcompiler/types.hpp>
 
@@ -25,14 +26,22 @@
 namespace dbcompiler {
 
 /**
+ * @brief Names one column of the input chunk to preload and which of its buffers to relocate.
+ */
+struct PreloadSpec {
+  SizeType column_idx;  ///< Index of the column to preload.
+  BufferMask buffers;   ///< Buffers to relocate; must select at least one buffer.
+};
+
+/**
  * @brief A streaming operator that stages and/or materializes selected columns of each chunk.
  *
  * `execute()` runs two passes over the chunk, in order:
  *
- *  1. Preload: each column in the preload set is relocated into the memory resource `mr`. Residency
- *     is tracked per buffer, so only the buffers that live outside `mr` are copied and a column
- *     already resident there passes through untouched. For example, this can be used to stage a
- *     host-resident input column onto the device.
+ *  1. Preload: for each entry in the preload set, the selected buffers of the named column are
+ *     relocated into the memory resource `mr`. Residency is tracked per buffer, so only buffers
+ *     that live outside `mr` are copied and a buffer already resident there passes through
+ *     untouched.
  *  2. Resolve: each column in the resolve set has its position list resolved in place
  *     (`Column::materialize`), gathering its data (and validity) into `mr` so downstream operators
  *     index it densely instead of resolving a position list on every access. (A still-RLE column
@@ -51,12 +60,12 @@ class MaterializeOperator : public Operator {
   /**
    * @brief Constructs a materialize operator with separate preload and resolve column sets.
    *
-   * @param[in] preload_columns Indices of the columns to relocate into the execution memory
-   *                            resource before the resolve pass, in any order.
+   * @param[in] preload_columns Columns to relocate into the execution memory resource before the
+   *                            resolve pass.
    * @param[in] resolve_columns Indices of the columns whose position lists to resolve, in any
    * order.
    */
-  explicit MaterializeOperator(std::vector<SizeType> preload_columns,
+  explicit MaterializeOperator(std::vector<PreloadSpec> preload_columns,
                                std::vector<SizeType> resolve_columns);
 
   /**
@@ -75,7 +84,7 @@ class MaterializeOperator : public Operator {
                         rmm::device_async_resource_ref mr) override;
 
  private:
-  std::vector<SizeType> preload_columns_;
+  std::vector<PreloadSpec> preload_columns_;
   std::vector<SizeType> resolve_columns_;
 };
 

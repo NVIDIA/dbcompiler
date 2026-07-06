@@ -11,3 +11,4 @@
 - After changing C/C++/CUDA source files, use clang-format with the style specified in the `.clang-format` file in the project root.
 - Check if we can use helper functions in `include/dbcompiler/utilities` to simplify the implementation.
 - If a feature is left unimplemented on purpose, fail loudly by throwing `NotImplementedError`.
+- We should build in parallel, but run tests one after another.

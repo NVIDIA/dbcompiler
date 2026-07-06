@@ -12,6 +12,7 @@
 
 #pragma once
 
+#include <dbcompiler/llvm/column_access.hpp>
 #include <dbcompiler/types.hpp>
 
 #include <vector>
@@ -41,14 +42,11 @@ class Expression;
  * Dual-index ABI: `(cols, shared_base, local_idx, global_idx) -> i1`.
  *
  * @param[in] root Root expression of the predicate AST.
- * @param[in] preload_columns Indices of input columns staged into shared memory.
- * @param[in] bitpacked_columns Indices of input columns whose data slot is FOR-bitpack encoded.
+ * @param[in] access_info Per-column routing descriptors.
  *
  * @return LLVM bitcode bytes.
  */
 [[nodiscard]] std::vector<char> emit_dual_index_filter_bitcode(
-  Expression const& root,
-  std::vector<SizeType> const& preload_columns,
-  std::vector<SizeType> const& bitpacked_columns);
+  Expression const& root, std::vector<ColumnAccessInfo> const& access_info);
 
 }  // namespace dbcompiler

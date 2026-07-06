@@ -52,16 +52,21 @@ struct ReduceBitcode {
  * @param[in] predicate Optional root of the filter predicate AST. When non-null, must have BOOL
  * type.
  * @param[in] aggregates List of aggregates to lower.
- * @param[in] preload_columns Indices of input columns staged into shared memory. Must match the set
- * passed to ReduceOperator.
- * @param[in] bitpacked_columns Indices of input columns whose data slot is FOR-bitpack encoded.
- * Must match the columns the ReduceOperator fills as FOR-bitpacked.
+ * @param[in] num_input_columns Number of columns in the input table.
+ * @param[in] preload_columns Indices of input columns staged into shared memory. Must match the
+ * set passed to ReduceOperator.
+ * @param[in] bitpacked_columns Indices of FOR-bitpack encoded input columns. Must match the
+ * columns the ReduceOperator fills as FOR-bitpacked.
+ * @param[in] pos_list_columns Indices of input columns read through a position list. Must match
+ * the input table's position-list-backed columns.
  *
  * @return Bitcode buffers, state size, and output column types.
  */
 [[nodiscard]] ReduceBitcode emit_reduce(Expression const* predicate,
                                         std::vector<AggregationNode::Aggregate> const& aggregates,
+                                        SizeType num_input_columns,
                                         std::vector<SizeType> const& preload_columns   = {},
-                                        std::vector<SizeType> const& bitpacked_columns = {});
+                                        std::vector<SizeType> const& bitpacked_columns = {},
+                                        std::vector<SizeType> const& pos_list_columns  = {});
 
 }  // namespace dbcompiler

@@ -21,10 +21,30 @@
 #include <rmm/mr/per_device_resource.hpp>
 #include <rmm/resource_ref.hpp>
 
+#include <cstdint>
 #include <memory>
 #include <optional>
 
 namespace dbcompiler {
+
+/**
+ * @brief Selects which of a column's buffers an operation applies to.
+ *
+ * `dictionary_buffers` covers exactly the dictionary-sized buffers of a dictionary-encoded
+ * column (all buffers except the position list).
+ */
+enum BufferMask : std::uint8_t {
+  data_buffer        = 1u << 0,
+  varlen_buffer      = 1u << 1,
+  pos_list_buffer    = 1u << 2,
+  validity_buffer    = 1u << 3,
+  all_buffers        = data_buffer | varlen_buffer | pos_list_buffer | validity_buffer,
+  dictionary_buffers = all_buffers & ~pos_list_buffer,
+};
+
+/// Combines two buffer selections.
+constexpr BufferMask operator|(BufferMask lhs, BufferMask rhs)
+{ return static_cast<BufferMask>(static_cast<std::uint8_t>(lhs) | static_cast<std::uint8_t>(rhs)); }
 
 /**
  * @brief Holds the constituent buffers of a Column.
@@ -269,19 +289,22 @@ class Column {
   void materialize(rmm::cuda_stream_view stream, rmm::device_async_resource_ref mr);
 
   /**
-   * @brief Copies this column's buffers into `mr` in place, skipping buffers already there.
+   * @brief Copies the selected buffers of this column into `mr` in place, skipping buffers already
+   *        there.
    *
-   * Each buffer (data, validity, varlen) and the position list, when present, is copied only if it
-   * resides outside `mr`; already-resident buffers are left untouched, so relocation is idempotent
-   * and a partially resident column copies only what is missing. Copied buffers are owning; logical
-   * values, row count, and compression are unchanged. Unlike `materialize`, which resolves the
-   * position list, this only moves storage (for example, staging a host-resident input column onto
-   * the device).
+   * Each selected buffer is copied only if it resides outside `mr`; already-resident buffers are
+   * left untouched, so relocation is idempotent and a partially resident column copies only what
+   * is missing. Copied buffers are owning; logical values, row count, and compression are
+   * unchanged. Unlike `materialize`, which resolves the position list, this only moves storage
+   * (for example, staging a host-resident input column onto the device).
    *
-   * @param[in] stream CUDA stream used for the async copies.
-   * @param[in] mr     Device memory resource the buffers are copied into.
+   * @param[in] stream  CUDA stream used for the async copies.
+   * @param[in] mr      Device memory resource the buffers are copied into.
+   * @param[in] buffers Buffers to relocate.
    */
-  void relocate(rmm::cuda_stream_view stream, rmm::device_async_resource_ref mr);
+  void relocate(rmm::cuda_stream_view stream,
+                rmm::device_async_resource_ref mr,
+                BufferMask buffers);
 
   /**
    * @brief Transfers the column's buffers out as `ColumnContents`.

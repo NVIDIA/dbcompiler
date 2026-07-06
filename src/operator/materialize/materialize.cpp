@@ -19,10 +19,14 @@
 
 namespace dbcompiler {
 
-MaterializeOperator::MaterializeOperator(std::vector<SizeType> preload_columns,
+MaterializeOperator::MaterializeOperator(std::vector<PreloadSpec> preload_columns,
                                          std::vector<SizeType> resolve_columns)
   : preload_columns_{std::move(preload_columns)}, resolve_columns_{std::move(resolve_columns)}
 {
+  for (PreloadSpec const& spec : preload_columns_) {
+    DBCOMPILER_EXPECTS(spec.buffers != 0,
+                       "MaterializeOperator: preload spec must select at least one buffer");
+  }
 }
 
 OperatorState MaterializeOperator::execute(std::unique_ptr<Table> input,
@@ -34,11 +38,11 @@ OperatorState MaterializeOperator::execute(std::unique_ptr<Table> input,
 
   SizeType const num_columns = input->num_columns();
 
-  // Preload first: stage each requested column into `mr`.
-  for (SizeType const column_idx : preload_columns_) {
-    DBCOMPILER_EXPECTS(column_idx < num_columns,
+  // Preload first: stage the selected buffers of each requested column into `mr`.
+  for (PreloadSpec const& spec : preload_columns_) {
+    DBCOMPILER_EXPECTS(spec.column_idx < num_columns,
                        "MaterializeOperator: preload column index out of range for input chunk");
-    input->column(column_idx)->relocate(stream, mr);
+    input->column(spec.column_idx)->relocate(stream, mr, spec.buffers);
   }
 
   // Then resolve position lists, gathering into `mr`.

@@ -75,15 +75,15 @@ extern "C" __device__ bool filter_predicate(ColumnLayout const* cols,
                                             void const* shared_base,
                                             unsigned int local_idx,
                                             unsigned int global_idx) {
-  int const ship_date = for_bitpack_staged_data<int>(cols, shared_base, 3u, local_idx);
+  int const ship_date = decode_for_bitpack_staged_data<int>(cols, shared_base, 3u, local_idx);
   if (ship_date < 8766 || ship_date > 9130) { return false; }
 
   long long const discount =
-      for_bitpack_staged_data<long long>(cols, shared_base, 2u, local_idx);
+      decode_for_bitpack_staged_data<long long>(cols, shared_base, 2u, local_idx);
   if (discount < 5 || discount > 7) { return false; }
 
   long long const quantity =
-      for_bitpack_staged_data<long long>(cols, shared_base, 0u, local_idx);
+      decode_for_bitpack_staged_data<long long>(cols, shared_base, 0u, local_idx);
   return quantity < 2400;
 }
 )";
@@ -109,8 +109,8 @@ extern "C" __device__ void aggregate_update(ColumnLayout const* cols,
                                             unsigned int global_idx,
                                             void* aggregate) {
   long long const discount =
-      for_bitpack_staged_data<long long>(cols, shared_base, 2u, local_idx);
-  long long const extendedprice = for_bitpack_global_data<long long>(cols, 1u, global_idx);
+      decode_for_bitpack_staged_data<long long>(cols, shared_base, 2u, local_idx);
+  long long const extendedprice = decode_for_bitpack_global_data<long long>(cols, 1u, global_idx);
 
   // The preload kernel hands each thread its own (uncontended) accumulator slot, so the per-row
   // update is a plain add; cross-thread/-block combination happens in aggregate_merge.

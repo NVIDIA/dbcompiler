@@ -74,8 +74,8 @@ extern "C" __global__ void reduce_extract_kernel(void const* global_state, void*
 /// utilization. The kernel itself is codec-independent. It stages `bit_width` bits per value and
 /// never decodes; the JIT fragments do the codec-specific decode.
 ///
-/// A column is preloaded iff `cols.shared_offset[4 * col] != column_layout_not_preloaded`; the host
-/// sizes the matching tile-buffer reservation from `bit_width` and `tile_rows` (the two must
+/// A buffer is preloaded iff its slot's `cols.shared_offset != column_layout_not_preloaded`; the
+/// host sizes the matching tile-buffer reservation from `bit_width` and `tile_rows` (the two must
 /// agree). `tile_rows` is the shared tile size (positive multiple of 128).
 extern "C" __global__ void reduce_accumulate_kernel(__grid_constant__ const ColumnLayout cols,
                                                     SizeType num_cols,

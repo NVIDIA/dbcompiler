@@ -124,6 +124,36 @@ inline std::unique_ptr<Column> make_for_bitpack_decimal64_column(
   rmm::device_async_resource_ref mr)
 { return make_for_bitpack_column(host_data, DataType{DataType::DECIMAL64, scale}, stream, mr); }
 
+/// Builds an owning dictionary-encoded INT32 Column: `dict_values` becomes the dense
+/// (uncompressed) data buffer and `codes` the per-row position list into it -- FOR-bitpack encoded
+/// when `bitpack_codes` is true (the DICT_FOR_BITPACK layout), dense otherwise (DICT).
+inline std::unique_ptr<Column> make_dict_int32_column(std::vector<int32_t> const& dict_values,
+                                                      std::vector<SizeType> const& codes,
+                                                      bool bitpack_codes,
+                                                      rmm::cuda_stream_view stream,
+                                                      rmm::device_async_resource_ref mr)
+{
+  std::unique_ptr<rmm::device_buffer> dict_buffer = copy_host_to_device(dict_values, stream);
+  std::unique_ptr<rmm::device_uvector<SizeType>> codes_device = copy_to_device(codes, stream, mr);
+  SizeType const num_rows                                     = static_cast<SizeType>(codes.size());
+  std::shared_ptr<PositionList> pos_list;
+  if (bitpack_codes) {
+    // Codes are non-negative, so reinterpreting SizeType as int32 is lossless for the codec.
+    Buffer encoded = encode_for_bitpack<int32_t>(
+      reinterpret_cast<int32_t const*>(codes_device->data()), num_rows, stream, mr);
+    pos_list = PositionList::from_compressed_buffer(std::move(encoded), num_rows);
+  } else {
+    pos_list = PositionList::from_device_uvector(std::move(*codes_device));
+  }
+  stream.synchronize();
+  return std::make_unique<Column>(DataType{DataType::INT32},
+                                  num_rows,
+                                  std::move(dict_buffer),
+                                  /*validity=*/Buffer{},
+                                  /*varlen=*/Buffer{},
+                                  std::move(pos_list));
+}
+
 /// Host-side decode of a whole-column FOR-bitpack payload, mirroring the device unpack helpers in
 /// compression/for_bitpack_device.cuh. The blob is payload only; the codec header is passed in.
 /// Supports the 32- and 64-bit integer codecs.

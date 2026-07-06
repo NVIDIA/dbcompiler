@@ -23,7 +23,6 @@
 #include <llvm/IR/Function.h>
 #include <llvm/IR/Type.h>
 
-#include <algorithm>
 #include <cstdint>
 #include <utility>
 
@@ -52,11 +51,10 @@ llvm::StructType* column_layout_struct_type(llvm::LLVMContext& context)
                                 llvm::ArrayType::get(meta_ty, len)});
 }
 
-/// Loads the FOR metadata at `cols->comp_metadata[4 * column_idx]`, returning
-/// {min_val (i64), bit_width (i32)}.
+/// Loads the FOR metadata {min_val (i64), bit_width (i32)}.
 std::pair<llvm::Value*, llvm::Value*> load_comp_metadata(llvm::IRBuilder<>& builder,
                                                          llvm::Value* cols,
-                                                         SizeType column_idx)
+                                                         unsigned slot_idx)
 {
   auto& context   = builder.getContext();
   auto* i32_ty    = llvm::Type::getInt32Ty(context);
@@ -65,14 +63,14 @@ std::pair<llvm::Value*, llvm::Value*> load_comp_metadata(llvm::IRBuilder<>& buil
   auto* zero      = llvm::ConstantInt::get(i32_ty, 0);
   auto* one       = llvm::ConstantInt::get(i32_ty, 1);
   auto* two       = llvm::ConstantInt::get(i32_ty, 2);
-  auto* slot      = llvm::ConstantInt::get(i32_ty, 4u * static_cast<unsigned>(column_idx));
+  auto* slot      = llvm::ConstantInt::get(i32_ty, slot_idx);
 
   // comp_metadata is struct field 2
-  // min_val = comp_metadata[4 * col].min_val (0)
+  // min_val = comp_metadata[slot_idx].min_val (0)
   auto* min_ptr =
     builder.CreateInBoundsGEP(layout_ty, cols, {zero, two, slot, zero}, "comp_min_ptr");
   auto* min_val = builder.CreateLoad(i64_ty, min_ptr, "comp_min_val");
-  // bit_width = comp_metadata[4 * col].bit_width (1)
+  // bit_width = comp_metadata[slot_idx].bit_width (1)
   auto* bit_width_ptr =
     builder.CreateInBoundsGEP(layout_ty, cols, {zero, two, slot, one}, "comp_bit_width_ptr");
   auto* bit_width = builder.CreateLoad(i32_ty, bit_width_ptr, "comp_bit_width");
@@ -80,7 +78,7 @@ std::pair<llvm::Value*, llvm::Value*> load_comp_metadata(llvm::IRBuilder<>& buil
 }
 
 /// Emits IR decoding a FOR-bitpacked value of `elem_ty` (i32 or i64) at `idx` from `packed_base`
-/// using runtime `(min_val, bit_width)`. Mirrors for_bitpack_unpack_get_{i32,i64} in
+/// using runtime `(min_val, bit_width)`. Mirrors decode_for_bitpack_{i32,i64} in
 /// `compression/for_bitpack_device.cuh`. A `bit_width == 0` constant column returns `min_val`
 /// without reading the (empty) packed region.
 llvm::Value* emit_for_bitpack_decode(llvm::IRBuilder<>& builder,
@@ -265,31 +263,122 @@ llvm::Value* SingleIndexAccess::emit_column_validity(
   return is_valid_phi;
 }
 
+std::vector<ColumnAccessInfo> make_column_access_info(
+  SizeType num_columns,
+  std::vector<SizeType> const& preload_columns,
+  std::vector<SizeType> const& bitpacked_columns,
+  std::vector<SizeType> const& pos_list_columns)
+{
+  auto const expect_in_range = [num_columns](SizeType column_idx) {
+    DBCOMPILER_EXPECTS(column_idx < num_columns,
+                       "make_column_access_info: column index exceeds num_columns");
+  };
+
+  std::vector<ColumnAccessInfo> access_info(num_columns);
+  for (SizeType const column_idx : pos_list_columns) {
+    expect_in_range(column_idx);
+    access_info[column_idx].has_pos_list = true;
+  }
+  for (SizeType const column_idx : preload_columns) {
+    expect_in_range(column_idx);
+    ColumnAccessInfo& info = access_info[column_idx];
+    if (info.has_pos_list) {
+      info.pos_list_preloaded = true;
+    } else {
+      info.data_preloaded = true;
+    }
+  }
+  for (SizeType const column_idx : bitpacked_columns) {
+    expect_in_range(column_idx);
+    ColumnAccessInfo& info = access_info[column_idx];
+    if (info.has_pos_list) {
+      info.pos_list_bitpacked = true;
+    } else {
+      info.data_bitpacked = true;
+    }
+  }
+  return access_info;
+}
+
 DualIndexAccess::DualIndexAccess(llvm::Value* cols,
                                  llvm::Value* shared_base,
                                  llvm::Value* local_idx,
                                  llvm::Value* global_idx,
-                                 std::vector<SizeType> preload_columns,
-                                 std::vector<SizeType> bitpacked_columns)
+                                 std::vector<ColumnAccessInfo> access_info)
   : cols_{cols},
     shared_base_{shared_base},
     local_idx_{local_idx},
     global_idx_{global_idx},
-    preload_columns_{std::move(preload_columns)},
-    bitpacked_columns_{std::move(bitpacked_columns)}
+    access_info_{std::move(access_info)}
 {
+  // Slot indices must fit the ColumnLayout cap.
+  DBCOMPILER_EXPECTS(access_info_.size() <= column_layout_max_columns,
+                     "DualIndexAccess: descriptor count exceeds column_layout_max_columns");
+  for (ColumnAccessInfo const& descriptor : access_info_) {
+    DBCOMPILER_EXPECTS(
+      descriptor.has_pos_list || (!descriptor.pos_list_bitpacked && !descriptor.pos_list_preloaded),
+      "DualIndexAccess: position-list routing set on a column without a position list");
+    DBCOMPILER_EXPECTS(!(descriptor.has_pos_list && descriptor.data_bitpacked),
+                       "DualIndexAccess: gathering from a compressed data buffer is not supported",
+                       NotImplementedError);
+    DBCOMPILER_EXPECTS(!(descriptor.has_pos_list && descriptor.data_preloaded),
+                       "DualIndexAccess: staging the data buffer of a position-list-backed column "
+                       "is not supported",
+                       NotImplementedError);
+  }
 }
 
-bool DualIndexAccess::is_preloaded(SizeType column_idx) const
+ColumnAccessInfo const& DualIndexAccess::column_info(SizeType column_idx) const
 {
-  return std::find(preload_columns_.begin(), preload_columns_.end(), column_idx) !=
-         preload_columns_.end();
+  DBCOMPILER_EXPECTS(column_idx < access_info_.size(),
+                     "DualIndexAccess: column reference has no access-info descriptor");
+  return access_info_[column_idx];
 }
 
-bool DualIndexAccess::is_bitpacked(SizeType column_idx) const
+llvm::Value* DualIndexAccess::emit_slot_value(llvm::IRBuilder<>& builder,
+                                              unsigned slot_idx,
+                                              bool preloaded,
+                                              bool bitpacked,
+                                              llvm::Type* elem_ty) const
 {
-  return std::find(bitpacked_columns_.begin(), bitpacked_columns_.end(), column_idx) !=
-         bitpacked_columns_.end();
+  auto& context   = builder.getContext();
+  auto* ptr_ty    = llvm::PointerType::get(context, /*AddrSpace=*/0);
+  auto* i32_ty    = llvm::Type::getInt32Ty(context);
+  auto* i8_ty     = llvm::Type::getInt8Ty(context);
+  auto* layout_ty = column_layout_struct_type(context);
+  auto* zero      = llvm::ConstantInt::get(i32_ty, 0);
+  auto* slot      = llvm::ConstantInt::get(i32_ty, slot_idx);
+
+  llvm::Value* base_ptr = nullptr;
+  llvm::Value* row_idx  = nullptr;
+  if (preloaded) {
+    // base_ptr = shared_base + (cols->shared_offset[slot_idx] & ~column_layout_alias_flag).
+    // 0: struct object, 1: .shared_offset, slot: [slot_idx].
+    auto* one = llvm::ConstantInt::get(i32_ty, 1);
+    auto* off_ptr =
+      builder.CreateInBoundsGEP(layout_ty, cols_, {zero, one, slot}, "shared_off_ptr");
+    auto* off_raw = builder.CreateLoad(i32_ty, off_ptr, "shared_off_raw");
+    auto* off     = builder.CreateAnd(
+      off_raw, llvm::ConstantInt::get(i32_ty, ~column_layout_alias_flag), "shared_off");
+    base_ptr = builder.CreateInBoundsGEP(i8_ty, shared_base_, off, "preload_base");
+    row_idx  = local_idx_;
+  } else {
+    // base_ptr = cols->buffer_ptr[slot_idx].
+    // 0: struct object, 0: .buffer_ptr, slot: [slot_idx].
+    auto* slot_ptr =
+      builder.CreateInBoundsGEP(layout_ty, cols_, {zero, zero, slot}, "global_slot_ptr");
+    base_ptr = builder.CreateLoad(ptr_ty, slot_ptr, "global_data_ptr");
+    row_idx  = global_idx_;
+  }
+
+  if (bitpacked) {
+    auto const metadata = load_comp_metadata(builder, cols_, slot_idx);
+    return emit_for_bitpack_decode(
+      builder, base_ptr, row_idx, metadata.first, metadata.second, elem_ty);
+  } else {
+    auto* elem_ptr = builder.CreateInBoundsGEP(elem_ty, base_ptr, row_idx, "col_elem_ptr");
+    return builder.CreateLoad(elem_ty, elem_ptr, "col_value");
+  }
 }
 
 llvm::Value* DualIndexAccess::emit_column_data(llvm::IRBuilder<>& builder,
@@ -303,45 +392,35 @@ llvm::Value* DualIndexAccess::emit_column_data(llvm::IRBuilder<>& builder,
   llvm::Type* elem_ty = fixed_width_llvm_type(context, column_ref_expr.type());
   auto* ptr_ty        = llvm::PointerType::get(context, /*AddrSpace=*/0);
   auto* i32_ty        = llvm::Type::getInt32Ty(context);
-  auto* i8_ty         = llvm::Type::getInt8Ty(context);
+  auto* i64_ty        = llvm::Type::getInt64Ty(context);
   auto* layout_ty     = column_layout_struct_type(context);
 
-  SizeType const column_idx = column_ref_expr.column_idx();
-  auto* zero                = llvm::ConstantInt::get(i32_ty, 0);
-  auto* slot = llvm::ConstantInt::get(i32_ty, 4u * static_cast<unsigned>(column_idx));
+  SizeType const column_idx    = column_ref_expr.column_idx();
+  unsigned const data_slot_idx = 4u * static_cast<unsigned>(column_idx);
+  ColumnAccessInfo const& info = column_info(column_idx);
 
-  // Resolve the column's base pointer and row index from whether it is staged. A preloaded column
-  // reads from its shared tile slice at local_idx. Every other column reads from its global base at
-  // global_idx.
-  llvm::Value* base_ptr = nullptr;
-  llvm::Value* row_idx  = nullptr;
-  if (is_preloaded(column_idx)) {
-    // base_ptr = shared_base + cols->shared_offset[4 * col].
-    // 0: struct object, 1: .shared_offset, slot: [4*col].
-    auto* one = llvm::ConstantInt::get(i32_ty, 1);
-    auto* off_ptr =
-      builder.CreateInBoundsGEP(layout_ty, cols_, {zero, one, slot}, "shared_off_ptr");
-    auto* off = builder.CreateLoad(i32_ty, off_ptr, "shared_off");
-    base_ptr  = builder.CreateInBoundsGEP(i8_ty, shared_base_, off, "preload_base");
-    row_idx   = local_idx_;
+  if (!info.has_pos_list) {
+    // Plain column: the value lives in the data slot.
+    return emit_slot_value(
+      builder, data_slot_idx, info.data_preloaded, info.data_bitpacked, elem_ty);
   } else {
-    // base_ptr = cols->buffer_ptr[4 * col].
-    // 0: struct object, 0: .buffer_ptr, slot: [4 * col].
-    auto* slot_ptr =
-      builder.CreateInBoundsGEP(layout_ty, cols_, {zero, zero, slot}, "global_slot_ptr");
-    base_ptr = builder.CreateLoad(ptr_ty, slot_ptr, "global_data_ptr");
-    row_idx  = global_idx_;
-  }
-
-  if (is_bitpacked(column_idx)) {
-    // FOR-bitpacked encoding
-    auto const metadata = load_comp_metadata(builder, cols_, column_idx);
-    return emit_for_bitpack_decode(
-      builder, base_ptr, row_idx, metadata.first, metadata.second, elem_ty);
-  } else {
-    // Plain encoding
-    auto* elem_ptr = builder.CreateInBoundsGEP(elem_ty, base_ptr, row_idx, "col_elem_ptr");
-    return builder.CreateLoad(elem_ty, elem_ptr, "col_value");
+    // Position-list-backed column: read the i32 value index from the position-list slot, then
+    // gather the value from the uncompressed data buffer in global memory.
+    llvm::Value* value_index = emit_slot_value(
+      builder, data_slot_idx + 2u, info.pos_list_preloaded, info.pos_list_bitpacked, i32_ty);
+    // data_ptr = cols->buffer_ptr[data_slot_idx]
+    // 0: struct object, 0: .buffer_ptr, data_slot_idx: [data_slot_idx].
+    auto* zero      = llvm::ConstantInt::get(i32_ty, 0);
+    auto* data_slot = llvm::ConstantInt::get(i32_ty, data_slot_idx);
+    auto* data_slot_ptr =
+      builder.CreateInBoundsGEP(layout_ty, cols_, {zero, zero, data_slot}, "dict_data_slot_ptr");
+    auto* data_ptr = builder.CreateLoad(ptr_ty, data_slot_ptr, "dict_data_ptr");
+    // value = data_ptr[value_index]
+    // Value indices are unsigned, but CreateInBoundsGEP treats all indices as signed integers, so
+    // widen with zext before the GEP (which sign-extends its index).
+    auto* value_index64 = builder.CreateZExt(value_index, i64_ty, "dict_value_index64");
+    auto* value_ptr = builder.CreateInBoundsGEP(elem_ty, data_ptr, value_index64, "dict_value_ptr");
+    return builder.CreateLoad(elem_ty, value_ptr, "dict_value");
   }
 }
 

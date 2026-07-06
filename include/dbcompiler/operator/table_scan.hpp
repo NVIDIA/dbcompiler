@@ -42,7 +42,8 @@ class TableScanOperator : public Operator {
    * @param[in] table_name Name of the table to scan.
    * @param[in] projection Column indices to emit; must be non-empty and contain in-range
    *                       indices into the registered schema.
-   * @param[in] chunk_size Maximum rows per chunk; must be positive.
+   * @param[in] chunk_size Maximum rows per chunk. A multiple of 128 is recommended so that the
+   *                       emitted chunks can be consumed by an operator that uses TMA preloading.
    */
   TableScanOperator(Catalog const* catalog,
                     std::string table_name,

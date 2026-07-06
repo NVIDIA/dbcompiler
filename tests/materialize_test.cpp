@@ -12,6 +12,7 @@
 
 #include "test_utils.hpp"
 
+#include <dbcompiler/error.hpp>
 #include <dbcompiler/operator/base.hpp>
 #include <dbcompiler/operator/materialize.hpp>
 
@@ -88,7 +89,7 @@ TEST_F(MaterializeOperatorTest, RelocatePreservesValuesAndReportsTargetResource)
   std::unique_ptr<Column> column    = make_int32_column(values, stream());
   EXPECT_FALSE(column->data_memory_resource() == pool_ref());
 
-  column->relocate(stream(), pool_ref());
+  column->relocate(stream(), pool_ref(), all_buffers);
   stream().synchronize();
 
   EXPECT_TRUE(column->data_memory_resource() == pool_ref());
@@ -105,7 +106,7 @@ TEST_F(MaterializeOperatorTest, RelocateCarriesCompressedDataBufferThrough)
   ASSERT_EQ(column->data_compression(), Compression::FOR_BITPACK);
   std::size_t const blob_size = column->data_size();
 
-  column->relocate(stream(), pool_ref());
+  column->relocate(stream(), pool_ref(), all_buffers);
   stream().synchronize();
 
   EXPECT_TRUE(column->data_memory_resource() == pool_ref());
@@ -119,19 +120,40 @@ TEST_F(MaterializeOperatorTest, RelocateCarriesCompressedDataBufferThrough)
 TEST_F(MaterializeOperatorTest, RelocateCopiesOnlyOffResourceBuffers)
 {
   std::unique_ptr<Column> column = make_int32_column({1, 2, 3, 4}, stream());
-  column->relocate(stream(), pool_ref());
+  column->relocate(stream(), pool_ref(), all_buffers);
   stream().synchronize();
   void const* const data_before = column->data();
 
   column->reindex(dbcompiler::test::make_pos_list({3u, 2u, 1u, 0u}, stream(), mr()));
   EXPECT_FALSE(column->pos_list()->memory_resource() == pool_ref());
 
-  column->relocate(stream(), pool_ref());
+  column->relocate(stream(), pool_ref(), all_buffers);
   stream().synchronize();
 
   EXPECT_TRUE(column->pos_list()->memory_resource() == pool_ref());
   EXPECT_EQ(column->data(), data_before);
   EXPECT_EQ(read_int32_column(column.get(), 4u, stream()), (std::vector<int32_t>{1, 2, 3, 4}));
+}
+
+// A `dictionary_buffers` relocation moves the data buffer onto the target resource and leaves the
+// position list untouched (same object, same storage).
+TEST_F(MaterializeOperatorTest, RelocateDictionaryBuffersLeavesPositionListInPlace)
+{
+  std::vector<int32_t> const dictionary = {10, 20, 30, 40};
+  std::vector<SizeType> const codes     = {0u, 2u, 1u, 3u, 2u, 0u};
+
+  std::unique_ptr<Column> column =
+    make_dict_for_bitpack_int32_column(dictionary, codes, stream(), mr());
+  std::shared_ptr<PositionList> const pos_list_before = column->pos_list();
+  void const* const codes_before                      = pos_list_before->raw_data();
+
+  column->relocate(stream(), pool_ref(), dictionary_buffers);
+  stream().synchronize();
+
+  EXPECT_TRUE(column->data_memory_resource() == pool_ref());
+  EXPECT_EQ(column->pos_list(), pos_list_before);
+  EXPECT_EQ(column->pos_list()->raw_data(), codes_before);
+  EXPECT_FALSE(column->pos_list()->memory_resource() == pool_ref());
 }
 
 // The relocation copy reads the replaced storage asynchronously on the copy stream, so `relocate`
@@ -149,7 +171,7 @@ TEST_F(MaterializeOperatorTest, RelocateReleasesReplacedStorageOnCopyStream)
     DataType{DataType::INT32}, static_cast<SizeType>(values.size()), std::move(storage));
   allocation_stream.synchronize();
 
-  column->relocate(stream(), pool_ref());
+  column->relocate(stream(), pool_ref(), all_buffers);
   stream().synchronize();
 
   ASSERT_EQ(recording_mr.deallocation_streams().size(), 1u);
@@ -167,14 +189,14 @@ TEST_F(MaterializeOperatorTest, RelocateReleasesReplacedPositionListOnCopyStream
   rmm::cuda_stream allocation_stream;
 
   std::unique_ptr<Column> column = make_int32_column({1, 2, 3, 4}, stream());
-  column->relocate(stream(), pool_ref());
+  column->relocate(stream(), pool_ref(), all_buffers);
   stream().synchronize();
 
   column->reindex(
     dbcompiler::test::make_pos_list({3u, 2u, 1u, 0u}, allocation_stream.view(), recording_mr));
   allocation_stream.synchronize();
 
-  column->relocate(stream(), pool_ref());
+  column->relocate(stream(), pool_ref(), all_buffers);
   stream().synchronize();
 
   ASSERT_EQ(recording_mr.deallocation_streams().size(), 1u);
@@ -190,7 +212,8 @@ TEST_F(MaterializeOperatorTest, PreloadRelocatesColumnIntoExecuteResource)
   std::unique_ptr<Table> input      = single_col_table(make_int32_column(values, stream()));
   ASSERT_FALSE(input->column(0)->data_memory_resource() == pool_ref());
 
-  MaterializeOperator op(/*preload_columns=*/{0u}, /*resolve_columns=*/{});
+  MaterializeOperator op(/*preload_columns=*/{{.column_idx = 0u, .buffers = all_buffers}},
+                         /*resolve_columns=*/{});
   std::unique_ptr<Table> output;
   ASSERT_EQ(op.execute(std::move(input), output, stream(), pool_ref()), OperatorState::finished);
   stream().synchronize();
@@ -205,12 +228,13 @@ TEST_F(MaterializeOperatorTest, PreloadRelocatesColumnIntoExecuteResource)
 TEST_F(MaterializeOperatorTest, PreloadSkipsCopyWhenAlreadyOnExecuteResource)
 {
   std::unique_ptr<Column> column = make_int32_column({1, 2, 3, 4}, stream());
-  column->relocate(stream(), pool_ref());
+  column->relocate(stream(), pool_ref(), all_buffers);
   stream().synchronize();
   void const* const data_before = column->data();
 
   std::unique_ptr<Table> input = single_col_table(std::move(column));
-  MaterializeOperator op(/*preload_columns=*/{0u}, /*resolve_columns=*/{});
+  MaterializeOperator op(/*preload_columns=*/{{.column_idx = 0u, .buffers = all_buffers}},
+                         /*resolve_columns=*/{});
   std::unique_ptr<Table> output;
   ASSERT_EQ(op.execute(std::move(input), output, stream(), pool_ref()), OperatorState::finished);
 
@@ -230,7 +254,53 @@ TEST_F(MaterializeOperatorTest, PreloadThenResolveYieldsDenseValuesInExecuteReso
     single_col_table(make_dict_for_bitpack_int32_column(dictionary, codes, stream(), mr()));
   ASSERT_NE(input->column(0)->pos_list(), nullptr);
 
-  MaterializeOperator op(/*preload_columns=*/{0u}, /*resolve_columns=*/{0u});
+  MaterializeOperator op(/*preload_columns=*/{{.column_idx = 0u, .buffers = all_buffers}},
+                         /*resolve_columns=*/{0u});
+  std::unique_ptr<Table> output;
+  ASSERT_EQ(op.execute(std::move(input), output, stream(), pool_ref()), OperatorState::finished);
+  stream().synchronize();
+
+  EXPECT_EQ(output->column(0)->pos_list(), nullptr);
+  EXPECT_TRUE(output->column(0)->data_memory_resource() == pool_ref());
+  EXPECT_EQ(read_int32_column(output->column(0), static_cast<SizeType>(codes.size()), stream()),
+            expected);
+}
+
+// A `dictionary_buffers` preload stages only the dictionary onto the execution resource; the
+// position list passes through by identity so kernels can stream the codes where they reside.
+TEST_F(MaterializeOperatorTest, PreloadDictionaryBuffersLeavesPositionListInPlace)
+{
+  std::vector<int32_t> const dictionary = {10, 20, 30, 40};
+  std::vector<SizeType> const codes     = {0u, 2u, 1u, 3u, 2u, 0u};
+
+  std::unique_ptr<Table> input =
+    single_col_table(make_dict_for_bitpack_int32_column(dictionary, codes, stream(), mr()));
+  std::shared_ptr<PositionList> const pos_list_before = input->column(0)->pos_list();
+
+  MaterializeOperator op(/*preload_columns=*/{{.column_idx = 0u, .buffers = dictionary_buffers}},
+                         /*resolve_columns=*/{});
+  std::unique_ptr<Table> output;
+  ASSERT_EQ(op.execute(std::move(input), output, stream(), pool_ref()), OperatorState::finished);
+  stream().synchronize();
+
+  EXPECT_TRUE(output->column(0)->data_memory_resource() == pool_ref());
+  EXPECT_EQ(output->column(0)->pos_list(), pos_list_before);
+  EXPECT_FALSE(output->column(0)->pos_list()->memory_resource() == pool_ref());
+}
+
+// A dictionary-only preload composes with resolve: the gather reads the codes from their original
+// resource and the dense output lands on the execution resource.
+TEST_F(MaterializeOperatorTest, PreloadDictionaryThenResolveYieldsDenseValues)
+{
+  std::vector<int32_t> const dictionary = {10, 20, 30, 40};
+  std::vector<SizeType> const codes     = {0u, 2u, 1u, 3u, 2u, 0u};
+  std::vector<int32_t> const expected   = {10, 30, 20, 40, 30, 10};
+
+  std::unique_ptr<Table> input =
+    single_col_table(make_dict_for_bitpack_int32_column(dictionary, codes, stream(), mr()));
+
+  MaterializeOperator op(/*preload_columns=*/{{.column_idx = 0u, .buffers = dictionary_buffers}},
+                         /*resolve_columns=*/{0u});
   std::unique_ptr<Table> output;
   ASSERT_EQ(op.execute(std::move(input), output, stream(), pool_ref()), OperatorState::finished);
   stream().synchronize();

@@ -27,13 +27,35 @@
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
 namespace {
 
+using dbcompiler::test::make_dict_int32_column;
 using dbcompiler::test::make_int32_column;
+using dbcompiler::test::make_pos_list;
 using dbcompiler::test::read_column;
+
+constexpr char sum_init_source[] = R"(
+extern "C" __device__ void aggregate_init(void* aggregate) {
+  *static_cast<long long*>(aggregate) = 0;
+}
+)";
+
+constexpr char sum_merge_source[] = R"(
+extern "C" __device__ void aggregate_merge(void* dst, void const* src) {
+  atomicAdd(static_cast<unsigned long long*>(dst),
+            *static_cast<unsigned long long const*>(src));
+}
+)";
+
+constexpr char sum_extract_source[] = R"(
+extern "C" __device__ void aggregate_extract(void const* state, void** output_columns) {
+  static_cast<long long*>(output_columns[0])[0] = *static_cast<long long const*>(state);
+}
+)";
 
 class TmaPreloadTest : public dbcompiler::test::TestWithRmm {
  protected:
@@ -42,6 +64,49 @@ class TmaPreloadTest : public dbcompiler::test::TestWithRmm {
     // Force the runtime to create the primary context so the driver API calls inside LTOIRModule
     // (and the cuFuncSetAttribute used by the preload launch) find a current context.
     DBCOMPILER_CUDA_TRY(cudaFree(nullptr));
+  }
+
+  int64_t run_sum_reduce(std::unique_ptr<dbcompiler::Table> input,
+                         std::vector<dbcompiler::SizeType> preload_columns,
+                         std::string update_source,
+                         std::optional<std::string> filter_source = std::nullopt)
+  {
+    std::unique_ptr<dbcompiler::ReduceCodeContainer> code;
+    if (filter_source.has_value()) {
+      code = std::make_unique<dbcompiler::ReduceCodeContainer>(
+        dbcompiler::NvrtcSource{sum_init_source, "aggregate_init.cu"},
+        dbcompiler::NvrtcSource{std::move(update_source), "aggregate_update.cu"},
+        dbcompiler::NvrtcSource{sum_merge_source, "aggregate_merge.cu"},
+        dbcompiler::NvrtcSource{sum_extract_source, "aggregate_extract.cu"},
+        dbcompiler::NvrtcSource{std::move(*filter_source), "filter_predicate.cu"});
+    } else {
+      code = std::make_unique<dbcompiler::ReduceCodeContainer>(
+        dbcompiler::NvrtcSource{sum_init_source, "aggregate_init.cu"},
+        dbcompiler::NvrtcSource{std::move(update_source), "aggregate_update.cu"},
+        dbcompiler::NvrtcSource{sum_merge_source, "aggregate_merge.cu"},
+        dbcompiler::NvrtcSource{sum_extract_source, "aggregate_extract.cu"});
+    }
+
+    dbcompiler::ReduceOperator reduce(code.get(),
+                                      sizeof(int64_t),
+                                      {dbcompiler::DataType{dbcompiler::DataType::INT64}},
+                                      stream(),
+                                      mr(),
+                                      std::move(preload_columns));
+
+    std::unique_ptr<dbcompiler::Table> unused_output;
+    reduce.execute(std::move(input), unused_output, stream(), mr());
+    reduce.finalize(stream(), mr());
+    std::unique_ptr<dbcompiler::Table> result = reduce.release_result();
+    if (result == nullptr) {
+      ADD_FAILURE() << "ReduceOperator returned no result";
+      return 0;
+    }
+    if (result->num_rows() != 1u || result->num_columns() != 1u) {
+      ADD_FAILURE() << "ReduceOperator returned an unexpected result shape";
+      return 0;
+    }
+    return read_column<int64_t>(result->column(0), 1, stream())[0];
   }
 };
 
@@ -75,12 +140,6 @@ TEST_F(TmaPreloadTest, DualIndexSumAcrossTileBoundary)
     value_data[row_idx]  = static_cast<int32_t>(100000 + row_idx);
   }
 
-  std::string const init_src = R"(
-extern "C" __device__ void aggregate_init(void* aggregate) {
-  *static_cast<long long*>(aggregate) = 0;
-}
-)";
-
   // Non-preloaded value column lives in global memory, so it is indexed with global_idx.
   std::string const update_src = R"(
 #include <dbcompiler/nvrtc/table.cuh>
@@ -95,19 +154,6 @@ extern "C" __device__ void aggregate_update(ColumnLayout const* cols,
   auto const* value_col = static_cast<int const*>(column_data(cols->buffer_ptr, 1));
   atomicAdd(static_cast<unsigned long long*>(aggregate),
             static_cast<unsigned long long>(static_cast<long long>(value_col[global_idx])));
-}
-)";
-
-  std::string const merge_src = R"(
-extern "C" __device__ void aggregate_merge(void* dst, void const* src) {
-  atomicAdd(static_cast<unsigned long long*>(dst),
-            *static_cast<unsigned long long const*>(src));
-}
-)";
-
-  std::string const extract_src = R"(
-extern "C" __device__ void aggregate_extract(void const* state, void** output_columns) {
-  static_cast<long long*>(output_columns[0])[0] = *static_cast<long long const*>(state);
 }
 )";
 
@@ -128,37 +174,138 @@ extern "C" __device__ bool filter_predicate(ColumnLayout const* cols,
 }
 )";
 
-  dbcompiler::ReduceCodeContainer code(dbcompiler::NvrtcSource{init_src, "aggregate_init.cu"},
-                                       dbcompiler::NvrtcSource{update_src, "aggregate_update.cu"},
-                                       dbcompiler::NvrtcSource{merge_src, "aggregate_merge.cu"},
-                                       dbcompiler::NvrtcSource{extract_src, "aggregate_extract.cu"},
-                                       dbcompiler::NvrtcSource{filter_src, "filter_predicate.cu"});
-
-  dbcompiler::ReduceOperator reduce(&code,
-                                    sizeof(int64_t),
-                                    {dbcompiler::DataType{dbcompiler::DataType::INT64}},
-                                    stream(),
-                                    mr(),
-                                    /*preload_columns=*/{0u});
-
   std::vector<std::unique_ptr<dbcompiler::Column>> columns;
   columns.push_back(make_int32_column(filter_data, stream()));
   columns.push_back(make_int32_column(value_data, stream()));
   auto input = std::make_unique<dbcompiler::Table>(num_rows, std::move(columns));
 
-  std::unique_ptr<dbcompiler::Table> dummy_output;
-  reduce.execute(std::move(input), dummy_output, stream(), mr());
-  reduce.finalize(stream(), mr());
-  auto result = reduce.release_result();
-  ASSERT_NE(result, nullptr);
-  ASSERT_EQ(result->num_rows(), 1u);
-  ASSERT_EQ(result->num_columns(), 1);
-
-  int64_t const device_sum = read_column<int64_t>(result->column(0), 1, stream())[0];
+  int64_t const device_sum = run_sum_reduce(std::move(input), {0u}, update_src, filter_src);
 
   int64_t expected_sum = 0;
   for (dbcompiler::SizeType row_idx = 0; row_idx < num_rows; ++row_idx) {
     if (filter_data[row_idx] % 3 == 0) { expected_sum += value_data[row_idx]; }
+  }
+
+  EXPECT_EQ(device_sum, expected_sum);
+}
+
+// NVRTC variant of per-slot staging: column 0 is dictionary-encoded with a FOR-bitpacked position
+// list, so preloading it stages the position-list slot (not the data slot). The update fragment
+// decodes the staged code at `local_idx` via `decode_for_bitpack_staged_pos_list` and gathers the
+// dictionary value from global memory. num_rows spans several 1024-row tiles, so staging the wrong
+// slot, tile, or byte count would miss the CPU reference.
+TEST_F(TmaPreloadTest, DictStagedPosListSumAcrossTileBoundary)
+{
+  constexpr dbcompiler::SizeType num_rows  = 4 * 1024 + 1;
+  constexpr dbcompiler::SizeType dict_size = 613;  // prime, so codes never align with the tile
+
+  std::vector<int32_t> dict_values(dict_size);
+  for (dbcompiler::SizeType entry_idx = 0; entry_idx < dict_size; ++entry_idx) {
+    dict_values[entry_idx] = 100000 + 7 * static_cast<int32_t>(entry_idx);
+  }
+  std::vector<dbcompiler::SizeType> codes(num_rows);
+  for (dbcompiler::SizeType row_idx = 0; row_idx < num_rows; ++row_idx) {
+    codes[row_idx] = (row_idx * 31) % dict_size;
+  }
+
+  std::string const update_src = R"(
+#include <dbcompiler/compression/for_bitpack_device.cuh>
+
+using namespace dbcompiler;
+
+extern "C" __device__ void aggregate_update(ColumnLayout const* cols,
+                                            void const* shared_base,
+                                            unsigned int local_idx,
+                                            unsigned int global_idx,
+                                            void* aggregate) {
+  unsigned int const code = decode_for_bitpack_staged_pos_list(cols, shared_base, 0u, local_idx);
+  auto const* dict_values = static_cast<int const*>(column_data(cols, 0u));
+  atomicAdd(static_cast<unsigned long long*>(aggregate),
+            static_cast<unsigned long long>(static_cast<long long>(dict_values[code])));
+}
+)";
+
+  std::vector<std::unique_ptr<dbcompiler::Column>> columns;
+  columns.push_back(
+    make_dict_int32_column(dict_values, codes, /*bitpack_codes=*/true, stream(), mr()));
+  auto input = std::make_unique<dbcompiler::Table>(num_rows, std::move(columns));
+
+  int64_t const device_sum = run_sum_reduce(std::move(input), {0u}, update_src);
+
+  int64_t expected_sum = 0;
+  for (dbcompiler::SizeType row_idx = 0; row_idx < num_rows; ++row_idx) {
+    expected_sum += dict_values[codes[row_idx]];
+  }
+
+  EXPECT_EQ(device_sum, expected_sum);
+}
+
+// Two dictionary columns aliasing ONE dense position list, both preloaded: the layout dedups the
+// staged slot to a single shared slice and stage_tile issues its copy once. The update fragment
+// reads each column's staged position-list slice at `local_idx` -- both resolve to the same shared
+// bytes -- and gathers from the two dictionaries in global memory. num_rows spans several 1024-row
+// tiles, so staging the wrong tile misses the CPU reference, and a mismatch between the barrier's
+// expected transaction bytes and the copies actually issued would hang the launch.
+TEST_F(TmaPreloadTest, SharedPosListStagedOnceAcrossAliasedColumns)
+{
+  constexpr dbcompiler::SizeType num_rows  = 4 * 1024 + 1;
+  constexpr dbcompiler::SizeType dict_size = 613;  // prime, so codes never align with the tile
+
+  std::vector<int32_t> dict0_values(dict_size);
+  std::vector<int32_t> dict1_values(dict_size);
+  for (dbcompiler::SizeType entry_idx = 0; entry_idx < dict_size; ++entry_idx) {
+    dict0_values[entry_idx] = 100000 + 3 * static_cast<int32_t>(entry_idx);
+    dict1_values[entry_idx] = 200000 + 7 * static_cast<int32_t>(entry_idx);
+  }
+  std::vector<dbcompiler::SizeType> codes(num_rows);
+  for (dbcompiler::SizeType row_idx = 0; row_idx < num_rows; ++row_idx) {
+    codes[row_idx] = (row_idx * 31) % dict_size;
+  }
+
+  std::string const update_src = R"(
+#include <dbcompiler/nvrtc/table.cuh>
+
+using namespace dbcompiler;
+
+extern "C" __device__ void aggregate_update(ColumnLayout const* cols,
+                                            void const* shared_base,
+                                            unsigned int local_idx,
+                                            unsigned int global_idx,
+                                            void* aggregate) {
+  auto const* codes0 =
+    static_cast<unsigned int const*>(preload_column_pos_list(cols, shared_base, 0u));
+  auto const* codes1 =
+    static_cast<unsigned int const*>(preload_column_pos_list(cols, shared_base, 1u));
+  auto const* dict0 = static_cast<int const*>(column_data(cols, 0u));
+  auto const* dict1 = static_cast<int const*>(column_data(cols, 1u));
+  long long const row_sum = static_cast<long long>(dict0[codes0[local_idx]]) +
+                            static_cast<long long>(dict1[codes1[local_idx]]);
+  atomicAdd(static_cast<unsigned long long*>(aggregate),
+            static_cast<unsigned long long>(row_sum));
+}
+)";
+
+  std::shared_ptr<dbcompiler::PositionList> const shared_pos_list =
+    make_pos_list(codes, stream(), mr());
+  std::vector<std::unique_ptr<dbcompiler::Column>> columns;
+  columns.push_back(make_int32_column(dict0_values, stream()));
+  columns.push_back(make_int32_column(dict1_values, stream()));
+  columns[0]->reindex(shared_pos_list);
+  columns[1]->reindex(shared_pos_list);
+  auto input = std::make_unique<dbcompiler::Table>(num_rows, std::move(columns));
+
+  // The aliased position-list slots must resolve to one staged slice reserved exactly once:
+  // column 1 carries column 0's offset tagged with the alias flag.
+  dbcompiler::ColumnLayoutResult const layout = input->column_layout({0u, 1u}, 1024u, stream());
+  EXPECT_EQ(layout.cols.shared_offset[4 * 1 + 2],
+            layout.cols.shared_offset[4 * 0 + 2] | dbcompiler::column_layout_alias_flag);
+  EXPECT_EQ(layout.tile_buffer_bytes, 1024u * sizeof(dbcompiler::SizeType) + 16u);
+
+  int64_t const device_sum = run_sum_reduce(std::move(input), {0u, 1u}, update_src);
+
+  int64_t expected_sum = 0;
+  for (dbcompiler::SizeType row_idx = 0; row_idx < num_rows; ++row_idx) {
+    expected_sum += dict0_values[codes[row_idx]] + dict1_values[codes[row_idx]];
   }
 
   EXPECT_EQ(device_sum, expected_sum);

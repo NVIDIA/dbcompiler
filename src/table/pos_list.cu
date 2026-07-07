@@ -156,7 +156,56 @@ void Column::materialize(rmm::cuda_stream_view stream, rmm::device_async_resourc
     unsigned int const num_runs = data_.header()->num_runs;
     auto dense                  = gather_decode_rle<int64_t>(
       data_.data(), num_runs, pos_list_->indices(), num_rows_, stream, mr);
+    // Retarget the old buffers' deallocation onto `stream` to order it after the pending gather.
+    data_.set_stream(stream);
+    pos_list_->set_stream(stream);
     data_     = Buffer{std::move(dense)};
+    pos_list_ = nullptr;
+    return;
+  }
+
+  // Resolve a whole-column FOR-bitpacked blob by decode-gathering just the rows the position list
+  // names.
+  if (data_.compression() == Compression::FOR_BITPACK) {
+    DBCOMPILER_EXPECTS(!compressed,
+                       "Column::materialize: gathering from a FOR-bitpacked data buffer requires "
+                       "a dense (uncompressed) position list",
+                       NotImplementedError);
+    DBCOMPILER_EXPECTS(validity_.empty(),
+                       "Column::materialize: a FOR-bitpacked column must not carry a validity mask",
+                       NotImplementedError);
+    std::size_t const width = fixed_element_size(type_.type_id());
+    CompressionMetadata const data_meta =
+      codec_column_metadata(Compression::FOR_BITPACK, data_.header(), width);
+    auto data_storage =
+      std::make_unique<rmm::device_buffer>(static_cast<std::size_t>(num_rows_) * width, stream, mr);
+    switch (width) {
+      case 4:
+        detail::launch_gather_decode_bitpacked_data(data_.data(),
+                                                    data_meta.min_val,
+                                                    data_meta.bit_width,
+                                                    pos_list_->indices(),
+                                                    static_cast<int32_t*>(data_storage->data()),
+                                                    num_rows_,
+                                                    stream);
+        break;
+      case 8:
+        detail::launch_gather_decode_bitpacked_data(data_.data(),
+                                                    data_meta.min_val,
+                                                    data_meta.bit_width,
+                                                    pos_list_->indices(),
+                                                    static_cast<int64_t*>(data_storage->data()),
+                                                    num_rows_,
+                                                    stream);
+        break;
+      default:
+        throw NotImplementedError{
+          "Column::materialize: FOR-bitpack decode supports only 4-byte and 8-byte elements"};
+    }
+    // Retarget the old buffers' deallocation onto `stream` to order it after the pending gather.
+    data_.set_stream(stream);
+    pos_list_->set_stream(stream);
+    data_     = Buffer{std::move(data_storage)};
     pos_list_ = nullptr;
     return;
   }
@@ -230,6 +279,10 @@ void Column::materialize(rmm::cuda_stream_view stream, rmm::device_async_resourc
     materialized_validity = std::move(validity_storage);
   }
 
+  // Retarget the old buffers' deallocation onto `stream` to order it after the pending gathers.
+  data_.set_stream(stream);
+  validity_.set_stream(stream);
+  pos_list_->set_stream(stream);
   data_     = std::move(data_storage);
   validity_ = std::move(materialized_validity);
   pos_list_ = nullptr;

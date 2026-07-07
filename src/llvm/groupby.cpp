@@ -320,7 +320,8 @@ void emit_groupby_row_equal(llvm::Module& module,
 
   // The rhs reads the stored representative from global memory only, so its shared_base and
   // local_idx are unused -- pass a null base and reuse the global index for the unused slot.
-  // TODO: Consider making a new SingleIndexAccess that supports ColumnLayout and decompression.
+  // TODO: Consider adding a global-only DualIndexAccess factory so callers don't have to
+  // synthesize unused dual-index arguments.
   DualIndexAccess lhs_access{lhs_cols, shared_base, lhs_local_idx, lhs_global_idx, access_info};
   DualIndexAccess rhs_access{rhs_cols,
                              llvm::ConstantPointerNull::get(ptr_ty),
@@ -670,8 +671,8 @@ LocalGroupbyBitcode emit_local_groupby(Expression const* predicate,
   result.groupby_source = NvvmSource{serialize_to_bitcode(*module), "groupby_local.bc"};
   result.has_filter     = predicate != nullptr;
   if (result.has_filter) {
-    result.filter_source = NvvmSource{
-      emit_dual_index_filter_bitcode(*predicate, mapping_access_info), "filter_predicate.bc"};
+    result.filter_source =
+      NvvmSource{emit_filter_bitcode(*predicate, mapping_access_info), "filter_predicate.bc"};
   }
   result.state_size           = layout.state_size_bytes;
   result.partial_column_types = partial_column_types(layout);

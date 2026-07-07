@@ -18,6 +18,7 @@ namespace filter_internal {
 constexpr int block_size      = 128;
 constexpr int warp_size       = 32;
 constexpr int warps_per_block = block_size / warp_size;
+constexpr int max_grid_size   = 80000;
 constexpr int shared_output_buffer_size =
   block_size * 10;  // TODO: Tune this according to the architecture.
 constexpr int shared_output_buffer_size_per_warp = shared_output_buffer_size / warps_per_block;

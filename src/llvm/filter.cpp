@@ -33,49 +33,9 @@ namespace dbcompiler {
 
 namespace {
 
-llvm::Function* generate_filter_predicate(llvm::Module& module, Expression const& root)
-{
-  DBCOMPILER_EXPECTS(root.type().type_id() == DataType::BOOL,
-                     "filter predicate root expression must have BOOL type");
-
-  auto& context  = module.getContext();
-  auto* int1_ty  = llvm::Type::getInt1Ty(context);
-  auto* int32_ty = llvm::Type::getInt32Ty(context);
-  // LLVM 15+ uses opaque pointers: typed `i8*` / `i8**` collapse to a single `ptr` type
-  // and pointer-to-pointer GEPs/loads carry the element type as an explicit argument.
-  auto* ptr_ty = llvm::PointerType::get(context, /*AddrSpace=*/0);
-
-  auto* func_ty = llvm::FunctionType::get(int1_ty, {ptr_ty, int32_ty}, /*isVarArg=*/false);
-  auto* func =
-    llvm::Function::Create(func_ty, llvm::Function::ExternalLinkage, "filter_predicate", &module);
-
-  auto args_it  = func->arg_begin();
-  auto* columns = &*args_it++;
-  columns->setName("columns");
-  auto* row_idx = &*args_it++;
-  row_idx->setName("row_idx");
-
-  auto* entry = llvm::BasicBlock::Create(context, "entry", func);
-  llvm::IRBuilder<> builder{entry};
-
-  SingleIndexAccess access{columns, row_idx};
-  ExpressionCompiler compiler{builder, access};
-  auto* result = compiler.compile(root);
-  builder.CreateRet(result);
-
-  return func;
-}
-
-std::unique_ptr<llvm::Module> emit_filter_module(Expression const& root, llvm::LLVMContext& context)
-{
-  auto module = create_nvvm_module("filter_predicate_module", context);
-  generate_filter_predicate(*module, root);
-  return module;
-}
-
-void generate_dual_index_filter_predicate(llvm::Module& module,
-                                          Expression const& root,
-                                          std::vector<ColumnAccessInfo> const& access_info)
+void generate_filter_predicate(llvm::Module& module,
+                               Expression const& root,
+                               std::vector<ColumnAccessInfo> const& access_info)
 {
   DBCOMPILER_EXPECTS(root.type().type_id() == DataType::BOOL,
                      "filter predicate root expression must have BOOL type");
@@ -115,22 +75,14 @@ std::unique_ptr<llvm::Module> emit_dual_index_filter_module(
   std::vector<ColumnAccessInfo> const& access_info)
 {
   auto module = create_nvvm_module("filter_predicate_module", context);
-  generate_dual_index_filter_predicate(*module, root, access_info);
+  generate_filter_predicate(*module, root, access_info);
   return module;
 }
 
 }  // namespace
 
-std::vector<char> emit_filter_bitcode(Expression const& root)
-{
-  // The LLVMContext + Module are scoped to this call; only the serialized bitcode survives.
-  llvm::LLVMContext context;
-  auto const module = emit_filter_module(root, context);
-  return serialize_to_bitcode(*module);
-}
-
-std::vector<char> emit_dual_index_filter_bitcode(Expression const& root,
-                                                 std::vector<ColumnAccessInfo> const& access_info)
+std::vector<char> emit_filter_bitcode(Expression const& root,
+                                      std::vector<ColumnAccessInfo> const& access_info)
 {
   llvm::LLVMContext context;
   auto const module = emit_dual_index_filter_module(root, context, access_info);

@@ -51,11 +51,16 @@ std::unique_ptr<llvm::Module> parse_bitcode(std::vector<char> const& bitcode,
   return llvm::cantFail(llvm::parseBitcodeFile(buffer, context));
 }
 
+/// All-dense (global, uncompressed, no position list) routing descriptors covering any column
+/// index the test predicates reference.
+std::vector<dbcompiler::ColumnAccessInfo> dense_access_info()
+{ return std::vector<dbcompiler::ColumnAccessInfo>(8); }
+
 /// Emits the predicate IR for `root` and returns it as text.
 std::string emit_text(dbcompiler::Expression const& root)
 {
   llvm::LLVMContext context;
-  auto module = parse_bitcode(dbcompiler::emit_filter_bitcode(root), context);
+  auto module = parse_bitcode(dbcompiler::emit_filter_bitcode(root, dense_access_info()), context);
   std::string text;
   llvm::raw_string_ostream stream{text};
   module->print(stream, /*AAW=*/nullptr);
@@ -67,7 +72,7 @@ std::string emit_text(dbcompiler::Expression const& root)
 bool emit_and_verify(dbcompiler::Expression const& root)
 {
   llvm::LLVMContext context;
-  auto module = parse_bitcode(dbcompiler::emit_filter_bitcode(root), context);
+  auto module = parse_bitcode(dbcompiler::emit_filter_bitcode(root, dense_access_info()), context);
   return !llvm::verifyModule(*module, &llvm::errs());
 }
 
@@ -208,8 +213,12 @@ TEST(LlvmEmitterTest, EmitsFilterPredicateSignature)
   auto predicate  = make_true_predicate();
   auto const text = emit_text(predicate);
   EXPECT_NE(text.find("@filter_predicate"), std::string::npos);
-  // Under opaque pointers (LLVM 15+) the columns parameter prints as `ptr`, not `i8**`.
-  EXPECT_NE(text.find("ptr %columns"), std::string::npos);
+  // Dual-index ABI: (cols, shared_base, local_idx, global_idx). Under opaque pointers (LLVM 15+)
+  // the pointer parameters print as `ptr`, not typed pointers.
+  EXPECT_NE(text.find("ptr %cols"), std::string::npos);
+  EXPECT_NE(text.find("ptr %shared_base"), std::string::npos);
+  EXPECT_NE(text.find("i32 %local_idx"), std::string::npos);
+  EXPECT_NE(text.find("i32 %global_idx"), std::string::npos);
   EXPECT_NE(text.find("define i1"), std::string::npos);  // return type
 }
 

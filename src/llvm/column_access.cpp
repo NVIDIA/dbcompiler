@@ -191,78 +191,6 @@ llvm::Value* emit_for_bitpack_decode(llvm::IRBuilder<>& builder,
 
 }  // namespace
 
-SingleIndexAccess::SingleIndexAccess(llvm::Value* columns, llvm::Value* row_idx)
-  : columns_{columns}, row_idx_{row_idx}
-{
-}
-
-llvm::Value* SingleIndexAccess::emit_column_data(llvm::IRBuilder<>& builder,
-                                                 ColumnRefExpression const& column_ref_expr) const
-{
-  DBCOMPILER_EXPECTS(!column_ref_expr.type().nullable(),
-                     "SingleIndexAccess: nullable ColumnRefExpression loads are not supported",
-                     NotImplementedError);
-
-  auto& context       = builder.getContext();
-  llvm::Type* elem_ty = fixed_width_llvm_type(context, column_ref_expr.type());
-  auto* ptr_ty        = llvm::PointerType::get(context, /*AddrSpace=*/0);
-
-  // Load columns[4 * column_idx + 0] (data slot) and index by row_idx. Under opaque pointers the
-  // GEP carries the element type directly, so no bitcast is needed.
-  unsigned const data_slot = 4 * column_ref_expr.column_idx() + 0;
-  auto* slot_ptr = builder.CreateConstInBoundsGEP1_32(ptr_ty, columns_, data_slot, "col_slot_ptr");
-  auto* data_ptr = builder.CreateLoad(ptr_ty, slot_ptr, "col_data_ptr");
-  auto* elem_ptr = builder.CreateInBoundsGEP(elem_ty, data_ptr, row_idx_, "col_elem_ptr");
-  return builder.CreateLoad(elem_ty, elem_ptr, "col_value");
-}
-
-llvm::Value* SingleIndexAccess::emit_column_validity(
-  llvm::IRBuilder<>& builder, ColumnRefExpression const& column_ref_expr) const
-{
-  auto& context = builder.getContext();
-  auto* int1_ty = llvm::Type::getInt1Ty(context);
-  auto* int8_ty = llvm::Type::getInt8Ty(context);
-  auto* ptr_ty  = llvm::PointerType::get(context, /*AddrSpace=*/0);
-
-  // Load the validity pointer from slot 4*i + 3. A null pointer means the column has no
-  // materialized mask -- all rows are valid by convention.
-  unsigned const validity_slot = 4 * column_ref_expr.column_idx() + 3;
-  auto* validity_slot_ptr =
-    builder.CreateConstInBoundsGEP1_32(ptr_ty, columns_, validity_slot, "validity_slot_ptr");
-  auto* validity_ptr = builder.CreateLoad(ptr_ty, validity_slot_ptr, "validity_ptr");
-  auto* null_ptr     = llvm::ConstantPointerNull::get(ptr_ty);
-  auto* has_mask     = builder.CreateICmpNE(validity_ptr, null_ptr, "has_mask");
-
-  // Block layout: (current block) -> {check_validity, no_mask} -> merge.
-  auto* func          = builder.GetInsertBlock()->getParent();
-  auto* check_block   = llvm::BasicBlock::Create(context, "check_validity", func);
-  auto* no_mask_block = llvm::BasicBlock::Create(context, "no_mask", func);
-  auto* merge_block   = llvm::BasicBlock::Create(context, "validity_merge", func);
-
-  builder.CreateCondBr(has_mask, check_block, no_mask_block);
-
-  // check_validity: load validity byte at row_idx, true means row is valid (not null).
-  builder.SetInsertPoint(check_block);
-  auto* validity_byte_ptr =
-    builder.CreateInBoundsGEP(int8_ty, validity_ptr, row_idx_, "validity_byte_ptr");
-  auto* validity_byte      = builder.CreateLoad(int8_ty, validity_byte_ptr, "validity_byte");
-  auto* zero_byte          = llvm::ConstantInt::get(int8_ty, 0);
-  auto* is_valid_from_mask = builder.CreateICmpNE(validity_byte, zero_byte, "is_valid_from_mask");
-  builder.CreateBr(merge_block);
-
-  // no_mask: by convention, an absent mask means all rows are valid.
-  builder.SetInsertPoint(no_mask_block);
-  auto* is_valid_constant = llvm::ConstantInt::get(int1_ty, 1);
-  builder.CreateBr(merge_block);
-
-  // merge: phi the two is_valid values.
-  builder.SetInsertPoint(merge_block);
-  auto* is_valid_phi = builder.CreatePHI(int1_ty, /*NumReservedValues=*/2, "is_valid");
-  is_valid_phi->addIncoming(is_valid_from_mask, check_block);
-  is_valid_phi->addIncoming(is_valid_constant, no_mask_block);
-  return is_valid_phi;
-}
-
 std::vector<ColumnAccessInfo> make_column_access_info(
   SizeType num_columns,
   std::vector<SizeType> const& preload_columns,
@@ -424,8 +352,64 @@ llvm::Value* DualIndexAccess::emit_column_data(llvm::IRBuilder<>& builder,
   }
 }
 
-llvm::Value* DualIndexAccess::emit_column_validity(
-  llvm::IRBuilder<>& /*builder*/, ColumnRefExpression const& /*column_ref_expr*/) const
-{ throw NotImplementedError{"DualIndexAccess: validity is not supported"}; }
+llvm::Value* DualIndexAccess::emit_column_validity(llvm::IRBuilder<>& builder,
+                                                   ColumnRefExpression const& column_ref_expr) const
+{
+  SizeType const column_idx = column_ref_expr.column_idx();
+  // The mask covers physical entries, so a position-list-backed column would have to gather it
+  // through the list; no consumer needs that yet.
+  DBCOMPILER_EXPECTS(!column_info(column_idx).has_pos_list,
+                     "DualIndexAccess: validity of a position-list-backed column is not supported",
+                     NotImplementedError);
+
+  auto& context   = builder.getContext();
+  auto* int1_ty   = llvm::Type::getInt1Ty(context);
+  auto* int8_ty   = llvm::Type::getInt8Ty(context);
+  auto* i32_ty    = llvm::Type::getInt32Ty(context);
+  auto* ptr_ty    = llvm::PointerType::get(context, /*AddrSpace=*/0);
+  auto* layout_ty = column_layout_struct_type(context);
+
+  // validity_ptr = cols->buffer_ptr[4 * column_idx + 3]
+  auto* zero = llvm::ConstantInt::get(i32_ty, 0);
+  auto* slot = llvm::ConstantInt::get(i32_ty, 4u * static_cast<unsigned>(column_idx) + 3u);
+  auto* validity_slot_ptr =
+    builder.CreateInBoundsGEP(layout_ty, cols_, {zero, zero, slot}, "validity_slot_ptr");
+  auto* validity_ptr = builder.CreateLoad(ptr_ty, validity_slot_ptr, "validity_ptr");
+
+  // A null pointer means the column has no materialized mask -- all rows are valid by convention.
+  auto* null_ptr = llvm::ConstantPointerNull::get(ptr_ty);
+  auto* has_mask = builder.CreateICmpNE(validity_ptr, null_ptr, "has_mask");
+
+  // Block layout: (current block) -> {check_validity, no_mask} -> merge.
+  auto* func          = builder.GetInsertBlock()->getParent();
+  auto* check_block   = llvm::BasicBlock::Create(context, "check_validity", func);
+  auto* no_mask_block = llvm::BasicBlock::Create(context, "no_mask", func);
+  auto* merge_block   = llvm::BasicBlock::Create(context, "validity_merge", func);
+
+  builder.CreateCondBr(has_mask, check_block, no_mask_block);
+
+  // check_validity: load validity byte at global_idx (the mask is never staged), true means row is
+  // valid (not null).
+  builder.SetInsertPoint(check_block);
+  // is_valid_from_mask = validity_ptr[global_idx] != 0
+  auto* validity_byte_ptr =
+    builder.CreateInBoundsGEP(int8_ty, validity_ptr, global_idx_, "validity_byte_ptr");
+  auto* validity_byte      = builder.CreateLoad(int8_ty, validity_byte_ptr, "validity_byte");
+  auto* zero_byte          = llvm::ConstantInt::get(int8_ty, 0);
+  auto* is_valid_from_mask = builder.CreateICmpNE(validity_byte, zero_byte, "is_valid_from_mask");
+  builder.CreateBr(merge_block);
+
+  // no_mask: by convention, an absent mask means all rows are valid.
+  builder.SetInsertPoint(no_mask_block);
+  auto* is_valid_constant = llvm::ConstantInt::get(int1_ty, 1);
+  builder.CreateBr(merge_block);
+
+  // merge: phi the two is_valid values.
+  builder.SetInsertPoint(merge_block);
+  auto* is_valid_phi = builder.CreatePHI(int1_ty, /*NumReservedValues=*/2, "is_valid");
+  is_valid_phi->addIncoming(is_valid_from_mask, check_block);
+  is_valid_phi->addIncoming(is_valid_constant, no_mask_block);
+  return is_valid_phi;
+}
 
 }  // namespace dbcompiler

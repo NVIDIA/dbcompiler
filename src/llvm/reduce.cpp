@@ -237,7 +237,7 @@ ReduceBitcode emit_reduce(Expression const* predicate,
                         std::vector<DataType>{sum_output_type(agg.expression_->type())}};
   if (predicate != nullptr) {
     bitcode.filter_source =
-      NvvmSource{emit_dual_index_filter_bitcode(*predicate, access_info), "filter_predicate.bc"};
+      NvvmSource{emit_filter_bitcode(*predicate, access_info), "filter_predicate.bc"};
   }
   return bitcode;
 }

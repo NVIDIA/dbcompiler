@@ -69,6 +69,56 @@ void launch_gather(T const* input,
 }
 
 /**
+ * @brief Grid-stride gather kernel whose input data is FOR-bitpacked.
+ *
+ * `packed_data` points to the bitpacked payload. Each output row decodes the value at
+ * `indices[row_idx]`.
+ *
+ * @tparam T Decoded element type. Must be 4 or 8 bytes wide.
+ */
+template <typename T>
+__global__ void gather_decode_bitpacked_data_kernel(void const* __restrict__ packed_data,
+                                                    long long min_val,
+                                                    unsigned int bit_width,
+                                                    SizeType const* __restrict__ indices,
+                                                    T* __restrict__ output,
+                                                    SizeType num_rows)
+{
+  static_assert(sizeof(T) == 4 || sizeof(T) == 8,
+                "FOR-bitpack decode supports only 32-bit and 64-bit element types");
+  for (SizeType row_idx = blockIdx.x * blockDim.x + threadIdx.x; row_idx < num_rows;
+       row_idx += blockDim.x * gridDim.x) {
+    SizeType const index = indices[row_idx];
+    if constexpr (sizeof(T) == 8) {
+      output[row_idx] =
+        static_cast<T>(decode_for_bitpack_i64(packed_data, min_val, bit_width, index));
+    } else {
+      output[row_idx] =
+        static_cast<T>(decode_for_bitpack_i32(packed_data, min_val, bit_width, index));
+    }
+  }
+}
+
+/**
+ * @brief Launches `gather_decode_bitpacked_data_kernel<T>` with one thread per row.
+ */
+template <typename T>
+void launch_gather_decode_bitpacked_data(void const* packed_data,
+                                         long long min_val,
+                                         unsigned int bit_width,
+                                         SizeType const* indices,
+                                         T* output,
+                                         SizeType num_rows,
+                                         rmm::cuda_stream_view stream)
+{
+  if (num_rows == 0) { return; }
+  constexpr SizeType block_size = 128;
+  SizeType const grid_size      = divide_round_up(num_rows, block_size);
+  gather_decode_bitpacked_data_kernel<T><<<grid_size, block_size, 0, stream.value()>>>(
+    packed_data, min_val, bit_width, indices, output, num_rows);
+}
+
+/**
  * @brief Grid-stride gather kernel whose indices are FOR-bitpacked.
  *
  * `bitpacked_indices` points to the bitpacked payload after the header.

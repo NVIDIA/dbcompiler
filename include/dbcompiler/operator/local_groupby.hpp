@@ -83,8 +83,9 @@ class LocalGroupbyCodeContainer {
    * @brief Compiles filtered local-groupby fragments via NVRTC.
    *
    * The filter source must define
-   * `bool filter_predicate(void const* const* columns, unsigned int row_idx)`, matching
-   * FilterOperator's predicate contract.
+   * `bool filter_predicate(ColumnLayout const* cols, void const* shared_base,
+   * unsigned int local_idx, unsigned int global_idx)`, matching FilterOperator's predicate
+   * contract.
    *
    * @param[in] hasher_source     NVRTC source defining `row_hash`.
    * @param[in] comparator_source NVRTC source defining `row_equal`.

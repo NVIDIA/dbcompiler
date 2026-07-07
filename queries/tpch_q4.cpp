@@ -98,8 +98,11 @@ std::string const orders_filter_src = R"(
 
 using namespace dbcompiler;
 
-extern "C" __device__ bool filter_predicate(void const* const* columns, unsigned int row_idx) {
-  int const orderdate = static_cast<int const*>(column_data(columns, 1))[row_idx];
+extern "C" __device__ bool filter_predicate(ColumnLayout const* cols,
+                                            void const* shared_base,
+                                            unsigned int local_idx,
+                                            unsigned int global_idx) {
+  int const orderdate = static_cast<int const*>(column_data(cols, 1))[global_idx];
   return orderdate >= 8582 && orderdate < 8674;
 }
 )";

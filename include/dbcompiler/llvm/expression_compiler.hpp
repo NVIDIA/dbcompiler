@@ -28,20 +28,19 @@ namespace dbcompiler {
  * @brief Compiles a dbcompiler Expression AST to LLVM IR via the ExpressionVisitor pattern.
  *
  * Emits IR during `compile()` into the current insertion point of the IRBuilder supplied to the
- * constructor. Column and validity loads are delegated to an injected ColumnAccess strategy, so the
- * same AST walk serves both the single-index `(columns, row_idx)` ABI (SingleIndexAccess, used by
- * FilterOperator and the groupby fragments) and the reduce kernel's dual-index ABI
- * (DualIndexAccess).
+ * constructor. Column and validity loads are delegated to an injected DualIndexAccess which
+ * supports the `(cols, shared_base, local_idx, global_idx)` ABI, so the AST walk stays independent
+ * of the column-addressing details.
  *
  * Current limitations:
  *  - ColumnRefExpression data loads must be non-nullable and have INT32, INT64, DATE, or DECIMAL64
  * type.
- *  - IS NULL / IS NOT NULL is only supported on bare ColumnRefExpression children, and only for
- * access strategies that implement validity (SingleIndexAccess; DualIndexAccess defers it).
+ *  - IS NULL / IS NOT NULL is only supported on bare ColumnRefExpression children, and only on
+ * plain (non-position-list) columns.
  *
  * Stateful within a single AST walk -- one instance per emission:
  * @code
- *   SingleIndexAccess access{columns, row_idx};
+ *   DualIndexAccess access{cols, shared_base, local_idx, global_idx, access_info};
  *   ExpressionCompiler compiler{builder, access};
  *   auto* value = compiler.compile(root);
  * @endcode
@@ -50,10 +49,10 @@ class ExpressionCompiler : public ExpressionVisitor {
  public:
   /**
    * @param[in] builder IRBuilder positioned at the insertion point to emit into.
-   * @param[in] access  Column-access strategy that emits the per-column data / validity loads.
-   *                    Must outlive this ExpressionCompiler.
+   * @param[in] access  Emitter for the per-column data / validity loads. Must outlive this
+   *                    ExpressionCompiler.
    */
-  ExpressionCompiler(llvm::IRBuilder<>& builder, ColumnAccess const& access);
+  ExpressionCompiler(llvm::IRBuilder<>& builder, DualIndexAccess const& access);
 
   /**
    * @brief Walks `expr` and emits the corresponding IR. Returns the SSA value of the expression's
@@ -68,7 +67,7 @@ class ExpressionCompiler : public ExpressionVisitor {
   void visit(UnaryExpression const& node) override;
 
   llvm::IRBuilder<>& builder_;
-  ColumnAccess const& access_;
+  DualIndexAccess const& access_;
   llvm::Value* result_ = nullptr;
 };
 

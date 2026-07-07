@@ -42,22 +42,31 @@
 
 namespace {
 
-/// Wraps a predicate body in the `filter_predicate` signature that the filter kernel expects
-/// and returns it as an NvrtcSource ready to hand to FilterCodeContainer.
+/// Wraps a predicate body in the dual-index `filter_predicate` signature that the filter kernel
+/// expects and returns it as an NvrtcSource ready to hand to FilterCodeContainer. The include
+/// provides the ColumnLayout accessors and the FOR-bitpack decode helpers.
 dbcompiler::NvrtcSource make_predicate(std::string const& body)
 {
   std::string source =
+    "#include <dbcompiler/compression/for_bitpack_device.cuh>\n"
+    "using namespace dbcompiler;\n"
     "extern \"C\" __device__ bool filter_predicate(\n"
-    "    void const* const* columns, unsigned int row_idx) {\n"
+    "    ColumnLayout const* cols, void const* shared_base,\n"
+    "    unsigned int local_idx, unsigned int global_idx) {\n"
     "  " +
     body + "\n}\n";
   return dbcompiler::NvrtcSource{std::move(source), "predicate.cu"};
 }
 
 /// Lowers an Expression AST to bitcode and wraps it as an NvvmSource ready to hand to
-/// FilterCodeContainer.
+/// FilterCodeContainer. The test predicates reference column 0 as a plain (dense, global)
+/// column, so a single default-constructed routing descriptor suffices.
 dbcompiler::NvvmSource make_ast_predicate(dbcompiler::Expression const& expr)
-{ return dbcompiler::NvvmSource{dbcompiler::emit_filter_bitcode(expr), "filter_predicate.bc"}; }
+{
+  std::vector<dbcompiler::ColumnAccessInfo> access_info(1);
+  return dbcompiler::NvvmSource{dbcompiler::emit_filter_bitcode(expr, access_info),
+                                "filter_predicate.bc"};
+}
 
 using dbcompiler::test::make_int32_column;
 using dbcompiler::test::make_int32_column_nullable_no_mask;
@@ -202,10 +211,10 @@ TEST_F(FilterTest, EvenRows)
 {
   constexpr dbcompiler::SizeType num_rows     = 1000;
   constexpr dbcompiler::SizeType num_expected = 500;
-  // Read column 0's int32 data through the interleaved column pointer array (slot `4 * col_idx`).
+  // Read column 0's int32 data from its global buffer at the absolute row index.
   dbcompiler::FilterCodeContainer code(
-    make_predicate("auto const* col0 = static_cast<int const*>(columns[0]);\n"
-                   "  return col0[row_idx] % 2 == 0;"));
+    make_predicate("auto const* col0 = static_cast<int const*>(column_data(cols, 0));\n"
+                   "  return col0[global_idx] % 2 == 0;"));
   print_jit_timings("EvenRows", code.jit_timings());
   dbcompiler::FilterOperator filter(&code);
 
@@ -239,10 +248,10 @@ TEST_F(FilterTest, SkipsNullsOnComparison)
 {
   constexpr dbcompiler::SizeType num_rows = 1000;
   dbcompiler::FilterCodeContainer code(
-    make_predicate("auto const* v = static_cast<unsigned char const*>(columns[4 * 0 + 3]);\n"
-                   "  if (v && !v[row_idx]) return false;\n"
-                   "  auto const* c = static_cast<int const*>(columns[4 * 0 + 0]);\n"
-                   "  return c[row_idx] > 500;"));
+    make_predicate("auto const* v = column_validity(cols, 0);\n"
+                   "  if (v && !v[global_idx]) return false;\n"
+                   "  auto const* c = static_cast<int const*>(column_data(cols, 0));\n"
+                   "  return c[global_idx] > 500;"));
   print_jit_timings("SkipsNullsOnComparison", code.jit_timings());
   dbcompiler::FilterOperator filter(&code);
 
@@ -277,8 +286,8 @@ TEST_F(FilterTest, IsNullKeepsOnlyNulls)
 {
   constexpr dbcompiler::SizeType num_rows = 1000;
   dbcompiler::FilterCodeContainer code(
-    make_predicate("auto const* v = static_cast<unsigned char const*>(columns[4 * 0 + 3]);\n"
-                   "  return v && !v[row_idx];"));
+    make_predicate("auto const* v = column_validity(cols, 0);\n"
+                   "  return v && !v[global_idx];"));
   print_jit_timings("IsNullKeepsOnlyNulls", code.jit_timings());
   dbcompiler::FilterOperator filter(&code);
 
@@ -313,10 +322,10 @@ TEST_F(FilterTest, NullableNoMaskFastPath)
 {
   constexpr dbcompiler::SizeType num_rows = 1000;
   dbcompiler::FilterCodeContainer code(
-    make_predicate("auto const* v = static_cast<unsigned char const*>(columns[4 * 0 + 3]);\n"
-                   "  if (v && !v[row_idx]) return false;\n"
-                   "  auto const* c = static_cast<int const*>(columns[4 * 0 + 0]);\n"
-                   "  return c[row_idx] > 500;"));
+    make_predicate("auto const* v = column_validity(cols, 0);\n"
+                   "  if (v && !v[global_idx]) return false;\n"
+                   "  auto const* c = static_cast<int const*>(column_data(cols, 0));\n"
+                   "  return c[global_idx] > 500;"));
   print_jit_timings("NullableNoMaskFastPath", code.jit_timings());
   dbcompiler::FilterOperator filter(&code);
 
@@ -360,8 +369,8 @@ TEST_F(FilterTest, InlineStringEquals)
   }
 
   dbcompiler::FilterCodeContainer code(
-    make_predicate("auto const* data = static_cast<unsigned char const*>(columns[4 * 0 + 0]);\n"
-                   "  auto const* row_bytes = data + row_idx * 8;\n"
+    make_predicate("auto const* data = static_cast<unsigned char const*>(column_data(cols, 0));\n"
+                   "  auto const* row_bytes = data + global_idx * 8;\n"
                    "  unsigned short len = (unsigned short)row_bytes[0] |\n"
                    "                       ((unsigned short)row_bytes[1] << 8);\n"
                    "  if (len != 3) return false;\n"
@@ -395,9 +404,9 @@ TEST_F(FilterTest, LongStringPrefix)
   }
 
   dbcompiler::FilterCodeContainer code(make_predicate(
-    "auto const* data = static_cast<unsigned char const*>(columns[4 * 0 + 0]);\n"
-    "  auto const* varlen = static_cast<unsigned char const*>(columns[4 * 0 + 1]);\n"
-    "  auto const* row_bytes = data + row_idx * 8;\n"
+    "auto const* data = static_cast<unsigned char const*>(column_data(cols, 0));\n"
+    "  auto const* varlen = reinterpret_cast<unsigned char const*>(column_varlen(cols, 0));\n"
+    "  auto const* row_bytes = data + global_idx * 8;\n"
     "  unsigned long long offset = 0;\n"
     "  for (int b = 0; b < 6; ++b) offset |= ((unsigned long long)row_bytes[2 + b]) << (8 * b);\n"
     "  return varlen[offset] == 'A';"));
@@ -431,8 +440,8 @@ TEST_F(FilterTest, MixedShortAndLong)
   }
 
   dbcompiler::FilterCodeContainer code(make_predicate(
-    "auto const* data = static_cast<unsigned char const*>(columns[4 * 0 + 0]);\n"
-    "  auto const* row_bytes = data + row_idx * 8;\n"
+    "auto const* data = static_cast<unsigned char const*>(column_data(cols, 0));\n"
+    "  auto const* row_bytes = data + global_idx * 8;\n"
     "  unsigned short len = (unsigned short)row_bytes[0] |\n"
     "                       ((unsigned short)row_bytes[1] << 8);\n"
     "  if (len == 0) return false;\n"
@@ -440,7 +449,7 @@ TEST_F(FilterTest, MixedShortAndLong)
     "  if (len <= 6) {\n"
     "    first = row_bytes[2];\n"
     "  } else {\n"
-    "    auto const* varlen = static_cast<unsigned char const*>(columns[4 * 0 + 1]);\n"
+    "    auto const* varlen = reinterpret_cast<unsigned char const*>(column_varlen(cols, 0));\n"
     "    unsigned long long offset = 0;\n"
     "    for (int b = 0; b < 6; ++b) offset |= ((unsigned long long)row_bytes[2 + b]) << (8 * b);\n"
     "    first = varlen[offset];\n"
@@ -471,8 +480,8 @@ TEST_F(FilterTest, EmptyAndMaxLen)
   auto const num_rows = static_cast<dbcompiler::SizeType>(strings.size());
 
   dbcompiler::FilterCodeContainer code(
-    make_predicate("auto const* data = static_cast<unsigned char const*>(columns[4 * 0 + 0]);\n"
-                   "  auto const* row_bytes = data + row_idx * 8;\n"
+    make_predicate("auto const* data = static_cast<unsigned char const*>(column_data(cols, 0));\n"
+                   "  auto const* row_bytes = data + global_idx * 8;\n"
                    "  unsigned short len = (unsigned short)row_bytes[0] |\n"
                    "                       ((unsigned short)row_bytes[1] << 8);\n"
                    "  return len > 0 && len < 65535;"));
@@ -535,8 +544,9 @@ TEST_F(FilterTest, SimpleGreaterThanViaAst)
   }
 }
 
-/// Differential equivalence: compiling the same predicate via the AST path (emit_filter_bitcode +
-/// libNVVM) versus the source-string path (NVRTC) must produce byte-identical pos_lists.
+/// Differential equivalence: compiling the same predicate via the AST path
+/// (emit_filter_bitcode + libNVVM) versus the source-string path (NVRTC) must produce
+/// byte-identical pos_lists.
 /// This is the central invariant the whole AST-to-cubin pipeline is built around.
 TEST_F(FilterTest, BoundedRangeViaAstDifferentialVsNvrtc)
 {
@@ -556,8 +566,8 @@ TEST_F(FilterTest, BoundedRangeViaAstDifferentialVsNvrtc)
   dbcompiler::BinaryExpression ast_predicate{dbcompiler::BinaryOperator::LOGICAL_AND, gt, lt};
 
   auto const source_predicate = make_predicate(
-    "auto const* col0 = static_cast<int const*>(columns[0]);\n"
-    "  return col0[row_idx] > 100 && col0[row_idx] < 800;");
+    "auto const* col0 = static_cast<int const*>(column_data(cols, 0));\n"
+    "  return col0[global_idx] > 100 && col0[global_idx] < 800;");
 
   dbcompiler::FilterCodeContainer ast_code{make_ast_predicate(ast_predicate)};
   dbcompiler::FilterCodeContainer src_code{source_predicate};
@@ -746,8 +756,8 @@ TEST_F(FilterTest, JitTimingsAstColdAndWarm)
 TEST_F(FilterTest, JitTimingsNvrtcColdAndWarm)
 {
   auto const src = make_predicate(
-    "auto const* col0 = static_cast<int const*>(columns[0]);\n"
-    "  return col0[row_idx] > 500;");
+    "auto const* col0 = static_cast<int const*>(column_data(cols, 0));\n"
+    "  return col0[global_idx] > 500;");
 
   dbcompiler::FilterCodeContainer nvrtc_cold{src};
   print_jit_timings("NVRTC cold", nvrtc_cold.jit_timings());
@@ -773,11 +783,11 @@ TEST_F(FilterTest, ChainedFiltersComposePositionList)
   // produce for any column access.
   auto make_threshold_predicate = [](char const* cmp, int threshold) {
     return std::string{
-             "auto const* p = static_cast<unsigned const*>(columns[4 * 0 + 2]);\n"
-             "  auto phys = p ? p[row_idx] : row_idx;\n"
-             "  auto const* v = static_cast<unsigned char const*>(columns[4 * 0 + 3]);\n"
+             "auto const* p = column_pos_list(cols, 0);\n"
+             "  auto phys = p ? p[global_idx] : global_idx;\n"
+             "  auto const* v = column_validity(cols, 0);\n"
              "  if (v && !v[phys]) return false;\n"
-             "  auto const* c = static_cast<int const*>(columns[4 * 0 + 0]);\n"
+             "  auto const* c = static_cast<int const*>(column_data(cols, 0));\n"
              "  return c[phys] "} +
            cmp + " " + std::to_string(threshold) + ";";
   };
@@ -826,6 +836,116 @@ TEST_F(FilterTest, ChainedFiltersComposePositionList)
   std::sort(pos_list.begin(), pos_list.end());
   for (size_t output_idx = 0; output_idx < pos_list.size(); ++output_idx) {
     EXPECT_EQ(pos_list[output_idx], 102u + 2u * output_idx);
+  }
+}
+
+// =====================================================================================
+// Compressed (FOR-bitpack) inputs and TMA preloading through the dual-index ABI
+// =====================================================================================
+
+/// Filters a FOR-bitpacked column with the predicate decoding from global memory, then resolves
+/// the resulting pos-list-over-compressed-data table through Column::materialize's decode-gather.
+TEST_F(FilterTest, BitpackedColumnGlobalDecodeAndMaterialize)
+{
+  constexpr dbcompiler::SizeType num_rows = 5000;  // several tiles plus a ragged tail
+  dbcompiler::FilterCodeContainer code(
+    make_predicate("return decode_for_bitpack_global_data<int>(cols, 0, global_idx) % 5 == 0;"));
+  print_jit_timings("BitpackedColumnGlobalDecodeAndMaterialize", code.jit_timings());
+  dbcompiler::FilterOperator filter(&code);
+
+  // values[row_idx] = 100 + row_idx, so min_val = 100 exercises the FOR offset and
+  // (value % 5 == 0) passes exactly the rows where row_idx % 5 == 0.
+  std::vector<int32_t> col_data(num_rows);
+  std::iota(col_data.begin(), col_data.end(), 100);
+
+  std::vector<std::unique_ptr<dbcompiler::Column>> columns;
+  columns.push_back(dbcompiler::test::make_for_bitpack_column(
+    col_data, dbcompiler::DataType{dbcompiler::DataType::INT32}, stream(), mr()));
+  auto table = std::make_unique<dbcompiler::Table>(num_rows, std::move(columns));
+
+  std::unique_ptr<dbcompiler::Table> result;
+  filter.execute(std::move(table), result, stream(), mr());
+
+  ASSERT_NE(result, nullptr);
+  EXPECT_EQ(result->num_rows(), 1000u);
+  auto const pos_list = get_pos_list(result->column(0), stream());
+  ASSERT_EQ(pos_list.size(), 1000u);
+  {
+    auto sorted = pos_list;
+    std::sort(sorted.begin(), sorted.end());
+    for (size_t output_idx = 0; output_idx < sorted.size(); ++output_idx) {
+      EXPECT_EQ(sorted[output_idx], 5u * output_idx);
+    }
+  }
+
+  // Materialize gather-decodes the bitpacked data at the (unsorted) pos-list order.
+  result->column(0)->materialize(stream(), mr());
+  EXPECT_EQ(result->column(0)->pos_list(), nullptr);
+  auto const values = dbcompiler::test::read_int32_column(result->column(0), 1000u, stream());
+  for (size_t output_idx = 0; output_idx < values.size(); ++output_idx) {
+    EXPECT_EQ(values[output_idx], static_cast<int32_t>(100u + pos_list[output_idx]));
+  }
+}
+
+/// Same filter as above, but the bitpacked column is TMA-staged into shared memory and the
+/// predicate decodes the tile slice at the tile-local row.
+TEST_F(FilterTest, BitpackedColumnPreloadedDecode)
+{
+  constexpr dbcompiler::SizeType num_rows = 5000;
+  dbcompiler::FilterCodeContainer code(make_predicate(
+    "return decode_for_bitpack_staged_data<int>(cols, shared_base, 0u, local_idx) % 5 == 0;"));
+  print_jit_timings("BitpackedColumnPreloadedDecode", code.jit_timings());
+  dbcompiler::FilterOperator filter(&code, /*preload_columns=*/{0});
+
+  std::vector<int32_t> col_data(num_rows);
+  std::iota(col_data.begin(), col_data.end(), 100);
+
+  std::vector<std::unique_ptr<dbcompiler::Column>> columns;
+  columns.push_back(dbcompiler::test::make_for_bitpack_column(
+    col_data, dbcompiler::DataType{dbcompiler::DataType::INT32}, stream(), mr()));
+  auto table = std::make_unique<dbcompiler::Table>(num_rows, std::move(columns));
+
+  std::unique_ptr<dbcompiler::Table> result;
+  filter.execute(std::move(table), result, stream(), mr());
+
+  ASSERT_NE(result, nullptr);
+  EXPECT_EQ(result->num_rows(), 1000u);
+  auto pos_list = get_pos_list(result->column(0), stream());
+  ASSERT_EQ(pos_list.size(), 1000u);
+  std::sort(pos_list.begin(), pos_list.end());
+  for (size_t output_idx = 0; output_idx < pos_list.size(); ++output_idx) {
+    EXPECT_EQ(pos_list[output_idx], 5u * output_idx);
+  }
+}
+
+/// TMA-stages a dense (uncompressed) column and reads it from the shared tile at the tile-local
+/// row, with a non-default tile size.
+TEST_F(FilterTest, PreloadedDenseColumn)
+{
+  constexpr dbcompiler::SizeType num_rows = 10000;
+  dbcompiler::FilterCodeContainer code(
+    make_predicate("auto const* col0 = preload_column_data<int>(cols, shared_base, 0u);\n"
+                   "  return col0[local_idx] > 500;"));
+  print_jit_timings("PreloadedDenseColumn", code.jit_timings());
+  dbcompiler::FilterOperator filter(&code, /*preload_columns=*/{0}, /*tile_rows=*/512);
+
+  std::vector<int32_t> col_data(num_rows);
+  std::iota(col_data.begin(), col_data.end(), 0);
+
+  std::vector<std::unique_ptr<dbcompiler::Column>> columns;
+  columns.push_back(make_int32_column(col_data, stream()));
+  auto table = std::make_unique<dbcompiler::Table>(num_rows, std::move(columns));
+
+  std::unique_ptr<dbcompiler::Table> result;
+  filter.execute(std::move(table), result, stream(), mr());
+
+  ASSERT_NE(result, nullptr);
+  EXPECT_EQ(result->num_rows(), 9499u);
+  auto pos_list = get_pos_list(result->column(0), stream());
+  ASSERT_EQ(pos_list.size(), 9499u);
+  std::sort(pos_list.begin(), pos_list.end());
+  for (size_t output_idx = 0; output_idx < pos_list.size(); ++output_idx) {
+    EXPECT_EQ(pos_list[output_idx], 501u + output_idx);
   }
 }
 

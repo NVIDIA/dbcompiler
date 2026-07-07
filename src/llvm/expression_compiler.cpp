@@ -21,7 +21,7 @@
 
 namespace dbcompiler {
 
-ExpressionCompiler::ExpressionCompiler(llvm::IRBuilder<>& builder, ColumnAccess const& access)
+ExpressionCompiler::ExpressionCompiler(llvm::IRBuilder<>& builder, DualIndexAccess const& access)
   : builder_{builder}, access_{access}
 {
 }

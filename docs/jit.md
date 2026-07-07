@@ -12,10 +12,11 @@ The sections below describe the precompiled-kernel approach in detail. See [Oper
 Each operator has one or more `.cu` kernel files that are compiled to LTO-IR object files at build time by CMake. These kernels declare `extern "C" __device__` function stubs for the runtime JIT compilation fragments and call them as needed. For example, the filter kernel declares:
 
 ```cuda
-extern "C" __device__ bool filter_predicate(void const* const* columns, SizeType row_idx);
+extern "C" __device__ bool filter_predicate(
+    ColumnLayout const* cols, void const* shared_base, SizeType local_idx, SizeType global_idx);
 ```
 
-The kernel itself handles grid-stride iteration, warp-level ballot, and atomic output compaction. It calls `filter_predicate()` per row but does not define it -- that symbol is resolved at link time.
+This dual-index ABI allows buffers staged into the shared-memory tile read at `local_idx`, everything else from global memory at `global_idx`, and `ColumnLayout` carries the per-buffer compression metadata so the fragment can decode bitpacked data in place. The kernel itself handles tile iteration, TMA staging, warp-level ballot, and atomic output compaction. It calls `filter_predicate()` per row but does not define it -- that symbol is resolved at link time.
 
 ## Runtime: JIT compilation and linking
 

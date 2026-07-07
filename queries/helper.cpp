@@ -204,6 +204,7 @@ MemoryResources make_query_mr(InputLocation input_location)
   auto cuda_mr     = std::make_unique<rmm::mr::cuda_memory_resource>();
   auto device_pool = std::make_unique<rmm::mr::pool_memory_resource<rmm::mr::cuda_memory_resource>>(
     cuda_mr.get(), device_memory_pool_size());
+  rmm::mr::set_current_device_resource_ref(*device_pool);
   rmm::device_async_resource_ref const scratch{*device_pool};
 
   // Host input storage is opt-in: only build the pool when host is requested.

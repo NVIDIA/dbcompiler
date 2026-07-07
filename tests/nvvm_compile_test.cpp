@@ -36,10 +36,12 @@ namespace {
 /// CUmodule. Returns the loaded module on success; throws on any pipeline failure.
 std::unique_ptr<dbcompiler::LTOIRModule> compile_via_nvvm(dbcompiler::Expression const& root)
 {
+  // All-dense routing: the test predicates reference column 0 as a plain global column.
+  std::vector<dbcompiler::ColumnAccessInfo> access_info(1);
   return std::make_unique<dbcompiler::LTOIRModule>(
     std::vector<dbcompiler::NvrtcSource>{},
     std::vector<dbcompiler::NvvmSource>{
-      {dbcompiler::emit_filter_bitcode(root), "filter_predicate.bc"}},
+      {dbcompiler::emit_filter_bitcode(root, access_info), "filter_predicate.bc"}},
     std::vector<dbcompiler::KernelObject>{{FILTER_KERNEL_LTOIR_PATH, "filter_kernel"}});
 }
 

@@ -11,7 +11,6 @@
  */
 
 /*
--- TPC-H Query 4, run with lineitem's l_orderkey run-length encoded.
 select
         o_orderpriority,
         count(*) as order_count
@@ -33,12 +32,6 @@ group by
         o_orderpriority
 order by
         o_orderpriority
-
-This variant is identical to tpch_q4 except that lineitem's join key (l_orderkey) is stored RLE
-encoded. The build (filtered orders), groupby, and sort stages are unchanged; only the lineitem
-probe is replaced by a run-oriented `RleSemiJoinBuildLeftProbeOperator` that consumes the key as
-runs. Its key hash and the fused `l_commitdate < l_receiptdate` predicate are supplied as JIT
-fragments, exactly as in tpch_q4.
 */
 
 #include "helper.hpp"
@@ -89,8 +82,8 @@ constexpr int orderdate_hi = 8674;
 // the qualifying orders before touching the hash table.
 
 // orders projection:
-// col 0 o_orderkey (int64)
-// col 1 o_orderdate (DATE/int32)
+// col 0 o_orderkey (int64, FOR-bitpacked)
+// col 1 o_orderdate (DATE/int32, FOR-bitpacked)
 // col 2 o_orderpriority (STRING)
 //
 // lineitem projection:
@@ -98,15 +91,18 @@ constexpr int orderdate_hi = 8674;
 // col 1 l_commitdate (DATE/int32)
 // col 2 l_receiptdate (DATE/int32)
 
-// o_orderdate >= 1993-07-01 and o_orderdate < 1993-10-01. The scan feeds the filter dense rows, so
-// no position-list resolution is needed here.
+// o_orderdate >= 1993-07-01 and o_orderdate < 1993-10-01. The packed date data is staged in shared
+// memory, so local_idx addresses the current tile.
 std::string const orders_filter_src = R"(
-#include <dbcompiler/nvrtc/table.cuh>
+#include <dbcompiler/compression/for_bitpack_device.cuh>
 
 using namespace dbcompiler;
 
-extern "C" __device__ bool filter_predicate(void const* const* columns, unsigned int row_idx) {
-  int const orderdate = static_cast<int const*>(column_data(columns, 1))[row_idx];
+extern "C" __device__ bool filter_predicate(ColumnLayout const* cols,
+                                            void const* shared_base,
+                                            unsigned int local_idx,
+                                            unsigned int global_idx) {
+  int const orderdate = decode_for_bitpack_staged_data<int>(cols, shared_base, 1u, local_idx);
   return orderdate >= 8582 && orderdate < 8674;
 }
 )";
@@ -344,7 +340,7 @@ int main(int argc, char** argv)
     "orders",
     {"o_orderkey", "o_orderdate", "o_orderpriority"},
     {dbcompiler::queries::tpch_table_path(cmd_arguments->dataset_path, "orders.parquet")},
-    {dbcompiler::Compression::NONE, dbcompiler::Compression::NONE, dbcompiler::Compression::NONE},
+    {Compression::FOR_BITPACK, Compression::FOR_BITPACK, Compression::NONE},
     /*soft_row_limit=*/chunk_size,
     /*identifier_type=*/DataType::INT64,
     stream,
@@ -398,17 +394,16 @@ int main(int argc, char** argv)
   auto const jit_end = std::chrono::steady_clock::now();
 
   std::unique_ptr<dbcompiler::Table> result;
-  auto const exec_ms =
-    dbcompiler::queries::time_runs(/*num_runs=*/5, /*query_id=*/"TPC-H Q4 RLE", [&] {
+  auto const exec_ms = dbcompiler::queries::time_runs(
+    /*num_runs=*/5, /*query_id=*/"TPC-H Q4 RLE + FOR-bitpack", [&] {
       // Pipeline 1: scan + date-filter orders, then build the semi-join hash table and Bloom filter
       // over the qualifying orders (build_output_column 2 = o_orderpriority, emitted by the emit
       // source).
       dbcompiler::TableScanOperator orders_scan(&catalog, "orders", {0u, 1u, 2u}, chunk_size);
-      dbcompiler::FilterOperator orders_filter(&orders_filter_code);
+      dbcompiler::FilterOperator orders_filter(&orders_filter_code, /*preload_columns=*/{1u});
       // Resolve the date filter's position list on the join key (o_orderkey, col 0) once, so the
       // build hasher and the semi-join probe predicate read it densely instead of indirecting per
-      // access. The build buffers the chunk by value, so the materialized key buffer lives through
-      // probe and emit.
+      // access.
       dbcompiler::MaterializeOperator orders_key_materialize(/*preload_columns=*/{},
                                                              /*resolve_columns=*/{0u});
       dbcompiler::JoinBuildMultiChunkOperator build(
@@ -459,8 +454,11 @@ int main(int argc, char** argv)
       stream.synchronize();
     });
 
-  dbcompiler::queries::write_table_to_parquet(
-    std::move(result), "tpch_q4_rle.parquet", {"o_orderpriority", "order_count"}, stream, mr);
+  dbcompiler::queries::write_table_to_parquet(std::move(result),
+                                              "tpch_q4_compressed.parquet",
+                                              {"o_orderpriority", "order_count"},
+                                              stream,
+                                              mr);
   dbcompiler::queries::report_run_timings(to_ms(jit_end - jit_start), exec_ms);
 
   return 0;

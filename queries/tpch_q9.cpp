@@ -197,13 +197,16 @@ std::string const part_filter_src = R"q9(
 
 using namespace dbcompiler;
 
-extern "C" __device__ bool filter_predicate(void const* const* columns, unsigned int row_idx) {
+extern "C" __device__ bool filter_predicate(ColumnLayout const* cols,
+                                            void const* shared_base,
+                                            unsigned int local_idx,
+                                            unsigned int global_idx) {
   unsigned long long const word =
-    static_cast<unsigned long long const*>(column_data(columns, 1))[row_idx];
+    static_cast<unsigned long long const*>(column_data(cols, 1))[global_idx];
   unsigned short const length = string_length(word);
   char const target[] = {'g', 'r', 'e', 'e', 'n'};
   if (length < sizeof(target)) { return false; }
-  char const* chars = string_chars(word, column_varlen(columns, 1));
+  char const* chars = string_chars(word, column_varlen(cols, 1));
   for (unsigned short start = 0; start + sizeof(target) <= length; ++start) {
     bool matched = true;
     for (unsigned short offset = 0; offset < sizeof(target); ++offset) {

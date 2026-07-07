@@ -116,12 +116,15 @@ std::string const nation_filter_src = R"(
 
 using namespace dbcompiler;
 
-extern "C" __device__ bool filter_predicate(void const* const* columns, unsigned int row_idx) {
+extern "C" __device__ bool filter_predicate(ColumnLayout const* cols,
+                                            void const* shared_base,
+                                            unsigned int local_idx,
+                                            unsigned int global_idx) {
   unsigned long long const word =
-    static_cast<unsigned long long const*>(column_data(columns, 1))[row_idx];
+    static_cast<unsigned long long const*>(column_data(cols, 1))[global_idx];
   char const target[] = {'S', 'A', 'U', 'D', 'I', ' ', 'A', 'R', 'A', 'B', 'I', 'A'};
   if (string_length(word) != sizeof(target)) { return false; }
-  char const* chars = string_chars(word, column_varlen(columns, 1));
+  char const* chars = string_chars(word, column_varlen(cols, 1));
   for (unsigned int i = 0; i < sizeof(target); ++i) {
     if (chars[i] != target[i]) { return false; }
   }

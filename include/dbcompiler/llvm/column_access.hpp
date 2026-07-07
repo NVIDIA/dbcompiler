@@ -24,56 +24,6 @@ namespace dbcompiler {
 class ColumnRefExpression;
 
 /**
- * @brief Strategy that emits IR to read a column's value (and validity) at the operator's current
- * row, decoupling the ExpressionCompiler AST walk from the operator's column-addressing ABI.
- *
- * Two ABIs share the single AST walker:
- *   - SingleIndexAccess: the `(void const* const* columns, uint32_t row_idx)` ABI used by
- *     FilterOperator and the groupby fragments.
- *   - DualIndexAccess: the reduce kernel's dual-index `(ColumnLayout cols, void const* shared_base,
- *     uint32_t local_idx, uint32_t global_idx)` ABI, where staged columns are read from the shared
- *     tile at `local_idx` and the rest from global memory at `global_idx`.
- */
-class ColumnAccess {
- public:
-  virtual ~ColumnAccess() = default;
-
-  /// Emits IR loading column `column_ref_expr`'s value at the current row. The returned SSA value's
-  /// LLVM type matches the column DataType's storage (For example, i32 for INT32/DATE, i64 for
-  /// INT64/DECIMAL64).
-  [[nodiscard]] virtual llvm::Value* emit_column_data(
-    llvm::IRBuilder<>& builder, ColumnRefExpression const& column_ref_expr) const = 0;
-
-  /// Emits IR with type i1 of whether the current row is valid (not null) for column
-  /// `column_ref_expr`.
-  [[nodiscard]] virtual llvm::Value* emit_column_validity(
-    llvm::IRBuilder<>& builder, ColumnRefExpression const& column_ref_expr) const = 0;
-};
-
-/**
- * @brief Single-index column access over the interleaved 4-slot column pointer array.
- *
- * Reads `columns[4 * col + 0]` indexed by `row_idx` for data, and `columns[4 * col + 3]` for the
- * validity mask (nullptr -> all rows valid). This is the ABI FilterOperator and the groupby
- * fragments use.
- */
-class SingleIndexAccess : public ColumnAccess {
- public:
-  /// @param[in] columns SSA value for the `void const* const* columns` parameter (ptr).
-  /// @param[in] row_idx SSA value for the `uint32_t row_idx` parameter (i32).
-  SingleIndexAccess(llvm::Value* columns, llvm::Value* row_idx);
-
-  [[nodiscard]] llvm::Value* emit_column_data(
-    llvm::IRBuilder<>& builder, ColumnRefExpression const& column_ref_expr) const override;
-  [[nodiscard]] llvm::Value* emit_column_validity(
-    llvm::IRBuilder<>& builder, ColumnRefExpression const& column_ref_expr) const override;
-
- private:
-  llvm::Value* columns_;
-  llvm::Value* row_idx_;
-};
-
-/**
  * @brief Per-column codegen routing for DualIndexAccess, mirroring `ColumnLayout`'s per-slot
  * state. Emitters carry one descriptor per input column, indexed by column index.
  */
@@ -109,11 +59,12 @@ struct ColumnAccessInfo {
   std::vector<SizeType> const& pos_list_columns);
 
 /**
- * @brief Dual-index column access for the kernel's TMA-preload ABI.
- *
- * Does not support nullable columns.
+ * @brief Emits IR to read a column's value at the operator's current row through the dual-index
+ * `(ColumnLayout cols, void const* shared_base, uint32_t local_idx, uint32_t global_idx)` ABI:
+ * staged columns are read from the shared tile at `local_idx` and the rest from global memory at
+ * `global_idx`.
  */
-class DualIndexAccess : public ColumnAccess {
+class DualIndexAccess {
  public:
   /// @param[in] cols        SSA value for the `ColumnLayout const* cols` parameter (ptr).
   /// @param[in] shared_base SSA value for the `void const* shared_base` parameter (ptr).
@@ -126,10 +77,16 @@ class DualIndexAccess : public ColumnAccess {
                   llvm::Value* global_idx,
                   std::vector<ColumnAccessInfo> access_info);
 
-  [[nodiscard]] llvm::Value* emit_column_data(
-    llvm::IRBuilder<>& builder, ColumnRefExpression const& column_ref_expr) const override;
-  [[nodiscard]] llvm::Value* emit_column_validity(
-    llvm::IRBuilder<>& builder, ColumnRefExpression const& column_ref_expr) const override;
+  /// Emits IR loading `column_ref_expr`'s value at the current row. The returned SSA value's
+  /// LLVM type matches the column DataType's storage (For example, i32 for INT32/DATE, i64 for
+  /// INT64/DECIMAL64).
+  [[nodiscard]] llvm::Value* emit_column_data(llvm::IRBuilder<>& builder,
+                                              ColumnRefExpression const& column_ref_expr) const;
+
+  /// Emits IR with type i1 of whether the current row is valid (not null) for column
+  /// `column_ref_expr`.
+  [[nodiscard]] llvm::Value* emit_column_validity(llvm::IRBuilder<>& builder,
+                                                  ColumnRefExpression const& column_ref_expr) const;
 
  private:
   [[nodiscard]] ColumnAccessInfo const& column_info(SizeType column_idx) const;

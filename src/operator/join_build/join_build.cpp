@@ -61,15 +61,15 @@ SizeType hash_table_capacity(SizeType total_build_rows)
 }  // namespace
 
 JoinBuildCodeContainer::JoinBuildCodeContainer(NvrtcSource build_hasher, JoinBuildSide build_side)
-  : ltoir_module_{join_build_sources(std::move(build_hasher), build_side),
-                  {},
-                  {KernelObject{JOIN_BUILD_LTOIR_PATH, "join_build_kernel"}}},
-    build_kernel_{ltoir_module_.get_function("join_build_kernel")}
 {
+  add_link_unit(join_build_sources(std::move(build_hasher), build_side),
+                {},
+                {KernelObject{JOIN_BUILD_LTOIR_PATH, "join_build_kernel"}},
+                [this](LTOIRModule const& module) { resolve_kernels(module); });
 }
 
-JitTimings const& JoinBuildCodeContainer::jit_timings() const
-{ return ltoir_module_.jit_timings(); }
+void JoinBuildCodeContainer::resolve_kernels(LTOIRModule const& module)
+{ build_kernel_ = module.get_function("join_build_kernel"); }
 
 CUfunction JoinBuildCodeContainer::build_kernel() const { return build_kernel_; }
 

@@ -45,21 +45,14 @@ namespace dbcompiler {
 
 namespace {
 
-std::vector<NvrtcSource> global_groupby_sources(NvrtcSource hasher_source,
-                                                NvrtcSource comparator_source,
-                                                NvrtcSource init_source,
-                                                NvrtcSource update_source,
-                                                NvrtcSource extract_source)
-{
-  std::vector<NvrtcSource> sources;
-  sources.reserve(5);
-  sources.push_back(std::move(hasher_source));
-  sources.push_back(std::move(comparator_source));
-  sources.push_back(std::move(init_source));
-  sources.push_back(std::move(update_source));
-  sources.push_back(std::move(extract_source));
-  return sources;
-}
+// Precompiled kernel objects.
+KernelObject init_kernel_object() { return {GROUPBY_INIT_LTOIR_PATH, "groupby_init_kernel"}; }
+
+KernelObject accumulate_kernel_object()
+{ return {GLOBAL_GROUPBY_ACCUMULATE_LTOIR_PATH, "global_groupby_accumulate_kernel"}; }
+
+KernelObject extract_kernel_object()
+{ return {GLOBAL_GROUPBY_EXTRACT_LTOIR_PATH, "global_groupby_extract_kernel"}; }
 
 }  // namespace
 
@@ -68,45 +61,60 @@ GlobalGroupbyCodeContainer::GlobalGroupbyCodeContainer(NvrtcSource hasher_source
                                                        NvrtcSource init_source,
                                                        NvrtcSource update_source,
                                                        NvrtcSource extract_source)
-  : ltoir_module_{
-      global_groupby_sources(std::move(hasher_source),
-                             std::move(comparator_source),
-                             std::move(init_source),
-                             std::move(update_source),
-                             std::move(extract_source)),
-      {},
-      {KernelObject{GROUPBY_INIT_LTOIR_PATH, "groupby_init_kernel"},
-       KernelObject{GLOBAL_GROUPBY_ACCUMULATE_LTOIR_PATH, "global_groupby_accumulate_kernel"},
-       KernelObject{GLOBAL_GROUPBY_EXTRACT_LTOIR_PATH, "global_groupby_extract_kernel"}}},
-    init_kernel_{ltoir_module_.get_function("groupby_init_kernel")},
-    accumulate_kernel_{ltoir_module_.get_function("global_groupby_accumulate_kernel")},
-    extract_kernel_{ltoir_module_.get_function("global_groupby_extract_kernel")}
 {
-  // Opt the accumulate kernel into its max dynamic shared memory once, at construction, so the
-  // accumulate path never mutates the (shared) function attribute (a data race across concurrent
-  // operators). See set_max_dynamic_shared_memory.
-  set_max_dynamic_shared_memory(accumulate_kernel_);
+  // Each unit links one precompiled kernel object with copies of exactly the fragments its kernel
+  // references.
+  add_init_unit({std::move(init_source)}, {});
+  add_accumulate_unit(
+    {std::move(hasher_source), std::move(comparator_source), std::move(update_source)}, {});
+  add_extract_unit({std::move(extract_source)}, {});
 }
 
+// The NVVM constructors pass the whole groupby bitcode to every unit. LTO strips the fragment
+// definitions a kernel does not call.
 GlobalGroupbyCodeContainer::GlobalGroupbyCodeContainer(NvvmSource groupby_source)
-  : ltoir_module_{
-      {},
-      {std::move(groupby_source)},
-      {KernelObject{GROUPBY_INIT_LTOIR_PATH, "groupby_init_kernel"},
-       KernelObject{GLOBAL_GROUPBY_ACCUMULATE_LTOIR_PATH, "global_groupby_accumulate_kernel"},
-       KernelObject{GLOBAL_GROUPBY_EXTRACT_LTOIR_PATH, "global_groupby_extract_kernel"}}},
-    init_kernel_{ltoir_module_.get_function("groupby_init_kernel")},
-    accumulate_kernel_{ltoir_module_.get_function("global_groupby_accumulate_kernel")},
-    extract_kernel_{ltoir_module_.get_function("global_groupby_extract_kernel")}
 {
-  // Opt the accumulate kernel into its max dynamic shared memory once, at construction, so the
-  // accumulate path never mutates the (shared) function attribute (a data race across concurrent
-  // operators). See set_max_dynamic_shared_memory.
-  set_max_dynamic_shared_memory(accumulate_kernel_);
+  add_init_unit({}, {groupby_source});
+  add_accumulate_unit({}, {groupby_source});
+  add_extract_unit({}, {std::move(groupby_source)});
 }
 
-JitTimings const& GlobalGroupbyCodeContainer::jit_timings() const
-{ return ltoir_module_.jit_timings(); }
+void GlobalGroupbyCodeContainer::add_init_unit(std::vector<NvrtcSource> nvrtc_sources,
+                                               std::vector<NvvmSource> nvvm_sources)
+{
+  add_link_unit(std::move(nvrtc_sources),
+                std::move(nvvm_sources),
+                {init_kernel_object()},
+                [this](LTOIRModule const& module) {
+                  init_kernel_ = module.get_function("groupby_init_kernel");
+                });
+}
+
+void GlobalGroupbyCodeContainer::add_accumulate_unit(std::vector<NvrtcSource> nvrtc_sources,
+                                                     std::vector<NvvmSource> nvvm_sources)
+{
+  add_link_unit(std::move(nvrtc_sources),
+                std::move(nvvm_sources),
+                {accumulate_kernel_object()},
+                [this](LTOIRModule const& module) {
+                  accumulate_kernel_ = module.get_function("global_groupby_accumulate_kernel");
+                  // Opt the accumulate kernel into its max dynamic shared memory once, at
+                  // compilation, so the accumulate path never mutates the (shared) function
+                  // attribute (a data race across concurrent operators).
+                  set_max_dynamic_shared_memory(accumulate_kernel_);
+                });
+}
+
+void GlobalGroupbyCodeContainer::add_extract_unit(std::vector<NvrtcSource> nvrtc_sources,
+                                                  std::vector<NvvmSource> nvvm_sources)
+{
+  add_link_unit(std::move(nvrtc_sources),
+                std::move(nvvm_sources),
+                {extract_kernel_object()},
+                [this](LTOIRModule const& module) {
+                  extract_kernel_ = module.get_function("global_groupby_extract_kernel");
+                });
+}
 
 CUfunction GlobalGroupbyCodeContainer::init_kernel() const { return init_kernel_; }
 

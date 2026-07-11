@@ -12,6 +12,10 @@ add_executable(filter_test filter_test.cpp)
 target_link_libraries(filter_test PRIVATE dbcompiler GTest::gtest_main)
 gtest_discover_tests(filter_test WORKING_DIRECTORY ${CMAKE_RUNTIME_OUTPUT_DIRECTORY})
 
+add_executable(compile_in_parallel_test compile_in_parallel_test.cpp)
+target_link_libraries(compile_in_parallel_test PRIVATE dbcompiler GTest::gtest_main)
+gtest_discover_tests(compile_in_parallel_test WORKING_DIRECTORY ${CMAKE_RUNTIME_OUTPUT_DIRECTORY})
+
 add_executable(sort_test sort_test.cpp)
 target_link_libraries(sort_test PRIVATE dbcompiler GTest::gtest_main)
 gtest_discover_tests(sort_test WORKING_DIRECTORY ${CMAKE_RUNTIME_OUTPUT_DIRECTORY})

@@ -45,26 +45,22 @@ namespace dbcompiler {
 /**
  * @brief Compiled fragments for build-right left semi join.
  */
-class SemiJoinBuildRightProbeCodeContainer {
+class SemiJoinBuildRightProbeCodeContainer : public CodeContainer {
  public:
   /**
-   * @brief Compiles the probe fragments and links them with the build-right probe kernel.
+   * @brief Captures the probe fragments to compile and link with the build-right probe kernel.
    *
    * @param[in] left_hasher Source defining `row_hash_left` (the probe side).
    * @param[in] predicate   Source defining `row_predicate(left, right)`.
    */
   SemiJoinBuildRightProbeCodeContainer(NvrtcSource left_hasher, NvrtcSource predicate);
 
-  [[nodiscard]] JitTimings const& jit_timings() const;
   [[nodiscard]] CUfunction probe_kernel() const;
 
-  SemiJoinBuildRightProbeCodeContainer(SemiJoinBuildRightProbeCodeContainer const&) = delete;
-  SemiJoinBuildRightProbeCodeContainer& operator=(SemiJoinBuildRightProbeCodeContainer const&) =
-    delete;
-
  private:
-  LTOIRModule ltoir_module_;
-  CUfunction probe_kernel_;
+  void resolve_kernels(LTOIRModule const& module);
+
+  CUfunction probe_kernel_{};
 };
 
 /**
@@ -102,26 +98,22 @@ class SemiJoinBuildRightProbeOperator : public Operator {
 /**
  * @brief Compiled fragments for build-left left semi join.
  */
-class SemiJoinBuildLeftProbeCodeContainer {
+class SemiJoinBuildLeftProbeCodeContainer : public CodeContainer {
  public:
   /**
-   * @brief Compiles the probe fragments and links them with the build-left probe kernel.
+   * @brief Captures the probe fragments to compile and link with the build-left probe kernel.
    *
    * @param[in] right_hasher Source defining `row_hash_right` (the probe side).
    * @param[in] predicate    Source defining `row_predicate(left, right)`.
    */
   SemiJoinBuildLeftProbeCodeContainer(NvrtcSource right_hasher, NvrtcSource predicate);
 
-  [[nodiscard]] JitTimings const& jit_timings() const;
   [[nodiscard]] CUfunction probe_kernel() const;
 
-  SemiJoinBuildLeftProbeCodeContainer(SemiJoinBuildLeftProbeCodeContainer const&) = delete;
-  SemiJoinBuildLeftProbeCodeContainer& operator=(SemiJoinBuildLeftProbeCodeContainer const&) =
-    delete;
-
  private:
-  LTOIRModule ltoir_module_;
-  CUfunction probe_kernel_;
+  void resolve_kernels(LTOIRModule const& module);
+
+  CUfunction probe_kernel_{};
 };
 
 /**

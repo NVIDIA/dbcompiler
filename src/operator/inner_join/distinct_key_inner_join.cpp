@@ -50,16 +50,16 @@ std::vector<NvrtcSource> distinct_inner_probe_sources(NvrtcSource left_hasher,
 
 DistinctKeyInnerJoinProbeCodeContainer::DistinctKeyInnerJoinProbeCodeContainer(
   NvrtcSource left_hasher, NvrtcSource predicate)
-  : ltoir_module_{distinct_inner_probe_sources(std::move(left_hasher), std::move(predicate)),
-                  {},
-                  {KernelObject{DISTINCT_KEY_INNER_JOIN_PROBE_LTOIR_PATH,
-                                "distinct_key_inner_join_probe_kernel"}}},
-    probe_kernel_{ltoir_module_.get_function("distinct_key_inner_join_probe_kernel")}
 {
+  add_link_unit(distinct_inner_probe_sources(std::move(left_hasher), std::move(predicate)),
+                {},
+                {KernelObject{DISTINCT_KEY_INNER_JOIN_PROBE_LTOIR_PATH,
+                              "distinct_key_inner_join_probe_kernel"}},
+                [this](LTOIRModule const& module) { resolve_kernels(module); });
 }
 
-JitTimings const& DistinctKeyInnerJoinProbeCodeContainer::jit_timings() const
-{ return ltoir_module_.jit_timings(); }
+void DistinctKeyInnerJoinProbeCodeContainer::resolve_kernels(LTOIRModule const& module)
+{ probe_kernel_ = module.get_function("distinct_key_inner_join_probe_kernel"); }
 
 CUfunction DistinctKeyInnerJoinProbeCodeContainer::probe_kernel() const { return probe_kernel_; }
 

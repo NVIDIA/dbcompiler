@@ -74,6 +74,7 @@ class LlvmGroupbyTest : public dbcompiler::test::TestWithRmm {
                                       aggregate_preload_columns,
                                       bitpacked_columns);
     LocalGroupbyCodeContainer code{std::move(bitcode.groupby_source), use_preagg};
+    code.compile();
     // Small tile (128 rows) so modest inputs still span several tiles (local_idx != global_idx).
     LocalGroupbyOperator op(&code,
                             bitcode.state_size,
@@ -115,6 +116,7 @@ class LlvmGroupbyTest : public dbcompiler::test::TestWithRmm {
     auto local_bitcode =
       emit_local_groupby(nullptr, keys, aggregates, /*num_input_columns=*/2u, {}, {}, {});
     LocalGroupbyCodeContainer local_code{std::move(local_bitcode.groupby_source)};
+    local_code.compile();
     LocalGroupbyOperator local_op(&local_code,
                                   local_bitcode.state_size,
                                   local_bitcode.key_input_column_indices,
@@ -125,6 +127,7 @@ class LlvmGroupbyTest : public dbcompiler::test::TestWithRmm {
     auto global_bitcode = emit_global_groupby(
       keys, aggregates, /*num_input_columns=*/2u, global_preload, /*bitpacked=*/{});
     GlobalGroupbyCodeContainer global_code{std::move(global_bitcode.groupby_source)};
+    global_code.compile();
     GlobalGroupbyOperator global_op(&global_code,
                                     global_bitcode.state_size,
                                     global_bitcode.key_input_column_indices,

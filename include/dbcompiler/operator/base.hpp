@@ -12,13 +12,18 @@
 
 #pragma once
 
+#include <dbcompiler/ltoir_module.hpp>
 #include <dbcompiler/table/table.hpp>
+#include <dbcompiler/types.hpp>
 
 #include <rmm/cuda_stream_view.hpp>
 #include <rmm/mr/per_device_resource.hpp>
 #include <rmm/resource_ref.hpp>
 
+#include <functional>
 #include <memory>
+#include <optional>
+#include <vector>
 
 namespace dbcompiler {
 
@@ -73,6 +78,149 @@ class Operator {
   virtual void finalize(rmm::cuda_stream_view /* stream */, rmm::device_async_resource_ref /* mr */)
   {
   }
+};
+
+class CodeContainer;
+
+// Forward-declare here to be the friend of LinkUnit and CodeContainer. See runtime/compile.hpp
+// for the documentation.
+void compile_in_parallel(std::vector<CodeContainer*> const& containers, SizeType num_threads);
+
+/**
+ * @brief Represents one nvJitLink invocation where the JIT fragments and kernel objects are linked
+ * into one CUDA module.
+ *
+ * This class is the schedulable unit of JIT compilation. The constructor only captures the inputs
+ * and compile() does the work, exactly once. Distinct units may compile concurrently on different
+ * host threads. Units are created and owned by a CodeContainer via add_link_unit().
+ */
+class LinkUnit {
+ public:
+  /**
+   * @brief Resolves kernel handles from the freshly linked module.
+   *
+   * Runs exactly once, before the unit is marked compiled, on whichever thread performs the
+   * unit's link (a worker thread under compile_in_parallel()).
+   */
+  using ResolveFn = std::function<void(LTOIRModule const&)>;
+
+  /**
+   * @brief Captures the inputs of one link.
+   *
+   * @param[in] nvrtc_sources  NVRTC sources to compile to LTO IR (may be empty)
+   * @param[in] nvvm_sources   libNVVM bitcode buffers to compile to LTO IR (may be empty)
+   * @param[in] kernel_objects Pre-compiled kernel LTO IR object files to link
+   * @param[in] resolve        Hook that resolves the kernel handles from the linked module
+   */
+  LinkUnit(std::vector<NvrtcSource> nvrtc_sources,
+           std::vector<NvvmSource> nvvm_sources,
+           std::vector<KernelObject> kernel_objects,
+           ResolveFn resolve);
+
+  LinkUnit(LinkUnit const&)            = delete;
+  LinkUnit& operator=(LinkUnit const&) = delete;
+  LinkUnit(LinkUnit&&)                 = delete;
+  LinkUnit& operator=(LinkUnit&&)      = delete;
+
+  /**
+   * @brief Compiles the sources serially, then links and resolves.
+   *
+   * Requires a current CUDA context on the calling thread. Throws LogicError when called more
+   * than once.
+   */
+  void compile();
+
+  /**
+   * @brief Returns true once the unit is linked and resolved.
+   */
+  [[nodiscard]] bool is_compiled() const;
+
+  /**
+   * @brief Returns the JIT compilation timing breakdown. Only valid once compiled.
+   */
+  [[nodiscard]] JitTimings const& jit_timings() const;
+
+ private:
+  // compile_in_parallel drives the per-source tasks below directly instead of calling compile().
+  friend void compile_in_parallel(std::vector<CodeContainer*> const& containers,
+                                  SizeType num_threads);
+
+  // Number of per-source compilation tasks.
+  [[nodiscard]] SizeType num_compile_tasks() const;
+
+  // Compiles source `task_idx` to LTO IR. Distinct task indices may run concurrently.
+  void run_compile_task(SizeType task_idx);
+
+  // Links the compiled LTO IR with the kernel objects, loads the module, and runs the resolve
+  // hook. Requires all compile tasks to have completed and a current CUDA context.
+  void link_and_resolve();
+
+  std::vector<NvrtcSource> nvrtc_sources_;  ///< Released by link_and_resolve().
+  std::vector<NvvmSource> nvvm_sources_;    ///< Released by link_and_resolve().
+  std::vector<KernelObject> kernel_objects_;
+  std::vector<LTOIRFragment> ltoir_fragments_;  ///< One slot per compile task; released after
+                                                ///< linking.
+  ResolveFn resolve_;                           ///< Released by link_and_resolve().
+  std::optional<LTOIRModule> ltoir_module_;
+};
+
+/**
+ * @brief Abstract base class for JIT code containers.
+ *
+ * A code container owns one or more link units and holds the compiled, ready-to-launch kernels.
+ * Derived constructors assemble the units with add_link_unit(), passing each unit exactly the
+ * JIT fragments its precompiled kernels reference. The unit's resolve hook stores the kernel
+ * handles into the derived container.
+ *
+ * The compilation must be run exactly once. There are two ways to compile a code container.
+ * Accessors do not guard against use before compilation. `compile()` runs the compilation serially,
+ * while compile_in_parallel() (runtime/compile.hpp) runs the compilation and linking in parallel.
+ */
+class CodeContainer {
+ public:
+  virtual ~CodeContainer() = default;
+
+  CodeContainer(CodeContainer const&)            = delete;
+  CodeContainer& operator=(CodeContainer const&) = delete;
+
+  /**
+   * @brief Compiles every link unit, one after another.
+   *
+   * Requires a current CUDA context on the calling thread. Throws LogicError when called more
+   * than once. Distinct containers may compile concurrently on different host threads.
+   */
+  void compile();
+
+  /**
+   * @brief Returns true once every link unit is compiled.
+   */
+  [[nodiscard]] bool is_compiled() const;
+
+  /**
+   * @brief Returns the JIT compilation timing breakdown, summed over the link units. Only valid
+   * once compiled.
+   */
+  [[nodiscard]] JitTimings jit_timings() const;
+
+ protected:
+  CodeContainer() = default;
+
+  /**
+   * @brief Creates and takes ownership of one link unit. No compilation happens here.
+   *
+   * See LinkUnit::ResolveFn for the resolve hook's contract.
+   */
+  LinkUnit& add_link_unit(std::vector<NvrtcSource> nvrtc_sources,
+                          std::vector<NvvmSource> nvvm_sources,
+                          std::vector<KernelObject> kernel_objects,
+                          LinkUnit::ResolveFn resolve);
+
+ private:
+  // compile_in_parallel schedules units_ directly instead of calling compile().
+  friend void compile_in_parallel(std::vector<CodeContainer*> const& containers,
+                                  SizeType num_threads);
+
+  std::vector<std::unique_ptr<LinkUnit>> units_;
 };
 
 }  // namespace dbcompiler

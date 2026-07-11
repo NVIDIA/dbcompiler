@@ -67,6 +67,7 @@ std::vector<std::vector<int32_t>> run_distinct_inner(
   bool enable_bloom_filter = false)
 {
   JoinBuildCodeContainer build_code(std::move(right_hasher), JoinBuildSide::right);
+  build_code.compile();
   JoinBuildConcatenateOperator build(
     &build_code, std::move(build_output_cols), std::move(build_output_types), enable_bloom_filter);
   std::unique_ptr<Table> ignored;
@@ -76,6 +77,7 @@ std::vector<std::vector<int32_t>> run_distinct_inner(
   build.finalize(stream, mr);
 
   DistinctKeyInnerJoinProbeCodeContainer probe_code(std::move(left_hasher), std::move(predicate));
+  probe_code.compile();
   DistinctKeyInnerJoinProbeOperator probe(&probe_code, &build);
 
   std::vector<std::vector<int32_t>> gathered(gather_cols.size());
@@ -180,6 +182,7 @@ TEST_F(DistinctKeyInnerJoinTest, UnmatchedProbeRowsDropped)
 TEST_F(DistinctKeyInnerJoinTest, EmptyBuildOutputEmitsProbeColumnsOnly)
 {
   JoinBuildCodeContainer build_code(join::int32_right_hasher(), JoinBuildSide::right);
+  build_code.compile();
   JoinBuildConcatenateOperator build(&build_code, /*build_output=*/{}, /*types=*/{});
   std::unique_ptr<Table> ignored;
   build.execute(
@@ -188,6 +191,7 @@ TEST_F(DistinctKeyInnerJoinTest, EmptyBuildOutputEmitsProbeColumnsOnly)
 
   DistinctKeyInnerJoinProbeCodeContainer probe_code(join::int32_left_hasher(),
                                                     join::int32_equality_predicate());
+  probe_code.compile();
   DistinctKeyInnerJoinProbeOperator probe(&probe_code, &build);
   std::unique_ptr<Table> output;
   OperatorState const state = probe.execute(

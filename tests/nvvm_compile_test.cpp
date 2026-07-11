@@ -100,10 +100,8 @@ TEST_F(NvvmCompileTest, JitTimingsBreakdownIsPopulated)
   auto ltoir    = compile_via_nvvm(root);
   auto const& t = ltoir->jit_timings();
 
-  // No NVRTC sources were supplied, so that timer stays at zero.
-  EXPECT_EQ(t.nvrtc_compile_ms, 0.0);
-  // The NVVM compile, kernel object read, jitlink, and module load all ran.
-  EXPECT_GT(t.nvvm_compile_ms, 0.0);
+  // The source compile, kernel object read, jitlink, and module load all ran.
+  EXPECT_GT(t.compile_ms, 0.0);
   EXPECT_GT(t.fatbin_load_ms, 0.0);
   EXPECT_GT(t.jitlink_ms, 0.0);
   EXPECT_GT(t.module_load_ms, 0.0);
@@ -111,7 +109,7 @@ TEST_F(NvvmCompileTest, JitTimingsBreakdownIsPopulated)
   EXPECT_GT(t.kernel_object_size, 0u);
   EXPECT_GT(t.cubin_size, 0u);
 
-  std::cerr << "  [NVVM JIT] nvvm=" << t.nvvm_compile_ms << "ms  "
+  std::cerr << "  [NVVM JIT] compile=" << t.compile_ms << "ms  "
             << "fatbin_load=" << t.fatbin_load_ms << "ms  "
             << "jitlink=" << t.jitlink_ms << "ms  "
             << "module_load=" << t.module_load_ms << "ms  "

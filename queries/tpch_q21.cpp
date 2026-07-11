@@ -55,6 +55,7 @@ limit 100;
 #include <dbcompiler/operator/single_emitter.hpp>
 #include <dbcompiler/operator/sort.hpp>
 #include <dbcompiler/operator/table_scan.hpp>
+#include <dbcompiler/runtime/compile.hpp>
 #include <dbcompiler/runtime/execute.hpp>
 #include <dbcompiler/table/table.hpp>
 #include <dbcompiler/types.hpp>
@@ -436,6 +437,7 @@ int main(int argc, char** argv)
     storage_mr);
   stream.synchronize();
 
+  dbcompiler::initialize_jit_compiler();
   auto const jit_start = std::chrono::steady_clock::now();
 
   // One build-right hasher (hash col 0) shared by two builds (nation, supplier).
@@ -478,6 +480,18 @@ int main(int argc, char** argv)
     NvrtcSource{count_global_update_src, "aggregate_update.cu"},
     NvrtcSource{global_groupby_extract_src, "aggregate_extract.cu"});
   dbcompiler::SortCodeContainer sort_code(NvrtcSource{sort_less_src, "sort_less.cu"});
+
+  dbcompiler::compile_in_parallel({&right_build_code,
+                                   &l1_build_code,
+                                   &nation_filter_code,
+                                   &supplier_nation_probe_code,
+                                   &lineitem_supplier_probe_code,
+                                   &exists_probe_code,
+                                   &orders_semi_probe_code,
+                                   &not_exists_probe_code,
+                                   &local_code,
+                                   &global_code,
+                                   &sort_code});
 
   auto const jit_end = std::chrono::steady_clock::now();
 

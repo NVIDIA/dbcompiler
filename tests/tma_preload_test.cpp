@@ -86,6 +86,7 @@ class TmaPreloadTest : public dbcompiler::test::TestWithRmm {
         dbcompiler::NvrtcSource{sum_merge_source, "aggregate_merge.cu"},
         dbcompiler::NvrtcSource{sum_extract_source, "aggregate_extract.cu"});
     }
+    code->compile();
 
     dbcompiler::ReduceOperator reduce(code.get(),
                                       sizeof(int64_t),

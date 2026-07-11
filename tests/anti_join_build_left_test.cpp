@@ -73,6 +73,7 @@ std::vector<int32_t> run_anti(NvrtcSource left_hasher,
                               bool enable_bloom_filter = false)
 {
   JoinBuildCodeContainer build_code(std::move(left_hasher), JoinBuildSide::left);
+  build_code.compile();
   JoinBuildMultiChunkOperator build(
     &build_code, std::move(left_output_cols), std::move(left_output_types), enable_bloom_filter);
   std::unique_ptr<Table> ignored;
@@ -82,6 +83,7 @@ std::vector<int32_t> run_anti(NvrtcSource left_hasher,
   build.finalize(stream, mr);
 
   AntiJoinBuildLeftProbeCodeContainer probe_code(std::move(right_hasher), std::move(predicate));
+  probe_code.compile();
   AntiJoinBuildLeftProbeOperator probe(&probe_code, &build);
   for (auto& chunk : right_chunks) {
     std::unique_ptr<Table> probe_output;
@@ -278,6 +280,7 @@ TEST_F(AntiJoinBuildLeftTest, StringKeys)
 TEST_F(AntiJoinBuildLeftTest, EmitSourceSequence)
 {
   JoinBuildCodeContainer build_code(join::int32_left_hasher(), JoinBuildSide::left);
+  build_code.compile();
   JoinBuildMultiChunkOperator build(&build_code, {1}, int32_type());
   std::unique_ptr<Table> ignored;
   build.execute(join::make_int32_table({{1, 2}, {10, 20}}, stream()), ignored, stream(), mr());
@@ -287,6 +290,7 @@ TEST_F(AntiJoinBuildLeftTest, EmitSourceSequence)
 
   AntiJoinBuildLeftProbeCodeContainer probe_code(join::int32_right_hasher(),
                                                  join::int32_equality_predicate());
+  probe_code.compile();
   AntiJoinBuildLeftProbeOperator probe(&probe_code, &build);
   std::unique_ptr<Table> probe_output;
   probe.execute(join::make_int32_table({{2, 3, 5}}, stream()), probe_output, stream(), mr());

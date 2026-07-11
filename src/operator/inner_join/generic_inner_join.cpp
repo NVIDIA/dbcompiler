@@ -48,17 +48,19 @@ std::vector<NvrtcSource> generic_inner_probe_sources(NvrtcSource left_hasher, Nv
 
 GenericInnerJoinProbeCodeContainer::GenericInnerJoinProbeCodeContainer(NvrtcSource left_hasher,
                                                                        NvrtcSource predicate)
-  : ltoir_module_{
-      generic_inner_probe_sources(std::move(left_hasher), std::move(predicate)),
-      {},
-      {KernelObject{GENERIC_INNER_JOIN_PROBE_LTOIR_PATH, "generic_inner_join_probe_kernel"}}},
-    count_kernel_{ltoir_module_.get_function("generic_inner_join_count_kernel")},
-    emit_kernel_{ltoir_module_.get_function("generic_inner_join_emit_kernel")}
 {
+  add_link_unit(
+    generic_inner_probe_sources(std::move(left_hasher), std::move(predicate)),
+    {},
+    {KernelObject{GENERIC_INNER_JOIN_PROBE_LTOIR_PATH, "generic_inner_join_probe_kernel"}},
+    [this](LTOIRModule const& module) { resolve_kernels(module); });
 }
 
-JitTimings const& GenericInnerJoinProbeCodeContainer::jit_timings() const
-{ return ltoir_module_.jit_timings(); }
+void GenericInnerJoinProbeCodeContainer::resolve_kernels(LTOIRModule const& module)
+{
+  count_kernel_ = module.get_function("generic_inner_join_count_kernel");
+  emit_kernel_  = module.get_function("generic_inner_join_emit_kernel");
+}
 
 CUfunction GenericInnerJoinProbeCodeContainer::count_kernel() const { return count_kernel_; }
 

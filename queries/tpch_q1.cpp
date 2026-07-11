@@ -46,6 +46,7 @@ order by
 #include <dbcompiler/operator/single_emitter.hpp>
 #include <dbcompiler/operator/sort.hpp>
 #include <dbcompiler/operator/table_scan.hpp>
+#include <dbcompiler/runtime/compile.hpp>
 #include <dbcompiler/runtime/execute.hpp>
 #include <dbcompiler/table/table.hpp>
 #include <dbcompiler/types.hpp>
@@ -373,6 +374,7 @@ int main(int argc, char** argv)
     DataType{DataType::INT64},
   };
 
+  dbcompiler::initialize_jit_compiler();
   auto const jit_start = std::chrono::steady_clock::now();
   dbcompiler::LocalGroupbyCodeContainer local_code(
     dbcompiler::NvrtcSource{string_key_hasher_src, "row_hash.cu"},
@@ -389,6 +391,7 @@ int main(int argc, char** argv)
     dbcompiler::NvrtcSource{global_update_src, "aggregate_update.cu"},
     dbcompiler::NvrtcSource{global_extract_src, "aggregate_extract.cu"});
   dbcompiler::SortCodeContainer sort_code(dbcompiler::NvrtcSource{sort_less_src, "sort_less.cu"});
+  dbcompiler::compile_in_parallel({&local_code, &global_code, &sort_code});
   auto const jit_end = std::chrono::steady_clock::now();
 
   // We choose to keep materialization outside the timing loop.

@@ -37,6 +37,7 @@ class GlobalGroupbyTest : public dbcompiler::test::TestWithRmm {
 TEST_F(GlobalGroupbyTest, SingleRawChunkDeduplicates)
 {
   auto code = groupby_test::make_global_raw_code();
+  code.compile();
   dbcompiler::GlobalGroupbyOperator global(&code,
                                            groupby_test::agg_state_size,
                                            groupby_test::key_input_column_indices(),
@@ -68,6 +69,7 @@ TEST_F(GlobalGroupbyTest, SingleRawChunkDeduplicates)
 TEST_F(GlobalGroupbyTest, TwoRawChunks)
 {
   auto code = groupby_test::make_global_raw_code();
+  code.compile();
   dbcompiler::GlobalGroupbyOperator global(&code,
                                            groupby_test::agg_state_size,
                                            groupby_test::key_input_column_indices(),
@@ -101,6 +103,7 @@ TEST_F(GlobalGroupbyTest, TwoRawChunks)
 TEST_F(GlobalGroupbyTest, RequiresKeyInputColumnMapping)
 {
   auto code = groupby_test::make_global_raw_code();
+  code.compile();
   EXPECT_THROW(dbcompiler::GlobalGroupbyOperator(&code,
                                                  groupby_test::agg_state_size,
                                                  {},
@@ -112,6 +115,7 @@ TEST_F(GlobalGroupbyTest, RequiresKeyInputColumnMapping)
 TEST_F(GlobalGroupbyTest, RejectsMismatchedKeyInputColumnType)
 {
   auto code = groupby_test::make_global_raw_code();
+  code.compile();
   dbcompiler::GlobalGroupbyOperator global(&code,
                                            groupby_test::agg_state_size,
                                            {1},
@@ -127,6 +131,7 @@ TEST_F(GlobalGroupbyTest, RejectsMismatchedKeyInputColumnType)
 TEST_F(GlobalGroupbyTest, FinalizeAndReleaseAreSingleUse)
 {
   auto code = groupby_test::make_global_raw_code();
+  code.compile();
   dbcompiler::GlobalGroupbyOperator global(&code,
                                            groupby_test::agg_state_size,
                                            groupby_test::key_input_column_indices(),
@@ -154,6 +159,7 @@ TEST_F(GlobalGroupbyTest, FinalizeAndReleaseAreSingleUse)
 TEST_F(GlobalGroupbyTest, StringKeyUsesInputColumnMapping)
 {
   auto code = groupby_test::make_mapped_string_global_raw_code();
+  code.compile();
   dbcompiler::GlobalGroupbyOperator global(&code,
                                            groupby_test::agg_state_size,
                                            groupby_test::mapped_string_key_input_column_indices(),

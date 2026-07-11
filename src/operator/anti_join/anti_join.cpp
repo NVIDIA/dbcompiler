@@ -51,16 +51,16 @@ std::vector<NvrtcSource> build_right_probe_sources(NvrtcSource left_hasher, Nvrt
 
 AntiJoinBuildRightProbeCodeContainer::AntiJoinBuildRightProbeCodeContainer(NvrtcSource left_hasher,
                                                                            NvrtcSource predicate)
-  : ltoir_module_{
-      build_right_probe_sources(std::move(left_hasher), std::move(predicate)),
-      {},
-      {KernelObject{ANTI_JOIN_BUILD_RIGHT_PROBE_LTOIR_PATH, "anti_join_build_right_probe_kernel"}}},
-    probe_kernel_{ltoir_module_.get_function("anti_join_build_right_probe_kernel")}
 {
+  add_link_unit(
+    build_right_probe_sources(std::move(left_hasher), std::move(predicate)),
+    {},
+    {KernelObject{ANTI_JOIN_BUILD_RIGHT_PROBE_LTOIR_PATH, "anti_join_build_right_probe_kernel"}},
+    [this](LTOIRModule const& module) { resolve_kernels(module); });
 }
 
-JitTimings const& AntiJoinBuildRightProbeCodeContainer::jit_timings() const
-{ return ltoir_module_.jit_timings(); }
+void AntiJoinBuildRightProbeCodeContainer::resolve_kernels(LTOIRModule const& module)
+{ probe_kernel_ = module.get_function("anti_join_build_right_probe_kernel"); }
 
 CUfunction AntiJoinBuildRightProbeCodeContainer::probe_kernel() const { return probe_kernel_; }
 

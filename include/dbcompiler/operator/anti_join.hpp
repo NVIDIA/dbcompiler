@@ -50,26 +50,23 @@ namespace dbcompiler {
 /**
  * @brief Compiled fragments for build-right left anti join.
  */
-class AntiJoinBuildRightProbeCodeContainer {
+class AntiJoinBuildRightProbeCodeContainer : public CodeContainer {
  public:
   /**
-   * @brief Compiles the probe fragments and links them with the build-right anti probe kernel.
+   * @brief Captures the probe fragments to compile and link with the build-right anti probe
+   * kernel.
    *
    * @param[in] left_hasher Source defining `row_hash_left` (the probe side).
    * @param[in] predicate   Source defining `row_predicate(left, right)`.
    */
   AntiJoinBuildRightProbeCodeContainer(NvrtcSource left_hasher, NvrtcSource predicate);
 
-  [[nodiscard]] JitTimings const& jit_timings() const;
   [[nodiscard]] CUfunction probe_kernel() const;
 
-  AntiJoinBuildRightProbeCodeContainer(AntiJoinBuildRightProbeCodeContainer const&) = delete;
-  AntiJoinBuildRightProbeCodeContainer& operator=(AntiJoinBuildRightProbeCodeContainer const&) =
-    delete;
-
  private:
-  LTOIRModule ltoir_module_;
-  CUfunction probe_kernel_;
+  void resolve_kernels(LTOIRModule const& module);
+
+  CUfunction probe_kernel_{};
 };
 
 /**

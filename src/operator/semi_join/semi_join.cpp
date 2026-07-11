@@ -53,16 +53,16 @@ std::vector<NvrtcSource> build_right_probe_sources(NvrtcSource left_hasher, Nvrt
 
 SemiJoinBuildRightProbeCodeContainer::SemiJoinBuildRightProbeCodeContainer(NvrtcSource left_hasher,
                                                                            NvrtcSource predicate)
-  : ltoir_module_{
-      build_right_probe_sources(std::move(left_hasher), std::move(predicate)),
-      {},
-      {KernelObject{SEMI_JOIN_BUILD_RIGHT_PROBE_LTOIR_PATH, "semi_join_build_right_probe_kernel"}}},
-    probe_kernel_{ltoir_module_.get_function("semi_join_build_right_probe_kernel")}
 {
+  add_link_unit(
+    build_right_probe_sources(std::move(left_hasher), std::move(predicate)),
+    {},
+    {KernelObject{SEMI_JOIN_BUILD_RIGHT_PROBE_LTOIR_PATH, "semi_join_build_right_probe_kernel"}},
+    [this](LTOIRModule const& module) { resolve_kernels(module); });
 }
 
-JitTimings const& SemiJoinBuildRightProbeCodeContainer::jit_timings() const
-{ return ltoir_module_.jit_timings(); }
+void SemiJoinBuildRightProbeCodeContainer::resolve_kernels(LTOIRModule const& module)
+{ probe_kernel_ = module.get_function("semi_join_build_right_probe_kernel"); }
 
 CUfunction SemiJoinBuildRightProbeCodeContainer::probe_kernel() const { return probe_kernel_; }
 
@@ -151,16 +151,16 @@ std::vector<NvrtcSource> build_left_probe_sources(NvrtcSource right_hasher, Nvrt
 
 SemiJoinBuildLeftProbeCodeContainer::SemiJoinBuildLeftProbeCodeContainer(NvrtcSource right_hasher,
                                                                          NvrtcSource predicate)
-  : ltoir_module_{
-      build_left_probe_sources(std::move(right_hasher), std::move(predicate)),
-      {},
-      {KernelObject{SEMI_JOIN_BUILD_LEFT_PROBE_LTOIR_PATH, "semi_join_build_left_probe_kernel"}}},
-    probe_kernel_{ltoir_module_.get_function("semi_join_build_left_probe_kernel")}
 {
+  add_link_unit(
+    build_left_probe_sources(std::move(right_hasher), std::move(predicate)),
+    {},
+    {KernelObject{SEMI_JOIN_BUILD_LEFT_PROBE_LTOIR_PATH, "semi_join_build_left_probe_kernel"}},
+    [this](LTOIRModule const& module) { resolve_kernels(module); });
 }
 
-JitTimings const& SemiJoinBuildLeftProbeCodeContainer::jit_timings() const
-{ return ltoir_module_.jit_timings(); }
+void SemiJoinBuildLeftProbeCodeContainer::resolve_kernels(LTOIRModule const& module)
+{ probe_kernel_ = module.get_function("semi_join_build_left_probe_kernel"); }
 
 CUfunction SemiJoinBuildLeftProbeCodeContainer::probe_kernel() const { return probe_kernel_; }
 

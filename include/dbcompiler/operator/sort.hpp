@@ -30,19 +30,14 @@ namespace dbcompiler {
 /**
  * @brief Compiled sort comparator code ready for execution.
  *
- * Compiles a caller-supplied less-than comparator source into LTO IR via NVRTC or libNVVM,
- * then links it with the pre-compiled sort kernel LTO IR object using nvJitLink to produce a
- * ready-to-launch CUDA kernel. The compiled code can be shared across multiple SortOperator
- * instances.
- *
- * The two constructor overloads select between the NVRTC and libNVVM compile paths via the
- * argument type. Callers that build a comparator from an Expression AST should run
- * `emit_sort_bitcode` themselves and wrap the result in an NvvmSource.
+ * Links the caller-supplied less-than comparator with the pre-compiled sort kernel; the compiled
+ * code can be shared across multiple SortOperator instances. The two constructor overloads select
+ * between the NVRTC and libNVVM compile paths via the argument type.
  */
-class SortCodeContainer {
+class SortCodeContainer : public CodeContainer {
  public:
   /**
-   * @brief Compiles a comparator via NVRTC and links it with the sort kernel LTO IR.
+   * @brief Captures a comparator to compile via NVRTC and link with the sort kernel LTO IR.
    *
    * @param[in] source CUDA source wrapped as an NvrtcSource. The source must define
    * @code
@@ -54,8 +49,8 @@ class SortCodeContainer {
   explicit SortCodeContainer(NvrtcSource source);
 
   /**
-   * @brief Compiles a comparator bitcode buffer via libNVVM and links it with the sort kernel
-   * LTO IR.
+   * @brief Captures a comparator bitcode buffer to compile via libNVVM and link with the sort
+   * kernel LTO IR.
    *
    * Use this overload when the comparator is built programmatically from a query plan and
    * lowered to LLVM bitcode by `emit_sort_bitcode`. The bitcode must define
@@ -66,21 +61,14 @@ class SortCodeContainer {
   explicit SortCodeContainer(NvvmSource source);
 
   /**
-   * @brief Returns the JIT compilation timing breakdown.
-   */
-  [[nodiscard]] JitTimings const& jit_timings() const;
-
-  /**
    * @brief Returns the compiled sort kernel function handle.
    */
   [[nodiscard]] CUfunction sort_kernel() const;
 
-  SortCodeContainer(SortCodeContainer const&)            = delete;
-  SortCodeContainer& operator=(SortCodeContainer const&) = delete;
-
  private:
-  LTOIRModule ltoir_module_;
-  CUfunction sort_kernel_;
+  void resolve_kernels(LTOIRModule const& module);
+
+  CUfunction sort_kernel_{};
 };
 
 /**

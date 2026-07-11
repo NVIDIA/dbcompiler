@@ -61,23 +61,28 @@ int n_phases(SizeType pad_n_rows)
 }  // namespace
 
 SortCodeContainer::SortCodeContainer(NvrtcSource source)
-  : ltoir_module_{{std::move(source)}, {}, {KernelObject{SORT_KERNEL_LTOIR_PATH, "sort_kernel"}}},
-    sort_kernel_{ltoir_module_.get_function("sort_kernel")}
 {
+  add_link_unit({std::move(source)},
+                {},
+                {KernelObject{SORT_KERNEL_LTOIR_PATH, "sort_kernel"}},
+                [this](LTOIRModule const& module) { resolve_kernels(module); });
+}
+
+SortCodeContainer::SortCodeContainer(NvvmSource source)
+{
+  add_link_unit({},
+                {std::move(source)},
+                {KernelObject{SORT_KERNEL_LTOIR_PATH, "sort_kernel"}},
+                [this](LTOIRModule const& module) { resolve_kernels(module); });
+}
+
+void SortCodeContainer::resolve_kernels(LTOIRModule const& module)
+{
+  sort_kernel_ = module.get_function("sort_kernel");
   // Allow maximal cluster size, to reduce number of grid.sync()'s in bitonic sort.
   DBCOMPILER_CU_TRY(
     cuFuncSetAttribute(sort_kernel_, CU_FUNC_ATTRIBUTE_NON_PORTABLE_CLUSTER_SIZE_ALLOWED, 1));
 }
-
-SortCodeContainer::SortCodeContainer(NvvmSource source)
-  : ltoir_module_{{}, {std::move(source)}, {KernelObject{SORT_KERNEL_LTOIR_PATH, "sort_kernel"}}},
-    sort_kernel_{ltoir_module_.get_function("sort_kernel")}
-{
-  DBCOMPILER_CU_TRY(
-    cuFuncSetAttribute(sort_kernel_, CU_FUNC_ATTRIBUTE_NON_PORTABLE_CLUSTER_SIZE_ALLOWED, 1));
-}
-
-JitTimings const& SortCodeContainer::jit_timings() const { return ltoir_module_.jit_timings(); }
 
 CUfunction SortCodeContainer::sort_kernel() const { return sort_kernel_; }
 

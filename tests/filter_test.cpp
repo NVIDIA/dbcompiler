@@ -76,8 +76,7 @@ using dbcompiler::test::make_int32_column_with_validity;
 void print_jit_timings(std::string const& label, dbcompiler::JitTimings const& t)
 {
   std::cout << "  [JIT " << label << "] "
-            << "nvrtc=" << t.nvrtc_compile_ms << "ms  "
-            << "nvvm=" << t.nvvm_compile_ms << "ms  "
+            << "compile=" << t.compile_ms << "ms  "
             << "fatbin_load=" << t.fatbin_load_ms << "ms  "
             << "jitlink=" << t.jitlink_ms << "ms  "
             << "module_load=" << t.module_load_ms << "ms  "
@@ -159,6 +158,7 @@ TEST_F(FilterTest, AllRowsPass)
 {
   constexpr dbcompiler::SizeType num_rows = 1000;
   dbcompiler::FilterCodeContainer code(make_predicate("return true;"));
+  code.compile();
   print_jit_timings("AllRowsPass", code.jit_timings());
   dbcompiler::FilterOperator filter(&code);
 
@@ -189,6 +189,7 @@ TEST_F(FilterTest, NoRowsPass)
 {
   constexpr dbcompiler::SizeType num_rows = 1000;
   dbcompiler::FilterCodeContainer code(make_predicate("return false;"));
+  code.compile();
   print_jit_timings("NoRowsPass", code.jit_timings());
   dbcompiler::FilterOperator filter(&code);
 
@@ -215,6 +216,7 @@ TEST_F(FilterTest, EvenRows)
   dbcompiler::FilterCodeContainer code(
     make_predicate("auto const* col0 = static_cast<int const*>(column_data(cols, 0));\n"
                    "  return col0[global_idx] % 2 == 0;"));
+  code.compile();
   print_jit_timings("EvenRows", code.jit_timings());
   dbcompiler::FilterOperator filter(&code);
 
@@ -252,6 +254,7 @@ TEST_F(FilterTest, SkipsNullsOnComparison)
                    "  if (v && !v[global_idx]) return false;\n"
                    "  auto const* c = static_cast<int const*>(column_data(cols, 0));\n"
                    "  return c[global_idx] > 500;"));
+  code.compile();
   print_jit_timings("SkipsNullsOnComparison", code.jit_timings());
   dbcompiler::FilterOperator filter(&code);
 
@@ -288,6 +291,7 @@ TEST_F(FilterTest, IsNullKeepsOnlyNulls)
   dbcompiler::FilterCodeContainer code(
     make_predicate("auto const* v = column_validity(cols, 0);\n"
                    "  return v && !v[global_idx];"));
+  code.compile();
   print_jit_timings("IsNullKeepsOnlyNulls", code.jit_timings());
   dbcompiler::FilterOperator filter(&code);
 
@@ -326,6 +330,7 @@ TEST_F(FilterTest, NullableNoMaskFastPath)
                    "  if (v && !v[global_idx]) return false;\n"
                    "  auto const* c = static_cast<int const*>(column_data(cols, 0));\n"
                    "  return c[global_idx] > 500;"));
+  code.compile();
   print_jit_timings("NullableNoMaskFastPath", code.jit_timings());
   dbcompiler::FilterOperator filter(&code);
 
@@ -375,6 +380,7 @@ TEST_F(FilterTest, InlineStringEquals)
                    "                       ((unsigned short)row_bytes[1] << 8);\n"
                    "  if (len != 3) return false;\n"
                    "  return row_bytes[2] == 'a' && row_bytes[3] == 'b' && row_bytes[4] == 'c';"));
+  code.compile();
   print_jit_timings("InlineStringEquals", code.jit_timings());
   dbcompiler::FilterOperator filter(&code);
 
@@ -410,6 +416,7 @@ TEST_F(FilterTest, LongStringPrefix)
     "  unsigned long long offset = 0;\n"
     "  for (int b = 0; b < 6; ++b) offset |= ((unsigned long long)row_bytes[2 + b]) << (8 * b);\n"
     "  return varlen[offset] == 'A';"));
+  code.compile();
   print_jit_timings("LongStringPrefix", code.jit_timings());
   dbcompiler::FilterOperator filter(&code);
 
@@ -455,6 +462,7 @@ TEST_F(FilterTest, MixedShortAndLong)
     "    first = varlen[offset];\n"
     "  }\n"
     "  return first == 'a';"));
+  code.compile();
   print_jit_timings("MixedShortAndLong", code.jit_timings());
   dbcompiler::FilterOperator filter(&code);
 
@@ -485,6 +493,7 @@ TEST_F(FilterTest, EmptyAndMaxLen)
                    "  unsigned short len = (unsigned short)row_bytes[0] |\n"
                    "                       ((unsigned short)row_bytes[1] << 8);\n"
                    "  return len > 0 && len < 65535;"));
+  code.compile();
   print_jit_timings("EmptyAndMaxLen", code.jit_timings());
   dbcompiler::FilterOperator filter(&code);
 
@@ -520,6 +529,7 @@ TEST_F(FilterTest, SimpleGreaterThanViaAst)
   dbcompiler::BinaryExpression predicate{dbcompiler::BinaryOperator::GREATER, col0, lit_500};
 
   dbcompiler::FilterCodeContainer code{make_ast_predicate(predicate)};
+  code.compile();
   print_jit_timings("SimpleGreaterThanViaAst", code.jit_timings());
   dbcompiler::FilterOperator filter(&code);
 
@@ -571,6 +581,8 @@ TEST_F(FilterTest, BoundedRangeViaAstDifferentialVsNvrtc)
 
   dbcompiler::FilterCodeContainer ast_code{make_ast_predicate(ast_predicate)};
   dbcompiler::FilterCodeContainer src_code{source_predicate};
+  ast_code.compile();
+  src_code.compile();
   print_jit_timings("AstPath", ast_code.jit_timings());
   print_jit_timings("NvrtcPath", src_code.jit_timings());
 
@@ -621,6 +633,7 @@ TEST_F(FilterTest, SkipsNullsOnComparisonViaAst)
   dbcompiler::BinaryExpression predicate{dbcompiler::BinaryOperator::LOGICAL_AND, is_not_null, gt};
 
   dbcompiler::FilterCodeContainer code{make_ast_predicate(predicate)};
+  code.compile();
   print_jit_timings("SkipsNullsOnComparisonViaAst", code.jit_timings());
   dbcompiler::FilterOperator filter(&code);
 
@@ -659,6 +672,7 @@ TEST_F(FilterTest, IsNullKeepsOnlyNullsViaAst)
   dbcompiler::UnaryExpression predicate{dbcompiler::UnaryOperator::IS_NULL, col0};
 
   dbcompiler::FilterCodeContainer code{make_ast_predicate(predicate)};
+  code.compile();
   print_jit_timings("IsNullKeepsOnlyNullsViaAst", code.jit_timings());
   dbcompiler::FilterOperator filter(&code);
 
@@ -705,6 +719,7 @@ TEST_F(FilterTest, NullableNoMaskFastPathViaAst)
   dbcompiler::BinaryExpression predicate{dbcompiler::BinaryOperator::LOGICAL_AND, is_not_null, gt};
 
   dbcompiler::FilterCodeContainer code{make_ast_predicate(predicate)};
+  code.compile();
   print_jit_timings("NullableNoMaskFastPathViaAst", code.jit_timings());
   dbcompiler::FilterOperator filter(&code);
 
@@ -743,9 +758,11 @@ TEST_F(FilterTest, JitTimingsAstColdAndWarm)
   dbcompiler::BinaryExpression ast_predicate{dbcompiler::BinaryOperator::GREATER, col0, lit_500};
 
   dbcompiler::FilterCodeContainer ast_cold{make_ast_predicate(ast_predicate)};
+  ast_cold.compile();
   print_jit_timings("AST cold", ast_cold.jit_timings());
 
   dbcompiler::FilterCodeContainer ast_warm{make_ast_predicate(ast_predicate)};
+  ast_warm.compile();
   print_jit_timings("AST warm", ast_warm.jit_timings());
 }
 
@@ -760,9 +777,11 @@ TEST_F(FilterTest, JitTimingsNvrtcColdAndWarm)
     "  return col0[global_idx] > 500;");
 
   dbcompiler::FilterCodeContainer nvrtc_cold{src};
+  nvrtc_cold.compile();
   print_jit_timings("NVRTC cold", nvrtc_cold.jit_timings());
 
   dbcompiler::FilterCodeContainer nvrtc_warm{src};
+  nvrtc_warm.compile();
   print_jit_timings("NVRTC warm", nvrtc_warm.jit_timings());
 }
 
@@ -793,8 +812,10 @@ TEST_F(FilterTest, ChainedFiltersComposePositionList)
   };
 
   dbcompiler::FilterCodeContainer code1(make_predicate(make_threshold_predicate(">", 100)));
+  code1.compile();
   print_jit_timings("Chained.Stage1", code1.jit_timings());
   dbcompiler::FilterCodeContainer code2(make_predicate(make_threshold_predicate("<", 800)));
+  code2.compile();
   print_jit_timings("Chained.Stage2", code2.jit_timings());
   dbcompiler::FilterOperator filter1(&code1);
   dbcompiler::FilterOperator filter2(&code2);
@@ -850,6 +871,7 @@ TEST_F(FilterTest, BitpackedColumnGlobalDecodeAndMaterialize)
   constexpr dbcompiler::SizeType num_rows = 5000;  // several tiles plus a ragged tail
   dbcompiler::FilterCodeContainer code(
     make_predicate("return decode_for_bitpack_global_data<int>(cols, 0, global_idx) % 5 == 0;"));
+  code.compile();
   print_jit_timings("BitpackedColumnGlobalDecodeAndMaterialize", code.jit_timings());
   dbcompiler::FilterOperator filter(&code);
 
@@ -894,6 +916,7 @@ TEST_F(FilterTest, BitpackedColumnPreloadedDecode)
   constexpr dbcompiler::SizeType num_rows = 5000;
   dbcompiler::FilterCodeContainer code(make_predicate(
     "return decode_for_bitpack_staged_data<int>(cols, shared_base, 0u, local_idx) % 5 == 0;"));
+  code.compile();
   print_jit_timings("BitpackedColumnPreloadedDecode", code.jit_timings());
   dbcompiler::FilterOperator filter(&code, /*preload_columns=*/{0});
 
@@ -926,6 +949,7 @@ TEST_F(FilterTest, PreloadedDenseColumn)
   dbcompiler::FilterCodeContainer code(
     make_predicate("auto const* col0 = preload_column_data<int>(cols, shared_base, 0u);\n"
                    "  return col0[local_idx] > 500;"));
+  code.compile();
   print_jit_timings("PreloadedDenseColumn", code.jit_timings());
   dbcompiler::FilterOperator filter(&code, /*preload_columns=*/{0}, /*tile_rows=*/512);
 

@@ -44,25 +44,29 @@ namespace dbcompiler {
 
 namespace {
 
-// Builds the local groupby kernel object list, including optional preaggregation kernels.
-std::vector<KernelObject> local_groupby_kernel_objects(bool has_filter, bool use_preagg)
+// Precompiled kernel objects.
+KernelObject init_kernel_object() { return {GROUPBY_INIT_LTOIR_PATH, "groupby_init_kernel"}; }
+
+KernelObject accumulate_kernel_object(bool has_filter)
 {
-  std::vector<KernelObject> objects = {
-    KernelObject{GROUPBY_INIT_LTOIR_PATH, "groupby_init_kernel"},
-    KernelObject{has_filter ? LOCAL_GROUPBY_ACCUMULATE_FILTERED_LTOIR_PATH
-                            : LOCAL_GROUPBY_ACCUMULATE_UNFILTERED_LTOIR_PATH,
-                 "local_groupby_accumulate_kernel"},
-    KernelObject{LOCAL_GROUPBY_EXTRACT_LTOIR_PATH, "local_groupby_extract_kernel"},
-  };
-  if (use_preagg) {
-    objects.push_back(
-      KernelObject{has_filter ? PREAGG_MAPPING_FILTERED_LTOIR_PATH : PREAGG_MAPPING_LTOIR_PATH,
-                   "preagg_mapping_kernel"});
-    objects.push_back(
-      KernelObject{has_filter ? PREAGG_AGGREGATE_FILTERED_LTOIR_PATH : PREAGG_AGGREGATE_LTOIR_PATH,
-                   "preagg_aggregate_kernel"});
-  }
-  return objects;
+  return {has_filter ? LOCAL_GROUPBY_ACCUMULATE_FILTERED_LTOIR_PATH
+                     : LOCAL_GROUPBY_ACCUMULATE_UNFILTERED_LTOIR_PATH,
+          "local_groupby_accumulate_kernel"};
+}
+
+KernelObject extract_kernel_object()
+{ return {LOCAL_GROUPBY_EXTRACT_LTOIR_PATH, "local_groupby_extract_kernel"}; }
+
+KernelObject preagg_mapping_kernel_object(bool has_filter)
+{
+  return {has_filter ? PREAGG_MAPPING_FILTERED_LTOIR_PATH : PREAGG_MAPPING_LTOIR_PATH,
+          "preagg_mapping_kernel"};
+}
+
+KernelObject preagg_aggregate_kernel_object(bool has_filter)
+{
+  return {has_filter ? PREAGG_AGGREGATE_FILTERED_LTOIR_PATH : PREAGG_AGGREGATE_LTOIR_PATH,
+          "preagg_aggregate_kernel"};
 }
 
 // Computes the dynamic shared-memory footprint required by preagg_mapping_kernel for a
@@ -162,32 +166,18 @@ LocalGroupbyCodeContainer::LocalGroupbyCodeContainer(NvrtcSource hasher_source,
                                                      NvrtcSource update_source,
                                                      NvrtcSource extract_source,
                                                      bool use_preagg)
-  : ltoir_module_{[&] {
-                    std::vector<NvrtcSource> sources;
-                    sources.reserve(5);
-                    sources.push_back(std::move(hasher_source));
-                    sources.push_back(std::move(comparator_source));
-                    sources.push_back(std::move(init_source));
-                    sources.push_back(std::move(update_source));
-                    sources.push_back(std::move(extract_source));
-                    return sources;
-                  }(),
-                  {},
-                  local_groupby_kernel_objects(false, use_preagg)},
-    init_kernel_{ltoir_module_.get_function("groupby_init_kernel")},
-    accumulate_kernel_{ltoir_module_.get_function("local_groupby_accumulate_kernel")},
-    extract_kernel_{ltoir_module_.get_function("local_groupby_extract_kernel")},
-    preagg_mapping_kernel_{use_preagg ? ltoir_module_.get_function("preagg_mapping_kernel")
-                                      : nullptr},
-    preagg_aggregate_kernel_{use_preagg ? ltoir_module_.get_function("preagg_aggregate_kernel")
-                                        : nullptr}
 {
-  // Opt the dynamic-shared kernels into the per-block maximum once, here at construction, so
-  // execute() never mutates the (shared) function attribute.
-  if (accumulate_kernel_ != nullptr) { set_max_dynamic_shared_memory(accumulate_kernel_); }
-  if (preagg_mapping_kernel_ != nullptr) { set_max_dynamic_shared_memory(preagg_mapping_kernel_); }
-  if (preagg_aggregate_kernel_ != nullptr) {
-    set_max_dynamic_shared_memory(preagg_aggregate_kernel_);
+  // Each unit links one precompiled kernel object with copies of exactly the fragments its kernel
+  // references.
+  add_init_unit({init_source}, {});
+  add_accumulate_unit({hasher_source, comparator_source, update_source}, {}, false);
+  add_extract_unit({extract_source}, {});
+  if (use_preagg) {
+    add_preagg_units({std::move(hasher_source), std::move(comparator_source)},
+                     {},
+                     {std::move(init_source), std::move(update_source), std::move(extract_source)},
+                     {},
+                     false);
   }
 }
 
@@ -198,80 +188,103 @@ LocalGroupbyCodeContainer::LocalGroupbyCodeContainer(NvrtcSource hasher_source,
                                                      NvrtcSource extract_source,
                                                      NvrtcSource filter_source,
                                                      bool use_preagg)
-  : ltoir_module_{[&] {
-                    std::vector<NvrtcSource> sources;
-                    sources.reserve(6);
-                    sources.push_back(std::move(hasher_source));
-                    sources.push_back(std::move(comparator_source));
-                    sources.push_back(std::move(init_source));
-                    sources.push_back(std::move(update_source));
-                    sources.push_back(std::move(extract_source));
-                    sources.push_back(std::move(filter_source));
-                    return sources;
-                  }(),
-                  {},
-                  local_groupby_kernel_objects(true, use_preagg)},
-    init_kernel_{ltoir_module_.get_function("groupby_init_kernel")},
-    accumulate_kernel_{ltoir_module_.get_function("local_groupby_accumulate_kernel")},
-    extract_kernel_{ltoir_module_.get_function("local_groupby_extract_kernel")},
-    preagg_mapping_kernel_{use_preagg ? ltoir_module_.get_function("preagg_mapping_kernel")
-                                      : nullptr},
-    preagg_aggregate_kernel_{use_preagg ? ltoir_module_.get_function("preagg_aggregate_kernel")
-                                        : nullptr}
 {
-  // Opt the dynamic-shared kernels into the per-block maximum once, here at construction, so
-  // execute() never mutates the (shared) function attribute.
-  if (accumulate_kernel_ != nullptr) { set_max_dynamic_shared_memory(accumulate_kernel_); }
-  if (preagg_mapping_kernel_ != nullptr) { set_max_dynamic_shared_memory(preagg_mapping_kernel_); }
-  if (preagg_aggregate_kernel_ != nullptr) {
-    set_max_dynamic_shared_memory(preagg_aggregate_kernel_);
+  add_init_unit({init_source}, {});
+  add_accumulate_unit({hasher_source, comparator_source, update_source, filter_source}, {}, true);
+  add_extract_unit({extract_source}, {});
+  if (use_preagg) {
+    // The filtered mapping kernel evaluates the predicate. The aggregate kernel only sees rows
+    // that already passed it.
+    add_preagg_units(
+      {std::move(hasher_source), std::move(comparator_source), std::move(filter_source)},
+      {},
+      {std::move(init_source), std::move(update_source), std::move(extract_source)},
+      {},
+      true);
   }
 }
 
+// The NVVM constructors pass the whole groupby bitcode to every unit. LTO strips the fragment
+// definitions a kernel does not call. The code intentionally copies groupby_source instead of
+// std::move-ing it, because the same source is reused several times.
 LocalGroupbyCodeContainer::LocalGroupbyCodeContainer(NvvmSource groupby_source, bool use_preagg)
-  : ltoir_module_{{}, {std::move(groupby_source)}, local_groupby_kernel_objects(false, use_preagg)},
-    init_kernel_{ltoir_module_.get_function("groupby_init_kernel")},
-    accumulate_kernel_{ltoir_module_.get_function("local_groupby_accumulate_kernel")},
-    extract_kernel_{ltoir_module_.get_function("local_groupby_extract_kernel")},
-    preagg_mapping_kernel_{use_preagg ? ltoir_module_.get_function("preagg_mapping_kernel")
-                                      : nullptr},
-    preagg_aggregate_kernel_{use_preagg ? ltoir_module_.get_function("preagg_aggregate_kernel")
-                                        : nullptr}
 {
-  // Opt the dynamic-shared kernels into the per-block maximum once, here at construction, so
-  // execute() never mutates the (shared) function attribute.
-  if (accumulate_kernel_ != nullptr) { set_max_dynamic_shared_memory(accumulate_kernel_); }
-  if (preagg_mapping_kernel_ != nullptr) { set_max_dynamic_shared_memory(preagg_mapping_kernel_); }
-  if (preagg_aggregate_kernel_ != nullptr) {
-    set_max_dynamic_shared_memory(preagg_aggregate_kernel_);
-  }
+  add_init_unit({}, {groupby_source});
+  add_accumulate_unit({}, {groupby_source}, false);
+  add_extract_unit({}, {groupby_source});
+  if (use_preagg) { add_preagg_units({}, {groupby_source}, {}, {groupby_source}, false); }
 }
 
 LocalGroupbyCodeContainer::LocalGroupbyCodeContainer(NvvmSource groupby_source,
                                                      NvvmSource filter_source,
                                                      bool use_preagg)
-  : ltoir_module_{{},
-                  {std::move(groupby_source), std::move(filter_source)},
-                  local_groupby_kernel_objects(true, use_preagg)},
-    init_kernel_{ltoir_module_.get_function("groupby_init_kernel")},
-    accumulate_kernel_{ltoir_module_.get_function("local_groupby_accumulate_kernel")},
-    extract_kernel_{ltoir_module_.get_function("local_groupby_extract_kernel")},
-    preagg_mapping_kernel_{use_preagg ? ltoir_module_.get_function("preagg_mapping_kernel")
-                                      : nullptr},
-    preagg_aggregate_kernel_{use_preagg ? ltoir_module_.get_function("preagg_aggregate_kernel")
-                                        : nullptr}
 {
-  // Opt the dynamic-shared kernels into the per-block maximum once, here at construction, so
-  // execute() never mutates the (shared) function attribute.
-  if (accumulate_kernel_ != nullptr) { set_max_dynamic_shared_memory(accumulate_kernel_); }
-  if (preagg_mapping_kernel_ != nullptr) { set_max_dynamic_shared_memory(preagg_mapping_kernel_); }
-  if (preagg_aggregate_kernel_ != nullptr) {
-    set_max_dynamic_shared_memory(preagg_aggregate_kernel_);
+  add_init_unit({}, {groupby_source});
+  add_accumulate_unit({}, {groupby_source, filter_source}, true);
+  add_extract_unit({}, {groupby_source});
+  if (use_preagg) {
+    add_preagg_units({}, {groupby_source, filter_source}, {}, {groupby_source}, true);
   }
 }
 
-JitTimings const& LocalGroupbyCodeContainer::jit_timings() const
-{ return ltoir_module_.jit_timings(); }
+void LocalGroupbyCodeContainer::add_init_unit(std::vector<NvrtcSource> nvrtc_sources,
+                                              std::vector<NvvmSource> nvvm_sources)
+{
+  add_link_unit(std::move(nvrtc_sources),
+                std::move(nvvm_sources),
+                {init_kernel_object()},
+                [this](LTOIRModule const& module) {
+                  init_kernel_ = module.get_function("groupby_init_kernel");
+                });
+}
+
+void LocalGroupbyCodeContainer::add_accumulate_unit(std::vector<NvrtcSource> nvrtc_sources,
+                                                    std::vector<NvvmSource> nvvm_sources,
+                                                    bool has_filter)
+{
+  add_link_unit(std::move(nvrtc_sources),
+                std::move(nvvm_sources),
+                {accumulate_kernel_object(has_filter)},
+                [this](LTOIRModule const& module) {
+                  accumulate_kernel_ = module.get_function("local_groupby_accumulate_kernel");
+                  // Opt the dynamic-shared kernels into the per-block maximum once, at
+                  // compilation, so execute() never mutates the (shared) function attribute.
+                  set_max_dynamic_shared_memory(accumulate_kernel_);
+                });
+}
+
+void LocalGroupbyCodeContainer::add_extract_unit(std::vector<NvrtcSource> nvrtc_sources,
+                                                 std::vector<NvvmSource> nvvm_sources)
+{
+  add_link_unit(std::move(nvrtc_sources),
+                std::move(nvvm_sources),
+                {extract_kernel_object()},
+                [this](LTOIRModule const& module) {
+                  extract_kernel_ = module.get_function("local_groupby_extract_kernel");
+                });
+}
+
+void LocalGroupbyCodeContainer::add_preagg_units(std::vector<NvrtcSource> mapping_nvrtc_sources,
+                                                 std::vector<NvvmSource> mapping_nvvm_sources,
+                                                 std::vector<NvrtcSource> aggregate_nvrtc_sources,
+                                                 std::vector<NvvmSource> aggregate_nvvm_sources,
+                                                 bool has_filter)
+{
+  add_link_unit(std::move(mapping_nvrtc_sources),
+                std::move(mapping_nvvm_sources),
+                {preagg_mapping_kernel_object(has_filter)},
+                [this](LTOIRModule const& module) {
+                  preagg_mapping_kernel_ = module.get_function("preagg_mapping_kernel");
+                  set_max_dynamic_shared_memory(preagg_mapping_kernel_);
+                });
+  add_link_unit(std::move(aggregate_nvrtc_sources),
+                std::move(aggregate_nvvm_sources),
+                {preagg_aggregate_kernel_object(has_filter)},
+                [this](LTOIRModule const& module) {
+                  preagg_aggregate_kernel_ = module.get_function("preagg_aggregate_kernel");
+                  set_max_dynamic_shared_memory(preagg_aggregate_kernel_);
+                });
+}
 
 CUfunction LocalGroupbyCodeContainer::init_kernel() const { return init_kernel_; }
 

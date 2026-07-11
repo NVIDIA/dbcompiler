@@ -25,8 +25,7 @@ namespace dbcompiler {
  * @brief Timing breakdown for the JIT compilation phases.
  */
 struct JitTimings {
-  double nvrtc_compile_ms;    ///< NVRTC compilation to LTO IR (0 when no NVRTC sources)
-  double nvvm_compile_ms;     ///< libNVVM compilation to LTO IR (0 when no NVVM sources)
+  double compile_ms;          ///< Source compilation to LTO IR across NVRTC/libNVVM inputs
   double fatbin_load_ms;      ///< Loading the kernel LTO IR object from disk
   double jitlink_ms;          ///< nvJitLink linking of LTO IR inputs
   double module_load_ms;      ///< Loading the linked cubin into a CUDA module
@@ -64,17 +63,59 @@ struct KernelObject {
 };
 
 /**
+ * @brief LTO IR produced by compiling one NVRTC or libNVVM source.
+ *
+ * This is used as the intermediate between compile_to_ltoir() and the linking LTOIRModule
+ * constructor, so the two stages can run on different threads.
+ */
+struct LTOIRFragment {
+  std::vector<char> data;  ///< LTO IR bytes
+  std::string name;        ///< Name passed to nvJitLink (the source's program_name)
+  double compile_ms{0.0};  ///< Host time spent compiling this source
+};
+
+/**
+ * @brief Performs the one-time JIT compiler setup: caches the device architecture and creates the
+ * per-process prelude PCH.
+ *
+ * Idempotent and thread-safe. It runs automatically on the first fragment compile, or the user can
+ * call it explicitly. Requires an initialized CUDA runtime.
+ */
+void initialize_jit_compiler();
+
+/**
+ * @brief Compiles one NVRTC source to LTO IR.
+ *
+ * Thread-safe: each call uses its own NVRTC program handle, so distinct sources may compile
+ * concurrently on different host threads.
+ *
+ * @param[in] source The CUDA source to compile
+ * @return The compiled LTO IR fragment
+ */
+[[nodiscard]] LTOIRFragment compile_to_ltoir(NvrtcSource const& source);
+
+/**
+ * @brief Compiles one libNVVM bitcode buffer to LTO IR. Thread-safe like the NVRTC overload.
+ *
+ * @param[in] source The LLVM bitcode to compile
+ * @return The compiled LTO IR fragment
+ */
+[[nodiscard]] LTOIRFragment compile_to_ltoir(NvvmSource const& source);
+
+/**
  * @brief RAII wrapper for a JIT-compiled CUDA module built from NVRTC/libNVVM sources and LTO IR
  * objects.
  *
- * Compiles the given NVRTC/libNVVM sources to LTO IR, reads the kernel object files from disk,
- * links everything with nvJitLink, and loads the resulting cubin into a CUmodule. The module is
+ * The module build has two phases: source compilation to LTO IR, then nvJitLink plus module load.
+ * Callers that want a serial convenience path can pass sources directly to LTOIRModule. Callers
+ * that compile sources on worker threads should first produce LTOIRFragment values with
+ * compile_to_ltoir(), then pass those fragments to the linking constructor. The loaded module is
  * unloaded on destruction.
  */
 class LTOIRModule {
  public:
   /**
-   * @brief Compiles sources, links with kernel objects, and loads the resulting CUDA module.
+   * @brief Serially compiles sources, links with kernel objects, and loads the CUDA module.
    *
    * Accepts both NVRTC sources (compiled from CUDA source strings) and libNVVM sources
    * (compiled from LLVM bitcode). All compiled LTO IR outputs are linked together with
@@ -82,12 +123,29 @@ class LTOIRModule {
    * typically used exclusively -- callers either pass non-empty `nvrtc_sources` or
    * non-empty `nvvm_sources`, not both -- but mixing is permitted.
    *
+   * This constructor compiles every source on the calling thread before linking. For parallel
+   * compilation, compile each source with compile_to_ltoir() and use the LTOIRFragment
+   * constructor instead.
+   *
    * @param[in] nvrtc_sources   NVRTC sources to compile to LTO IR (may be empty)
    * @param[in] nvvm_sources    libNVVM bitcode buffers to compile to LTO IR (may be empty)
    * @param[in] kernel_objects  Pre-compiled kernel LTO IR object files to link
    */
   LTOIRModule(std::vector<NvrtcSource> const& nvrtc_sources,
               std::vector<NvvmSource> const& nvvm_sources,
+              std::vector<KernelObject> const& kernel_objects);
+
+  /**
+   * @brief Links pre-compiled LTO IR fragments with kernel objects and loads the CUDA module.
+   *
+   * This constructor does not compile sources. It is the second phase of the parallel path: worker
+   * threads compile sources into LTOIRFragment slots, then one thread links the completed
+   * fragments with the kernel objects and loads the resulting cubin.
+   *
+   * @param[in] ltoir_fragments Compiled LTO IR fragments to link (may be empty)
+   * @param[in] kernel_objects  Pre-compiled kernel LTO IR object files to link
+   */
+  LTOIRModule(std::vector<LTOIRFragment> const& ltoir_fragments,
               std::vector<KernelObject> const& kernel_objects);
 
   ~LTOIRModule();

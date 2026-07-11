@@ -20,17 +20,23 @@ This dual-index ABI allows buffers staged into the shared-memory tile read at `l
 
 ## Runtime: JIT compilation and linking
 
-When an operator is constructed, `LTOIRModule` (`include/dbcompiler/ltoir_module.hpp`) performs these steps:
+Each operator family has a code container deriving from `CodeContainer` (`include/dbcompiler/operator/base.hpp`). A container owns one or more `LinkUnit`s. Each unit is one nvJitLink invocation that pairs a set of JIT-compiled sources with the precompiled kernel objects they link against. Container constructors only capture the units' inputs. The actual compilation happens when `CodeContainer::compile()` (or `compile_in_parallel`) runs, which drives each unit's `LTOIRModule` (`include/dbcompiler/ltoir_module.hpp`) through these steps:
 
-1. **NVRTC compile** -- Each runtime CUDA source string is compiled to LTO-IR using NVRTC with the `-dlto` flag, targeting the current device's compute capability (`-arch=sm_XX`).
+1. **NVRTC compile** -- Each runtime CUDA source string is compiled to LTO-IR using NVRTC with the `-dlto` flag, targeting the current device's compute capability (`-arch=sm_XX`). Every fragment is force-included with the shared JIT prelude (`--pre-include=dbcompiler/nvrtc/jit_prelude.cuh`), so all fragment translation units start with an identical include sequence and share one precompiled header. The precompiled header is created once per process (`--create-pch`) and consumed by each fragment compile with `--use-pch` from NVRTC's in-memory PCH heap. Creation failure falls back to automatic `--pch`, and a failed compile is retried once without PCH options, so a PCH problem can never fail a fragment.
 2. **libNVVM compile** -- Each runtime LLVM bitcode buffer is compiled to LTO-IR using libNVVM with `-gen-lto` (`-arch=compute_XX`). Bitcode is produced by the LLVM codegen entry points under `include/dbcompiler/llvm/` walking an `Expression` AST and serializing the resulting `llvm::Module`; see [Expression AST and LLVM IR emission](#expression-ast-and-llvm-ir-emission) below.
 3. **Load kernel objects** -- The precompiled kernel LTO-IR object files are read from disk.
 4. **nvJitLink** -- All LTO-IR inputs (NVRTC outputs + libNVVM outputs + kernel objects) are linked together with the `-lto` flag. This resolves the `extern "C" __device__` stubs against the runtime definitions and produces a cubin.
 5. **Module load** -- The cubin is loaded into a `CUmodule` via the CUDA driver API. Kernel function handles are extracted with `cuModuleGetFunction` (exposed via `LTOIRModule::get_function`).
 
-`LTOIRModule`'s constructor takes both `NvrtcSource` and `NvvmSource` vectors. In practice a single predicate uses one path or the other -- hand-written CUDA source goes through NVRTC, AST-built predicates go through libNVVM -- but the two streams of LTO-IR can be mixed if needed.
+`LTOIRModule`'s source-taking constructor accepts both `NvrtcSource` and `NvvmSource` vectors. In practice a single predicate uses one path or the other -- hand-written CUDA source goes through NVRTC, AST-built predicates go through libNVVM -- but the two streams of LTO-IR can be mixed if needed.
 
-`JitTimings` records the wall-clock duration of each phase plus the sizes of the LTO-IR inputs and resulting cubin for profiling.
+`JitTimings` records the duration of each phase plus the sizes of the LTO-IR inputs and resulting cubin for profiling. The compile phases sum the per-source host times, which can exceed wall time under parallel compilation.
+
+### Parallel compilation
+
+`compile_in_parallel` (`include/dbcompiler/runtime/compile.hpp`) compiles a batch of code containers on multiple host threads. It does not call `CodeContainer::compile()`. Instead, it gathers every container's link units and directly drives the units' private per-source compile tasks and link step that `compile()` wraps serially. Every NVRTC/libNVVM source across all link units goes into one flat task pool, so a unit with many sources spreads across workers instead of serializing on one thread. There is no barrier between compiling and linking. The worker that finishes a unit's last source immediately links, loads, and resolves that unit. Units are dispensed in descending kernel-object size (a proxy for LTO link codegen time) so the longest link, which bounds the batch, starts as early as possible. Worker threads adopt the caller's current CUDA context.
+
+Multi-kernel operators (`LocalGroupbyCodeContainer`, `GlobalGroupbyCodeContainer`) create one link unit per kernel, pairing each kernel object with copies of exactly the fragments its kernel references, so the links run concurrently instead of as one monolithic link. Fragments referenced by several kernels are compiled once per unit, and the NVVM constructors pass the whole groupby bitcode to every unit, relying on LTO dead-stripping.
 
 ## Expression AST and LLVM IR emission
 

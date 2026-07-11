@@ -44,15 +44,15 @@ enum class JoinBuildSide { left, right };
 /**
  * @brief Compiled join build fragment linked with the precompiled multimap build kernel.
  *
- * Routes the caller's build-side logical hasher (`row_hash_left` for build-left, `row_hash_right`
- * for build-right / distinct-inner) into the kernel's `row_hash_build` symbol via a generated shim,
- * then links it with `join_build_kernel`. The build kernel does not use `row_predicate` -- it is a
- * multimap and performs no key comparison.
+ * The caller's build-side logical hasher (`row_hash_left` for build-left, `row_hash_right` for
+ * build-right / distinct-inner) is routed into the kernel's `row_hash_build` symbol via a
+ * generated shim. The build kernel does not use `row_predicate` -- it is a multimap and performs
+ * no key comparison.
  */
-class JoinBuildCodeContainer {
+class JoinBuildCodeContainer : public CodeContainer {
  public:
   /**
-   * @brief Compiles the build hasher and links it with the multimap build kernel.
+   * @brief Captures the build hasher to compile and link with the multimap build kernel.
    *
    * @param[in] build_hasher Source defining the build-side logical hasher: `row_hash_left` when
    *                         `build_side == left`, or `row_hash_right` when `build_side == right`.
@@ -62,21 +62,14 @@ class JoinBuildCodeContainer {
   JoinBuildCodeContainer(NvrtcSource build_hasher, JoinBuildSide build_side);
 
   /**
-   * @brief Returns the JIT compilation timing breakdown.
-   */
-  [[nodiscard]] JitTimings const& jit_timings() const;
-
-  /**
    * @brief Returns the compiled multimap build kernel.
    */
   [[nodiscard]] CUfunction build_kernel() const;
 
-  JoinBuildCodeContainer(JoinBuildCodeContainer const&)            = delete;
-  JoinBuildCodeContainer& operator=(JoinBuildCodeContainer const&) = delete;
-
  private:
-  LTOIRModule ltoir_module_;
-  CUfunction build_kernel_;
+  void resolve_kernels(LTOIRModule const& module);
+
+  CUfunction build_kernel_{};
 };
 
 /**

@@ -53,6 +53,7 @@ identical so the two binaries are diff-comparable on the same input.
 #include <dbcompiler/operator/table_scan.hpp>
 #include <dbcompiler/plan/aggregate.hpp>
 #include <dbcompiler/plan/expression.hpp>
+#include <dbcompiler/runtime/compile.hpp>
 #include <dbcompiler/runtime/execute.hpp>
 #include <dbcompiler/table/cudf_conversion.hpp>
 #include <dbcompiler/types.hpp>
@@ -203,6 +204,7 @@ int main(int argc, char** argv)
   auto const aggregates = build_q1_aggregates();
   dbcompiler::AggregationNode agg_node{input, predicate, aggregates, keys};
 
+  dbcompiler::initialize_jit_compiler();
   auto const jit_start                = std::chrono::steady_clock::now();
   auto local_bitcode                  = dbcompiler::emit_local_groupby(agg_node.predicate(),
                                                                        agg_node.key_expressions(),
@@ -220,6 +222,7 @@ int main(int argc, char** argv)
                                                    std::move(local_bitcode.filter_source),
                                                    /*use_preagg=*/true};
   dbcompiler::GlobalGroupbyCodeContainer global_code{std::move(global_bitcode.groupby_source)};
+  dbcompiler::compile_in_parallel({&local_code, &global_code});
   auto const jit_end = std::chrono::steady_clock::now();
 
   std::unique_ptr<dbcompiler::Table> result;

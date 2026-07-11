@@ -35,34 +35,22 @@ ReduceCodeContainer::ReduceCodeContainer(NvrtcSource init_source,
                                          NvrtcSource update_source,
                                          NvrtcSource merge_source,
                                          NvrtcSource extract_source)
-  : ltoir_module_{{std::move(init_source),
-                   std::move(update_source),
-                   std::move(merge_source),
-                   std::move(extract_source)},
-                  {},
-                  {KernelObject{REDUCE_UNFILTERED_KERNEL_LTOIR_PATH, "reduce_unfiltered_kernel"}}},
-    init_kernel_{ltoir_module_.get_function("reduce_init_kernel")},
-    accumulate_kernel_{ltoir_module_.get_function("reduce_accumulate_kernel")},
-    extract_kernel_{ltoir_module_.get_function("reduce_extract_kernel")}
 {
-  // Opt the accumulate kernel into its max dynamic shared memory once, at construction, so launch()
-  // never mutates the (shared) function attribute (a data race across concurrent operators). See
-  // set_max_dynamic_shared_memory.
-  set_max_dynamic_shared_memory(accumulate_kernel_);
+  add_link_unit({std::move(init_source),
+                 std::move(update_source),
+                 std::move(merge_source),
+                 std::move(extract_source)},
+                {},
+                {KernelObject{REDUCE_UNFILTERED_KERNEL_LTOIR_PATH, "reduce_unfiltered_kernel"}},
+                [this](LTOIRModule const& module) { resolve_kernels(module); });
 }
 
 ReduceCodeContainer::ReduceCodeContainer(NvvmSource source)
-  : ltoir_module_{{},
-                  {std::move(source)},
-                  {KernelObject{REDUCE_UNFILTERED_KERNEL_LTOIR_PATH, "reduce_unfiltered_kernel"}}},
-    init_kernel_{ltoir_module_.get_function("reduce_init_kernel")},
-    accumulate_kernel_{ltoir_module_.get_function("reduce_accumulate_kernel")},
-    extract_kernel_{ltoir_module_.get_function("reduce_extract_kernel")}
 {
-  // Opt the accumulate kernel into its max dynamic shared memory once, at construction, so launch()
-  // never mutates the (shared) function attribute (a data race across concurrent operators). See
-  // set_max_dynamic_shared_memory.
-  set_max_dynamic_shared_memory(accumulate_kernel_);
+  add_link_unit({},
+                {std::move(source)},
+                {KernelObject{REDUCE_UNFILTERED_KERNEL_LTOIR_PATH, "reduce_unfiltered_kernel"}},
+                [this](LTOIRModule const& module) { resolve_kernels(module); });
 }
 
 ReduceCodeContainer::ReduceCodeContainer(NvrtcSource init_source,
@@ -70,38 +58,35 @@ ReduceCodeContainer::ReduceCodeContainer(NvrtcSource init_source,
                                          NvrtcSource merge_source,
                                          NvrtcSource extract_source,
                                          NvrtcSource filter_source)
-  : ltoir_module_{{std::move(init_source),
-                   std::move(update_source),
-                   std::move(merge_source),
-                   std::move(extract_source),
-                   std::move(filter_source)},
-                  {},
-                  {KernelObject{REDUCE_FILTERED_KERNEL_LTOIR_PATH, "reduce_filtered_kernel"}}},
-    init_kernel_{ltoir_module_.get_function("reduce_init_kernel")},
-    accumulate_kernel_{ltoir_module_.get_function("reduce_accumulate_kernel")},
-    extract_kernel_{ltoir_module_.get_function("reduce_extract_kernel")}
 {
-  // Opt the accumulate kernel into its max dynamic shared memory once, at construction, so launch()
-  // never mutates the (shared) function attribute (a data race across concurrent operators). See
-  // set_max_dynamic_shared_memory.
-  set_max_dynamic_shared_memory(accumulate_kernel_);
+  add_link_unit({std::move(init_source),
+                 std::move(update_source),
+                 std::move(merge_source),
+                 std::move(extract_source),
+                 std::move(filter_source)},
+                {},
+                {KernelObject{REDUCE_FILTERED_KERNEL_LTOIR_PATH, "reduce_filtered_kernel"}},
+                [this](LTOIRModule const& module) { resolve_kernels(module); });
 }
 
 ReduceCodeContainer::ReduceCodeContainer(NvvmSource agg_source, NvvmSource filter_source)
-  : ltoir_module_{{},
-                  {std::move(agg_source), std::move(filter_source)},
-                  {KernelObject{REDUCE_FILTERED_KERNEL_LTOIR_PATH, "reduce_filtered_kernel"}}},
-    init_kernel_{ltoir_module_.get_function("reduce_init_kernel")},
-    accumulate_kernel_{ltoir_module_.get_function("reduce_accumulate_kernel")},
-    extract_kernel_{ltoir_module_.get_function("reduce_extract_kernel")}
 {
-  // Opt the accumulate kernel into its max dynamic shared memory once, at construction, so launch()
+  add_link_unit({},
+                {std::move(agg_source), std::move(filter_source)},
+                {KernelObject{REDUCE_FILTERED_KERNEL_LTOIR_PATH, "reduce_filtered_kernel"}},
+                [this](LTOIRModule const& module) { resolve_kernels(module); });
+}
+
+void ReduceCodeContainer::resolve_kernels(LTOIRModule const& module)
+{
+  init_kernel_       = module.get_function("reduce_init_kernel");
+  accumulate_kernel_ = module.get_function("reduce_accumulate_kernel");
+  extract_kernel_    = module.get_function("reduce_extract_kernel");
+  // Opt the accumulate kernel into its max dynamic shared memory once, at compilation, so launch()
   // never mutates the (shared) function attribute (a data race across concurrent operators). See
   // set_max_dynamic_shared_memory.
   set_max_dynamic_shared_memory(accumulate_kernel_);
 }
-
-JitTimings const& ReduceCodeContainer::jit_timings() const { return ltoir_module_.jit_timings(); }
 
 CUfunction ReduceCodeContainer::init_kernel() const { return init_kernel_; }
 CUfunction ReduceCodeContainer::accumulate_kernel() const { return accumulate_kernel_; }

@@ -48,15 +48,15 @@ std::vector<NvrtcSource> rle_probe_sources(NvrtcSource hash, NvrtcSource residua
 
 RleSemiJoinBuildLeftProbeCodeContainer::RleSemiJoinBuildLeftProbeCodeContainer(NvrtcSource hash,
                                                                                NvrtcSource residual)
-  : ltoir_module_{rle_probe_sources(std::move(hash), std::move(residual)),
-                  {},
-                  {KernelObject{RLE_SEMI_JOIN_PROBE_LTOIR_PATH, "rle_semi_join_probe_kernel"}}},
-    probe_kernel_{ltoir_module_.get_function("rle_semi_join_probe_kernel")}
 {
+  add_link_unit(rle_probe_sources(std::move(hash), std::move(residual)),
+                {},
+                {KernelObject{RLE_SEMI_JOIN_PROBE_LTOIR_PATH, "rle_semi_join_probe_kernel"}},
+                [this](LTOIRModule const& module) { resolve_kernels(module); });
 }
 
-JitTimings const& RleSemiJoinBuildLeftProbeCodeContainer::jit_timings() const
-{ return ltoir_module_.jit_timings(); }
+void RleSemiJoinBuildLeftProbeCodeContainer::resolve_kernels(LTOIRModule const& module)
+{ probe_kernel_ = module.get_function("rle_semi_join_probe_kernel"); }
 
 CUfunction RleSemiJoinBuildLeftProbeCodeContainer::probe_kernel() const { return probe_kernel_; }
 

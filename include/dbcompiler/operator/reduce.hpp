@@ -45,10 +45,6 @@ constexpr SizeType reduce_default_tile_rows = 1024;
 /**
  * @brief Compiled reduce aggregate fragments linked with the precompiled reduce kernels.
  *
- * Compiles the four user-provided aggregate fragments (init / update / merge / extract) into LTO
- * IR, then links them with the precompiled reduce kernel LTO IR using nvJitLink to produce
- * ready-to-launch CUDA kernels.
- *
  * The constructor overloads select between the NVRTC and libNVVM compile paths via the
  * argument type. The four fragments must define these symbols (the NVRTC path expects one symbol
  * per source; the NVVM path expects all four in a single bitcode module):
@@ -73,11 +69,11 @@ constexpr SizeType reduce_default_tile_rows = 1024;
  * filter source link a filter-free accumulate kernel, so unfiltered callers do not need to provide
  * or compile a match-all predicate.
  */
-class ReduceCodeContainer {
+class ReduceCodeContainer : public CodeContainer {
  public:
   /**
-   * @brief Compiles four NVRTC sources (one per fragment) and links them with the reduce kernel
-   * LTO IR.
+   * @brief Captures four NVRTC sources (one per fragment) to compile and link with the reduce
+   * kernel LTO IR.
    *
    * @param[in] init_source    NVRTC source defining `aggregate_init`.
    * @param[in] update_source  NVRTC source defining `aggregate_update`.
@@ -90,8 +86,8 @@ class ReduceCodeContainer {
                       NvrtcSource extract_source);
 
   /**
-   * @brief Compiles a single libNVVM bitcode buffer containing all four aggregate symbols and
-   * links it with the reduce kernel LTO IR.
+   * @brief Captures a single libNVVM bitcode buffer containing all four aggregate symbols to
+   * compile and link with the reduce kernel LTO IR.
    *
    * Use this overload when the fragments are emitted programmatically (e.g. from a query plan):
    * an LLVM module naturally holds all four `aggregate_*` functions, sharing types and decls.
@@ -103,8 +99,8 @@ class ReduceCodeContainer {
   explicit ReduceCodeContainer(NvvmSource source);
 
   /**
-   * @brief Compiles four NVRTC aggregate fragments and one NVRTC filter fragment, then links
-   * them with the reduce kernel LTO IR.
+   * @brief Captures four NVRTC aggregate fragments and one NVRTC filter fragment to compile and
+   * link with the reduce kernel LTO IR.
    *
    * @param[in] init_source    NVRTC source defining `aggregate_init`.
    * @param[in] update_source  NVRTC source defining `aggregate_update`.
@@ -119,8 +115,8 @@ class ReduceCodeContainer {
                       NvrtcSource filter_source);
 
   /**
-   * @brief Compiles an aggregate libNVVM bitcode buffer and a separate filter libNVVM bitcode
-   * buffer, then links them with the reduce kernel LTO IR.
+   * @brief Captures an aggregate libNVVM bitcode buffer and a separate filter libNVVM bitcode
+   * buffer to compile and link with the reduce kernel LTO IR.
    *
    * The two bitcodes are kept as independent `NvvmSource`s rather than fused into one module
    * so the aggregate emitter and the filter emitter can stay decoupled. Sharing types or
@@ -131,11 +127,6 @@ class ReduceCodeContainer {
    * @param[in] filter_source  LLVM bitcode defining `filter_predicate`.
    */
   ReduceCodeContainer(NvvmSource agg_source, NvvmSource filter_source);
-
-  /**
-   * @brief Returns the JIT compilation timing breakdown.
-   */
-  [[nodiscard]] JitTimings const& jit_timings() const;
 
   /**
    * @brief Returns the compiled init kernel function handle.
@@ -152,14 +143,12 @@ class ReduceCodeContainer {
    */
   [[nodiscard]] CUfunction extract_kernel() const;
 
-  ReduceCodeContainer(ReduceCodeContainer const&)            = delete;
-  ReduceCodeContainer& operator=(ReduceCodeContainer const&) = delete;
-
  private:
-  LTOIRModule ltoir_module_;
-  CUfunction init_kernel_;
-  CUfunction accumulate_kernel_;
-  CUfunction extract_kernel_;
+  void resolve_kernels(LTOIRModule const& module);
+
+  CUfunction init_kernel_{};
+  CUfunction accumulate_kernel_{};
+  CUfunction extract_kernel_{};
 };
 
 /**

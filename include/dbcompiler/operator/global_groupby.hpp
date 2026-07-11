@@ -31,10 +31,9 @@ namespace dbcompiler {
 /**
  * @brief Compiled global-groupby fragments linked with precompiled groupby kernels.
  *
- * Compiles caller-supplied hash, equality, aggregate, and extract fragments into LTO IR -- via
- * NVRTC (C++ source ctor) or libNVVM (LLVM bitcode ctor, the codegen path) -- then links them
- * with the precompiled global groupby kernel LTO IR using nvJitLink. The compiled code can be
- * shared across multiple GlobalGroupbyOperator instances.
+ * Takes the hash, equality, aggregate, and extract fragments via NVRTC (C++ source ctor) or
+ * libNVVM (LLVM bitcode ctor, the codegen path); the compiled code can be shared across multiple
+ * GlobalGroupbyOperator instances.
  *
  * Fragment signatures match LocalGroupbyCodeContainer. `row_hash` and `row_equal` define the
  * grouping key. `aggregate_update` folds one row from the table passed to GlobalGroupbyOperator
@@ -42,10 +41,10 @@ namespace dbcompiler {
  * local-to-global chaining, that usually means `aggregate_update` reads the local partial
  * aggregate columns. `aggregate_extract` writes key columns first, then aggregate columns.
  */
-class GlobalGroupbyCodeContainer {
+class GlobalGroupbyCodeContainer : public CodeContainer {
  public:
   /**
-   * @brief Compiles global-groupby fragments via NVRTC.
+   * @brief Captures global-groupby fragments to compile via NVRTC.
    *
    * @param[in] hasher_source     NVRTC source defining `row_hash`.
    * @param[in] comparator_source NVRTC source defining `row_equal`.
@@ -60,7 +59,7 @@ class GlobalGroupbyCodeContainer {
                              NvrtcSource extract_source);
 
   /**
-   * @brief Compiles global-groupby fragments from a single libNVVM bitcode module.
+   * @brief Captures global-groupby fragments to compile from a single libNVVM bitcode module.
    *
    * Entry point for the LLVM codegen path, mirroring ReduceCodeContainer's NVVM ctor. The bitcode
    * must define all five fragment symbols (`row_hash`, `row_equal`, `aggregate_init`,
@@ -69,11 +68,6 @@ class GlobalGroupbyCodeContainer {
    * @param[in] groupby_source libNVVM bitcode defining the five groupby fragments.
    */
   explicit GlobalGroupbyCodeContainer(NvvmSource groupby_source);
-
-  /**
-   * @brief Returns the JIT compilation timing breakdown.
-   */
-  [[nodiscard]] JitTimings const& jit_timings() const;
 
   /**
    * @brief Returns the compiled aggregate-state init kernel.
@@ -90,14 +84,17 @@ class GlobalGroupbyCodeContainer {
    */
   [[nodiscard]] CUfunction extract_kernel() const;
 
-  GlobalGroupbyCodeContainer(GlobalGroupbyCodeContainer const&)            = delete;
-  GlobalGroupbyCodeContainer& operator=(GlobalGroupbyCodeContainer const&) = delete;
-
  private:
-  LTOIRModule ltoir_module_;
-  CUfunction init_kernel_;
-  CUfunction accumulate_kernel_;
-  CUfunction extract_kernel_;
+  // Per-kernel link-unit factories. Each unit gets exactly the JIT fragments its kernel references.
+  void add_init_unit(std::vector<NvrtcSource> nvrtc_sources, std::vector<NvvmSource> nvvm_sources);
+  void add_accumulate_unit(std::vector<NvrtcSource> nvrtc_sources,
+                           std::vector<NvvmSource> nvvm_sources);
+  void add_extract_unit(std::vector<NvrtcSource> nvrtc_sources,
+                        std::vector<NvvmSource> nvvm_sources);
+
+  CUfunction init_kernel_{};
+  CUfunction accumulate_kernel_{};
+  CUfunction extract_kernel_{};
 };
 
 /**

@@ -33,26 +33,22 @@ namespace dbcompiler {
  * The build is the logical right (with unique keys), so probe is the left: this routes the caller's
  * `row_hash_left` into the probe kernel's `row_hash_probe`.
  */
-class DistinctKeyInnerJoinProbeCodeContainer {
+class DistinctKeyInnerJoinProbeCodeContainer : public CodeContainer {
  public:
   /**
-   * @brief Compiles the probe fragments and links them with the distinct-inner probe kernel.
+   * @brief Captures the probe fragments to compile and link with the distinct-inner probe kernel.
    *
    * @param[in] left_hasher Source defining `row_hash_left` (the probe side).
    * @param[in] predicate   Source defining `row_predicate(left, right)`.
    */
   DistinctKeyInnerJoinProbeCodeContainer(NvrtcSource left_hasher, NvrtcSource predicate);
 
-  [[nodiscard]] JitTimings const& jit_timings() const;
   [[nodiscard]] CUfunction probe_kernel() const;
 
-  DistinctKeyInnerJoinProbeCodeContainer(DistinctKeyInnerJoinProbeCodeContainer const&) = delete;
-  DistinctKeyInnerJoinProbeCodeContainer& operator=(DistinctKeyInnerJoinProbeCodeContainer const&) =
-    delete;
-
  private:
-  LTOIRModule ltoir_module_;
-  CUfunction probe_kernel_;
+  void resolve_kernels(LTOIRModule const& module);
+
+  CUfunction probe_kernel_{};
 };
 
 /**
@@ -99,27 +95,24 @@ class DistinctKeyInnerJoinProbeOperator : public Operator {
  * The build is the logical right and the probe is the logical left, so the caller's `row_hash_left`
  * is routed into `row_hash_probe`.
  */
-class GenericInnerJoinProbeCodeContainer {
+class GenericInnerJoinProbeCodeContainer : public CodeContainer {
  public:
   /**
-   * @brief Compiles the probe fragments and links them with the generic-inner probe kernels.
+   * @brief Captures the probe fragments to compile and link with the generic-inner probe kernels.
    *
    * @param[in] left_hasher Source defining `row_hash_left` (the probe side).
    * @param[in] predicate   Source defining `row_predicate(left, right)`.
    */
   GenericInnerJoinProbeCodeContainer(NvrtcSource left_hasher, NvrtcSource predicate);
 
-  [[nodiscard]] JitTimings const& jit_timings() const;
   [[nodiscard]] CUfunction count_kernel() const;
   [[nodiscard]] CUfunction emit_kernel() const;
 
-  GenericInnerJoinProbeCodeContainer(GenericInnerJoinProbeCodeContainer const&)            = delete;
-  GenericInnerJoinProbeCodeContainer& operator=(GenericInnerJoinProbeCodeContainer const&) = delete;
-
  private:
-  LTOIRModule ltoir_module_;
-  CUfunction count_kernel_;
-  CUfunction emit_kernel_;
+  void resolve_kernels(LTOIRModule const& module);
+
+  CUfunction count_kernel_{};
+  CUfunction emit_kernel_{};
 };
 
 /**

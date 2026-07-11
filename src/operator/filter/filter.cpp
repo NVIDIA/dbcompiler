@@ -31,24 +31,28 @@
 namespace dbcompiler {
 
 FilterCodeContainer::FilterCodeContainer(NvrtcSource source)
-  : ltoir_module_{
-      {std::move(source)}, {}, {KernelObject{FILTER_KERNEL_LTOIR_PATH, "filter_kernel"}}},
-    filter_kernel_{ltoir_module_.get_function("filter_kernel")},
-    // Opt the kernel into its max dynamic shared memory once, at construction, so execute() never
-    // mutates the (shared) function attribute (a data race across concurrent operators).
-    max_dynamic_smem_bytes_{static_cast<SizeType>(set_max_dynamic_shared_memory(filter_kernel_))}
 {
+  add_link_unit({std::move(source)},
+                {},
+                {KernelObject{FILTER_KERNEL_LTOIR_PATH, "filter_kernel"}},
+                [this](LTOIRModule const& module) { resolve_kernels(module); });
 }
 
 FilterCodeContainer::FilterCodeContainer(NvvmSource source)
-  : ltoir_module_{
-      {}, {std::move(source)}, {KernelObject{FILTER_KERNEL_LTOIR_PATH, "filter_kernel"}}},
-    filter_kernel_{ltoir_module_.get_function("filter_kernel")},
-    max_dynamic_smem_bytes_{static_cast<SizeType>(set_max_dynamic_shared_memory(filter_kernel_))}
 {
+  add_link_unit({},
+                {std::move(source)},
+                {KernelObject{FILTER_KERNEL_LTOIR_PATH, "filter_kernel"}},
+                [this](LTOIRModule const& module) { resolve_kernels(module); });
 }
 
-JitTimings const& FilterCodeContainer::jit_timings() const { return ltoir_module_.jit_timings(); }
+void FilterCodeContainer::resolve_kernels(LTOIRModule const& module)
+{
+  filter_kernel_ = module.get_function("filter_kernel");
+  // Opt the kernel into its max dynamic shared memory once, at compilation, so execute() never
+  // mutates the (shared) function attribute (a data race across concurrent operators).
+  max_dynamic_smem_bytes_ = static_cast<SizeType>(set_max_dynamic_shared_memory(filter_kernel_));
+}
 
 CUfunction FilterCodeContainer::filter_kernel() const { return filter_kernel_; }
 

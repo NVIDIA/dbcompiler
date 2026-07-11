@@ -75,6 +75,7 @@ TEST_F(SortTest, AscendingInt32ViaNvrtc)
   dbcompiler::SortCodeContainer code(
     make_comparator("auto const* col0 = static_cast<int const*>(columns[0]);\n"
                     "  return col0[lhs_row_idx] < col0[rhs_row_idx];"));
+  code.compile();
   dbcompiler::SortOperator sort(&code);
 
   std::vector<int32_t> col_data(num_rows);

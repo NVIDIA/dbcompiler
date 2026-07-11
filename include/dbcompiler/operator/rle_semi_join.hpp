@@ -53,17 +53,16 @@ namespace dbcompiler {
 /**
  * @brief Compiled JIT fragments for the run-oriented build-left semi-join probe.
  *
- * Compiles the two probe-side fragments to LTO IR and links them with the precompiled run-oriented
- * probe kernel via nvJitLink, exactly like `SemiJoinBuildLeftProbeCodeContainer`. The fragments
- * define the kernel's query-specific seams:
+ * The two probe-side fragments are linked with the precompiled run-oriented probe kernel and
+ * define its query-specific seams:
  *   * `rle_probe_hash`     hashes one int64 run/key value; must agree with the build-side hasher.
  *   * `rle_probe_residual` the non-key match condition for one (build row, probe row) pair; returns
  *                          true for a pure semi join with no extra condition.
  */
-class RleSemiJoinBuildLeftProbeCodeContainer {
+class RleSemiJoinBuildLeftProbeCodeContainer : public CodeContainer {
  public:
   /**
-   * @brief Compiles the probe fragments and links them with the run-oriented probe kernel.
+   * @brief Captures the probe fragments to compile and link with the run-oriented probe kernel.
    *
    * @param[in] hash     Source defining `rle_probe_hash(long long)`.
    * @param[in] residual Source defining `rle_probe_residual(build_columns, build_row,
@@ -71,16 +70,12 @@ class RleSemiJoinBuildLeftProbeCodeContainer {
    */
   RleSemiJoinBuildLeftProbeCodeContainer(NvrtcSource hash, NvrtcSource residual);
 
-  [[nodiscard]] JitTimings const& jit_timings() const;
   [[nodiscard]] CUfunction probe_kernel() const;
 
-  RleSemiJoinBuildLeftProbeCodeContainer(RleSemiJoinBuildLeftProbeCodeContainer const&) = delete;
-  RleSemiJoinBuildLeftProbeCodeContainer& operator=(RleSemiJoinBuildLeftProbeCodeContainer const&) =
-    delete;
-
  private:
-  LTOIRModule ltoir_module_;
-  CUfunction probe_kernel_;
+  void resolve_kernels(LTOIRModule const& module);
+
+  CUfunction probe_kernel_{};
 };
 
 /**

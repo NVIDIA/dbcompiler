@@ -30,12 +30,9 @@ namespace dbcompiler {
 /**
  * @brief Compiled local-groupby fragments linked with precompiled groupby kernels.
  *
- * Compiles caller-supplied hash, equality, aggregate, and extract fragments into LTO IR -- via
- * NVRTC (C++ source ctors) or libNVVM (LLVM bitcode ctors, the codegen path) -- then links them
- * with the precompiled local groupby kernel LTO IR using nvJitLink. The compiled code can be
- * shared across multiple LocalGroupbyOperator instances.
- *
- * The five required sources must define:
+ * Takes the hash, equality, aggregate, and extract fragments via NVRTC (C++ source ctors) or
+ * libNVVM (LLVM bitcode ctors, the codegen path); the compiled code can be shared across multiple
+ * LocalGroupbyOperator instances. The five required sources must define:
  * @code
  * extern "C" __device__ uint32_t row_hash(
  *     ColumnLayout const* cols, void const* shared_base, SizeType local_idx, SizeType global_idx);
@@ -60,10 +57,10 @@ namespace dbcompiler {
  * returns true participate in the groupby. Constructors with `use_preagg=true` also link the two
  * shared-memory preaggregation kernels used by LocalGroupbyOperator's low-cardinality fast path.
  */
-class LocalGroupbyCodeContainer {
+class LocalGroupbyCodeContainer : public CodeContainer {
  public:
   /**
-   * @brief Compiles unfiltered local-groupby fragments via NVRTC.
+   * @brief Captures unfiltered local-groupby fragments to compile via NVRTC.
    *
    * @param[in] hasher_source     NVRTC source defining `row_hash`.
    * @param[in] comparator_source NVRTC source defining `row_equal`.
@@ -80,7 +77,7 @@ class LocalGroupbyCodeContainer {
                             bool use_preagg = false);
 
   /**
-   * @brief Compiles filtered local-groupby fragments via NVRTC.
+   * @brief Captures filtered local-groupby fragments to compile via NVRTC.
    *
    * The filter source must define
    * `bool filter_predicate(ColumnLayout const* cols, void const* shared_base,
@@ -104,7 +101,8 @@ class LocalGroupbyCodeContainer {
                             bool use_preagg = false);
 
   /**
-   * @brief Compiles unfiltered local-groupby fragments from a single libNVVM bitcode module.
+   * @brief Captures unfiltered local-groupby fragments to compile from a single libNVVM bitcode
+   * module.
    *
    * Entry point for the LLVM codegen path, mirroring ReduceCodeContainer's NVVM ctor. The bitcode
    * must define all five fragment symbols (`row_hash`, `row_equal`, `aggregate_init`,
@@ -116,7 +114,7 @@ class LocalGroupbyCodeContainer {
   explicit LocalGroupbyCodeContainer(NvvmSource groupby_source, bool use_preagg = false);
 
   /**
-   * @brief Compiles filtered local-groupby fragments from libNVVM bitcode.
+   * @brief Captures filtered local-groupby fragments to compile from libNVVM bitcode.
    *
    * @param[in] groupby_source libNVVM bitcode defining the five groupby fragments.
    * @param[in] filter_source  libNVVM bitcode defining `filter_predicate`.
@@ -125,11 +123,6 @@ class LocalGroupbyCodeContainer {
   LocalGroupbyCodeContainer(NvvmSource groupby_source,
                             NvvmSource filter_source,
                             bool use_preagg = false);
-
-  /**
-   * @brief Returns the JIT compilation timing breakdown.
-   */
-  [[nodiscard]] JitTimings const& jit_timings() const;
 
   /**
    * @brief Returns the compiled aggregate-state init kernel.
@@ -156,16 +149,25 @@ class LocalGroupbyCodeContainer {
    */
   [[nodiscard]] CUfunction preagg_aggregate_kernel() const;
 
-  LocalGroupbyCodeContainer(LocalGroupbyCodeContainer const&)            = delete;
-  LocalGroupbyCodeContainer& operator=(LocalGroupbyCodeContainer const&) = delete;
-
  private:
-  LTOIRModule ltoir_module_;
-  CUfunction init_kernel_;
-  CUfunction accumulate_kernel_;
-  CUfunction extract_kernel_;
-  CUfunction preagg_mapping_kernel_{nullptr};
-  CUfunction preagg_aggregate_kernel_{nullptr};
+  // Per-kernel link-unit factories. Each unit gets exactly the JIT fragments its kernel references.
+  void add_init_unit(std::vector<NvrtcSource> nvrtc_sources, std::vector<NvvmSource> nvvm_sources);
+  void add_accumulate_unit(std::vector<NvrtcSource> nvrtc_sources,
+                           std::vector<NvvmSource> nvvm_sources,
+                           bool has_filter);
+  void add_extract_unit(std::vector<NvrtcSource> nvrtc_sources,
+                        std::vector<NvvmSource> nvvm_sources);
+  void add_preagg_units(std::vector<NvrtcSource> mapping_nvrtc_sources,
+                        std::vector<NvvmSource> mapping_nvvm_sources,
+                        std::vector<NvrtcSource> aggregate_nvrtc_sources,
+                        std::vector<NvvmSource> aggregate_nvvm_sources,
+                        bool has_filter);
+
+  CUfunction init_kernel_{};
+  CUfunction accumulate_kernel_{};
+  CUfunction extract_kernel_{};
+  CUfunction preagg_mapping_kernel_{};
+  CUfunction preagg_aggregate_kernel_{};
 };
 
 /**

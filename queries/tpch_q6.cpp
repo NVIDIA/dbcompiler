@@ -32,6 +32,7 @@ where
 #include <dbcompiler/operator/base.hpp>
 #include <dbcompiler/operator/reduce.hpp>
 #include <dbcompiler/operator/table_scan.hpp>
+#include <dbcompiler/runtime/compile.hpp>
 #include <dbcompiler/runtime/execute.hpp>
 #include <dbcompiler/types.hpp>
 
@@ -182,12 +183,14 @@ int main(int argc, char** argv)
   stream.synchronize();
 
   // 2. JIT compile the four aggregate fragments and the filter predicate.
+  dbcompiler::initialize_jit_compiler();
   auto const jit_start = std::chrono::steady_clock::now();
   dbcompiler::ReduceCodeContainer code(dbcompiler::NvrtcSource{init_src, "aggregate_init.cu"},
                                        dbcompiler::NvrtcSource{update_src, "aggregate_update.cu"},
                                        dbcompiler::NvrtcSource{merge_src, "aggregate_merge.cu"},
                                        dbcompiler::NvrtcSource{extract_src, "aggregate_extract.cu"},
                                        dbcompiler::NvrtcSource{filter_src, "filter_predicate.cu"});
+  dbcompiler::compile_in_parallel({&code});
   auto const jit_end = std::chrono::steady_clock::now();
 
   std::unique_ptr<dbcompiler::Table> result;

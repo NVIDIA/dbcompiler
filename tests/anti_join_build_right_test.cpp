@@ -59,6 +59,7 @@ std::vector<int32_t> run_anti(NvrtcSource left_hasher,
                               bool enable_bloom_filter = false)
 {
   JoinBuildCodeContainer build_code(std::move(right_hasher), JoinBuildSide::right);
+  build_code.compile();
   JoinBuildMultiChunkOperator build(&build_code, {}, {}, enable_bloom_filter);
   std::unique_ptr<Table> ignored;
   for (auto& chunk : right_chunks) {
@@ -67,6 +68,7 @@ std::vector<int32_t> run_anti(NvrtcSource left_hasher,
   build.finalize(stream, mr);
 
   AntiJoinBuildRightProbeCodeContainer probe_code(std::move(left_hasher), std::move(predicate));
+  probe_code.compile();
   AntiJoinBuildRightProbeOperator probe(&probe_code, &build);
 
   std::vector<int32_t> survivors;

@@ -55,6 +55,7 @@ order by
 #include <dbcompiler/operator/single_emitter.hpp>
 #include <dbcompiler/operator/sort.hpp>
 #include <dbcompiler/operator/table_scan.hpp>
+#include <dbcompiler/runtime/compile.hpp>
 #include <dbcompiler/runtime/execute.hpp>
 #include <dbcompiler/table/table.hpp>
 #include <dbcompiler/types.hpp>
@@ -543,6 +544,7 @@ int main(int argc, char** argv)
   std::vector<DataType> const agg_column_types  = {DataType{DataType::DECIMAL64, /*scale=*/4}};
   constexpr dbcompiler::SizeType sum_state_size = sizeof(int64_t);
 
+  dbcompiler::initialize_jit_compiler();
   auto const jit_start = std::chrono::steady_clock::now();
 
   // One build-right hasher on column 0, shared by the three dimension builds (part, supplier,
@@ -588,6 +590,18 @@ int main(int argc, char** argv)
     NvrtcSource{global_update_src, "aggregate_update.cu"},
     NvrtcSource{global_extract_src, "aggregate_extract.cu"});
   dbcompiler::SortCodeContainer sort_code(NvrtcSource{sort_less_src, "sort_less.cu"});
+
+  dbcompiler::compile_in_parallel({&right_build_col0_code,
+                                   &build_join2_code,
+                                   &part_filter_code,
+                                   &join1_code,
+                                   &join2_code,
+                                   &join3_code,
+                                   &join4_code,
+                                   &join5_code,
+                                   &local_code,
+                                   &global_code,
+                                   &sort_code});
 
   auto const jit_end = std::chrono::steady_clock::now();
 

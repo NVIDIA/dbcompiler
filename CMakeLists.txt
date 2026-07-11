@@ -74,6 +74,7 @@ add_library(dbcompiler
   src/compression/for_bitpack.cu
   src/compression/rle.cu
   src/ltoir_module.cpp
+  src/operator/code_container.cpp
   src/operator/filter/filter.cpp
   src/operator/anti_join/anti_join.cpp
   src/operator/inner_join/distinct_key_inner_join.cpp
@@ -108,6 +109,7 @@ add_library(dbcompiler
   src/operator/reduce/reduce.cpp
   src/primitive/concatenate.cu
   src/primitive/hash_map.cpp
+  src/runtime/compile.cpp
   src/runtime/execute.cpp
   src/runtime/thp_host_memory_resource.cpp
   src/table/null_mask.cu

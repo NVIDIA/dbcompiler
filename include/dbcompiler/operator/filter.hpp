@@ -39,18 +39,14 @@ constexpr SizeType filter_default_tile_rows = 1024;
 /**
  * @brief Compiled filter predicate code ready for execution.
  *
- * Compiles a caller-supplied predicate source into LTO IR via NVRTC or libNVVM, then links
- * it with the pre-compiled filter kernel LTO IR object using nvJitLink to produce a
- * ready-to-launch CUDA kernel. The compiled code can be shared across multiple
- * FilterOperator instances.
- *
- * The two constructor overloads select between the NVRTC and libNVVM compile paths via the
- * argument type.
+ * Links the caller-supplied predicate with the pre-compiled filter kernel; the compiled code can
+ * be shared across multiple FilterOperator instances. The two constructor overloads select
+ * between the NVRTC and libNVVM compile paths via the argument type.
  */
-class FilterCodeContainer {
+class FilterCodeContainer : public CodeContainer {
  public:
   /**
-   * @brief Compiles a predicate via NVRTC and links it with the filter kernel LTO IR.
+   * @brief Captures a predicate to compile via NVRTC and link with the filter kernel LTO IR.
    *
    * @param[in] source CUDA source wrapped as an NvrtcSource. The source must define
    * @code
@@ -65,17 +61,12 @@ class FilterCodeContainer {
   explicit FilterCodeContainer(NvrtcSource source);
 
   /**
-   * @brief Compiles a predicate bitcode buffer via libNVVM and links it with the filter
+   * @brief Captures a predicate bitcode buffer to compile via libNVVM and link with the filter
    * kernel LTO IR.
    *
    * @param[in] source LLVM bitcode wrapped as an NvvmSource.
    */
   explicit FilterCodeContainer(NvvmSource source);
-
-  /**
-   * @brief Returns the JIT compilation timing breakdown.
-   */
-  [[nodiscard]] JitTimings const& jit_timings() const;
 
   /**
    * @brief Returns the compiled kernel function handle.
@@ -84,17 +75,15 @@ class FilterCodeContainer {
 
   /**
    * @brief Returns the kernel's dynamic shared-memory ceiling (opt-in limit minus the kernel's
-   * static shared usage), set once at construction.
+   * static shared usage), set once during compilation.
    */
   [[nodiscard]] SizeType max_dynamic_smem_bytes() const;
 
-  FilterCodeContainer(FilterCodeContainer const&)            = delete;
-  FilterCodeContainer& operator=(FilterCodeContainer const&) = delete;
-
  private:
-  LTOIRModule ltoir_module_;
-  CUfunction filter_kernel_;
-  SizeType max_dynamic_smem_bytes_;
+  void resolve_kernels(LTOIRModule const& module);
+
+  CUfunction filter_kernel_{};
+  SizeType max_dynamic_smem_bytes_{};
 };
 
 /**

@@ -41,6 +41,7 @@ input.
 #include <dbcompiler/operator/table_scan.hpp>
 #include <dbcompiler/plan/aggregate.hpp>
 #include <dbcompiler/plan/expression.hpp>
+#include <dbcompiler/runtime/compile.hpp>
 #include <dbcompiler/runtime/execute.hpp>
 #include <dbcompiler/types.hpp>
 
@@ -180,6 +181,7 @@ int main(int argc, char** argv)
   // 3. Lower the node to libNVVM bitcode (aggregate + filter) via the LLVM emitter.
   // state_size and output_column_types come back from the emitter so the host does not
   // have to mirror the SUM-output rule (DECIMAL64(2) * DECIMAL64(2) -> DECIMAL64(4)).
+  dbcompiler::initialize_jit_compiler();
   auto const jit_start = std::chrono::steady_clock::now();
   // Stage only l_shipdate (col 3) -- the narrowest, most selective predicate column -- to mirror
   // the hand-coded NVRTC path (tpch_q6.cpp). The same set must feed emit_reduce and ReduceOperator
@@ -189,6 +191,7 @@ int main(int argc, char** argv)
     agg_node.predicate(), agg_node.aggregates(), /*num_input_columns=*/4u, preload_columns);
   dbcompiler::ReduceCodeContainer code{std::move(bitcode.aggregate_source),
                                        std::move(bitcode.filter_source)};
+  dbcompiler::compile_in_parallel({&code});
   auto const jit_end = std::chrono::steady_clock::now();
 
   std::unique_ptr<dbcompiler::Table> result;

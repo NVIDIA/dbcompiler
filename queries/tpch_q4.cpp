@@ -50,6 +50,7 @@ order by
 #include <dbcompiler/operator/single_emitter.hpp>
 #include <dbcompiler/operator/sort.hpp>
 #include <dbcompiler/operator/table_scan.hpp>
+#include <dbcompiler/runtime/compile.hpp>
 #include <dbcompiler/runtime/execute.hpp>
 #include <dbcompiler/table/table.hpp>
 #include <dbcompiler/types.hpp>
@@ -368,6 +369,7 @@ int main(int argc, char** argv)
   std::vector<DataType> const agg_column_types    = {DataType{DataType::INT64}};
   constexpr dbcompiler::SizeType count_state_size = sizeof(int64_t);
 
+  dbcompiler::initialize_jit_compiler();
   auto const jit_start = std::chrono::steady_clock::now();
 
   dbcompiler::FilterCodeContainer orders_filter_code(
@@ -391,6 +393,9 @@ int main(int argc, char** argv)
     dbcompiler::NvrtcSource{count_global_update_src, "aggregate_update.cu"},
     dbcompiler::NvrtcSource{global_groupby_extract_src, "aggregate_extract.cu"});
   dbcompiler::SortCodeContainer sort_code(dbcompiler::NvrtcSource{sort_less_src, "sort_less.cu"});
+
+  dbcompiler::compile_in_parallel(
+    {&orders_filter_code, &build_code, &semi_join_code, &local_code, &global_code, &sort_code});
 
   auto const jit_end = std::chrono::steady_clock::now();
 

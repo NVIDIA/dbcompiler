@@ -91,6 +91,7 @@ add_library(dbcompiler
   src/operator/project/project.cpp
   src/operator/rle_semi_join/rle_semi_join.cpp
   src/operator/semi_join/semi_join.cpp
+  src/operator/sort/precompiled_sort.cu
   src/operator/sort/sort.cpp
   src/operator/sort/sort_helper.cu
   src/operator/table_scan/table_scan.cpp

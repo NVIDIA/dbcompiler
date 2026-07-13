@@ -302,19 +302,6 @@ extern "C" __device__ void aggregate_extract(ColumnLayout const* input_cols,
 }
 )";
 
-// ORDER BY o_orderpriority (output key column 0), ascending.
-std::string const sort_less_src = R"(
-#include <dbcompiler/nvrtc/row_comparator.cuh>
-
-using namespace dbcompiler;
-
-extern "C" __device__ bool sort_less(void const* const* columns,
-                                     unsigned int lhs_row_idx,
-                                     unsigned int rhs_row_idx) {
-  return string_column_compare(columns, 0, lhs_row_idx, columns, 0, rhs_row_idx) < 0;
-}
-)";
-
 double to_ms(std::chrono::steady_clock::duration duration)
 { return std::chrono::duration_cast<std::chrono::microseconds>(duration).count() / 1e3; }
 
@@ -391,10 +378,9 @@ int main(int argc, char** argv)
     dbcompiler::NvrtcSource{count_init_src, "aggregate_init.cu"},
     dbcompiler::NvrtcSource{count_global_update_src, "aggregate_update.cu"},
     dbcompiler::NvrtcSource{global_groupby_extract_src, "aggregate_extract.cu"});
-  dbcompiler::SortCodeContainer sort_code(dbcompiler::NvrtcSource{sort_less_src, "sort_less.cu"});
 
   dbcompiler::compile_in_parallel(
-    {&orders_filter_code, &build_code, &rle_probe_code, &local_code, &global_code, &sort_code});
+    {&orders_filter_code, &build_code, &rle_probe_code, &local_code, &global_code});
 
   auto const jit_end = std::chrono::steady_clock::now();
 
@@ -451,7 +437,7 @@ int main(int argc, char** argv)
 
       // ORDER BY o_orderpriority.
       dbcompiler::SingleEmitter<dbcompiler::GlobalGroupbyOperator> emit_groupby(&global_groupby);
-      dbcompiler::GlobalSortOperator global_sort(&sort_code);
+      dbcompiler::PrecompiledGlobalSortOperator global_sort({{.column_idx = 0}});
       dbcompiler::Operator* sort_pipeline[] = {&emit_groupby, &global_sort};
       dbcompiler::execute_single_thread(sort_pipeline, stream, mr);
 

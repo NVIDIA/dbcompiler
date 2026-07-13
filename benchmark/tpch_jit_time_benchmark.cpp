@@ -16,14 +16,10 @@
 // JitTimings breakdown per container, modeling a scheduler that JIT-compiles several queries at
 // once. No table data is loaded and no kernels are launched, so it needs no dataset argument.
 //
-// Usage: tpch_jit_time_benchmark [parallel|parallel_no_sort] [num_threads]
-//   parallel          all containers of the four queries, sorts included (default)
-//   parallel_no_sort  the same batch without the three sort containers, whose pre-compiled sort
-//                     kernel dominates cold link time
+// Usage: tpch_jit_time_benchmark [num_threads]
 //   num_threads       worker threads; 0 or omitted = hardware concurrency
 //
-// Run each mode in its own process (the PCH and NVRTC state are per-process), and run with
-// CUDA_CACHE_DISABLE=1 for the cold-cache numbers.
+// Run with CUDA_CACHE_DISABLE=1 for the cold-cache numbers.
 
 #include "tpch_jit_containers.hpp"
 
@@ -48,14 +44,8 @@ using tpch_jit::NamedContainer;
 
 int main(int argc, char** argv)
 {
-  std::string const mode = argc > 1 ? argv[1] : "parallel";
   dbcompiler::SizeType const num_threads =
-    argc > 2 ? static_cast<dbcompiler::SizeType>(std::atoi(argv[2])) : 0;
-  if (mode != "parallel" && mode != "parallel_no_sort") {
-    std::cerr << "usage: " << argv[0] << " [parallel|parallel_no_sort] [num_threads]\n";
-    return 1;
-  }
-  bool const include_sort = mode != "parallel_no_sort";
+    argc > 1 ? static_cast<dbcompiler::SizeType>(std::atoi(argv[1])) : 0;
 
   // Force the CUDA runtime to initialize the primary context so the driver API calls inside the
   // link phase (cuModuleLoadData, etc.) find a current context.
@@ -64,10 +54,10 @@ int main(int argc, char** argv)
   // measure per-batch JIT cost only.
   dbcompiler::initialize_jit_compiler();
 
-  std::vector<NamedContainer> containers = tpch_jit::make_q1_compressed_containers(include_sort);
+  std::vector<NamedContainer> containers = tpch_jit::make_q1_compressed_containers();
   for (auto* make_query_containers :
        {&tpch_jit::make_q4_compressed_containers, &tpch_jit::make_q21_rle_containers}) {
-    std::vector<NamedContainer> query_containers = (*make_query_containers)(include_sort);
+    std::vector<NamedContainer> query_containers = (*make_query_containers)();
     containers.insert(containers.end(),
                       std::make_move_iterator(query_containers.begin()),
                       std::make_move_iterator(query_containers.end()));
@@ -95,7 +85,7 @@ int main(int argc, char** argv)
   tpch_jit::print_row(
     "total", tpch_jit::accumulate_totals(containers), tpch_jit::to_ms(batch_end - batch_start));
   std::cout << "\n"
-            << mode << " batch wall (PCH pre-created): " << std::fixed << std::setprecision(2)
+            << "parallel batch wall (PCH pre-created): " << std::fixed << std::setprecision(2)
             << tpch_jit::to_ms(batch_end - batch_start) << " ms  [" << containers.size()
             << " containers, "
             << (num_threads == 0 ? std::thread::hardware_concurrency() : num_threads)

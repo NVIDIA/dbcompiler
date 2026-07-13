@@ -370,23 +370,6 @@ extern "C" __device__ void aggregate_extract(ColumnLayout const* input_cols,
 }
 )";
 
-// ORDER BY numwait DESC (output column 1, INT64), then s_name ASC (output key column 0).
-std::string const sort_less_src = R"(
-#include <dbcompiler/nvrtc/row_comparator.cuh>
-
-using namespace dbcompiler;
-
-extern "C" __device__ bool sort_less(void const* const* columns,
-                                     unsigned int lhs_row_idx,
-                                     unsigned int rhs_row_idx) {
-  auto const* numwait         = static_cast<long long const*>(column_data(columns, 1));
-  long long const lhs_numwait = numwait[lhs_row_idx];
-  long long const rhs_numwait = numwait[rhs_row_idx];
-  if (lhs_numwait != rhs_numwait) { return lhs_numwait > rhs_numwait; }
-  return string_column_compare(columns, 0, lhs_row_idx, columns, 0, rhs_row_idx) < 0;
-}
-)";
-
 double to_ms(std::chrono::steady_clock::duration duration)
 { return std::chrono::duration_cast<std::chrono::microseconds>(duration).count() / 1e3; }
 
@@ -508,7 +491,6 @@ int main(int argc, char** argv)
     NvrtcSource{count_init_src, "aggregate_init.cu"},
     NvrtcSource{count_global_update_src, "aggregate_update.cu"},
     NvrtcSource{global_groupby_extract_src, "aggregate_extract.cu"});
-  dbcompiler::SortCodeContainer sort_code(NvrtcSource{sort_less_src, "sort_less.cu"});
 
   dbcompiler::compile_in_parallel({&right_build_code,
                                    &l1_build_code,
@@ -519,8 +501,7 @@ int main(int argc, char** argv)
                                    &orders_semi_probe_code,
                                    &not_exists_probe_code,
                                    &local_code,
-                                   &global_code,
-                                   &sort_code});
+                                   &global_code});
 
   auto const jit_end = std::chrono::steady_clock::now();
 
@@ -534,7 +515,6 @@ int main(int argc, char** argv)
       using dbcompiler::DistinctKeyInnerJoinProbeOperator;
       using dbcompiler::FilterOperator;
       using dbcompiler::GlobalGroupbyOperator;
-      using dbcompiler::GlobalSortOperator;
       using dbcompiler::JoinBuildConcatenateOperator;
       using dbcompiler::JoinBuildMultiChunkOperator;
       using dbcompiler::LocalGroupbyOperator;
@@ -661,7 +641,8 @@ int main(int argc, char** argv)
 
       // ORDER BY numwait DESC, s_name ASC.
       SingleEmitter<GlobalGroupbyOperator> emit_groupby(&global_groupby);
-      GlobalSortOperator global_sort(&sort_code);
+      dbcompiler::PrecompiledGlobalSortOperator global_sort(
+        {{.column_idx = 1, .ascending = false}, {.column_idx = 0}});
       Operator* sort_pipeline[] = {&emit_groupby, &global_sort};
       dbcompiler::execute_single_thread(sort_pipeline, stream, mr);
 

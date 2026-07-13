@@ -15,7 +15,7 @@
 // Shared pieces for the multi-query JIT-compilation microbenchmark: timing-table printing helpers
 // plus per-query code-container factories whose fragment sources are verbatim copies from the
 // compressed query binaries (tpch_q1_compressed, tpch_q4_compressed, tpch_q6_for_bitpack,
-// tpch_q21_rle). Container names are prefixed with their query (e.g. "q21rle/sort").
+// tpch_q21_rle). Container names are prefixed with their query (e.g. "q21rle/global_groupby").
 
 #include <dbcompiler/ltoir_module.hpp>
 #include <dbcompiler/operator/anti_join.hpp>
@@ -29,7 +29,6 @@
 #include <dbcompiler/operator/rle_anti_join.hpp>
 #include <dbcompiler/operator/rle_semi_join.hpp>
 #include <dbcompiler/operator/semi_join.hpp>
-#include <dbcompiler/operator/sort.hpp>
 #include <dbcompiler/types.hpp>
 
 #include <chrono>
@@ -344,25 +343,10 @@ extern "C" __device__ void aggregate_extract(ColumnLayout const* input_cols,
 }
 )";
 
-inline std::string const sort_less_src = R"(
-#include <dbcompiler/nvrtc/row_comparator.cuh>
-
-using namespace dbcompiler;
-
-extern "C" __device__ bool sort_less(void const* const* columns,
-                                     unsigned int lhs_row_idx,
-                                     unsigned int rhs_row_idx) {
-  int const cmp0 =
-    string_column_compare(columns, 0, lhs_row_idx, columns, 0, rhs_row_idx);
-  if (cmp0 != 0) { return cmp0 < 0; }
-  return string_column_compare(columns, 1, lhs_row_idx, columns, 1, rhs_row_idx) < 0;
-}
-)";
-
 }  // namespace q1_compressed
 
 /// Constructs the Q1-compressed containers with the same sources as queries/tpch_q1_compressed.cpp.
-inline std::vector<NamedContainer> make_q1_compressed_containers(bool include_sort)
+inline std::vector<NamedContainer> make_q1_compressed_containers()
 {
   using dbcompiler::NvrtcSource;
   namespace q1c = q1_compressed;
@@ -383,16 +367,11 @@ inline std::vector<NamedContainer> make_q1_compressed_containers(bool include_so
                           NvrtcSource{q1c::init_src, "aggregate_init.cu"},
                           NvrtcSource{q1c::global_update_src, "aggregate_update.cu"},
                           NvrtcSource{q1c::global_extract_src, "aggregate_extract.cu"})});
-  if (include_sort) {
-    containers.push_back({"q1c/sort",
-                          std::make_unique<dbcompiler::SortCodeContainer>(
-                            NvrtcSource{q1c::sort_less_src, "sort_less.cu"})});
-  }
   return containers;
 }
 
 // ------------------------------------------------------------------------------------------
-// TPC-H Q4 groupby and sort fragments (from queries/tpch_q4.cpp). Compression does not touch
+// TPC-H Q4 groupby fragments (from queries/tpch_q4.cpp). Compression does not touch
 // these fragments, so make_q4_compressed_containers reuses them, matching the query file.
 // ------------------------------------------------------------------------------------------
 
@@ -536,18 +515,6 @@ extern "C" __device__ void aggregate_extract(ColumnLayout const* input_cols,
 }
 )";
 
-inline std::string const sort_less_src = R"(
-#include <dbcompiler/nvrtc/row_comparator.cuh>
-
-using namespace dbcompiler;
-
-extern "C" __device__ bool sort_less(void const* const* columns,
-                                     unsigned int lhs_row_idx,
-                                     unsigned int rhs_row_idx) {
-  return string_column_compare(columns, 0, lhs_row_idx, columns, 0, rhs_row_idx) < 0;
-}
-)";
-
 }  // namespace q4
 
 // ------------------------------------------------------------------------------------------
@@ -612,9 +579,9 @@ extern "C" __device__ bool rle_probe_residual(void const* const* build_columns,
 }  // namespace q4_compressed
 
 /// Constructs the Q4-compressed containers with the same sources as
-/// queries/tpch_q4_compressed.cpp. The groupby and sort fragments are identical to the ones in
+/// queries/tpch_q4_compressed.cpp. The groupby fragments are identical to the ones in
 /// queries/tpch_q4.cpp, so they are reused from the q4 namespace, matching the query file.
-inline std::vector<NamedContainer> make_q4_compressed_containers(bool include_sort)
+inline std::vector<NamedContainer> make_q4_compressed_containers()
 {
   using dbcompiler::NvrtcSource;
   namespace q4c = q4_compressed;
@@ -644,11 +611,6 @@ inline std::vector<NamedContainer> make_q4_compressed_containers(bool include_so
                           NvrtcSource{q4::count_init_src, "aggregate_init.cu"},
                           NvrtcSource{q4::count_global_update_src, "aggregate_update.cu"},
                           NvrtcSource{q4::global_groupby_extract_src, "aggregate_extract.cu"})});
-  if (include_sort) {
-    containers.push_back({"q4c/sort",
-                          std::make_unique<dbcompiler::SortCodeContainer>(
-                            NvrtcSource{q4::sort_less_src, "sort_less.cu"})});
-  }
   return containers;
 }
 
@@ -1019,26 +981,10 @@ extern "C" __device__ void aggregate_extract(ColumnLayout const* input_cols,
 }
 )";
 
-inline std::string const sort_less_src = R"(
-#include <dbcompiler/nvrtc/row_comparator.cuh>
-
-using namespace dbcompiler;
-
-extern "C" __device__ bool sort_less(void const* const* columns,
-                                     unsigned int lhs_row_idx,
-                                     unsigned int rhs_row_idx) {
-  auto const* numwait         = static_cast<long long const*>(column_data(columns, 1));
-  long long const lhs_numwait = numwait[lhs_row_idx];
-  long long const rhs_numwait = numwait[rhs_row_idx];
-  if (lhs_numwait != rhs_numwait) { return lhs_numwait > rhs_numwait; }
-  return string_column_compare(columns, 0, lhs_row_idx, columns, 0, rhs_row_idx) < 0;
-}
-)";
-
 }  // namespace q21_rle
 
 /// Constructs the Q21-RLE containers with the same sources as queries/tpch_q21_rle.cpp.
-inline std::vector<NamedContainer> make_q21_rle_containers(bool include_sort)
+inline std::vector<NamedContainer> make_q21_rle_containers()
 {
   using dbcompiler::NvrtcSource;
   namespace q21r = q21_rle;
@@ -1089,11 +1035,6 @@ inline std::vector<NamedContainer> make_q21_rle_containers(bool include_sort)
                           NvrtcSource{q21r::count_init_src, "aggregate_init.cu"},
                           NvrtcSource{q21r::count_global_update_src, "aggregate_update.cu"},
                           NvrtcSource{q21r::global_groupby_extract_src, "aggregate_extract.cu"})});
-  if (include_sort) {
-    containers.push_back({"q21rle/sort",
-                          std::make_unique<dbcompiler::SortCodeContainer>(
-                            NvrtcSource{q21r::sort_less_src, "sort_less.cu"})});
-  }
   return containers;
 }
 

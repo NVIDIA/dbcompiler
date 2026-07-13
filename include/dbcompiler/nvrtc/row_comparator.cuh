@@ -73,44 +73,36 @@ __device__ inline bool string_column_equal(void const* const* lhs_columns,
 }
 
 /**
- * @brief Three-way lexicographic comparison of string column entries.
+ * @brief Three-way lexicographic comparison of two StringView words.
  *
  * When both strings are long (length > short_string_inline_max_len), compares in 4-byte words from
  * the varlen buffer using `__byte_perm` to byte-swap for correct lexicographic order on
- * little-endian. Otherwise compares byte by byte from the inline representation.
+ * little-endian. Otherwise compares byte by byte from the inline representation. The varlen
+ * pointers are only dereferenced for long strings, so they may be nullptr for columns whose
+ * strings are all inline.
  *
- * @param[in] lhs_columns Left column pointer array
- * @param[in] lhs_col_idx Left column index
- * @param[in] lhs_row_idx Left row index
- * @param[in] rhs_columns Right column pointer array
- * @param[in] rhs_col_idx Right column index
- * @param[in] rhs_row_idx Right row index
+ * @param[in] lhs_word   Left 8-byte StringView word
+ * @param[in] lhs_varlen Left varlen buffer base
+ * @param[in] rhs_word   Right 8-byte StringView word
+ * @param[in] rhs_varlen Right varlen buffer base
  *
  * @return -1 if lhs < rhs, 0 if equal, 1 if lhs > rhs
  */
-__device__ inline int string_column_compare(void const* const* lhs_columns,
-                                            unsigned int lhs_col_idx,
-                                            unsigned int lhs_row_idx,
-                                            void const* const* rhs_columns,
-                                            unsigned int rhs_col_idx,
-                                            unsigned int rhs_row_idx)
+__device__ inline int string_view_compare(unsigned long long lhs_word,
+                                          char const* lhs_varlen,
+                                          unsigned long long rhs_word,
+                                          char const* rhs_varlen)
 {
-  auto const* lhs_views =
-    static_cast<unsigned long long const*>(column_data(lhs_columns, lhs_col_idx));
-  auto const* rhs_views =
-    static_cast<unsigned long long const*>(column_data(rhs_columns, rhs_col_idx));
-  unsigned long long const lhs_word = lhs_views[lhs_row_idx];
-  unsigned long long const rhs_word = rhs_views[rhs_row_idx];
-  unsigned short const lhs_length   = string_length(lhs_word);
-  unsigned short const rhs_length   = string_length(rhs_word);
-  unsigned short const min_length   = lhs_length < rhs_length ? lhs_length : rhs_length;
+  unsigned short const lhs_length = string_length(lhs_word);
+  unsigned short const rhs_length = string_length(rhs_word);
+  unsigned short const min_length = lhs_length < rhs_length ? lhs_length : rhs_length;
 
   if (lhs_length > short_string_inline_max_len && rhs_length > short_string_inline_max_len) {
     // Both long: compare in 4-byte words from the 4-byte-aligned varlen buffers.
-    auto const* lhs_words = reinterpret_cast<unsigned int const*>(
-      column_varlen(lhs_columns, lhs_col_idx) + string_offset(lhs_word));
-    auto const* rhs_words = reinterpret_cast<unsigned int const*>(
-      column_varlen(rhs_columns, rhs_col_idx) + string_offset(rhs_word));
+    auto const* lhs_words =
+      reinterpret_cast<unsigned int const*>(lhs_varlen + string_offset(lhs_word));
+    auto const* rhs_words =
+      reinterpret_cast<unsigned int const*>(rhs_varlen + string_offset(rhs_word));
     unsigned int const full_words = static_cast<unsigned int>(min_length) / 4;
     for (unsigned int word_idx = 0; word_idx < full_words; ++word_idx) {
       unsigned int const lhs_chunk = lhs_words[word_idx];
@@ -133,8 +125,6 @@ __device__ inline int string_column_compare(void const* const* lhs_columns,
   } else {
     // At least one short string (length <= short_string_inline_max_len): compare byte by byte.
     // min_length is at most short_string_inline_max_len, so this loop is trivial.
-    char const* lhs_varlen = column_varlen(lhs_columns, lhs_col_idx);
-    char const* rhs_varlen = column_varlen(rhs_columns, rhs_col_idx);
     for (unsigned short byte_idx = 0; byte_idx < min_length; ++byte_idx) {
       unsigned char lhs_byte;
       unsigned char rhs_byte;
@@ -152,6 +142,38 @@ __device__ inline int string_column_compare(void const* const* lhs_columns,
     }
   }
   return lhs_length < rhs_length ? -1 : (lhs_length > rhs_length ? 1 : 0);
+}
+
+/**
+ * @brief Three-way lexicographic comparison of string column entries.
+ *
+ * Loads each row's StringView word from the interleaved column pointer arrays and delegates to
+ * `string_view_compare`.
+ *
+ * @param[in] lhs_columns Left column pointer array
+ * @param[in] lhs_col_idx Left column index
+ * @param[in] lhs_row_idx Left row index
+ * @param[in] rhs_columns Right column pointer array
+ * @param[in] rhs_col_idx Right column index
+ * @param[in] rhs_row_idx Right row index
+ *
+ * @return -1 if lhs < rhs, 0 if equal, 1 if lhs > rhs
+ */
+__device__ inline int string_column_compare(void const* const* lhs_columns,
+                                            unsigned int lhs_col_idx,
+                                            unsigned int lhs_row_idx,
+                                            void const* const* rhs_columns,
+                                            unsigned int rhs_col_idx,
+                                            unsigned int rhs_row_idx)
+{
+  auto const* lhs_views =
+    static_cast<unsigned long long const*>(column_data(lhs_columns, lhs_col_idx));
+  auto const* rhs_views =
+    static_cast<unsigned long long const*>(column_data(rhs_columns, rhs_col_idx));
+  return string_view_compare(lhs_views[lhs_row_idx],
+                             column_varlen(lhs_columns, lhs_col_idx),
+                             rhs_views[rhs_row_idx],
+                             column_varlen(rhs_columns, rhs_col_idx));
 }
 
 /**

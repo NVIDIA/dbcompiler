@@ -305,21 +305,6 @@ extern "C" __device__ void aggregate_extract(ColumnLayout const* input_cols,
 }
 )";
 
-std::string const sort_less_src = R"(
-#include <dbcompiler/nvrtc/row_comparator.cuh>
-
-using namespace dbcompiler;
-
-extern "C" __device__ bool sort_less(void const* const* columns,
-                                     unsigned int lhs_row_idx,
-                                     unsigned int rhs_row_idx) {
-  int const cmp0 =
-    string_column_compare(columns, 0, lhs_row_idx, columns, 0, rhs_row_idx);
-  if (cmp0 != 0) { return cmp0 < 0; }
-  return string_column_compare(columns, 1, lhs_row_idx, columns, 1, rhs_row_idx) < 0;
-}
-)";
-
 std::string const global_extract_src = agg_preamble_src + R"(
 extern "C" __device__ void aggregate_extract(ColumnLayout const* input_cols,
                                              unsigned int input_global_idx,
@@ -434,8 +419,7 @@ int main(int argc, char** argv)
     dbcompiler::NvrtcSource{init_src, "aggregate_init.cu"},
     dbcompiler::NvrtcSource{global_update_src, "aggregate_update.cu"},
     dbcompiler::NvrtcSource{global_extract_src, "aggregate_extract.cu"});
-  dbcompiler::SortCodeContainer sort_code(dbcompiler::NvrtcSource{sort_less_src, "sort_less.cu"});
-  dbcompiler::compile_in_parallel({&local_code, &global_code, &sort_code});
+  dbcompiler::compile_in_parallel({&local_code, &global_code});
   auto const jit_end = std::chrono::steady_clock::now();
 
   std::unique_ptr<dbcompiler::Table> result;
@@ -463,7 +447,8 @@ int main(int argc, char** argv)
     dbcompiler::execute_single_thread(pipeline_ops, stream, mr);
 
     dbcompiler::SingleEmitter<dbcompiler::GlobalGroupbyOperator> emit_groupby(&global_groupby);
-    dbcompiler::GlobalSortOperator global_sort(&sort_code);
+    // ORDER BY l_returnflag, l_linestatus.
+    dbcompiler::PrecompiledGlobalSortOperator global_sort({{.column_idx = 0}, {.column_idx = 1}});
     dbcompiler::Operator* sort_pipeline[] = {&emit_groupby, &global_sort};
     dbcompiler::execute_single_thread(sort_pipeline, stream, mr);
     result = global_sort.release_result();

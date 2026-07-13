@@ -34,13 +34,17 @@ namespace {
 
 using dbcompiler::Buffer;
 using dbcompiler::Column;
+using dbcompiler::Compression;
 using dbcompiler::concatenate;
 using dbcompiler::DataType;
 using dbcompiler::LogicError;
+using dbcompiler::NotImplementedError;
 using dbcompiler::SizeType;
 using dbcompiler::Table;
 using dbcompiler::test::make_bool_column;
 using dbcompiler::test::make_decimal64_column;
+using dbcompiler::test::make_dict_int32_column;
+using dbcompiler::test::make_for_bitpack_int32_column;
 using dbcompiler::test::make_int32_column;
 using dbcompiler::test::make_int32_column_nullable_no_mask;
 using dbcompiler::test::make_int32_column_with_validity;
@@ -386,6 +390,27 @@ TEST_F(ConcatenateTest, NoInputHasMask_NoOutputMask)
   EXPECT_EQ(result->num_rows(), 4u);
   EXPECT_FALSE(result->column(0)->has_validity_mask());
   EXPECT_EQ(read_int32_column(result->column(0), 4, stream()), (std::vector<int32_t>{1, 2, 3, 4}));
+}
+
+TEST_F(ConcatenateTest, CompressedDataColumnThrows)
+{
+  // Appending would read the packed payload as dense elements and drop the codec header, so
+  // multi-chunk concatenation of a compressed data buffer must fail loudly instead.
+  std::vector<std::unique_ptr<Table>> tables;
+  tables.push_back(single_col_table(make_for_bitpack_int32_column({1, 2, 3}, stream(), mr())));
+  tables.push_back(single_col_table(make_for_bitpack_int32_column({4, 5}, stream(), mr())));
+  EXPECT_THROW(concatenate(std::move(tables), stream(), mr()), NotImplementedError);
+}
+
+TEST_F(ConcatenateTest, CompressedPosListThrows)
+{
+  // DICT_FOR_BITPACK layout: dense dictionary data buffer, FOR-bitpacked position list of codes.
+  std::vector<std::unique_ptr<Table>> tables;
+  tables.push_back(single_col_table(
+    make_dict_int32_column({10, 20}, {0, 1, 0}, /*bitpack_codes=*/true, stream(), mr())));
+  tables.push_back(single_col_table(
+    make_dict_int32_column({10, 20}, {1, 1}, /*bitpack_codes=*/true, stream(), mr())));
+  EXPECT_THROW(concatenate(std::move(tables), stream(), mr()), NotImplementedError);
 }
 
 TEST_F(ConcatenateTest, SingleTableWithPosListPassesThrough)

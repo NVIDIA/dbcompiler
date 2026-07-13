@@ -24,8 +24,10 @@
 
 #include <gtest/gtest.h>
 
+#include <cmath>
 #include <cstdint>
 #include <memory>
+#include <random>
 #include <string>
 #include <utility>
 #include <vector>
@@ -59,7 +61,15 @@ std::vector<dbcompiler::SizeType> get_pos_list(dbcompiler::Column const* column,
   return host_pos_list;
 }
 
+using dbcompiler::test::make_bool_column;
+using dbcompiler::test::make_dict_int32_column;
+using dbcompiler::test::make_float64_column;
+using dbcompiler::test::make_for_bitpack_int32_column;
 using dbcompiler::test::make_int32_column;
+using dbcompiler::test::make_int32_column_with_validity;
+using dbcompiler::test::make_int64_column;
+using dbcompiler::test::make_string_column;
+using dbcompiler::test::make_table;
 
 class SortTest : public dbcompiler::test::TestWithRmm {
  protected:
@@ -98,6 +108,265 @@ TEST_F(SortTest, AscendingInt32ViaNvrtc)
   for (dbcompiler::SizeType output_idx = 0; output_idx < num_rows; ++output_idx) {
     EXPECT_EQ(pos_list[output_idx], num_rows - 1 - output_idx);
   }
+}
+
+/// Runs a PrecompiledSortOperator over `columns` and returns the output position list.
+std::vector<dbcompiler::SizeType> run_precompiled_sort(
+  std::vector<std::unique_ptr<dbcompiler::Column>> columns,
+  std::vector<dbcompiler::SortKey> keys,
+  rmm::cuda_stream_view stream,
+  rmm::device_async_resource_ref mr)
+{
+  dbcompiler::PrecompiledSortOperator sort(std::move(keys));
+  std::unique_ptr<dbcompiler::Table> result;
+  auto const state = sort.execute(make_table(std::move(columns)), result, stream, mr);
+  EXPECT_EQ(state, dbcompiler::OperatorState::finished);
+  EXPECT_NE(result, nullptr);
+  return get_pos_list(result->column(0), stream);
+}
+
+/// Single ascending INT32 key over reversed data: the output is the reverse permutation.
+TEST_F(SortTest, PrecompiledAscendingInt32)
+{
+  std::vector<std::unique_ptr<dbcompiler::Column>> columns;
+  columns.push_back(make_int32_column({9, 8, 7, 6, 5, 4, 3, 2, 1, 0}, stream()));
+
+  auto const pos_list = run_precompiled_sort(
+    std::move(columns), {{0, /*ascending=*/true, /*nulls_first=*/false}}, stream(), mr());
+  EXPECT_EQ(pos_list, (std::vector<dbcompiler::SizeType>{9, 8, 7, 6, 5, 4, 3, 2, 1, 0}));
+}
+
+/// Single descending INT32 key over already-ascending data: also the reverse permutation.
+TEST_F(SortTest, PrecompiledDescendingInt32)
+{
+  std::vector<std::unique_ptr<dbcompiler::Column>> columns;
+  columns.push_back(make_int32_column({10, 20, 30, 40}, stream()));
+
+  auto const pos_list = run_precompiled_sort(
+    std::move(columns), {{0, /*ascending=*/false, /*nulls_first=*/false}}, stream(), mr());
+  EXPECT_EQ(pos_list, (std::vector<dbcompiler::SizeType>{3, 2, 1, 0}));
+}
+
+/// Nulls-last ascending primary key with a descending secondary key. The null rows hold
+/// non-sentinel data values (999, 777) that would order first if the comparator looked at values
+/// instead of the validity mask; the two null rows tie on key 0 and are ordered by key 1.
+TEST_F(SortTest, PrecompiledNullsLastWithSecondaryKey)
+{
+  std::vector<std::unique_ptr<dbcompiler::Column>> columns;
+  columns.push_back(
+    make_int32_column_with_validity({3, 999, 1, 777, 2}, {1, 0, 1, 0, 1}, stream()));
+  columns.push_back(make_int32_column({0, 10, 0, 20, 0}, stream()));
+
+  auto const pos_list = run_precompiled_sort(std::move(columns),
+                                             {{0, /*ascending=*/true, /*nulls_first=*/false},
+                                              {1, /*ascending=*/false, /*nulls_first=*/false}},
+                                             stream(),
+                                             mr());
+  EXPECT_EQ(pos_list, (std::vector<dbcompiler::SizeType>{2, 4, 0, 3, 1}));
+}
+
+/// Same data with nulls_first: the null rows lead, still ordered by the secondary key.
+TEST_F(SortTest, PrecompiledNullsFirstWithSecondaryKey)
+{
+  std::vector<std::unique_ptr<dbcompiler::Column>> columns;
+  columns.push_back(
+    make_int32_column_with_validity({3, 999, 1, 777, 2}, {1, 0, 1, 0, 1}, stream()));
+  columns.push_back(make_int32_column({0, 10, 0, 20, 0}, stream()));
+
+  auto const pos_list = run_precompiled_sort(std::move(columns),
+                                             {{0, /*ascending=*/true, /*nulls_first=*/true},
+                                              {1, /*ascending=*/false, /*nulls_first=*/false}},
+                                             stream(),
+                                             mr());
+  EXPECT_EQ(pos_list, (std::vector<dbcompiler::SizeType>{3, 1, 2, 4, 0}));
+}
+
+/// NaN in a maskless FLOAT64 key is totally ordered after all non-NaN values, so it lands last
+/// ascending and first descending.
+TEST_F(SortTest, PrecompiledFloat64NanOrdersHighest)
+{
+  std::vector<std::unique_ptr<dbcompiler::Column>> columns;
+  columns.push_back(make_float64_column({2.5, std::nan(""), 1.0}, stream()));
+  auto const ascending = run_precompiled_sort(
+    std::move(columns), {{0, /*ascending=*/true, /*nulls_first=*/false}}, stream(), mr());
+  EXPECT_EQ(ascending, (std::vector<dbcompiler::SizeType>{2, 0, 1}));
+
+  std::vector<std::unique_ptr<dbcompiler::Column>> columns_desc;
+  columns_desc.push_back(make_float64_column({2.5, std::nan(""), 1.0}, stream()));
+  auto const descending = run_precompiled_sort(
+    std::move(columns_desc), {{0, /*ascending=*/false, /*nulls_first=*/false}}, stream(), mr());
+  EXPECT_EQ(descending, (std::vector<dbcompiler::SizeType>{1, 0, 2}));
+}
+
+/// BOOL primary key ascending with an INT64 secondary key descending, covering both dispatch
+/// paths in one sort.
+TEST_F(SortTest, PrecompiledBoolAndInt64Keys)
+{
+  std::vector<std::unique_ptr<dbcompiler::Column>> columns;
+  columns.push_back(make_bool_column({1, 0, 1, 0}, stream()));
+  columns.push_back(make_int64_column({10, 20, 30, 40}, stream()));
+
+  auto const pos_list = run_precompiled_sort(std::move(columns),
+                                             {{0, /*ascending=*/true, /*nulls_first=*/false},
+                                              {1, /*ascending=*/false, /*nulls_first=*/false}},
+                                             stream(),
+                                             mr());
+  EXPECT_EQ(pos_list, (std::vector<dbcompiler::SizeType>{3, 1, 2, 0}));
+}
+
+/// STRING keys mixing inline (<= 6 bytes) and varlen-resident (> 6 bytes) strings, including an
+/// empty string and a shared prefix crossing the inline boundary.
+TEST_F(SortTest, PrecompiledStringKey)
+{
+  std::vector<std::unique_ptr<dbcompiler::Column>> columns;
+  columns.push_back(
+    make_string_column({"banana", "apple", "watermelon-long", "apricot", ""}, stream(), mr()));
+
+  auto const pos_list = run_precompiled_sort(
+    std::move(columns), {{0, /*ascending=*/true, /*nulls_first=*/false}}, stream(), mr());
+  EXPECT_EQ(pos_list, (std::vector<dbcompiler::SizeType>{4, 1, 3, 0, 2}));
+}
+
+/// A key column carrying an (uncompressed) position list: the comparator resolves the logical
+/// values dictionary[codes[row]] = {75, 100, 50}, and the output composes the sorted order with
+/// the existing position list, yielding physical indices codes[{2, 0, 1}] = {1, 2, 0}.
+TEST_F(SortTest, PrecompiledPosListKey)
+{
+  std::vector<std::unique_ptr<dbcompiler::Column>> columns;
+  columns.push_back(
+    make_dict_int32_column({100, 50, 75}, {2, 0, 1}, /*bitpack_codes=*/false, stream(), mr()));
+
+  auto const pos_list = run_precompiled_sort(
+    std::move(columns), {{0, /*ascending=*/true, /*nulls_first=*/false}}, stream(), mr());
+  EXPECT_EQ(pos_list, (std::vector<dbcompiler::SizeType>{1, 2, 0}));
+}
+
+/// Randomized data large enough to exercise CUB's multi-tile merge path. Duplicates make ties
+/// common, so the check validates the value order and the permutation property rather than a
+/// fixed index sequence.
+TEST_F(SortTest, PrecompiledLargeRandomInt32)
+{
+  constexpr dbcompiler::SizeType num_rows = 100'000;
+  std::mt19937 generator(42);
+  std::uniform_int_distribution<int32_t> distribution(0, 999);
+  std::vector<int32_t> values(num_rows);
+  for (int32_t& value : values) {
+    value = distribution(generator);
+  }
+
+  std::vector<std::unique_ptr<dbcompiler::Column>> columns;
+  columns.push_back(make_int32_column(values, stream()));
+  auto const pos_list = run_precompiled_sort(
+    std::move(columns), {{0, /*ascending=*/true, /*nulls_first=*/false}}, stream(), mr());
+  ASSERT_EQ(pos_list.size(), num_rows);
+
+  std::vector<bool> seen(num_rows, false);
+  for (dbcompiler::SizeType output_idx = 0; output_idx < num_rows; ++output_idx) {
+    dbcompiler::SizeType const row_idx = pos_list[output_idx];
+    ASSERT_LT(row_idx, num_rows);
+    ASSERT_FALSE(seen[row_idx]) << "row " << row_idx << " appears twice";
+    seen[row_idx] = true;
+    if (output_idx > 0) { ASSERT_LE(values[pos_list[output_idx - 1]], values[row_idx]); }
+  }
+}
+
+/// A 0-row input produces a 0-row output without launching any kernel.
+TEST_F(SortTest, PrecompiledEmptyTable)
+{
+  std::vector<std::unique_ptr<dbcompiler::Column>> columns;
+  columns.push_back(make_int32_column({}, stream()));
+
+  dbcompiler::PrecompiledSortOperator sort({{0, /*ascending=*/true, /*nulls_first=*/false}});
+  std::unique_ptr<dbcompiler::Table> result;
+  auto const state = sort.execute(make_table(std::move(columns)), result, stream(), mr());
+  EXPECT_EQ(state, dbcompiler::OperatorState::finished);
+  ASSERT_NE(result, nullptr);
+  EXPECT_EQ(result->num_rows(), 0u);
+}
+
+/// Key validation: empty key lists are rejected.
+TEST_F(SortTest, PrecompiledKeyValidation)
+{ EXPECT_THROW(dbcompiler::PrecompiledSortOperator({}), dbcompiler::LogicError); }
+
+/// More than 32 keys are supported because the precompiled comparator stores descriptors in a
+/// dynamically allocated device buffer rather than ColumnLayout.
+TEST_F(SortTest, PrecompiledMoreThanThirtyTwoKeys)
+{
+  constexpr int num_keys = 33;
+  std::vector<std::unique_ptr<dbcompiler::Column>> columns;
+  std::vector<dbcompiler::SortKey> keys;
+  columns.reserve(num_keys);
+  keys.reserve(num_keys);
+
+  for (int key_idx = 0; key_idx < num_keys - 1; ++key_idx) {
+    columns.push_back(make_int32_column({0, 0, 0}, stream()));
+    keys.push_back(
+      {static_cast<dbcompiler::SizeType>(key_idx), /*ascending=*/true, /*nulls_first=*/false});
+  }
+  columns.push_back(make_int32_column({3, 1, 2}, stream()));
+  keys.push_back(
+    {static_cast<dbcompiler::SizeType>(num_keys - 1), /*ascending=*/true, /*nulls_first=*/false});
+
+  auto const pos_list = run_precompiled_sort(std::move(columns), std::move(keys), stream(), mr());
+  EXPECT_EQ(pos_list, (std::vector<dbcompiler::SizeType>{1, 2, 0}));
+}
+
+/// Compressed key columns are rejected: both a FOR-bitpack data buffer and a compressed
+/// (DICT_FOR_BITPACK) position list.
+TEST_F(SortTest, PrecompiledCompressedKeyRejected)
+{
+  {
+    std::vector<std::unique_ptr<dbcompiler::Column>> columns;
+    columns.push_back(make_for_bitpack_int32_column({4, 2, 3}, stream(), mr()));
+    dbcompiler::PrecompiledSortOperator sort({{0, /*ascending=*/true, /*nulls_first=*/false}});
+    std::unique_ptr<dbcompiler::Table> result;
+    EXPECT_THROW(sort.execute(make_table(std::move(columns)), result, stream(), mr()),
+                 dbcompiler::NotImplementedError);
+  }
+  {
+    std::vector<std::unique_ptr<dbcompiler::Column>> columns;
+    columns.push_back(
+      make_dict_int32_column({100, 50, 75}, {2, 0, 1}, /*bitpack_codes=*/true, stream(), mr()));
+    dbcompiler::PrecompiledSortOperator sort({{0, /*ascending=*/true, /*nulls_first=*/false}});
+    std::unique_ptr<dbcompiler::Table> result;
+    EXPECT_THROW(sort.execute(make_table(std::move(columns)), result, stream(), mr()),
+                 dbcompiler::NotImplementedError);
+  }
+}
+
+/// The precompiled global sort buffers chunks in execute(), then concatenates and sorts them in
+/// finalize(). Position list indices refer to rows of the concatenated table.
+TEST_F(SortTest, PrecompiledGlobalSort)
+{
+  dbcompiler::PrecompiledGlobalSortOperator global_sort(
+    {{0, /*ascending=*/true, /*nulls_first=*/false}});
+
+  std::vector<std::unique_ptr<dbcompiler::Column>> chunk1_columns;
+  chunk1_columns.push_back(make_int32_column({5, 1}, stream()));
+  std::vector<std::unique_ptr<dbcompiler::Column>> chunk2_columns;
+  chunk2_columns.push_back(make_int32_column({3}, stream()));
+
+  std::unique_ptr<dbcompiler::Table> output;
+  global_sort.execute(make_table(std::move(chunk1_columns)), output, stream(), mr());
+  EXPECT_EQ(output, nullptr);
+  global_sort.execute(make_table(std::move(chunk2_columns)), output, stream(), mr());
+  EXPECT_EQ(output, nullptr);
+
+  global_sort.finalize(stream(), mr());
+  std::unique_ptr<dbcompiler::Table> result = global_sort.release_result();
+  ASSERT_NE(result, nullptr);
+  EXPECT_EQ(result->num_rows(), 3u);
+  auto const pos_list = get_pos_list(result->column(0), stream());
+  EXPECT_EQ(pos_list, (std::vector<dbcompiler::SizeType>{1, 2, 0}));
+}
+
+/// A global sort that never received a chunk finalizes to a null result.
+TEST_F(SortTest, PrecompiledGlobalSortNoInput)
+{
+  dbcompiler::PrecompiledGlobalSortOperator global_sort(
+    {{0, /*ascending=*/true, /*nulls_first=*/false}});
+  global_sort.finalize(stream(), mr());
+  EXPECT_EQ(global_sort.release_result(), nullptr);
 }
 
 }  // namespace

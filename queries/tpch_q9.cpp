@@ -425,24 +425,6 @@ extern "C" __device__ void aggregate_extract(ColumnLayout const* input_cols,
 }
 )q9";
 
-// ORDER BY nation ASC (output key column 0, STRING), then o_year DESC (output key column 1, INT64).
-std::string const sort_less_src = R"q9(
-#include <dbcompiler/nvrtc/row_comparator.cuh>
-#include <dbcompiler/nvrtc/table.cuh>
-
-using namespace dbcompiler;
-
-extern "C" __device__ bool sort_less(void const* const* columns,
-                                     unsigned int lhs_row_idx,
-                                     unsigned int rhs_row_idx) {
-  int const name_cmp = string_column_compare(columns, 0, lhs_row_idx, columns, 0, rhs_row_idx);
-  if (name_cmp != 0) { return name_cmp < 0; }
-  long long const lhs_year = static_cast<long long const*>(column_data(columns, 1))[lhs_row_idx];
-  long long const rhs_year = static_cast<long long const*>(column_data(columns, 1))[rhs_row_idx];
-  return lhs_year > rhs_year;
-}
-)q9";
-
 double to_ms(std::chrono::steady_clock::duration duration)
 { return std::chrono::duration_cast<std::chrono::microseconds>(duration).count() / 1e3; }
 
@@ -589,7 +571,6 @@ int main(int argc, char** argv)
     NvrtcSource{sum_init_src, "aggregate_init.cu"},
     NvrtcSource{global_update_src, "aggregate_update.cu"},
     NvrtcSource{global_extract_src, "aggregate_extract.cu"});
-  dbcompiler::SortCodeContainer sort_code(NvrtcSource{sort_less_src, "sort_less.cu"});
 
   dbcompiler::compile_in_parallel({&right_build_col0_code,
                                    &build_join2_code,
@@ -600,8 +581,7 @@ int main(int argc, char** argv)
                                    &join4_code,
                                    &join5_code,
                                    &local_code,
-                                   &global_code,
-                                   &sort_code});
+                                   &global_code});
 
   auto const jit_end = std::chrono::steady_clock::now();
 
@@ -614,7 +594,6 @@ int main(int argc, char** argv)
     using dbcompiler::FilterOperator;
     using dbcompiler::GenericInnerJoinProbeOperator;
     using dbcompiler::GlobalGroupbyOperator;
-    using dbcompiler::GlobalSortOperator;
     using dbcompiler::JoinBuildConcatenateOperator;
     using dbcompiler::LocalGroupbyOperator;
     using dbcompiler::MaterializeOperator;
@@ -729,7 +708,8 @@ int main(int argc, char** argv)
     // After emit_groupby: nation(0), o_year(1), sum_profit(2).
     SingleEmitter<GlobalGroupbyOperator> emit_groupby(&global_groupby);
     // After global_sort: nation(0), o_year(1), sum_profit(2).
-    GlobalSortOperator global_sort(&sort_code);
+    dbcompiler::PrecompiledGlobalSortOperator global_sort(
+      {{.column_idx = 0}, {.column_idx = 1, .ascending = false}});
     Operator* sort_pipeline[] = {&emit_groupby, &global_sort};
     dbcompiler::execute_single_thread(sort_pipeline, stream, mr);
 

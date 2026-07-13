@@ -33,8 +33,11 @@ namespace dbcompiler {
  * unchanged while multiple inputs are gathered into contiguous storage.) A column's output validity
  * mask is materialized iff at least one input chunk has a materialized mask.
  *
+ * Does not support compressed inputs.
+ *
  * @throw LogicError if column counts or column types do not match across tables.
- * @throw NotImplementedError if a fixed-width element size is unsupported by the gather path.
+ * @throw NotImplementedError if a chunk has a compressed data buffer or a compressed position list,
+ * or if a fixed-width element size is unsupported by the gather path.
  *
  * @param[in] tables Tables to concatenate (consumed by the call).
  * @param[in] stream CUDA stream for async kernels and copies.

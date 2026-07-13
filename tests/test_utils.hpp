@@ -72,6 +72,16 @@ inline std::unique_ptr<Column> make_int64_column(std::vector<int64_t> const& hos
     DataType{DataType::INT64}, static_cast<SizeType>(host_data.size()), std::move(buffer));
 }
 
+/// Builds an owning FLOAT64 Column from a host vector.
+inline std::unique_ptr<Column> make_float64_column(std::vector<double> const& host_data,
+                                                   rmm::cuda_stream_view stream)
+{
+  std::unique_ptr<rmm::device_buffer> buffer = copy_host_to_device(host_data, stream);
+  stream.synchronize();
+  return std::make_unique<Column>(
+    DataType{DataType::FLOAT64}, static_cast<SizeType>(host_data.size()), std::move(buffer));
+}
+
 /// Builds an owning BOOL column (1 byte per row) from a host vector.
 inline std::unique_ptr<Column> make_bool_column(std::vector<uint8_t> const& host_data,
                                                 rmm::cuda_stream_view stream)
@@ -321,6 +331,13 @@ inline std::unique_ptr<Table> make_int32_partition(SizeType start,
   std::vector<int32_t> data(num_rows);
   std::iota(data.begin(), data.end(), static_cast<int32_t>(start));
   return make_int32_table(data, stream);
+}
+
+/// Wraps already-built columns in a Table whose row count is taken from the first column.
+inline std::unique_ptr<Table> make_table(std::vector<std::unique_ptr<Column>> columns)
+{
+  SizeType const num_rows = columns.empty() ? 0 : columns.front()->num_rows();
+  return std::make_unique<Table>(num_rows, std::move(columns));
 }
 
 /// Wraps a single column in a table sized to that column's row count.

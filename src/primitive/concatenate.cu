@@ -10,12 +10,14 @@
  * its affiliates is strictly prohibited.
  */
 
+#include <dbcompiler/compression/compression.hpp>
 #include <dbcompiler/error.hpp>
 #include <dbcompiler/nvrtc/string_view.cuh>
 #include <dbcompiler/primitive/concatenate.hpp>
 #include <dbcompiler/primitive/gather.cuh>
 #include <dbcompiler/table/buffer.hpp>
 #include <dbcompiler/table/column.hpp>
+#include <dbcompiler/table/pos_list.hpp>
 #include <dbcompiler/table/table.hpp>
 #include <dbcompiler/types.hpp>
 #include <dbcompiler/utilities/helper.hpp>
@@ -108,15 +110,29 @@ std::unique_ptr<Table> concatenate(std::vector<std::unique_ptr<Table>> tables,
   // ownership state and any position list on its columns.
   if (tables.size() == 1) { return std::move(tables[0]); }
 
-  // Validate column counts and types, and accumulate the total logical row count.
+  // Validate column counts, types, and encodings, and accumulate the total logical row count.
   SizeType const num_cols = tables[0]->num_columns();
   SizeType total_rows     = 0;
   for (auto const& table : tables) {
     DBCOMPILER_EXPECTS(table->num_columns() == num_cols,
                        "concatenate: all tables must have the same number of columns");
     for (SizeType col_idx = 0; col_idx < num_cols; ++col_idx) {
-      DBCOMPILER_EXPECTS(table->column(col_idx)->type() == tables[0]->column(col_idx)->type(),
+      Column const* column = table->column(col_idx);
+      DBCOMPILER_EXPECTS(column->type() == tables[0]->column(col_idx)->type(),
                          "concatenate: column types must match across tables");
+      // The materialization below reads each contributing chunk's data buffer as dense elements
+      // and builds the output without a codec header, so appending a compressed chunk would read
+      // past its packed payload and silently corrupt the result. Zero-row chunks contribute no
+      // reads and are exempt, so schema-preserving empty chunks still pass through.
+      if (table->num_rows() > 0) {
+        DBCOMPILER_EXPECTS(column->data_compression() == Compression::NONE,
+                           "concatenate: compressed input columns are not supported",
+                           NotImplementedError);
+        std::shared_ptr<PositionList> const& pos_list = column->pos_list();
+        DBCOMPILER_EXPECTS(pos_list == nullptr || !pos_list->is_compressed(),
+                           "concatenate: compressed input position lists are not supported",
+                           NotImplementedError);
+      }
     }
     // Guard the running sum against SizeType overflow before it under-sizes any allocation.
     DBCOMPILER_EXPECTS(table->num_rows() <= std::numeric_limits<SizeType>::max() - total_rows,

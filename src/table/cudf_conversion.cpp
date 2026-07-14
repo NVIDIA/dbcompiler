@@ -88,10 +88,20 @@ ColumnContents convert_cudf_string_column(std::unique_ptr<cudf::column> column,
   auto contents     = column->release();
   auto& offsets_col = contents.children[0];
 
-  auto const* offsets_ptr = static_cast<int32_t const*>(offsets_col->view().head());
-  auto const* chars_ptr   = static_cast<char const*>(contents.data->data());
-
-  auto result = convert_offsets_to_string_column(offsets_ptr, chars_ptr, num_rows, stream, mr);
+  cudf::column_view const offsets_view = offsets_col->view();
+  auto const* chars_ptr                = static_cast<char const*>(contents.data->data());
+  ColumnContents result                = [&] {
+    switch (offsets_view.type().id()) {
+      case cudf::type_id::INT32:
+        return convert_offsets_to_string_column(
+          offsets_view.head<int32_t>(), chars_ptr, num_rows, stream, mr);
+      case cudf::type_id::INT64:
+        return convert_offsets_to_string_column(
+          offsets_view.head<int64_t>(), chars_ptr, num_rows, stream, mr);
+      default:
+        throw LogicError{"convert_cudf_string_column: offsets child must have INT32 or INT64 type"};
+    }
+  }();
 
   // Synchronize to ensure kernels finish before cudf source buffers are freed.
   DBCOMPILER_CUDA_TRY(cudaStreamSynchronize(stream.value()));

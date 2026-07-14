@@ -27,10 +27,10 @@ namespace dbcompiler {
  * kernel to compute the total varlen size, allocate an aligned varlen buffer, and build the
  * StringView words.
  *
- * Explicitly instantiated for OffsetType = int32_t (cuDF). We could use this for our own file
- * format in the future.
+ * Explicitly instantiated for OffsetType = int32_t and int64_t, matching cuDF's regular and
+ * large-string offset representations.
  *
- * @tparam OffsetType The integer type of the offsets array (int32_t)
+ * @tparam OffsetType The integer type of the offsets array (int32_t or int64_t)
  *
  * @param[in] d_offsets Device pointer to offsets array (N+1 entries)
  * @param[in] d_chars   Device pointer to concatenated string characters

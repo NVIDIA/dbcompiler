@@ -616,12 +616,17 @@ int main(int argc, char** argv)
     {
       // After scan: p_partkey(0), p_name(1).
       TableScanOperator scan(&catalog, "part", {0u, 1u}, chunk_size);
+      MaterializeOperator part_name_preload(
+        /*preload_columns=*/{{.column_idx = 1u,
+                              .buffers    = dbcompiler::data_buffer | dbcompiler::varlen_buffer}},
+        /*resolve_columns=*/{});
       // After filter p_name like '%green%': p_partkey(0), p_name(1).
       FilterOperator filter(&part_filter_code);
       // After project: p_partkey(0).
       ProjectOperator project({0u});
       MaterializeOperator materialize(/*preload_columns=*/{}, /*resolve_columns=*/{0u});
-      Operator* pipeline[] = {&scan, &filter, &project, &materialize, &build_part};
+      Operator* pipeline[] = {
+        &scan, &part_name_preload, &filter, &project, &materialize, &build_part};
       // Build a hash map keyed by p_partkey.
       dbcompiler::execute_single_thread(pipeline, stream, mr);
     }

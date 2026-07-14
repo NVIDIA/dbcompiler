@@ -193,6 +193,8 @@ ColumnContents convert_offsets_to_string_column(OffsetType const* d_offsets,
 
 template ColumnContents convert_offsets_to_string_column<int32_t>(
   int32_t const*, char const*, SizeType, rmm::cuda_stream_view, rmm::device_async_resource_ref);
+template ColumnContents convert_offsets_to_string_column<int64_t>(
+  int64_t const*, char const*, SizeType, rmm::cuda_stream_view, rmm::device_async_resource_ref);
 
 // dbcompiler StringViews -> offsets + chars.
 

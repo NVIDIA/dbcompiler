@@ -598,32 +598,33 @@ TEST_F(CudfConversionTest, LargeColumnRoundTrip)
 
 namespace {
 
-// Build a cudf STRING column from host strings using the public factory.
-std::unique_ptr<cudf::column> make_cudf_strings_column(std::vector<std::string> const& strings,
-                                                       std::vector<bool> const* valid = nullptr)
+// Build a cudf STRING column from host strings using the public factory and the requested offset
+// width.
+template <typename OffsetType>
+std::unique_ptr<cudf::column> make_cudf_strings_column_with_offsets(
+  std::vector<std::string> const& strings,
+  cudf::type_id offsets_type,
+  std::vector<bool> const* valid = nullptr)
 {
   auto const num_rows = static_cast<cudf::size_type>(strings.size());
 
-  // Build int32 offsets [0, len(s0), len(s0)+len(s1), ...].
-  std::vector<int32_t> h_offsets(num_rows + 1, 0);
+  std::vector<OffsetType> h_offsets(num_rows + 1, 0);
   for (cudf::size_type row_idx = 0; row_idx < num_rows; ++row_idx) {
-    h_offsets[row_idx + 1] = h_offsets[row_idx] + static_cast<int32_t>(strings[row_idx].size());
+    h_offsets[row_idx + 1] = h_offsets[row_idx] + static_cast<OffsetType>(strings[row_idx].size());
   }
-  std::vector<char> h_chars(h_offsets.back());
+  std::vector<char> h_chars(static_cast<std::size_t>(h_offsets.back()));
   for (cudf::size_type row_idx = 0; row_idx < num_rows; ++row_idx) {
-    std::memcpy(
-      h_chars.data() + h_offsets[row_idx], strings[row_idx].data(), strings[row_idx].size());
+    std::memcpy(h_chars.data() + static_cast<std::size_t>(h_offsets[row_idx]),
+                strings[row_idx].data(),
+                strings[row_idx].size());
   }
 
   auto offsets_buf = rmm::device_buffer(
-    h_offsets.data(), h_offsets.size() * sizeof(int32_t), rmm::cuda_stream_view{});
+    h_offsets.data(), h_offsets.size() * sizeof(OffsetType), rmm::cuda_stream_view{});
   auto chars_buf = rmm::device_buffer(h_chars.data(), h_chars.size(), rmm::cuda_stream_view{});
 
-  auto offsets_col = std::make_unique<cudf::column>(cudf::data_type{cudf::type_id::INT32},
-                                                    num_rows + 1,
-                                                    std::move(offsets_buf),
-                                                    rmm::device_buffer{},
-                                                    0);
+  auto offsets_col = std::make_unique<cudf::column>(
+    cudf::data_type{offsets_type}, num_rows + 1, std::move(offsets_buf), rmm::device_buffer{}, 0);
 
   cudf::size_type null_count = 0;
   rmm::device_buffer null_mask{};
@@ -644,6 +645,10 @@ std::unique_ptr<cudf::column> make_cudf_strings_column(std::vector<std::string> 
   return cudf::make_strings_column(
     num_rows, std::move(offsets_col), std::move(chars_buf), null_count, std::move(null_mask));
 }
+
+std::unique_ptr<cudf::column> make_cudf_strings_column(std::vector<std::string> const& strings,
+                                                       std::vector<bool> const* valid = nullptr)
+{ return make_cudf_strings_column_with_offsets<int32_t>(strings, cudf::type_id::INT32, valid); }
 
 }  // namespace
 
@@ -684,6 +689,25 @@ TEST_F(CudfConversionTest, RoundTripStringsNoNulls)
                        h_offsets[row_idx + 1] - h_offsets[row_idx]);
     EXPECT_EQ(actual, strings[row_idx]) << "row " << row_idx;
   }
+}
+
+TEST_F(CudfConversionTest, FromCudfSupportsInt64StringOffsets)
+{
+  std::vector<std::string> const strings = {
+    "hi", "", "long string payload using int64 offsets", "green forest"};
+  auto const num_rows = static_cast<SizeType>(strings.size());
+
+  std::vector<std::unique_ptr<cudf::column>> cudf_columns;
+  cudf_columns.push_back(
+    make_cudf_strings_column_with_offsets<int64_t>(strings, cudf::type_id::INT64));
+  cudf::strings_column_view const strings_view{cudf_columns.front()->view()};
+  ASSERT_EQ(strings_view.offsets().type().id(), cudf::type_id::INT64);
+
+  auto cudf_table = std::make_unique<cudf::table>(std::move(cudf_columns));
+  auto dbc_table  = dbcompiler::from_cudf(std::move(cudf_table), stream, mr());
+
+  ASSERT_EQ(dbc_table->num_rows(), num_rows);
+  EXPECT_EQ(dbcompiler::test::read_strings(dbc_table->column(0), num_rows, stream, mr()), strings);
 }
 
 TEST_F(CudfConversionTest, RoundTripEmptyStrings)

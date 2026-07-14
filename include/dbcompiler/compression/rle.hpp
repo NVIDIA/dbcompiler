@@ -17,6 +17,7 @@
 
 #include <rmm/cuda_stream_view.hpp>
 #include <rmm/device_buffer.hpp>
+#include <rmm/device_uvector.hpp>
 #include <rmm/resource_ref.hpp>
 
 #include <cstddef>
@@ -98,27 +99,25 @@ Buffer encode_rle(T const* d_values,
                   rmm::device_async_resource_ref mr);
 
 /**
- * @brief Randomly decodes a stripped whole-column RLE payload at a set of row indices.
+ * @brief Maps row indices to the run each falls in, for a stripped whole-column RLE payload.
  *
- * Gathers only the requested rows rather than expanding the whole column: for each `row_indices[i]`
- * it binary-searches the `run_offsets` to find the containing run and writes the run's value to
- * `output[i]`.
+ * Binary-searches `run_offsets` for each `row_indices[i]` and writes the containing run's index,
+ * yielding a position list into the blob's `run_values` (so the dense gather can be deferred).
  *
  * @param[in] blob        Payload-only RLE blob base (run_values at offset 0, run_offsets after).
  * @param[in] num_runs    Number of runs (from the host-cached `CodecHeader`).
  * @param[in] row_indices Device pointer to `count` row indices into the decoded column.
- * @param[in] count       Number of rows to gather; returns an empty buffer when 0.
+ * @param[in] count       Number of rows to map; returns an empty vector when 0.
  * @param[in] stream      CUDA stream for all work.
- * @param[in] mr          Device memory resource for the gathered output buffer.
+ * @param[in] mr          Device memory resource for the output vector.
  *
- * @return Owning device buffer holding `count` dense values of type `T`, one per `row_indices`.
+ * @return Owning device vector holding `count` run indices, one per `row_indices`.
  */
-template <typename T>
-std::unique_ptr<rmm::device_buffer> gather_decode_rle(void const* blob,
-                                                      unsigned int num_runs,
-                                                      SizeType const* row_indices,
-                                                      SizeType count,
-                                                      rmm::cuda_stream_view stream,
-                                                      rmm::device_async_resource_ref mr);
+rmm::device_uvector<SizeType> gather_rle_run_indices(void const* blob,
+                                                     unsigned int num_runs,
+                                                     SizeType const* row_indices,
+                                                     SizeType count,
+                                                     rmm::cuda_stream_view stream,
+                                                     rmm::device_async_resource_ref mr);
 
 }  // namespace dbcompiler

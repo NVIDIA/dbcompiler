@@ -133,6 +133,34 @@ std::unique_ptr<Table> compose_table_pos_list(std::unique_ptr<Table> input,
   return std::make_unique<Table>(new_num_rows, std::move(output));
 }
 
+void Column::decode_rle_to_pos_list(rmm::cuda_stream_view stream, rmm::device_async_resource_ref mr)
+{
+  DBCOMPILER_EXPECTS(data_.compression() == Compression::RLE,
+                     "Column::decode_rle_to_pos_list: column is not RLE-encoded");
+  DBCOMPILER_EXPECTS(pos_list_ != nullptr,
+                     "Column::decode_rle_to_pos_list: requires a position list");
+  DBCOMPILER_EXPECTS(type_.type_id() == DataType::INT64,
+                     "Column::decode_rle_to_pos_list: RLE decode supports only INT64 columns",
+                     NotImplementedError);
+  DBCOMPILER_EXPECTS(data_.header().has_value(),
+                     "Column::decode_rle_to_pos_list: RLE column is missing its CodecHeader");
+
+  unsigned int const num_runs = data_.header()->num_runs;
+
+  // Map each logical row to its run index; this is the new position list into the run values.
+  auto run_index_pos_list = PositionList::from_device_uvector(
+    gather_rle_run_indices(data_.data(), num_runs, pos_list_->indices(), num_rows_, stream, mr));
+
+  // Re-label the blob as uncompressed in place (no copy): the run values are its dense INT64 prefix
+  // at offset 0, which the run-index position list indexes; the trailing run_offsets go unused.
+  data_ = data_.owns() ? Buffer{data_.release()}
+                       : Buffer{data_.data(), data_.size(), data_.memory_resource()};
+
+  // The gather above still reads the old indices on `stream`; order their release after it.
+  pos_list_->set_stream(stream);
+  pos_list_ = std::move(run_index_pos_list);
+}
+
 void Column::materialize(rmm::cuda_stream_view stream, rmm::device_async_resource_ref mr)
 {
   // A column without a position list is already plain.
@@ -140,28 +168,16 @@ void Column::materialize(rmm::cuda_stream_view stream, rmm::device_async_resourc
 
   bool const compressed = pos_list_->is_compressed();
 
-  // Resolve a whole-column RLE blob by gather-decoding just the rows the position list names --
-  // the same role the fixed-width gather below plays for an uncompressed buffer. RLE columns are
-  // non-nullable, so there is no validity mask to bring down to the logical row count.
+  // A whole-column RLE blob is not row-indexable, so first turn it into an ordinary run-values
+  // column indexed by a run-index position list; the generic fixed-width gather below then resolves
+  // it the same way it resolves any other late-materialized column. RLE columns are non-nullable,
+  // so there is no validity mask to bring down to the logical row count.
   if (data_.compression() == Compression::RLE) {
     DBCOMPILER_EXPECTS(!compressed,
                        "Column::materialize: RLE decode requires a dense (uncompressed) position "
                        "list",
                        NotImplementedError);
-    DBCOMPILER_EXPECTS(type_.type_id() == DataType::INT64,
-                       "Column::materialize: RLE decode supports only INT64 columns",
-                       NotImplementedError);
-    DBCOMPILER_EXPECTS(data_.header().has_value(),
-                       "Column::materialize: RLE column is missing its CodecHeader");
-    unsigned int const num_runs = data_.header()->num_runs;
-    auto dense                  = gather_decode_rle<int64_t>(
-      data_.data(), num_runs, pos_list_->indices(), num_rows_, stream, mr);
-    // Retarget the old buffers' deallocation onto `stream` to order it after the pending gather.
-    data_.set_stream(stream);
-    pos_list_->set_stream(stream);
-    data_     = Buffer{std::move(dense)};
-    pos_list_ = nullptr;
-    return;
+    decode_rle_to_pos_list(stream, mr);
   }
 
   // Resolve a whole-column FOR-bitpacked blob by decode-gathering just the rows the position list

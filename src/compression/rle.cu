@@ -30,14 +30,13 @@ namespace {
 
 constexpr int gather_block_size = 256;
 
-// One thread per output row: decode the value of the run containing row `row_indices[output_idx]`.
-template <typename T>
-__global__ void rle_gather_decode_kernel(long long const* run_values,
-                                         SizeType const* run_offsets,
-                                         unsigned int num_runs,
-                                         SizeType const* row_indices,
-                                         SizeType count,
-                                         T* out)
+// One thread per output row: binary-search the run containing row `row_indices[output_idx]` and
+// write that run's index (a position into the run_values section) to `out`.
+__global__ void rle_gather_run_index_kernel(SizeType const* run_offsets,
+                                            unsigned int num_runs,
+                                            SizeType const* row_indices,
+                                            SizeType count,
+                                            SizeType* out)
 {
   SizeType const output_idx = blockIdx.x * blockDim.x + threadIdx.x;
   if (output_idx >= count) { return; }
@@ -56,7 +55,7 @@ __global__ void rle_gather_decode_kernel(long long const* run_values,
     }
   }
 
-  out[output_idx] = static_cast<T>(run_values[lo]);
+  out[output_idx] = static_cast<SizeType>(lo);
 }
 
 }  // namespace
@@ -157,40 +156,25 @@ template Buffer encode_rle<int64_t>(int64_t const*,
                                     rmm::cuda_stream_view,
                                     rmm::device_async_resource_ref);
 
-template <typename T>
-std::unique_ptr<rmm::device_buffer> gather_decode_rle(void const* blob,
-                                                      unsigned int num_runs,
-                                                      SizeType const* row_indices,
-                                                      SizeType count,
-                                                      rmm::cuda_stream_view stream,
-                                                      rmm::device_async_resource_ref mr)
+rmm::device_uvector<SizeType> gather_rle_run_indices(void const* blob,
+                                                     unsigned int num_runs,
+                                                     SizeType const* row_indices,
+                                                     SizeType count,
+                                                     rmm::cuda_stream_view stream,
+                                                     rmm::device_async_resource_ref mr)
 {
-  DBCOMPILER_EXPECTS(blob != nullptr, "gather_decode_rle: blob must not be null");
+  DBCOMPILER_EXPECTS(blob != nullptr, "gather_rle_run_indices: blob must not be null");
 
-  auto out =
-    std::make_unique<rmm::device_buffer>(static_cast<std::size_t>(count) * sizeof(T), stream, mr);
+  rmm::device_uvector<SizeType> out(static_cast<std::size_t>(count), stream, mr);
   if (count == 0) { return out; }
 
   RleSectionPointers const sections = rle_section_pointers(blob, num_runs);
   SizeType const grid = divide_round_up(count, static_cast<SizeType>(gather_block_size));
-  rle_gather_decode_kernel<T>
-    <<<grid, gather_block_size, 0, stream.value()>>>(sections.run_values,
-                                                     sections.run_offsets,
-                                                     num_runs,
-                                                     row_indices,
-                                                     count,
-                                                     static_cast<T*>(out->data()));
+  rle_gather_run_index_kernel<<<grid, gather_block_size, 0, stream.value()>>>(
+    sections.run_offsets, num_runs, row_indices, count, out.data());
   DBCOMPILER_CUDA_TRY(cudaGetLastError());
 
   return out;
 }
-
-template std::unique_ptr<rmm::device_buffer> gather_decode_rle<int64_t>(
-  void const*,
-  unsigned int,
-  SizeType const*,
-  SizeType,
-  rmm::cuda_stream_view,
-  rmm::device_async_resource_ref);
 
 }  // namespace dbcompiler

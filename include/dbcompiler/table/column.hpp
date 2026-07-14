@@ -272,10 +272,10 @@ class Column {
    * string column's variable-length buffer is carried through unchanged: the gathered StringView
    * words still hold valid offsets into it, so no varlen copy or rebase is needed.
    *
-   * A whole-column RLE-encoded column (which is not row-indexable) is instead gather-decoded: only
-   * the rows named by the position list are decoded into a dense INT64 column, then the position
-   * list is dropped. RLE decode currently supports only INT64 columns and a dense (uncompressed)
-   * position list.
+   * A whole-column RLE-encoded column (which is not row-indexable) is first turned into an ordinary
+   * run-values column indexed by a run-index position list via `decode_rle_to_pos_list`, then
+   * resolved by the same fixed-width gather. RLE decode currently supports only INT64 columns and a
+   * dense (uncompressed) position list.
    *
    * A FOR_BITPACK-compressed position list is supported when the data buffer is uncompressed: the
    * gather unpacks each index on the fly. Any other combination of a compressed data buffer and a
@@ -305,6 +305,15 @@ class Column {
   void relocate(rmm::cuda_stream_view stream,
                 rmm::device_async_resource_ref mr,
                 BufferMask buffers);
+
+  /**
+   * @brief Rewrites an RLE column's position list to index its run values in place, deferring the
+   *        dense gather to a later `materialize` (no values moved). RLE INT64 columns only for now.
+   *
+   * @param[in] stream CUDA stream for the run-index kernel.
+   * @param[in] mr     Device memory resource for the run-index buffer.
+   */
+  void decode_rle_to_pos_list(rmm::cuda_stream_view stream, rmm::device_async_resource_ref mr);
 
   /**
    * @brief Transfers the column's buffers out as `ColumnContents`.

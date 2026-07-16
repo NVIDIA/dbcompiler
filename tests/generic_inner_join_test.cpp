@@ -681,9 +681,9 @@ TEST_F(GenericInnerJoinTest, MatchesDistinctKeyOnUniqueBuild)
                                           {1, 2},
                                           stream(),
                                           mr());
-  auto const distinct = run_distinct_inner(join::int32_left_hasher(),
+  auto const distinct = run_distinct_inner(join::int32_left_hasher_dual(),
                                            join::int32_right_hasher(),
-                                           join::int32_equality_predicate(),
+                                           join::int32_equality_predicate_dual(),
                                            {1},
                                            int32_type(),
                                            make_build(),

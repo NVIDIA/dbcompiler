@@ -86,9 +86,9 @@ std::string tpch_table_path(std::string const& dataset_path, std::string const& 
   return dataset_path + "/" + table_file_name;
 }
 
-std::string make_int64_join_hasher_src(std::string const& function_name,
-                                       unsigned int column_idx,
-                                       bool resolve_pos_list)
+std::string make_int64_join_hasher_src_legacy(std::string const& function_name,
+                                              unsigned int column_idx,
+                                              bool resolve_pos_list)
 {
   std::string const column = std::to_string(column_idx);
   std::string src          = R"(
@@ -109,6 +109,31 @@ extern "C" __device__ unsigned int )" +
          column + "));\n";
   src += "  return xxhash32(keys[";
   src += resolve_pos_list ? "key_row" : "row_idx";
+  src += "], 0u);\n}\n";
+  return src;
+}
+
+std::string make_int64_join_hasher_src(std::string const& function_name,
+                                       unsigned int column_idx,
+                                       bool resolve_pos_list)
+{
+  std::string const column = std::to_string(column_idx);
+  std::string src          = R"(
+#include <dbcompiler/nvrtc/row_hasher.cuh>
+#include <dbcompiler/nvrtc/table.cuh>
+
+using namespace dbcompiler;
+
+extern "C" __device__ unsigned int )" +
+                             function_name + R"((ColumnLayout const* cols,
+                                                 void const* shared_base,
+                                                 unsigned int local_idx,
+                                                 unsigned int global_idx) {
+)";
+  src += "  auto const* keys = static_cast<unsigned long long const*>(column_data(cols, " + column +
+         "));\n";
+  src += "  return xxhash32(keys[";
+  src += resolve_pos_list ? "column_pos_list(cols, " + column + ")[global_idx]" : "global_idx";
   src += "], 0u);\n}\n";
   return src;
 }

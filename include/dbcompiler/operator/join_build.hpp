@@ -300,6 +300,11 @@ class JoinBuildConcatenateOperator : public JoinBuildOperator {
    */
   [[nodiscard]] void const* const* build_columns() const;
 
+  /**
+   * @brief Never-preloaded ColumnLayout describing the concatenated build table's columns.
+   */
+  [[nodiscard]] ColumnLayout const& build_column_layout() const;
+
  protected:
   void build_hash_table(std::vector<std::unique_ptr<Table>> buffered,
                         rmm::cuda_stream_view stream,
@@ -308,6 +313,7 @@ class JoinBuildConcatenateOperator : public JoinBuildOperator {
  private:
   std::unique_ptr<Table> concatenated_build_;
   std::unique_ptr<rmm::device_uvector<void const*>> build_columns_device_;
+  ColumnLayout build_column_layout_{};
 };
 
 }  // namespace dbcompiler

@@ -40,7 +40,7 @@ std::vector<NvrtcSource> generic_inner_probe_sources(NvrtcSource left_hasher, Nv
   sources.reserve(3);
   sources.push_back(std::move(left_hasher));
   sources.push_back(std::move(predicate));
-  sources.push_back(join_common::make_hash_routing_shim("row_hash_probe", "row_hash_left"));
+  sources.push_back(join_common::make_hash_routing_shim_legacy("row_hash_probe", "row_hash_left"));
   return sources;
 }
 

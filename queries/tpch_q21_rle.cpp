@@ -95,11 +95,14 @@ constexpr dbcompiler::SizeType chunk_size = 200'000'000;
 // ---------------------------------------------------------------------------------------------
 
 using dbcompiler::queries::make_int64_join_hasher_src;
+using dbcompiler::queries::make_int64_join_hasher_src_legacy;
 
 std::string const hash_right_col0_src =
-  make_int64_join_hasher_src("row_hash_right", 0u, /*resolve_pos_list=*/false);
+  make_int64_join_hasher_src_legacy("row_hash_right", 0u, /*resolve_pos_list=*/false);
 std::string const hash_left_col0_src =
-  make_int64_join_hasher_src("row_hash_left", 0u, /*resolve_pos_list=*/true);
+  make_int64_join_hasher_src_legacy("row_hash_left", 0u, /*resolve_pos_list=*/true);
+// Dual-index probe hashers for the two distinct-key inner joins (supplier_nation,
+// lineitem_supplier). Both probe fresh scan output, so the key columns are dense.
 std::string const hash_left_col1_src =
   make_int64_join_hasher_src("row_hash_left", 1u, /*resolve_pos_list=*/false);
 std::string const hash_left_col2_src =
@@ -143,13 +146,14 @@ std::string const supplier_nation_predicate_src = R"(
 
 using namespace dbcompiler;
 
-extern "C" __device__ bool row_predicate(void const* const* left_columns,
-                                         unsigned int left_row_idx,
-                                         void const* const* right_columns,
+extern "C" __device__ bool row_predicate(ColumnLayout const* left_cols, void const* left_shared,
+                                         unsigned int left_local_idx, unsigned int left_global_idx,
+                                         ColumnLayout const* right_cols,
                                          unsigned int right_row_idx) {
-  auto const* s_nationkey = static_cast<long long const*>(column_data(left_columns, 2));
-  auto const* n_nationkey = static_cast<long long const*>(column_data(right_columns, 0));
-  return s_nationkey[left_row_idx] == n_nationkey[right_row_idx];
+  long long const s_nationkey =
+    static_cast<long long const*>(column_data(left_cols, 2))[left_global_idx];
+  auto const* n_nationkey = static_cast<long long const*>(column_data(right_cols, 0));
+  return s_nationkey == n_nationkey[right_row_idx];
 }
 )";
 
@@ -162,16 +166,19 @@ std::string const lineitem_supplier_predicate_src = R"(
 
 using namespace dbcompiler;
 
-extern "C" __device__ bool row_predicate(void const* const* left_columns,
-                                         unsigned int left_row_idx,
-                                         void const* const* right_columns,
+extern "C" __device__ bool row_predicate(ColumnLayout const* left_cols, void const* left_shared,
+                                         unsigned int left_local_idx, unsigned int left_global_idx,
+                                         ColumnLayout const* right_cols,
                                          unsigned int right_row_idx) {
-  auto const* l_suppkey = static_cast<long long const*>(column_data(left_columns, 1));
-  auto const* s_suppkey = static_cast<long long const*>(column_data(right_columns, 0));
-  if (l_suppkey[left_row_idx] != s_suppkey[right_row_idx]) { return false; }
-  auto const* l_commitdate  = static_cast<int const*>(column_data(left_columns, 2));
-  auto const* l_receiptdate = static_cast<int const*>(column_data(left_columns, 3));
-  return l_receiptdate[left_row_idx] > l_commitdate[left_row_idx];
+  long long const l_suppkey =
+    static_cast<long long const*>(column_data(left_cols, 1))[left_global_idx];
+  auto const* s_suppkey = static_cast<long long const*>(column_data(right_cols, 0));
+  if (l_suppkey != s_suppkey[right_row_idx]) { return false; }
+  int const l_commitdate =
+    static_cast<int const*>(column_data(left_cols, 2))[left_global_idx];
+  int const l_receiptdate =
+    static_cast<int const*>(column_data(left_cols, 3))[left_global_idx];
+  return l_receiptdate > l_commitdate;
 }
 )";
 

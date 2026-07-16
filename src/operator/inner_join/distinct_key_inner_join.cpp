@@ -14,9 +14,11 @@
 #include "../join_common/routing_shim.hpp"
 
 #include <dbcompiler/error.hpp>
+#include <dbcompiler/nvrtc/table.hpp>
 #include <dbcompiler/operator/inner_join.hpp>
 #include <dbcompiler/table/column.hpp>
 #include <dbcompiler/table/pos_list.hpp>
+#include <dbcompiler/utilities/device.hpp>
 #include <dbcompiler/utilities/helper.hpp>
 
 #include <rmm/device_scalar.hpp>
@@ -59,17 +61,34 @@ DistinctKeyInnerJoinProbeCodeContainer::DistinctKeyInnerJoinProbeCodeContainer(
 }
 
 void DistinctKeyInnerJoinProbeCodeContainer::resolve_kernels(LTOIRModule const& module)
-{ probe_kernel_ = module.get_function("distinct_key_inner_join_probe_kernel"); }
+{
+  probe_kernel_ = module.get_function("distinct_key_inner_join_probe_kernel");
+  // Opt the kernel into its max dynamic shared memory once, at compilation, so execute() never
+  // mutates the (shared) function attribute (a data race across concurrent operators).
+  max_dynamic_smem_bytes_ = static_cast<SizeType>(set_max_dynamic_shared_memory(probe_kernel_));
+}
 
 CUfunction DistinctKeyInnerJoinProbeCodeContainer::probe_kernel() const { return probe_kernel_; }
 
+SizeType DistinctKeyInnerJoinProbeCodeContainer::max_dynamic_smem_bytes() const
+{ return max_dynamic_smem_bytes_; }
+
 DistinctKeyInnerJoinProbeOperator::DistinctKeyInnerJoinProbeOperator(
-  DistinctKeyInnerJoinProbeCodeContainer const* code, JoinBuildConcatenateOperator const* build)
-  : code_{code}, build_{build}
+  DistinctKeyInnerJoinProbeCodeContainer const* code,
+  JoinBuildConcatenateOperator const* build,
+  std::vector<SizeType> tma_preload_columns,
+  SizeType tile_rows)
+  : code_{code},
+    build_{build},
+    tma_preload_columns_{std::move(tma_preload_columns)},
+    tile_rows_{tile_rows}
 {
   DBCOMPILER_EXPECTS(code_ != nullptr, "DistinctKeyInnerJoinProbeOperator: code must not be null");
   DBCOMPILER_EXPECTS(build_ != nullptr,
                      "DistinctKeyInnerJoinProbeOperator: build must not be null");
+  DBCOMPILER_EXPECTS(tile_rows_ % 128 == 0 && tile_rows_ >= join_internal::block_size,
+                     "DistinctKeyInnerJoinProbeOperator: tile_rows must be a positive multiple of "
+                     "128 and >= block_size");
 }
 
 OperatorState DistinctKeyInnerJoinProbeOperator::execute(std::unique_ptr<Table> input,
@@ -80,8 +99,40 @@ OperatorState DistinctKeyInnerJoinProbeOperator::execute(std::unique_ptr<Table> 
   DBCOMPILER_EXPECTS(input != nullptr,
                      "DistinctKeyInnerJoinProbeOperator::execute: input must not be null");
 
-  SizeType const num_rows      = input->num_rows();
-  auto const probe_column_ptrs = input->column_device_ptrs(stream, mr);
+  // The kernel describes the probe columns with a fixed-capacity ColumnLayout. Check the width up
+  // front so an over-wide probe table fails loudly.
+  SizeType const num_probe_cols = input->num_columns();
+  DBCOMPILER_EXPECTS(num_probe_cols <= static_cast<SizeType>(column_layout_max_columns),
+                     "DistinctKeyInnerJoinProbeOperator: probe column count exceeds the "
+                     "ColumnLayout capacity (column_layout_max_columns)",
+                     NotImplementedError);
+
+  // Validate the requested preload columns up front so a bad request fails loudly even on an empty
+  // probe chunk. A FOR-bitpacked data buffer is eligible because staging is codec-agnostic: it
+  // copies the packed payload and the probe fragments decode it (`decode_for_bitpack_staged_data`).
+  std::vector<SizeType> preload_columns;
+  preload_columns.reserve(tma_preload_columns_.size());
+  for (SizeType const col_idx : tma_preload_columns_) {
+    DBCOMPILER_EXPECTS(col_idx >= 0 && col_idx < num_probe_cols,
+                       "DistinctKeyInnerJoinProbeOperator: tma_preload_columns index out of range");
+    Column const* col = input->column(col_idx);
+    DBCOMPILER_EXPECTS(col->type().type_id() != DataType::STRING && !col->has_validity_mask() &&
+                         (col->data_compression() == Compression::NONE ||
+                          col->data_compression() == Compression::FOR_BITPACK),
+                       "DistinctKeyInnerJoinProbeOperator: a tma_preload_columns entry is not "
+                       "eligible for TMA preload; string, nullable, and columns whose data buffer "
+                       "is compressed with a codec other than FOR-bitpack are not supported",
+                       NotImplementedError);
+    // A position-list-backed column stages its position list; the probe fragments read it as raw
+    // uint32 indices, so a compressed (e.g. FOR-bitpacked) position list is not supported.
+    DBCOMPILER_EXPECTS(col->pos_list() == nullptr || !col->pos_list()->is_compressed(),
+                       "DistinctKeyInnerJoinProbeOperator: a tma_preload_columns entry has a "
+                       "compressed position list, which is not supported for TMA preload",
+                       NotImplementedError);
+    preload_columns.push_back(col_idx);
+  }
+
+  SizeType const num_rows = input->num_rows();
 
   // Worst case every probe row matches its one build row, so size both index arrays to num_rows.
   rmm::device_uvector<SizeType> probe_indices(num_rows, stream, mr);
@@ -89,29 +140,46 @@ OperatorState DistinctKeyInnerJoinProbeOperator::execute(std::unique_ptr<Table> 
   rmm::device_scalar<SizeType> output_count(0, stream, mr);
 
   if (num_rows > 0) {
-    SizeType const grid_size =
-      std::min(divide_round_up(num_rows, join_internal::block_size), join_internal::max_grid_size);
+    ColumnLayoutResult layout    = input->column_layout(preload_columns, tile_rows_, stream);
+    ColumnLayout& probe_cols     = layout.cols;
+    std::size_t const smem_bytes = layout.tile_buffer_bytes;
 
-    void const* const* probe_ptr      = probe_column_ptrs->data();
-    SizeType num_rows_arg             = num_rows;
-    hash_map::Slot const* slots_ptr   = build_->slots();
-    SizeType capacity_arg             = build_->capacity();
-    void const* const* build_cols_ptr = build_->build_columns();
-    SizeType* probe_indices_ptr       = probe_indices.data();
-    SizeType* build_indices_ptr       = build_indices.data();
-    SizeType* out_count_ptr           = output_count.data();
-    uint32_t const* bloom_ptr         = build_->bloom_filter();
-    SizeType bloom_num_words_arg      = build_->bloom_num_words();
-    void* args[]                      = {&probe_ptr,
-                                         &num_rows_arg,
-                                         &slots_ptr,
-                                         &capacity_arg,
-                                         &build_cols_ptr,
-                                         &probe_indices_ptr,
-                                         &build_indices_ptr,
-                                         &out_count_ptr,
-                                         &bloom_ptr,
-                                         &bloom_num_words_arg};
+    // The staged tile must fit the kernel's dynamic shared-memory ceiling (opted in once at
+    // compilation); a large tile_rows or many preloaded columns can exceed it.
+    DBCOMPILER_EXPECTS(smem_bytes <= static_cast<std::size_t>(code_->max_dynamic_smem_bytes()),
+                       "DistinctKeyInnerJoinProbeOperator: staged TMA tile exceeds the kernel's "
+                       "dynamic shared-memory limit; reduce tile_rows or the preloaded column set");
+
+    // Grid-stride over `tile_rows_`-row tiles.
+    SizeType const grid_size =
+      std::min(divide_round_up(num_rows, tile_rows_), join_internal::max_grid_size);
+
+    SizeType num_cols_arg           = num_probe_cols;
+    SizeType num_rows_arg           = num_rows;
+    SizeType tile_rows_arg          = tile_rows_;
+    hash_map::Slot const* slots_ptr = build_->slots();
+    SizeType capacity_arg           = build_->capacity();
+    ColumnLayout build_cols         = build_->build_column_layout();
+    SizeType* probe_indices_ptr     = probe_indices.data();
+    SizeType* build_indices_ptr     = build_indices.data();
+    SizeType* out_count_ptr         = output_count.data();
+    uint32_t const* bloom_ptr       = build_->bloom_filter();
+    SizeType bloom_num_words_arg    = build_->bloom_num_words();
+    // The no-preload fast path skips barrier init and stage_tile entirely in the kernel.
+    SizeType preload_enabled_arg = preload_columns.empty() ? 0 : 1;
+    void* args[]                 = {&probe_cols,
+                                    &num_cols_arg,
+                                    &num_rows_arg,
+                                    &tile_rows_arg,
+                                    &slots_ptr,
+                                    &capacity_arg,
+                                    &build_cols,
+                                    &probe_indices_ptr,
+                                    &build_indices_ptr,
+                                    &out_count_ptr,
+                                    &bloom_ptr,
+                                    &bloom_num_words_arg,
+                                    &preload_enabled_arg};
     DBCOMPILER_CU_TRY(cuLaunchKernel(code_->probe_kernel(),
                                      grid_size,
                                      1,
@@ -119,7 +187,7 @@ OperatorState DistinctKeyInnerJoinProbeOperator::execute(std::unique_ptr<Table> 
                                      join_internal::block_size,
                                      1,
                                      1,
-                                     0,
+                                     static_cast<unsigned int>(smem_bytes),
                                      stream.value(),
                                      args,
                                      nullptr));

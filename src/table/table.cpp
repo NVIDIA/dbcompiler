@@ -157,18 +157,26 @@ ColumnLayoutResult Table::column_layout(std::vector<SizeType> const& preload_col
     Compression const compression = table_column->data_compression();
     std::size_t const elem_size   = fixed_element_size(table_column->type().type_id());
     // Fixed-width data buffer. A compressed blob is payload only, so the pointer already
-    // addresses the payload and the codec metadata comes from the host-cached header.
+    // addresses the payload and the codec metadata comes from the host-cached header. Compute the
+    // codec metadata whenever the codec is ColumnLayout-addressable (NONE / FOR-bitpack): it is
+    // needed both to stage the buffer and to decode a non-staged FOR-bitpack column read from
+    // global by a JIT fragment. RLE is not ColumnLayout-addressable, so skip it -- unless it was
+    // (incorrectly) requested for staging, in which case `codec_column_metadata` fails loudly.
     cols.buffer_ptr[4 * col + 0] = table_column->data();
-    cols.comp_metadata[4 * col + 0] =
-      codec_column_metadata(compression, table_column->data_header(), elem_size);
+    if (staged[4 * col + 0] || compression != Compression::RLE) {
+      cols.comp_metadata[4 * col + 0] =
+        codec_column_metadata(compression, table_column->data_header(), elem_size);
+    }
     // Varlen buffer
     cols.buffer_ptr[4 * col + 1] = table_column->varlen();
     // Position list
     std::shared_ptr<PositionList> const& pos_list = table_column->pos_list();
     if (pos_list) {
       cols.buffer_ptr[4 * col + 2] = pos_list->raw_data();
-      cols.comp_metadata[4 * col + 2] =
-        codec_column_metadata(pos_list->compression(), pos_list->header(), sizeof(SizeType));
+      if (staged[4 * col + 2] || pos_list->compression() != Compression::RLE) {
+        cols.comp_metadata[4 * col + 2] =
+          codec_column_metadata(pos_list->compression(), pos_list->header(), sizeof(SizeType));
+      }
     } else {
       cols.buffer_ptr[4 * col + 2] = nullptr;
     }

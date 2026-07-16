@@ -24,8 +24,14 @@
 #include <cuda.h>
 
 #include <memory>
+#include <vector>
 
 namespace dbcompiler {
+
+/// Default tile depth (probe rows staged per TMA `cp.async.bulk`) for the distinct-key inner join
+/// probe. Must be a positive multiple of 128 and >= block_size. Callers can override it per
+/// operator.
+inline constexpr SizeType default_tma_preload_tile_rows = 1024;
 
 /**
  * @brief Compiled fragments for distinct-key inner join.
@@ -45,10 +51,17 @@ class DistinctKeyInnerJoinProbeCodeContainer : public CodeContainer {
 
   [[nodiscard]] CUfunction probe_kernel() const;
 
+  /**
+   * @brief Returns the kernel's dynamic shared-memory ceiling (opt-in limit minus the kernel's
+   * static shared usage), set once during compilation.
+   */
+  [[nodiscard]] SizeType max_dynamic_smem_bytes() const;
+
  private:
   void resolve_kernels(LTOIRModule const& module);
 
   CUfunction probe_kernel_{};
+  SizeType max_dynamic_smem_bytes_{};
 };
 
 /**
@@ -72,9 +85,15 @@ class DistinctKeyInnerJoinProbeOperator : public Operator {
    * @param[in] code  Compiled probe fragments and kernel; must outlive this object.
    * @param[in] build Finalized concatenate build operator over the right table; must outlive this
    *                  object and any output it backs.
+   * @param[in] tma_preload_columns Probe (left) column indices to TMA-preload into the shared
+   *                                tile -- typically just the key columns the fragments read.
+   * @param[in] tile_rows Probe rows staged per tile. Must be a positive multiple of 128 and >=
+   *                      block_size.
    */
   DistinctKeyInnerJoinProbeOperator(DistinctKeyInnerJoinProbeCodeContainer const* code,
-                                    JoinBuildConcatenateOperator const* build);
+                                    JoinBuildConcatenateOperator const* build,
+                                    std::vector<SizeType> tma_preload_columns = {},
+                                    SizeType tile_rows = default_tma_preload_tile_rows);
 
   /**
    * @brief Probes one left chunk and emits a table with matched row pairs.
@@ -87,6 +106,8 @@ class DistinctKeyInnerJoinProbeOperator : public Operator {
  private:
   DistinctKeyInnerJoinProbeCodeContainer const* code_;
   JoinBuildConcatenateOperator const* build_;
+  std::vector<SizeType> tma_preload_columns_;
+  SizeType tile_rows_;
 };
 
 /**

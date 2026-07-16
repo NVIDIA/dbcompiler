@@ -12,6 +12,7 @@
 
 #include "test_utils.hpp"
 
+#include <dbcompiler/compression/rle.hpp>
 #include <dbcompiler/error.hpp>
 #include <dbcompiler/ltoir_module.hpp>
 #include <dbcompiler/operator/reduce.hpp>
@@ -309,6 +310,80 @@ extern "C" __device__ void aggregate_update(ColumnLayout const* cols,
     expected_sum += dict0_values[codes[row_idx]] + dict1_values[codes[row_idx]];
   }
 
+  EXPECT_EQ(device_sum, expected_sum);
+}
+
+// Regression: a ColumnLayout must build over a table carrying an RLE column (whose codec is not
+// ColumnLayout-addressable) as long as that column is not preloaded -- codec metadata is only
+// computed for staged buffers. Q21_rle hits this: its probe input carries an unpreloaded RLE
+// l_orderkey column.
+TEST_F(TmaPreloadTest, ColumnLayoutSkipsMetadataForNonPreloadedRleColumn)
+{
+  std::vector<int64_t> host_values(16);
+  for (int row_idx = 0; row_idx < 16; ++row_idx) {
+    host_values[row_idx] = row_idx < 8 ? 1 : 2;
+  }
+  std::unique_ptr<rmm::device_buffer> d_values =
+    dbcompiler::test::copy_host_to_device(host_values, stream());
+  stream().synchronize();
+  dbcompiler::Buffer rle_data = dbcompiler::encode_rle<int64_t>(
+    static_cast<int64_t const*>(d_values->data()), 16, stream(), mr());
+  ASSERT_EQ(rle_data.compression(), dbcompiler::Compression::RLE);
+
+  std::vector<std::unique_ptr<dbcompiler::Column>> columns;
+  columns.push_back(std::make_unique<dbcompiler::Column>(
+    dbcompiler::DataType{dbcompiler::DataType::INT64}, 16, std::move(rle_data)));
+  columns.push_back(make_int32_column(
+    {10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120, 130, 140, 150, 160}, stream()));
+  auto input = std::make_unique<dbcompiler::Table>(16u, std::move(columns));
+
+  // No preload columns: must not throw even though column 0 is RLE, and the RLE data slot stays a
+  // not-preloaded sentinel.
+  dbcompiler::ColumnLayoutResult layout;
+  ASSERT_NO_THROW(layout = input->column_layout({}, 1024u, stream()));
+  EXPECT_EQ(layout.cols.shared_offset[4 * 0 + 0], dbcompiler::column_layout_not_preloaded);
+
+  // Requesting the RLE column for preload still fails loudly (its codec is not stageable).
+  EXPECT_THROW((void)input->column_layout({0u}, 1024u, stream()), dbcompiler::NotImplementedError);
+}
+
+// Preload an INT64 FOR-bitpack-encoded DATA column (not a position list) and decode it from the
+// staged shared tile via decode_for_bitpack_staged_data<long long>. This is the exact staging +
+// decode path tpch_q9_compressed uses for join3's l_suppkey/l_partkey. num_rows spans several
+// 1024-row tiles with a wide value range (multi-bit FOR-bitpack width), so a wrong staged byte
+// count, tile, or bit offset misses the CPU reference.
+TEST_F(TmaPreloadTest, Int64ForBitpackDataPreloadDecode)
+{
+  constexpr dbcompiler::SizeType num_rows = 4 * 1024 + 1;
+  std::vector<int64_t> values(num_rows);
+  int64_t expected_sum = 0;
+  for (dbcompiler::SizeType row_idx = 0; row_idx < num_rows; ++row_idx) {
+    values[row_idx] = 1000 + static_cast<int64_t>(row_idx) * 5000;  // range -> ~23-bit FOR width
+    expected_sum += values[row_idx];
+  }
+
+  std::string const update_src = R"(
+#include <dbcompiler/compression/for_bitpack_device.cuh>
+
+using namespace dbcompiler;
+
+extern "C" __device__ void aggregate_update(ColumnLayout const* cols,
+                                            void const* shared_base,
+                                            unsigned int local_idx,
+                                            unsigned int global_idx,
+                                            void* aggregate) {
+  long long const value = decode_for_bitpack_staged_data<long long>(cols, shared_base, 0u, local_idx);
+  atomicAdd(static_cast<unsigned long long*>(aggregate),
+            static_cast<unsigned long long>(value));
+}
+)";
+
+  std::vector<std::unique_ptr<dbcompiler::Column>> columns;
+  columns.push_back(dbcompiler::test::make_for_bitpack_column<int64_t>(
+    values, dbcompiler::DataType{dbcompiler::DataType::INT64}, stream(), mr()));
+  auto input = std::make_unique<dbcompiler::Table>(num_rows, std::move(columns));
+
+  int64_t const device_sum = run_sum_reduce(std::move(input), {0u}, update_src);
   EXPECT_EQ(device_sum, expected_sum);
 }
 

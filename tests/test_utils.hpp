@@ -280,7 +280,9 @@ inline std::unique_ptr<Column> make_string_column(std::vector<std::string> const
   return std::make_unique<Column>(std::move(contents));
 }
 
-/// Copies a host index vector into a device position list.
+/// Copies a host index vector into a device position list. The backing buffer is exactly
+/// `indices.size()` entries; TMA staging rounds its copy up to 16B and relies on the allocation's
+/// tail slack for the over-read (see `preload_tile_bytes`).
 inline std::shared_ptr<PositionList> make_pos_list(std::vector<SizeType> const& indices,
                                                    rmm::cuda_stream_view stream,
                                                    rmm::device_async_resource_ref mr)

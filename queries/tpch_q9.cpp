@@ -77,15 +77,17 @@ namespace {
 
 constexpr dbcompiler::SizeType chunk_size = 200'000'000;
 
-// All join keys are INT64. The single-column hasher source builder is shared via helper.hpp. Q9
-// always resolves the position list: build-side keys are materialized before the build, but
-// probe-side keys may still carry one.
+// All join keys are INT64. The single-column hasher source builder is shared via helper.hpp.
+// Build-side keys are materialized before every build, so build fragments read dense data. Each
+// probe fragment states whether its input is dense (a fresh scan) or late-materialized (a join
+// output carrying a position list).
 using dbcompiler::queries::make_int64_join_hasher_src;
+using dbcompiler::queries::make_int64_join_hasher_src_legacy;
 
 // Compound (two-column) INT64 hasher: hash column_a with seed 0, then chain column_b.
-std::string make_int64_compound_hasher_src(std::string const& function_name,
-                                           unsigned int column_a,
-                                           unsigned int column_b)
+std::string make_int64_compound_hasher_src_legacy(std::string const& function_name,
+                                                  unsigned int column_a,
+                                                  unsigned int column_b)
 {
   std::string const a = std::to_string(column_a);
   std::string const b = std::to_string(column_b);
@@ -113,9 +115,39 @@ extern "C" __device__ unsigned int )" +
   return src;
 }
 
+// Compound (two-column) INT64 probe hasher. Reading both dense (never-preloaded) keys from global
+// at the absolute row.
+std::string make_int64_compound_hasher_src(std::string const& function_name,
+                                           unsigned int column_a,
+                                           unsigned int column_b)
+{
+  std::string const a = std::to_string(column_a);
+  std::string const b = std::to_string(column_b);
+  std::string src     = R"(
+#include <dbcompiler/nvrtc/row_hasher.cuh>
+#include <dbcompiler/nvrtc/table.cuh>
+
+using namespace dbcompiler;
+
+extern "C" __device__ unsigned int )" +
+                        function_name + R"((ColumnLayout const* cols,
+                                                 void const* shared_base,
+                                                 unsigned int local_idx,
+                                                 unsigned int global_idx) {
+)";
+  src += "  auto const* keys_a = static_cast<unsigned long long const*>(column_data(cols, " + a +
+         "));\n";
+  src += "  auto const* keys_b = static_cast<unsigned long long const*>(column_data(cols, " + b +
+         "));\n";
+  src += "  unsigned int hash = xxhash32(keys_a[global_idx], 0u);\n";
+  src += "  hash = xxhash32(keys_b[global_idx], hash);\n";
+  src += "  return hash;\n}\n";
+  return src;
+}
+
 // Single-column INT64 equality predicate in logical (left, right) order, resolving each side's
 // position list when present.
-std::string make_eq_predicate_src(unsigned int left_col, unsigned int right_col)
+std::string make_eq_predicate_src_legacy(unsigned int left_col, unsigned int right_col)
 {
   std::string const lc = std::to_string(left_col);
   std::string const rc = std::to_string(right_col);
@@ -142,7 +174,41 @@ extern "C" __device__ bool row_predicate(void const* const* left_columns,
   return src;
 }
 
-// Compound equality predicate: left.a == right.a AND left.b == right.b, all INT64.
+// Single-column INT64 equality predicate on the distinct-key probe kernel's dual-index ABI. The
+// left (probe) key is read from global at the absolute row -- through the column's position list
+// when `left_resolve_pos_list` is set; the right (build) key comes from the materialized (dense)
+// concatenated build at the absolute build row.
+std::string make_eq_predicate_src(unsigned int left_col,
+                                  unsigned int right_col,
+                                  bool left_resolve_pos_list)
+{
+  std::string const lc = std::to_string(left_col);
+  std::string const rc = std::to_string(right_col);
+  std::string src      = R"(
+#include <dbcompiler/nvrtc/table.cuh>
+
+using namespace dbcompiler;
+
+extern "C" __device__ bool row_predicate(ColumnLayout const* left_cols, void const* left_shared,
+                                         unsigned int left_local_idx, unsigned int left_global_idx,
+                                         ColumnLayout const* right_cols,
+                                         unsigned int right_row_idx) {
+)";
+  src += "  auto const* left_keys = static_cast<long long const*>(column_data(left_cols, " + lc +
+         "));\n";
+  src += "  long long const left_key = left_keys[";
+  src += left_resolve_pos_list ? "column_pos_list(left_cols, " + lc + ")[left_global_idx]"
+                               : "left_global_idx";
+  src += "];\n";
+  src += "  auto const* right_keys = static_cast<long long const*>(column_data(right_cols, " + rc +
+         "));\n";
+  src += "  return left_key == right_keys[right_row_idx];\n}\n";
+  return src;
+}
+
+// Compound equality predicate (left.a == right.a AND left.b == right.b, all INT64) on the
+// distinct-key probe kernel's dual-index ABI: dense (never-preloaded) left keys read from global
+// at the absolute row, right keys from the materialized (dense) concatenated build.
 std::string make_compound_eq_predicate_src(unsigned int left_a,
                                            unsigned int right_a,
                                            unsigned int left_b,
@@ -157,35 +223,21 @@ std::string make_compound_eq_predicate_src(unsigned int left_a,
 
 using namespace dbcompiler;
 
-extern "C" __device__ bool row_predicate(void const* const* left_columns,
-                                         unsigned int left_row_idx,
-                                         void const* const* right_columns,
+extern "C" __device__ bool row_predicate(ColumnLayout const* left_cols, void const* left_shared,
+                                         unsigned int left_local_idx, unsigned int left_global_idx,
+                                         ColumnLayout const* right_cols,
                                          unsigned int right_row_idx) {
 )";
-  src += "  unsigned int const* left_pos_a  = column_pos_list(left_columns, " + la + ");\n";
+  src += "  long long const la_key = static_cast<long long const*>(column_data(left_cols, " + la +
+         "))[left_global_idx];\n";
   src +=
-    "  unsigned int const left_row_a   = left_pos_a ? left_pos_a[left_row_idx] : left_row_idx;\n";
-  src += "  unsigned int const* right_pos_a = column_pos_list(right_columns, " + ra + ");\n";
+    "  auto const* ra_keys = static_cast<long long const*>(column_data(right_cols, " + ra + "));\n";
+  src += "  if (la_key != ra_keys[right_row_idx]) { return false; }\n";
+  src += "  long long const lb_key = static_cast<long long const*>(column_data(left_cols, " + lb +
+         "))[left_global_idx];\n";
   src +=
-    "  unsigned int const right_row_a  = right_pos_a ? right_pos_a[right_row_idx] : "
-    "right_row_idx;\n";
-  src += "  unsigned int const* left_pos_b  = column_pos_list(left_columns, " + lb + ");\n";
-  src +=
-    "  unsigned int const left_row_b   = left_pos_b ? left_pos_b[left_row_idx] : left_row_idx;\n";
-  src += "  unsigned int const* right_pos_b = column_pos_list(right_columns, " + rb + ");\n";
-  src +=
-    "  unsigned int const right_row_b  = right_pos_b ? right_pos_b[right_row_idx] : "
-    "right_row_idx;\n";
-  src += "  auto const* la_keys = static_cast<long long const*>(column_data(left_columns, " + la +
-         "));\n";
-  src += "  auto const* ra_keys = static_cast<long long const*>(column_data(right_columns, " + ra +
-         "));\n";
-  src += "  if (la_keys[left_row_a] != ra_keys[right_row_a]) { return false; }\n";
-  src += "  auto const* lb_keys = static_cast<long long const*>(column_data(left_columns, " + lb +
-         "));\n";
-  src += "  auto const* rb_keys = static_cast<long long const*>(column_data(right_columns, " + rb +
-         "));\n";
-  src += "  return lb_keys[left_row_b] == rb_keys[right_row_b];\n}\n";
+    "  auto const* rb_keys = static_cast<long long const*>(column_data(right_cols, " + rb + "));\n";
+  src += "  return lb_key == rb_keys[right_row_idx];\n}\n";
   return src;
 }
 
@@ -533,31 +585,44 @@ int main(int argc, char** argv)
   // nation) and the fan-out build_join3 (whose l_orderkey key sits at column 0 after the projection
   // in its pipeline below).
   dbcompiler::JoinBuildCodeContainer right_build_col0_code(
-    NvrtcSource{make_int64_join_hasher_src("row_hash_right", 0u, true), "row_hash_right.cu"},
+    NvrtcSource{make_int64_join_hasher_src_legacy("row_hash_right", 0u, true), "row_hash_right.cu"},
     dbcompiler::JoinBuildSide::right);
   // Compound build-right hasher on (ps_suppkey, ps_partkey) for build_join2.
   dbcompiler::JoinBuildCodeContainer build_join2_code(
-    NvrtcSource{make_int64_compound_hasher_src("row_hash_right", 0u, 1u), "row_hash_right.cu"},
+    NvrtcSource{make_int64_compound_hasher_src_legacy("row_hash_right", 0u, 1u),
+                "row_hash_right.cu"},
     dbcompiler::JoinBuildSide::right);
   dbcompiler::FilterCodeContainer part_filter_code(NvrtcSource{part_filter_src, "part_filter.cu"});
 
+  // join1 probes the partsupp scan (dense); join2 probes join1's late-materialized output; join5
+  // probes join4's late-materialized output. The fragments bake in those layouts.
   dbcompiler::DistinctKeyInnerJoinProbeCodeContainer join1_code(
-    NvrtcSource{make_int64_join_hasher_src("row_hash_left", 1u, true), "row_hash_left.cu"},
-    NvrtcSource{make_eq_predicate_src(/*ps_partkey=*/1u, /*p_partkey=*/0u), "row_predicate.cu"});
+    NvrtcSource{make_int64_join_hasher_src("row_hash_left", 1u, /*resolve_pos_list=*/false),
+                "row_hash_left.cu"},
+    NvrtcSource{make_eq_predicate_src(
+                  /*ps_partkey=*/1u, /*p_partkey=*/0u, /*left_resolve_pos_list=*/false),
+                "row_predicate.cu"});
   dbcompiler::DistinctKeyInnerJoinProbeCodeContainer join2_code(
-    NvrtcSource{make_int64_join_hasher_src("row_hash_left", 0u, true), "row_hash_left.cu"},
-    NvrtcSource{make_eq_predicate_src(/*ps_suppkey=*/0u, /*s_suppkey=*/0u), "row_predicate.cu"});
+    NvrtcSource{make_int64_join_hasher_src("row_hash_left", 0u, /*resolve_pos_list=*/true),
+                "row_hash_left.cu"},
+    NvrtcSource{make_eq_predicate_src(
+                  /*ps_suppkey=*/0u, /*s_suppkey=*/0u, /*left_resolve_pos_list=*/true),
+                "row_predicate.cu"});
   dbcompiler::DistinctKeyInnerJoinProbeCodeContainer join3_code(
     NvrtcSource{make_int64_compound_hasher_src("row_hash_left", 0u, 1u), "row_hash_left.cu"},
     NvrtcSource{make_compound_eq_predicate_src(
                   /*l_suppkey=*/0u, /*ps_suppkey=*/0u, /*l_partkey=*/1u, /*ps_partkey=*/1u),
                 "row_predicate.cu"});
   dbcompiler::GenericInnerJoinProbeCodeContainer join4_code(
-    NvrtcSource{make_int64_join_hasher_src("row_hash_left", 0u, true), "row_hash_left.cu"},
-    NvrtcSource{make_eq_predicate_src(/*o_orderkey=*/0u, /*l_orderkey=*/0u), "row_predicate.cu"});
+    NvrtcSource{make_int64_join_hasher_src_legacy("row_hash_left", 0u, true), "row_hash_left.cu"},
+    NvrtcSource{make_eq_predicate_src_legacy(/*o_orderkey=*/0u, /*l_orderkey=*/0u),
+                "row_predicate.cu"});
   dbcompiler::DistinctKeyInnerJoinProbeCodeContainer join5_code(
-    NvrtcSource{make_int64_join_hasher_src("row_hash_left", 6u, true), "row_hash_left.cu"},
-    NvrtcSource{make_eq_predicate_src(/*s_nationkey=*/6u, /*n_nationkey=*/0u), "row_predicate.cu"});
+    NvrtcSource{make_int64_join_hasher_src("row_hash_left", 6u, /*resolve_pos_list=*/true),
+                "row_hash_left.cu"},
+    NvrtcSource{make_eq_predicate_src(
+                  /*s_nationkey=*/6u, /*n_nationkey=*/0u, /*left_resolve_pos_list=*/true),
+                "row_predicate.cu"});
 
   dbcompiler::LocalGroupbyCodeContainer local_code(
     NvrtcSource{local_groupby_hasher_src, "row_hash.cu"},

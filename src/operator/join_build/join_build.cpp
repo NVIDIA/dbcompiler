@@ -44,7 +44,7 @@ std::vector<NvrtcSource> join_build_sources(NvrtcSource build_hasher, JoinBuildS
   std::vector<NvrtcSource> sources;
   sources.reserve(2);
   sources.push_back(std::move(build_hasher));
-  sources.push_back(join_common::make_hash_routing_shim("row_hash_build", logical_name));
+  sources.push_back(join_common::make_hash_routing_shim_legacy("row_hash_build", logical_name));
   return sources;
 }
 
@@ -312,6 +312,8 @@ void JoinBuildConcatenateOperator::build_hash_table(std::vector<std::unique_ptr<
   capacity_             = hash_table_capacity(total_build_rows_);
   slots_                = hash_map::alloc_init_hash_map(capacity_, stream, mr);
   build_columns_device_ = concatenated_build_->column_device_ptrs(stream, mr);
+  build_column_layout_ =
+    concatenated_build_->column_layout(/*preload_columns=*/{}, /*tile_rows=*/0, stream).cols;
   // Initialize the Bloom filter before the build launch populates it (no-op when disabled).
   alloc_bloom_filter(stream, mr);
 
@@ -326,5 +328,8 @@ Table const* JoinBuildConcatenateOperator::concatenated_build() const
 
 void const* const* JoinBuildConcatenateOperator::build_columns() const
 { return build_columns_device_->data(); }
+
+ColumnLayout const& JoinBuildConcatenateOperator::build_column_layout() const
+{ return build_column_layout_; }
 
 }  // namespace dbcompiler

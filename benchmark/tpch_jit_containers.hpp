@@ -359,7 +359,8 @@ inline std::vector<NamedContainer> make_q1_compressed_containers()
                           NvrtcSource{q1c::local_update_src, "aggregate_update.cu"},
                           NvrtcSource{q1c::local_extract_src, "aggregate_extract.cu"},
                           NvrtcSource{q1c::filter_src, "filter_predicate.cu"},
-                          /*use_preagg=*/true)});
+                          /*use_preagg=*/true,
+                          /*use_dict_preagg=*/true)});
   containers.push_back({"q1c/global_groupby",
                         std::make_unique<dbcompiler::GlobalGroupbyCodeContainer>(
                           NvrtcSource{q1c::string_key_hasher_src, "row_hash.cu"},

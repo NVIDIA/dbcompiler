@@ -56,6 +56,17 @@ namespace dbcompiler {
  * `filter_predicate(cols, shared_base, local_idx, global_idx)`. Only rows for which the predicate
  * returns true participate in the groupby. Constructors with `use_preagg=true` also link the two
  * shared-memory preaggregation kernels used by LocalGroupbyOperator's low-cardinality fast path.
+ * `use_dict_preagg=true` additionally links the dict-key preaggregation aggregate kernel in its
+ * own link unit. It requires `use_preagg=true` because execute() falls back to the generic
+ * preaggregation kernels when the dict fast path does not apply to a chunk.
+ *
+ * The dict kernel's presence is the only signal LocalGroupbyOperator uses to attempt the dict
+ * fast path -- dictionary encoding is not detectable from the input columns at execute() time (a
+ * dict column's codes pos_list is structurally identical to a filter selection vector). The
+ * caller must therefore guarantee that every key column of every operator sharing the container
+ * is dictionary-encoded (`DICT` or `DICT_FOR_BITPACK`) before passing `use_dict_preagg=true`.
+ * Enabling it for other keys makes the dict kernel misread raw key values as dictionary codes
+ * and silently corrupt results whenever a chunk passes the cardinality threshold.
  */
 class LocalGroupbyCodeContainer : public CodeContainer {
  public:
@@ -68,13 +79,16 @@ class LocalGroupbyCodeContainer : public CodeContainer {
    * @param[in] update_source     NVRTC source defining `aggregate_update`.
    * @param[in] extract_source    NVRTC source defining `aggregate_extract`.
    * @param[in] use_preagg        Whether to link the local preaggregation kernels.
+   * @param[in] use_dict_preagg   Whether to also link the dict-key preaggregation aggregate
+   *                              kernel. Requires `use_preagg`.
    */
   LocalGroupbyCodeContainer(NvrtcSource hasher_source,
                             NvrtcSource comparator_source,
                             NvrtcSource init_source,
                             NvrtcSource update_source,
                             NvrtcSource extract_source,
-                            bool use_preagg = false);
+                            bool use_preagg      = false,
+                            bool use_dict_preagg = false);
 
   /**
    * @brief Captures filtered local-groupby fragments to compile via NVRTC.
@@ -91,6 +105,8 @@ class LocalGroupbyCodeContainer : public CodeContainer {
    * @param[in] extract_source    NVRTC source defining `aggregate_extract`.
    * @param[in] filter_source     NVRTC source defining `filter_predicate`.
    * @param[in] use_preagg        Whether to link the local preaggregation kernels.
+   * @param[in] use_dict_preagg   Whether to also link the dict-key preaggregation aggregate
+   *                              kernel. Requires `use_preagg`.
    */
   LocalGroupbyCodeContainer(NvrtcSource hasher_source,
                             NvrtcSource comparator_source,
@@ -98,7 +114,8 @@ class LocalGroupbyCodeContainer : public CodeContainer {
                             NvrtcSource update_source,
                             NvrtcSource extract_source,
                             NvrtcSource filter_source,
-                            bool use_preagg = false);
+                            bool use_preagg      = false,
+                            bool use_dict_preagg = false);
 
   /**
    * @brief Captures unfiltered local-groupby fragments to compile from a single libNVVM bitcode
@@ -108,21 +125,28 @@ class LocalGroupbyCodeContainer : public CodeContainer {
    * must define all five fragment symbols (`row_hash`, `row_equal`, `aggregate_init`,
    * `aggregate_update`, `aggregate_extract`).
    *
-   * @param[in] groupby_source libNVVM bitcode defining the five groupby fragments.
-   * @param[in] use_preagg     Whether to link the local preaggregation kernels.
+   * @param[in] groupby_source  libNVVM bitcode defining the five groupby fragments.
+   * @param[in] use_preagg      Whether to link the local preaggregation kernels.
+   * @param[in] use_dict_preagg Whether to also link the dict-key preaggregation aggregate kernel.
+   *                            Requires `use_preagg`.
    */
-  explicit LocalGroupbyCodeContainer(NvvmSource groupby_source, bool use_preagg = false);
+  explicit LocalGroupbyCodeContainer(NvvmSource groupby_source,
+                                     bool use_preagg      = false,
+                                     bool use_dict_preagg = false);
 
   /**
    * @brief Captures filtered local-groupby fragments to compile from libNVVM bitcode.
    *
-   * @param[in] groupby_source libNVVM bitcode defining the five groupby fragments.
-   * @param[in] filter_source  libNVVM bitcode defining `filter_predicate`.
-   * @param[in] use_preagg     Whether to link the local preaggregation kernels.
+   * @param[in] groupby_source  libNVVM bitcode defining the five groupby fragments.
+   * @param[in] filter_source   libNVVM bitcode defining `filter_predicate`.
+   * @param[in] use_preagg      Whether to link the local preaggregation kernels.
+   * @param[in] use_dict_preagg Whether to also link the dict-key preaggregation aggregate kernel.
+   *                            Requires `use_preagg`.
    */
   LocalGroupbyCodeContainer(NvvmSource groupby_source,
                             NvvmSource filter_source,
-                            bool use_preagg = false);
+                            bool use_preagg      = false,
+                            bool use_dict_preagg = false);
 
   /**
    * @brief Returns the compiled aggregate-state init kernel.
@@ -149,6 +173,12 @@ class LocalGroupbyCodeContainer : public CodeContainer {
    */
   [[nodiscard]] CUfunction preagg_aggregate_kernel() const;
 
+  /**
+   * @brief Returns the dict-encoding preaggregation aggregate kernel, or nullptr when the
+   * container was built without `use_dict_preagg`.
+   */
+  [[nodiscard]] CUfunction preagg_dict_aggregate_kernel() const;
+
  private:
   // Per-kernel link-unit factories. Each unit gets exactly the JIT fragments its kernel references.
   void add_init_unit(std::vector<NvrtcSource> nvrtc_sources, std::vector<NvvmSource> nvvm_sources);
@@ -162,12 +192,16 @@ class LocalGroupbyCodeContainer : public CodeContainer {
                         std::vector<NvrtcSource> aggregate_nvrtc_sources,
                         std::vector<NvvmSource> aggregate_nvvm_sources,
                         bool has_filter);
+  void add_dict_preagg_unit(std::vector<NvrtcSource> nvrtc_sources,
+                            std::vector<NvvmSource> nvvm_sources,
+                            bool has_filter);
 
   CUfunction init_kernel_{};
   CUfunction accumulate_kernel_{};
   CUfunction extract_kernel_{};
   CUfunction preagg_mapping_kernel_{};
   CUfunction preagg_aggregate_kernel_{};
+  CUfunction preagg_dict_aggregate_kernel_{};
 };
 
 /**

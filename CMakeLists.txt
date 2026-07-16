@@ -166,6 +166,8 @@ add_library(dbcompiler_ltoir STATIC
   src/operator/local_groupby/preagg_aggregate_kernel.cu
   src/operator/local_groupby/preagg_mapping_filtered_kernel.cu
   src/operator/local_groupby/preagg_mapping_kernel.cu
+  src/operator/local_groupby/preagg_dict_aggregate_kernel.cu
+  src/operator/local_groupby/preagg_dict_aggregate_filtered_kernel.cu
   src/operator/reduce/reduce_kernel.cu
   src/operator/reduce/reduce_unfiltered_kernel.cu
   src/operator/sort/sort_kernel.cu
@@ -200,6 +202,10 @@ set(PREAGG_AGGREGATE_LTOIR_PATH
   "${CMAKE_CURRENT_BINARY_DIR}/CMakeFiles/dbcompiler_ltoir.dir/src/operator/local_groupby/preagg_aggregate_kernel.cu.o")
 set(PREAGG_AGGREGATE_FILTERED_LTOIR_PATH
   "${CMAKE_CURRENT_BINARY_DIR}/CMakeFiles/dbcompiler_ltoir.dir/src/operator/local_groupby/preagg_aggregate_filtered_kernel.cu.o")
+set(PREAGG_DICT_AGGREGATE_LTOIR_PATH
+  "${CMAKE_CURRENT_BINARY_DIR}/CMakeFiles/dbcompiler_ltoir.dir/src/operator/local_groupby/preagg_dict_aggregate_kernel.cu.o")
+set(PREAGG_DICT_AGGREGATE_FILTERED_LTOIR_PATH
+  "${CMAKE_CURRENT_BINARY_DIR}/CMakeFiles/dbcompiler_ltoir.dir/src/operator/local_groupby/preagg_dict_aggregate_filtered_kernel.cu.o")
 set(GLOBAL_GROUPBY_ACCUMULATE_LTOIR_PATH
   "${CMAKE_CURRENT_BINARY_DIR}/CMakeFiles/dbcompiler_ltoir.dir/src/operator/global_groupby/global_groupby_accumulate_kernel.cu.o")
 set(GLOBAL_GROUPBY_EXTRACT_LTOIR_PATH
@@ -233,6 +239,8 @@ target_compile_definitions(dbcompiler PRIVATE
   PREAGG_MAPPING_FILTERED_LTOIR_PATH="${PREAGG_MAPPING_FILTERED_LTOIR_PATH}"
   PREAGG_AGGREGATE_LTOIR_PATH="${PREAGG_AGGREGATE_LTOIR_PATH}"
   PREAGG_AGGREGATE_FILTERED_LTOIR_PATH="${PREAGG_AGGREGATE_FILTERED_LTOIR_PATH}"
+  PREAGG_DICT_AGGREGATE_LTOIR_PATH="${PREAGG_DICT_AGGREGATE_LTOIR_PATH}"
+  PREAGG_DICT_AGGREGATE_FILTERED_LTOIR_PATH="${PREAGG_DICT_AGGREGATE_FILTERED_LTOIR_PATH}"
   GLOBAL_GROUPBY_ACCUMULATE_LTOIR_PATH="${GLOBAL_GROUPBY_ACCUMULATE_LTOIR_PATH}"
   GLOBAL_GROUPBY_EXTRACT_LTOIR_PATH="${GLOBAL_GROUPBY_EXTRACT_LTOIR_PATH}"
   JOIN_BUILD_LTOIR_PATH="${JOIN_BUILD_LTOIR_PATH}"

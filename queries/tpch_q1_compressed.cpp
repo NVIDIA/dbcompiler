@@ -278,8 +278,6 @@ extern "C" __device__ void aggregate_extract(ColumnLayout const* input_cols,
                                              void** output_columns,
                                              unsigned int output_row_idx,
                                              unsigned short chunk_idx) {
-  // The input keys are DICT_FOR_BITPACK, so decode each row's FOR-bitpacked dictionary code, then
-  // copy the dictionary StringView it points at into the (materialized) local-stage output.
   unsigned int const* returnflag_pos = column_pos_list(input_cols, 0);
   unsigned int const returnflag_row =
     returnflag_pos ? decode_for_bitpack_global_pos_list(input_cols, 0, input_global_idx)
@@ -326,13 +324,13 @@ extern "C" __device__ void aggregate_extract(ColumnLayout const* input_cols,
     aggregate->sum_base_price;
   static_cast<long long*>(column_data(output_columns, 4))[output_row_idx] =
     aggregate->sum_disc_price;
-  static_cast<long long*>(column_data(output_columns, 5))[output_row_idx] = aggregate->sum_charge;
+  static_cast<long long*>(column_data(output_columns, 5))[output_row_idx] = 
+    aggregate->sum_charge;
   static_cast<long long*>(column_data(output_columns, 6))[output_row_idx] =
     aggregate->sum_qty / count_order;
   static_cast<long long*>(column_data(output_columns, 7))[output_row_idx] =
     aggregate->sum_base_price / count_order;
-  static_cast<long long*>(column_data(output_columns, 8))[output_row_idx] =
-    aggregate->sum_discount / count_order;
+  static_cast<long long*>(column_data(output_columns, 8))[output_row_idx] = aggregate->sum_discount / count_order;
   static_cast<long long*>(column_data(output_columns, 9))[output_row_idx] = count_order;
 }
 )";
@@ -412,7 +410,8 @@ int main(int argc, char** argv)
     dbcompiler::NvrtcSource{local_update_src, "aggregate_update.cu"},
     dbcompiler::NvrtcSource{local_extract_src, "aggregate_extract.cu"},
     dbcompiler::NvrtcSource{filter_src, "filter_predicate.cu"},
-    /*use_preagg=*/true);
+    /*use_preagg=*/true,
+    /*use_dict_preagg=*/true);
   dbcompiler::GlobalGroupbyCodeContainer global_code(
     dbcompiler::NvrtcSource{string_key_hasher_src, "row_hash.cu"},
     dbcompiler::NvrtcSource{string_key_comparator_src, "row_equal.cu"},
@@ -438,7 +437,7 @@ int main(int argc, char** argv)
                                                    /*key_input_column_indices=*/{0u, 1u},
                                                    key_column_types,
                                                    local_agg_column_types,
-                                                   /*mapping_preload_columns=*/{6u},
+                                                   /*mapping_preload_columns=*/{0u, 1u, 6u},
                                                    /*aggregate_preload_columns=*/{2u, 3u, 4u, 5u});
     dbcompiler::GlobalGroupbyOperator global_groupby(
       &global_code, sizeof(int64_t) * 6, {0u, 1u}, key_column_types, final_agg_column_types);

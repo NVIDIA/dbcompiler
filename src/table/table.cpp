@@ -121,27 +121,27 @@ ColumnLayoutResult Table::column_layout(std::vector<SizeType> const& preload_col
   for (SizeType const col : preload_columns) {
     DBCOMPILER_EXPECTS(col < num_cols, "Table::column_layout: preload column index out of range");
     Column const* table_column = column(col);
-    DBCOMPILER_EXPECTS(table_column->type().type_id() != DataType::STRING,
-                       "Table::column_layout: preloading variable-length columns is not supported",
-                       NotImplementedError);
     DBCOMPILER_EXPECTS(!table_column->has_validity_mask(),
                        "Table::column_layout: preloading columns with a validity mask is not "
                        "supported",
                        NotImplementedError);
-    std::size_t const elem_size = fixed_element_size(table_column->type().type_id());
-    DBCOMPILER_EXPECTS(
-      elem_size > 0 && elem_size <= 8,
-      "Table::column_layout: preloaded columns must be fixed-width and at most 8 bytes",
-      NotImplementedError);
     std::shared_ptr<PositionList> const& pos_list = table_column->pos_list();
     if (pos_list != nullptr) {
-      // Compressed dictionary is not supported.
-      DBCOMPILER_EXPECTS(table_column->data_compression() == Compression::NONE,
-                         "Table::column_layout: preloading a position-list-backed column with a "
-                         "compressed data buffer is not supported",
-                         NotImplementedError);
+      // When a position list is present, stage the position list (the fixed-width code array)
+      // rather than the variable-width data buffer. This allows preloading dict-encoded columns
+      // including STRING.
       staged[4 * col + 2] = true;
     } else {
+      // No position list: stage the data buffer directly. Must be fixed-width.
+      DBCOMPILER_EXPECTS(table_column->type().type_id() != DataType::STRING,
+                         "Table::column_layout: preloading variable-length columns without a "
+                         "position list is not supported",
+                         NotImplementedError);
+      std::size_t const elem_size = fixed_element_size(table_column->type().type_id());
+      DBCOMPILER_EXPECTS(
+        elem_size > 0 && elem_size <= 8,
+        "Table::column_layout: preloaded columns must be fixed-width and at most 8 bytes",
+        NotImplementedError);
       staged[4 * col + 0] = true;
     }
     void const* staged_buffer = pos_list != nullptr ? pos_list->raw_data() : table_column->data();

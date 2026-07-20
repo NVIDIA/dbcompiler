@@ -10,7 +10,6 @@
  * its affiliates is strictly prohibited.
  */
 
-#include <dbcompiler/compression/codec_host.hpp>
 #include <dbcompiler/compression/compression.hpp>
 #include <dbcompiler/error.hpp>
 #include <dbcompiler/table/pos_list.hpp>
@@ -23,6 +22,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -116,6 +116,18 @@ ColumnLayoutResult Table::column_layout(std::vector<SizeType> const& preload_col
   ColumnLayoutResult result;
   ColumnLayout& cols = result.cols;
 
+  auto buffer_metadata = [](Compression compression,
+                            std::optional<CompressionMetadata> const& cached,
+                            std::size_t elem_size) -> CompressionMetadata {
+    if (compression == Compression::NONE) {
+      return CompressionMetadata{.packed = {0, static_cast<unsigned int>(8 * elem_size)}};
+    }
+    DBCOMPILER_EXPECTS(
+      cached.has_value(),
+      "Table::column_layout: compressed buffer is missing its host CompressionMetadata");
+    return *cached;
+  };
+
   // staged[slot] marks a buffer to preload into the shared-memory tile.
   std::vector<bool> staged(static_cast<std::size_t>(4 * num_cols), false);
   for (SizeType const col : preload_columns) {
@@ -129,13 +141,21 @@ ColumnLayoutResult Table::column_layout(std::vector<SizeType> const& preload_col
     if (pos_list != nullptr) {
       // When a position list is present, stage the position list (the fixed-width code array)
       // rather than the variable-width data buffer. This allows preloading dict-encoded columns
-      // including STRING.
+      // including STRING. RLE is not stageable: the tile holds a run payload the decode path can't
+      // expand from shared memory.
+      DBCOMPILER_EXPECTS(pos_list->compression() != Compression::RLE,
+                         "Table::column_layout: preloading an RLE position list is not supported",
+                         NotImplementedError);
       staged[4 * col + 2] = true;
     } else {
-      // No position list: stage the data buffer directly. Must be fixed-width.
+      // No position list: stage the data buffer directly. Must be fixed-width and not RLE (see
+      // above).
       DBCOMPILER_EXPECTS(table_column->type().type_id() != DataType::STRING,
                          "Table::column_layout: preloading variable-length columns without a "
                          "position list is not supported",
+                         NotImplementedError);
+      DBCOMPILER_EXPECTS(table_column->data_compression() != Compression::RLE,
+                         "Table::column_layout: preloading an RLE data column is not supported",
                          NotImplementedError);
       std::size_t const elem_size = fixed_element_size(table_column->type().type_id());
       DBCOMPILER_EXPECTS(
@@ -156,27 +176,22 @@ ColumnLayoutResult Table::column_layout(std::vector<SizeType> const& preload_col
     Column const* table_column    = column(col);
     Compression const compression = table_column->data_compression();
     std::size_t const elem_size   = fixed_element_size(table_column->type().type_id());
-    // Fixed-width data buffer. A compressed blob is payload only, so the pointer already
-    // addresses the payload and the codec metadata comes from the host-cached header. Compute the
-    // codec metadata whenever the codec is ColumnLayout-addressable (NONE / FOR-bitpack): it is
-    // needed both to stage the buffer and to decode a non-staged FOR-bitpack column read from
-    // global by a JIT fragment. RLE is not ColumnLayout-addressable, so skip it -- unless it was
-    // (incorrectly) requested for staging, in which case `codec_column_metadata` fails loudly.
+    // Fixed-width data buffer. A compressed blob is payload only, so the pointer already addresses
+    // the payload and the codec metadata comes from the host-cached metadata. Fill the metadata for
+    // every codec (NONE / FOR-bitpack / RLE): the staging and non-staged FOR-bitpack global-decode
+    // paths read `min_val`/`bit_width`, and the RLE semi-join probe reads `num_runs` from this slot
+    // even though the RLE blob itself is never staged.
     cols.buffer_ptr[4 * col + 0] = table_column->data();
-    if (staged[4 * col + 0] || compression != Compression::RLE) {
-      cols.comp_metadata[4 * col + 0] =
-        codec_column_metadata(compression, table_column->data_header(), elem_size);
-    }
+    cols.comp_metadata[4 * col + 0] =
+      buffer_metadata(compression, table_column->data_compression_metadata(), elem_size);
     // Varlen buffer
     cols.buffer_ptr[4 * col + 1] = table_column->varlen();
     // Position list
     std::shared_ptr<PositionList> const& pos_list = table_column->pos_list();
     if (pos_list) {
-      cols.buffer_ptr[4 * col + 2] = pos_list->raw_data();
-      if (staged[4 * col + 2] || pos_list->compression() != Compression::RLE) {
-        cols.comp_metadata[4 * col + 2] =
-          codec_column_metadata(pos_list->compression(), pos_list->header(), sizeof(SizeType));
-      }
+      cols.buffer_ptr[4 * col + 2]    = pos_list->raw_data();
+      cols.comp_metadata[4 * col + 2] = buffer_metadata(
+        pos_list->compression(), pos_list->compression_metadata(), sizeof(SizeType));
     } else {
       cols.buffer_ptr[4 * col + 2] = nullptr;
     }
@@ -203,7 +218,7 @@ ColumnLayoutResult Table::column_layout(std::vector<SizeType> const& preload_col
   std::unordered_map<void const*, StagedSlice> slice_by_staged_buffer;
   for (SizeType slot = 0; slot < 4 * num_cols; ++slot) {
     if (!staged[slot]) { continue; }
-    unsigned int const bit_width    = cols.comp_metadata[slot].bit_width;
+    unsigned int const bit_width    = cols.comp_metadata[slot].packed.bit_width;
     auto const [slice_it, inserted] = slice_by_staged_buffer.try_emplace(
       cols.buffer_ptr[slot], StagedSlice{running_offset, bit_width});
     DBCOMPILER_EXPECTS(slice_it->second.bit_width == bit_width,
@@ -265,7 +280,7 @@ std::unique_ptr<Table> Table::view(SizeType start_idx,
 
     // A compressed column's data buffer is a whole-column codec payload, not a dense array, so it
     // cannot be row-sliced; only whole-partition views are supported. The view carries the full
-    // blob, its compression tag, and its host-side CodecHeader through unchanged.
+    // blob, its compression tag, and its host-side CompressionMetadata through unchanged.
     if (col->data_compression() != Compression::NONE) {
       DBCOMPILER_EXPECTS(start_idx == 0 && end_idx == num_rows_,
                          "Table::view: row-slicing a compressed column is not yet supported",
@@ -341,7 +356,7 @@ std::unique_ptr<Table> Table::copy(rmm::cuda_stream_view stream,
                 column->data_size(),
                 column->data_memory_resource(),
                 column->data_compression(),
-                column->data_header()};
+                column->data_compression_metadata()};
     Buffer validity{
       column->validity(), column->validity_size(), column->validity_memory_resource()};
     Buffer varlen{column->varlen(), column->varlen_size(), column->varlen_memory_resource()};

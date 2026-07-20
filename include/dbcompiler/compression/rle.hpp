@@ -27,7 +27,7 @@
 namespace dbcompiler {
 
 // Whole-column run-length-encoding (RLE) payload layout (little-endian). The blob holds only the
-// payload; the header field (num_runs) lives on the host in the `Buffer`'s `CodecHeader`. Both
+// payload; `num_runs` lives on the host in the `Buffer`'s `CompressionMetadata`. Both
 // sections start at fixed offsets derived from num_runs alone:
 //
 //   run_values  : int64[num_runs]        -- one value per run, at byte offset 0.
@@ -79,7 +79,7 @@ constexpr int rle_probe_block_size      = rle_warp_size * rle_probe_warps_per_bl
  *
  * The blob uses the payload-only `Compression::RLE` layout documented at the top of this header.
  * All work runs on `stream`; only `num_runs` is read back to the host to size the blob (and
- * returned in the `CodecHeader`). `T` is `int64_t` (covers INT64).
+ * returned in the `CompressionMetadata`). `T` is `int64_t` (covers INT64).
  *
  * @param[in] d_values  Device pointer to `num_rows` values of type `T`.
  * @param[in] num_rows  Number of values; must be positive.
@@ -87,7 +87,7 @@ constexpr int rle_probe_block_size      = rle_warp_size * rle_probe_warps_per_bl
  * @param[in] mr        Device memory resource for the blob and scratch.
  *
  * @return An owning `Compression::RLE` buffer holding the payload-only blob, with its
- *         `CodecHeader{num_runs}` attached.
+ *         `CompressionMetadata{.rle = {num_runs}}` attached.
  *
  * @throw NotImplementedError if the data is so run-poor that the RLE blob would not be smaller than
  *        the dense layout (a dense fallback is not implemented yet).
@@ -105,7 +105,7 @@ Buffer encode_rle(T const* d_values,
  * yielding a position list into the blob's `run_values` (so the dense gather can be deferred).
  *
  * @param[in] blob        Payload-only RLE blob base (run_values at offset 0, run_offsets after).
- * @param[in] num_runs    Number of runs (from the host-cached `CodecHeader`).
+ * @param[in] num_runs    Number of runs (from the host-cached `CompressionMetadata`).
  * @param[in] row_indices Device pointer to `count` row indices into the decoded column.
  * @param[in] count       Number of rows to map; returns an empty vector when 0.
  * @param[in] stream      CUDA stream for all work.

@@ -47,8 +47,8 @@ void check_buffer_invariants(DataType type,
     NotImplementedError);
 
   if (data.compression() == Compression::FOR_BITPACK) {
-    DBCOMPILER_EXPECTS(data.header().has_value(),
-                       "FOR_BITPACK columns must carry a host-side CodecHeader");
+    DBCOMPILER_EXPECTS(data.compression_metadata().has_value(),
+                       "FOR_BITPACK columns must carry host-side CompressionMetadata");
     auto const type_id = type.type_id();
     DBCOMPILER_EXPECTS(type_id == DataType::INT32 || type_id == DataType::DATE ||
                          type_id == DataType::INT64 || type_id == DataType::DECIMAL64,
@@ -64,7 +64,8 @@ void check_buffer_invariants(DataType type,
   }
 
   if (data.compression() == Compression::RLE) {
-    DBCOMPILER_EXPECTS(data.header().has_value(), "RLE columns must carry a host-side CodecHeader");
+    DBCOMPILER_EXPECTS(data.compression_metadata().has_value(),
+                       "RLE columns must carry host-side CompressionMetadata");
     DBCOMPILER_EXPECTS(!type.nullable(), "RLE columns must be non-nullable", NotImplementedError);
     DBCOMPILER_EXPECTS(
       validity.empty(), "RLE columns don't carry a validity mask", NotImplementedError);
@@ -137,13 +138,16 @@ std::unique_ptr<Column> Column::create_fixed_width_column(DataType type,
 
 std::unique_ptr<Column> Column::view() const
 {
-  return std::make_unique<Column>(
-    type_,
-    num_rows_,
-    Buffer{data(), data_size(), data_.memory_resource(), data_.compression(), data_.header()},
-    Buffer{validity(), validity_size(), validity_.memory_resource()},
-    Buffer{varlen(), varlen_size(), varlen_.memory_resource()},
-    pos_list_);
+  return std::make_unique<Column>(type_,
+                                  num_rows_,
+                                  Buffer{data(),
+                                         data_size(),
+                                         data_.memory_resource(),
+                                         data_.compression(),
+                                         data_.compression_metadata()},
+                                  Buffer{validity(), validity_size(), validity_.memory_resource()},
+                                  Buffer{varlen(), varlen_size(), varlen_.memory_resource()},
+                                  pos_list_);
 }
 
 void* Column::mutable_data()

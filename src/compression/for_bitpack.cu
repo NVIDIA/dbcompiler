@@ -111,10 +111,11 @@ Buffer encode_for_bitpack(T const* d_values,
       packed, d_values, num_rows, min_val, bit_width);
   }
   stream.synchronize();
-  // The int32 codec stores its min sign-extended into the int64 header field.
+  // The int32 codec stores its min sign-extended into the int64 metadata field.
   return Buffer{std::move(blob),
                 Compression::FOR_BITPACK,
-                CodecHeader{.min_val = static_cast<long long>(min_val), .bit_width = bit_width}};
+                CompressionMetadata{
+                  .packed = {.min_val = static_cast<long long>(min_val), .bit_width = bit_width}}};
 }
 
 template Buffer encode_for_bitpack<int32_t>(int32_t const*,

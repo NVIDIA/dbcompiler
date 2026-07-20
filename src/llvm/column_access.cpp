@@ -39,19 +39,23 @@ llvm::StructType* column_layout_struct_type(llvm::LLVMContext& context)
   //     unsigned int shared_offset[4 * column_layout_max_columns];
   //     CompressionMetadata comp_metadata[4 * column_layout_max_columns];
   //   };
-  // where CompressionMetadata is `{ long long min_val; unsigned int bit_width; }`.
+  // where CompressionMetadata is a union of per-codec variants sized to its largest member (16
+  // bytes). The LLVM type models that max-size layout as `{ i64; i32; i32 }`: the query fragments
+  // only ever decode FOR-bitpack, so field 0 = `packed.min_val` and field 1 = `packed.bit_width`,
+  // and the trailing i32 is padding to the union's size (the `rle` variant's `num_runs` is host
+  // only and never read through this type).
   auto* ptr_ty       = llvm::PointerType::get(context, /*AddrSpace=*/0);
   auto* i32_ty       = llvm::Type::getInt32Ty(context);
   auto* i64_ty       = llvm::Type::getInt64Ty(context);
   unsigned const len = 4u * column_layout_max_columns;
-  auto* meta_ty      = llvm::StructType::get(context, {i64_ty, i32_ty});  // CompressionMetadata
+  auto* meta_ty      = llvm::StructType::get(context, {i64_ty, i32_ty, i32_ty});
   return llvm::StructType::get(context,
                                {llvm::ArrayType::get(ptr_ty, len),
                                 llvm::ArrayType::get(i32_ty, len),
                                 llvm::ArrayType::get(meta_ty, len)});
 }
 
-/// Loads the FOR metadata {min_val (i64), bit_width (i32)}.
+/// Loads the FOR metadata {packed.min_val (i64), packed.bit_width (i32)}.
 std::pair<llvm::Value*, llvm::Value*> load_comp_metadata(llvm::IRBuilder<>& builder,
                                                          llvm::Value* cols,
                                                          unsigned slot_idx)
@@ -66,11 +70,11 @@ std::pair<llvm::Value*, llvm::Value*> load_comp_metadata(llvm::IRBuilder<>& buil
   auto* slot      = llvm::ConstantInt::get(i32_ty, slot_idx);
 
   // comp_metadata is struct field 2
-  // min_val = comp_metadata[slot_idx].min_val (0)
+  // min_val = comp_metadata[slot_idx].packed.min_val (0)
   auto* min_ptr =
     builder.CreateInBoundsGEP(layout_ty, cols, {zero, two, slot, zero}, "comp_min_ptr");
   auto* min_val = builder.CreateLoad(i64_ty, min_ptr, "comp_min_val");
-  // bit_width = comp_metadata[slot_idx].bit_width (1)
+  // bit_width = comp_metadata[slot_idx].packed.bit_width (1)
   auto* bit_width_ptr =
     builder.CreateInBoundsGEP(layout_ty, cols, {zero, two, slot, one}, "comp_bit_width_ptr");
   auto* bit_width = builder.CreateLoad(i32_ty, bit_width_ptr, "comp_bit_width");

@@ -104,8 +104,10 @@ __device__ inline int decode_for_bitpack_staged_data<int>(ColumnLayout const* co
                                                           unsigned int local_idx)
 {
   CompressionMetadata const metadata = cols->comp_metadata[4 * col];
-  return decode_for_bitpack_i32(
-    preload_column_data(cols, shared_base, col), metadata.min_val, metadata.bit_width, local_idx);
+  return decode_for_bitpack_i32(preload_column_data(cols, shared_base, col),
+                                metadata.packed.min_val,
+                                metadata.packed.bit_width,
+                                local_idx);
 }
 
 template <>
@@ -115,8 +117,10 @@ __device__ inline long long decode_for_bitpack_staged_data<long long>(ColumnLayo
                                                                       unsigned int local_idx)
 {
   CompressionMetadata const metadata = cols->comp_metadata[4 * col];
-  return decode_for_bitpack_i64(
-    preload_column_data(cols, shared_base, col), metadata.min_val, metadata.bit_width, local_idx);
+  return decode_for_bitpack_i64(preload_column_data(cols, shared_base, col),
+                                metadata.packed.min_val,
+                                metadata.packed.bit_width,
+                                local_idx);
 }
 
 /// Decodes a FOR-bitpacked value of type `T` at `global_idx` from column `col`'s global base
@@ -138,7 +142,7 @@ __device__ inline int decode_for_bitpack_global_data<int>(ColumnLayout const* co
 {
   CompressionMetadata const metadata = cols->comp_metadata[4 * col];
   return decode_for_bitpack_i32(
-    cols->buffer_ptr[4 * col], metadata.min_val, metadata.bit_width, global_idx);
+    cols->buffer_ptr[4 * col], metadata.packed.min_val, metadata.packed.bit_width, global_idx);
 }
 
 template <>
@@ -148,7 +152,7 @@ __device__ inline long long decode_for_bitpack_global_data<long long>(ColumnLayo
 {
   CompressionMetadata const metadata = cols->comp_metadata[4 * col];
   return decode_for_bitpack_i64(
-    cols->buffer_ptr[4 * col], metadata.min_val, metadata.bit_width, global_idx);
+    cols->buffer_ptr[4 * col], metadata.packed.min_val, metadata.packed.bit_width, global_idx);
 }
 
 /// Decodes the FOR-bitpacked position-list entry for column `col` at logical row `idx`, returning
@@ -159,7 +163,7 @@ __device__ inline unsigned int decode_for_bitpack_global_pos_list(ColumnLayout c
 {
   CompressionMetadata const metadata = cols->comp_metadata[4 * col + 2];
   return static_cast<unsigned int>(decode_for_bitpack_i32(
-    cols->buffer_ptr[4 * col + 2], metadata.min_val, metadata.bit_width, idx));
+    cols->buffer_ptr[4 * col + 2], metadata.packed.min_val, metadata.packed.bit_width, idx));
 }
 
 /// Decodes the FOR-bitpacked position-list entry for column `col` at tile-local row `local_idx`
@@ -172,8 +176,8 @@ __device__ inline unsigned int decode_for_bitpack_staged_pos_list(ColumnLayout c
   CompressionMetadata const metadata = cols->comp_metadata[4 * col + 2];
   return static_cast<unsigned int>(
     decode_for_bitpack_i32(preload_column_pos_list(cols, shared_base, col),
-                           metadata.min_val,
-                           metadata.bit_width,
+                           metadata.packed.min_val,
+                           metadata.packed.bit_width,
                            local_idx));
 }
 

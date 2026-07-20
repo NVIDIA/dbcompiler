@@ -50,21 +50,23 @@ constexpr int items_per_thread = rle_items_per_thread;
 // build row (EXISTS). The whole slot chain is walked (no early break on a key match) so duplicate
 // build keys are all marked, matching the row-oriented build-left probe kernel. The key hash and
 // residual are injected JIT seams, so the kernel is query-agnostic.
-extern "C" __global__ void rle_semi_join_probe_kernel(void const* const* probe_columns,
+extern "C" __global__ void rle_semi_join_probe_kernel(__grid_constant__ const ColumnLayout cols,
                                                       hash_map::Slot const* slots,
                                                       SizeType capacity,
                                                       void const* const* const* build_chunk_columns,
                                                       uint8_t* const* chunk_mask_ptrs,
                                                       uint32_t const* bloom_filter,
-                                                      SizeType bloom_num_words,
-                                                      unsigned int num_runs,
-                                                      long long const* run_values_base,
-                                                      unsigned int const* run_offsets_base)
+                                                      SizeType bloom_num_words)
 {
   int const lane          = threadIdx.x % warp_size;
   int const warp_in_block = threadIdx.x / warp_size;
   unsigned int const global_warp =
     blockIdx.x * static_cast<unsigned int>(rle_probe_warps_per_block) + warp_in_block;
+  unsigned int const num_runs      = cols.comp_metadata[0].rle.num_runs;
+  auto const* const blob_base      = static_cast<unsigned char const*>(cols.buffer_ptr[0]);
+  long long const* run_values_base = reinterpret_cast<long long const*>(blob_base);
+  SizeType const* run_offsets_base =
+    reinterpret_cast<SizeType const*>(blob_base + rle_run_offsets_offset(num_runs));
 
   // runs_per_warp is the fixed compile-time geometry the encoder stamped into the blob.
   unsigned int const tile_first_run = global_warp * static_cast<unsigned int>(rle_runs_per_warp);
@@ -111,7 +113,7 @@ extern "C" __global__ void rle_semi_join_probe_kernel(void const* const* probe_c
         if (build_key == probe_key) {
           // EXISTS: the build row is matched if any row of this run satisfies the residual.
           for (SizeType row = run_start[item]; row < run_end[item]; ++row) {
-            if (rle_probe_residual(build_columns, slot.row_idx, probe_columns, row)) {
+            if (rle_probe_residual(build_columns, slot.row_idx, cols.buffer_ptr, row)) {
               chunk_mask_ptrs[slot.chunk_idx][slot.row_idx] = 1;
               break;
             }

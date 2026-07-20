@@ -313,11 +313,12 @@ extern "C" __device__ void aggregate_update(ColumnLayout const* cols,
   EXPECT_EQ(device_sum, expected_sum);
 }
 
-// Regression: a ColumnLayout must build over a table carrying an RLE column (whose codec is not
-// ColumnLayout-addressable) as long as that column is not preloaded -- codec metadata is only
-// computed for staged buffers. Q21_rle hits this: its probe input carries an unpreloaded RLE
-// l_orderkey column.
-TEST_F(TmaPreloadTest, ColumnLayoutSkipsMetadataForNonPreloadedRleColumn)
+// Regression: a ColumnLayout built over a table carrying an unpreloaded RLE column populates that
+// column's whole-column metadata (num_runs) so the RLE semi-join probe can read it from the layout,
+// while the RLE buffer itself stays unstaged and requesting it for preload fails loudly (its codec
+// cannot be expanded from a shared tile). Q21_rle hits this: its probe input carries an unpreloaded
+// RLE l_orderkey column whose probe kernel sources num_runs from the ColumnLayout.
+TEST_F(TmaPreloadTest, ColumnLayoutFillsMetadataForNonPreloadedRleColumn)
 {
   std::vector<int64_t> host_values(16);
   for (int row_idx = 0; row_idx < 16; ++row_idx) {
@@ -329,6 +330,8 @@ TEST_F(TmaPreloadTest, ColumnLayoutSkipsMetadataForNonPreloadedRleColumn)
   dbcompiler::Buffer rle_data = dbcompiler::encode_rle<int64_t>(
     static_cast<int64_t const*>(d_values->data()), 16, stream(), mr());
   ASSERT_EQ(rle_data.compression(), dbcompiler::Compression::RLE);
+  ASSERT_TRUE(rle_data.compression_metadata().has_value());
+  unsigned int const expected_num_runs = rle_data.compression_metadata()->rle.num_runs;  // 2 runs
 
   std::vector<std::unique_ptr<dbcompiler::Column>> columns;
   columns.push_back(std::make_unique<dbcompiler::Column>(
@@ -337,11 +340,12 @@ TEST_F(TmaPreloadTest, ColumnLayoutSkipsMetadataForNonPreloadedRleColumn)
     {10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120, 130, 140, 150, 160}, stream()));
   auto input = std::make_unique<dbcompiler::Table>(16u, std::move(columns));
 
-  // No preload columns: must not throw even though column 0 is RLE, and the RLE data slot stays a
-  // not-preloaded sentinel.
+  // No preload columns: must not throw even though column 0 is RLE. The RLE data slot stays a
+  // not-preloaded sentinel, but its metadata (num_runs) is filled so the probe kernel can use it.
   dbcompiler::ColumnLayoutResult layout;
   ASSERT_NO_THROW(layout = input->column_layout({}, 1024u, stream()));
   EXPECT_EQ(layout.cols.shared_offset[4 * 0 + 0], dbcompiler::column_layout_not_preloaded);
+  EXPECT_EQ(layout.cols.comp_metadata[4 * 0 + 0].rle.num_runs, expected_num_runs);
 
   // Requesting the RLE column for preload still fails loudly (its codec is not stageable).
   EXPECT_THROW((void)input->column_layout({0u}, 1024u, stream()), dbcompiler::NotImplementedError);

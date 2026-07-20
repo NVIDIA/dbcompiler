@@ -69,7 +69,7 @@ class PositionList {
    * @brief Creates a position list over a compressed buffer.
    *
    * @param[in] buffer Buffer holding the payload-only compressed blob, tagged with its compression
-   *                   scheme (must not be `Compression::NONE`) and codec header.
+   *                   scheme (must not be `Compression::NONE`) and compression metadata.
    * @param[in] count  Logical number of indices.
    *
    * @return A shared compressed position list.
@@ -81,7 +81,7 @@ class PositionList {
    * @brief Returns the dense `SizeType` index array.
    *
    * A compressed position list is a codec blob, not a random-access index array; use `raw_data()`
-   * with `header()` and the matching codec helper for compressed indices.
+   * with `compression_metadata()` and the matching codec helper for compressed indices.
    */
   [[nodiscard]] SizeType const* indices() const;
 
@@ -92,12 +92,13 @@ class PositionList {
   [[nodiscard]] void const* raw_data() const { return data_.data(); }
 
   /**
-   * @brief Returns the host-side codec header of the index bytes, if any.
+   * @brief Returns the host-side compression metadata of the index bytes, if any.
    *
    * Present for a compressed position list (whose device bytes hold only the payload); empty for
    * a dense one.
    */
-  [[nodiscard]] std::optional<CodecHeader> const& header() const { return data_.header(); }
+  [[nodiscard]] std::optional<CompressionMetadata> const& compression_metadata() const
+  { return data_.compression_metadata(); }
 
   /**
    * @brief Returns the number of indices.

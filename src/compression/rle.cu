@@ -130,8 +130,8 @@ Buffer encode_rle(T const* d_values,
                                       stream.value()));
 
   // 4. Assemble the payload-only blob: copy the two device sections into place (run_values at
-  // offset 0, run_offsets right after). num_runs is returned in the CodecHeader, not stored in the
-  // blob.
+  // offset 0, run_offsets right after). num_runs is returned in the CompressionMetadata, not stored
+  // in the blob.
   auto blob = std::make_unique<rmm::device_buffer>(total_blob_bytes, stream, mr);
 
   auto* const blob_bytes = static_cast<unsigned char*>(blob->data());
@@ -148,7 +148,7 @@ Buffer encode_rle(T const* d_values,
   stream.synchronize();
   return Buffer{std::move(blob),
                 Compression::RLE,
-                CodecHeader{.num_runs = static_cast<unsigned int>(num_runs)}};
+                CompressionMetadata{.rle = {.num_runs = static_cast<unsigned int>(num_runs)}}};
 }
 
 template Buffer encode_rle<int64_t>(int64_t const*,

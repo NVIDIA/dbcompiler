@@ -600,12 +600,12 @@ TEST_F(ParquetLoaderTest, RelocatesForBitpackToDistinctStorageResource)
     dbcompiler::Column const* column = partition->column(0);
     EXPECT_TRUE(column->data_memory_resource() == storage_mr);
     EXPECT_EQ(column->data_compression(), dbcompiler::Compression::FOR_BITPACK);
-    ASSERT_TRUE(column->data_header().has_value());
+    ASSERT_TRUE(column->data_compression_metadata().has_value());
 
     std::vector<unsigned char> blob(column->data_size());
     std::memcpy(blob.data(), column->data(), blob.size());
     std::vector<int32_t> const decoded = dbcompiler::test::host_decode_for_bitpack<int32_t>(
-      blob, *column->data_header(), partition->num_rows());
+      blob, *column->data_compression_metadata(), partition->num_rows());
     round_tripped.insert(round_tripped.end(), decoded.begin(), decoded.end());
   }
   EXPECT_EQ(round_tripped, input_values);
@@ -661,9 +661,9 @@ TEST_F(ParquetLoaderTest, DictForBitpackEncodesAndRoundTrips)
                                         cudaMemcpyDeviceToHost,
                                         stream().value()));
     stream().synchronize();
-    ASSERT_TRUE(column->pos_list()->header().has_value());
+    ASSERT_TRUE(column->pos_list()->compression_metadata().has_value());
     auto const codes = dbcompiler::test::host_decode_for_bitpack<int32_t>(
-      blob, *column->pos_list()->header(), num_rows);
+      blob, *column->pos_list()->compression_metadata(), num_rows);
     for (SizeType row = 0; row < num_rows; ++row) {
       ASSERT_GE(codes[row], 0);
       ASSERT_LT(static_cast<SizeType>(codes[row]), cardinality);

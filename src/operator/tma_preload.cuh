@@ -60,7 +60,7 @@ __device__ __forceinline__ cuda::barrier<cuda::thread_scope_block>::arrival_toke
   unsigned total_bytes = 0;
   for (SizeType slot = 0; slot < 4 * num_cols; ++slot) {
     if (cols.shared_offset[slot] & column_layout_alias_flag) { continue; }
-    total_bytes += preload_tile_bytes(cols.comp_metadata[slot].bit_width, tile_num_rows);
+    total_bytes += preload_tile_bytes(cols.comp_metadata[slot].packed.bit_width, tile_num_rows);
   }
   cuda::barrier<cuda::thread_scope_block>::arrival_token token =
     cuda::device::barrier_arrive_tx(bar, 1, total_bytes);
@@ -68,7 +68,7 @@ __device__ __forceinline__ cuda::barrier<cuda::thread_scope_block>::arrival_toke
   // Issue one bulk copy per owned slice of the shared-memory buffer.
   for (SizeType slot = 0; slot < 4 * num_cols; ++slot) {
     if (cols.shared_offset[slot] & column_layout_alias_flag) { continue; }
-    unsigned const bit_width  = cols.comp_metadata[slot].bit_width;
+    unsigned const bit_width  = cols.comp_metadata[slot].packed.bit_width;
     unsigned const bulk_bytes = preload_tile_bytes(bit_width, tile_num_rows);
     if (bulk_bytes == 0) { continue; }
     void const* src = static_cast<std::byte const*>(cols.buffer_ptr[slot]) +

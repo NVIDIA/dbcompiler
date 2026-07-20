@@ -15,6 +15,8 @@
 // Table layout descriptors shared by host code, nvcc-compiled kernels, and NVRTC query
 // fragments.
 
+#include <dbcompiler/compression/compression.hpp>
+
 namespace dbcompiler {
 
 /// Upper bound on the number of input columns supported by a single launch.
@@ -33,13 +35,6 @@ constexpr unsigned int column_layout_not_preloaded = 0xFFFFFFFFu;
 /// the offset to the shared base.
 constexpr unsigned int column_layout_alias_flag = 0x80000000u;
 
-/// Whole-column compression metadata. `bit_width` is uniformly the bits per row and `min_val` is
-/// used for the FOR-bitpack codec (0 for uncompressed columns).
-/// NOTE: `bit_width` must be set for uncompressed buffers to enable TMA preloading.
-struct CompressionMetadata {
-  long long min_val;
-  unsigned int bit_width;
-};
 
 /// Column layout passed to kernels and NVRTC fragments. All three arrays use the interleaved 4-slot
 /// layout (data, varlen, position list, validity).

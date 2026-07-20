@@ -21,8 +21,8 @@ namespace dbcompiler {
  * payload (see `compression/for_bitpack.hpp`). `RLE` is a run-length encoding payload (see
  * `compression/rle.hpp`): the per-run values followed by the per-run absolute start-row offsets (an
  * exclusive prefix sum of the run lengths with a trailing sentinel). For both compressed schemes
- * the device blob holds only the payload; the header (min_val/bit_width for FOR, num_runs for RLE)
- * lives on the host in the `Buffer`'s `CodecHeader`, so the blob is not self-describing.
+ * the device blob holds only the payload; the metadata (min_val/bit_width for FOR, num_runs for
+ * RLE) lives on the host in the `Buffer`'s `CompressionMetadata`.
  * Compression is a property of the buffer, not the column; only the `data` buffer is compressible
  * for now, so a `Buffer` only ever carries `NONE`, `FOR_BITPACK`, or `RLE`.
  *
@@ -40,18 +40,33 @@ enum class Compression {
 };
 
 /**
- * @brief Host-side whole-column codec header, cached alongside a compressed `Buffer`.
+ * @brief Metadata variant for fixed-width buffers: uncompressed (`NONE`) or `FOR_BITPACK`.
  *
- * The compressed `Buffer`'s device bytes hold only the payload (no on-blob header); the header
- * fields live here on the host instead, so operators never read them back from the device. The
- * active fields are interpreted by the `Buffer`'s `Compression`: `FOR_BITPACK` uses `min_val` and
- * `bit_width`; `RLE` uses `num_runs` (the packed section base pointers are derived from it). Unused
- * fields stay at their defaults.
+ * FOR_BITPACK uses both fields; an uncompressed buffer uses only `bit_width` (set to
+ * `8 * elem_size`) so the TMA preload path can size its staging. Kept as the first
+ * `CompressionMetadata` member so `min_val`/`bit_width` land at the offsets the device decoders and
+ * LLVM mirror address.
  */
-struct CodecHeader {
+struct FixedWidthMetadata {
   long long min_val      = 0;  ///< FOR_BITPACK: whole-column reference (sign-extended into int64).
-  unsigned int bit_width = 0;  ///< FOR_BITPACK: bits per packed delta.
-  unsigned int num_runs  = 0;  ///< RLE: number of runs.
+  unsigned int bit_width = 0;  ///< FOR_BITPACK / uncompressed: bits per row.
+};
+
+/// @brief Metadata variant for `RLE` buffers.
+struct RleMetadata {
+  unsigned int num_runs = 0;  ///< Number of runs in the payload.
+};
+
+/**
+ * @brief Whole-column compression metadata, shared by host and device.
+ *
+ * Cached on the host next to a compressed `Buffer` and embedded per buffer in the device
+ * `ColumnLayout`. A union of per-codec variants selected by the buffer's
+ * `Compression`: `NONE` and `FOR_BITPACK` use `packed`, `RLE` uses `rle`.
+ */
+union CompressionMetadata {
+  FixedWidthMetadata packed{};  ///< NONE / FOR_BITPACK.
+  RleMetadata rle;              ///< RLE.
 };
 
 }  // namespace dbcompiler

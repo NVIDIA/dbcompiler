@@ -19,12 +19,12 @@ namespace dbcompiler {
 
 Buffer::Buffer(std::unique_ptr<rmm::device_buffer> storage,
                Compression compression,
-               std::optional<CodecHeader> header)
+               std::optional<CompressionMetadata> metadata)
   : storage_(std::move(storage)),
     data_(storage_ ? storage_->data() : nullptr),
     size_(storage_ ? storage_->size() : 0),
     compression_(compression),
-    header_(header),
+    metadata_(metadata),
     mr_(storage_ ? storage_->memory_resource() : rmm::mr::get_current_device_resource_ref())
 {
 }
@@ -33,8 +33,8 @@ Buffer::Buffer(void const* data,
                std::size_t size,
                rmm::device_async_resource_ref mr,
                Compression compression,
-               std::optional<CodecHeader> header)
-  : data_(data), size_(size), compression_(compression), header_(header), mr_(mr)
+               std::optional<CompressionMetadata> metadata)
+  : data_(data), size_(size), compression_(compression), metadata_(metadata), mr_(mr)
 {
   DBCOMPILER_EXPECTS(data != nullptr || size == 0,
                      "Buffer: size must be 0 when the data pointer is null");
@@ -50,7 +50,7 @@ Buffer::Buffer(Buffer&& other) noexcept
     data_(std::exchange(other.data_, nullptr)),
     size_(std::exchange(other.size_, 0)),
     compression_(std::exchange(other.compression_, Compression::NONE)),
-    header_(std::exchange(other.header_, std::nullopt)),
+    metadata_(std::exchange(other.metadata_, std::nullopt)),
     mr_(other.mr_)
 {
 }
@@ -62,7 +62,7 @@ Buffer& Buffer::operator=(Buffer&& other) noexcept
     data_        = std::exchange(other.data_, nullptr);
     size_        = std::exchange(other.size_, 0);
     compression_ = std::exchange(other.compression_, Compression::NONE);
-    header_      = std::exchange(other.header_, std::nullopt);
+    metadata_    = std::exchange(other.metadata_, std::nullopt);
     mr_          = other.mr_;
   }
   return *this;
@@ -73,7 +73,7 @@ Buffer Buffer::copy(rmm::cuda_stream_view stream, rmm::device_async_resource_ref
   if (empty()) { return Buffer{}; }
   std::unique_ptr<rmm::device_buffer> storage =
     std::make_unique<rmm::device_buffer>(data_, size_, stream, mr);
-  return Buffer{std::move(storage), compression_, header_};
+  return Buffer{std::move(storage), compression_, metadata_};
 }
 
 std::unique_ptr<rmm::device_buffer> Buffer::release()
@@ -82,7 +82,7 @@ std::unique_ptr<rmm::device_buffer> Buffer::release()
   data_        = nullptr;
   size_        = 0;
   compression_ = Compression::NONE;
-  header_.reset();
+  metadata_.reset();
   return std::move(storage_);
 }
 

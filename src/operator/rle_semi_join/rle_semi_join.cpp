@@ -107,45 +107,39 @@ OperatorState RleSemiJoinBuildLeftProbeOperator::execute(std::unique_ptr<Table> 
 
   SizeType const num_rows = input->num_rows();
   if (num_rows > 0) {
-    auto const probe_column_ptrs = input->column_device_ptrs(stream, mr);
-
-    // Column 0 is the RLE key blob. num_runs comes from the host-cached CodecHeader; the
-    // two payload section bases are derived from it. One warp per `rle_runs_per_warp` runs with no
-    // grid-stride loop, so the grid must cover them all.
-    Column const* const probe_column               = input->column(0);
-    std::optional<CodecHeader> const& probe_header = probe_column->data_header();
+    // Column 0 is the RLE key blob. num_runs comes from the host-cached CompressionMetadata; it is
+    // read here to size the grid (one warp per `rle_runs_per_warp` runs with no grid-stride loop,
+    // so the grid must cover them all) and also reaches the kernel through the ColumnLayout below.
+    Column const* const probe_column = input->column(0);
+    std::optional<CompressionMetadata> const& probe_metadata =
+      probe_column->data_compression_metadata();
     DBCOMPILER_EXPECTS(
-      probe_header.has_value(),
-      "RleSemiJoinBuildLeftProbeOperator: RLE probe column is missing its CodecHeader");
-    unsigned int const num_runs       = probe_header->num_runs;
-    RleSectionPointers const sections = rle_section_pointers(probe_column->data(), num_runs);
+      probe_metadata.has_value(),
+      "RleSemiJoinBuildLeftProbeOperator: RLE probe column is missing its CompressionMetadata");
+    unsigned int const num_runs = probe_metadata->rle.num_runs;
 
     if (num_runs > 0) {
+      ColumnLayoutResult layout = input->column_layout({}, 0, stream);
+      ColumnLayout& cols        = layout.cols;
+
       SizeType const num_warps =
         divide_round_up(static_cast<SizeType>(num_runs), rle_runs_per_warp);
       SizeType const grid_size =
         divide_round_up(num_warps, static_cast<SizeType>(rle_probe_warps_per_block));
 
-      void const* const* probe_ptr               = probe_column_ptrs->data();
       hash_map::Slot const* slots_ptr            = build_->slots();
       SizeType capacity_arg                      = build_->capacity();
       void const* const* const* build_chunks_ptr = build_->chunk_columns_array();
       uint8_t* const* mask_ptrs                  = chunk_mask_ptrs_->data();
       uint32_t const* bloom_ptr                  = build_->bloom_filter();
       SizeType bloom_num_words_arg               = build_->bloom_num_words();
-      unsigned int num_runs_arg                  = num_runs;
-      long long const* run_values_base           = sections.run_values;
-      SizeType const* run_offsets_base           = sections.run_offsets;
-      void* args[]                               = {&probe_ptr,
+      void* args[]                               = {&cols,
                                                     &slots_ptr,
                                                     &capacity_arg,
                                                     &build_chunks_ptr,
                                                     &mask_ptrs,
                                                     &bloom_ptr,
-                                                    &bloom_num_words_arg,
-                                                    &num_runs_arg,
-                                                    &run_values_base,
-                                                    &run_offsets_base};
+                                                    &bloom_num_words_arg};
       DBCOMPILER_CU_TRY(cuLaunchKernel(code_->probe_kernel(),
                                        grid_size,
                                        1,

@@ -10,7 +10,6 @@
  * its affiliates is strictly prohibited.
  */
 
-#include <dbcompiler/compression/codec_host.hpp>
 #include <dbcompiler/compression/compression.hpp>
 #include <dbcompiler/compression/rle.hpp>
 #include <dbcompiler/error.hpp>
@@ -142,10 +141,11 @@ void Column::decode_rle_to_pos_list(rmm::cuda_stream_view stream, rmm::device_as
   DBCOMPILER_EXPECTS(type_.type_id() == DataType::INT64,
                      "Column::decode_rle_to_pos_list: RLE decode supports only INT64 columns",
                      NotImplementedError);
-  DBCOMPILER_EXPECTS(data_.header().has_value(),
-                     "Column::decode_rle_to_pos_list: RLE column is missing its CodecHeader");
+  DBCOMPILER_EXPECTS(
+    data_.compression_metadata().has_value(),
+    "Column::decode_rle_to_pos_list: RLE column is missing its CompressionMetadata");
 
-  unsigned int const num_runs = data_.header()->num_runs;
+  unsigned int const num_runs = data_.compression_metadata()->rle.num_runs;
 
   // Map each logical row to its run index; this is the new position list into the run values.
   auto run_index_pos_list = PositionList::from_device_uvector(
@@ -191,15 +191,17 @@ void Column::materialize(rmm::cuda_stream_view stream, rmm::device_async_resourc
                        "Column::materialize: a FOR-bitpacked column must not carry a validity mask",
                        NotImplementedError);
     std::size_t const width = fixed_element_size(type_.type_id());
-    CompressionMetadata const data_meta =
-      codec_column_metadata(Compression::FOR_BITPACK, data_.header(), width);
+    DBCOMPILER_EXPECTS(
+      data_.compression_metadata().has_value(),
+      "Column::materialize: FOR-bitpacked data buffer is missing its CompressionMetadata");
+    CompressionMetadata const data_meta = *data_.compression_metadata();
     auto data_storage =
       std::make_unique<rmm::device_buffer>(static_cast<std::size_t>(num_rows_) * width, stream, mr);
     switch (width) {
       case 4:
         detail::launch_gather_decode_bitpacked_data(data_.data(),
-                                                    data_meta.min_val,
-                                                    data_meta.bit_width,
+                                                    data_meta.packed.min_val,
+                                                    data_meta.packed.bit_width,
                                                     pos_list_->indices(),
                                                     static_cast<int32_t*>(data_storage->data()),
                                                     num_rows_,
@@ -207,8 +209,8 @@ void Column::materialize(rmm::cuda_stream_view stream, rmm::device_async_resourc
         break;
       case 8:
         detail::launch_gather_decode_bitpacked_data(data_.data(),
-                                                    data_meta.min_val,
-                                                    data_meta.bit_width,
+                                                    data_meta.packed.min_val,
+                                                    data_meta.packed.bit_width,
                                                     pos_list_->indices(),
                                                     static_cast<int64_t*>(data_storage->data()),
                                                     num_rows_,
@@ -237,9 +239,10 @@ void Column::materialize(rmm::cuda_stream_view stream, rmm::device_async_resourc
                        "Column::materialize: gathering through a compressed position list requires "
                        "an uncompressed data buffer",
                        NotImplementedError);
-    // The blob is payload only; its codec header lives on the host, so no device read is needed.
-    index_meta =
-      codec_column_metadata(Compression::FOR_BITPACK, pos_list_->header(), sizeof(SizeType));
+    DBCOMPILER_EXPECTS(
+      pos_list_->compression_metadata().has_value(),
+      "Column::materialize: compressed position list is missing its CompressionMetadata");
+    index_meta        = *pos_list_->compression_metadata();
     bitpacked_indices = pos_list_->raw_data();
   }
 
@@ -251,8 +254,8 @@ void Column::materialize(rmm::cuda_stream_view stream, rmm::device_async_resourc
     if (compressed) {
       detail::launch_gather_bitpacked_indices(input,
                                               bitpacked_indices,
-                                              index_meta.min_val,
-                                              index_meta.bit_width,
+                                              index_meta.packed.min_val,
+                                              index_meta.packed.bit_width,
                                               output,
                                               num_rows_,
                                               stream);

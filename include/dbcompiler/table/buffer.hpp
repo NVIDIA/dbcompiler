@@ -52,11 +52,12 @@ class Buffer {
    *
    * @param[in] storage     Owning device storage.
    * @param[in] compression Compression scheme of the bytes in `storage`.
-   * @param[in] header      Host-side codec header for compressed buffers (empty for `NONE`).
+   * @param[in] metadata    Host-side compression metadata for compressed buffers (empty for
+   *                        `NONE`).
    */
   Buffer(std::unique_ptr<rmm::device_buffer> storage,
-         Compression compression           = Compression::NONE,
-         std::optional<CodecHeader> header = std::nullopt);
+         Compression compression                     = Compression::NONE,
+         std::optional<CompressionMetadata> metadata = std::nullopt);
 
   /**
    * @brief Construct a non-owning buffer from a raw device pointer.
@@ -68,13 +69,14 @@ class Buffer {
    * @param[in] size        Size in bytes of the buffer.
    * @param[in] mr          Memory resource `data` resides on.
    * @param[in] compression Compression scheme of the pointed-to bytes.
-   * @param[in] header      Host-side codec header for compressed buffers (empty for `NONE`).
+   * @param[in] metadata    Host-side compression metadata for compressed buffers (empty for
+   *                        `NONE`).
    */
   Buffer(void const* data,
          std::size_t size,
          rmm::device_async_resource_ref mr,
-         Compression compression           = Compression::NONE,
-         std::optional<CodecHeader> header = std::nullopt);
+         Compression compression                     = Compression::NONE,
+         std::optional<CompressionMetadata> metadata = std::nullopt);
 
   /**
    * @brief Move operations. The moved-from buffer is reset to the empty state.
@@ -103,12 +105,13 @@ class Buffer {
   [[nodiscard]] Compression compression() const { return compression_; }
 
   /**
-   * @brief Returns the host-side codec header, if any.
+   * @brief Returns the host-side compression metadata, if any.
    *
    * Present for compressed buffers (their device bytes hold only the payload); empty for
    * uncompressed buffers.
    */
-  [[nodiscard]] std::optional<CodecHeader> const& header() const { return header_; }
+  [[nodiscard]] std::optional<CompressionMetadata> const& compression_metadata() const
+  { return metadata_; }
 
   /**
    * @brief Returns the memory resource the buffer's bytes reside on.
@@ -157,7 +160,8 @@ class Buffer {
   void const* data_        = nullptr;
   std::size_t size_        = 0;
   Compression compression_ = Compression::NONE;
-  std::optional<CodecHeader> header_;  ///< Host-side codec header for compressed buffers.
+  /// Host-side compression metadata for compressed buffers.
+  std::optional<CompressionMetadata> metadata_;
   /// Resource `data_` resides on.
   rmm::device_async_resource_ref mr_ = rmm::mr::get_current_device_resource_ref();
 };

@@ -163,11 +163,12 @@ class Column {
   [[nodiscard]] Compression data_compression() const { return data_.compression(); }
 
   /**
-   * @brief Returns the host-side codec header of the fixed-width data buffer, if any.
+   * @brief Returns the host-side compression metadata of the fixed-width data buffer, if any.
    *
    * Present for compressed columns (whose device bytes hold only the payload); empty otherwise.
    */
-  [[nodiscard]] std::optional<CodecHeader> const& data_header() const { return data_.header(); }
+  [[nodiscard]] std::optional<CompressionMetadata> const& data_compression_metadata() const
+  { return data_.compression_metadata(); }
 
   /**
    * @brief Returns the memory resource the fixed-width data buffer resides on.

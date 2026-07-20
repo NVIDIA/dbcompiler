@@ -69,7 +69,6 @@ include(GoogleTest)
 
 add_library(dbcompiler
   src/catalog.cpp
-  src/compression/codec_host.cpp
   src/compression/dictionary.cu
   src/compression/for_bitpack.cu
   src/compression/rle.cu

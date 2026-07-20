@@ -23,8 +23,8 @@ namespace dbcompiler {
 // Whole-column FOR + bit-packing payload (little-endian); decode side in
 // `compression/for_bitpack_device.cuh`. The blob is payload only: uint32 words of LSB-first
 // `value - min` deltas from byte 0, plus a 16 B tail pad so the 64-bit unpack's 3-word read of the
-// last value stays in bounds. The header (min_val, bit_width) lives on the host in the `Buffer`'s
-// `CodecHeader`. `bit_width == 0` means every value equals `min` and the region is empty.
+// last value stays in bounds. The (min_val, bit_width) live on the host in the `Buffer`'s
+// `CompressionMetadata`. `bit_width == 0` means every value equals `min` and the region is empty.
 
 /**
  * @brief Encodes a device-resident fixed-width column into a whole-column FOR + bit-packing payload
@@ -40,7 +40,7 @@ namespace dbcompiler {
  * @param[in] mr        Device memory resource for the blob and scratch.
  *
  * @return An owning `Compression::FOR_BITPACK` buffer holding the payload-only blob, with its
- *         `CodecHeader{min_val, bit_width}` attached.
+ *         `CompressionMetadata{.packed = {min_val, bit_width}}` attached.
  */
 template <typename T>
 Buffer encode_for_bitpack(T const* d_values,

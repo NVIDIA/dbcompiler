@@ -30,6 +30,7 @@ where
 #include <dbcompiler/error.hpp>
 #include <dbcompiler/ltoir_module.hpp>
 #include <dbcompiler/operator/base.hpp>
+#include <dbcompiler/operator/parquet_scan.hpp>
 #include <dbcompiler/operator/reduce.hpp>
 #include <dbcompiler/operator/table_scan.hpp>
 #include <dbcompiler/runtime/compile.hpp>
@@ -163,24 +164,33 @@ int main(int argc, char** argv)
 
   using dbcompiler::DataType;
 
-  // 1. Register the projected lineitem schema and load the parquet partition into the catalog
-  // via the shared TPC-H helper, which owns the canonical column-name -> DataType mapping.
+  // 1. Register the projected lineitem schema via the shared TPC-H helper, which owns the
+  // canonical column-name -> DataType mapping. With `--input-location file` the table stays on
+  // disk and is streamed by ParquetScanOperator during every run; otherwise it is loaded into
+  // catalog partitions up front.
+  std::vector<std::string> const lineitem_columns = {
+    "l_quantity", "l_extendedprice", "l_discount", "l_shipdate"};
+  std::string const lineitem_path =
+    dbcompiler::queries::tpch_table_path(cmd_arguments->dataset_path, "lineitem.parquet");
+  constexpr std::size_t soft_row_limit = 100'000'000;
+
   dbcompiler::Catalog catalog;
-  dbcompiler::queries::register_and_load_tpch(
-    &catalog,
-    "lineitem",
-    {"l_quantity", "l_extendedprice", "l_discount", "l_shipdate"},
-    {dbcompiler::queries::tpch_table_path(cmd_arguments->dataset_path, "lineitem.parquet")},
-    {dbcompiler::Compression::NONE,
-     dbcompiler::Compression::NONE,
-     dbcompiler::Compression::NONE,
-     dbcompiler::Compression::NONE},
-    /*soft_row_limit=*/100'000'000,
-    /*identifier_type=*/DataType::INT64,
-    stream,
-    mr,
-    storage_mr);
+  dbcompiler::queries::register_tpch_table(&catalog,
+                                           "lineitem",
+                                           lineitem_columns,
+                                           {lineitem_path},
+                                           cmd_arguments->input_location,
+                                           soft_row_limit,
+                                           /*identifier_type=*/DataType::INT64,
+                                           stream,
+                                           mr,
+                                           storage_mr);
   stream.synchronize();
+
+  // In-memory scan chunk size: the query default, or the --scan-chunk-rows override.
+  dbcompiler::SizeType const scan_rows = cmd_arguments->scan_chunk_rows > 0
+                                           ? cmd_arguments->scan_chunk_rows
+                                           : static_cast<dbcompiler::SizeType>(soft_row_limit);
 
   // 2. JIT compile the four aggregate fragments and the filter predicate.
   dbcompiler::initialize_jit_compiler();
@@ -197,8 +207,10 @@ int main(int argc, char** argv)
   auto const exec_ms = dbcompiler::queries::time_runs(/*num_runs=*/5, /*query_id=*/"TPC-H Q6", [&] {
     // 3. Build the scan / reduce pipeline. Preload only l_shipdate (col 3) via TMA -- the narrowest
     // (4 B) and most selective predicate column -- to keep the shared tile small; all other columns
-    // stay in global memory.
-    dbcompiler::TableScanOperator scan(&catalog, "lineitem", {0u, 1u, 2u, 3u});
+    // stay in global memory. The scan source is either the in-memory view dispenser or the
+    // streaming NVCOMP-parquet reader, depending on --input-location.
+    std::unique_ptr<dbcompiler::Operator> scan = dbcompiler::queries::make_tpch_scan(
+      &catalog, "lineitem", {0u, 1u, 2u, 3u}, memory_resources.staging, scan_rows);
     dbcompiler::ReduceOperator reduce(&code,
                                       sizeof(int64_t),
                                       {DataType{DataType::DECIMAL64, /*scale=*/4}},
@@ -207,8 +219,8 @@ int main(int argc, char** argv)
                                       /*preload_columns=*/{3u},
                                       tile_rows,
                                       block_size);
-    dbcompiler::Operator* pipeline_ops[] = {&scan, &reduce};
-    dbcompiler::execute_single_thread(pipeline_ops, stream, mr);
+    dbcompiler::Operator* pipeline_ops[] = {scan.get(), &reduce};
+    dbcompiler::queries::execute_pipeline(pipeline_ops, cmd_arguments->num_threads, stream, mr);
     result = reduce.release_result();
     stream.synchronize();
   });

@@ -84,6 +84,19 @@
     }                                                                                             \
   } while (0)
 
+/**
+ * @brief Macro to check nvCOMP host API calls and throw on failure.
+ */
+#define DBCOMPILER_NVCOMP_TRY(call)                                                    \
+  do {                                                                                 \
+    nvcompStatus_t const result = (call);                                              \
+    if (nvcompSuccess != result) {                                                     \
+      throw dbcompiler::NVCompError{std::string{"nvCOMP error at "} + __FILE__ + ":" + \
+                                    std::to_string(__LINE__) + ": status " +           \
+                                    std::to_string(static_cast<int>(result))};         \
+    }                                                                                  \
+  } while (0)
+
 // Stringify a macro argument.
 #define DBCOMPILER_STRINGIFY_DETAIL(x) #x
 
@@ -131,6 +144,13 @@ class LogicError : public std::logic_error {
  * @brief Exception thrown for CUDA runtime errors.
  */
 class CUDAError : public std::runtime_error {
+  using std::runtime_error::runtime_error;
+};
+
+/**
+ * @brief Exception thrown for nvCOMP errors.
+ */
+class NVCompError : public std::runtime_error {
   using std::runtime_error::runtime_error;
 };
 

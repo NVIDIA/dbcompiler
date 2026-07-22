@@ -40,6 +40,53 @@ find_package(rmm CONFIG REQUIRED)
 find_package(cudf CONFIG REQUIRED)
 find_package(CUDAToolkit REQUIRED)
 
+# The NVCOMP-parquet scan pulls in thrift and an out-of-tree nvcomp build, so it is
+# opt-in; when disabled, Catalog::register_file_table throws NotImplementedError.
+option(DBCOMPILER_ENABLE_PARQUET
+       "Build the NVCOMP-parquet streaming scan (requires thrift and DBCOMPILER_NVCOMP_ROOT)" OFF)
+
+if(DBCOMPILER_ENABLE_PARQUET)
+  # Thrift supplies the TCompactProtocol used to parse the footers and page headers of
+  # NVCOMP-encoded parquet files, plus the `thrift` compiler that generates the C++ bindings from
+  # the vendored thrift/parquet.thrift. Provides the thrift::thrift imported target and the
+  # THRIFT_COMPILER variable.
+  find_package(Thrift CONFIG REQUIRED)
+  if(NOT THRIFT_COMPILER)
+    find_program(THRIFT_COMPILER thrift REQUIRED)
+  endif()
+
+  # Google's Snappy compresses the string character blocks on the host in parquet_writer.
+  find_package(Snappy CONFIG REQUIRED)
+
+  # Out-of-tree nvcomp build used by the NVCOMP-parquet reader and writer: its cascaded codec
+  # carries an extended `algorithm_flags` API and on-disk format that the conda-forge nvcomp
+  # release (which cudf links) cannot decode. The imported target is hand-rolled because cudf's
+  # find_dependency(nvcomp) has already claimed the nvcomp:: namespace for the conda build. The
+  # shared library is linked (the static archive embeds hidden rmm symbols that clash with
+  # libcudf's imports and references glibc >= 2.32 symbols the conda sysroot cannot resolve), so
+  # the vendored lib directory is prepended to the build rpath below: both libraries carry the
+  # soname `libnvcomp.so.5`, and the executables' own NEEDED entry must resolve to the vendored
+  # build first so libcudf reuses it.
+  if(NOT DBCOMPILER_NVCOMP_ROOT AND NOT DEFINED ENV{DBCOMPILER_NVCOMP_ROOT})
+    message(FATAL_ERROR
+      "DBCOMPILER_ENABLE_PARQUET is ON but DBCOMPILER_NVCOMP_ROOT is not set. Pass "
+      "-DDBCOMPILER_NVCOMP_ROOT=/path/to/nvcomp_build (or set the environment variable) pointing "
+      "at the nvcomp dev build the NVCOMP-parquet codecs require.")
+  endif()
+  if(NOT DBCOMPILER_NVCOMP_ROOT)
+    set(DBCOMPILER_NVCOMP_ROOT "$ENV{DBCOMPILER_NVCOMP_ROOT}")
+  endif()
+  add_library(dbcompiler_nvcomp SHARED IMPORTED)
+  set_target_properties(dbcompiler_nvcomp PROPERTIES
+    IMPORTED_LOCATION "${DBCOMPILER_NVCOMP_ROOT}/lib/libnvcomp.so"
+    IMPORTED_SONAME "libnvcomp.so.5")
+  # Emitted ahead of every other rpath so the vendored directory wins the libnvcomp.so.5 soname
+  # lookup at load time. Prepended (not appended) because the conda toolchain already injects
+  # `-Wl,-rpath,$CONDA_PREFIX/lib` at the front of CMAKE_EXE_LINKER_FLAGS via the environment
+  # LDFLAGS, and the linker keeps -rpath entries in command order.
+  set(CMAKE_EXE_LINKER_FLAGS "-Wl,-rpath,${DBCOMPILER_NVCOMP_ROOT}/lib ${CMAKE_EXE_LINKER_FLAGS}")
+endif()
+
 # LLVM version is pinned to match the bitcode format libNVVM accepts. Bumping LLVM here
 # without confirming the installed libNVVM accepts the new bitcode version will break IR
 # compatibility at runtime even when the C++ build succeeds.
@@ -67,7 +114,31 @@ include(GoogleTest)
 # ##################################################################################################
 # * targets ---------------------------------------------------------------------------------------
 
+# NVCOMP-parquet-only sources; empty when the feature is disabled. The corresponding public
+# headers are dependency-free and always usable.
+set(dbcompiler_parquet_sources "")
+if(DBCOMPILER_ENABLE_PARQUET)
+  # Generate the Parquet thrift C++ bindings (parquet_types.{h,cpp}) from the vendored,
+  # nvcomp-extended thrift definition at build time.
+  set(thrift_gen_dir "${CMAKE_CURRENT_BINARY_DIR}/thrift_gen")
+  set(thrift_input "${CMAKE_CURRENT_LIST_DIR}/thrift/parquet.thrift")
+  set(thrift_gen_sources "${thrift_gen_dir}/parquet_types.cpp")
+  set(thrift_gen_headers "${thrift_gen_dir}/parquet_types.h")
+  add_custom_command(
+    OUTPUT ${thrift_gen_sources} ${thrift_gen_headers}
+    COMMAND ${CMAKE_COMMAND} -E make_directory ${thrift_gen_dir}
+    COMMAND ${THRIFT_COMPILER} --gen cpp -out ${thrift_gen_dir} ${thrift_input}
+    DEPENDS ${thrift_input}
+    COMMENT "Generating Parquet thrift C++ bindings from ${thrift_input}"
+    VERBATIM)
+  list(APPEND dbcompiler_parquet_sources
+    ${thrift_gen_sources}
+    src/io/nvcomp_parquet.cpp
+    src/operator/parquet_scan/parquet_scan.cpp)
+endif()
+
 add_library(dbcompiler
+  ${dbcompiler_parquet_sources}
   src/catalog.cpp
   src/compression/dictionary.cu
   src/compression/for_bitpack.cu
@@ -121,6 +192,7 @@ add_library(dbcompiler
   src/table/table.cpp
   src/types.cpp
   src/utilities/device.cpp
+  src/utilities/memory.cu
   src/utilities/parquet_loader.cpp
   src/utilities/random.cu
 )
@@ -134,6 +206,28 @@ target_compile_definitions(dbcompiler PRIVATE
 # Treat LLVM and libNVVM headers as SYSTEM so GCC suppresses diagnostics inside third-party
 # code and -Werror does not trip on issues outside our control.
 target_include_directories(dbcompiler SYSTEM PRIVATE ${LLVM_INCLUDE_DIRS} ${NVVM_INCLUDE_DIR})
+if(DBCOMPILER_ENABLE_PARQUET)
+  # PUBLIC so consumers (queries, tests) can compile their NVCOMP-parquet code paths behind
+  # `#ifdef DBCOMPILER_ENABLE_PARQUET`.
+  target_compile_definitions(dbcompiler PUBLIC DBCOMPILER_ENABLE_PARQUET)
+  # The vendored-nvcomp headers must shadow the conda nvcomp headers that arrive through cudf's
+  # include directories: a plain -I is searched ahead of the imported targets' -isystem dirs.
+  target_include_directories(dbcompiler BEFORE PRIVATE "${DBCOMPILER_NVCOMP_ROOT}/include")
+  # The generated thrift headers are included as system headers so thrift's own codegen does not
+  # trip the project's -Wall -Werror; the generated .cpp is compiled with warnings disabled for
+  # the same reason.
+  target_include_directories(dbcompiler SYSTEM PRIVATE "${thrift_gen_dir}")
+  set_source_files_properties(${thrift_gen_sources} PROPERTIES COMPILE_OPTIONS "-w")
+  target_link_libraries(dbcompiler PRIVATE thrift::thrift dbcompiler_nvcomp)
+
+  # Companion tool that re-encodes standard parquet files into the NVCOMP-parquet layout the
+  # streaming scan reads, so this repo owns both sides of the format.
+  add_executable(parquet_writer src/io/parquet_writer.cpp)
+  target_include_directories(parquet_writer SYSTEM PRIVATE "${thrift_gen_dir}")
+  target_include_directories(parquet_writer BEFORE PRIVATE "${DBCOMPILER_NVCOMP_ROOT}/include")
+  target_link_libraries(parquet_writer PRIVATE dbcompiler thrift::thrift dbcompiler_nvcomp
+                                               Snappy::snappy)
+endif()
 target_link_libraries(dbcompiler
   PUBLIC rmm::rmm cudf::cudf CUDA::cudart
   PRIVATE CUDA::nvrtc CUDA::cuda_driver ${DBCOMPILER_LLVM_LIBS} ${NVVM_LIB})

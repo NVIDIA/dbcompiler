@@ -12,12 +12,15 @@
 
 #pragma once
 
+#include <dbcompiler/operator/base.hpp>
+#include <dbcompiler/runtime/execute.hpp>
 #include <dbcompiler/runtime/thp_host_memory_resource.hpp>
 #include <dbcompiler/table/table.hpp>
 #include <dbcompiler/utilities/nvtx.hpp>
 
 #include <rmm/cuda_stream_view.hpp>
 #include <rmm/mr/cuda_memory_resource.hpp>
+#include <rmm/mr/pinned_host_memory_resource.hpp>
 #include <rmm/mr/pool_memory_resource.hpp>
 #include <rmm/resource_ref.hpp>
 
@@ -25,6 +28,7 @@
 #include <cstddef>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -34,19 +38,26 @@ class table;
 
 namespace dbcompiler::queries {
 
-/// Where the loaded input table is stored: device memory (default) or THP-backed host memory.
-enum class InputLocation { device, host };
+/// Where the input table lives during the query: device memory (default), THP-backed host
+/// memory, or on disk as NVCOMP-parquet files.
+enum class InputLocation { device, host, file };
 
 struct CmdArguments {
   std::string dataset_path;
   InputLocation input_location = InputLocation::device;
+  /// Worker threads driving the query pipelines; values above 1 select `execute_multi_thread`.
+  SizeType num_threads = 1;
+  /// Soft row limit override for the in-memory scan sources; 0 keeps each query's default.
+  /// File-backed scans ignore it and always emit one partition per row group.
+  SizeType scan_chunk_rows = 0;
 };
 
 /**
  * @brief Parses query executable arguments.
  *
- * Accepts `<tpch_dataset_path> [--input-location <device|host>]`. Prints a short usage line to
- * stderr and returns `std::nullopt` if the arguments are missing or invalid.
+ * Accepts `<tpch_dataset_path> [--input-location <device|host|file>] [--num-threads <N>]
+ * [--scan-chunk-rows <N>]`. Prints a short usage line to stderr and returns `std::nullopt` if the
+ * arguments are missing or invalid.
  *
  * @param[in] argc Argument count from `main`.
  * @param[in] argv Argument values from `main`.
@@ -138,11 +149,17 @@ struct MemoryResources {
   /// Host THP resource and its non-growing pool. Both null unless host input storage was requested.
   std::unique_ptr<THPHostMemoryResource> host_mr;
   std::unique_ptr<rmm::mr::pool_memory_resource<THPHostMemoryResource>> host_pool;
+  /// Pinned host resource and its pool, backing `ParquetScanOperator` staging buffers. Both null
+  /// unless file input was requested.
+  std::unique_ptr<rmm::mr::pinned_host_memory_resource> pinned_mr;
+  std::unique_ptr<rmm::mr::pool_memory_resource<rmm::mr::pinned_host_memory_resource>> pinned_pool;
   /// Device pool for transient load scratch, compression temporaries, and all query execution.
   rmm::device_async_resource_ref scratch;
   /// Load target for the persistent table buffers, equals `scratch` for device input, the host THP
   /// pool for host input.
   rmm::device_async_resource_ref storage;
+  /// Pinned staging pool reference for streaming scans; only set for file input.
+  std::optional<rmm::host_device_async_resource_ref> staging;
 };
 
 /**
@@ -190,6 +207,22 @@ void write_cudf_table_to_parquet(std::unique_ptr<cudf::table> table,
                                  std::string const& path,
                                  std::vector<std::string> const& column_names,
                                  rmm::cuda_stream_view stream);
+
+/**
+ * @brief Drives one pipeline with `execute_multi_thread` when `num_threads > 1` and
+ * `execute_single_thread` otherwise.
+ */
+inline void execute_pipeline(std::span<dbcompiler::Operator* const> pipeline,
+                             SizeType num_threads,
+                             rmm::cuda_stream_view stream,
+                             rmm::device_async_resource_ref mr)
+{
+  if (num_threads > 1) {
+    dbcompiler::execute_multi_thread(pipeline, num_threads, stream, mr);
+  } else {
+    dbcompiler::execute_single_thread(pipeline, stream, mr);
+  }
+}
 
 /**
  * @brief Runs a query multiple times and returns each run's wall-clock duration.

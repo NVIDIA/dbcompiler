@@ -499,72 +499,67 @@ int main(int argc, char** argv)
   // All identifier columns use INT64 so every join key hashes as one width.
   auto const& dataset = cmd_arguments->dataset_path;
   dbcompiler::Catalog catalog;
-  dbcompiler::queries::register_and_load_tpch(
+  dbcompiler::queries::register_tpch_table(
     &catalog,
     "part",
     {"p_partkey", "p_name"},
     {dbcompiler::queries::tpch_table_path(dataset, "part.parquet")},
-    {dbcompiler::Compression::NONE, dbcompiler::Compression::NONE},
+    cmd_arguments->input_location,
     chunk_size,
     DataType::INT64,
     stream,
     mr,
     storage_mr);
-  dbcompiler::queries::register_and_load_tpch(
+  dbcompiler::queries::register_tpch_table(
     &catalog,
     "supplier",
     {"s_suppkey", "s_nationkey"},
     {dbcompiler::queries::tpch_table_path(dataset, "supplier.parquet")},
-    {dbcompiler::Compression::NONE, dbcompiler::Compression::NONE},
+    cmd_arguments->input_location,
     chunk_size,
     DataType::INT64,
     stream,
     mr,
     storage_mr);
-  dbcompiler::queries::register_and_load_tpch(
+  dbcompiler::queries::register_tpch_table(
     &catalog,
     "partsupp",
     {"ps_suppkey", "ps_partkey", "ps_supplycost"},
     {dbcompiler::queries::tpch_table_path(dataset, "partsupp.parquet")},
-    {dbcompiler::Compression::NONE, dbcompiler::Compression::NONE, dbcompiler::Compression::NONE},
+    cmd_arguments->input_location,
     chunk_size,
     DataType::INT64,
     stream,
     mr,
     storage_mr);
-  dbcompiler::queries::register_and_load_tpch(
+  dbcompiler::queries::register_tpch_table(
     &catalog,
     "lineitem",
     {"l_suppkey", "l_partkey", "l_orderkey", "l_extendedprice", "l_discount", "l_quantity"},
     {dbcompiler::queries::tpch_table_path(dataset, "lineitem.parquet")},
-    {dbcompiler::Compression::NONE,
-     dbcompiler::Compression::NONE,
-     dbcompiler::Compression::NONE,
-     dbcompiler::Compression::NONE,
-     dbcompiler::Compression::NONE,
-     dbcompiler::Compression::NONE},
+    cmd_arguments->input_location,
     chunk_size,
     DataType::INT64,
     stream,
     mr,
     storage_mr);
-  dbcompiler::queries::register_and_load_tpch(
+  dbcompiler::queries::register_tpch_table(
     &catalog,
     "orders",
     {"o_orderkey", "o_orderdate"},
     {dbcompiler::queries::tpch_table_path(dataset, "orders.parquet")},
-    {dbcompiler::Compression::NONE, dbcompiler::Compression::NONE},
+    cmd_arguments->input_location,
     chunk_size,
     DataType::INT64,
     stream,
     mr,
     storage_mr);
-  dbcompiler::queries::register_and_load_tpch(
+  dbcompiler::queries::register_tpch_table(
     &catalog,
     "nation",
     {"n_nationkey", "n_name"},
     {dbcompiler::queries::tpch_table_path(dataset, "nation.parquet")},
-    {dbcompiler::Compression::NONE, dbcompiler::Compression::NONE},
+    cmd_arguments->input_location,
     chunk_size,
     DataType::INT64,
     stream,
@@ -577,6 +572,11 @@ int main(int argc, char** argv)
                                                    DataType{DataType::INT64}};
   std::vector<DataType> const agg_column_types  = {DataType{DataType::DECIMAL64, /*scale=*/4}};
   constexpr dbcompiler::SizeType sum_state_size = sizeof(int64_t);
+
+  // In-memory scan chunk size: the query default, or the --scan-chunk-rows override.
+  dbcompiler::SizeType const scan_rows = cmd_arguments->scan_chunk_rows > 0
+                                           ? cmd_arguments->scan_chunk_rows
+                                           : static_cast<dbcompiler::SizeType>(chunk_size);
 
   dbcompiler::initialize_jit_compiler();
   auto const jit_start = std::chrono::steady_clock::now();
@@ -671,16 +671,18 @@ int main(int argc, char** argv)
       &right_build_col0_code, {1u}, {DataType{DataType::STRING}}, /*bloom=*/true));
     {
       // After scan: n_nationkey(0), n_name(1).
-      TableScanOperator scan(&catalog, "nation", {0u, 1u}, chunk_size);
-      Operator* pipeline[] = {&scan, build_nation.get()};
+      std::unique_ptr<Operator> scan = dbcompiler::queries::make_tpch_scan(
+        &catalog, "nation", {0u, 1u}, memory_resources.staging, scan_rows);
+      Operator* pipeline[] = {scan.get(), build_nation.get()};
       // Build a hash map keyed by n_nationkey.
-      dbcompiler::execute_single_thread(pipeline, stream, mr);
+      dbcompiler::queries::execute_pipeline(pipeline, cmd_arguments->num_threads, stream, mr);
     }
 
     JoinBuildConcatenateOperator build_part(&right_build_col0_code, {}, {}, /*bloom=*/true);
     {
       // After scan: p_partkey(0), p_name(1).
-      TableScanOperator scan(&catalog, "part", {0u, 1u}, chunk_size);
+      std::unique_ptr<Operator> scan = dbcompiler::queries::make_tpch_scan(
+        &catalog, "part", {0u, 1u}, memory_resources.staging, scan_rows);
       MaterializeOperator part_name_preload(
         /*preload_columns=*/{{.column_idx = 1u,
                               .buffers    = dbcompiler::data_buffer | dbcompiler::varlen_buffer}},
@@ -691,20 +693,21 @@ int main(int argc, char** argv)
       ProjectOperator project({0u});
       MaterializeOperator materialize(/*preload_columns=*/{}, /*resolve_columns=*/{0u});
       Operator* pipeline[] = {
-        &scan, &part_name_preload, &filter, &project, &materialize, &build_part};
+        scan.get(), &part_name_preload, &filter, &project, &materialize, &build_part};
       // Build a hash map keyed by p_partkey.
-      dbcompiler::execute_single_thread(pipeline, stream, mr);
+      dbcompiler::queries::execute_pipeline(pipeline, cmd_arguments->num_threads, stream, mr);
     }
 
     JoinBuildConcatenateOperator build_supplier(
       &right_build_col0_code, {1u}, {DataType{DataType::INT64}}, /*bloom=*/true);
     {
       // After scan: s_suppkey(0), s_nationkey(1).
-      TableScanOperator scan(&catalog, "supplier", {0u, 1u}, chunk_size);
+      std::unique_ptr<Operator> scan = dbcompiler::queries::make_tpch_scan(
+        &catalog, "supplier", {0u, 1u}, memory_resources.staging, scan_rows);
       MaterializeOperator materialize(/*preload_columns=*/{}, /*resolve_columns=*/{0u, 1u});
-      Operator* pipeline[] = {&scan, &materialize, &build_supplier};
+      Operator* pipeline[] = {scan.get(), &materialize, &build_supplier};
       // Build a hash map keyed by s_suppkey.
-      dbcompiler::execute_single_thread(pipeline, stream, mr);
+      dbcompiler::queries::execute_pipeline(pipeline, cmd_arguments->num_threads, stream, mr);
     }
 
     JoinBuildConcatenateOperator build_join2(
@@ -714,16 +717,17 @@ int main(int argc, char** argv)
       /*bloom=*/true);
     {
       // After scan: ps_suppkey(0), ps_partkey(1), ps_supplycost(2).
-      TableScanOperator scan(&catalog, "partsupp", {0u, 1u, 2u}, chunk_size);
+      std::unique_ptr<Operator> scan = dbcompiler::queries::make_tpch_scan(
+        &catalog, "partsupp", {0u, 1u, 2u}, memory_resources.staging, scan_rows);
       // After join1: ps_suppkey(0), ps_partkey(1), ps_supplycost(2).
       DistinctKeyInnerJoinProbeOperator join1(&join1_code, &build_part);
       // After join2: ps_suppkey(0), ps_partkey(1), ps_supplycost(2), s_nationkey(3).
       DistinctKeyInnerJoinProbeOperator join2(&join2_code, &build_supplier);
       MaterializeOperator materialize(/*preload_columns=*/{},
                                       /*resolve_columns=*/{0u, 1u, 2u, 3u});
-      Operator* pipeline[] = {&scan, &join1, &join2, &materialize, &build_join2};
+      Operator* pipeline[] = {scan.get(), &join1, &join2, &materialize, &build_join2};
       // Build a hash map keyed by (ps_suppkey, ps_partkey).
-      dbcompiler::execute_single_thread(pipeline, stream, mr);
+      dbcompiler::queries::execute_pipeline(pipeline, cmd_arguments->num_threads, stream, mr);
     }
 
     JoinBuildConcatenateOperator build_join3(
@@ -739,7 +743,8 @@ int main(int argc, char** argv)
     {
       // After scan: l_suppkey(0), l_partkey(1), l_orderkey(2), l_extendedprice(3),
       // l_discount(4), l_quantity(5).
-      TableScanOperator scan(&catalog, "lineitem", {0u, 1u, 2u, 3u, 4u, 5u}, chunk_size);
+      std::unique_ptr<Operator> scan = dbcompiler::queries::make_tpch_scan(
+        &catalog, "lineitem", {0u, 1u, 2u, 3u, 4u, 5u}, memory_resources.staging, scan_rows);
       // After join3: l_suppkey(0), l_partkey(1), l_orderkey(2), l_extendedprice(3),
       // l_discount(4), l_quantity(5), ps_supplycost(6), s_nationkey(7).
       DistinctKeyInnerJoinProbeOperator join3(&join3_code, &build_join2);
@@ -747,15 +752,16 @@ int main(int argc, char** argv)
       // ps_supplycost(4), s_nationkey(5). The dead compound key l_suppkey/l_partkey is dropped.
       ProjectOperator project({2u, 3u, 4u, 5u, 6u, 7u});
       MaterializeOperator materialize(/*preload_columns=*/{}, /*resolve_columns=*/{0u});
-      Operator* pipeline[] = {&scan, &join3, &project, &materialize, &build_join3};
-      dbcompiler::execute_single_thread(pipeline, stream, mr);
+      Operator* pipeline[] = {scan.get(), &join3, &project, &materialize, &build_join3};
+      dbcompiler::queries::execute_pipeline(pipeline, cmd_arguments->num_threads, stream, mr);
     }
 
     GlobalGroupbyOperator global_groupby(
       &global_code, sum_state_size, {0u, 1u}, key_column_types, agg_column_types);
     {
       // After scan: o_orderkey(0), o_orderdate(1).
-      TableScanOperator scan(&catalog, "orders", {0u, 1u}, chunk_size);
+      std::unique_ptr<Operator> scan = dbcompiler::queries::make_tpch_scan(
+        &catalog, "orders", {0u, 1u}, memory_resources.staging, scan_rows);
       // After join4: o_orderkey(0), o_orderdate(1), l_extendedprice(2), l_discount(3),
       // l_quantity(4), ps_supplycost(5), s_nationkey(6).
       GenericInnerJoinProbeOperator join4(&join4_code, &build_join3);
@@ -770,8 +776,8 @@ int main(int argc, char** argv)
       LocalGroupbyOperator local_groupby(
         &local_code, sum_state_size, {6u, 0u}, key_column_types, agg_column_types);
       Operator* pipeline[] = {
-        &scan, &join4, &join5, &project, &materialize, &local_groupby, &global_groupby};
-      dbcompiler::execute_single_thread(pipeline, stream, mr);
+        scan.get(), &join4, &join5, &project, &materialize, &local_groupby, &global_groupby};
+      dbcompiler::queries::execute_pipeline(pipeline, cmd_arguments->num_threads, stream, mr);
     }
 
     // ORDER BY nation ASC, o_year DESC.

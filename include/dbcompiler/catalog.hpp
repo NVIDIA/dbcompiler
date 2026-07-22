@@ -13,11 +13,13 @@
 #pragma once
 
 #include <dbcompiler/compression/compression.hpp>
+#include <dbcompiler/io/nvcomp_parquet.hpp>
 #include <dbcompiler/table/table.hpp>
 #include <dbcompiler/types.hpp>
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -42,11 +44,15 @@ struct CatalogColumnSchema {
 /**
  * @brief Registry of input tables.
  *
- * Tables are declared up front with `register_table(table_name, schema)` and populated by
- * appending one or more partitions (device-resident `Table` instances) via
- * `append_partition(table_name, partition)`. Every appended partition is validated against the
- * registered schema. Only the device-memory backing is supported currently; host-memory
- * and file-backed additions are tracked as future work.
+ * A table is backed either by memory or by files. In-memory tables are declared up front with
+ * `register_table(table_name, schema)` and populated by appending one or more partitions
+ * (device- or host-resident `Table` instances) via `append_partition(table_name, partition)`.
+ * Every appended partition is validated against the registered schema.
+ *
+ * File-backed tables are declared with `register_file_table(table_name, schema, file_paths)`,
+ * which parses and validates the NVCOMP-parquet footers once at registration; the data stays on
+ * disk and is read during query execution by `ParquetScanOperator`. File-backed tables have no
+ * partitions.
  *
  * The catalog itself is not thread-safe for concurrent mutation at the moment.
  */
@@ -73,6 +79,27 @@ class Catalog {
   void register_table(std::string table_name, std::vector<CatalogColumnSchema> schema);
 
   /**
+   * @brief Declares a file-backed table under the given table name.
+   *
+   * Parses the footer of every listed NVCOMP-parquet file once and validates each projected
+   * column against the schema (see `io::read_file_table_metadata`). `schema[i].name` is used as
+   * the parquet column name to project, so the files must use the catalog's column names. The
+   * table data stays on disk; no partitions can be appended.
+   *
+   * @param[in] table_name Table name.
+   * @param[in] schema     One `CatalogColumnSchema` per projected column.
+   * @param[in] file_paths NVCOMP-parquet files backing the table, in row-group order.
+   *
+   * @throw LogicError if `table_name` is already registered, the schema is invalid (see
+   *        `register_table`), `file_paths` is empty, or a file fails footer validation.
+   * @throw NotImplementedError if any column declares a non-NONE `compression_format` (the
+   *        streaming scan emits dense columns only) or a file feature is unsupported.
+   */
+  void register_file_table(std::string table_name,
+                           std::vector<CatalogColumnSchema> schema,
+                           std::vector<std::string> file_paths);
+
+  /**
    * @brief Appends a device-resident partition under the given table name.
    *
    * Validates the partition against the registered schema: `partition->num_columns()` must equal
@@ -81,8 +108,8 @@ class Catalog {
    * @param[in] table_name Table name.
    * @param[in] partition Device-resident partition to append.
    *
-   * @throw LogicError if `table_name` is not registered, `partition` is null, `partition` has
-   *        zero rows, or the schema check fails.
+   * @throw LogicError if `table_name` is not registered or is file-backed, `partition` is null,
+   *        `partition` has zero rows, or the schema check fails.
    */
   void append_partition(std::string const& table_name, std::unique_ptr<Table> partition);
 
@@ -100,10 +127,26 @@ class Catalog {
    * The returned vector may be empty if no partitions have been appended. The reference is
    * valid for the lifetime of the Catalog.
    *
-   * @throw LogicError if `table_name` is not registered.
+   * @throw LogicError if `table_name` is not registered or is file-backed.
    */
   [[nodiscard]] std::vector<std::unique_ptr<Table const>> const& get_partitions(
     std::string const& table_name) const;
+
+  /**
+   * @brief Returns whether the table registered under `table_name` is file-backed.
+   *
+   * @throw LogicError if `table_name` is not registered.
+   */
+  [[nodiscard]] bool is_file_backed(std::string const& table_name) const;
+
+  /**
+   * @brief Returns the parsed footer metadata of the file-backed table `table_name`.
+   *
+   * The reference is valid for the lifetime of the Catalog.
+   *
+   * @throw LogicError if `table_name` is not registered or is not file-backed.
+   */
+  [[nodiscard]] io::FileTableMetadata const& get_file_metadata(std::string const& table_name) const;
 
   /**
    * @brief Returns whether the catalog has a table registered under `table_name`.
@@ -115,7 +158,10 @@ class Catalog {
  private:
   struct Entry {
     std::vector<CatalogColumnSchema> schema;
+    /// Only present for in-memory tables.
     std::vector<std::unique_ptr<Table const>> partitions;
+    /// Only present for file-backed tables.
+    std::optional<io::FileTableMetadata> file_metadata;
   };
   std::unordered_map<std::string, Entry> tables_;
 };

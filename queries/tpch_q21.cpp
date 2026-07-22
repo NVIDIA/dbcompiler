@@ -378,54 +378,56 @@ int main(int argc, char** argv)
   // All identifier columns use INT64.
   auto const& dataset = cmd_arguments->dataset_path;
   dbcompiler::Catalog catalog;
-  dbcompiler::queries::register_and_load_tpch(
+  dbcompiler::queries::register_tpch_table(
     &catalog,
     "nation",
     {"n_nationkey", "n_name"},
     {dbcompiler::queries::tpch_table_path(dataset, "nation.parquet")},
-    {dbcompiler::Compression::NONE, dbcompiler::Compression::NONE},
+    cmd_arguments->input_location,
     chunk_size,
     DataType::INT64,
     stream,
     mr,
     storage_mr);
-  dbcompiler::queries::register_and_load_tpch(
+  dbcompiler::queries::register_tpch_table(
     &catalog,
     "supplier",
     {"s_suppkey", "s_name", "s_nationkey"},
     {dbcompiler::queries::tpch_table_path(dataset, "supplier.parquet")},
-    {dbcompiler::Compression::NONE, dbcompiler::Compression::NONE, dbcompiler::Compression::NONE},
+    cmd_arguments->input_location,
     chunk_size,
     DataType::INT64,
     stream,
     mr,
     storage_mr);
-  dbcompiler::queries::register_and_load_tpch(
+  dbcompiler::queries::register_tpch_table(
     &catalog,
     "orders",
     {"o_orderkey", "o_orderstatus"},
     {dbcompiler::queries::tpch_table_path(dataset, "orders.parquet")},
-    {dbcompiler::Compression::NONE, dbcompiler::Compression::NONE},
+    cmd_arguments->input_location,
     chunk_size,
     DataType::INT64,
     stream,
     mr,
     storage_mr);
-  dbcompiler::queries::register_and_load_tpch(
+  dbcompiler::queries::register_tpch_table(
     &catalog,
     "lineitem",
     {"l_orderkey", "l_suppkey", "l_commitdate", "l_receiptdate"},
     {dbcompiler::queries::tpch_table_path(dataset, "lineitem.parquet")},
-    {dbcompiler::Compression::NONE,
-     dbcompiler::Compression::NONE,
-     dbcompiler::Compression::NONE,
-     dbcompiler::Compression::NONE},
+    cmd_arguments->input_location,
     chunk_size,
     DataType::INT64,
     stream,
     mr,
     storage_mr);
   stream.synchronize();
+
+  // In-memory scan chunk size: the query default, or the --scan-chunk-rows override.
+  dbcompiler::SizeType const scan_rows = cmd_arguments->scan_chunk_rows > 0
+                                           ? cmd_arguments->scan_chunk_rows
+                                           : static_cast<dbcompiler::SizeType>(chunk_size);
 
   dbcompiler::initialize_jit_compiler();
   auto const jit_start = std::chrono::steady_clock::now();
@@ -530,39 +532,43 @@ int main(int argc, char** argv)
       // 1. build_nation: scan nation, filter n_name = 'SAUDI ARABIA', and hash
       //    n_nationkey. Materialize n_nationkey before the build.
       {
-        TableScanOperator scan(&catalog, "nation", {0u, 1u}, chunk_size);
+        std::unique_ptr<Operator> scan = dbcompiler::queries::make_tpch_scan(
+          &catalog, "nation", {0u, 1u}, memory_resources.staging, scan_rows);
         FilterOperator filter(&nation_filter_code);
         MaterializeOperator materialize(/*preload_columns=*/{}, /*resolve_columns=*/{0u});
-        Operator* pipeline[] = {&scan, &filter, &materialize, &build_nation};
-        dbcompiler::execute_single_thread(pipeline, stream, mr);
+        Operator* pipeline[] = {scan.get(), &filter, &materialize, &build_nation};
+        dbcompiler::queries::execute_pipeline(pipeline, cmd_arguments->num_threads, stream, mr);
       }
       // 2. build_supplier: scan supplier, inner join nation (s_nationkey == n_nationkey).
       {
-        TableScanOperator scan(&catalog, "supplier", {0u, 1u, 2u}, chunk_size);
+        std::unique_ptr<Operator> scan = dbcompiler::queries::make_tpch_scan(
+          &catalog, "supplier", {0u, 1u, 2u}, memory_resources.staging, scan_rows);
         DistinctKeyInnerJoinProbeOperator join(&supplier_nation_probe_code, &build_nation);
         MaterializeOperator materialize(/*preload_columns=*/{}, /*resolve_columns=*/{0u, 1u});
-        Operator* pipeline[] = {&scan, &join, &materialize, build_supplier.get()};
-        dbcompiler::execute_single_thread(pipeline, stream, mr);
+        Operator* pipeline[] = {scan.get(), &join, &materialize, build_supplier.get()};
+        dbcompiler::queries::execute_pipeline(pipeline, cmd_arguments->num_threads, stream, mr);
       }
       // 3. build_l1_anti: scan lineitem, inner join supplier on l_suppkey == s_suppkey with the
       //    (l_receiptdate > l_commitdate) predicate fused in, and hash l_orderkey. l_orderkey and
       //    l_suppkey are materialized before the build.
       {
-        TableScanOperator scan(&catalog, "lineitem", {0u, 1u, 2u, 3u}, chunk_size);
+        std::unique_ptr<Operator> scan = dbcompiler::queries::make_tpch_scan(
+          &catalog, "lineitem", {0u, 1u, 2u, 3u}, memory_resources.staging, scan_rows);
         DistinctKeyInnerJoinProbeOperator supplier_join(&lineitem_supplier_probe_code,
                                                         build_supplier.get());
         MaterializeOperator l1_materialize(/*preload_columns=*/{},
                                            /*resolve_columns=*/{0u, 1u});
-        Operator* pipeline[] = {&scan, &supplier_join, &l1_materialize, &build_l1_anti};
-        dbcompiler::execute_single_thread(pipeline, stream, mr);
+        Operator* pipeline[] = {scan.get(), &supplier_join, &l1_materialize, &build_l1_anti};
+        dbcompiler::queries::execute_pipeline(pipeline, cmd_arguments->num_threads, stream, mr);
       }
       // 4. NOT EXISTS: anti-probe candidate l1 with all lineitem on
       // (l3.l_orderkey = l1.l_orderkey, l3.l_suppkey != l1.l_suppkey, l3.l_receiptdate >
       // l3.l_commitdate).
       {
-        TableScanOperator scan(&catalog, "lineitem", {0u, 1u, 2u, 3u}, chunk_size);
-        Operator* pipeline[] = {&scan, &not_exists_probe};
-        dbcompiler::execute_single_thread(pipeline, stream, mr);
+        std::unique_ptr<Operator> scan = dbcompiler::queries::make_tpch_scan(
+          &catalog, "lineitem", {0u, 1u, 2u, 3u}, memory_resources.staging, scan_rows);
+        Operator* pipeline[] = {scan.get(), &not_exists_probe};
+        dbcompiler::queries::execute_pipeline(pipeline, cmd_arguments->num_threads, stream, mr);
       }
       // 5a. Build the NOT EXISTS survivors into a semi join keyed on l_orderkey, carrying l_suppkey
       //     and s_name. Materialize l_orderkey.
@@ -575,9 +581,10 @@ int main(int argc, char** argv)
       // 5b. Semi-join with the orders table: scan orders and probe the candidate on
       //     (l1.l_orderkey == o_orderkey and o_orderstatus = 'F').
       {
-        TableScanOperator scan(&catalog, "orders", {0u, 1u}, chunk_size);
-        Operator* pipeline[] = {&scan, &orders_semi_probe};
-        dbcompiler::execute_single_thread(pipeline, stream, mr);
+        std::unique_ptr<Operator> scan = dbcompiler::queries::make_tpch_scan(
+          &catalog, "orders", {0u, 1u}, memory_resources.staging, scan_rows);
+        Operator* pipeline[] = {scan.get(), &orders_semi_probe};
+        dbcompiler::queries::execute_pipeline(pipeline, cmd_arguments->num_threads, stream, mr);
       }
       // 5c. Emit the orders semi join results and rebuild on l_orderkey for the EXISTS probe.
       {
@@ -588,9 +595,10 @@ int main(int argc, char** argv)
       }
       // 6. EXISTS: semi-probe l1_semi with all lineitem on (l_orderkey ==, l_suppkey !=).
       {
-        TableScanOperator scan(&catalog, "lineitem", {0u, 1u}, chunk_size);
-        Operator* pipeline[] = {&scan, &exists_probe};
-        dbcompiler::execute_single_thread(pipeline, stream, mr);
+        std::unique_ptr<Operator> scan = dbcompiler::queries::make_tpch_scan(
+          &catalog, "lineitem", {0u, 1u}, memory_resources.staging, scan_rows);
+        Operator* pipeline[] = {scan.get(), &exists_probe};
+        dbcompiler::queries::execute_pipeline(pipeline, cmd_arguments->num_threads, stream, mr);
       }
       // 7. Emit the surviving EXISTS rows and group by s_name, count(*).
       constexpr dbcompiler::SizeType count_state_size = sizeof(int64_t);

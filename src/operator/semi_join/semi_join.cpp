@@ -196,7 +196,10 @@ void SemiJoinBuildLeftProbeOperator::initialize_byte_mask(rmm::cuda_stream_view 
     offset += build_->build_chunk(chunk_idx)->num_rows();
   }
   chunk_mask_ptrs_ = copy_to_device(host_mask_ptrs, stream, mr);
-  initialized_     = true;
+  // Publish only after the zeroed mask and pointer array are visible to all streams; without the
+  // sync, a concurrent execute() on another stream could mark matches the memset then wipes.
+  stream.synchronize();
+  initialized_ = true;
 }
 
 OperatorState SemiJoinBuildLeftProbeOperator::execute(std::unique_ptr<Table> input,

@@ -13,6 +13,7 @@
 #pragma once
 
 #include <dbcompiler/operator/base.hpp>
+#include <dbcompiler/types.hpp>
 
 #include <rmm/cuda_stream_view.hpp>
 #include <rmm/resource_ref.hpp>
@@ -45,5 +46,30 @@ namespace dbcompiler {
 void execute_single_thread(std::span<Operator* const> pipeline,
                            rmm::cuda_stream_view stream,
                            rmm::device_async_resource_ref mr);
+
+/**
+ * @brief Drives a linear operator pipeline to completion with multiple worker threads.
+ *
+ * The pipeline layout and pull semantics match `execute_single_thread`, but `num_threads` host
+ * threads run the pull loop concurrently, each on its own CUDA stream from a process-lifetime
+ * pool, overlapping chunk production (e.g. `ParquetScanOperator` reads and decompression) with
+ * downstream execution. Every operator's `execute()` must tolerate concurrent calls on distinct
+ * streams. Work already enqueued on `stream` is ordered before the workers via an event, each
+ * worker synchronizes its stream before exiting, and `finalize()` then runs once per operator on
+ * `stream`.
+ *
+ * @param[in] pipeline    Operators in source-to-sink order.
+ * @param[in] num_threads Number of worker threads; must be positive.
+ * @param[in] stream      Stream the worker streams are ordered after and `finalize()` runs on.
+ * @param[in] mr          Device memory resource passed to every operator call; must be
+ *                        thread-safe.
+ *
+ * @throw LogicError if `pipeline.size() < 2`, any pointer is null, or `num_threads < 1`.
+ * @throw NotImplementedError if a non-source operator emits multiple chunks for one input chunk.
+ */
+void execute_multi_thread(std::span<Operator* const> pipeline,
+                          SizeType num_threads,
+                          rmm::cuda_stream_view stream,
+                          rmm::device_async_resource_ref mr);
 
 }  // namespace dbcompiler

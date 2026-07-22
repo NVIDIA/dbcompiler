@@ -313,7 +313,7 @@ int main(int argc, char** argv)
   using dbcompiler::DataType;
 
   dbcompiler::Catalog catalog;
-  dbcompiler::queries::register_and_load_tpch(
+  dbcompiler::queries::register_tpch_table(
     &catalog,
     "lineitem",
     {"l_returnflag",
@@ -324,13 +324,7 @@ int main(int argc, char** argv)
      "l_tax",
      "l_shipdate"},
     {dbcompiler::queries::tpch_table_path(cmd_arguments->dataset_path, "lineitem.parquet")},
-    {dbcompiler::Compression::NONE,
-     dbcompiler::Compression::NONE,
-     dbcompiler::Compression::NONE,
-     dbcompiler::Compression::NONE,
-     dbcompiler::Compression::NONE,
-     dbcompiler::Compression::NONE,
-     dbcompiler::Compression::NONE},
+    cmd_arguments->input_location,
     /*soft_row_limit=*/chunk_size,
     /*identifier_type=*/DataType::INT64,
     stream,
@@ -359,6 +353,11 @@ int main(int argc, char** argv)
     DataType{DataType::INT64},
   };
 
+  // In-memory scan chunk size: the query default, or the --scan-chunk-rows override.
+  dbcompiler::SizeType const scan_rows = cmd_arguments->scan_chunk_rows > 0
+                                           ? cmd_arguments->scan_chunk_rows
+                                           : static_cast<dbcompiler::SizeType>(chunk_size);
+
   dbcompiler::initialize_jit_compiler();
   auto const jit_start = std::chrono::steady_clock::now();
   dbcompiler::LocalGroupbyCodeContainer local_code(
@@ -381,14 +380,14 @@ int main(int argc, char** argv)
   // We choose to keep materialization outside the timing loop.
   std::unique_ptr<dbcompiler::Table> result;
   auto const exec_ms = dbcompiler::queries::time_runs(/*num_runs=*/5, /*query_id=*/"TPC-H Q1", [&] {
-    dbcompiler::TableScanOperator scan(
-      &catalog, "lineitem", {0u, 1u, 2u, 3u, 4u, 5u, 6u}, chunk_size);
+    std::unique_ptr<dbcompiler::Operator> scan = dbcompiler::queries::make_tpch_scan(
+      &catalog, "lineitem", {0u, 1u, 2u, 3u, 4u, 5u, 6u}, memory_resources.staging, scan_rows);
     dbcompiler::LocalGroupbyOperator local_groupby(
       &local_code, sizeof(int64_t) * 6, {0u, 1u}, key_column_types, local_agg_column_types);
     dbcompiler::GlobalGroupbyOperator global_groupby(
       &global_code, sizeof(int64_t) * 6, {0u, 1u}, key_column_types, final_agg_column_types);
-    dbcompiler::Operator* pipeline_ops[] = {&scan, &local_groupby, &global_groupby};
-    dbcompiler::execute_single_thread(pipeline_ops, stream, mr);
+    dbcompiler::Operator* pipeline_ops[] = {scan.get(), &local_groupby, &global_groupby};
+    dbcompiler::queries::execute_pipeline(pipeline_ops, cmd_arguments->num_threads, stream, mr);
 
     dbcompiler::SingleEmitter<dbcompiler::GlobalGroupbyOperator> emit_groupby(&global_groupby);
     // ORDER BY l_returnflag, l_linestatus.

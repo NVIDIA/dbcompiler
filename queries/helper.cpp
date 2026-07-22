@@ -49,7 +49,8 @@ std::optional<CmdArguments> parse_cmd_arguments(int argc, char** argv)
   char const* program_name = argv != nullptr && argc > 0 && argv[0] != nullptr ? argv[0] : "query";
   auto const print_usage   = [&]() {
     std::cerr << "usage: " << program_name
-              << " <tpch_dataset_path> [--input-location <device|host>]\n";
+              << " <tpch_dataset_path> [--input-location <device|host|file>]"
+                 " [--num-threads <N>] [--scan-chunk-rows <N>]\n";
   };
   if (argv == nullptr || argc < 2 || argv[1] == nullptr || std::string{argv[1]}.empty()) {
     print_usage();
@@ -65,10 +66,26 @@ std::optional<CmdArguments> parse_cmd_arguments(int argc, char** argv)
         arguments.input_location = InputLocation::device;
       } else if (value == "host") {
         arguments.input_location = InputLocation::host;
+      } else if (value == "file") {
+        arguments.input_location = InputLocation::file;
       } else {
         print_usage();
         return std::nullopt;
       }
+    } else if (arg == "--num-threads" && arg_idx + 1 < argc && argv[arg_idx + 1] != nullptr) {
+      int const value = std::atoi(argv[++arg_idx]);
+      if (value < 1) {
+        print_usage();
+        return std::nullopt;
+      }
+      arguments.num_threads = static_cast<SizeType>(value);
+    } else if (arg == "--scan-chunk-rows" && arg_idx + 1 < argc && argv[arg_idx + 1] != nullptr) {
+      long const value = std::atol(argv[++arg_idx]);
+      if (value < 1) {
+        print_usage();
+        return std::nullopt;
+      }
+      arguments.scan_chunk_rows = static_cast<SizeType>(value);
     } else {
       print_usage();
       return std::nullopt;
@@ -245,12 +262,28 @@ MemoryResources make_query_mr(InputLocation input_location)
     storage = rmm::device_async_resource_ref{*host_pool};
   }
 
+  // Pinned staging for file scans. The pool grows on demand past the initial 8 GiB.
+  constexpr std::size_t pinned_staging_pool_bytes = std::size_t{8} << 30;
+  std::unique_ptr<rmm::mr::pinned_host_memory_resource> pinned_mr;
+  std::unique_ptr<rmm::mr::pool_memory_resource<rmm::mr::pinned_host_memory_resource>> pinned_pool;
+  std::optional<rmm::host_device_async_resource_ref> staging;
+  if (input_location == InputLocation::file) {
+    pinned_mr = std::make_unique<rmm::mr::pinned_host_memory_resource>();
+    pinned_pool =
+      std::make_unique<rmm::mr::pool_memory_resource<rmm::mr::pinned_host_memory_resource>>(
+        pinned_mr.get(), pinned_staging_pool_bytes);
+    staging.emplace(*pinned_pool);
+  }
+
   return MemoryResources{std::move(cuda_mr),
                          std::move(device_pool),
                          std::move(host_mr),
                          std::move(host_pool),
+                         std::move(pinned_mr),
+                         std::move(pinned_pool),
                          scratch,
-                         storage};
+                         storage,
+                         staging};
 }
 
 void write_cudf_table_to_parquet(std::unique_ptr<cudf::table> table,

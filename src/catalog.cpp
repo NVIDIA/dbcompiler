@@ -17,8 +17,10 @@
 #include <utility>
 
 namespace dbcompiler {
+namespace {
 
-void Catalog::register_table(std::string table_name, std::vector<CatalogColumnSchema> schema)
+// Shared schema validation for register_table and register_file_table.
+void validate_schema(std::vector<CatalogColumnSchema> const& schema)
 {
   DBCOMPILER_EXPECTS(!schema.empty(), "Catalog::register_table: schema must be non-empty");
 
@@ -30,9 +32,49 @@ void Catalog::register_table(std::string table_name, std::vector<CatalogColumnSc
     auto const [_, inserted] = seen_names.insert(col.name);
     DBCOMPILER_EXPECTS(inserted, "Catalog::register_table: duplicate column name");
   }
+}
 
-  auto const [_, inserted] = tables_.emplace(std::move(table_name), Entry{std::move(schema), {}});
+}  // namespace
+
+void Catalog::register_table(std::string table_name, std::vector<CatalogColumnSchema> schema)
+{
+  validate_schema(schema);
+  auto const [_, inserted] =
+    tables_.emplace(std::move(table_name), Entry{std::move(schema), {}, std::nullopt});
   DBCOMPILER_EXPECTS(inserted, "Catalog::register_table: table name already registered");
+}
+
+void Catalog::register_file_table(std::string table_name,
+                                  std::vector<CatalogColumnSchema> schema,
+                                  std::vector<std::string> file_paths)
+{
+#ifndef DBCOMPILER_ENABLE_PARQUET
+  throw NotImplementedError{
+    "Catalog::register_file_table: this build does not include the NVCOMP-parquet streaming "
+    "scan; reconfigure with -DDBCOMPILER_ENABLE_PARQUET=ON"};
+#else
+  validate_schema(schema);
+
+  std::vector<std::string> column_names;
+  std::vector<DataType> column_types;
+  column_names.reserve(schema.size());
+  column_types.reserve(schema.size());
+  for (auto const& col : schema) {
+    DBCOMPILER_EXPECTS(col.compression_format == Compression::NONE,
+                       "Catalog::register_file_table: file-backed columns must use "
+                       "Compression::NONE; the streaming scan emits dense columns only",
+                       NotImplementedError);
+    column_names.push_back(col.name);
+    column_types.push_back(col.type);
+  }
+
+  io::FileTableMetadata metadata =
+    io::read_file_table_metadata(std::move(file_paths), column_names, column_types);
+
+  auto const [_, inserted] =
+    tables_.emplace(std::move(table_name), Entry{std::move(schema), {}, std::move(metadata)});
+  DBCOMPILER_EXPECTS(inserted, "Catalog::register_file_table: table name already registered");
+#endif
 }
 
 void Catalog::append_partition(std::string const& table_name, std::unique_ptr<Table> partition)
@@ -40,6 +82,8 @@ void Catalog::append_partition(std::string const& table_name, std::unique_ptr<Ta
   auto entry_it = tables_.find(table_name);
   DBCOMPILER_EXPECTS(entry_it != tables_.end(),
                      "Catalog::append_partition: table name is not registered");
+  DBCOMPILER_EXPECTS(!entry_it->second.file_metadata.has_value(),
+                     "Catalog::append_partition: cannot append partitions to a file-backed table");
   DBCOMPILER_EXPECTS(partition != nullptr, "Catalog::append_partition: partition must not be null");
   DBCOMPILER_EXPECTS(partition->num_rows() > 0,
                      "Catalog::append_partition: partition must have a positive row count");
@@ -71,7 +115,27 @@ std::vector<std::unique_ptr<Table const>> const& Catalog::get_partitions(
   auto entry_it = tables_.find(table_name);
   DBCOMPILER_EXPECTS(entry_it != tables_.end(),
                      "Catalog::get_partitions: table name is not registered");
+  DBCOMPILER_EXPECTS(!entry_it->second.file_metadata.has_value(),
+                     "Catalog::get_partitions: table is file-backed and has no partitions");
   return entry_it->second.partitions;
+}
+
+bool Catalog::is_file_backed(std::string const& table_name) const
+{
+  auto entry_it = tables_.find(table_name);
+  DBCOMPILER_EXPECTS(entry_it != tables_.end(),
+                     "Catalog::is_file_backed: table name is not registered");
+  return entry_it->second.file_metadata.has_value();
+}
+
+io::FileTableMetadata const& Catalog::get_file_metadata(std::string const& table_name) const
+{
+  auto entry_it = tables_.find(table_name);
+  DBCOMPILER_EXPECTS(entry_it != tables_.end(),
+                     "Catalog::get_file_metadata: table name is not registered");
+  DBCOMPILER_EXPECTS(entry_it->second.file_metadata.has_value(),
+                     "Catalog::get_file_metadata: table is not file-backed");
+  return *entry_it->second.file_metadata;
 }
 
 bool Catalog::has_table(std::string const& table_name) const

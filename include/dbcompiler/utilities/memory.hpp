@@ -18,10 +18,32 @@
 #include <rmm/device_uvector.hpp>
 #include <rmm/resource_ref.hpp>
 
+#include <cstddef>
 #include <memory>
 #include <vector>
 
 namespace dbcompiler {
+
+/// One device-to-device byte copy performed by `batched_memcpy`.
+struct DeviceByteCopy {
+  void const* src;    ///< Device source pointer (any alignment).
+  void* dst;          ///< Device destination pointer (any alignment).
+  std::size_t bytes;  ///< Bytes to copy.
+};
+
+/**
+ * @brief Copies many independent device byte ranges with one `cub::DeviceMemcpy::Batched` call.
+ *
+ * Sources and destinations may have arbitrary alignment and must not overlap. Zero-byte spans are
+ * allowed and skipped.
+ *
+ * @param[in] copies Copies to perform.
+ * @param[in] stream CUDA stream for the uploads and the copy.
+ * @param[in] mr     Device memory resource for temporary storage.
+ */
+void batched_memcpy(std::vector<DeviceByteCopy> const& copies,
+                    rmm::cuda_stream_view stream,
+                    rmm::device_async_resource_ref mr);
 
 /**
  * @brief Copies host vector data into a newly allocated device uvector.

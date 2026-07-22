@@ -12,14 +12,19 @@
 
 #pragma once
 
+#include "helper.hpp"
+
 #include <dbcompiler/catalog.hpp>
 #include <dbcompiler/compression/compression.hpp>
+#include <dbcompiler/operator/base.hpp>
 #include <dbcompiler/types.hpp>
 
 #include <rmm/cuda_stream_view.hpp>
 #include <rmm/resource_ref.hpp>
 
 #include <cstddef>
+#include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -69,5 +74,40 @@ void register_and_load_tpch(Catalog* catalog,
                             rmm::cuda_stream_view stream,
                             rmm::device_async_resource_ref scratch_mr,
                             rmm::device_async_resource_ref storage_mr);
+
+/**
+ * @brief Registers a TPC-H table, dispatching on `input_location`: file-backed over
+ * NVCOMP-parquet files, or loaded into catalog partitions with dense columns
+ * (`register_and_load_tpch`).
+ *
+ * `soft_row_limit`, `stream`, and the memory resources only apply to the loading path. Queries
+ * that apply non-NONE compression intents keep calling `register_and_load_tpch` directly.
+ */
+void register_tpch_table(Catalog* catalog,
+                         std::string const& table_name,
+                         std::vector<std::string> const& column_names,
+                         std::vector<std::string> const& parquet_paths,
+                         InputLocation input_location,
+                         std::size_t soft_row_limit,
+                         DataType::TypeId identifier_type,
+                         rmm::cuda_stream_view stream,
+                         rmm::device_async_resource_ref scratch_mr,
+                         rmm::device_async_resource_ref storage_mr);
+
+/**
+ * @brief Creates the scan source for a registered TPC-H table: a `ParquetScanOperator` when the
+ * table is file-backed, a `TableScanOperator` over the loaded partitions otherwise.
+ *
+ * `staging` (`MemoryResources::staging`) may be empty for in-memory tables; a file-backed table
+ * with an empty `staging` throws LogicError. `soft_row_limit` only applies to the in-memory scan;
+ * the streaming scan always emits one partition per row group. The catalog must outlive the
+ * returned operator.
+ */
+[[nodiscard]] std::unique_ptr<Operator> make_tpch_scan(
+  Catalog const* catalog,
+  std::string const& table_name,
+  std::vector<SizeType> projection,
+  std::optional<rmm::host_device_async_resource_ref> const& staging,
+  SizeType soft_row_limit);
 
 }  // namespace dbcompiler::queries

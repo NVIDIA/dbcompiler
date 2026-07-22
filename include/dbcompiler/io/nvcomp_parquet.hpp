@@ -1,0 +1,185 @@
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights
+ * reserved. SPDX-License-Identifier: LicenseRef-NvidiaProprietary
+ *
+ * NVIDIA CORPORATION, its affiliates and licensors retain all intellectual
+ * property and proprietary rights in and to this material, related
+ * documentation and any modifications thereto. Any use, reproduction,
+ * disclosure or distribution of this material and related documentation
+ * without an express license agreement from NVIDIA CORPORATION or
+ * its affiliates is strictly prohibited.
+ */
+
+#pragma once
+
+#include <dbcompiler/types.hpp>
+
+#include <cstddef>
+#include <cstdint>
+#include <string>
+#include <vector>
+
+// Generated thrift type (parquet_types.h); forward-declared so this header stays thrift-free.
+namespace parquet_format {
+class FileMetaData;
+}
+
+namespace dbcompiler::io {
+
+/**
+ * @brief Reader-side metadata for NVCOMP-encoded Parquet files written by parquet_writer.
+ *
+ * These files are structurally valid Parquet containers (PAR1 magic, thrift compact-protocol
+ * FileMetaData footer, DATA_PAGE_V2 pages) whose page bodies use the non-standard
+ * `Encoding::NVCOMP`: every page body is one or more self-describing `CompressedBlock`s (nvCOMP
+ * cascaded for fixed-width values and string offsets, Snappy for string characters), stored
+ * without using page-level compression. Files are identified by the footer key-value entry
+ * `nvcomp.framing.version = 2`.
+ */
+
+/**
+ * @brief Reads and deserializes the thrift FileMetaData footer of one parquet file.
+ *
+ * Generic parquet container handling only — file sizing, trailing PAR1 magic, footer length
+ * validation, and compact-protocol deserialization — with no NVCOMP-specific validation. The
+ * vendored thrift definition is a superset of the standard one, so standard parquet footers
+ * deserialize with it too (parquet_writer reads its input footer this way).
+ *
+ * @param[in] path Parquet file to read.
+ *
+ * @return The deserialized footer.
+ *
+ * @throw SystemError if the file cannot be opened.
+ * @throw LogicError if the file is not a structurally valid parquet container.
+ */
+[[nodiscard]] parquet_format::FileMetaData read_parquet_footer(std::string const& path);
+
+/// Location and size of one column chunk's page stream within its file.
+struct FileColumnChunkMetadata {
+  std::int64_t data_page_offset;       ///< Absolute file offset of the first page header.
+  std::int64_t total_compressed_size;  ///< Page headers plus stored page bodies, in bytes (equal to
+                                       ///< the column chunk's size in the file).
+  std::int64_t num_values;             ///< Values in the chunk; equals the row group's row count.
+};
+
+/// One row group: its row count and the column chunks of the projected columns, in schema order.
+struct FileRowGroupMetadata {
+  std::size_t file_idx;   ///< Index into `FileTableMetadata::paths`.
+  std::int64_t num_rows;  ///< Rows in this row group.
+  std::vector<FileColumnChunkMetadata> column_chunks;
+};
+
+/// Footer metadata of a file-backed table: file paths and their row groups in file order.
+struct FileTableMetadata {
+  std::vector<std::string> paths;
+  std::vector<FileRowGroupMetadata> row_groups;  ///< All files' row groups, in file order.
+  std::int64_t num_rows = 0;                     ///< Total rows across all row groups.
+};
+
+/**
+ * @brief Reads and validates the footers of NVCOMP-encoded Parquet files for a projected schema.
+ *
+ * Every file must carry the `nvcomp.framing.version = 2` key-value marker and contain each
+ * projected column as a flat REQUIRED leaf whose physical and logical Parquet types match the
+ * declared dbcompiler `DataType`: INT32 <- physical INT32, INT64 <- physical INT64, DATE <-
+ * physical INT32 with a DATE annotation, DECIMAL64 <- physical INT64 with a DECIMAL annotation of
+ * equal scale and precision <= 18, FLOAT32 <- FLOAT, FLOAT64 <- DOUBLE, and STRING <- BYTE_ARRAY
+ * with a UTF8/STRING annotation. Every column chunk must be NVCOMP-encoded and stored without a
+ * page-level codec (UNCOMPRESSED).
+ *
+ * @param[in] paths        Parquet files, in row-group order.
+ * @param[in] column_names Parquet column names to project, positionally aligned with
+ *                         `column_types`.
+ * @param[in] column_types Declared dbcompiler types the file columns must match.
+ *
+ * @return Footer metadata with per-row-group column chunks in projection order.
+ *
+ * @throw LogicError if a file cannot be read, is not an NVCOMP-framing parquet file, a projected
+ *        column is missing, or a column's parquet type does not match the declared `DataType`.
+ * @throw NotImplementedError for nested or OPTIONAL columns, BOOL columns, unsupported physical
+ *        types, and page codecs other than UNCOMPRESSED.
+ */
+[[nodiscard]] FileTableMetadata read_file_table_metadata(
+  std::vector<std::string> paths,
+  std::vector<std::string> const& column_names,
+  std::vector<DataType> const& column_types);
+
+/// One DATA_PAGE_V2 page located while walking a column chunk's page stream.
+struct PageInfo {
+  std::size_t body_offset;  ///< Byte offset of the page body within the column chunk. The absolute
+                            ///< offset would be `column_chunk.data_page_offset + page.body_offset`.
+  std::int32_t page_size;   ///< Page body bytes.
+  std::int32_t num_values;  ///< Rows in this page.
+};
+
+/**
+ * @brief Walks the serialized page stream of one column chunk and returns its data pages.
+ *
+ * `column_chunk` must span exactly the column chunk's `total_compressed_size` bytes starting at
+ * its `data_page_offset`. Each page must be a DATA_PAGE_V2 with `Encoding::NVCOMP`, no nulls, no
+ * definition/repetition levels, and no page-level compression.
+ *
+ * @param[in] column_chunk      Host pointer to the column chunk's page stream.
+ * @param[in] column_chunk_size Byte size of the page stream.
+ * @param[in] expected_values   Expected total `num_values` across the pages.
+ *
+ * @return The pages in stream order.
+ *
+ * @throw LogicError if the stream is malformed or the value count does not add up.
+ * @throw NotImplementedError for page types or encodings this reader does not support.
+ */
+[[nodiscard]] std::vector<PageInfo> parse_page_headers(std::uint8_t const* column_chunk,
+                                                       std::size_t column_chunk_size,
+                                                       std::int64_t expected_values);
+
+/// Compressor that produced a `CompressedBlock` (framing header `algorithm` field).
+enum class BlockAlgorithm : std::uint8_t { cascaded = 0, snappy = 1 };
+
+/**
+ * @brief Parsed framing header of one `CompressedBlock` inside a page body.
+ *
+ * The framing layout is little-endian: u8 algorithm, u8 element_width, u16 reserved, u32
+ * num_chunks, u64 uncompressed_bytes, u64 chunk_bytes, then u64 compressed_sizes[num_chunks]
+ * followed by the tightly packed compressed chunks. Every chunk decompresses to `chunk_bytes`
+ * bytes except the last, which holds the remainder of `uncompressed_bytes`.
+ */
+struct CompressedBlockHeader {
+  BlockAlgorithm algorithm;
+  std::uint8_t element_width;
+  std::uint32_t num_chunks;
+  std::uint64_t uncompressed_bytes;
+  std::uint64_t chunk_bytes;
+  std::vector<std::uint64_t> compressed_sizes;
+  std::size_t header_bytes;   ///< Framing size: 24 + 8 * num_chunks.
+  std::size_t payload_bytes;  ///< Sum of `compressed_sizes`.
+
+  /// Uncompressed size of chunk `chunk_idx`.
+  [[nodiscard]] std::uint64_t uncompressed_chunk_bytes(std::uint32_t chunk_idx) const
+  {
+    return chunk_idx + 1 < num_chunks ? chunk_bytes
+                                      : uncompressed_bytes - chunk_bytes * (num_chunks - 1);
+  }
+};
+
+/// Framing bytes needed to parse a block header whose chunk count is already known.
+[[nodiscard]] constexpr std::size_t compressed_block_header_bytes(std::uint64_t num_chunks)
+{ return 24 + 8 * num_chunks; }
+
+/// Fixed framing prefix that holds everything up to (and including) the chunk count.
+constexpr std::size_t compressed_block_prefix_bytes = compressed_block_header_bytes(0);
+
+/**
+ * @brief Parses one `CompressedBlock` framing header from host bytes.
+ *
+ * @param[in] bytes Host pointer to the start of the block.
+ * @param[in] size  Bytes available from `bytes`; must cover the framing header and payload.
+ *
+ * @return The parsed header.
+ *
+ * @throw LogicError if the header is truncated, the algorithm is unknown, or the payload exceeds
+ *        `size`.
+ */
+[[nodiscard]] CompressedBlockHeader parse_compressed_block_header(std::uint8_t const* bytes,
+                                                                  std::size_t size);
+
+}  // namespace dbcompiler::io

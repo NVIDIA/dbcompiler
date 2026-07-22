@@ -64,6 +64,7 @@ order by
 #include <cstddef>
 #include <cstdint>
 #include <iostream>
+#include <memory>
 #include <string>
 #include <utility>
 #include <vector>
@@ -328,23 +329,23 @@ int main(int argc, char** argv)
 
   // o_orderkey and l_orderkey must share a width so their hashes agree; use INT64 (scale-safe).
   dbcompiler::Catalog catalog;
-  dbcompiler::queries::register_and_load_tpch(
+  dbcompiler::queries::register_tpch_table(
     &catalog,
     "orders",
     {"o_orderkey", "o_orderdate", "o_orderpriority"},
     {dbcompiler::queries::tpch_table_path(cmd_arguments->dataset_path, "orders.parquet")},
-    {dbcompiler::Compression::NONE, dbcompiler::Compression::NONE, dbcompiler::Compression::NONE},
+    cmd_arguments->input_location,
     /*soft_row_limit=*/chunk_size,
     /*identifier_type=*/DataType::INT64,
     stream,
     mr,
     storage_mr);
-  dbcompiler::queries::register_and_load_tpch(
+  dbcompiler::queries::register_tpch_table(
     &catalog,
     "lineitem",
     {"l_orderkey", "l_commitdate", "l_receiptdate"},
     {dbcompiler::queries::tpch_table_path(cmd_arguments->dataset_path, "lineitem.parquet")},
-    {dbcompiler::Compression::NONE, dbcompiler::Compression::NONE, dbcompiler::Compression::NONE},
+    cmd_arguments->input_location,
     /*soft_row_limit=*/chunk_size,
     /*identifier_type=*/DataType::INT64,
     stream,
@@ -355,6 +356,11 @@ int main(int argc, char** argv)
   std::vector<DataType> const key_column_types    = {DataType{DataType::STRING}};
   std::vector<DataType> const agg_column_types    = {DataType{DataType::INT64}};
   constexpr dbcompiler::SizeType count_state_size = sizeof(int64_t);
+
+  // In-memory scan chunk size: the query default, or the --scan-chunk-rows override.
+  dbcompiler::SizeType const scan_rows = cmd_arguments->scan_chunk_rows > 0
+                                           ? cmd_arguments->scan_chunk_rows
+                                           : static_cast<dbcompiler::SizeType>(chunk_size);
 
   dbcompiler::initialize_jit_compiler();
   auto const jit_start = std::chrono::steady_clock::now();
@@ -390,7 +396,8 @@ int main(int argc, char** argv)
     // Pipeline 1: scan + date-filter orders, then build the semi-join hash table and Bloom filter
     // over the qualifying orders (build_output_column 2 = o_orderpriority, emitted by the emit
     // source).
-    dbcompiler::TableScanOperator orders_scan(&catalog, "orders", {0u, 1u, 2u}, chunk_size);
+    std::unique_ptr<dbcompiler::Operator> orders_scan = dbcompiler::queries::make_tpch_scan(
+      &catalog, "orders", {0u, 1u, 2u}, memory_resources.staging, scan_rows);
     dbcompiler::FilterOperator orders_filter(&orders_filter_code);
     // Resolve the date filter's position list on the join key (o_orderkey, col 0) once, so the
     // build hasher and the semi-join probe predicate read it densely instead of indirecting per
@@ -405,8 +412,8 @@ int main(int argc, char** argv)
       /*enable_bloom_filter=*/true);
     {
       dbcompiler::Operator* build_pipeline[] = {
-        &orders_scan, &orders_filter, &orders_key_materialize, &build};
-      dbcompiler::execute_single_thread(build_pipeline, stream, mr);
+        orders_scan.get(), &orders_filter, &orders_key_materialize, &build};
+      dbcompiler::queries::execute_pipeline(build_pipeline, cmd_arguments->num_threads, stream, mr);
     }
 
     // Pipeline 2: scan lineitem and probe; the probe marks the matched build rows in a shared
@@ -414,9 +421,10 @@ int main(int argc, char** argv)
     // filter is needed.
     dbcompiler::SemiJoinBuildLeftProbeOperator semi_probe(&semi_join_code, &build);
     {
-      dbcompiler::TableScanOperator lineitem_scan(&catalog, "lineitem", {0u, 1u, 2u}, chunk_size);
-      dbcompiler::Operator* probe_pipeline[] = {&lineitem_scan, &semi_probe};
-      dbcompiler::execute_single_thread(probe_pipeline, stream, mr);
+      std::unique_ptr<dbcompiler::Operator> lineitem_scan = dbcompiler::queries::make_tpch_scan(
+        &catalog, "lineitem", {0u, 1u, 2u}, memory_resources.staging, scan_rows);
+      dbcompiler::Operator* probe_pipeline[] = {lineitem_scan.get(), &semi_probe};
+      dbcompiler::queries::execute_pipeline(probe_pipeline, cmd_arguments->num_threads, stream, mr);
     }
 
     // Pipeline 3: emit the matched orders rows (projected to o_orderpriority) and group + count.

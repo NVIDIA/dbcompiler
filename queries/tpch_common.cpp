@@ -13,8 +13,11 @@
 #include "tpch_common.hpp"
 
 #include <dbcompiler/error.hpp>
+#include <dbcompiler/operator/parquet_scan.hpp>
+#include <dbcompiler/operator/table_scan.hpp>
 #include <dbcompiler/utilities/parquet_loader.hpp>
 
+#include <memory>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -133,6 +136,28 @@ std::unordered_map<std::string, DataType> schema_for_table(std::string const& ta
   throw LogicError{"register_and_load_tpch: unsupported TPC-H table '" + table_name + "'"};
 }
 
+// Builds the projected catalog schema for a TPC-H table from the canonical type mapping.
+std::vector<CatalogColumnSchema> build_catalog_schema(
+  std::string const& table_name,
+  std::vector<std::string> const& column_names,
+  std::vector<Compression> const& compression_formats,
+  DataType::TypeId identifier_type)
+{
+  std::unordered_map<std::string, DataType> const table_schema =
+    schema_for_table(table_name, identifier_type);
+
+  std::vector<CatalogColumnSchema> catalog_schema;
+  catalog_schema.reserve(column_names.size());
+  for (std::size_t col_idx = 0; col_idx < column_names.size(); ++col_idx) {
+    auto const& col_name = column_names[col_idx];
+    auto const it        = table_schema.find(col_name);
+    DBCOMPILER_EXPECTS(it != table_schema.end(),
+                       "register_and_load_tpch: column name is not part of the TPC-H table");
+    catalog_schema.push_back({col_name, it->second, compression_formats[col_idx]});
+  }
+  return catalog_schema;
+}
+
 }  // namespace
 
 void register_and_load_tpch(Catalog* catalog,
@@ -152,20 +177,9 @@ void register_and_load_tpch(Catalog* catalog,
   DBCOMPILER_EXPECTS(compression_formats.size() == column_names.size(),
                      "register_and_load_tpch: compression_formats must have one entry per column");
 
-  std::unordered_map<std::string, DataType> const table_schema =
-    schema_for_table(table_name, identifier_type);
-
-  std::vector<CatalogColumnSchema> catalog_schema;
-  catalog_schema.reserve(column_names.size());
-  for (std::size_t col_idx = 0; col_idx < column_names.size(); ++col_idx) {
-    auto const& col_name = column_names[col_idx];
-    auto const it        = table_schema.find(col_name);
-    DBCOMPILER_EXPECTS(it != table_schema.end(),
-                       "register_and_load_tpch: column name is not part of the TPC-H table");
-    catalog_schema.push_back({col_name, it->second, compression_formats[col_idx]});
-  }
-
-  catalog->register_table(table_name, std::move(catalog_schema));
+  catalog->register_table(
+    table_name,
+    build_catalog_schema(table_name, column_names, compression_formats, identifier_type));
   load_parquet_to_catalog(*catalog,
                           table_name,
                           parquet_paths,
@@ -174,6 +188,67 @@ void register_and_load_tpch(Catalog* catalog,
                           stream,
                           scratch_mr,
                           storage_mr);
+}
+
+void register_tpch_table(Catalog* catalog,
+                         std::string const& table_name,
+                         std::vector<std::string> const& column_names,
+                         std::vector<std::string> const& parquet_paths,
+                         InputLocation input_location,
+                         std::size_t soft_row_limit,
+                         DataType::TypeId identifier_type,
+                         rmm::cuda_stream_view stream,
+                         rmm::device_async_resource_ref scratch_mr,
+                         rmm::device_async_resource_ref storage_mr)
+{
+  std::vector<Compression> const compression_formats(column_names.size(), Compression::NONE);
+  if (input_location == InputLocation::file) {
+    DBCOMPILER_EXPECTS(catalog != nullptr, "register_tpch_table: catalog must not be null");
+    DBCOMPILER_EXPECTS(!column_names.empty(),
+                       "register_tpch_table: column_names must not be empty");
+    catalog->register_file_table(
+      table_name,
+      build_catalog_schema(table_name, column_names, compression_formats, identifier_type),
+      parquet_paths);
+  } else {
+    register_and_load_tpch(catalog,
+                           table_name,
+                           column_names,
+                           parquet_paths,
+                           compression_formats,
+                           soft_row_limit,
+                           identifier_type,
+                           stream,
+                           scratch_mr,
+                           storage_mr);
+  }
+}
+
+std::unique_ptr<Operator> make_tpch_scan(
+  Catalog const* catalog,
+  std::string const& table_name,
+  std::vector<SizeType> projection,
+  std::optional<rmm::host_device_async_resource_ref> const& staging,
+  SizeType soft_row_limit)
+{
+  DBCOMPILER_EXPECTS(catalog != nullptr, "make_tpch_scan: catalog must not be null");
+  if (catalog->is_file_backed(table_name)) {
+#ifdef DBCOMPILER_ENABLE_PARQUET
+    DBCOMPILER_EXPECTS(
+      staging.has_value(),
+      "make_tpch_scan: file-backed tables need the pinned staging resource from MemoryResources");
+    return std::make_unique<ParquetScanOperator>(
+      catalog, table_name, std::move(projection), *staging);
+#else
+    // Guarded so this translation unit never references the uncompiled ParquetScanOperator.
+    throw NotImplementedError{
+      "make_tpch_scan: this build does not include the NVCOMP-parquet streaming scan; "
+      "reconfigure with -DDBCOMPILER_ENABLE_PARQUET=ON"};
+#endif
+  } else {
+    return std::make_unique<TableScanOperator>(
+      catalog, table_name, std::move(projection), soft_row_limit);
+  }
 }
 
 }  // namespace dbcompiler::queries

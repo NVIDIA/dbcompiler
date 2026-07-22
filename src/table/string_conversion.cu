@@ -16,9 +16,10 @@
 #include <dbcompiler/utilities/helper.hpp>
 
 #include <rmm/device_buffer.hpp>
-#include <rmm/device_scalar.hpp>
+#include <rmm/device_uvector.hpp>
 
 #include <cub/block/block_reduce.cuh>
+#include <cub/block/block_scan.cuh>
 #include <thrust/execution_policy.h>
 #include <thrust/scan.h>
 
@@ -29,10 +30,15 @@ namespace {
 constexpr int block_size    = 128;
 constexpr int max_grid_size = 10000;
 
+// offsets_plan_kernel and offsets_scatter_kernel are launched with the same grid and iterate
+// rows with the same block-strided tile mapping, so the per-block varlen totals recorded by the
+// plan kernel are exactly the bytes the scatter kernel consumes per block. Any change to the
+// row-to-block mapping must be made to both kernels together.
+
 template <typename OffsetType>
 __global__ void offsets_plan_kernel(OffsetType const* offsets,
                                     SizeType num_rows,
-                                    unsigned long long* total_varlen_size)
+                                    unsigned long long* block_varlen_sizes)
 {
   using BlockReduce = cub::BlockReduce<unsigned long long, block_size>;
   __shared__ typename BlockReduce::TempStorage reduce_storage;
@@ -54,44 +60,88 @@ __global__ void offsets_plan_kernel(OffsetType const* offsets,
     __syncthreads();
   }
 
-  if (threadIdx.x == 0) { atomicAdd(total_varlen_size, block_total); }
+  if (threadIdx.x == 0) { block_varlen_sizes[blockIdx.x] = block_total; }
+}
+
+// Copies one string into the varlen buffer with 4-byte word stores: the destination is 4-byte
+// aligned by construction (align_varlen_size), so the payload is written as full words assembled
+// from the unaligned source. The final partial word zero-fills the 0-3 padding bytes so wide
+// aligned loads over the padded tail see deterministic bytes (see docs/strings.md "Varlen buffer
+// alignment").
+__device__ inline void copy_string_to_varlen(char const* src,
+                                             char* dst,
+                                             unsigned int length,
+                                             unsigned long long aligned_len)
+{
+  auto* dst_words                   = reinterpret_cast<unsigned int*>(dst);
+  unsigned int const num_full_words = length / 4;
+  for (unsigned int word_idx = 0; word_idx < num_full_words; ++word_idx) {
+    // FIXME: memcpy would copy one byte at a time. Could we use a wider load?
+    unsigned int word;
+    memcpy(&word, src + word_idx * 4ull, sizeof(unsigned int));
+    dst_words[word_idx] = word;
+  }
+  if (num_full_words * 4ull < aligned_len) {
+    unsigned int word = 0;
+    for (unsigned int byte_idx = num_full_words * 4; byte_idx < length; ++byte_idx) {
+      word |= static_cast<unsigned int>(static_cast<unsigned char>(src[byte_idx]))
+              << (8 * (byte_idx % 4));
+    }
+    dst_words[num_full_words] = word;
+  }
 }
 
 template <typename OffsetType>
 __global__ void offsets_scatter_kernel(OffsetType const* offsets,
                                        char const* chars,
                                        SizeType num_rows,
+                                       unsigned long long const* block_varlen_offsets,
                                        unsigned long long* output_views,
-                                       char* output_varlen,
-                                       unsigned long long* varlen_write_pos)
+                                       char* output_varlen)
 {
-  for (SizeType row_idx = blockIdx.x * blockDim.x + threadIdx.x; row_idx < num_rows;
-       row_idx += gridDim.x * blockDim.x) {
-    auto const char_start = static_cast<unsigned long long>(offsets[row_idx]);
-    auto const length     = static_cast<unsigned short>(offsets[row_idx + 1] - offsets[row_idx]);
+  using BlockScan = cub::BlockScan<unsigned long long, block_size>;
+  __shared__ typename BlockScan::TempStorage scan_storage;
 
-    if (length == 0) {
-      output_views[row_idx] = 0;
-    } else if (length <= short_string_inline_max_len) {
-      unsigned long long word = 0;
-      memcpy(reinterpret_cast<char*>(&word), &length, sizeof(unsigned short));
-      memcpy(reinterpret_cast<char*>(&word) + 2, chars + char_start, length);
-      output_views[row_idx] = word;
-    } else {
-      auto const aligned_len = align_varlen_size(length);
-      // FIXME: atomicAdd on each thread would bring many atomic contentions.
-      unsigned long long new_offset = atomicAdd(varlen_write_pos, aligned_len);
-      // FIXME: Copy one char at a time is inefficient for long strings.
-      memcpy(output_varlen + new_offset, chars + char_start, length);
-      // Zero the 0-3 padding bytes so wide aligned loads over the padded tail see deterministic
-      // bytes (see docs/strings.md "Varlen buffer alignment"). Use unsigned long long for the
-      // loop bound: aligned_len can be 65536 for length >= 65533, which wraps to 0 if narrowed
-      // to unsigned short.
-      for (unsigned long long pad_idx = length; pad_idx < aligned_len; ++pad_idx) {
-        output_varlen[new_offset + pad_idx] = 0;
-      }
-      output_views[row_idx] = make_string_view(length, new_offset);
+  // Every thread keeps its own copy of the block's varlen cursor; ExclusiveSum returns the same
+  // tile aggregate to all threads, so the copies advance in lockstep without a broadcast.
+  unsigned long long block_write_offset = block_varlen_offsets[blockIdx.x];
+
+  for (SizeType base_row_idx = blockIdx.x * blockDim.x; base_row_idx < num_rows;
+       base_row_idx += gridDim.x * blockDim.x) {
+    SizeType const row_idx = base_row_idx + threadIdx.x;
+
+    unsigned long long char_start = 0;
+    unsigned int length           = 0;
+    if (row_idx < num_rows) {
+      char_start = static_cast<unsigned long long>(offsets[row_idx]);
+      length     = static_cast<unsigned int>(offsets[row_idx + 1] - offsets[row_idx]);
     }
+    unsigned long long const aligned_len =
+      length > short_string_inline_max_len ? align_varlen_size(length) : 0;
+
+    unsigned long long row_varlen_offset = 0;
+    unsigned long long tile_total        = 0;
+    BlockScan(scan_storage).ExclusiveSum(aligned_len, row_varlen_offset, tile_total);
+
+    if (row_idx < num_rows) {
+      if (length == 0) {
+        output_views[row_idx] = 0;
+      } else if (length <= short_string_inline_max_len) {
+        auto const short_len    = static_cast<unsigned short>(length);
+        unsigned long long word = 0;
+        memcpy(reinterpret_cast<char*>(&word), &short_len, sizeof(unsigned short));
+        memcpy(reinterpret_cast<char*>(&word) + 2, chars + char_start, length);
+        output_views[row_idx] = word;
+      } else {
+        unsigned long long const write_offset = block_write_offset + row_varlen_offset;
+        copy_string_to_varlen(
+          chars + char_start, output_varlen + write_offset, length, aligned_len);
+        output_views[row_idx] = make_string_view(static_cast<unsigned short>(length), write_offset);
+      }
+    }
+
+    block_write_offset += tile_total;
+    __syncthreads();
   }
 }
 
@@ -135,14 +185,17 @@ __global__ void views_to_chars_scatter_kernel(unsigned long long const* views,
 }  // namespace
 
 // offsets + chars -> dbcompiler StringViews.
-// High-level algorithm (two GPU passes):
-// 1) offsets_plan_kernel scans offsets, computes each string length, and sums aligned bytes
-//    needed only for long strings (> 6 chars) to size the output varlen buffer.
-// 2) offsets_scatter_kernel materializes output views and payload:
+// High-level algorithm (two GPU passes plus a small scan):
+// 1) offsets_plan_kernel computes each string length and reduces the aligned bytes needed for
+//    long strings (> 6 chars) into one varlen total per thread block.
+// 2) An exclusive scan over the per-block totals yields each block's base offset into the varlen
+//    buffer; the trailing element receives the grand total used to size the allocation.
+// 3) offsets_scatter_kernel relaunches with the same grid, so each block owns the varlen range
+//    its plan-pass total reserved. Within each tile a BlockScan assigns rows their exact write
+//    positions:
 //    - empty strings become zero views,
 //    - short strings are packed inline into the 64-bit view word,
-//    - long strings reserve aligned space via atomicAdd, copy bytes into varlen, and store
-//      (length, offset) in the view word.
+//    - long strings copy bytes into varlen and store (length, offset) in the view word.
 
 template <typename OffsetType>
 ColumnContents convert_offsets_to_string_column(OffsetType const* d_offsets,
@@ -161,26 +214,34 @@ ColumnContents convert_offsets_to_string_column(OffsetType const* d_offsets,
     static_cast<int>(std::min(divide_round_up(num_rows, static_cast<SizeType>(block_size)),
                               static_cast<SizeType>(max_grid_size)));
 
-  rmm::device_scalar<unsigned long long> total_varlen_size(0, stream, mr);
+  // Per-block varlen totals from the plan pass, scanned in place into per-block base offsets.
+  // The extra trailing element is zeroed so the exclusive scan writes the grand total there.
+  rmm::device_uvector<unsigned long long> block_varlen_offsets(
+    static_cast<std::size_t>(grid_size) + 1, stream, mr);
 
   offsets_plan_kernel<<<grid_size, block_size, 0, stream.value()>>>(
-    d_offsets, num_rows, total_varlen_size.data());
+    d_offsets, num_rows, block_varlen_offsets.data());
 
-  auto const varlen_bytes = static_cast<std::size_t>(total_varlen_size.value(stream));
+  DBCOMPILER_CUDA_TRY(cudaMemsetAsync(
+    block_varlen_offsets.data() + grid_size, 0, sizeof(unsigned long long), stream.value()));
+  thrust::exclusive_scan(thrust::cuda::par_nosync.on(stream.value()),
+                         block_varlen_offsets.begin(),
+                         block_varlen_offsets.end(),
+                         block_varlen_offsets.begin());
+
+  auto const varlen_bytes =
+    static_cast<std::size_t>(block_varlen_offsets.element(grid_size, stream));
 
   std::unique_ptr<rmm::device_buffer> varlen;
   if (varlen_bytes > 0) { varlen = std::make_unique<rmm::device_buffer>(varlen_bytes, stream, mr); }
-
-  // Reuse the scalar for the second pass.
-  total_varlen_size.set_value_to_zero_async(stream);
 
   offsets_scatter_kernel<<<grid_size, block_size, 0, stream.value()>>>(
     d_offsets,
     d_chars,
     num_rows,
+    block_varlen_offsets.data(),
     static_cast<unsigned long long*>(data->data()),
-    varlen ? static_cast<char*>(varlen->data()) : nullptr,
-    total_varlen_size.data());
+    varlen ? static_cast<char*>(varlen->data()) : nullptr);
 
   Buffer varlen_buffer = varlen ? Buffer{std::move(varlen)} : Buffer{};
   return {DataType{DataType::STRING},

@@ -28,6 +28,14 @@ devc shell
 
 Note: if you wish to run Claude Code with unrestricted autorun in the devcontainer, please understand the consequences [here](https://agent-security-readiness.nvidia.com/devcontainer.html).
 
+## Dataset Generation
+
+With the environment enabled, run the following command in the directory where the dataset should be stored. This generates a scale-factor 100 (SF100) TPC-H dataset in Parquet format with approximately 1 GB row groups. The dataset requires approximately 33 GB of disk space.
+
+```bash
+tpchgen-cli parquet -s 100 --output-dir sf100_chunk1g --row-group-bytes=1000000000
+```
+
 ## Building
 
 ```bash
@@ -43,6 +51,29 @@ ctest --test-dir build
 # Run specific test with verbose output
 ctest --test-dir build -V -R FilterTest
 ```
+
+## Building with NVCOMP-Parquet Support
+
+NVCOMP-Parquet support requires the development build of nvCOMP used by the NVCOMP-Parquet codecs. Set `DBCOMPILER_NVCOMP_ROOT` to the nvCOMP build directory containing `include/` and `lib/libnvcomp.so`, then configure and build from the project root:
+
+```bash
+cmake -S . -B build \
+  -DDBCOMPILER_ENABLE_PARQUET=ON \
+  -DDBCOMPILER_NVCOMP_ROOT=/path/to/nvcomp_build
+cmake --build build -j
+```
+
+This also builds `build/parquet_writer`, which converts standard Parquet files to the NVCOMP-Parquet format consumed by the Parquet scan.
+
+## Converting a Dataset to NVCOMP-Parquet
+
+Run the conversion script from the project root after building with NVCOMP-Parquet support. It converts every Parquet file in the input dataset while preserving the original file names in a separate output directory.
+
+```bash
+./scripts/convert_to_nvcomp_parquet.sh /path/to/sf100_chunk1g /path/to/sf100_chunk1g_nvcomp
+```
+
+Run `./build/parquet_writer` without arguments to see its full usage, including the optional data-page-size argument.
 
 ## Documentation
 

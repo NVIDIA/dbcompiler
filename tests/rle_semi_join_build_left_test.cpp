@@ -1,0 +1,208 @@
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights
+ * reserved. SPDX-License-Identifier: LicenseRef-NvidiaProprietary
+ *
+ * NVIDIA CORPORATION, its affiliates and licensors retain all intellectual
+ * property and proprietary rights in and to this material, related
+ * documentation and any modifications thereto. Any use, reproduction,
+ * disclosure or distribution of this material and related documentation
+ * without an express license agreement from NVIDIA CORPORATION or
+ * its affiliates is strictly prohibited.
+ */
+
+#include "join_test_utils.hpp"
+
+#include <dbcompiler/compression/rle.hpp>
+#include <dbcompiler/operator/join_build.hpp>
+#include <dbcompiler/operator/rle_semi_join.hpp>
+#include <dbcompiler/table/column.hpp>
+#include <dbcompiler/table/table.hpp>
+#include <dbcompiler/types.hpp>
+
+#include <gtest/gtest.h>
+
+#include <algorithm>
+#include <cstdint>
+#include <memory>
+#include <optional>
+#include <vector>
+
+namespace {
+
+using dbcompiler::Buffer;
+using dbcompiler::Column;
+using dbcompiler::CompressionMetadata;
+using dbcompiler::DataType;
+using dbcompiler::JoinBuildCodeContainer;
+using dbcompiler::JoinBuildMultiChunkOperator;
+using dbcompiler::JoinBuildSide;
+using dbcompiler::NvrtcSource;
+using dbcompiler::OperatorState;
+using dbcompiler::RleSemiJoinBuildLeftEmitOperator;
+using dbcompiler::RleSemiJoinBuildLeftProbeCodeContainer;
+using dbcompiler::RleSemiJoinBuildLeftProbeOperator;
+using dbcompiler::SizeType;
+using dbcompiler::Table;
+
+constexpr char build_hasher_source[] = R"(
+#include <dbcompiler/nvrtc/row_hasher.cuh>
+#include <dbcompiler/nvrtc/table.cuh>
+
+using namespace dbcompiler;
+
+extern "C" __device__ unsigned int row_hash_left(void const* const* columns,
+                                                  unsigned int row_idx) {
+  auto const* keys = static_cast<unsigned long long const*>(column_data(columns, 0u));
+  return xxhash32(keys[row_idx], 0u);
+}
+)";
+
+constexpr char rle_probe_hash_source[] = R"(
+#include <dbcompiler/nvrtc/row_hasher.cuh>
+
+using namespace dbcompiler;
+
+extern "C" __device__ unsigned int rle_probe_hash(long long run_value) {
+  return xxhash32(static_cast<unsigned long long>(run_value), 0u);
+}
+)";
+
+constexpr char compressed_build_residual_source[] = R"(
+#include <dbcompiler/compression/for_bitpack_device.cuh>
+#include <dbcompiler/nvrtc/table.cuh>
+
+using namespace dbcompiler;
+
+extern "C" __device__ bool rle_probe_residual(ColumnLayout const* build_cols,
+                                               unsigned int build_row,
+                                               ColumnLayout const* probe_cols,
+                                               unsigned int probe_row) {
+  long long const build_value =
+    decode_for_bitpack_global_data<long long>(build_cols, 1u, build_row);
+  auto const* probe_thresholds = static_cast<long long const*>(column_data(probe_cols, 1u));
+  return build_value > probe_thresholds[probe_row];
+}
+)";
+
+class RleSemiJoinBuildLeftTest : public dbcompiler::test::TestWithRmm {
+ protected:
+  void SetUp() override { DBCOMPILER_CUDA_TRY(cudaFree(nullptr)); }
+};
+
+std::unique_ptr<Table> make_build_chunk(std::vector<int64_t> const& keys,
+                                        std::vector<int64_t> const& values,
+                                        std::vector<int32_t> const& ids,
+                                        rmm::cuda_stream_view stream,
+                                        rmm::device_async_resource_ref mr)
+{
+  EXPECT_EQ(keys.size(), values.size());
+  EXPECT_EQ(keys.size(), ids.size());
+  std::vector<std::unique_ptr<Column>> columns;
+  columns.push_back(dbcompiler::test::make_int64_column(keys, stream));
+  columns.push_back(dbcompiler::test::make_for_bitpack_column<int64_t>(
+    values, DataType{DataType::INT64}, stream, mr));
+  columns.push_back(dbcompiler::test::make_int32_column(ids, stream));
+  return std::make_unique<Table>(static_cast<SizeType>(keys.size()), std::move(columns));
+}
+
+std::unique_ptr<Table> make_rle_probe_chunk(std::vector<int64_t> const& keys,
+                                            std::vector<int64_t> const& thresholds,
+                                            rmm::cuda_stream_view stream,
+                                            rmm::device_async_resource_ref mr)
+{
+  EXPECT_EQ(keys.size(), thresholds.size());
+  std::unique_ptr<rmm::device_buffer> device_keys =
+    dbcompiler::test::copy_host_to_device(keys, stream);
+  Buffer encoded_keys =
+    dbcompiler::encode_rle<int64_t>(static_cast<int64_t const*>(device_keys->data()),
+                                    static_cast<SizeType>(keys.size()),
+                                    stream,
+                                    mr);
+  stream.synchronize();
+
+  std::vector<std::unique_ptr<Column>> columns;
+  columns.push_back(std::make_unique<Column>(
+    DataType{DataType::INT64}, static_cast<SizeType>(keys.size()), std::move(encoded_keys)));
+  columns.push_back(dbcompiler::test::make_int64_column(thresholds, stream));
+  return std::make_unique<Table>(static_cast<SizeType>(keys.size()), std::move(columns));
+}
+
+TEST_F(RleSemiJoinBuildLeftTest, ResidualUsesCompressionMetadataForMatchedBuildChunk)
+{
+  JoinBuildCodeContainer build_code(NvrtcSource{build_hasher_source, "row_hash_left.cu"},
+                                    JoinBuildSide::left);
+  build_code.compile();
+  JoinBuildMultiChunkOperator build(
+    &build_code, /*build_output_column_indices=*/{2u}, {DataType{DataType::INT32}});
+
+  std::unique_ptr<Table> ignored_output;
+  build.execute(make_build_chunk({1, 2}, {1'000, 2'000}, {10, 20}, stream(), mr()),
+                ignored_output,
+                stream(),
+                mr());
+  build.execute(make_build_chunk({3, 4}, {1'000'000, 5'000'000}, {30, 40}, stream(), mr()),
+                ignored_output,
+                stream(),
+                mr());
+  build.finalize(stream(), mr());
+
+  EXPECT_NE(build.chunk_column_layouts(), nullptr);
+  std::optional<CompressionMetadata> const& first_metadata =
+    build.build_chunk(0)->column(1)->data_compression_metadata();
+  std::optional<CompressionMetadata> const& second_metadata =
+    build.build_chunk(1)->column(1)->data_compression_metadata();
+  ASSERT_TRUE(first_metadata.has_value());
+  ASSERT_TRUE(second_metadata.has_value());
+  EXPECT_NE(first_metadata->packed.min_val, second_metadata->packed.min_val);
+  EXPECT_NE(first_metadata->packed.bit_width, second_metadata->packed.bit_width);
+
+  RleSemiJoinBuildLeftProbeCodeContainer probe_code(
+    NvrtcSource{rle_probe_hash_source, "rle_probe_hash.cu"},
+    NvrtcSource{compressed_build_residual_source, "rle_probe_residual.cu"});
+  probe_code.compile();
+  RleSemiJoinBuildLeftProbeOperator probe(&probe_code, &build);
+
+  constexpr SizeType rows_per_run = 32;
+  std::vector<int64_t> probe_keys(4 * rows_per_run);
+  std::vector<int64_t> probe_thresholds(4 * rows_per_run);
+  std::vector<int64_t> const default_thresholds = {1'001, 2'000, 1'000'000, 5'000'000};
+  for (SizeType run_idx = 0; run_idx < 4; ++run_idx) {
+    for (SizeType row_in_run = 0; row_in_run < rows_per_run; ++row_in_run) {
+      SizeType const row_idx    = run_idx * rows_per_run + row_in_run;
+      probe_keys[row_idx]       = static_cast<int64_t>(run_idx + 1);
+      probe_thresholds[row_idx] = default_thresholds[run_idx];
+    }
+  }
+  // Keys 1, 2, and 3 each have one row satisfying build_value > threshold. Key 4 has none.
+  probe_thresholds[rows_per_run - 1]     = 999;
+  probe_thresholds[rows_per_run]         = 1'999;
+  probe_thresholds[2 * rows_per_run]     = 999'999;
+  probe_thresholds[4 * rows_per_run - 1] = 5'000'001;
+
+  std::unique_ptr<Table> probe_output;
+  OperatorState const probe_state =
+    probe.execute(make_rle_probe_chunk(probe_keys, probe_thresholds, stream(), mr()),
+                  probe_output,
+                  stream(),
+                  mr());
+  EXPECT_EQ(probe_state, OperatorState::finished);
+  EXPECT_EQ(probe_output, nullptr);
+
+  RleSemiJoinBuildLeftEmitOperator emit(&build, &probe);
+  std::vector<int32_t> matched_ids;
+  while (true) {
+    std::unique_ptr<Table> output;
+    OperatorState const emit_state = emit.execute(nullptr, output, stream(), mr());
+    if (output != nullptr) {
+      std::vector<int32_t> const chunk_ids =
+        dbcompiler::test::join::gather_pos_list_column<int32_t>(output->column(0), stream());
+      matched_ids.insert(matched_ids.end(), chunk_ids.begin(), chunk_ids.end());
+    }
+    if (emit_state == OperatorState::finished) { break; }
+  }
+
+  std::sort(matched_ids.begin(), matched_ids.end());
+  EXPECT_EQ(matched_ids, (std::vector<int32_t>{10, 20, 30}));
+}
+
+}  // namespace

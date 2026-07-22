@@ -27,9 +27,9 @@ namespace dbcompiler {
 //                        (same function, same seed) so equal keys agree on the Bloom/slot protocol.
 //   * rle_probe_residual the non-key match condition for one (build row, probe row) pair.
 extern "C" __device__ unsigned int rle_probe_hash(long long run_value);
-extern "C" __device__ bool rle_probe_residual(void const* const* build_columns,
+extern "C" __device__ bool rle_probe_residual(ColumnLayout const* build_cols,
                                               unsigned int build_row,
-                                              void const* const* probe_columns,
+                                              ColumnLayout const* probe_cols,
                                               unsigned int probe_row);
 
 namespace {
@@ -53,7 +53,7 @@ constexpr int items_per_thread = rle_items_per_thread;
 extern "C" __global__ void rle_semi_join_probe_kernel(__grid_constant__ const ColumnLayout cols,
                                                       hash_map::Slot const* slots,
                                                       SizeType capacity,
-                                                      void const* const* const* build_chunk_columns,
+                                                      ColumnLayout const* build_chunk_layouts,
                                                       uint8_t* const* chunk_mask_ptrs,
                                                       uint32_t const* bloom_filter,
                                                       SizeType bloom_num_words)
@@ -107,13 +107,13 @@ extern "C" __global__ void rle_semi_join_probe_kernel(__grid_constant__ const Co
       hash_map::Slot const slot = slots[slot_idx];
       if (slot.row_idx == hash_map::empty_slot.row_idx) { break; }  // empty slot: end of chain
       if (slot.hash_value == hash16) {
-        void const* const* build_columns = build_chunk_columns[slot.chunk_idx];
+        ColumnLayout const* build_cols = &build_chunk_layouts[slot.chunk_idx];
         long long const build_key =
-          static_cast<long long const*>(column_data(build_columns, 0))[slot.row_idx];
+          static_cast<long long const*>(column_data(build_cols, 0))[slot.row_idx];
         if (build_key == probe_key) {
           // EXISTS: the build row is matched if any row of this run satisfies the residual.
           for (SizeType row = run_start[item]; row < run_end[item]; ++row) {
-            if (rle_probe_residual(build_columns, slot.row_idx, cols.buffer_ptr, row)) {
+            if (rle_probe_residual(build_cols, slot.row_idx, &cols, row)) {
               chunk_mask_ptrs[slot.chunk_idx][slot.row_idx] = 1;
               break;
             }

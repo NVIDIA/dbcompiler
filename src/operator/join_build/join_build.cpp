@@ -248,11 +248,16 @@ void JoinBuildMultiChunkOperator::build_hash_table(std::vector<std::unique_ptr<T
   uint16_t const num_chunks = static_cast<uint16_t>(built_chunks_.size());
   chunk_column_ptrs_.resize(num_chunks);
   std::vector<void const* const*> host_chunk_ptrs(num_chunks);
+  std::vector<ColumnLayout> host_chunk_layouts(num_chunks);
   for (uint16_t chunk_idx = 0; chunk_idx < num_chunks; ++chunk_idx) {
     chunk_column_ptrs_[chunk_idx] = built_chunks_[chunk_idx]->column_device_ptrs(stream, mr);
     host_chunk_ptrs[chunk_idx]    = chunk_column_ptrs_[chunk_idx]->data();
+    Table const* build_chunk      = built_chunks_[chunk_idx].get();
+    host_chunk_layouts[chunk_idx] =
+      build_chunk->column_layout(/*preload_columns=*/{}, /*tile_rows=*/0, stream).cols;
   }
-  chunk_columns_device_ = copy_to_device(host_chunk_ptrs, stream, mr);
+  chunk_columns_device_        = copy_to_device(host_chunk_ptrs, stream, mr);
+  chunk_column_layouts_device_ = copy_to_device(host_chunk_layouts, stream, mr);
 
   // Insert each chunk's rows, tagged with its chunk_idx, into the shared multimap.
   for (uint16_t chunk_idx = 0; chunk_idx < num_chunks; ++chunk_idx) {
@@ -275,6 +280,9 @@ Table const* JoinBuildMultiChunkOperator::build_chunk(SizeType chunk_idx) const
 
 void const* const* const* JoinBuildMultiChunkOperator::chunk_columns_array() const
 { return chunk_columns_device_ ? chunk_columns_device_->data() : nullptr; }
+
+ColumnLayout const* JoinBuildMultiChunkOperator::chunk_column_layouts() const
+{ return chunk_column_layouts_device_ ? chunk_column_layouts_device_->data() : nullptr; }
 
 // ---- JoinBuildConcatenateOperator ----
 

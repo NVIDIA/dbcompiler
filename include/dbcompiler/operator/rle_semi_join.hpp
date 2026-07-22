@@ -65,8 +65,8 @@ class RleSemiJoinBuildLeftProbeCodeContainer : public CodeContainer {
    * @brief Captures the probe fragments to compile and link with the run-oriented probe kernel.
    *
    * @param[in] hash     Source defining `rle_probe_hash(long long)`.
-   * @param[in] residual Source defining `rle_probe_residual(build_columns, build_row,
-   *                     probe_columns, probe_row)`.
+   * @param[in] residual Source defining `rle_probe_residual(build_cols, build_row, probe_cols,
+   *                     probe_row)`.
    */
   RleSemiJoinBuildLeftProbeCodeContainer(NvrtcSource hash, NvrtcSource residual);
 

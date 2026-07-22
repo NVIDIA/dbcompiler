@@ -127,19 +127,19 @@ OperatorState RleSemiJoinBuildLeftProbeOperator::execute(std::unique_ptr<Table> 
       SizeType const grid_size =
         divide_round_up(num_warps, static_cast<SizeType>(rle_probe_warps_per_block));
 
-      hash_map::Slot const* slots_ptr            = build_->slots();
-      SizeType capacity_arg                      = build_->capacity();
-      void const* const* const* build_chunks_ptr = build_->chunk_columns_array();
-      uint8_t* const* mask_ptrs                  = chunk_mask_ptrs_->data();
-      uint32_t const* bloom_ptr                  = build_->bloom_filter();
-      SizeType bloom_num_words_arg               = build_->bloom_num_words();
-      void* args[]                               = {&cols,
-                                                    &slots_ptr,
-                                                    &capacity_arg,
-                                                    &build_chunks_ptr,
-                                                    &mask_ptrs,
-                                                    &bloom_ptr,
-                                                    &bloom_num_words_arg};
+      hash_map::Slot const* slots_ptr   = build_->slots();
+      SizeType capacity_arg             = build_->capacity();
+      ColumnLayout const* build_layouts = build_->chunk_column_layouts();
+      uint8_t* const* mask_ptrs         = chunk_mask_ptrs_->data();
+      uint32_t const* bloom_ptr         = build_->bloom_filter();
+      SizeType bloom_num_words_arg      = build_->bloom_num_words();
+      void* args[]                      = {&cols,
+                                           &slots_ptr,
+                                           &capacity_arg,
+                                           &build_layouts,
+                                           &mask_ptrs,
+                                           &bloom_ptr,
+                                           &bloom_num_words_arg};
       DBCOMPILER_CU_TRY(cuLaunchKernel(code_->probe_kernel(),
                                        grid_size,
                                        1,

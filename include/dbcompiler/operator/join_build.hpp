@@ -230,9 +230,10 @@ class JoinBuildOperator : public Operator {
  * chunk_idx.
  *
  * Used by the semi-join variants. finalize() builds the hash table with slots recording each
- * chunk's index, and builds a device array of per-chunk column pointers so a probe can read a
- * matched build row from whichever chunk holds it. Build chunks are referenced in place (never
- * copied), so this operator must outlive consumption of any output composed over them.
+ * chunk's index, plus device arrays of per-chunk column pointers and `ColumnLayout` descriptors so
+ * a probe can read a matched build row from whichever chunk holds it. Build chunks are referenced
+ * in place (never copied), so this operator must outlive consumption of any output composed over
+ * them.
  */
 class JoinBuildMultiChunkOperator : public JoinBuildOperator {
  public:
@@ -260,6 +261,14 @@ class JoinBuildMultiChunkOperator : public JoinBuildOperator {
    */
   [[nodiscard]] void const* const* const* chunk_columns_array() const;
 
+  /**
+   * @brief Device array of never-preloaded layouts, indexed by a slot's `chunk_idx`.
+   *
+   * Each layout preserves the corresponding build chunk's compression metadata. Returns nullptr
+   * when there are no build chunks.
+   */
+  [[nodiscard]] ColumnLayout const* chunk_column_layouts() const;
+
  protected:
   void build_hash_table(std::vector<std::unique_ptr<Table>> buffered,
                         rmm::cuda_stream_view stream,
@@ -269,6 +278,7 @@ class JoinBuildMultiChunkOperator : public JoinBuildOperator {
   std::vector<std::unique_ptr<Table>> built_chunks_;
   std::vector<std::unique_ptr<rmm::device_uvector<void const*>>> chunk_column_ptrs_;
   std::unique_ptr<rmm::device_uvector<void const* const*>> chunk_columns_device_;
+  std::unique_ptr<rmm::device_uvector<ColumnLayout>> chunk_column_layouts_device_;
 };
 
 /**

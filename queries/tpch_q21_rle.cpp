@@ -38,13 +38,14 @@ order by numwait desc, s_name
 limit 100;
 
 This variant is identical to tpch_q21 except that lineitem's join key (l_orderkey) is stored RLE
-encoded. Every lineitem scan keeps l_orderkey as an RLE blob -- no scan-side whole-column decode.
-The EXISTS and NOT EXISTS self-join probes consume the key as runs via run-oriented
-`RleSemiJoinBuildLeftProbeOperator` / `RleAntiJoinBuildLeftProbeOperator` probes. The
-lineitem-supplier inner join carries l_orderkey as an RLE payload column with a matched-row
-position list; the following `MaterializeOperator` decodes just the matched rows (via
-`Column::materialize`), so no whole-column decode or separate decode operator is needed. The build,
-orders semi-join, groupby, and sort stages are unchanged.
+encoded and l_suppkey, l_commitdate, and l_receiptdate are FOR-bitpacked. Every lineitem scan keeps
+l_orderkey as an RLE blob -- no scan-side whole-column decode. The EXISTS and NOT EXISTS self-join
+probes consume the key as runs via run-oriented `RleSemiJoinBuildLeftProbeOperator` /
+`RleAntiJoinBuildLeftProbeOperator` probes. The lineitem-supplier inner join TMA-stages and decodes
+the three FOR-bitpacked columns, and carries l_orderkey as an RLE payload column with a matched-row
+position list. The following `MaterializeOperator` decodes just the matched l_orderkey and
+l_suppkey rows (via `Column::materialize`), so no whole-column decode or separate decode operator is
+needed. The build, orders semi-join, groupby, and sort stages are unchanged.
 */
 
 #include "helper.hpp"
@@ -101,10 +102,24 @@ std::string const hash_right_col0_src =
   make_int64_join_hasher_src_legacy("row_hash_right", 0u, /*resolve_pos_list=*/false);
 std::string const hash_left_col0_src =
   make_int64_join_hasher_src_legacy("row_hash_left", 0u, /*resolve_pos_list=*/true);
-// Dual-index probe hashers for the two distinct-key inner joins (supplier_nation,
-// lineitem_supplier). Both probe fresh scan output, so the key columns are dense.
-std::string const hash_left_col1_src =
-  make_int64_join_hasher_src("row_hash_left", 1u, /*resolve_pos_list=*/false);
+// The lineitem-supplier probe TMA-stages the FOR-bitpacked l_suppkey column and hashes the decoded
+// value from the shared tile.
+std::string const hash_left_col1_src = R"(
+#include <dbcompiler/compression/for_bitpack_device.cuh>
+#include <dbcompiler/nvrtc/row_hasher.cuh>
+
+using namespace dbcompiler;
+
+extern "C" __device__ unsigned int row_hash_left(ColumnLayout const* cols,
+                                                  void const* shared_base,
+                                                  unsigned int local_idx,
+                                                  unsigned int global_idx) {
+  long long const key =
+    decode_for_bitpack_staged_data<long long>(cols, shared_base, 1u, local_idx);
+  return xxhash32(static_cast<unsigned long long>(key), 0u);
+}
+)";
+// The supplier-nation probe reads a fresh dense supplier scan.
 std::string const hash_left_col2_src =
   make_int64_join_hasher_src("row_hash_left", 2u, /*resolve_pos_list=*/false);
 
@@ -158,10 +173,11 @@ extern "C" __device__ bool row_predicate(ColumnLayout const* left_cols, void con
 )";
 
 // lineitem (left) inner join supplier (right): l_suppkey (left col 1) == s_suppkey (right col 0),
-// with the l1 predicate l_receiptdate (left col 3) > l_commitdate (left col 2) fused in. l_orderkey
-// (col 0) stays RLE encoded through this join (decoded later by the materialize step); this
-// predicate does not read col 0.
+// with the l1 predicate l_receiptdate (left col 3) > l_commitdate (left col 2) fused in. The three
+// referenced lineitem columns are FOR-bitpacked and TMA-staged; l_orderkey (col 0) stays RLE
+// encoded through this join and is decoded later by the materialize step.
 std::string const lineitem_supplier_predicate_src = R"(
+#include <dbcompiler/compression/for_bitpack_device.cuh>
 #include <dbcompiler/nvrtc/table.cuh>
 
 using namespace dbcompiler;
@@ -171,13 +187,13 @@ extern "C" __device__ bool row_predicate(ColumnLayout const* left_cols, void con
                                          ColumnLayout const* right_cols,
                                          unsigned int right_row_idx) {
   long long const l_suppkey =
-    static_cast<long long const*>(column_data(left_cols, 1))[left_global_idx];
+    decode_for_bitpack_staged_data<long long>(left_cols, left_shared, 1u, left_local_idx);
   auto const* s_suppkey = static_cast<long long const*>(column_data(right_cols, 0));
   if (l_suppkey != s_suppkey[right_row_idx]) { return false; }
   int const l_commitdate =
-    static_cast<int const*>(column_data(left_cols, 2))[left_global_idx];
+    decode_for_bitpack_staged_data<int>(left_cols, left_shared, 2u, left_local_idx);
   int const l_receiptdate =
-    static_cast<int const*>(column_data(left_cols, 3))[left_global_idx];
+    decode_for_bitpack_staged_data<int>(left_cols, left_shared, 3u, left_local_idx);
   return l_receiptdate > l_commitdate;
 }
 )";
@@ -224,17 +240,19 @@ extern "C" __device__ unsigned int rle_probe_hash(long long run_value) {
 
 // EXISTS residual: candidate.l_suppkey (build col 1) != l2.l_suppkey (probe col 1).
 std::string const exists_rle_residual_src = R"(
+#include <dbcompiler/compression/for_bitpack_device.cuh>
 #include <dbcompiler/nvrtc/table.cuh>
 
 using namespace dbcompiler;
 
-extern "C" __device__ bool rle_probe_residual(void const* const* build_columns,
+extern "C" __device__ bool rle_probe_residual(ColumnLayout const* build_cols,
                                               unsigned int build_row,
-                                              void const* const* probe_columns,
+                                              ColumnLayout const* probe_cols,
                                               unsigned int probe_row) {
-  auto const* l1_suppkey = static_cast<long long const*>(column_data(build_columns, 1));
-  auto const* l2_suppkey = static_cast<long long const*>(column_data(probe_columns, 1));
-  return l1_suppkey[build_row] != l2_suppkey[probe_row];
+  auto const* l1_suppkey = static_cast<long long const*>(column_data(build_cols, 1));
+  long long const l2_suppkey =
+    decode_for_bitpack_global_data<long long>(probe_cols, 1u, probe_row);
+  return l1_suppkey[build_row] != l2_suppkey;
 }
 )";
 
@@ -242,20 +260,22 @@ extern "C" __device__ bool rle_probe_residual(void const* const* build_columns,
 // and l3.l_receiptdate (probe col 3) > l3.l_commitdate (probe col 2). The key hash is the shared
 // orderkey_rle_hash_src above.
 std::string const not_exists_rle_residual_src = R"(
+#include <dbcompiler/compression/for_bitpack_device.cuh>
 #include <dbcompiler/nvrtc/table.cuh>
 
 using namespace dbcompiler;
 
-extern "C" __device__ bool rle_probe_residual(void const* const* build_columns,
+extern "C" __device__ bool rle_probe_residual(ColumnLayout const* build_cols,
                                               unsigned int build_row,
-                                              void const* const* probe_columns,
+                                              ColumnLayout const* probe_cols,
                                               unsigned int probe_row) {
-  auto const* l1_suppkey = static_cast<long long const*>(column_data(build_columns, 1));
-  auto const* l3_suppkey = static_cast<long long const*>(column_data(probe_columns, 1));
-  if (l1_suppkey[build_row] == l3_suppkey[probe_row]) { return false; }
-  auto const* l3_commitdate  = static_cast<int const*>(column_data(probe_columns, 2));
-  auto const* l3_receiptdate = static_cast<int const*>(column_data(probe_columns, 3));
-  return l3_receiptdate[probe_row] > l3_commitdate[probe_row];
+  auto const* l1_suppkey = static_cast<long long const*>(column_data(build_cols, 1));
+  long long const l3_suppkey =
+    decode_for_bitpack_global_data<long long>(probe_cols, 1u, probe_row);
+  if (l1_suppkey[build_row] == l3_suppkey) { return false; }
+  int const l3_commitdate = decode_for_bitpack_global_data<int>(probe_cols, 2u, probe_row);
+  int const l3_receiptdate = decode_for_bitpack_global_data<int>(probe_cols, 3u, probe_row);
+  return l3_receiptdate > l3_commitdate;
 }
 )";
 
@@ -435,18 +455,15 @@ int main(int argc, char** argv)
     stream,
     mr,
     storage_mr);
-
-  // Register lineitem with l_orderkey marked RLE, then load: the parquet loader run-length-encodes
-  // the key column on the device as it ingests. l_suppkey stays dense INT64 and the two dates stay
-  // dense DATE. l_orderkey stays an RLE blob through every scan: the EXISTS and NOT EXISTS probes
-  // consume it as runs, and the lineitem-supplier inner join decodes only the matched rows during
-  // emit.
   dbcompiler::queries::register_and_load_tpch(
     &catalog,
     "lineitem",
     {"l_orderkey", "l_suppkey", "l_commitdate", "l_receiptdate"},
     {dbcompiler::queries::tpch_table_path(dataset, "lineitem.parquet")},
-    {Compression::RLE, Compression::NONE, Compression::NONE, Compression::NONE},
+    {Compression::RLE,
+     Compression::FOR_BITPACK,
+     Compression::FOR_BITPACK,
+     Compression::FOR_BITPACK},
     chunk_size,
     DataType::INT64,
     stream,
@@ -583,7 +600,8 @@ int main(int argc, char** argv)
       {
         TableScanOperator scan(&catalog, "lineitem", {0u, 1u, 2u, 3u}, chunk_size);
         DistinctKeyInnerJoinProbeOperator supplier_join(&lineitem_supplier_probe_code,
-                                                        build_supplier.get());
+                                                        build_supplier.get(),
+                                                        /*tma_preload_columns=*/{1u, 2u, 3u});
         MaterializeOperator l1_materialize(/*preload_columns=*/{}, /*resolve_columns=*/{0u, 1u});
         Operator* pipeline[] = {&scan, &supplier_join, &l1_materialize, &build_l1_anti};
         dbcompiler::execute_single_thread(pipeline, stream, mr);

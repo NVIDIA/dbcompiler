@@ -99,6 +99,10 @@ add_executable(semi_join_build_left_test semi_join_build_left_test.cpp)
 target_link_libraries(semi_join_build_left_test PRIVATE dbcompiler GTest::gtest_main)
 gtest_discover_tests(semi_join_build_left_test)
 
+add_executable(rle_semi_join_build_left_test rle_semi_join_build_left_test.cpp)
+target_link_libraries(rle_semi_join_build_left_test PRIVATE dbcompiler GTest::gtest_main)
+gtest_discover_tests(rle_semi_join_build_left_test)
+
 add_executable(anti_join_build_right_test anti_join_build_right_test.cpp)
 target_link_libraries(anti_join_build_right_test PRIVATE dbcompiler GTest::gtest_main)
 gtest_discover_tests(anti_join_build_right_test)

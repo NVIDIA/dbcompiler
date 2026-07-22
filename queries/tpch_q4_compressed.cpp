@@ -142,12 +142,12 @@ std::string const rle_probe_residual_src = R"(
 
 using namespace dbcompiler;
 
-extern "C" __device__ bool rle_probe_residual(void const* const* build_columns,
+extern "C" __device__ bool rle_probe_residual(ColumnLayout const* build_cols,
                                               unsigned int build_row,
-                                              void const* const* probe_columns,
+                                              ColumnLayout const* probe_cols,
                                               unsigned int probe_row) {
-  auto const* commitdates  = static_cast<int const*>(column_data(probe_columns, 1));
-  auto const* receiptdates = static_cast<int const*>(column_data(probe_columns, 2));
+  auto const* commitdates  = static_cast<int const*>(column_data(probe_cols, 1));
+  auto const* receiptdates = static_cast<int const*>(column_data(probe_cols, 2));
   return commitdates[probe_row] < receiptdates[probe_row];
 }
 )";

@@ -567,12 +567,12 @@ inline std::string const rle_probe_residual_src = R"(
 
 using namespace dbcompiler;
 
-extern "C" __device__ bool rle_probe_residual(void const* const* build_columns,
+extern "C" __device__ bool rle_probe_residual(ColumnLayout const* build_cols,
                                               unsigned int build_row,
-                                              void const* const* probe_columns,
+                                              ColumnLayout const* probe_cols,
                                               unsigned int probe_row) {
-  auto const* commitdates  = static_cast<int const*>(column_data(probe_columns, 1));
-  auto const* receiptdates = static_cast<int const*>(column_data(probe_columns, 2));
+  auto const* commitdates  = static_cast<int const*>(column_data(probe_cols, 1));
+  auto const* receiptdates = static_cast<int const*>(column_data(probe_cols, 2));
   return commitdates[probe_row] < receiptdates[probe_row];
 }
 )";
@@ -708,18 +708,19 @@ inline std::vector<NamedContainer> make_q6_for_bitpack_containers()
 }
 
 // ------------------------------------------------------------------------------------------
-// TPC-H Q21 RLE fragments (from queries/tpch_q21_rle.cpp; the hasher builder from
-// queries/helper.cpp). lineitem's l_orderkey is RLE encoded, so the EXISTS and NOT EXISTS
-// self-join probes consume it run by run.
+// TPC-H Q21 RLE fragments (from queries/tpch_q21_rle.cpp; the hasher builders from
+// queries/helper.cpp). lineitem's l_orderkey is RLE encoded, while l_suppkey, l_commitdate, and
+// l_receiptdate are FOR-bitpacked. The EXISTS and NOT EXISTS self-join probes consume l_orderkey
+// run by run.
 // ------------------------------------------------------------------------------------------
 
 namespace q21_rle {
 
-/// Single-column INT64 hasher source builder, copied from queries/helper.cpp so the benchmark
-/// does not link the query_common library.
-inline std::string make_int64_join_hasher_src(std::string const& function_name,
-                                              unsigned int column_idx,
-                                              bool resolve_pos_list)
+/// Legacy single-column INT64 hasher source builder, copied from queries/helper.cpp so the
+/// benchmark does not link the query_common library.
+inline std::string make_int64_join_hasher_src_legacy(std::string const& function_name,
+                                                     unsigned int column_idx,
+                                                     bool resolve_pos_list)
 {
   std::string const column = std::to_string(column_idx);
   std::string src          = R"(
@@ -744,12 +745,52 @@ extern "C" __device__ unsigned int )" +
   return src;
 }
 
+/// Dual-index single-column INT64 hasher source builder, copied from queries/helper.cpp so the
+/// benchmark does not link the query_common library.
+inline std::string make_int64_join_hasher_src(std::string const& function_name,
+                                              unsigned int column_idx,
+                                              bool resolve_pos_list)
+{
+  std::string const column = std::to_string(column_idx);
+  std::string src          = R"(
+#include <dbcompiler/nvrtc/row_hasher.cuh>
+#include <dbcompiler/nvrtc/table.cuh>
+
+using namespace dbcompiler;
+
+extern "C" __device__ unsigned int )" +
+                             function_name + R"((ColumnLayout const* cols,
+                                                 void const* shared_base,
+                                                 unsigned int local_idx,
+                                                 unsigned int global_idx) {
+)";
+  src += "  auto const* keys = static_cast<unsigned long long const*>(column_data(cols, " + column +
+         "));\n";
+  src += "  return xxhash32(keys[";
+  src += resolve_pos_list ? "column_pos_list(cols, " + column + ")[global_idx]" : "global_idx";
+  src += "], 0u);\n}\n";
+  return src;
+}
+
 inline std::string const hash_right_col0_src =
-  make_int64_join_hasher_src("row_hash_right", 0u, /*resolve_pos_list=*/false);
+  make_int64_join_hasher_src_legacy("row_hash_right", 0u, /*resolve_pos_list=*/false);
 inline std::string const hash_left_col0_src =
-  make_int64_join_hasher_src("row_hash_left", 0u, /*resolve_pos_list=*/true);
-inline std::string const hash_left_col1_src =
-  make_int64_join_hasher_src("row_hash_left", 1u, /*resolve_pos_list=*/false);
+  make_int64_join_hasher_src_legacy("row_hash_left", 0u, /*resolve_pos_list=*/true);
+inline std::string const hash_left_col1_src = R"(
+#include <dbcompiler/compression/for_bitpack_device.cuh>
+#include <dbcompiler/nvrtc/row_hasher.cuh>
+
+using namespace dbcompiler;
+
+extern "C" __device__ unsigned int row_hash_left(ColumnLayout const* cols,
+                                                  void const* shared_base,
+                                                  unsigned int local_idx,
+                                                  unsigned int global_idx) {
+  long long const key =
+    decode_for_bitpack_staged_data<long long>(cols, shared_base, 1u, local_idx);
+  return xxhash32(static_cast<unsigned long long>(key), 0u);
+}
+)";
 inline std::string const hash_left_col2_src =
   make_int64_join_hasher_src("row_hash_left", 2u, /*resolve_pos_list=*/false);
 
@@ -781,31 +822,36 @@ inline std::string const supplier_nation_predicate_src = R"(
 
 using namespace dbcompiler;
 
-extern "C" __device__ bool row_predicate(void const* const* left_columns,
-                                         unsigned int left_row_idx,
-                                         void const* const* right_columns,
+extern "C" __device__ bool row_predicate(ColumnLayout const* left_cols, void const* left_shared,
+                                         unsigned int left_local_idx, unsigned int left_global_idx,
+                                         ColumnLayout const* right_cols,
                                          unsigned int right_row_idx) {
-  auto const* s_nationkey = static_cast<long long const*>(column_data(left_columns, 2));
-  auto const* n_nationkey = static_cast<long long const*>(column_data(right_columns, 0));
-  return s_nationkey[left_row_idx] == n_nationkey[right_row_idx];
+  long long const s_nationkey =
+    static_cast<long long const*>(column_data(left_cols, 2))[left_global_idx];
+  auto const* n_nationkey = static_cast<long long const*>(column_data(right_cols, 0));
+  return s_nationkey == n_nationkey[right_row_idx];
 }
 )";
 
 inline std::string const lineitem_supplier_predicate_src = R"(
+#include <dbcompiler/compression/for_bitpack_device.cuh>
 #include <dbcompiler/nvrtc/table.cuh>
 
 using namespace dbcompiler;
 
-extern "C" __device__ bool row_predicate(void const* const* left_columns,
-                                         unsigned int left_row_idx,
-                                         void const* const* right_columns,
+extern "C" __device__ bool row_predicate(ColumnLayout const* left_cols, void const* left_shared,
+                                         unsigned int left_local_idx, unsigned int left_global_idx,
+                                         ColumnLayout const* right_cols,
                                          unsigned int right_row_idx) {
-  auto const* l_suppkey = static_cast<long long const*>(column_data(left_columns, 1));
-  auto const* s_suppkey = static_cast<long long const*>(column_data(right_columns, 0));
-  if (l_suppkey[left_row_idx] != s_suppkey[right_row_idx]) { return false; }
-  auto const* l_commitdate  = static_cast<int const*>(column_data(left_columns, 2));
-  auto const* l_receiptdate = static_cast<int const*>(column_data(left_columns, 3));
-  return l_receiptdate[left_row_idx] > l_commitdate[left_row_idx];
+  long long const l_suppkey =
+    decode_for_bitpack_staged_data<long long>(left_cols, left_shared, 1u, left_local_idx);
+  auto const* s_suppkey = static_cast<long long const*>(column_data(right_cols, 0));
+  if (l_suppkey != s_suppkey[right_row_idx]) { return false; }
+  int const l_commitdate =
+    decode_for_bitpack_staged_data<int>(left_cols, left_shared, 2u, left_local_idx);
+  int const l_receiptdate =
+    decode_for_bitpack_staged_data<int>(left_cols, left_shared, 3u, left_local_idx);
+  return l_receiptdate > l_commitdate;
 }
 )";
 
@@ -843,35 +889,39 @@ extern "C" __device__ unsigned int rle_probe_hash(long long run_value) {
 )";
 
 inline std::string const exists_rle_residual_src = R"(
+#include <dbcompiler/compression/for_bitpack_device.cuh>
 #include <dbcompiler/nvrtc/table.cuh>
 
 using namespace dbcompiler;
 
-extern "C" __device__ bool rle_probe_residual(void const* const* build_columns,
+extern "C" __device__ bool rle_probe_residual(ColumnLayout const* build_cols,
                                               unsigned int build_row,
-                                              void const* const* probe_columns,
+                                              ColumnLayout const* probe_cols,
                                               unsigned int probe_row) {
-  auto const* l1_suppkey = static_cast<long long const*>(column_data(build_columns, 1));
-  auto const* l2_suppkey = static_cast<long long const*>(column_data(probe_columns, 1));
-  return l1_suppkey[build_row] != l2_suppkey[probe_row];
+  auto const* l1_suppkey = static_cast<long long const*>(column_data(build_cols, 1));
+  long long const l2_suppkey =
+    decode_for_bitpack_global_data<long long>(probe_cols, 1u, probe_row);
+  return l1_suppkey[build_row] != l2_suppkey;
 }
 )";
 
 inline std::string const not_exists_rle_residual_src = R"(
+#include <dbcompiler/compression/for_bitpack_device.cuh>
 #include <dbcompiler/nvrtc/table.cuh>
 
 using namespace dbcompiler;
 
-extern "C" __device__ bool rle_probe_residual(void const* const* build_columns,
+extern "C" __device__ bool rle_probe_residual(ColumnLayout const* build_cols,
                                               unsigned int build_row,
-                                              void const* const* probe_columns,
+                                              ColumnLayout const* probe_cols,
                                               unsigned int probe_row) {
-  auto const* l1_suppkey = static_cast<long long const*>(column_data(build_columns, 1));
-  auto const* l3_suppkey = static_cast<long long const*>(column_data(probe_columns, 1));
-  if (l1_suppkey[build_row] == l3_suppkey[probe_row]) { return false; }
-  auto const* l3_commitdate  = static_cast<int const*>(column_data(probe_columns, 2));
-  auto const* l3_receiptdate = static_cast<int const*>(column_data(probe_columns, 3));
-  return l3_receiptdate[probe_row] > l3_commitdate[probe_row];
+  auto const* l1_suppkey = static_cast<long long const*>(column_data(build_cols, 1));
+  long long const l3_suppkey =
+    decode_for_bitpack_global_data<long long>(probe_cols, 1u, probe_row);
+  if (l1_suppkey[build_row] == l3_suppkey) { return false; }
+  int const l3_commitdate = decode_for_bitpack_global_data<int>(probe_cols, 2u, probe_row);
+  int const l3_receiptdate = decode_for_bitpack_global_data<int>(probe_cols, 3u, probe_row);
+  return l3_receiptdate > l3_commitdate;
 }
 )";
 

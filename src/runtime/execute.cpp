@@ -20,9 +20,12 @@
 
 #include <cuda_runtime.h>
 
+#include <condition_variable>
 #include <cstddef>
+#include <cstdint>
 #include <deque>
 #include <exception>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <thread>
@@ -64,6 +67,79 @@ void process_chunk(std::span<Operator* const> pipeline,
   DBCOMPILER_EXPECTS(sink_state == OperatorState::finished,
                      "pipeline drivers do not handle operators emitting multiple chunks",
                      NotImplementedError);
+}
+
+// Process-lifetime team of worker threads reused across `execute_multi_thread` calls. A dispatch
+// publishes one task, bumps a generation counter, and wakes every parked worker.
+class WorkerTeam {
+ public:
+  // Runs `task(worker_idx)` for every index in `[0, num_workers)` on pooled threads, growing the
+  // team on demand, and blocks until every invocation returns. The first exception thrown by any
+  // worker is rethrown here after all workers finish; concurrent dispatches are serialized.
+  void run(SizeType num_workers, std::function<void(SizeType)> const& task)
+  {
+    std::lock_guard<std::mutex> const dispatch_lock(dispatch_mutex_);
+    std::unique_lock<std::mutex> lock(mutex_);
+    while (workers_.size() < static_cast<std::size_t>(num_workers)) {
+      SizeType const worker_idx = static_cast<SizeType>(workers_.size());
+      workers_.emplace_back([this, worker_idx] { worker_loop(worker_idx); });
+    }
+    task_            = &task;
+    num_active_      = num_workers;
+    num_finished_    = 0;
+    first_exception_ = nullptr;
+    ++generation_;
+    task_available_.notify_all();
+    team_finished_.wait(lock, [this] { return num_finished_ == num_active_; });
+    task_ = nullptr;
+    if (first_exception_) { std::rethrow_exception(first_exception_); }
+  }
+
+ private:
+  void worker_loop(SizeType worker_idx)
+  {
+    std::uint64_t last_seen_generation = 0;
+    while (true) {
+      std::function<void(SizeType)> const* task = nullptr;
+      {
+        std::unique_lock<std::mutex> lock(mutex_);
+        task_available_.wait(lock, [&] { return generation_ != last_seen_generation; });
+        last_seen_generation = generation_;
+        // Workers whose index is beyond the number of workers specified in `run()` sit this
+        // generation out.
+        if (worker_idx < num_active_) { task = task_; }
+      }
+      if (task == nullptr) { continue; }
+      std::exception_ptr exception;
+      try {
+        (*task)(worker_idx);
+      } catch (...) {
+        exception = std::current_exception();
+      }
+      std::lock_guard<std::mutex> const lock(mutex_);
+      if (exception && !first_exception_) { first_exception_ = std::move(exception); }
+      if (++num_finished_ == num_active_) { team_finished_.notify_one(); }
+    }
+  }
+
+  std::mutex dispatch_mutex_;  ///< Serializes run() so only one team dispatch is in flight.
+  std::mutex mutex_;           ///< Guards every field below.
+  std::condition_variable task_available_;
+  std::condition_variable team_finished_;
+  std::vector<std::thread> workers_;
+  std::function<void(SizeType)> const* task_ = nullptr;  ///< Caller-owned; valid while running.
+  std::uint64_t generation_                  = 0;
+  SizeType num_active_                       = 0;
+  SizeType num_finished_                     = 0;
+  std::exception_ptr first_exception_;
+};
+
+// The process-lifetime team is deliberately leaked as joining parked workers during static
+// destruction could race CUDA context teardown. Reclaims them on process exit.
+WorkerTeam& worker_team()
+{
+  static auto* team = new WorkerTeam();
+  return *team;
 }
 
 // Returns views of the first `num_streams` worker streams from a process-lifetime pool. The
@@ -130,6 +206,12 @@ void execute_multi_thread(std::span<Operator* const> pipeline,
   validate_pipeline(pipeline);
   DBCOMPILER_EXPECTS(num_threads >= 1, "execute_multi_thread: num_threads must be positive");
 
+  // Serializes whole calls. Concurrent callers would share the pooled worker streams, so the
+  // wait-event setup below and the trailing finalize() loop must not interleave with another call's
+  // in-flight stream work.
+  static std::mutex call_mutex;
+  std::lock_guard<std::mutex> const call_lock(call_mutex);
+
   int device_id = 0;
   DBCOMPILER_CUDA_TRY(cudaGetDevice(&device_id));
 
@@ -144,31 +226,18 @@ void execute_multi_thread(std::span<Operator* const> pipeline,
     DBCOMPILER_CUDA_TRY(
       cudaStreamWaitEvent(worker_stream.value(), upstream_ready, cudaEventWaitDefault));
   }
-
-  std::mutex exception_mutex;
-  std::exception_ptr first_exception;
-  auto const worker = [&](rmm::cuda_stream_view worker_stream) {
-    try {
-      DBCOMPILER_CUDA_TRY(cudaSetDevice(device_id));
-      run_pull_loop(pipeline, worker_stream, mr);
-      // Lets finalize() run on `stream` without further cross-stream ordering.
-      worker_stream.synchronize();
-    } catch (...) {
-      std::lock_guard<std::mutex> const lock(exception_mutex);
-      if (!first_exception) { first_exception = std::current_exception(); }
-    }
-  };
-
-  std::vector<std::thread> threads;
-  threads.reserve(static_cast<std::size_t>(num_threads));
-  for (SizeType thread_idx = 0; thread_idx < num_threads; ++thread_idx) {
-    threads.emplace_back(worker, worker_streams[thread_idx]);
-  }
-  for (std::thread& thread : threads) {
-    thread.join();
-  }
+  // Safe before the enqueued waits complete: CUDA defers the actual release until the event is
+  // consumed. Destroying here keeps the throw path below free of cleanup plumbing.
   DBCOMPILER_CUDA_TRY(cudaEventDestroy(upstream_ready));
-  if (first_exception) { std::rethrow_exception(first_exception); }
+
+  worker_team().run(num_threads, [&](SizeType worker_idx) {
+    // Pooled threads persist across calls, so bind the caller's device on every dispatch.
+    DBCOMPILER_CUDA_TRY(cudaSetDevice(device_id));
+    rmm::cuda_stream_view worker_stream = worker_streams[static_cast<std::size_t>(worker_idx)];
+    run_pull_loop(pipeline, worker_stream, mr);
+    // Lets finalize() run on `stream` without further cross-stream ordering.
+    worker_stream.synchronize();
+  });
 
   for (auto* op : pipeline) {
     op->finalize(stream, mr);

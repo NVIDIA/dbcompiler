@@ -33,8 +33,10 @@ namespace dbcompiler::io {
  * FileMetaData footer, DATA_PAGE_V2 pages) whose page bodies use the non-standard
  * `Encoding::NVCOMP`: every page body is one or more self-describing `CompressedBlock`s (nvCOMP
  * cascaded for fixed-width values and string offsets, Snappy for string characters), stored
- * without using page-level compression. Files are identified by the footer key-value entry
- * `nvcomp.framing.version = 2`.
+ * without using page-level compression. Every stored chunk inside the CompressedBlock sits at a
+ * `compressed_block_payload_alignment`-aligned offset relative to the column chunk's first page
+ * header, so the reader decompresses chunks straight out of the staged page stream without an
+ * input repack. Files are identified by the footer key-value entry `nvcomp.framing.version = 3`.
  */
 
 /**
@@ -79,7 +81,7 @@ struct FileTableMetadata {
 /**
  * @brief Reads and validates the footers of NVCOMP-encoded Parquet files for a projected schema.
  *
- * Every file must carry the `nvcomp.framing.version = 2` key-value marker and contain each
+ * Every file must carry the `nvcomp.framing.version = 3` key-value marker and contain each
  * projected column as a flat REQUIRED leaf whose physical and logical Parquet types match the
  * declared dbcompiler `DataType`: INT32 <- physical INT32, INT64 <- physical INT64, DATE <-
  * physical INT32 with a DATE annotation, DECIMAL64 <- physical INT64 with a DECIMAL annotation of
@@ -136,22 +138,44 @@ struct PageInfo {
 enum class BlockAlgorithm : std::uint8_t { cascaded = 0, snappy = 1 };
 
 /**
+ * @brief Alignment guaranteed for every stored chunk inside the CompressedBlock, relative to the
+ * column chunk's first page header (`data_page_offset`).
+ *
+ * The reader stages each column chunk from that file offset into a device buffer at least this
+ * aligned, so the guarantee carries to the chunk device pointers and covers the cascaded
+ * decompressor's 8-byte input requirement. It also sizes the fixed pad region between a block's
+ * framing header and its first chunk.
+ */
+constexpr std::size_t compressed_block_payload_alignment = 8;
+
+/**
  * @brief Parsed framing header of one `CompressedBlock` inside a page body.
  *
- * The framing layout is little-endian: u8 algorithm, u8 element_width, u16 reserved, u32
- * num_chunks, u64 uncompressed_bytes, u64 chunk_bytes, then u64 compressed_sizes[num_chunks]
- * followed by the tightly packed compressed chunks. Every chunk decompresses to `chunk_bytes`
- * bytes except the last, which holds the remainder of `uncompressed_bytes`.
+ * The framing layout is little-endian: u8 algorithm, u8 element_width, u16 payload_pad, u32
+ * num_chunks, u64 uncompressed_bytes, u64 chunk_bytes, then u64 compressed_sizes[num_chunks],
+ * a fixed pad region of `compressed_block_payload_alignment` bytes, and the compressed chunks.
+ * Every chunk decompresses to `chunk_bytes` bytes except the last, which holds the remainder of
+ * `uncompressed_bytes`.
+ *
+ * The first chunk starts `payload_pad` bytes into the pad region, and each later chunk starts at
+ * the next `compressed_block_payload_alignment`-aligned offset after its predecessor ends. The
+ * writer picks `payload_pad` so every chunk lands aligned relative to the column chunk's first
+ * page header. Because the pad region's size is fixed (8B), the block's total size is independent
+ * of `payload_pad`, always `header + payload + 8`.
+ * Each block looks like this:
+ * header | leading pad (p) | chunk 0 | gaps/chunks... | trailing pad (8 - p)
  */
 struct CompressedBlockHeader {
   BlockAlgorithm algorithm;
   std::uint8_t element_width;
+  std::uint16_t payload_pad;  ///< Pad between the framing header and the first chunk.
   std::uint32_t num_chunks;
   std::uint64_t uncompressed_bytes;
   std::uint64_t chunk_bytes;
-  std::vector<std::uint64_t> compressed_sizes;
-  std::size_t header_bytes;   ///< Framing size: 24 + 8 * num_chunks.
-  std::size_t payload_bytes;  ///< Sum of `compressed_sizes`.
+  std::vector<std::uint64_t> compressed_sizes;  ///< Exact per-chunk compressed sizes.
+  std::vector<std::size_t> chunk_offsets;       ///< Block-relative offset of each stored chunk.
+  std::size_t header_bytes;                     ///< Framing size: 24 + 8 * num_chunks.
+  std::size_t block_bytes;  ///< Total extent: framing header, pad region, strided chunks.
 
   /// Uncompressed size of chunk `chunk_idx`.
   [[nodiscard]] std::uint64_t uncompressed_chunk_bytes(std::uint32_t chunk_idx) const
@@ -161,7 +185,7 @@ struct CompressedBlockHeader {
   }
 };
 
-/// Framing bytes needed to parse a block header whose chunk count is already known.
+/// Framing bytes needed to parse a block header (not including the pad region).
 [[nodiscard]] constexpr std::size_t compressed_block_header_bytes(std::uint64_t num_chunks)
 { return 24 + 8 * num_chunks; }
 

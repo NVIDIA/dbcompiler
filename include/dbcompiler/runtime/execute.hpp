@@ -50,12 +50,14 @@ void execute_single_thread(std::span<Operator* const> pipeline,
 /**
  * @brief Drives a linear operator pipeline to completion with multiple worker threads.
  *
- * The pipeline layout and pull semantics match `execute_single_thread`, but `num_threads` host
- * threads run the pull loop concurrently, each on its own CUDA stream from a process-lifetime
- * pool, overlapping chunk production (e.g. `ParquetScanOperator` reads and decompression) with
- * downstream execution. Every operator's `execute()` must tolerate concurrent calls on distinct
+ * The pipeline layout and pull semantics match `execute_single_thread`, but `num_threads` worker
+ * threads run the pull loop concurrently, each on its own CUDA stream, overlapping chunk
+ * production (e.g. `ParquetScanOperator` reads and decompression) with downstream execution. The
+ * threads and streams come from process-lifetime pools reused across calls; whole calls are
+ * serialized on an internal mutex, so this function must not be invoked reentrantly from inside a
+ * pipeline operator. Every operator's `execute()` must tolerate concurrent calls on distinct
  * streams. Work already enqueued on `stream` is ordered before the workers via an event, each
- * worker synchronizes its stream before exiting, and `finalize()` then runs once per operator on
+ * worker synchronizes its stream before finishing, and `finalize()` then runs once per operator on
  * `stream`.
  *
  * @param[in] pipeline    Operators in source-to-sink order.

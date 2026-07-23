@@ -13,7 +13,6 @@
 #include <dbcompiler/error.hpp>
 #include <dbcompiler/operator/parquet_scan.hpp>
 #include <dbcompiler/table/string_conversion.hpp>
-#include <dbcompiler/utilities/helper.hpp>
 #include <dbcompiler/utilities/memory.hpp>
 
 #include <rmm/device_buffer.hpp>
@@ -252,6 +251,11 @@ std::unique_ptr<Column> ParquetScanOperator::decode_column(SizeType row_group_id
   DBCOMPILER_CUDA_TRY(
     cudaMemcpyAsync(raw_dev.data(), staging, staged_bytes, cudaMemcpyHostToDevice, stream.value()));
   auto const* raw_dev_base = static_cast<std::uint8_t const*>(raw_dev.data());
+  // The framing aligns compressed chunks relative to the column chunk start, so the staged base
+  // must be at least as aligned for the guarantee to carry to the chunk device pointers.
+  DBCOMPILER_EXPECTS(
+    reinterpret_cast<std::uintptr_t>(raw_dev_base) % io::compressed_block_payload_alignment == 0,
+    "ParquetScanOperator: staged column chunk base is misaligned");
 
   // --- Phase 2: walk the column chunk's page headers on the host.
   std::vector<io::PageInfo> const page_infos =
@@ -281,7 +285,15 @@ std::unique_ptr<Column> ParquetScanOperator::decode_column(SizeType row_group_id
         io::parse_compressed_block_header(page.host_body + block_offset, body_bytes - block_offset),
         block_offset});
       io::CompressedBlockHeader const& header = page.blocks.back().header;
-      block_offset += header.header_bytes + header.payload_bytes;
+      // The in-place decode below relies on the writer aligning every chunk relative to the
+      // column chunk start.
+      DBCOMPILER_EXPECTS(
+        (page.info.body_offset + block_offset + header.header_bytes + header.payload_pad) %
+            io::compressed_block_payload_alignment ==
+          0,
+        "ParquetScanOperator: block payload is misaligned relative to the column "
+        "chunk start");
+      block_offset += header.block_bytes;
     }
   }
 
@@ -291,16 +303,20 @@ std::unique_ptr<Column> ParquetScanOperator::decode_column(SizeType row_group_id
   // num_values]` of the global offsets).
   // Snappy chars decode straight from the page bodies into the packed varlen buffer: the Snappy
   // decompressor takes byte-aligned inputs and outputs (checked below).
-  auto const in_align = [&] {
+  {
     nvcompAlignmentRequirements_t cascaded_requirements{};
     DBCOMPILER_NVCOMP_TRY(nvcompBatchedCascadedDecompressGetRequiredAlignments(
       cascaded_decompress_opts(element_width), &cascaded_requirements));
     // The queried requirement is not sufficient in practice: this nvcomp build reports input
     // alignment 4 for LEGACY|ANS cascaded opts, but its internal ANS pass faults with
     // "misaligned address" unless chunks sit at the 8-byte static requirement from the headers.
-    return std::max<std::size_t>(cascaded_requirements.input,
-                                 nvcompCascadedRequiredDecompressionAlignment);
-  }();
+    std::size_t const in_align = std::max<std::size_t>(
+      cascaded_requirements.input, nvcompCascadedRequiredDecompressionAlignment);
+    DBCOMPILER_EXPECTS(io::compressed_block_payload_alignment % in_align == 0,
+                       "ParquetScanOperator: this nvcomp build requires input alignment "
+                       "incompatible with the NVCOMP-parquet framing",
+                       NotImplementedError);
+  }
   if (is_string) {
     static_assert(nvcompSnappyRequiredDecompressionAlignment == 1);
     nvcompAlignmentRequirements_t snappy_requirements{};
@@ -322,15 +338,8 @@ std::unique_ptr<Column> ParquetScanOperator::decode_column(SizeType row_group_id
                                  nvcompCascadedRequiredDecompressionAlignment);
   }();
 
-  DecodeBatch values_batch;                   // cascaded: fixed-width values, or string offsets
-  DecodeBatch chars_batch;                    // Snappy: string characters
-  std::vector<DeviceByteCopy> repack_copies;  // compressed cascaded chunks -> aligned positions
-
-  // Parquet stores chunks tightly packed, so later chunks may not meet nvCOMP’s required 8-byte
-  // input alignment. We use a repack buffer to realign. The repack buffer is laid out on the host
-  // first, then allocated in one shot.
-  // TODO: Investigate whether we can change the writer to guarantee alignment.
-  std::size_t repack_bytes = 0;
+  DecodeBatch values_batch;  // cascaded: fixed-width values, or string offsets
+  DecodeBatch chars_batch;   // Snappy: string characters
   std::int64_t total_chars = 0;
 
   for (PageDecodeState const& page : pages) {
@@ -358,9 +367,6 @@ std::unique_ptr<Column> ParquetScanOperator::decode_column(SizeType row_group_id
       "output; re-encode the file with page value counts that keep every page destination "
       "aligned",
       NotImplementedError);
-    for (std::uint32_t chunk_idx = 0; chunk_idx < values_header.num_chunks; ++chunk_idx) {
-      repack_bytes = align_up(repack_bytes + values_header.compressed_sizes[chunk_idx], in_align);
-    }
 
     if (is_string) {
       io::CompressedBlockHeader const& chars_header = page.blocks[1].header;
@@ -370,9 +376,6 @@ std::unique_ptr<Column> ParquetScanOperator::decode_column(SizeType row_group_id
       total_chars += static_cast<std::int64_t>(chars_header.uncompressed_bytes);
     }
   }
-
-  rmm::device_buffer repack(repack_bytes, stream, mr);
-  auto* repack_base = static_cast<std::uint8_t*>(repack.data());
 
   // Output buffers. String offset pages decode directly into `global_offsets` entries
   // `[1, num_rows]`; entry 0 is the implicit leading zero, written before the column is built.
@@ -385,29 +388,14 @@ std::unique_ptr<Column> ParquetScanOperator::decode_column(SizeType row_group_id
     is_string ? (static_cast<std::size_t>(num_rows) + 1) * sizeof(std::int64_t) : 0, stream, mr);
   auto* global_offsets_base = static_cast<std::uint8_t*>(global_offsets.data());
 
-  std::size_t repack_cursor = 0;
-  // Appends one block's chunks to `batch`; decoded chunks land contiguously at `dst_base`. When
-  // `repack_input` is set, the compressed chunks (tightly packed in the file) are first copied to
-  // `in_align`ed positions in the repack buffer.
+  // Appends one block's chunks to `batch`; decoded chunks land contiguously at `dst_base`.
   auto const add_block_chunks = [&](DecodeBatch& batch,
                                     BlockWork const& block,
                                     std::uint8_t const* dev_body,
-                                    std::uint8_t* dst_base,
-                                    bool repack_input) {
-    std::uint8_t const* payload = dev_body + block.block_offset + block.header.header_bytes;
-    std::size_t payload_cursor  = 0;
+                                    std::uint8_t* dst_base) {
     for (std::uint32_t chunk_idx = 0; chunk_idx < block.header.num_chunks; ++chunk_idx) {
-      std::size_t const compressed_size = block.header.compressed_sizes[chunk_idx];
-      std::uint8_t const* src           = payload + payload_cursor;
-      if (repack_input) {
-        std::uint8_t* aligned_src = repack_base + repack_cursor;
-        repack_cursor             = align_up(repack_cursor + compressed_size, in_align);
-        repack_copies.push_back(DeviceByteCopy{src, aligned_src, compressed_size});
-        src = aligned_src;
-      }
-      payload_cursor += compressed_size;
-      batch.add_chunk(src,
-                      compressed_size,
+      batch.add_chunk(dev_body + block.block_offset + block.header.chunk_offsets[chunk_idx],
+                      block.header.compressed_sizes[chunk_idx],
                       dst_base + static_cast<std::size_t>(chunk_idx) * block.header.chunk_bytes,
                       block.header.uncompressed_chunk_bytes(chunk_idx));
     }
@@ -421,24 +409,20 @@ std::unique_ptr<Column> ParquetScanOperator::decode_column(SizeType row_group_id
         values_batch,
         page.blocks[0],
         page.dev_body,
-        global_offsets_base + (static_cast<std::size_t>(page.row_start) + 1) * element_width,
-        true);
+        global_offsets_base + (static_cast<std::size_t>(page.row_start) + 1) * element_width);
 
       BlockWork const& chars_block = page.blocks[1];
-      add_block_chunks(chars_batch, chars_block, page.dev_body, chars_base_ptr + char_base, false);
+      add_block_chunks(chars_batch, chars_block, page.dev_body, chars_base_ptr + char_base);
       char_base += static_cast<std::int64_t>(chars_block.header.uncompressed_bytes);
     } else {
       add_block_chunks(values_batch,
                        page.blocks[0],
                        page.dev_body,
-                       out_base + static_cast<std::size_t>(page.row_start) * element_width,
-                       true);
+                       out_base + static_cast<std::size_t>(page.row_start) * element_width);
     }
   }
 
-  // --- Phase 5: run the device work: repack, batched decompression, string assembly.
-  batched_memcpy(repack_copies, stream, mr);
-
+  // --- Phase 5: run the device work: batched decompression, then string assembly.
   rmm::device_uvector<nvcompStatus_t> values_statuses(values_batch.num_chunks(), stream, mr);
   rmm::device_uvector<std::size_t> values_actual_bytes(values_batch.num_chunks(), stream, mr);
   std::unique_ptr<DeviceBatchArrays> values_arrays;

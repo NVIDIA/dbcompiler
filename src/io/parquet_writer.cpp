@@ -25,7 +25,10 @@
 // page is marked with the non-standard Encoding::NVCOMP added to that thrift file. Page bodies
 // are stored verbatim (CompressionCodec::UNCOMPRESSED): no page-level codec is applied on top of
 // the encoded blocks. The per-page payload carries a self-describing framing of the compressed
-// outputs (see CompressedBlock below).
+// outputs (see CompressedBlock below) that places every compressed chunk at an
+// io::compressed_block_payload_alignment-aligned offset relative to the column chunk's first page
+// header, so the reader decompresses chunks directly from the staged page stream without alignment
+// issues.
 //
 // Columns that actually contain nulls are rejected (this writer handles only flat, non-null
 // columns). A column whose schema is OPTIONAL but that is null-free is accepted and written as
@@ -166,52 +169,54 @@ class StdoutSilencer {
 
 // A single compressed buffer, framed so it can be decoded standalone. `CompressedBlock`s are the
 // building blocks of a page body: a fixed-width page holds one cascaded block, a string page
-// holds a cascaded offsets block followed by a Snappy chars block. Each block is a framing header
-// plus N chunks of at most compression_chunk_bytes input each; the header layout is documented in
-// io/nvcomp_parquet.hpp and emitted little-endian via append_le.
+// holds a cascaded offsets block followed by a Snappy chars block.
 struct CompressedBlock {
-  std::vector<std::uint8_t> bytes;           // framing header followed by the compressed payload
-  std::size_t uncompressed_bytes       = 0;  // source bytes handed to the compressor
-  std::size_t compressed_payload_bytes = 0;  // sum of the per-chunk compressed sizes (no framing)
+  BlockAlgorithm algorithm       = BlockAlgorithm::cascaded;
+  std::uint8_t element_width     = 1;
+  std::size_t uncompressed_bytes = 0;           // total source bytes for all chunks
+  std::vector<std::uint64_t> compressed_sizes;  // exact per-chunk compressed sizes
+  // Compressed payload. Every chunk starts at an alignment-multiple offset relative to the
+  // first chunk; gaps are zero-filled, and the payload ends at the last chunk's exact end.
+  std::vector<std::uint8_t> payload;
+  std::size_t compressed_payload_bytes = 0;  // sum of the per-chunk compressed sizes (no padding)
+
+  [[nodiscard]] std::size_t header_bytes() const
+  { return dbcompiler::io::compressed_block_header_bytes(compressed_sizes.size()); }
+
+  // On-disk extent: framing header, fixed pad region, and the strided payload.
+  [[nodiscard]] std::size_t block_bytes() const
+  { return header_bytes() + dbcompiler::io::compressed_block_payload_alignment + payload.size(); }
 };
 
-// Compresses a host buffer with Google's Snappy and returns it framed as a CompressedBlock with
+// Compresses a host buffer with Google's Snappy and returns it as a CompressedBlock with
 // algorithm = snappy. The buffer is split into compression_chunk_bytes chunks, each compressed as
 // an independent standard Snappy stream so nvCOMP's batched Snappy decompressor can decode them
 // on the GPU at scan time.
 CompressedBlock snappy_compress_block(std::uint8_t const* host_data, std::size_t data_bytes)
 {
   CompressedBlock block;
-  block.uncompressed_bytes       = data_bytes;
-  std::vector<std::uint8_t>& out = block.bytes;
-  std::size_t const num_chunks   = divide_round_up(data_bytes, compression_chunk_bytes);
-
-  append_le<std::uint8_t>(out, static_cast<std::uint8_t>(BlockAlgorithm::snappy));
-  append_le<std::uint8_t>(out, 1);  // element width: characters
-  append_le<std::uint16_t>(out, 0);
-  append_le<std::uint32_t>(out, static_cast<std::uint32_t>(num_chunks));
-  append_le<std::uint64_t>(out, static_cast<std::uint64_t>(data_bytes));
-  append_le<std::uint64_t>(out, static_cast<std::uint64_t>(compression_chunk_bytes));
-
-  // The per-chunk size list is patched in as each chunk's compressed size becomes known.
-  std::size_t const sizes_offset = out.size();
-  out.resize(sizes_offset + num_chunks * sizeof(std::uint64_t));
+  block.algorithm              = BlockAlgorithm::snappy;
+  block.element_width          = 1;  // characters
+  block.uncompressed_bytes     = data_bytes;
+  std::size_t const num_chunks = divide_round_up(data_bytes, compression_chunk_bytes);
+  block.compressed_sizes.reserve(num_chunks);
 
   for (std::size_t chunk_idx = 0; chunk_idx < num_chunks; ++chunk_idx) {
-    std::size_t const chunk_offset   = chunk_idx * compression_chunk_bytes;
-    std::size_t const chunk_bytes    = std::min(compression_chunk_bytes, data_bytes - chunk_offset);
-    std::size_t const payload_offset = out.size();
-    out.resize(payload_offset + snappy::MaxCompressedLength(chunk_bytes));
+    std::size_t const chunk_offset = chunk_idx * compression_chunk_bytes;
+    std::size_t const chunk_bytes  = std::min(compression_chunk_bytes, data_bytes - chunk_offset);
+    // Start each chunk at the next aligned stride (the resize zero-fills the gap) and trim it to
+    // the exact compressed size afterwards.
+    block.payload.resize(
+      align_up(block.payload.size(), dbcompiler::io::compressed_block_payload_alignment), 0);
+    std::size_t const payload_offset = block.payload.size();
+    block.payload.resize(payload_offset + snappy::MaxCompressedLength(chunk_bytes));
     std::size_t compressed_bytes = 0;
     snappy::RawCompress(reinterpret_cast<char const*>(host_data + chunk_offset),
                         chunk_bytes,
-                        reinterpret_cast<char*>(out.data() + payload_offset),
+                        reinterpret_cast<char*>(block.payload.data() + payload_offset),
                         &compressed_bytes);
-    out.resize(payload_offset + compressed_bytes);
-    std::uint64_t const compressed_size = compressed_bytes;
-    std::memcpy(out.data() + sizes_offset + chunk_idx * sizeof(std::uint64_t),
-                &compressed_size,
-                sizeof(compressed_size));
+    block.payload.resize(payload_offset + compressed_bytes);
+    block.compressed_sizes.push_back(compressed_bytes);
     block.compressed_payload_bytes += compressed_bytes;
   }
   return block;
@@ -229,24 +234,12 @@ CompressedBlock cascaded_compress_block(void const* device_data,
                                         rmm::device_async_resource_ref mr)
 {
   CompressedBlock block;
-  block.uncompressed_bytes       = data_bytes;
-  std::vector<std::uint8_t>& out = block.bytes;
+  block.algorithm          = BlockAlgorithm::cascaded;
+  block.element_width      = static_cast<std::uint8_t>(element_width);
+  block.uncompressed_bytes = data_bytes;
 
-  // Emit the framing header. Per-chunk sizes are appended once known; for an empty block there are
-  // none and the payload is empty.
-  auto const write_header = [&](std::size_t num_chunks) {
-    append_le<std::uint8_t>(out, static_cast<std::uint8_t>(BlockAlgorithm::cascaded));
-    append_le<std::uint8_t>(out, static_cast<std::uint8_t>(element_width));
-    append_le<std::uint16_t>(out, 0);
-    append_le<std::uint32_t>(out, static_cast<std::uint32_t>(num_chunks));
-    append_le<std::uint64_t>(out, static_cast<std::uint64_t>(data_bytes));
-    append_le<std::uint64_t>(out, static_cast<std::uint64_t>(compression_chunk_bytes));
-  };
-
-  if (data_bytes == 0) {
-    write_header(0);
-    return block;
-  }
+  // An empty block has no chunks and an empty payload.
+  if (data_bytes == 0) { return block; }
 
   // Silence the nvcomp build's stray stdout debug output for the duration of the device work.
   StdoutSilencer const silence;
@@ -331,26 +324,26 @@ CompressedBlock cascaded_compress_block(void const* device_data,
   std::size_t const total_compressed =
     std::accumulate(host_compressed_bytes.begin(), host_compressed_bytes.end(), std::size_t{0});
 
-  // Assemble the framing and allocate the exact payload size before starting asynchronous copies.
-  write_header(num_chunks);
+  // Lay the payload out at aligned strides (zero-filled gaps) and copy each strided device chunk
+  // directly into its position in the output.
+  block.compressed_sizes.assign(host_compressed_bytes.begin(), host_compressed_bytes.end());
+  std::vector<std::size_t> payload_offsets(num_chunks);
+  std::size_t payload_extent = 0;
   for (std::size_t chunk_idx = 0; chunk_idx < num_chunks; ++chunk_idx) {
-    append_le<std::uint64_t>(out, static_cast<std::uint64_t>(host_compressed_bytes[chunk_idx]));
+    payload_offsets[chunk_idx] =
+      align_up(payload_extent, dbcompiler::io::compressed_block_payload_alignment);
+    payload_extent = payload_offsets[chunk_idx] + host_compressed_bytes[chunk_idx];
   }
-  std::size_t const payload_offset = out.size();
-  out.resize(payload_offset + total_compressed);
-
-  // Copy each strided device chunk directly into its tightly packed position in the output.
-  std::size_t packed_offset = 0;
+  block.payload.assign(payload_extent, 0);
   for (std::size_t chunk_idx = 0; chunk_idx < num_chunks; ++chunk_idx) {
     std::size_t const compressed_bytes = host_compressed_bytes[chunk_idx];
     if (compressed_bytes != 0) {
-      DBCOMPILER_CUDA_TRY(cudaMemcpyAsync(out.data() + payload_offset + packed_offset,
+      DBCOMPILER_CUDA_TRY(cudaMemcpyAsync(block.payload.data() + payload_offsets[chunk_idx],
                                           compressed_base + chunk_idx * output_stride,
                                           compressed_bytes,
                                           cudaMemcpyDeviceToHost,
                                           stream.value()));
     }
-    packed_offset += compressed_bytes;
   }
   stream.synchronize();
 
@@ -566,23 +559,65 @@ struct PageWriteResult {
   std::int64_t payload_bytes = 0;  // page body bytes written
 };
 
-// Writes one data page: the serialized DATA_PAGE_V2 header followed by the payload verbatim.
-PageWriteResult write_page(FileWriter& writer,
-                           std::int64_t num_values,
-                           std::vector<std::uint8_t> const& payload)
+// Serializes one block into `body` starting at `block_start_in_chunk`, its offset relative to the
+// column chunk's first page header: the framing header, a leading pad that aligns the first chunk
+// relative to the column chunk start, the strided payload (whose strides keep the remaining
+// chunks aligned), and the tail remainder of the fixed pad region.
+void append_block(std::vector<std::uint8_t>& body,
+                  CompressedBlock const& block,
+                  std::size_t block_start_in_chunk)
 {
+  constexpr std::size_t alignment = dbcompiler::io::compressed_block_payload_alignment;
+  std::size_t const header_end    = block_start_in_chunk + block.header_bytes();
+  std::size_t const payload_pad   = (alignment - header_end % alignment) % alignment;
+
+  append_le<std::uint8_t>(body, static_cast<std::uint8_t>(block.algorithm));
+  append_le<std::uint8_t>(body, block.element_width);
+  append_le<std::uint16_t>(body, static_cast<std::uint16_t>(payload_pad));
+  append_le<std::uint32_t>(body, static_cast<std::uint32_t>(block.compressed_sizes.size()));
+  append_le<std::uint64_t>(body, static_cast<std::uint64_t>(block.uncompressed_bytes));
+  append_le<std::uint64_t>(body, static_cast<std::uint64_t>(compression_chunk_bytes));
+  for (std::uint64_t const compressed_size : block.compressed_sizes) {
+    append_le<std::uint64_t>(body, compressed_size);
+  }
+  body.insert(body.end(), payload_pad, 0);
+  body.insert(body.end(), block.payload.begin(), block.payload.end());
+  body.insert(body.end(), alignment - payload_pad, 0);
+}
+
+// Writes one data page: the serialized DATA_PAGE_V2 header followed by the page body assembled
+// from `blocks`. `chunk_first_page_offset` is the file offset of the column chunk's first page
+// header; block payload pads are computed relative to it because the scanner stages and decodes
+// each column chunk from that offset. The page header is serialized before the body is assembled
+// (its length shifts the body, and the body size is independent of the pads).
+PageWriteResult write_page(FileWriter& writer,
+                           std::int64_t chunk_first_page_offset,
+                           std::int64_t num_values,
+                           std::vector<CompressedBlock const*> const& blocks)
+{
+  std::size_t body_bytes = 0;
+  for (CompressedBlock const* block : blocks) {
+    body_bytes += block->block_bytes();
+  }
   DBCOMPILER_EXPECTS(
-    payload.size() <= static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max()),
+    body_bytes <= static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max()),
     "parquet_writer: page payload exceeds 2 GiB; lower data_page_size_bytes");
-  auto const payload_bytes = static_cast<std::int64_t>(payload.size());
 
   parquet_format::PageHeader const header = make_data_page_v2_header(
-    static_cast<std::int32_t>(num_values), static_cast<std::int32_t>(payload_bytes));
+    static_cast<std::int32_t>(num_values), static_cast<std::int32_t>(body_bytes));
   std::string const header_bytes = serialize_compact(header);
-  writer.write(header_bytes);
-  writer.write(payload);
 
-  return {static_cast<std::int64_t>(header_bytes.size()), payload_bytes};
+  std::vector<std::uint8_t> body;
+  body.reserve(body_bytes);
+  std::size_t const body_start_in_chunk =
+    static_cast<std::size_t>(writer.offset() - chunk_first_page_offset) + header_bytes.size();
+  for (CompressedBlock const* block : blocks) {
+    append_block(body, *block, body_start_in_chunk + body.size());
+  }
+
+  writer.write(header_bytes);
+  writer.write(body);
+  return {static_cast<std::int64_t>(header_bytes.size()), static_cast<std::int64_t>(body.size())};
 }
 
 // Assembles the ColumnChunk metadata shared by both column writers.
@@ -666,7 +701,7 @@ parquet_format::ColumnChunk write_fixed_width_column(FileWriter& writer,
     CompressedBlock const block =
       cascaded_compress_block(page_src, page_bytes, element_width, stream, mr);
 
-    PageWriteResult const page = write_page(writer, page_rows, block.bytes);
+    PageWriteResult const page = write_page(writer, first_page_offset, page_rows, {&block});
     total_bytes += page.header_bytes + page.payload_bytes;
     stats.source_bytes += page_bytes;
     stats.stored_bytes += static_cast<std::uint64_t>(page.payload_bytes);
@@ -766,13 +801,9 @@ parquet_format::ColumnChunk write_string_column(FileWriter& writer,
     }
     CompressedBlock const chars_block = snappy_compress_block(host_chars.data(), page_chars);
 
-    // Page payload = framed offsets block followed by framed chars block.
-    std::vector<std::uint8_t> payload;
-    payload.reserve(offsets_block.bytes.size() + chars_block.bytes.size());
-    payload.insert(payload.end(), offsets_block.bytes.begin(), offsets_block.bytes.end());
-    payload.insert(payload.end(), chars_block.bytes.begin(), chars_block.bytes.end());
-
-    PageWriteResult const page = write_page(writer, page_rows, payload);
+    // Page body = framed offsets block followed by framed chars block.
+    PageWriteResult const page =
+      write_page(writer, first_page_offset, page_rows, {&offsets_block, &chars_block});
     total_bytes += page.header_bytes + page.payload_bytes;
     stats.source_bytes += offsets_bytes + page_chars;
     stats.stored_bytes += static_cast<std::uint64_t>(page.payload_bytes);
@@ -963,7 +994,7 @@ int main(int argc, char** argv)
   footer.__set_created_by("dbcompiler nvcomp writer");
   parquet_format::KeyValue framing_version;
   framing_version.__set_key("nvcomp.framing.version");
-  framing_version.__set_value("2");
+  framing_version.__set_value("3");
   footer.__set_key_value_metadata({framing_version});
 
   std::string const footer_bytes = serialize_compact(footer);

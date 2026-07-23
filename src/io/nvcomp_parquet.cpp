@@ -57,7 +57,7 @@ void validate_framing_marker(parquet_format::FileMetaData const& footer)
   if (footer.__isset.key_value_metadata) {
     for (auto const& kv : footer.key_value_metadata) {
       if (kv.key == "nvcomp.framing.version") {
-        DBCOMPILER_EXPECTS(kv.__isset.value && kv.value == "2",
+        DBCOMPILER_EXPECTS(kv.__isset.value && kv.value == "3",
                            "read_file_table_metadata: unsupported nvcomp.framing.version; "
                            "re-encode the file with the current parquet_writer");
         has_framing_marker = true;
@@ -291,10 +291,13 @@ CompressedBlockHeader parse_compressed_block_header(std::uint8_t const* bytes, s
   auto const algorithm      = read_le(0, std::uint8_t{});
   header.algorithm          = static_cast<BlockAlgorithm>(algorithm);
   header.element_width      = read_le(1, std::uint8_t{});
+  header.payload_pad        = read_le(2, std::uint16_t{});
   header.num_chunks         = read_le(4, std::uint32_t{});
   header.uncompressed_bytes = read_le(8, std::uint64_t{});
   header.chunk_bytes        = read_le(16, std::uint64_t{});
   header.header_bytes       = compressed_block_header_bytes(header.num_chunks);
+  DBCOMPILER_EXPECTS(header.payload_pad < compressed_block_payload_alignment,
+                     "parse_compressed_block_header: payload pad exceeds the fixed pad region");
   DBCOMPILER_EXPECTS(size >= header.header_bytes,
                      "parse_compressed_block_header: truncated per-chunk size list");
 
@@ -310,13 +313,22 @@ CompressedBlockHeader parse_compressed_block_header(std::uint8_t const* bytes, s
   }
 
   header.compressed_sizes.resize(header.num_chunks);
-  header.payload_bytes = 0;
+  header.chunk_offsets.resize(header.num_chunks);
+  // Chunk strides are relative to the first chunk, so the walk stays payload-relative. The extent
+  // ends at the last chunk's exact end; with the fixed pad region counted separately,
+  // `block_bytes` is independent of `payload_pad`.
+  std::size_t const payload_offset = header.header_bytes + header.payload_pad;
+  std::size_t payload_cursor       = 0;
+  std::size_t payload_extent       = 0;
   for (std::uint32_t chunk_idx = 0; chunk_idx < header.num_chunks; ++chunk_idx) {
     header.compressed_sizes[chunk_idx] = read_le(
       compressed_block_prefix_bytes + 8 * static_cast<std::size_t>(chunk_idx), std::uint64_t{});
-    header.payload_bytes += header.compressed_sizes[chunk_idx];
+    header.chunk_offsets[chunk_idx] = payload_offset + payload_cursor;
+    payload_extent                  = payload_cursor + header.compressed_sizes[chunk_idx];
+    payload_cursor                  = align_up(payload_extent, compressed_block_payload_alignment);
   }
-  DBCOMPILER_EXPECTS(header.header_bytes + header.payload_bytes <= size,
+  header.block_bytes = header.header_bytes + compressed_block_payload_alignment + payload_extent;
+  DBCOMPILER_EXPECTS(header.block_bytes <= size,
                      "parse_compressed_block_header: compressed payload extends past the block");
   return header;
 }

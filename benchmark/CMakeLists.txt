@@ -13,3 +13,4 @@ target_link_libraries(rle_decode_benchmark PRIVATE dbcompiler)
 
 add_executable(tpch_jit_time_benchmark tpch_jit_time_benchmark.cpp)
 target_link_libraries(tpch_jit_time_benchmark PRIVATE dbcompiler)
+

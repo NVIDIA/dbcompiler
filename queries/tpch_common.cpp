@@ -67,6 +67,22 @@ std::unordered_map<std::string, DataType> orders_schema(DataType::TypeId identif
   };
 }
 
+std::unordered_map<std::string, DataType> customer_schema(DataType::TypeId identifier_type)
+{
+  DBCOMPILER_EXPECTS(identifier_type == DataType::INT32 || identifier_type == DataType::INT64,
+                     "register_and_load_tpch: identifier_type must be INT32 or INT64");
+  return {
+    {"c_custkey", DataType{identifier_type}},
+    {"c_name", DataType{DataType::STRING}},
+    {"c_address", DataType{DataType::STRING}},
+    {"c_nationkey", DataType{identifier_type}},
+    {"c_phone", DataType{DataType::STRING}},
+    {"c_acctbal", DataType{DataType::DECIMAL64, /*scale=*/2}},
+    {"c_mktsegment", DataType{DataType::STRING}},
+    {"c_comment", DataType{DataType::STRING}},
+  };
+}
+
 std::unordered_map<std::string, DataType> part_schema(DataType::TypeId identifier_type)
 {
   DBCOMPILER_EXPECTS(identifier_type == DataType::INT32 || identifier_type == DataType::INT64,
@@ -129,6 +145,7 @@ std::unordered_map<std::string, DataType> schema_for_table(std::string const& ta
 {
   if (table_name == "lineitem") { return lineitem_schema(identifier_type); }
   if (table_name == "orders") { return orders_schema(identifier_type); }
+  if (table_name == "customer") { return customer_schema(identifier_type); }
   if (table_name == "part") { return part_schema(identifier_type); }
   if (table_name == "partsupp") { return partsupp_schema(identifier_type); }
   if (table_name == "supplier") { return supplier_schema(identifier_type); }

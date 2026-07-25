@@ -11,6 +11,8 @@
  */
 
 #include <dbcompiler/error.hpp>
+#include <dbcompiler/io/io_cache.hpp>
+#include <dbcompiler/io/read.hpp>
 #include <dbcompiler/operator/parquet_scan.hpp>
 #include <dbcompiler/table/string_conversion.hpp>
 #include <dbcompiler/utilities/memory.hpp>
@@ -59,20 +61,6 @@ nvcompBatchedCascadedDecompressOpts_t cascaded_decompress_opts(std::size_t eleme
   return opts;
 }
 
-// Reads exactly `bytes` bytes at `offset` from `fd`, retrying partial reads.
-void pread_exact(int fd, std::uint8_t* dst, std::size_t bytes, std::int64_t offset)
-{
-  while (bytes > 0) {
-    ssize_t const bytes_read = ::pread(fd, dst, bytes, static_cast<off_t>(offset));
-    DBCOMPILER_EXPECTS(bytes_read > 0,
-                       "ParquetScanOperator: pread from a parquet file failed or hit EOF",
-                       SystemError);
-    dst += bytes_read;
-    bytes -= static_cast<std::size_t>(bytes_read);
-    offset += bytes_read;
-  }
-}
-
 // Copies per-chunk decompression statuses to the host and fails loudly on any error. This
 // synchronizes `stream`.
 void check_nvcomp_statuses(rmm::device_uvector<nvcompStatus_t> const& statuses,
@@ -94,22 +82,6 @@ void check_nvcomp_statuses(rmm::device_uvector<nvcompStatus_t> const& statuses,
     }
   }
 }
-
-// One `CompressedBlock` of a page body: its parsed framing header and where it starts.
-struct BlockWork {
-  io::CompressedBlockHeader header;
-  std::size_t block_offset = 0;  ///< Byte offset of the block within the page body.
-};
-
-// One data page of the column chunk being decoded.
-struct PageDecodeState {
-  io::PageInfo info;
-  SizeType row_start = 0;  ///< Index of the first row in the row group covered by this page.
-  /// Page body in the raw device copy and in the pinned staging buffer.
-  std::uint8_t const* dev_body  = nullptr;
-  std::uint8_t const* host_body = nullptr;
-  std::vector<BlockWork> blocks;
-};
 
 // Accumulates one nvCOMP batched-decompression call.
 struct DecodeBatch {
@@ -151,13 +123,20 @@ struct DeviceBatchArrays {
   }
 };
 
+// Synchronize a stream when it goes out of scope.
+struct StagingReleaseBarrier {
+  rmm::cuda_stream_view stream;
+
+  ~StagingReleaseBarrier() { stream.synchronize_no_throw(); }
+};
+
 }  // namespace
 
 ParquetScanOperator::ParquetScanOperator(Catalog const* catalog,
                                          std::string table_name,
                                          std::vector<SizeType> projection,
                                          rmm::host_device_async_resource_ref staging_mr)
-  : projection_(std::move(projection)), staging_mr_(staging_mr)
+  : cache_(io::io_cache()), projection_(std::move(projection)), staging_mr_(staging_mr)
 {
   DBCOMPILER_EXPECTS(catalog != nullptr, "ParquetScanOperator: catalog must not be null");
   DBCOMPILER_EXPECTS(!projection_.empty(), "ParquetScanOperator: projection must be non-empty");
@@ -176,12 +155,15 @@ ParquetScanOperator::ParquetScanOperator(Catalog const* catalog,
                        "ParquetScanOperator: row group row count exceeds the SizeType range");
   }
 
-  // Open every backing file once; column chunk reads use pread at footer-recorded offsets.
-  file_descriptors_.reserve(metadata_->paths.size());
-  for (auto const& path : metadata_->paths) {
-    int const fd = ::open(path.c_str(), O_RDONLY);
-    DBCOMPILER_EXPECTS(fd >= 0, "ParquetScanOperator: could not open a parquet file", SystemError);
-    file_descriptors_.push_back(fd);
+  // Open every backing file once. Cache loads open their own descriptor.
+  if (cache_ == nullptr) {
+    file_descriptors_.reserve(metadata_->paths.size());
+    for (auto const& path : metadata_->paths) {
+      int const fd = ::open(path.c_str(), O_RDONLY);
+      DBCOMPILER_EXPECTS(
+        fd >= 0, "ParquetScanOperator: could not open a parquet file", SystemError);
+      file_descriptors_.push_back(fd);
+    }
   }
 }
 
@@ -232,20 +214,42 @@ std::unique_ptr<Column> ParquetScanOperator::decode_column(SizeType row_group_id
   // Element width of the page values block: the fixed value width, or int64 offsets for strings.
   std::size_t const element_width =
     is_string ? sizeof(std::int64_t) : fixed_element_size(type.type_id());
-  std::size_t const num_blocks_per_page = is_string ? 2 : 1;
+  std::size_t const expected_blocks_per_page = is_string ? 2 : 1;
 
-  // --- Phase 1: pread the row group's column chunk into a pinned staging buffer, then copy the
-  // raw bytes to the device in one transfer.
+  // --- Phase 1: obtain the column chunk's bytes in pinned host memory, then copy them to the
+  // device in one transfer. With the I/O cache enabled the bytes come from the cache — a hit skips
+  // the disk read — and stay pinned via `cached_chunk` until this function returns. Otherwise the
+  // chunk is pread into a transient staging buffer.
   //
-  // Host writes to the pinned staging buffer are not ordered by the CUDA stream, so the buffer
-  // must only be freed after a sync of `stream` covering its device accesses; otherwise a later
-  // allocation reusing the block could race with in-flight DMA. The final status checks below
-  // establish that.
+  // Neither holder's release is ordered against `stream`: dropping the cache pin lets another
+  // thread evict the entry and reuse its pinned block for a fresh disk read, and the transient
+  // buffer goes back to the staging pool. Both must therefore outlive the H2D copy, which
+  // `staging_barrier` below enforces on every exit path.
   auto const staged_bytes = static_cast<std::size_t>(col_chunk.total_compressed_size);
-  rmm::device_buffer staging_buf(staged_bytes, stream, staging_mr_);
-  auto* staging = static_cast<std::uint8_t*>(staging_buf.data());
-  pread_exact(
-    file_descriptors_[row_group.file_idx], staging, staged_bytes, col_chunk.data_page_offset);
+  io::CachedColumnChunkHandle cached_chunk;
+  rmm::device_buffer staging_buf;
+  std::uint8_t const* staging = nullptr;
+  if (staged_bytes > 0) {
+    if (cache_ != nullptr) {
+      cached_chunk = cache_->get_chunk(
+        metadata_->paths[row_group.file_idx], col_chunk.data_page_offset, staged_bytes);
+      staging = cached_chunk.data();
+    } else {
+      staging_buf       = rmm::device_buffer(staged_bytes, stream, staging_mr_);
+      auto* staging_dst = static_cast<std::uint8_t*>(staging_buf.data());
+      io::pread_exact(file_descriptors_[row_group.file_idx],
+                      staging_dst,
+                      staged_bytes,
+                      col_chunk.data_page_offset);
+      staging = staging_dst;
+    }
+  }
+
+  // Declared after `cached_chunk` and `staging_buf`, so when this object is destroyed, it
+  // synchronizes the stream before either is released. Everything below can throw (layout parsing,
+  // validation, allocation, nvCOMP setup), and unwinding without the synchronization would free the
+  // host bytes while the DMA still reads them.
+  StagingReleaseBarrier const staging_barrier{stream};
 
   rmm::device_buffer raw_dev(staged_bytes, stream, mr);
   DBCOMPILER_CUDA_TRY(
@@ -257,45 +261,14 @@ std::unique_ptr<Column> ParquetScanOperator::decode_column(SizeType row_group_id
     reinterpret_cast<std::uintptr_t>(raw_dev_base) % io::compressed_block_payload_alignment == 0,
     "ParquetScanOperator: staged column chunk base is misaligned");
 
-  // --- Phase 2: walk the column chunk's page headers on the host.
-  std::vector<io::PageInfo> const page_infos =
-    io::parse_page_headers(staging, staged_bytes, col_chunk.num_values);
-  std::vector<PageDecodeState> pages;
-  pages.reserve(page_infos.size());
-  SizeType page_row_start = 0;
-  for (auto const& info : page_infos) {
-    DBCOMPILER_EXPECTS(info.num_values > 0, "ParquetScanOperator: page has no values");
-    PageDecodeState page;
-    page.info      = info;
-    page.row_start = page_row_start;
-    page.host_body = staging + info.body_offset;
-    page.dev_body  = raw_dev_base + info.body_offset;
-    pages.push_back(page);
-    page_row_start += static_cast<SizeType>(info.num_values);
-  }
-
-  // --- Phase 3: parse every page's CompressedBlock framing headers from the staging buffer.
-  for (PageDecodeState& page : pages) {
-    std::size_t const body_bytes = static_cast<std::size_t>(page.info.page_size);
-    std::size_t block_offset     = 0;
-    for (std::size_t block_idx = 0; block_idx < num_blocks_per_page; ++block_idx) {
-      DBCOMPILER_EXPECTS(block_offset < body_bytes,
-                         "ParquetScanOperator: page body is missing an expected block");
-      page.blocks.push_back(BlockWork{
-        io::parse_compressed_block_header(page.host_body + block_offset, body_bytes - block_offset),
-        block_offset});
-      io::CompressedBlockHeader const& header = page.blocks.back().header;
-      // The in-place decode below relies on the writer aligning every chunk relative to the
-      // column chunk start.
-      DBCOMPILER_EXPECTS(
-        (page.info.body_offset + block_offset + header.header_bytes + header.payload_pad) %
-            io::compressed_block_payload_alignment ==
-          0,
-        "ParquetScanOperator: block payload is misaligned relative to the column "
-        "chunk start");
-      block_offset += header.block_bytes;
-    }
-  }
+  // --- Phase 2: get the chunk's parsed page/framing layout. The host-side walk overlaps with the
+  // H2D copy above.
+  std::shared_ptr<io::ParquetColumnChunkLayout const> const layout =
+    cached_chunk ? cache_->chunk_layout(cached_chunk)
+                 : std::make_shared<io::ParquetColumnChunkLayout const>(
+                     io::parse_column_chunk_layout(staging, staged_bytes));
+  DBCOMPILER_EXPECTS(layout->num_rows == num_rows,
+                     "ParquetScanOperator: column chunk row count does not match its row group");
 
   // --- Phase 4: validate the blocks and assemble the batched decode work.
   // Fixed-width values and string offsets decode directly into their final buffers (the offsets are
@@ -342,7 +315,10 @@ std::unique_ptr<Column> ParquetScanOperator::decode_column(SizeType row_group_id
   DecodeBatch chars_batch;   // Snappy: string characters
   std::int64_t total_chars = 0;
 
-  for (PageDecodeState const& page : pages) {
+  for (io::ParquetPageLayout const& page : layout->pages) {
+    DBCOMPILER_EXPECTS(
+      page.blocks.size() == expected_blocks_per_page,
+      "ParquetScanOperator: page compressed-block count does not match the column type");
     io::CompressedBlockHeader const& values_header = page.blocks[0].header;
     DBCOMPILER_EXPECTS(!is_string || values_header.element_width == sizeof(std::int64_t),
                        "ParquetScanOperator: string offsets block is not int64");
@@ -390,7 +366,7 @@ std::unique_ptr<Column> ParquetScanOperator::decode_column(SizeType row_group_id
 
   // Appends one block's chunks to `batch`; decoded chunks land contiguously at `dst_base`.
   auto const add_block_chunks = [&](DecodeBatch& batch,
-                                    BlockWork const& block,
+                                    io::ParquetPageCompressedBlock const& block,
                                     std::uint8_t const* dev_body,
                                     std::uint8_t* dst_base) {
     for (std::uint32_t chunk_idx = 0; chunk_idx < block.header.num_chunks; ++chunk_idx) {
@@ -403,21 +379,22 @@ std::unique_ptr<Column> ParquetScanOperator::decode_column(SizeType row_group_id
 
   auto* out_base         = static_cast<std::uint8_t*>(out_data->data());
   std::int64_t char_base = 0;  // offset of the current page's chars in the packed chars buffer
-  for (PageDecodeState const& page : pages) {
+  for (io::ParquetPageLayout const& page : layout->pages) {
+    std::uint8_t const* dev_body = raw_dev_base + page.info.body_offset;
     if (is_string) {
       add_block_chunks(
         values_batch,
         page.blocks[0],
-        page.dev_body,
+        dev_body,
         global_offsets_base + (static_cast<std::size_t>(page.row_start) + 1) * element_width);
 
-      BlockWork const& chars_block = page.blocks[1];
-      add_block_chunks(chars_batch, chars_block, page.dev_body, chars_base_ptr + char_base);
+      io::ParquetPageCompressedBlock const& chars_block = page.blocks[1];
+      add_block_chunks(chars_batch, chars_block, dev_body, chars_base_ptr + char_base);
       char_base += static_cast<std::int64_t>(chars_block.header.uncompressed_bytes);
     } else {
       add_block_chunks(values_batch,
                        page.blocks[0],
-                       page.dev_body,
+                       dev_body,
                        out_base + static_cast<std::size_t>(page.row_start) * element_width);
     }
   }
@@ -499,9 +476,8 @@ std::unique_ptr<Column> ParquetScanOperator::decode_column(SizeType row_group_id
     column = std::make_unique<Column>(type, num_rows, Buffer{std::move(out_data)});
   }
 
-  // Fail loudly if any nvCOMP chunk reported a decode error. The check synchronizes the stream,
-  // which also makes the pinned staging buffer safe to release back to `staging_mr_` when this
-  // function returns (the values check always runs because every page carries a values block).
+  // Fail loudly if any nvCOMP chunk reported a decode error.
+
   if (values_batch.num_chunks() > 0) {
     check_nvcomp_statuses(values_statuses, "cascaded values block", stream);
   }

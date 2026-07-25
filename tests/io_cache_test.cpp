@@ -1,0 +1,311 @@
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights
+ * reserved. SPDX-License-Identifier: LicenseRef-NvidiaProprietary
+ *
+ * NVIDIA CORPORATION, its affiliates and licensors retain all intellectual
+ * property and proprietary rights in and to this material, related
+ * documentation and any modifications thereto. Any use, reproduction,
+ * disclosure or distribution of this material and related documentation
+ * without an express license agreement from NVIDIA CORPORATION or
+ * its affiliates is strictly prohibited.
+ */
+
+#include <dbcompiler/error.hpp>
+#include <dbcompiler/io/io_cache.hpp>
+
+#include <gtest/gtest.h>
+
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace {
+
+using dbcompiler::io::CachedColumnChunkHandle;
+using dbcompiler::io::IOCache;
+using dbcompiler::io::IOCacheConfig;
+using dbcompiler::io::ParquetColumnChunkLayout;
+
+// A deterministic byte pattern so any window/offset mixup shows up as a content mismatch.
+std::uint8_t pattern_byte(std::size_t file_offset)
+{ return static_cast<std::uint8_t>((file_offset * 131 + 17) & 0xff); }
+
+/// Writes a patterned scratch file in the working directory (a real filesystem, so the O_DIRECT
+/// tests work; tmpfs rejects O_DIRECT opens) and removes it on destruction.
+class PatternFile {
+ public:
+  explicit PatternFile(std::size_t bytes, std::string const& name_suffix = "")
+    : path_("io_cache_test_scratch" + name_suffix + ".bin")
+  {
+    std::vector<char> contents(bytes);
+    for (std::size_t byte_idx = 0; byte_idx < bytes; ++byte_idx) {
+      contents[byte_idx] = static_cast<char>(pattern_byte(byte_idx));
+    }
+    std::ofstream out(path_, std::ios::binary | std::ios::trunc);
+    out.write(contents.data(), static_cast<std::streamsize>(contents.size()));
+    EXPECT_TRUE(out.good());
+  }
+
+  ~PatternFile() { std::filesystem::remove(path_); }
+
+  [[nodiscard]] std::string const& path() const { return path_; }
+
+ private:
+  std::string path_;
+};
+
+class BytesFile {
+ public:
+  explicit BytesFile(std::vector<std::uint8_t> const& contents)
+    : path_("io_cache_layout_test_scratch.bin")
+  {
+    std::ofstream out(path_, std::ios::binary | std::ios::trunc);
+    out.write(reinterpret_cast<char const*>(contents.data()),
+              static_cast<std::streamsize>(contents.size()));
+    EXPECT_TRUE(out.good());
+  }
+
+  ~BytesFile() { std::filesystem::remove(path_); }
+
+  [[nodiscard]] std::string const& path() const { return path_; }
+
+ private:
+  std::string path_;
+};
+
+std::vector<std::uint8_t> minimal_column_chunk()
+{
+  // Compact-protocol PageHeader for one uncompressed DATA_PAGE_V2 containing one required
+  // NVCOMP-encoded value. Its body is one empty-but-structurally-valid CompressedBlock.
+  std::vector<std::uint8_t> bytes = {
+    0x15, 0x06,  // type = DATA_PAGE_V2
+    0x15, 0x40,  // uncompressed_page_size = 32
+    0x15, 0x40,  // compressed_page_size = 32
+    0x5c,        // data_page_header_v2 struct
+    0x15, 0x02,  // num_values = 1
+    0x15, 0x00,  // num_nulls = 0
+    0x15, 0x02,  // num_rows = 1
+    0x15, 0x14,  // encoding = NVCOMP
+    0x15, 0x00,  // definition_levels_byte_length = 0
+    0x15, 0x00,  // repetition_levels_byte_length = 0
+    0x12,        // is_compressed = false
+    0x00,        // end DataPageHeaderV2
+    0x00         // end PageHeader
+  };
+  std::size_t const body_offset = bytes.size();
+  std::size_t const body_bytes  = dbcompiler::io::compressed_block_header_bytes(0) +
+                                  dbcompiler::io::compressed_block_payload_alignment;
+  bytes.resize(body_offset + body_bytes, 0);
+  bytes[body_offset]     = static_cast<std::uint8_t>(dbcompiler::io::BlockAlgorithm::cascaded);
+  bytes[body_offset + 1] = static_cast<std::uint8_t>(sizeof(std::int32_t));
+  std::uint16_t const payload_pad =
+    static_cast<std::uint16_t>((dbcompiler::io::compressed_block_payload_alignment -
+                                (body_offset + dbcompiler::io::compressed_block_header_bytes(0)) %
+                                  dbcompiler::io::compressed_block_payload_alignment) %
+                               dbcompiler::io::compressed_block_payload_alignment);
+  std::memcpy(bytes.data() + body_offset + 2, &payload_pad, sizeof(payload_pad));
+  return bytes;
+}
+
+void expect_pattern(CachedColumnChunkHandle const& chunk, std::int64_t offset, std::size_t bytes)
+{
+  ASSERT_TRUE(static_cast<bool>(chunk));
+  ASSERT_EQ(chunk.size(), bytes);
+  std::uint8_t const* data = chunk.data();
+  for (std::size_t byte_idx = 0; byte_idx < bytes; ++byte_idx) {
+    ASSERT_EQ(data[byte_idx], pattern_byte(static_cast<std::size_t>(offset) + byte_idx))
+      << "mismatch at chunk byte " << byte_idx;
+  }
+}
+
+/// Number of descriptors the process currently has open, from procfs.
+std::size_t open_descriptor_count()
+{
+  std::size_t count = 0;
+  for (auto const& entry : std::filesystem::directory_iterator("/proc/self/fd")) {
+    static_cast<void>(entry);
+    ++count;
+  }
+  return count;
+}
+
+IOCacheConfig small_pool_config()
+{
+  IOCacheConfig config;
+  config.initial_pool_bytes = std::size_t{1} << 20;
+  return config;
+}
+
+TEST(IOCacheTest, LoadsAndHitsBufferedChunks)
+{
+  PatternFile file(1 << 16);
+  IOCache cache(small_pool_config());
+
+  // Deliberately unaligned offset and size.
+  std::int64_t const offset     = 4097;
+  std::size_t const bytes       = 12345;
+  CachedColumnChunkHandle first = cache.get_chunk(file.path(), offset, bytes);
+  expect_pattern(first, offset, bytes);
+
+  // A hit returns the same retained bytes without growing the cache.
+  std::size_t const bytes_after_load = cache.cached_bytes();
+  CachedColumnChunkHandle second     = cache.get_chunk(file.path(), offset, bytes);
+  EXPECT_EQ(second.data(), first.data());
+  EXPECT_EQ(cache.cached_bytes(), bytes_after_load);
+
+  // A different size for a cached chunk is a caller bug.
+  EXPECT_THROW((void)cache.get_chunk(file.path(), offset, bytes + 1), dbcompiler::LogicError);
+}
+
+TEST(IOCacheTest, LoadsDirectIOChunks)
+{
+  PatternFile file(1 << 16);
+  IOCacheConfig config = small_pool_config();
+  config.direct_io     = true;
+  IOCache cache(config);
+
+  // Aligned starts with unaligned sizes exercise the rounded-up read length; the tail chunk's
+  // rounded extent ends exactly at EOF, the tightest window the writer's padding guarantees.
+  struct ChunkRequest {
+    std::int64_t offset;
+    std::size_t bytes;
+  };
+  ChunkRequest const requests[] = {{4096, 12345}, {0, 100}, {(1 << 16) - 4096, 777}};
+  for (ChunkRequest const& request : requests) {
+    CachedColumnChunkHandle chunk = cache.get_chunk(file.path(), request.offset, request.bytes);
+    expect_pattern(chunk, request.offset, request.bytes);
+  }
+}
+
+TEST(IOCacheTest, RejectsUnalignedDirectIOChunks)
+{
+  PatternFile file(1 << 16);
+  IOCacheConfig config = small_pool_config();
+  config.direct_io     = true;
+  IOCache cache(config);
+
+  // Files without the writer's column-chunk file alignment must fail loudly in direct mode.
+  EXPECT_THROW((void)cache.get_chunk(file.path(), 4097, 100), dbcompiler::LogicError);
+}
+
+TEST(IOCacheTest, AcceptsAnUnalignedByteBudget)
+{
+  std::size_t const bytes = 512;
+  PatternFile file(1 << 16);
+  // Budgets come from `DBCOMPILER_IO_CACHE_BYTES`, so they are arbitrary byte counts, while the
+  // pinned pool they size requires a 256-byte-aligned initial size.
+  IOCacheConfig config = small_pool_config();
+  config.budget_bytes  = 1000;
+  IOCache cache(config);
+
+  CachedColumnChunkHandle chunk = cache.get_chunk(file.path(), 0, bytes);
+  expect_pattern(chunk, 0, bytes);
+}
+
+TEST(IOCacheTest, DoesNotRetainDescriptorsPerFile)
+{
+  std::size_t const bytes = 1024;
+  IOCache cache(small_pool_config());
+
+  // The cache is process-lifetime and never drops a file's slot, so a descriptor retained per
+  // loaded path would accumulate until the process hits its descriptor limit.
+  std::size_t const baseline_descriptors = open_descriptor_count();
+  for (int file_idx = 0; file_idx < 16; ++file_idx) {
+    PatternFile file(1 << 12, std::to_string(file_idx));
+    CachedColumnChunkHandle chunk = cache.get_chunk(file.path(), 0, bytes);
+    expect_pattern(chunk, 0, bytes);
+  }
+  EXPECT_EQ(open_descriptor_count(), baseline_descriptors);
+}
+
+TEST(IOCacheTest, EvictsLeastRecentlyUsedButSkipsPinned)
+{
+  PatternFile file(1 << 16);
+  std::size_t const bytes = 8192;
+  IOCacheConfig config    = small_pool_config();
+  config.budget_bytes     = 2 * bytes;
+  IOCache cache(config);
+
+  {
+    (void)cache.get_chunk(file.path(), 0, bytes);
+  }
+  {
+    (void)cache.get_chunk(file.path(), 8192, bytes);
+  }
+  EXPECT_EQ(cache.cached_bytes(), 2 * bytes);
+
+  // A third chunk exceeds the budget and evicts the least recently used one (offset 0).
+  {
+    (void)cache.get_chunk(file.path(), 16384, bytes);
+  }
+  EXPECT_EQ(cache.cached_bytes(), 2 * bytes);
+
+  // Pinned entries survive eviction: hold every cached chunk and load one more. The budget is
+  // soft, so the cache overshoots instead of evicting a pinned entry.
+  CachedColumnChunkHandle pinned_a = cache.get_chunk(file.path(), 8192, bytes);
+  CachedColumnChunkHandle pinned_b = cache.get_chunk(file.path(), 16384, bytes);
+  CachedColumnChunkHandle extra    = cache.get_chunk(file.path(), 24576, bytes);
+  EXPECT_EQ(cache.cached_bytes(), 3 * bytes);
+  expect_pattern(pinned_a, 8192, bytes);
+  expect_pattern(pinned_b, 16384, bytes);
+  expect_pattern(extra, 24576, bytes);
+
+  // Once released, the overshoot resolves on the next load.
+  pinned_a.reset();
+  pinned_b.reset();
+  extra.reset();
+  {
+    (void)cache.get_chunk(file.path(), 0, bytes);
+  }
+  EXPECT_LE(cache.cached_bytes(), 2 * bytes);
+}
+
+TEST(IOCacheTest, DeduplicatesConcurrentLoads)
+{
+  PatternFile file(1 << 20);
+  IOCache cache(small_pool_config());
+
+  // All threads request the same chunk; every handle must expose the same retained bytes.
+  std::size_t const bytes   = 1 << 19;
+  constexpr int num_threads = 8;
+  std::vector<std::uint8_t const*> seen(num_threads, nullptr);
+  {
+    std::vector<std::thread> threads;
+    threads.reserve(num_threads);
+    for (int thread_idx = 0; thread_idx < num_threads; ++thread_idx) {
+      threads.emplace_back([&, thread_idx] {
+        CachedColumnChunkHandle chunk              = cache.get_chunk(file.path(), 512, bytes);
+        seen[static_cast<std::size_t>(thread_idx)] = chunk.data();
+      });
+    }
+    for (std::thread& thread : threads) {
+      thread.join();
+    }
+  }
+  for (int thread_idx = 1; thread_idx < num_threads; ++thread_idx) {
+    EXPECT_EQ(seen[static_cast<std::size_t>(thread_idx)], seen[0]);
+  }
+  EXPECT_EQ(cache.cached_bytes(), bytes);
+}
+
+TEST(IOCacheTest, MemoizesChunkLayout)
+{
+  std::vector<std::uint8_t> const bytes = minimal_column_chunk();
+  BytesFile file(bytes);
+  IOCache cache(small_pool_config());
+  CachedColumnChunkHandle chunk = cache.get_chunk(file.path(), 0, bytes.size());
+
+  std::shared_ptr<ParquetColumnChunkLayout const> first  = cache.chunk_layout(chunk);
+  std::shared_ptr<ParquetColumnChunkLayout const> second = cache.chunk_layout(chunk);
+  EXPECT_EQ(first.get(), second.get());
+  EXPECT_EQ(first->num_rows, 1);
+  ASSERT_EQ(first->pages.size(), 1);
+  EXPECT_EQ(first->pages[0].blocks.size(), 1);
+}
+
+}  // namespace

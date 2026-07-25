@@ -13,9 +13,11 @@
 #include "helper.hpp"
 
 #include <dbcompiler/error.hpp>
+#include <dbcompiler/io/io_cache.hpp>
 #include <dbcompiler/runtime/thp_host_memory_resource.hpp>
 #include <dbcompiler/table/cudf_conversion.hpp>
 #include <dbcompiler/utilities/helper.hpp>
+#include <dbcompiler/utilities/parse.hpp>
 
 #include <cudf/copying.hpp>
 #include <cudf/io/parquet.hpp>
@@ -215,7 +217,7 @@ std::size_t host_memory_pool_size(std::size_t allocation_alignment)
                      "host_memory_pool_size: allocation alignment must be a multiple of 256 B");
 
   if (char const* const override_bytes = std::getenv("DBCOMPILER_HOST_POOL_BYTES")) {
-    std::size_t const requested = std::strtoull(override_bytes, nullptr, 10);
+    std::size_t const requested = dbcompiler::parse_byte_count(override_bytes);
     DBCOMPILER_EXPECTS(requested >= allocation_alignment,
                        "DBCOMPILER_HOST_POOL_BYTES must be at least the allocation alignment");
     return requested / allocation_alignment * allocation_alignment;
@@ -262,17 +264,23 @@ MemoryResources make_query_mr(InputLocation input_location)
     storage = rmm::device_async_resource_ref{*host_pool};
   }
 
-  // Pinned staging for file scans. The pool grows on demand past the initial 8 GiB.
+  // Pinned staging for file scans. The pool grows on demand past the initial 8 GiB. When the
+  // I/O cache is enabled its pool is also served as the staging resource, so the process keeps a
+  // single pinned host-memory pool.
   constexpr std::size_t pinned_staging_pool_bytes = std::size_t{8} << 30;
   std::unique_ptr<rmm::mr::pinned_host_memory_resource> pinned_mr;
   std::unique_ptr<rmm::mr::pool_memory_resource<rmm::mr::pinned_host_memory_resource>> pinned_pool;
   std::optional<rmm::host_device_async_resource_ref> staging;
   if (input_location == InputLocation::file) {
-    pinned_mr = std::make_unique<rmm::mr::pinned_host_memory_resource>();
-    pinned_pool =
-      std::make_unique<rmm::mr::pool_memory_resource<rmm::mr::pinned_host_memory_resource>>(
-        pinned_mr.get(), pinned_staging_pool_bytes);
-    staging.emplace(*pinned_pool);
+    if (dbcompiler::io::IOCache* const io_cache = dbcompiler::io::io_cache()) {
+      staging.emplace(io_cache->pinned_resource());
+    } else {
+      pinned_mr = std::make_unique<rmm::mr::pinned_host_memory_resource>();
+      pinned_pool =
+        std::make_unique<rmm::mr::pool_memory_resource<rmm::mr::pinned_host_memory_resource>>(
+          pinned_mr.get(), pinned_staging_pool_bytes);
+      staging.emplace(*pinned_pool);
+    }
   }
 
   return MemoryResources{std::move(cuda_mr),

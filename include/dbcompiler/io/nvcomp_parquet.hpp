@@ -61,7 +61,6 @@ struct FileColumnChunkMetadata {
   std::int64_t data_page_offset;       ///< Absolute file offset of the first page header.
   std::int64_t total_compressed_size;  ///< Page headers plus stored page bodies, in bytes (equal to
                                        ///< the column chunk's size in the file).
-  std::int64_t num_values;             ///< Values in the chunk; equals the row group's row count.
 };
 
 /// One row group: its row count and the column chunks of the projected columns, in schema order.
@@ -123,16 +122,14 @@ struct PageInfo {
  *
  * @param[in] column_chunk      Host pointer to the column chunk's page stream.
  * @param[in] column_chunk_size Byte size of the page stream.
- * @param[in] expected_values   Expected total `num_values` across the pages.
  *
  * @return The pages in stream order.
  *
- * @throw LogicError if the stream is malformed or the value count does not add up.
+ * @throw LogicError if the stream is malformed.
  * @throw NotImplementedError for page types or encodings this reader does not support.
  */
 [[nodiscard]] std::vector<PageInfo> parse_page_headers(std::uint8_t const* column_chunk,
-                                                       std::size_t column_chunk_size,
-                                                       std::int64_t expected_values);
+                                                       std::size_t column_chunk_size);
 
 /// Compressor that produced a `CompressedBlock` (framing header `algorithm` field).
 enum class BlockAlgorithm : std::uint8_t { cascaded = 0, snappy = 1 };
@@ -147,6 +144,20 @@ enum class BlockAlgorithm : std::uint8_t { cascaded = 0, snappy = 1 };
  * framing header and its first chunk.
  */
 constexpr std::size_t compressed_block_payload_alignment = 8;
+
+/**
+ * @brief File alignment the writer guarantees for every column chunk's start
+ * (`data_page_offset`), including a pad after the last column chunk before the footer.
+ *
+ * Together the two guarantees mean the rounded-up extent `align_up(data_page_offset +
+ * total_compressed_size)` of every chunk stays inside the file, so the direct-I/O load path of
+ * the Parquet scan can read `align_up(total_compressed_size)` bytes at `data_page_offset`
+ * with no offset windowing, EOF handling, or payload copies. O_DIRECT requires the file offset,
+ * transfer size, and buffer address to be aligned to the device's logical block size; 4096
+ * covers both 512-byte and 4K-sector devices. The footer's `total_compressed_size` stays exact
+ * (the pad is not part of the chunk).
+ */
+constexpr std::size_t column_chunk_file_alignment = 4096;
 
 /**
  * @brief Parsed framing header of one `CompressedBlock` inside a page body.
@@ -205,5 +216,43 @@ constexpr std::size_t compressed_block_prefix_bytes = compressed_block_header_by
  */
 [[nodiscard]] CompressedBlockHeader parse_compressed_block_header(std::uint8_t const* bytes,
                                                                   std::size_t size);
+
+/// One `CompressedBlock` of a page body: its parsed framing header and where it starts.
+struct ParquetPageCompressedBlock {
+  CompressedBlockHeader header;
+  std::size_t block_offset = 0;  ///< Byte offset of the block within the page body.
+};
+
+/// One data page of a parsed column chunk.
+struct ParquetPageLayout {
+  PageInfo info;
+  SizeType row_start = 0;  ///< Index of the first chunk row covered by this page.
+  std::vector<ParquetPageCompressedBlock> blocks;  ///< Blocks in page-body stream order.
+};
+
+/**
+ * @brief Host-parsed directory of one column chunk: its pages and their CompressedBlock framing.
+ *
+ * Stored in the IOCache (see `IOCache::chunk_layout`) such that repeated scans of a cached chunk
+ * can skip the thrift and framing walks.
+ */
+struct ParquetColumnChunkLayout {
+  std::vector<ParquetPageLayout> pages;
+  SizeType num_rows = 0;
+};
+
+/**
+ * @brief Walks one staged column chunk and parses its pages and compressed block framing headers.
+ *
+ * @param[in] column_chunk      Host pointer to the column chunk's page stream.
+ * @param[in] column_chunk_size Byte size of the page stream.
+ *
+ * @return The parsed layout, pages in stream order.
+ *
+ * @throw LogicError if the stream is malformed or a block payload breaks the alignment guarantee.
+ * @throw NotImplementedError for page types or encodings this reader does not support.
+ */
+[[nodiscard]] ParquetColumnChunkLayout parse_column_chunk_layout(std::uint8_t const* column_chunk,
+                                                                 std::size_t column_chunk_size);
 
 }  // namespace dbcompiler::io

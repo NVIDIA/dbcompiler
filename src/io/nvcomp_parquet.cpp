@@ -20,6 +20,7 @@
 
 #include <cstring>
 #include <fstream>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <string>
@@ -218,8 +219,8 @@ FileTableMetadata read_file_table_metadata(std::vector<std::string> paths,
                            "read_file_table_metadata: column chunk value count does not match "
                            "the row group row count");
 
-        row_group_meta.column_chunks.push_back(FileColumnChunkMetadata{
-          chunk_meta.data_page_offset, chunk_meta.total_compressed_size, chunk_meta.num_values});
+        row_group_meta.column_chunks.push_back(
+          FileColumnChunkMetadata{chunk_meta.data_page_offset, chunk_meta.total_compressed_size});
       }
       metadata.num_rows += row_group_meta.num_rows;
       metadata.row_groups.push_back(std::move(row_group_meta));
@@ -230,12 +231,10 @@ FileTableMetadata read_file_table_metadata(std::vector<std::string> paths,
 }
 
 std::vector<PageInfo> parse_page_headers(std::uint8_t const* column_chunk,
-                                         std::size_t column_chunk_size,
-                                         std::int64_t expected_values)
+                                         std::size_t column_chunk_size)
 {
   std::vector<PageInfo> pages;
-  std::int64_t total_values = 0;
-  std::size_t pos           = 0;
+  std::size_t pos = 0;
   while (pos < column_chunk_size) {
     parquet_format::PageHeader header;
     std::uint32_t const header_bytes =
@@ -268,12 +267,8 @@ std::vector<PageInfo> parse_page_headers(std::uint8_t const* column_chunk,
                        "parse_page_headers: page body extends past the column chunk");
 
     pages.push_back(PageInfo{body_offset, header.compressed_page_size, page.num_values});
-    total_values += page.num_values;
     pos = body_offset + body_bytes;
   }
-  DBCOMPILER_EXPECTS(total_values == expected_values,
-                     "parse_page_headers: page value counts do not add up to the column chunk's "
-                     "value count");
   return pages;
 }
 
@@ -331,6 +326,48 @@ CompressedBlockHeader parse_compressed_block_header(std::uint8_t const* bytes, s
   DBCOMPILER_EXPECTS(header.block_bytes <= size,
                      "parse_compressed_block_header: compressed payload extends past the block");
   return header;
+}
+
+ParquetColumnChunkLayout parse_column_chunk_layout(std::uint8_t const* column_chunk,
+                                                   std::size_t column_chunk_size)
+{
+  std::vector<PageInfo> const page_infos = parse_page_headers(column_chunk, column_chunk_size);
+  ParquetColumnChunkLayout layout;
+  layout.pages.reserve(page_infos.size());
+  SizeType row_start = 0;
+  for (PageInfo const& info : page_infos) {
+    DBCOMPILER_EXPECTS(info.num_values > 0, "parse_column_chunk_layout: page has no values");
+    ParquetPageLayout page;
+    page.info                    = info;
+    page.row_start               = row_start;
+    std::size_t const body_bytes = static_cast<std::size_t>(info.page_size);
+    std::size_t block_offset     = 0;
+    DBCOMPILER_EXPECTS(body_bytes > 0,
+                       "parse_column_chunk_layout: page body has no compressed blocks");
+    while (block_offset < body_bytes) {
+      CompressedBlockHeader header = parse_compressed_block_header(
+        column_chunk + info.body_offset + block_offset, body_bytes - block_offset);
+      // The scan decompresses chunks in place, which relies on the writer aligning every chunk
+      // relative to the column chunk start.
+      DBCOMPILER_EXPECTS(
+        (info.body_offset + block_offset + header.header_bytes + header.payload_pad) %
+            compressed_block_payload_alignment ==
+          0,
+        "parse_column_chunk_layout: block payload is misaligned relative to the column chunk "
+        "start");
+      std::size_t const block_bytes = header.block_bytes;
+      page.blocks.push_back(ParquetPageCompressedBlock{std::move(header), block_offset});
+      block_offset += block_bytes;
+    }
+    DBCOMPILER_EXPECTS(
+      static_cast<std::uint64_t>(info.num_values) <=
+        static_cast<std::uint64_t>(std::numeric_limits<SizeType>::max() - row_start),
+      "parse_column_chunk_layout: column chunk row count exceeds the SizeType range");
+    row_start += static_cast<SizeType>(info.num_values);
+    layout.pages.push_back(std::move(page));
+  }
+  layout.num_rows = row_start;
+  return layout;
 }
 
 }  // namespace dbcompiler::io

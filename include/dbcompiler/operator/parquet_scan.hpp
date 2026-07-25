@@ -29,6 +29,10 @@
 
 namespace dbcompiler {
 
+namespace io {
+class IOCache;
+}  // namespace io
+
 /**
  * @brief Source operator that streams Parquet files from disk in row-group partitions.
  *
@@ -36,7 +40,9 @@ namespace dbcompiler {
  * performs I/O and decoding during query execution: each `execute()` call reads from the
  * NVCOMP-parquet files with `pread` into pinned host memory, copies the compressed bytes to the
  * device, and decompresses them there with nvCOMP. The emitted partition is an owning, dense
- * `Table` allocated from the `mr` passed to `execute()`.
+ * `Table` allocated from the `mr` passed to `execute()`. When the process-wide I/O cache is enabled
+ * (see `io::io_cache`), chunk bytes and their parsed layouts come from the cache instead, so
+ * repeated scans skip the disk read and the host-side parse.
  *
  * Each `execute()` call emits exactly one row group as one partition, so the files' row-group
  * size decides the streaming granularity. Row groups are never split or packed together.
@@ -88,9 +94,11 @@ class ParquetScanOperator : public Operator {
                                                       rmm::device_async_resource_ref mr);
 
   io::FileTableMetadata const* metadata_;  ///< Owned by the catalog.
+  io::IOCache* cache_;                     ///< Process-wide chunk cache, or null when disabled.
   std::vector<DataType> column_types_;     ///< Types of the projected columns, projection order.
   std::vector<SizeType> projection_;
-  std::vector<int> file_descriptors_;  ///< One open descriptor per backing file.
+  /// One open descriptor per backing file, empty when `cache_` is set: cache loads open their own.
+  std::vector<int> file_descriptors_;
 
   /// Pinned memory resource the staging scratch buffers are allocated from.
   rmm::host_device_async_resource_ref staging_mr_;

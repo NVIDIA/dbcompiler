@@ -139,6 +139,10 @@ add_executable(parquet_loader_test parquet_loader_test.cpp)
 target_link_libraries(parquet_loader_test PRIVATE dbcompiler GTest::gtest_main)
 gtest_discover_tests(parquet_loader_test)
 
+add_executable(io_cache_test io_cache_test.cpp)
+target_link_libraries(io_cache_test PRIVATE dbcompiler GTest::gtest_main)
+gtest_discover_tests(io_cache_test WORKING_DIRECTORY ${CMAKE_RUNTIME_OUTPUT_DIRECTORY})
+
 add_executable(materialize_test materialize_test.cpp)
 target_link_libraries(materialize_test PRIVATE dbcompiler GTest::gtest_main)
 gtest_discover_tests(materialize_test)

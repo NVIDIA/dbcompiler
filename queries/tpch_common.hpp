@@ -41,8 +41,7 @@ namespace dbcompiler::queries {
  * non-nullable.
  *
  * @param[in,out] catalog          Catalog to register/load into; must outlive the call.
- * @param[in]     table_name       TPC-H table name ("lineitem", "orders", "supplier", or
- *                                 "nation").
+ * @param[in]     table_name       Canonical TPC-H table name.
  * @param[in]     column_names     Canonical TPC-H column names to project.
  * @param[in]     parquet_paths    Parquet files to load, in order.
  * @param[in]     compression_formats Per-column encoding intent applied by the loader while

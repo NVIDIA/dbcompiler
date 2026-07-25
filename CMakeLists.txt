@@ -143,6 +143,8 @@ add_library(dbcompiler
   src/compression/dictionary.cu
   src/compression/for_bitpack.cu
   src/compression/rle.cu
+  src/io/io_cache.cpp
+  src/io/read.cpp
   src/ltoir_module.cpp
   src/operator/code_container.cpp
   src/operator/filter/filter.cpp
@@ -193,6 +195,7 @@ add_library(dbcompiler
   src/types.cpp
   src/utilities/device.cpp
   src/utilities/memory.cu
+  src/utilities/parse.cpp
   src/utilities/parquet_loader.cpp
   src/utilities/random.cu
 )

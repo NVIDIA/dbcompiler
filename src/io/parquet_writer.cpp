@@ -521,6 +521,17 @@ class FileWriter {
   std::int64_t offset_ = 0;
 };
 
+// Pads the output with zeros to the next `column_chunk_file_alignment` boundary.
+void pad_to_column_chunk_alignment(FileWriter& writer)
+{
+  constexpr std::size_t alignment = dbcompiler::io::column_chunk_file_alignment;
+  std::size_t const remainder     = static_cast<std::size_t>(writer.offset()) % alignment;
+  if (remainder != 0) {
+    std::vector<std::uint8_t> const zeros(alignment - remainder, 0);
+    writer.write(zeros);
+  }
+}
+
 // Builds a DATA_PAGE_V2 header for a page holding `num_values` required values encoded with
 // NVCOMP. The column is REQUIRED and flat, so there are no definition/repetition levels (both byte
 // lengths are 0) and num_nulls is 0. The whole page body is the data section, stored without a
@@ -918,7 +929,8 @@ int main(int argc, char** argv)
   for (int row_group_idx = 0; row_group_idx < num_row_groups; ++row_group_idx) {
     std::int64_t const row_group_rows = input_footer.row_groups[row_group_idx].num_rows;
     std::int64_t row_group_bytes      = 0;
-    std::int64_t row_group_first_page = writer.offset();
+    pad_to_column_chunk_alignment(writer);
+    std::int64_t const row_group_first_page = writer.offset();
 
     // Read the whole row group onto the device in one pass; cuDF returns the columns in file
     // schema order when no projection is given.
@@ -935,8 +947,9 @@ int main(int argc, char** argv)
     std::vector<parquet_format::ColumnChunk> column_chunks;
     column_chunks.reserve(num_columns);
     for (int col_idx = 0; col_idx < num_columns; ++col_idx) {
-      ColumnPlan const& plan       = plans[col_idx];
-      std::string const& name      = column_names[col_idx];
+      ColumnPlan const& plan  = plans[col_idx];
+      std::string const& name = column_names[col_idx];
+      pad_to_column_chunk_alignment(writer);
       std::int64_t const col_start = writer.offset();
 
       if (row_group_rows == 0) {
@@ -985,7 +998,10 @@ int main(int argc, char** argv)
               << " bytes=" << row_group_bytes << "\n";
   }
 
-  // Assemble and append the FileMetaData footer, then the footer length and trailing magic.
+  // Pad the last column chunk's extent so every chunk's rounded-up direct-I/O read window stays
+  // inside the file.
+  pad_to_column_chunk_alignment(writer);
+  // Assemble and append the FileMetaData footer, the footer length, and the trailing magic.
   parquet_format::FileMetaData footer;
   footer.__set_version(1);
   footer.__set_schema(schema_elements);

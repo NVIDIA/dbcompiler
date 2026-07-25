@@ -141,6 +141,8 @@ class IOCache {
    * @param[in] chunk Handle from `get_chunk` on this cache; must not be empty.
    *
    * @return The memoized layout.
+   *
+   * @throw NotImplementedError when built without NVCOMP-Parquet support.
    */
   [[nodiscard]] std::shared_ptr<ParquetColumnChunkLayout const> chunk_layout(
     CachedColumnChunkHandle const& chunk);

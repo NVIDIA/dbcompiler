@@ -226,6 +226,11 @@ std::shared_ptr<ParquetColumnChunkLayout const> IOCache::chunk_layout(
 {
   DBCOMPILER_EXPECTS(chunk.entry_ != nullptr && chunk.cache_ == this,
                      "IOCache: chunk_layout requires a non-empty handle from this cache");
+#ifndef DBCOMPILER_ENABLE_PARQUET
+  throw NotImplementedError{
+    "IOCache::chunk_layout requires NVCOMP-Parquet support; reconfigure with "
+    "-DDBCOMPILER_ENABLE_PARQUET=ON"};
+#else
   detail::IOCacheColumnChunkEntry* const entry = chunk.entry_;
   {
     std::lock_guard<std::mutex> const lock(mutex_);
@@ -237,6 +242,7 @@ std::shared_ptr<ParquetColumnChunkLayout const> IOCache::chunk_layout(
   std::lock_guard<std::mutex> const lock(mutex_);
   if (entry->layout == nullptr) { entry->layout = std::move(built); }
   return entry->layout;
+#endif
 }
 
 std::size_t IOCache::cached_bytes() const

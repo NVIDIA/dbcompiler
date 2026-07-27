@@ -73,7 +73,12 @@ class LlvmGroupbyTest : public dbcompiler::test::TestWithRmm {
                                       mapping_preload_columns,
                                       aggregate_preload_columns,
                                       bitpacked_columns);
-    LocalGroupbyCodeContainer code{std::move(bitcode.groupby_source), use_preagg};
+    LocalGroupbyCodeContainer code{std::move(bitcode.hasher_source),
+                                   std::move(bitcode.comparator_source),
+                                   std::move(bitcode.init_source),
+                                   std::move(bitcode.update_source),
+                                   std::move(bitcode.extract_source),
+                                   use_preagg};
     code.compile();
     // Small tile (128 rows) so modest inputs still span several tiles (local_idx != global_idx).
     LocalGroupbyOperator op(&code,
@@ -115,7 +120,11 @@ class LlvmGroupbyTest : public dbcompiler::test::TestWithRmm {
 
     auto local_bitcode =
       emit_local_groupby(nullptr, keys, aggregates, /*num_input_columns=*/2u, {}, {}, {});
-    LocalGroupbyCodeContainer local_code{std::move(local_bitcode.groupby_source)};
+    LocalGroupbyCodeContainer local_code{std::move(local_bitcode.hasher_source),
+                                         std::move(local_bitcode.comparator_source),
+                                         std::move(local_bitcode.init_source),
+                                         std::move(local_bitcode.update_source),
+                                         std::move(local_bitcode.extract_source)};
     local_code.compile();
     LocalGroupbyOperator local_op(&local_code,
                                   local_bitcode.state_size,
@@ -126,7 +135,11 @@ class LlvmGroupbyTest : public dbcompiler::test::TestWithRmm {
     // The global input is the local output: 1 key ++ 1 partial.
     auto global_bitcode = emit_global_groupby(
       keys, aggregates, /*num_input_columns=*/2u, global_preload, /*bitpacked=*/{});
-    GlobalGroupbyCodeContainer global_code{std::move(global_bitcode.groupby_source)};
+    GlobalGroupbyCodeContainer global_code{std::move(global_bitcode.hasher_source),
+                                           std::move(global_bitcode.comparator_source),
+                                           std::move(global_bitcode.init_source),
+                                           std::move(global_bitcode.update_source),
+                                           std::move(global_bitcode.extract_source)};
     global_code.compile();
     GlobalGroupbyOperator global_op(&global_code,
                                     global_bitcode.state_size,

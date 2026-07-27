@@ -46,13 +46,22 @@ namespace dbcompiler {
 namespace {
 
 // Precompiled kernel objects.
-KernelObject init_kernel_object() { return {GROUPBY_INIT_LTOIR_PATH, "groupby_init_kernel"}; }
+KernelObject init_kernel_object()
+{ return {GROUPBY_INIT_LTOIR_PATH, GROUPBY_INIT_RELOC_PATH, "groupby_init_kernel"}; }
 
 KernelObject accumulate_kernel_object()
-{ return {GLOBAL_GROUPBY_ACCUMULATE_LTOIR_PATH, "global_groupby_accumulate_kernel"}; }
+{
+  return {GLOBAL_GROUPBY_ACCUMULATE_LTOIR_PATH,
+          GLOBAL_GROUPBY_ACCUMULATE_RELOC_PATH,
+          "global_groupby_accumulate_kernel"};
+}
 
 KernelObject extract_kernel_object()
-{ return {GLOBAL_GROUPBY_EXTRACT_LTOIR_PATH, "global_groupby_extract_kernel"}; }
+{
+  return {GLOBAL_GROUPBY_EXTRACT_LTOIR_PATH,
+          GLOBAL_GROUPBY_EXTRACT_RELOC_PATH,
+          "global_groupby_extract_kernel"};
+}
 
 }  // namespace
 
@@ -70,13 +79,17 @@ GlobalGroupbyCodeContainer::GlobalGroupbyCodeContainer(NvrtcSource hasher_source
   add_extract_unit({std::move(extract_source)}, {});
 }
 
-// The NVVM constructors pass the whole groupby bitcode to every unit. LTO strips the fragment
-// definitions a kernel does not call.
-GlobalGroupbyCodeContainer::GlobalGroupbyCodeContainer(NvvmSource groupby_source)
+// The NVVM constructor mirrors the NVRTC one, with single-symbol bitcode modules as fragments.
+GlobalGroupbyCodeContainer::GlobalGroupbyCodeContainer(NvvmSource hasher_source,
+                                                       NvvmSource comparator_source,
+                                                       NvvmSource init_source,
+                                                       NvvmSource update_source,
+                                                       NvvmSource extract_source)
 {
-  add_init_unit({}, {groupby_source});
-  add_accumulate_unit({}, {groupby_source});
-  add_extract_unit({}, {std::move(groupby_source)});
+  add_init_unit({}, {std::move(init_source)});
+  add_accumulate_unit(
+    {}, {std::move(hasher_source), std::move(comparator_source), std::move(update_source)});
+  add_extract_unit({}, {std::move(extract_source)});
 }
 
 void GlobalGroupbyCodeContainer::add_init_unit(std::vector<NvrtcSource> nvrtc_sources,

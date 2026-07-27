@@ -130,6 +130,46 @@ TEST_F(CompileInParallelTest, RejectsNullAndDuplicateContainers)
   EXPECT_THROW(dbcompiler::compile_in_parallel({&code, &code}), dbcompiler::LogicError);
 }
 
+TEST_F(CompileInParallelTest, DeduplicatesIdenticalSourcesAcrossContainers)
+{
+  // Two containers with byte-identical predicates plus one with a distinct predicate: the
+  // duplicate compiles once and is shared, the distinct one is never deduplicated.
+  dbcompiler::NvrtcSource const shared_source = make_predicate(make_threshold_predicate("<", 800));
+  dbcompiler::FilterCodeContainer below_800_first(shared_source);
+  dbcompiler::FilterCodeContainer below_800_second(shared_source);
+  dbcompiler::FilterCodeContainer above_100(make_predicate(make_threshold_predicate(">", 100)));
+
+  dbcompiler::compile_in_parallel({&below_800_first, &below_800_second, &above_100});
+
+  // Which of the two identical containers wins the compile is scheduling-dependent, so only the
+  // sum of their dedup counts is deterministic.
+  EXPECT_EQ(below_800_first.jit_timings().deduped_fragments +
+              below_800_second.jit_timings().deduped_fragments,
+            1u);
+  EXPECT_EQ(above_100.jit_timings().deduped_fragments, 0u);
+
+  EXPECT_EQ(filtered_row_count(below_800_first), 800u);
+  EXPECT_EQ(filtered_row_count(below_800_second), 800u);
+  EXPECT_EQ(filtered_row_count(above_100), 899u);
+}
+
+TEST_F(CompileInParallelTest, DeduplicatesWithSingleThread)
+{
+  // One worker forces the duplicate task to run strictly after the producing compile finished,
+  // covering the ready-future path of the cache (no blocking wait).
+  dbcompiler::NvrtcSource const shared_source = make_predicate("return true;");
+  dbcompiler::FilterCodeContainer all_pass_first(shared_source);
+  dbcompiler::FilterCodeContainer all_pass_second(shared_source);
+
+  dbcompiler::compile_in_parallel({&all_pass_first, &all_pass_second}, /*num_threads=*/1);
+
+  EXPECT_EQ(all_pass_first.jit_timings().deduped_fragments +
+              all_pass_second.jit_timings().deduped_fragments,
+            1u);
+  EXPECT_EQ(filtered_row_count(all_pass_first), 1000u);
+  EXPECT_EQ(filtered_row_count(all_pass_second), 1000u);
+}
+
 TEST_F(CompileInParallelTest, PropagatesCompileErrors)
 {
   dbcompiler::FilterCodeContainer good(make_predicate("return true;"));

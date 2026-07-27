@@ -118,32 +118,49 @@ class LocalGroupbyCodeContainer : public CodeContainer {
                             bool use_dict_preagg = false);
 
   /**
-   * @brief Captures unfiltered local-groupby fragments to compile from a single libNVVM bitcode
-   * module.
+   * @brief Captures unfiltered local-groupby bitcode fragments for compilation by libNVVM.
    *
-   * Entry point for the LLVM codegen path, mirroring ReduceCodeContainer's NVVM ctor. The bitcode
-   * must define all five fragment symbols (`row_hash`, `row_equal`, `aggregate_init`,
-   * `aggregate_update`, `aggregate_extract`).
+   * Each source is a separate module defining one fragment symbol. `emit_local_groupby()` produces
+   * this layout.
    *
-   * @param[in] groupby_source  libNVVM bitcode defining the five groupby fragments.
-   * @param[in] use_preagg      Whether to link the local preaggregation kernels.
-   * @param[in] use_dict_preagg Whether to also link the dict-key preaggregation aggregate kernel.
-   *                            Requires `use_preagg`.
+   * @param[in] hasher_source     Bitcode defining `row_hash`.
+   * @param[in] comparator_source Bitcode defining `row_equal`.
+   * @param[in] init_source       Bitcode defining `aggregate_init`.
+   * @param[in] update_source     Bitcode defining `aggregate_update`.
+   * @param[in] extract_source    Bitcode defining `aggregate_extract`.
+   * @param[in] use_preagg        Whether to link the local preaggregation kernels.
+   * @param[in] use_dict_preagg   Whether to also link the dict-key preaggregation aggregate
+   *                              kernel. Requires `use_preagg`.
    */
-  explicit LocalGroupbyCodeContainer(NvvmSource groupby_source,
-                                     bool use_preagg      = false,
-                                     bool use_dict_preagg = false);
+  LocalGroupbyCodeContainer(NvvmSource hasher_source,
+                            NvvmSource comparator_source,
+                            NvvmSource init_source,
+                            NvvmSource update_source,
+                            NvvmSource extract_source,
+                            bool use_preagg      = false,
+                            bool use_dict_preagg = false);
 
   /**
-   * @brief Captures filtered local-groupby fragments to compile from libNVVM bitcode.
+   * @brief Captures filtered local-groupby bitcode fragments for compilation by libNVVM.
    *
-   * @param[in] groupby_source  libNVVM bitcode defining the five groupby fragments.
-   * @param[in] filter_source   libNVVM bitcode defining `filter_predicate`.
-   * @param[in] use_preagg      Whether to link the local preaggregation kernels.
-   * @param[in] use_dict_preagg Whether to also link the dict-key preaggregation aggregate kernel.
-   *                            Requires `use_preagg`.
+   * Each source is a separate module defining one fragment symbol. `filter_source` adds the
+   * predicate applied before aggregation.
+   *
+   * @param[in] hasher_source     Bitcode defining `row_hash`.
+   * @param[in] comparator_source Bitcode defining `row_equal`.
+   * @param[in] init_source       Bitcode defining `aggregate_init`.
+   * @param[in] update_source     Bitcode defining `aggregate_update`.
+   * @param[in] extract_source    Bitcode defining `aggregate_extract`.
+   * @param[in] filter_source     Bitcode defining `filter_predicate`.
+   * @param[in] use_preagg        Whether to link the local preaggregation kernels.
+   * @param[in] use_dict_preagg   Whether to also link the dict-key preaggregation aggregate
+   *                              kernel. Requires `use_preagg`.
    */
-  LocalGroupbyCodeContainer(NvvmSource groupby_source,
+  LocalGroupbyCodeContainer(NvvmSource hasher_source,
+                            NvvmSource comparator_source,
+                            NvvmSource init_source,
+                            NvvmSource update_source,
+                            NvvmSource extract_source,
                             NvvmSource filter_source,
                             bool use_preagg      = false,
                             bool use_dict_preagg = false);

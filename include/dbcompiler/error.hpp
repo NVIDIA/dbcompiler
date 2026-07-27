@@ -97,6 +97,19 @@
     }                                                                                  \
   } while (0)
 
+/**
+ * @brief Macro to check nvPTXCompiler calls and throw on failure. nvPTXCompiler has no
+ * error-to-string API, so the numeric result code is reported.
+ */
+#define DBCOMPILER_NVPTXCOMPILER_TRY(call)                                                        \
+  do {                                                                                            \
+    nvPTXCompileResult const result = (call);                                                     \
+    if (NVPTXCOMPILE_SUCCESS != result) {                                                         \
+       throw dbcompiler::CUDAError{std::string{"nvPTXCompiler error at "} + __FILE__ + ":" +       \
+                                   std::to_string(__LINE__) + ": code " + std::to_string(result)}; \
+     }                                                                                             \
+  } while (0)
+
 // Stringify a macro argument.
 #define DBCOMPILER_STRINGIFY_DETAIL(x) #x
 

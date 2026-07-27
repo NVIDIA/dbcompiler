@@ -13,6 +13,7 @@
 #include <dbcompiler/error.hpp>
 #include <dbcompiler/ltoir_module.hpp>
 #include <dbcompiler/operator/base.hpp>
+#include <dbcompiler/runtime/fragment_cache.hpp>
 
 #include <memory>
 #include <utility>
@@ -39,7 +40,7 @@ void LinkUnit::compile()
   DBCOMPILER_EXPECTS(!is_compiled(), "LinkUnit::compile() called more than once");
   SizeType const num_tasks = num_compile_tasks();
   for (SizeType task_idx = 0; task_idx < num_tasks; ++task_idx) {
-    run_compile_task(task_idx);
+    run_compile_task(task_idx, /*fragment_cache=*/nullptr);
   }
   link_and_resolve();
 }
@@ -51,13 +52,17 @@ JitTimings const& LinkUnit::jit_timings() const { return ltoir_module_->jit_timi
 SizeType LinkUnit::num_compile_tasks() const
 { return static_cast<SizeType>(nvrtc_sources_.size() + nvvm_sources_.size()); }
 
-void LinkUnit::run_compile_task(SizeType task_idx)
+void LinkUnit::run_compile_task(SizeType task_idx, FragmentCache* fragment_cache)
 {
   SizeType const num_nvrtc = static_cast<SizeType>(nvrtc_sources_.size());
   if (task_idx < num_nvrtc) {
-    ltoir_fragments_[task_idx] = compile_to_ltoir(nvrtc_sources_[task_idx]);
+    NvrtcSource const& source = nvrtc_sources_[task_idx];
+    ltoir_fragments_[task_idx] =
+      fragment_cache ? fragment_cache->get_or_compile(source) : compile_to_ltoir(source);
   } else {
-    ltoir_fragments_[task_idx] = compile_to_ltoir(nvvm_sources_[task_idx - num_nvrtc]);
+    NvvmSource const& source = nvvm_sources_[task_idx - num_nvrtc];
+    ltoir_fragments_[task_idx] =
+      fragment_cache ? fragment_cache->get_or_compile(source) : compile_to_ltoir(source);
   }
 }
 
@@ -104,6 +109,7 @@ JitTimings CodeContainer::jit_timings() const
     totals.ltoir_size += unit_timings.ltoir_size;
     totals.kernel_object_size += unit_timings.kernel_object_size;
     totals.cubin_size += unit_timings.cubin_size;
+    totals.deduped_fragments += unit_timings.deduped_fragments;
   }
   return totals;
 }

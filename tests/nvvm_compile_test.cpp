@@ -42,7 +42,8 @@ std::unique_ptr<dbcompiler::LTOIRModule> compile_via_nvvm(dbcompiler::Expression
     std::vector<dbcompiler::NvrtcSource>{},
     std::vector<dbcompiler::NvvmSource>{
       {dbcompiler::emit_filter_bitcode(root, access_info), "filter_predicate.bc"}},
-    std::vector<dbcompiler::KernelObject>{{FILTER_KERNEL_LTOIR_PATH, "filter_kernel"}});
+    std::vector<dbcompiler::KernelObject>{
+      {FILTER_KERNEL_LTOIR_PATH, FILTER_KERNEL_RELOC_PATH, "filter_kernel"}});
 }
 
 class NvvmCompileTest : public ::testing::Test {

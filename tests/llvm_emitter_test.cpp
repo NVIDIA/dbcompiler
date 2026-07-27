@@ -137,7 +137,11 @@ TEST(LlvmEmitterTest, GroupbyLocalAssemblyMetadata)
 
   EXPECT_TRUE(result.has_filter);
   EXPECT_FALSE(result.filter_source.bitcode.empty());
-  EXPECT_FALSE(result.groupby_source.bitcode.empty());
+  EXPECT_FALSE(result.hasher_source.bitcode.empty());
+  EXPECT_FALSE(result.comparator_source.bitcode.empty());
+  EXPECT_FALSE(result.init_source.bitcode.empty());
+  EXPECT_FALSE(result.update_source.bitcode.empty());
+  EXPECT_FALSE(result.extract_source.bitcode.empty());
   EXPECT_EQ(result.state_size, static_cast<SizeType>(4 * sizeof(int64_t)));  // 4 partials
   EXPECT_EQ(result.key_input_column_indices, (std::vector<SizeType>{0u, 1u}));
   ASSERT_EQ(result.key_column_types.size(), 2u);
@@ -165,7 +169,11 @@ TEST(LlvmEmitterTest, GroupbyGlobalAssemblyMetadata)
   auto const result =
     emit_global_groupby(extract_keys(), extract_aggregates(), /*num_input_columns=*/6u, {}, {});
 
-  EXPECT_FALSE(result.groupby_source.bitcode.empty());
+  EXPECT_FALSE(result.hasher_source.bitcode.empty());
+  EXPECT_FALSE(result.comparator_source.bitcode.empty());
+  EXPECT_FALSE(result.init_source.bitcode.empty());
+  EXPECT_FALSE(result.update_source.bitcode.empty());
+  EXPECT_FALSE(result.extract_source.bitcode.empty());
   EXPECT_EQ(result.state_size, static_cast<SizeType>(4 * sizeof(int64_t)));
   EXPECT_EQ(result.key_input_column_indices, (std::vector<SizeType>{0u, 1u}));
 
@@ -174,6 +182,24 @@ TEST(LlvmEmitterTest, GroupbyGlobalAssemblyMetadata)
   expect_decimal(result.final_column_types[0], 2);
   expect_decimal(result.final_column_types[2], 2);  // avg keeps numerator scale
   EXPECT_EQ(result.final_column_types[4].type_id(), DataType::INT64);
+}
+
+// aggregate_init depends only on the layout, so with symbol-named, deterministically emitted
+// modules it serializes to byte-identical bitcode in both phases -- the property that lets the
+// batch fragment cache compile it once. A regression here silently doubles compile work.
+TEST(LlvmEmitterTest, GroupbyInitBitcodeIdenticalAcrossPhases)
+{
+  using namespace dbcompiler;
+  auto const local = emit_local_groupby(
+    nullptr, extract_keys(), extract_aggregates(), /*num_input_columns=*/5u, {}, {}, {});
+  auto const global =
+    emit_global_groupby(extract_keys(), extract_aggregates(), /*num_input_columns=*/6u, {}, {});
+  EXPECT_EQ(local.init_source.bitcode, global.init_source.bitcode);
+  // Emission is also deterministic run to run.
+  auto const local_again = emit_local_groupby(
+    nullptr, extract_keys(), extract_aggregates(), /*num_input_columns=*/5u, {}, {}, {});
+  EXPECT_EQ(local.hasher_source.bitcode, local_again.hasher_source.bitcode);
+  EXPECT_EQ(local.update_source.bitcode, local_again.update_source.bitcode);
 }
 
 // Global phase reads the local output (keys ++ partials), so keys map to positions 0..num_keys-1,

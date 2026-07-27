@@ -41,7 +41,9 @@ ReduceCodeContainer::ReduceCodeContainer(NvrtcSource init_source,
                  std::move(merge_source),
                  std::move(extract_source)},
                 {},
-                {KernelObject{REDUCE_UNFILTERED_KERNEL_LTOIR_PATH, "reduce_unfiltered_kernel"}},
+                {KernelObject{REDUCE_UNFILTERED_KERNEL_LTOIR_PATH,
+                              REDUCE_UNFILTERED_KERNEL_RELOC_PATH,
+                              "reduce_unfiltered_kernel"}},
                 [this](LTOIRModule const& module) { resolve_kernels(module); });
 }
 
@@ -49,7 +51,9 @@ ReduceCodeContainer::ReduceCodeContainer(NvvmSource source)
 {
   add_link_unit({},
                 {std::move(source)},
-                {KernelObject{REDUCE_UNFILTERED_KERNEL_LTOIR_PATH, "reduce_unfiltered_kernel"}},
+                {KernelObject{REDUCE_UNFILTERED_KERNEL_LTOIR_PATH,
+                              REDUCE_UNFILTERED_KERNEL_RELOC_PATH,
+                              "reduce_unfiltered_kernel"}},
                 [this](LTOIRModule const& module) { resolve_kernels(module); });
 }
 
@@ -65,7 +69,9 @@ ReduceCodeContainer::ReduceCodeContainer(NvrtcSource init_source,
                  std::move(extract_source),
                  std::move(filter_source)},
                 {},
-                {KernelObject{REDUCE_FILTERED_KERNEL_LTOIR_PATH, "reduce_filtered_kernel"}},
+                {KernelObject{REDUCE_FILTERED_KERNEL_LTOIR_PATH,
+                              REDUCE_FILTERED_KERNEL_RELOC_PATH,
+                              "reduce_filtered_kernel"}},
                 [this](LTOIRModule const& module) { resolve_kernels(module); });
 }
 
@@ -73,7 +79,9 @@ ReduceCodeContainer::ReduceCodeContainer(NvvmSource agg_source, NvvmSource filte
 {
   add_link_unit({},
                 {std::move(agg_source), std::move(filter_source)},
-                {KernelObject{REDUCE_FILTERED_KERNEL_LTOIR_PATH, "reduce_filtered_kernel"}},
+                {KernelObject{REDUCE_FILTERED_KERNEL_LTOIR_PATH,
+                              REDUCE_FILTERED_KERNEL_RELOC_PATH,
+                              "reduce_filtered_kernel"}},
                 [this](LTOIRModule const& module) { resolve_kernels(module); });
 }
 

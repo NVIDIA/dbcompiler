@@ -48,12 +48,13 @@ target_link_libraries(llvm_emitter_test PRIVATE dbcompiler ${DBCOMPILER_LLVM_LIB
 gtest_discover_tests(llvm_emitter_test WORKING_DIRECTORY ${CMAKE_RUNTIME_OUTPUT_DIRECTORY})
 
 # End-to-end NVVM compile test. Drives AST -> bitcode -> libNVVM -> nvJitLink -> CUmodule.
-# Needs FILTER_KERNEL_LTOIR_PATH because it constructs LTOIRModule directly (rather than
-# going through FilterCodeContainer which internally knows the path).
+# Needs both filter-kernel representations because it constructs LTOIRModule directly rather than
+# using FilterCodeContainer, which supplies the paths internally.
 add_executable(nvvm_compile_test nvvm_compile_test.cpp)
 target_link_libraries(nvvm_compile_test PRIVATE dbcompiler GTest::gtest_main)
 target_compile_definitions(nvvm_compile_test PRIVATE
-  FILTER_KERNEL_LTOIR_PATH="${FILTER_KERNEL_LTOIR_PATH}")
+  FILTER_KERNEL_LTOIR_PATH="${FILTER_KERNEL_LTOIR_PATH}"
+  FILTER_KERNEL_RELOC_PATH="${FILTER_KERNEL_RELOC_PATH}")
 gtest_discover_tests(nvvm_compile_test WORKING_DIRECTORY ${CMAKE_RUNTIME_OUTPUT_DIRECTORY})
 gtest_discover_tests(filter_test)
 

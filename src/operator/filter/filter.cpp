@@ -34,7 +34,7 @@ FilterCodeContainer::FilterCodeContainer(NvrtcSource source)
 {
   add_link_unit({std::move(source)},
                 {},
-                {KernelObject{FILTER_KERNEL_LTOIR_PATH, "filter_kernel"}},
+                {KernelObject{FILTER_KERNEL_LTOIR_PATH, FILTER_KERNEL_RELOC_PATH, "filter_kernel"}},
                 [this](LTOIRModule const& module) { resolve_kernels(module); });
 }
 
@@ -42,7 +42,7 @@ FilterCodeContainer::FilterCodeContainer(NvvmSource source)
 {
   add_link_unit({},
                 {std::move(source)},
-                {KernelObject{FILTER_KERNEL_LTOIR_PATH, "filter_kernel"}},
+                {KernelObject{FILTER_KERNEL_LTOIR_PATH, FILTER_KERNEL_RELOC_PATH, "filter_kernel"}},
                 [this](LTOIRModule const& module) { resolve_kernels(module); });
 }
 

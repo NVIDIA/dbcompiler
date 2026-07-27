@@ -27,6 +27,10 @@ namespace dbcompiler {
  * the worker that finishes its last source. Units are dispensed in descending kernel-object size
  * (a proxy for link codegen time) so the longest link, which bounds the batch, starts first.
  *
+ * A batch-scoped `FragmentCache` compiles each distinct NVRTC source or libNVVM bitcode buffer
+ * once. Matching tasks reuse the compiled fragment but still perform their owning link unit's
+ * nvJitLink invocation independently. `JitTimings::deduped_fragments` counts these cache hits.
+ *
  * Workers adopt the calling thread's current CUDA context, which must be initialized.
  *
  * @param[in] containers  The containers to compile. All containers must be non-null, distinct, and

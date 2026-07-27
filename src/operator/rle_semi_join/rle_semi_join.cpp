@@ -51,7 +51,9 @@ RleSemiJoinBuildLeftProbeCodeContainer::RleSemiJoinBuildLeftProbeCodeContainer(N
 {
   add_link_unit(rle_probe_sources(std::move(hash), std::move(residual)),
                 {},
-                {KernelObject{RLE_SEMI_JOIN_PROBE_LTOIR_PATH, "rle_semi_join_probe_kernel"}},
+                {KernelObject{RLE_SEMI_JOIN_PROBE_LTOIR_PATH,
+                              RLE_SEMI_JOIN_PROBE_RELOC_PATH,
+                              "rle_semi_join_probe_kernel"}},
                 [this](LTOIRModule const& module) { resolve_kernels(module); });
 }
 

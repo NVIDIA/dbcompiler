@@ -218,10 +218,18 @@ int main(int argc, char** argv)
   auto global_bitcode = dbcompiler::emit_global_groupby(
     agg_node.key_expressions(), agg_node.aggregates(), num_local_output_columns, {}, {});
 
-  dbcompiler::LocalGroupbyCodeContainer local_code{std::move(local_bitcode.groupby_source),
+  dbcompiler::LocalGroupbyCodeContainer local_code{std::move(local_bitcode.hasher_source),
+                                                   std::move(local_bitcode.comparator_source),
+                                                   std::move(local_bitcode.init_source),
+                                                   std::move(local_bitcode.update_source),
+                                                   std::move(local_bitcode.extract_source),
                                                    std::move(local_bitcode.filter_source),
                                                    /*use_preagg=*/true};
-  dbcompiler::GlobalGroupbyCodeContainer global_code{std::move(global_bitcode.groupby_source)};
+  dbcompiler::GlobalGroupbyCodeContainer global_code{std::move(global_bitcode.hasher_source),
+                                                     std::move(global_bitcode.comparator_source),
+                                                     std::move(global_bitcode.init_source),
+                                                     std::move(global_bitcode.update_source),
+                                                     std::move(global_bitcode.extract_source)};
   dbcompiler::compile_in_parallel({&local_code, &global_code});
   auto const jit_end = std::chrono::steady_clock::now();
 

@@ -46,33 +46,43 @@ namespace dbcompiler {
 namespace {
 
 // Precompiled kernel objects.
-KernelObject init_kernel_object() { return {GROUPBY_INIT_LTOIR_PATH, "groupby_init_kernel"}; }
+KernelObject init_kernel_object()
+{ return {GROUPBY_INIT_LTOIR_PATH, GROUPBY_INIT_RELOC_PATH, "groupby_init_kernel"}; }
 
 KernelObject accumulate_kernel_object(bool has_filter)
 {
   return {has_filter ? LOCAL_GROUPBY_ACCUMULATE_FILTERED_LTOIR_PATH
                      : LOCAL_GROUPBY_ACCUMULATE_UNFILTERED_LTOIR_PATH,
+          has_filter ? LOCAL_GROUPBY_ACCUMULATE_FILTERED_RELOC_PATH
+                     : LOCAL_GROUPBY_ACCUMULATE_UNFILTERED_RELOC_PATH,
           "local_groupby_accumulate_kernel"};
 }
 
 KernelObject extract_kernel_object()
-{ return {LOCAL_GROUPBY_EXTRACT_LTOIR_PATH, "local_groupby_extract_kernel"}; }
+{
+  return {LOCAL_GROUPBY_EXTRACT_LTOIR_PATH,
+          LOCAL_GROUPBY_EXTRACT_RELOC_PATH,
+          "local_groupby_extract_kernel"};
+}
 
 KernelObject preagg_mapping_kernel_object(bool has_filter)
 {
   return {has_filter ? PREAGG_MAPPING_FILTERED_LTOIR_PATH : PREAGG_MAPPING_LTOIR_PATH,
+          has_filter ? PREAGG_MAPPING_FILTERED_RELOC_PATH : PREAGG_MAPPING_RELOC_PATH,
           "preagg_mapping_kernel"};
 }
 
 KernelObject preagg_aggregate_kernel_object(bool has_filter)
 {
   return {has_filter ? PREAGG_AGGREGATE_FILTERED_LTOIR_PATH : PREAGG_AGGREGATE_LTOIR_PATH,
+          has_filter ? PREAGG_AGGREGATE_FILTERED_RELOC_PATH : PREAGG_AGGREGATE_RELOC_PATH,
           "preagg_aggregate_kernel"};
 }
 
 KernelObject preagg_dict_aggregate_kernel_object(bool has_filter)
 {
   return {has_filter ? PREAGG_DICT_AGGREGATE_FILTERED_LTOIR_PATH : PREAGG_DICT_AGGREGATE_LTOIR_PATH,
+          has_filter ? PREAGG_DICT_AGGREGATE_FILTERED_RELOC_PATH : PREAGG_DICT_AGGREGATE_RELOC_PATH,
           "preagg_dict_aggregate_kernel"};
 }
 
@@ -227,36 +237,60 @@ LocalGroupbyCodeContainer::LocalGroupbyCodeContainer(NvrtcSource hasher_source,
   }
 }
 
-// The NVVM constructors pass the whole groupby bitcode to every unit. LTO strips the fragment
-// definitions a kernel does not call. The code intentionally copies groupby_source instead of
-// std::move-ing it, because the same source is reused several times.
-LocalGroupbyCodeContainer::LocalGroupbyCodeContainer(NvvmSource groupby_source,
+LocalGroupbyCodeContainer::LocalGroupbyCodeContainer(NvvmSource hasher_source,
+                                                     NvvmSource comparator_source,
+                                                     NvvmSource init_source,
+                                                     NvvmSource update_source,
+                                                     NvvmSource extract_source,
                                                      bool use_preagg,
                                                      bool use_dict_preagg)
 {
   DBCOMPILER_EXPECTS(use_preagg || !use_dict_preagg,
                      "LocalGroupbyCodeContainer: use_dict_preagg requires use_preagg");
-  add_init_unit({}, {groupby_source});
-  add_accumulate_unit({}, {groupby_source}, false);
-  add_extract_unit({}, {groupby_source});
-  if (use_dict_preagg) { add_dict_preagg_unit({}, {groupby_source}, false); }
-  if (use_preagg) { add_preagg_units({}, {groupby_source}, {}, {groupby_source}, false); }
+  add_init_unit({}, {init_source});
+  add_accumulate_unit({}, {hasher_source, comparator_source, update_source}, false);
+  add_extract_unit({}, {extract_source});
+  if (use_dict_preagg) {
+    add_dict_preagg_unit({}, {init_source, update_source, extract_source}, false);
+  }
+  if (use_preagg) {
+    add_preagg_units({},
+                     {std::move(hasher_source), std::move(comparator_source)},
+                     {},
+                     {std::move(init_source), std::move(update_source), std::move(extract_source)},
+                     false);
+  }
 }
 
-LocalGroupbyCodeContainer::LocalGroupbyCodeContainer(NvvmSource groupby_source,
+LocalGroupbyCodeContainer::LocalGroupbyCodeContainer(NvvmSource hasher_source,
+                                                     NvvmSource comparator_source,
+                                                     NvvmSource init_source,
+                                                     NvvmSource update_source,
+                                                     NvvmSource extract_source,
                                                      NvvmSource filter_source,
                                                      bool use_preagg,
                                                      bool use_dict_preagg)
 {
   DBCOMPILER_EXPECTS(use_preagg || !use_dict_preagg,
                      "LocalGroupbyCodeContainer: use_dict_preagg requires use_preagg");
-  add_init_unit({}, {groupby_source});
-  add_accumulate_unit({}, {groupby_source, filter_source}, true);
-  add_extract_unit({}, {groupby_source});
-  if (use_dict_preagg) { add_dict_preagg_unit({}, {groupby_source, filter_source}, true); }
+  add_init_unit({}, {init_source});
+  add_accumulate_unit({}, {hasher_source, comparator_source, update_source, filter_source}, true);
+  add_extract_unit({}, {extract_source});
+  if (use_dict_preagg) {
+    add_dict_preagg_unit({}, {init_source, update_source, extract_source, filter_source}, true);
+  }
   if (use_preagg) {
+    // Both preagg units need filter_source; copy for the same reason as the NVRTC ctor above.
+    NvvmSource filter_source_copy = filter_source;
     add_preagg_units(
-      {}, {groupby_source, filter_source}, {}, {groupby_source, filter_source}, true);
+      {},
+      {std::move(hasher_source), std::move(comparator_source), std::move(filter_source_copy)},
+      {},
+      {std::move(init_source),
+       std::move(update_source),
+       std::move(extract_source),
+       std::move(filter_source)},
+      true);
   }
 }
 
@@ -321,8 +355,7 @@ void LocalGroupbyCodeContainer::add_preagg_units(std::vector<NvrtcSource> mappin
 
 // The dict aggregate kernel references the same aggregate fragments as preagg_aggregate_kernel but
 // links in its own unit, so containers whose operators can never take the dict fast path skip its
-// link entirely. The separate unit recompiles those fragments from scratch. Sharing one
-// fragment-to-LTOIR compilation across units is a system-wide issue tracked separately.
+// link entirely. compile_in_parallel's fragment cache compiles the shared fragments only once.
 void LocalGroupbyCodeContainer::add_dict_preagg_unit(std::vector<NvrtcSource> nvrtc_sources,
                                                      std::vector<NvvmSource> nvvm_sources,
                                                      bool has_filter)
@@ -400,9 +433,7 @@ SizeType LocalGroupbyOperator::num_key_columns() const
 { return static_cast<SizeType>(key_column_types_.size()); }
 
 bool LocalGroupbyOperator::is_preagg_enabled() const
-{
-  return code_->preagg_mapping_kernel() != nullptr && code_->preagg_aggregate_kernel() != nullptr;
-}
+{ return code_->preagg_mapping_kernel() != nullptr && code_->preagg_aggregate_kernel() != nullptr; }
 
 OperatorState LocalGroupbyOperator::execute(std::unique_ptr<Table> input,
                                             std::unique_ptr<Table>& output,

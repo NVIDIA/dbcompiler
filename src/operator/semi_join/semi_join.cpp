@@ -54,11 +54,12 @@ std::vector<NvrtcSource> build_right_probe_sources(NvrtcSource left_hasher, Nvrt
 SemiJoinBuildRightProbeCodeContainer::SemiJoinBuildRightProbeCodeContainer(NvrtcSource left_hasher,
                                                                            NvrtcSource predicate)
 {
-  add_link_unit(
-    build_right_probe_sources(std::move(left_hasher), std::move(predicate)),
-    {},
-    {KernelObject{SEMI_JOIN_BUILD_RIGHT_PROBE_LTOIR_PATH, "semi_join_build_right_probe_kernel"}},
-    [this](LTOIRModule const& module) { resolve_kernels(module); });
+  add_link_unit(build_right_probe_sources(std::move(left_hasher), std::move(predicate)),
+                {},
+                {KernelObject{SEMI_JOIN_BUILD_RIGHT_PROBE_LTOIR_PATH,
+                              SEMI_JOIN_BUILD_RIGHT_PROBE_RELOC_PATH,
+                              "semi_join_build_right_probe_kernel"}},
+                [this](LTOIRModule const& module) { resolve_kernels(module); });
 }
 
 void SemiJoinBuildRightProbeCodeContainer::resolve_kernels(LTOIRModule const& module)
@@ -152,11 +153,12 @@ std::vector<NvrtcSource> build_left_probe_sources(NvrtcSource right_hasher, Nvrt
 SemiJoinBuildLeftProbeCodeContainer::SemiJoinBuildLeftProbeCodeContainer(NvrtcSource right_hasher,
                                                                          NvrtcSource predicate)
 {
-  add_link_unit(
-    build_left_probe_sources(std::move(right_hasher), std::move(predicate)),
-    {},
-    {KernelObject{SEMI_JOIN_BUILD_LEFT_PROBE_LTOIR_PATH, "semi_join_build_left_probe_kernel"}},
-    [this](LTOIRModule const& module) { resolve_kernels(module); });
+  add_link_unit(build_left_probe_sources(std::move(right_hasher), std::move(predicate)),
+                {},
+                {KernelObject{SEMI_JOIN_BUILD_LEFT_PROBE_LTOIR_PATH,
+                              SEMI_JOIN_BUILD_LEFT_PROBE_RELOC_PATH,
+                              "semi_join_build_left_probe_kernel"}},
+                [this](LTOIRModule const& module) { resolve_kernels(module); });
 }
 
 void SemiJoinBuildLeftProbeCodeContainer::resolve_kernels(LTOIRModule const& module)

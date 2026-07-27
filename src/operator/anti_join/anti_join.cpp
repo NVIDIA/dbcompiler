@@ -52,11 +52,12 @@ std::vector<NvrtcSource> build_right_probe_sources(NvrtcSource left_hasher, Nvrt
 AntiJoinBuildRightProbeCodeContainer::AntiJoinBuildRightProbeCodeContainer(NvrtcSource left_hasher,
                                                                            NvrtcSource predicate)
 {
-  add_link_unit(
-    build_right_probe_sources(std::move(left_hasher), std::move(predicate)),
-    {},
-    {KernelObject{ANTI_JOIN_BUILD_RIGHT_PROBE_LTOIR_PATH, "anti_join_build_right_probe_kernel"}},
-    [this](LTOIRModule const& module) { resolve_kernels(module); });
+  add_link_unit(build_right_probe_sources(std::move(left_hasher), std::move(predicate)),
+                {},
+                {KernelObject{ANTI_JOIN_BUILD_RIGHT_PROBE_LTOIR_PATH,
+                              ANTI_JOIN_BUILD_RIGHT_PROBE_RELOC_PATH,
+                              "anti_join_build_right_probe_kernel"}},
+                [this](LTOIRModule const& module) { resolve_kernels(module); });
 }
 
 void AntiJoinBuildRightProbeCodeContainer::resolve_kernels(LTOIRModule const& module)

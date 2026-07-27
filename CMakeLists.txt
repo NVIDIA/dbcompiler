@@ -184,6 +184,7 @@ add_library(dbcompiler
   src/primitive/hash_map.cpp
   src/runtime/compile.cpp
   src/runtime/execute.cpp
+  src/runtime/fragment_cache.cpp
   src/runtime/thp_host_memory_resource.cpp
   src/table/null_mask.cu
   src/table/buffer.cpp
@@ -233,17 +234,18 @@ if(DBCOMPILER_ENABLE_PARQUET)
 endif()
 target_link_libraries(dbcompiler
   PUBLIC rmm::rmm cudf::cudf CUDA::cudart
-  PRIVATE CUDA::nvrtc CUDA::cuda_driver ${DBCOMPILER_LLVM_LIBS} ${NVVM_LIB})
+  PRIVATE CUDA::nvrtc CUDA::cuda_driver CUDA::nvptxcompiler_static ${DBCOMPILER_LLVM_LIBS}
+          ${NVVM_LIB})
 find_library(NVJITLINK_LIB nvJitLink HINTS ${CUDAToolkit_LIBRARY_DIR})
 target_link_libraries(dbcompiler PRIVATE ${NVJITLINK_LIB})
 
 # ##################################################################################################
-# * pre-compiled LTO IR kernels -------------------------------------------------------------------
+# * pre-compiled kernels ----------------------------------------------------------------------
 #
-# These kernels are compiled separately to LTO IR object files that are loaded and linked at
-# runtime by the JIT pipeline against the user-supplied predicate / expression sources.
+# These kernels are compiled into both LTO IR and relocatable-SASS objects. The runtime JIT selects
+# the representation matching its link mode and combines it with user-supplied expressions.
 
-add_library(dbcompiler_ltoir STATIC
+set(DBCOMPILER_KERNEL_SOURCES
   src/operator/anti_join/anti_join_build_right_probe_kernel.cu
   src/operator/filter/filter_kernel.cu
   src/operator/global_groupby/global_groupby_accumulate_kernel.cu
@@ -268,85 +270,118 @@ add_library(dbcompiler_ltoir STATIC
   src/operator/reduce/reduce_unfiltered_kernel.cu
   src/operator/sort/sort_kernel.cu
 )
+
+add_library(dbcompiler_ltoir STATIC ${DBCOMPILER_KERNEL_SOURCES})
 target_link_libraries(dbcompiler_ltoir PUBLIC dbcompiler)
 set_target_properties(dbcompiler_ltoir PROPERTIES CUDA_SEPARABLE_COMPILATION ON)
 target_compile_options(dbcompiler_ltoir PRIVATE
   "$<$<COMPILE_LANGUAGE:CUDA>:-dlto>"
   "$<$<COMPILE_LANGUAGE:CUDA>:--gen-opt-lto>")
 
-# Paths to LTO IR object files (linked at runtime with the JIT-compiled expressions)
-# FIXME: The current path is fragile because CMakeFiles/.../*.o is a private CMake build artifact. It works internally, but it is not a great installed/exported interface.
-set(FILTER_KERNEL_LTOIR_PATH
-  "${CMAKE_CURRENT_BINARY_DIR}/CMakeFiles/dbcompiler_ltoir.dir/src/operator/filter/filter_kernel.cu.o")
-set(REDUCE_FILTERED_KERNEL_LTOIR_PATH
-  "${CMAKE_CURRENT_BINARY_DIR}/CMakeFiles/dbcompiler_ltoir.dir/src/operator/reduce/reduce_kernel.cu.o")
-set(REDUCE_UNFILTERED_KERNEL_LTOIR_PATH
-  "${CMAKE_CURRENT_BINARY_DIR}/CMakeFiles/dbcompiler_ltoir.dir/src/operator/reduce/reduce_unfiltered_kernel.cu.o")
-set(GROUPBY_INIT_LTOIR_PATH
-  "${CMAKE_CURRENT_BINARY_DIR}/CMakeFiles/dbcompiler_ltoir.dir/src/operator/groupby_common/groupby_init_kernel.cu.o")
-set(LOCAL_GROUPBY_ACCUMULATE_FILTERED_LTOIR_PATH
-  "${CMAKE_CURRENT_BINARY_DIR}/CMakeFiles/dbcompiler_ltoir.dir/src/operator/local_groupby/local_groupby_accumulate_filtered_kernel.cu.o")
-set(LOCAL_GROUPBY_ACCUMULATE_UNFILTERED_LTOIR_PATH
-  "${CMAKE_CURRENT_BINARY_DIR}/CMakeFiles/dbcompiler_ltoir.dir/src/operator/local_groupby/local_groupby_accumulate_unfiltered_kernel.cu.o")
-set(LOCAL_GROUPBY_EXTRACT_LTOIR_PATH
-  "${CMAKE_CURRENT_BINARY_DIR}/CMakeFiles/dbcompiler_ltoir.dir/src/operator/local_groupby/local_groupby_extract_kernel.cu.o")
-set(PREAGG_MAPPING_LTOIR_PATH
-  "${CMAKE_CURRENT_BINARY_DIR}/CMakeFiles/dbcompiler_ltoir.dir/src/operator/local_groupby/preagg_mapping_kernel.cu.o")
-set(PREAGG_MAPPING_FILTERED_LTOIR_PATH
-  "${CMAKE_CURRENT_BINARY_DIR}/CMakeFiles/dbcompiler_ltoir.dir/src/operator/local_groupby/preagg_mapping_filtered_kernel.cu.o")
-set(PREAGG_AGGREGATE_LTOIR_PATH
-  "${CMAKE_CURRENT_BINARY_DIR}/CMakeFiles/dbcompiler_ltoir.dir/src/operator/local_groupby/preagg_aggregate_kernel.cu.o")
-set(PREAGG_AGGREGATE_FILTERED_LTOIR_PATH
-  "${CMAKE_CURRENT_BINARY_DIR}/CMakeFiles/dbcompiler_ltoir.dir/src/operator/local_groupby/preagg_aggregate_filtered_kernel.cu.o")
-set(PREAGG_DICT_AGGREGATE_LTOIR_PATH
-  "${CMAKE_CURRENT_BINARY_DIR}/CMakeFiles/dbcompiler_ltoir.dir/src/operator/local_groupby/preagg_dict_aggregate_kernel.cu.o")
-set(PREAGG_DICT_AGGREGATE_FILTERED_LTOIR_PATH
-  "${CMAKE_CURRENT_BINARY_DIR}/CMakeFiles/dbcompiler_ltoir.dir/src/operator/local_groupby/preagg_dict_aggregate_filtered_kernel.cu.o")
-set(GLOBAL_GROUPBY_ACCUMULATE_LTOIR_PATH
-  "${CMAKE_CURRENT_BINARY_DIR}/CMakeFiles/dbcompiler_ltoir.dir/src/operator/global_groupby/global_groupby_accumulate_kernel.cu.o")
-set(GLOBAL_GROUPBY_EXTRACT_LTOIR_PATH
-  "${CMAKE_CURRENT_BINARY_DIR}/CMakeFiles/dbcompiler_ltoir.dir/src/operator/global_groupby/global_groupby_extract_kernel.cu.o")
-set(JOIN_BUILD_LTOIR_PATH
-  "${CMAKE_CURRENT_BINARY_DIR}/CMakeFiles/dbcompiler_ltoir.dir/src/operator/join_build/join_build_kernel.cu.o")
-set(ANTI_JOIN_BUILD_RIGHT_PROBE_LTOIR_PATH
-  "${CMAKE_CURRENT_BINARY_DIR}/CMakeFiles/dbcompiler_ltoir.dir/src/operator/anti_join/anti_join_build_right_probe_kernel.cu.o")
-set(SEMI_JOIN_BUILD_RIGHT_PROBE_LTOIR_PATH
-  "${CMAKE_CURRENT_BINARY_DIR}/CMakeFiles/dbcompiler_ltoir.dir/src/operator/semi_join/semi_join_build_right_probe_kernel.cu.o")
-set(SEMI_JOIN_BUILD_LEFT_PROBE_LTOIR_PATH
-  "${CMAKE_CURRENT_BINARY_DIR}/CMakeFiles/dbcompiler_ltoir.dir/src/operator/semi_join/semi_join_build_left_probe_kernel.cu.o")
-set(RLE_SEMI_JOIN_PROBE_LTOIR_PATH
-  "${CMAKE_CURRENT_BINARY_DIR}/CMakeFiles/dbcompiler_ltoir.dir/src/operator/rle_semi_join/rle_semi_join_probe_kernel.cu.o")
-set(DISTINCT_KEY_INNER_JOIN_PROBE_LTOIR_PATH
-  "${CMAKE_CURRENT_BINARY_DIR}/CMakeFiles/dbcompiler_ltoir.dir/src/operator/inner_join/distinct_key_inner_join_probe_kernel.cu.o")
-set(GENERIC_INNER_JOIN_PROBE_LTOIR_PATH
-  "${CMAKE_CURRENT_BINARY_DIR}/CMakeFiles/dbcompiler_ltoir.dir/src/operator/inner_join/generic_inner_join_kernel.cu.o")
-set(SORT_KERNEL_LTOIR_PATH
-  "${CMAKE_CURRENT_BINARY_DIR}/CMakeFiles/dbcompiler_ltoir.dir/src/operator/sort/sort_kernel.cu.o")
+# Parallel build of the same kernels as relocatable SASS objects for the no-LTO link path.
+add_library(dbcompiler_reloc STATIC ${DBCOMPILER_KERNEL_SOURCES})
+target_link_libraries(dbcompiler_reloc PUBLIC dbcompiler)
+set_target_properties(dbcompiler_reloc PROPERTIES CUDA_SEPARABLE_COMPILATION ON)
+add_dependencies(dbcompiler dbcompiler_reloc)
+
+# FIXME: CMakeFiles/.../*.o is a private CMake build artifact and is not a stable installed/exported
+# interface.
+function(set_kernel_object_paths variable_prefix source_path)
+  set(${variable_prefix}_LTOIR_PATH
+    "${CMAKE_CURRENT_BINARY_DIR}/CMakeFiles/dbcompiler_ltoir.dir/${source_path}.o"
+    PARENT_SCOPE)
+  set(${variable_prefix}_RELOC_PATH
+    "${CMAKE_CURRENT_BINARY_DIR}/CMakeFiles/dbcompiler_reloc.dir/${source_path}.o"
+    PARENT_SCOPE)
+endfunction()
+
+set_kernel_object_paths(FILTER_KERNEL src/operator/filter/filter_kernel.cu)
+set_kernel_object_paths(REDUCE_FILTERED_KERNEL src/operator/reduce/reduce_kernel.cu)
+set_kernel_object_paths(REDUCE_UNFILTERED_KERNEL
+                        src/operator/reduce/reduce_unfiltered_kernel.cu)
+set_kernel_object_paths(GROUPBY_INIT src/operator/groupby_common/groupby_init_kernel.cu)
+set_kernel_object_paths(LOCAL_GROUPBY_ACCUMULATE_FILTERED
+                        src/operator/local_groupby/local_groupby_accumulate_filtered_kernel.cu)
+set_kernel_object_paths(LOCAL_GROUPBY_ACCUMULATE_UNFILTERED
+                        src/operator/local_groupby/local_groupby_accumulate_unfiltered_kernel.cu)
+set_kernel_object_paths(LOCAL_GROUPBY_EXTRACT
+                        src/operator/local_groupby/local_groupby_extract_kernel.cu)
+set_kernel_object_paths(PREAGG_MAPPING src/operator/local_groupby/preagg_mapping_kernel.cu)
+set_kernel_object_paths(PREAGG_MAPPING_FILTERED
+                        src/operator/local_groupby/preagg_mapping_filtered_kernel.cu)
+set_kernel_object_paths(PREAGG_AGGREGATE src/operator/local_groupby/preagg_aggregate_kernel.cu)
+set_kernel_object_paths(PREAGG_AGGREGATE_FILTERED
+                        src/operator/local_groupby/preagg_aggregate_filtered_kernel.cu)
+set_kernel_object_paths(PREAGG_DICT_AGGREGATE
+                        src/operator/local_groupby/preagg_dict_aggregate_kernel.cu)
+set_kernel_object_paths(PREAGG_DICT_AGGREGATE_FILTERED
+                        src/operator/local_groupby/preagg_dict_aggregate_filtered_kernel.cu)
+set_kernel_object_paths(GLOBAL_GROUPBY_ACCUMULATE
+                        src/operator/global_groupby/global_groupby_accumulate_kernel.cu)
+set_kernel_object_paths(GLOBAL_GROUPBY_EXTRACT
+                        src/operator/global_groupby/global_groupby_extract_kernel.cu)
+set_kernel_object_paths(JOIN_BUILD src/operator/join_build/join_build_kernel.cu)
+set_kernel_object_paths(ANTI_JOIN_BUILD_RIGHT_PROBE
+                        src/operator/anti_join/anti_join_build_right_probe_kernel.cu)
+set_kernel_object_paths(SEMI_JOIN_BUILD_RIGHT_PROBE
+                        src/operator/semi_join/semi_join_build_right_probe_kernel.cu)
+set_kernel_object_paths(SEMI_JOIN_BUILD_LEFT_PROBE
+                        src/operator/semi_join/semi_join_build_left_probe_kernel.cu)
+set_kernel_object_paths(RLE_SEMI_JOIN_PROBE
+                        src/operator/rle_semi_join/rle_semi_join_probe_kernel.cu)
+set_kernel_object_paths(DISTINCT_KEY_INNER_JOIN_PROBE
+                        src/operator/inner_join/distinct_key_inner_join_probe_kernel.cu)
+set_kernel_object_paths(GENERIC_INNER_JOIN_PROBE
+                        src/operator/inner_join/generic_inner_join_kernel.cu)
+set_kernel_object_paths(SORT_KERNEL src/operator/sort/sort_kernel.cu)
 
 target_compile_definitions(dbcompiler PRIVATE
   FILTER_KERNEL_LTOIR_PATH="${FILTER_KERNEL_LTOIR_PATH}"
+  FILTER_KERNEL_RELOC_PATH="${FILTER_KERNEL_RELOC_PATH}"
   REDUCE_FILTERED_KERNEL_LTOIR_PATH="${REDUCE_FILTERED_KERNEL_LTOIR_PATH}"
+  REDUCE_FILTERED_KERNEL_RELOC_PATH="${REDUCE_FILTERED_KERNEL_RELOC_PATH}"
   REDUCE_UNFILTERED_KERNEL_LTOIR_PATH="${REDUCE_UNFILTERED_KERNEL_LTOIR_PATH}"
+  REDUCE_UNFILTERED_KERNEL_RELOC_PATH="${REDUCE_UNFILTERED_KERNEL_RELOC_PATH}"
   GROUPBY_INIT_LTOIR_PATH="${GROUPBY_INIT_LTOIR_PATH}"
+  GROUPBY_INIT_RELOC_PATH="${GROUPBY_INIT_RELOC_PATH}"
   LOCAL_GROUPBY_ACCUMULATE_FILTERED_LTOIR_PATH="${LOCAL_GROUPBY_ACCUMULATE_FILTERED_LTOIR_PATH}"
+  LOCAL_GROUPBY_ACCUMULATE_FILTERED_RELOC_PATH="${LOCAL_GROUPBY_ACCUMULATE_FILTERED_RELOC_PATH}"
   LOCAL_GROUPBY_ACCUMULATE_UNFILTERED_LTOIR_PATH="${LOCAL_GROUPBY_ACCUMULATE_UNFILTERED_LTOIR_PATH}"
+  LOCAL_GROUPBY_ACCUMULATE_UNFILTERED_RELOC_PATH="${LOCAL_GROUPBY_ACCUMULATE_UNFILTERED_RELOC_PATH}"
   LOCAL_GROUPBY_EXTRACT_LTOIR_PATH="${LOCAL_GROUPBY_EXTRACT_LTOIR_PATH}"
+  LOCAL_GROUPBY_EXTRACT_RELOC_PATH="${LOCAL_GROUPBY_EXTRACT_RELOC_PATH}"
   PREAGG_MAPPING_LTOIR_PATH="${PREAGG_MAPPING_LTOIR_PATH}"
+  PREAGG_MAPPING_RELOC_PATH="${PREAGG_MAPPING_RELOC_PATH}"
   PREAGG_MAPPING_FILTERED_LTOIR_PATH="${PREAGG_MAPPING_FILTERED_LTOIR_PATH}"
+  PREAGG_MAPPING_FILTERED_RELOC_PATH="${PREAGG_MAPPING_FILTERED_RELOC_PATH}"
   PREAGG_AGGREGATE_LTOIR_PATH="${PREAGG_AGGREGATE_LTOIR_PATH}"
+  PREAGG_AGGREGATE_RELOC_PATH="${PREAGG_AGGREGATE_RELOC_PATH}"
   PREAGG_AGGREGATE_FILTERED_LTOIR_PATH="${PREAGG_AGGREGATE_FILTERED_LTOIR_PATH}"
+  PREAGG_AGGREGATE_FILTERED_RELOC_PATH="${PREAGG_AGGREGATE_FILTERED_RELOC_PATH}"
   PREAGG_DICT_AGGREGATE_LTOIR_PATH="${PREAGG_DICT_AGGREGATE_LTOIR_PATH}"
+  PREAGG_DICT_AGGREGATE_RELOC_PATH="${PREAGG_DICT_AGGREGATE_RELOC_PATH}"
   PREAGG_DICT_AGGREGATE_FILTERED_LTOIR_PATH="${PREAGG_DICT_AGGREGATE_FILTERED_LTOIR_PATH}"
+  PREAGG_DICT_AGGREGATE_FILTERED_RELOC_PATH="${PREAGG_DICT_AGGREGATE_FILTERED_RELOC_PATH}"
   GLOBAL_GROUPBY_ACCUMULATE_LTOIR_PATH="${GLOBAL_GROUPBY_ACCUMULATE_LTOIR_PATH}"
+  GLOBAL_GROUPBY_ACCUMULATE_RELOC_PATH="${GLOBAL_GROUPBY_ACCUMULATE_RELOC_PATH}"
   GLOBAL_GROUPBY_EXTRACT_LTOIR_PATH="${GLOBAL_GROUPBY_EXTRACT_LTOIR_PATH}"
+  GLOBAL_GROUPBY_EXTRACT_RELOC_PATH="${GLOBAL_GROUPBY_EXTRACT_RELOC_PATH}"
   JOIN_BUILD_LTOIR_PATH="${JOIN_BUILD_LTOIR_PATH}"
+  JOIN_BUILD_RELOC_PATH="${JOIN_BUILD_RELOC_PATH}"
   ANTI_JOIN_BUILD_RIGHT_PROBE_LTOIR_PATH="${ANTI_JOIN_BUILD_RIGHT_PROBE_LTOIR_PATH}"
+  ANTI_JOIN_BUILD_RIGHT_PROBE_RELOC_PATH="${ANTI_JOIN_BUILD_RIGHT_PROBE_RELOC_PATH}"
   SEMI_JOIN_BUILD_RIGHT_PROBE_LTOIR_PATH="${SEMI_JOIN_BUILD_RIGHT_PROBE_LTOIR_PATH}"
+  SEMI_JOIN_BUILD_RIGHT_PROBE_RELOC_PATH="${SEMI_JOIN_BUILD_RIGHT_PROBE_RELOC_PATH}"
   SEMI_JOIN_BUILD_LEFT_PROBE_LTOIR_PATH="${SEMI_JOIN_BUILD_LEFT_PROBE_LTOIR_PATH}"
+  SEMI_JOIN_BUILD_LEFT_PROBE_RELOC_PATH="${SEMI_JOIN_BUILD_LEFT_PROBE_RELOC_PATH}"
   RLE_SEMI_JOIN_PROBE_LTOIR_PATH="${RLE_SEMI_JOIN_PROBE_LTOIR_PATH}"
+  RLE_SEMI_JOIN_PROBE_RELOC_PATH="${RLE_SEMI_JOIN_PROBE_RELOC_PATH}"
   DISTINCT_KEY_INNER_JOIN_PROBE_LTOIR_PATH="${DISTINCT_KEY_INNER_JOIN_PROBE_LTOIR_PATH}"
+  DISTINCT_KEY_INNER_JOIN_PROBE_RELOC_PATH="${DISTINCT_KEY_INNER_JOIN_PROBE_RELOC_PATH}"
   GENERIC_INNER_JOIN_PROBE_LTOIR_PATH="${GENERIC_INNER_JOIN_PROBE_LTOIR_PATH}"
-  SORT_KERNEL_LTOIR_PATH="${SORT_KERNEL_LTOIR_PATH}")
+  GENERIC_INNER_JOIN_PROBE_RELOC_PATH="${GENERIC_INNER_JOIN_PROBE_RELOC_PATH}"
+  SORT_KERNEL_LTOIR_PATH="${SORT_KERNEL_LTOIR_PATH}"
+  SORT_KERNEL_RELOC_PATH="${SORT_KERNEL_RELOC_PATH}")
 add_dependencies(dbcompiler dbcompiler_ltoir)
 
 # ##################################################################################################

@@ -64,7 +64,7 @@ SortCodeContainer::SortCodeContainer(NvrtcSource source)
 {
   add_link_unit({std::move(source)},
                 {},
-                {KernelObject{SORT_KERNEL_LTOIR_PATH, "sort_kernel"}},
+                {KernelObject{SORT_KERNEL_LTOIR_PATH, SORT_KERNEL_RELOC_PATH, "sort_kernel"}},
                 [this](LTOIRModule const& module) { resolve_kernels(module); });
 }
 
@@ -72,7 +72,7 @@ SortCodeContainer::SortCodeContainer(NvvmSource source)
 {
   add_link_unit({},
                 {std::move(source)},
-                {KernelObject{SORT_KERNEL_LTOIR_PATH, "sort_kernel"}},
+                {KernelObject{SORT_KERNEL_LTOIR_PATH, SORT_KERNEL_RELOC_PATH, "sort_kernel"}},
                 [this](LTOIRModule const& module) { resolve_kernels(module); });
 }
 

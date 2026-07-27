@@ -64,7 +64,7 @@ JoinBuildCodeContainer::JoinBuildCodeContainer(NvrtcSource build_hasher, JoinBui
 {
   add_link_unit(join_build_sources(std::move(build_hasher), build_side),
                 {},
-                {KernelObject{JOIN_BUILD_LTOIR_PATH, "join_build_kernel"}},
+                {KernelObject{JOIN_BUILD_LTOIR_PATH, JOIN_BUILD_RELOC_PATH, "join_build_kernel"}},
                 [this](LTOIRModule const& module) { resolve_kernels(module); });
 }
 

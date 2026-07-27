@@ -25,13 +25,15 @@ namespace dbcompiler {
  * @brief Timing breakdown for the JIT compilation phases.
  */
 struct JitTimings {
-  double compile_ms;          ///< Source compilation to LTO IR across NVRTC/libNVVM inputs
+  double compile_ms;          ///< Source compilation to LTO IR across NVRTC/libNVVM inputs;
+                              ///< deduped fragments contribute zero (charged to the producer)
   double fatbin_load_ms;      ///< Loading the kernel LTO IR object from disk
   double jitlink_ms;          ///< nvJitLink linking of LTO IR inputs
   double module_load_ms;      ///< Loading the linked cubin into a CUDA module
   size_t ltoir_size;          ///< Total LTO IR bytes (sum of NVRTC and NVVM outputs)
   size_t kernel_object_size;  ///< Total size of pre-compiled kernel objects in bytes
   size_t cubin_size;          ///< Size of the linked cubin in bytes
+  size_t deduped_fragments;   ///< Fragments served from the batch FragmentCache instead of compiled
 };
 
 /**
@@ -55,11 +57,17 @@ struct NvvmSource {
 };
 
 /**
- * @brief A pre-compiled kernel LTO IR object file on disk.
+ * @brief Precompiled representations of a kernel for the runtime linker.
  */
 struct KernelObject {
-  std::filesystem::path path;  ///< Path to the LTO IR object file
-  std::string name;            ///< Name used when adding to nvJitLink (e.g. "filter_kernel")
+  std::filesystem::path ltoir_path;  ///< LTO IR object used by the default pipeline
+  std::filesystem::path reloc_path;  ///< Relocatable-SASS object used by the no-LTO pipeline
+  std::string name;                  ///< Name passed to nvJitLink (e.g. "filter_kernel")
+
+  /**
+   * @brief Returns the object path for the process-wide JIT mode.
+   */
+  [[nodiscard]] std::filesystem::path const& path() const;
 };
 
 /**
@@ -69,9 +77,10 @@ struct KernelObject {
  * constructor, so the two stages can run on different threads.
  */
 struct LTOIRFragment {
-  std::vector<char> data;  ///< LTO IR bytes
+  std::vector<char> data;  ///< LTO IR bytes in LTO mode, relocatable cubin in no-LTO mode
   std::string name;        ///< Name passed to nvJitLink (the source's program_name)
-  double compile_ms{0.0};  ///< Host time spent compiling this source
+  double compile_ms{0.0};  ///< Host time spent compiling this source; zero for deduped fragments
+  bool deduped{false};     ///< True when `data` was copied from a FragmentCache hit
 };
 
 /**
@@ -103,8 +112,8 @@ void initialize_jit_compiler();
 [[nodiscard]] LTOIRFragment compile_to_ltoir(NvvmSource const& source);
 
 /**
- * @brief RAII wrapper for a JIT-compiled CUDA module built from NVRTC/libNVVM sources and LTO IR
- * objects.
+ * @brief RAII wrapper for a JIT-compiled CUDA module built from NVRTC/libNVVM sources and
+ * precompiled kernel objects.
  *
  * The module build has two phases: source compilation to LTO IR, then nvJitLink plus module load.
  * Callers that want a serial convenience path can pass sources directly to LTOIRModule. Callers
@@ -129,7 +138,7 @@ class LTOIRModule {
    *
    * @param[in] nvrtc_sources   NVRTC sources to compile to LTO IR (may be empty)
    * @param[in] nvvm_sources    libNVVM bitcode buffers to compile to LTO IR (may be empty)
-   * @param[in] kernel_objects  Pre-compiled kernel LTO IR object files to link
+   * @param[in] kernel_objects  Mode-specific representations of the precompiled kernels to link
    */
   LTOIRModule(std::vector<NvrtcSource> const& nvrtc_sources,
               std::vector<NvvmSource> const& nvvm_sources,
@@ -143,7 +152,7 @@ class LTOIRModule {
    * fragments with the kernel objects and loads the resulting cubin.
    *
    * @param[in] ltoir_fragments Compiled LTO IR fragments to link (may be empty)
-   * @param[in] kernel_objects  Pre-compiled kernel LTO IR object files to link
+   * @param[in] kernel_objects  Mode-specific representations of the precompiled kernels to link
    */
   LTOIRModule(std::vector<LTOIRFragment> const& ltoir_fragments,
               std::vector<KernelObject> const& kernel_objects);

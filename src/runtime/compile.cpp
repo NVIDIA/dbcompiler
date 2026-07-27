@@ -13,6 +13,7 @@
 #include <dbcompiler/error.hpp>
 #include <dbcompiler/operator/base.hpp>
 #include <dbcompiler/runtime/compile.hpp>
+#include <dbcompiler/runtime/fragment_cache.hpp>
 
 #include <cuda.h>
 
@@ -127,7 +128,7 @@ void compile_in_parallel(std::vector<CodeContainer*> const& containers, SizeType
                                              std::memory_order_relaxed);
     for (KernelObject const& object : link_units[unit_idx]->kernel_objects_) {
       std::error_code size_error;
-      uintmax_t const bytes = std::filesystem::file_size(object.path, size_error);
+      uintmax_t const bytes = std::filesystem::file_size(object.path(), size_error);
       if (!size_error) { states[unit_idx].kernel_object_bytes += bytes; }
     }
   }
@@ -165,16 +166,19 @@ void compile_in_parallel(std::vector<CodeContainer*> const& containers, SizeType
     }
   }
 
+  // Compiles each distinct fragment source once across the batch's link units.
+  FragmentCache fragment_cache;
+
   run_parallel(static_cast<SizeType>(source_tasks.size()),
                num_threads,
                context,
-               [&source_tasks](SizeType flat_idx) {
+               [&source_tasks, &fragment_cache](SizeType flat_idx) {
                  SourceTask const& task = source_tasks[flat_idx];
                  if (task.task_idx == link_only_task) {
                    task.state->unit->link_and_resolve();
                    return;
                  }
-                 task.state->unit->run_compile_task(task.task_idx);
+                 task.state->unit->run_compile_task(task.task_idx, &fragment_cache);
                  // acq_rel orders every worker's fragment writes before the link reads them.
                  if (task.state->remaining_sources.fetch_sub(1, std::memory_order_acq_rel) == 1) {
                    task.state->unit->link_and_resolve();

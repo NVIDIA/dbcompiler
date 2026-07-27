@@ -59,15 +59,22 @@ class GlobalGroupbyCodeContainer : public CodeContainer {
                              NvrtcSource extract_source);
 
   /**
-   * @brief Captures global-groupby fragments to compile from a single libNVVM bitcode module.
+   * @brief Captures global-groupby bitcode fragments for compilation by libNVVM.
    *
-   * Entry point for the LLVM codegen path, mirroring ReduceCodeContainer's NVVM ctor. The bitcode
-   * must define all five fragment symbols (`row_hash`, `row_equal`, `aggregate_init`,
-   * `aggregate_update`, `aggregate_extract`).
+   * Each source is a separate module defining one fragment symbol. `emit_global_groupby()`
+   * produces this layout.
    *
-   * @param[in] groupby_source libNVVM bitcode defining the five groupby fragments.
+   * @param[in] hasher_source     Bitcode defining `row_hash`.
+   * @param[in] comparator_source Bitcode defining `row_equal`.
+   * @param[in] init_source       Bitcode defining `aggregate_init`.
+   * @param[in] update_source     Bitcode defining `aggregate_update`.
+   * @param[in] extract_source    Bitcode defining `aggregate_extract`.
    */
-  explicit GlobalGroupbyCodeContainer(NvvmSource groupby_source);
+  GlobalGroupbyCodeContainer(NvvmSource hasher_source,
+                             NvvmSource comparator_source,
+                             NvvmSource init_source,
+                             NvvmSource update_source,
+                             NvvmSource extract_source);
 
   /**
    * @brief Returns the compiled aggregate-state init kernel.

@@ -26,19 +26,25 @@ namespace dbcompiler {
 class Expression;
 
 /**
- * @brief Assembled LOCAL-phase groupby code + the metadata LocalGroupbyOperator needs.
+ * @brief Bitcode fragments and execution metadata for the local groupby phase.
  *
- * `groupby_source` holds the five groupby symbols (`row_hash`, `row_equal`, `aggregate_init`,
- * local `aggregate_update`, local `aggregate_extract`) in one module. When the aggregation has a
- * predicate it is fused: `filter_source` carries `filter_predicate` as a separate module and
- * `has_filter` is true (feed both to the filtered container ctor); otherwise `has_filter` is
- * false and `filter_source` is empty. `partial_column_types` are the local output's aggregate
- * columns (one per shared partial); the key columns are described by `key_input_column_indices`
- * (input column backing each output key) and `key_column_types`.
+ * Each `NvvmSource` contains one device symbol, allowing each link unit to consume only the
+ * fragments its kernel references and allowing identical fragments to be deduplicated. When a
+ * predicate is fused into the groupby, `has_filter` is true and `filter_source` defines
+ * `filter_predicate`; otherwise `filter_source` is empty.
+ *
+ * `state_size` is the number of aggregate-state bytes allocated per group. The key index and type
+ * vectors describe the input column copied into each output key column. `partial_column_types`
+ * describes the aggregate-state columns appended after the keys, with one entry per partial
+ * accumulator.
  */
 struct LocalGroupbyBitcode {
-  NvvmSource groupby_source;
-  NvvmSource filter_source;
+  NvvmSource hasher_source;      ///< Defines `row_hash`.
+  NvvmSource comparator_source;  ///< Defines `row_equal`.
+  NvvmSource init_source;        ///< Defines `aggregate_init`.
+  NvvmSource update_source;      ///< Defines the local `aggregate_update`.
+  NvvmSource extract_source;     ///< Defines the local `aggregate_extract`.
+  NvvmSource filter_source;      ///< Defines `filter_predicate`; empty unless has_filter.
   bool has_filter;
   SizeType state_size;
   std::vector<SizeType> key_input_column_indices;
@@ -52,7 +58,11 @@ struct LocalGroupbyBitcode {
  * `final_column_types` are the final output's aggregate columns (one per output aggregate).
  */
 struct GlobalGroupbyBitcode {
-  NvvmSource groupby_source;
+  NvvmSource hasher_source;      ///< Defines `row_hash`.
+  NvvmSource comparator_source;  ///< Defines `row_equal`.
+  NvvmSource init_source;        ///< Defines `aggregate_init`.
+  NvvmSource update_source;      ///< Defines the global `aggregate_update`.
+  NvvmSource extract_source;     ///< Defines the global `aggregate_extract`.
   SizeType state_size;
   std::vector<SizeType> key_input_column_indices;
   std::vector<DataType> key_column_types;

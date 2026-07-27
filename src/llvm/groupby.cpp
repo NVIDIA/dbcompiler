@@ -35,6 +35,7 @@
 #include <llvm/Support/AtomicOrdering.h>
 
 #include <memory>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -628,22 +629,16 @@ void fill_key_metadata(std::vector<KeyColumn> const& key_columns,
   }
 }
 
-std::unique_ptr<llvm::Module> emit_local_groupby_module(
-  std::vector<std::shared_ptr<Expression const>> const& keys,
-  std::vector<AggregationNode::Aggregate> const& aggregates,
-  std::vector<ColumnAccessInfo> const& mapping_access_info,
-  std::vector<ColumnAccessInfo> const& aggregate_access_info,
-  llvm::LLVMContext& context)
+// Use the exported symbol as a stable module identifier rather than a caller-specific name. This
+// lets equivalent fragments serialize to identical bitcode and share a FragmentCache entry; the
+// `aggregate_init` fragments emitted for the local and global phases are one example.
+template <typename EmitFn>
+NvvmSource emit_symbol_module(char const* symbol_name, EmitFn&& emit_fn)
 {
-  std::vector<KeyColumn> const key_columns = key_columns_from_expressions(keys);
-  AggregateLayout const layout             = build_aggregate_layout(aggregates);
-  auto module                              = create_nvvm_module("groupby_local_module", context);
-  emit_groupby_row_hash(*module, key_columns, mapping_access_info);
-  emit_groupby_row_equal(*module, key_columns, mapping_access_info);
-  emit_groupby_aggregate_init(*module, layout);
-  emit_groupby_aggregate_update_local(*module, layout, aggregate_access_info);
-  emit_groupby_local_extract(*module, key_columns, layout, mapping_access_info);
-  return module;
+  llvm::LLVMContext context;
+  std::unique_ptr<llvm::Module> module = create_nvvm_module(symbol_name, context);
+  emit_fn(*module);
+  return NvvmSource{serialize_to_bitcode(*module), std::string{symbol_name} + ".bc"};
 }
 
 }  // namespace
@@ -660,15 +655,24 @@ LocalGroupbyBitcode emit_local_groupby(Expression const* predicate,
     num_input_columns, mapping_preload_columns, bitpacked_columns, /*pos_list_columns=*/{});
   std::vector<ColumnAccessInfo> const aggregate_access_info = make_column_access_info(
     num_input_columns, aggregate_preload_columns, bitpacked_columns, /*pos_list_columns=*/{});
-
-  llvm::LLVMContext context;
-  auto const module = emit_local_groupby_module(
-    keys, aggregates, mapping_access_info, aggregate_access_info, context);
   std::vector<KeyColumn> const key_columns = key_columns_from_expressions(keys);
   AggregateLayout const layout             = build_aggregate_layout(aggregates);
 
   LocalGroupbyBitcode result;
-  result.groupby_source = NvvmSource{serialize_to_bitcode(*module), "groupby_local.bc"};
+  result.hasher_source     = emit_symbol_module("row_hash", [&](llvm::Module& module) {
+    emit_groupby_row_hash(module, key_columns, mapping_access_info);
+  });
+  result.comparator_source = emit_symbol_module("row_equal", [&](llvm::Module& module) {
+    emit_groupby_row_equal(module, key_columns, mapping_access_info);
+  });
+  result.init_source       = emit_symbol_module(
+    "aggregate_init", [&](llvm::Module& module) { emit_groupby_aggregate_init(module, layout); });
+  result.update_source  = emit_symbol_module("aggregate_update", [&](llvm::Module& module) {
+    emit_groupby_aggregate_update_local(module, layout, aggregate_access_info);
+  });
+  result.extract_source = emit_symbol_module("aggregate_extract", [&](llvm::Module& module) {
+    emit_groupby_local_extract(module, key_columns, layout, mapping_access_info);
+  });
   result.has_filter     = predicate != nullptr;
   if (result.has_filter) {
     result.filter_source =
@@ -680,29 +684,6 @@ LocalGroupbyBitcode emit_local_groupby(Expression const* predicate,
   return result;
 }
 
-namespace {
-std::unique_ptr<llvm::Module> emit_global_groupby_module(
-  std::vector<std::shared_ptr<Expression const>> const& keys,
-  std::vector<AggregationNode::Aggregate> const& aggregates,
-  std::vector<ColumnAccessInfo> const& access_info,
-  llvm::LLVMContext& context)
-{
-  // Global input is the local output (keys ++ partials), so keys live at positions 0..num_keys-1.
-  std::vector<KeyColumn> const key_columns =
-    remap_keys_to_local_output(key_columns_from_expressions(keys));
-  AggregateLayout const layout = build_aggregate_layout(aggregates);
-  auto module                  = create_nvvm_module("groupby_global_module", context);
-  emit_groupby_row_hash(*module, key_columns, access_info);
-  emit_groupby_row_equal(*module, key_columns, access_info);
-  emit_groupby_aggregate_init(*module, layout);
-  emit_groupby_aggregate_update_global(
-    *module, layout, static_cast<SizeType>(key_columns.size()), access_info);
-  emit_groupby_global_extract(*module, key_columns, layout, access_info);
-  return module;
-}
-
-}  // namespace
-
 GlobalGroupbyBitcode emit_global_groupby(std::vector<std::shared_ptr<Expression const>> const& keys,
                                          std::vector<AggregationNode::Aggregate> const& aggregates,
                                          SizeType num_input_columns,
@@ -711,16 +692,28 @@ GlobalGroupbyBitcode emit_global_groupby(std::vector<std::shared_ptr<Expression 
 {
   std::vector<ColumnAccessInfo> const access_info = make_column_access_info(
     num_input_columns, preload_columns, bitpacked_columns, /*pos_list_columns=*/{});
-  llvm::LLVMContext context;
-  auto const module = emit_global_groupby_module(keys, aggregates, access_info, context);
-  // The operator consumes the local output, so the key mapping is the local-output positions
-  // 0..num_keys-1, not the original scan columns.
+  // Global input is the local output (keys ++ partials), so keys live at positions 0..num_keys-1,
+  // not the original scan columns.
   std::vector<KeyColumn> const key_columns =
     remap_keys_to_local_output(key_columns_from_expressions(keys));
   AggregateLayout const layout = build_aggregate_layout(aggregates);
 
   GlobalGroupbyBitcode result;
-  result.groupby_source = NvvmSource{serialize_to_bitcode(*module), "groupby_global.bc"};
+  result.hasher_source     = emit_symbol_module("row_hash", [&](llvm::Module& module) {
+    emit_groupby_row_hash(module, key_columns, access_info);
+  });
+  result.comparator_source = emit_symbol_module("row_equal", [&](llvm::Module& module) {
+    emit_groupby_row_equal(module, key_columns, access_info);
+  });
+  result.init_source       = emit_symbol_module(
+    "aggregate_init", [&](llvm::Module& module) { emit_groupby_aggregate_init(module, layout); });
+  result.update_source  = emit_symbol_module("aggregate_update", [&](llvm::Module& module) {
+    emit_groupby_aggregate_update_global(
+      module, layout, static_cast<SizeType>(key_columns.size()), access_info);
+  });
+  result.extract_source = emit_symbol_module("aggregate_extract", [&](llvm::Module& module) {
+    emit_groupby_global_extract(module, key_columns, layout, access_info);
+  });
   result.state_size     = layout.state_size_bytes;
   result.final_column_types.reserve(layout.outputs.size());
   for (AggregateOutput const& output : layout.outputs) {

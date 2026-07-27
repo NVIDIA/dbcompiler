@@ -17,6 +17,7 @@
 #include <cuda_runtime.h>
 
 #include <nvJitLink.h>
+#include <nvPTXCompiler.h>
 #include <nvrtc.h>
 #include <nvvm.h>
 #include <unistd.h>
@@ -24,36 +25,57 @@
 #include <array>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <fstream>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace dbcompiler {
 
 namespace {
 
+/// Returns whether the JIT pipeline uses relocatable device code instead of LTO IR.
+///
+/// The first call reads `DBCOMPILER_NO_LTO`; any nonempty value other than `"0"` enables this mode
+/// for the rest of the process. NVRTC then emits relocatable cubins, libNVVM emits PTX that
+/// nvPTXCompiler assembles into relocatable cubins, and nvJitLink consumes the matching
+/// relocatable-SASS kernel objects. This moves SASS generation into the fragment compilation stage
+/// and disables link-time cross-module optimization.
+bool no_lto_mode()
+{
+  static bool const enabled = [] {
+    char const* value = std::getenv("DBCOMPILER_NO_LTO");
+    return value != nullptr && *value != '\0' && std::string_view{value} != "0";
+  }();
+  return enabled;
+}
+
 /// `-I` flag pointing at the project `include` directory so runtime NVRTC sources can include the
 /// JIT helper headers (e.g. `<dbcompiler/nvrtc/row_hasher.cuh>`). DBCOMPILER_JIT_INCLUDE_PATH is
 /// defined by CMake.
 std::string const jit_include_opt = std::string{"-I"} + DBCOMPILER_JIT_INCLUDE_PATH;
 
-/// Compute capability of the current device, formatted as both `-arch=` flags expected by
-/// NVRTC (sm_XX) and libNVVM (compute_XX). They are the same XX, only the prefix differs.
+/// Architecture options for the CUDA compilation APIs, all derived from device 0's compute
+/// capability.
 struct CudaArchArgs {
   std::string nvrtc;  ///< e.g. "-arch=sm_90"
   std::string nvvm;   ///< e.g. "-arch=compute_90"
+  std::string ptxas;  ///< e.g. "--gpu-name=sm_90"
 };
 
 CudaArchArgs const& get_device_arch()
 {
-  // Queried once the device 0 architecture once and cache the result.
+  // Query once so every compilation stage targets the same architecture.
   static CudaArchArgs const arch = [] {
     cudaDeviceProp device_props;
     DBCOMPILER_CUDA_TRY(cudaGetDeviceProperties(&device_props, 0));
     std::string const suffix =
       std::to_string(device_props.major) + std::to_string(device_props.minor);
-    return CudaArchArgs{.nvrtc = "-arch=sm_" + suffix, .nvvm = "-arch=compute_" + suffix};
+    return CudaArchArgs{.nvrtc = "-arch=sm_" + suffix,
+                        .nvvm  = "-arch=compute_" + suffix,
+                        .ptxas = "--gpu-name=sm_" + suffix};
   }();
   return arch;
 }
@@ -83,12 +105,24 @@ bool create_pch_file(std::filesystem::path const& pch_path)
     // The NVRTC program body is intentionally empty, so create_pch_file() is compiling “empty
     // source plus the forced pre-include” to create a PCH for the common prelude.
     DBCOMPILER_NVRTC_TRY(nvrtcCreateProgram(&prog, "", "jit_prelude_pch.cu", 0, nullptr, nullptr));
-    std::array<char const*, 6> opts = {"-dlto",
-                                       get_device_arch().nvrtc.c_str(),
-                                       "-nvvm-version=nvvm-latest",
-                                       jit_include_opt.c_str(),
-                                       pre_include_opt.c_str(),
-                                       create_opt.c_str()};
+    // NVRTC requires PCH creation and use to have matching compilation options. Mirror the active
+    // fragment mode (LTO or no-LTO) here so the resulting PCH can be reused by
+    // compile_nvrtc_to_ltoir().
+    std::vector<char const*> opts;
+    if (no_lto_mode()) {
+      opts = {"--relocatable-device-code=true",
+              get_device_arch().nvrtc.c_str(),
+              jit_include_opt.c_str(),
+              pre_include_opt.c_str(),
+              create_opt.c_str()};
+    } else {
+      opts = {"-dlto",
+              get_device_arch().nvrtc.c_str(),
+              "-nvvm-version=nvvm-latest",
+              jit_include_opt.c_str(),
+              pre_include_opt.c_str(),
+              create_opt.c_str()};
+    }
     // nvrtcCompileProgram can succeed while PCH creation fails, so nvrtcGetPCHCreateStatus is the
     // authoritative result.
     nvrtcResult const compile_result =
@@ -152,8 +186,10 @@ std::string const& nvrtc_pch_option()
   return prelude_pch.option();
 }
 
-/// One NVRTC compile attempt. Returns the LTO IR on success; otherwise fills `log` and returns
-/// nullopt.
+/// Compiles one NVRTC source and returns the linker input for the active mode.
+///
+/// The result contains LTO IR in the default mode and a relocatable cubin in no-LTO mode. An NVRTC
+/// compilation failure is reported through `log` and `std::nullopt`; API failures still throw.
 std::optional<std::vector<char>> try_nvrtc_compile(std::string const& source,
                                                    char const* program_name,
                                                    std::vector<char const*> const& options,
@@ -173,24 +209,46 @@ std::optional<std::vector<char>> try_nvrtc_compile(std::string const& source,
     return std::nullopt;
   }
 
-  size_t ltoir_size;
-  DBCOMPILER_NVRTC_TRY(nvrtcGetLTOIRSize(prog, &ltoir_size));
-  std::vector<char> ltoir(ltoir_size);
-  DBCOMPILER_NVRTC_TRY(nvrtcGetLTOIR(prog, ltoir.data()));
-  DBCOMPILER_NVRTC_TRY(nvrtcDestroyProgram(&prog));
-  return ltoir;
+  // Relocatable-device-code compilation runs ptxas inside NVRTC, while `-dlto` leaves code
+  // generation to nvJitLink.
+  if (no_lto_mode()) {
+    size_t cubin_size;
+    DBCOMPILER_NVRTC_TRY(nvrtcGetCUBINSize(prog, &cubin_size));
+    std::vector<char> cubin(cubin_size);
+    DBCOMPILER_NVRTC_TRY(nvrtcGetCUBIN(prog, cubin.data()));
+    DBCOMPILER_NVRTC_TRY(nvrtcDestroyProgram(&prog));
+    return cubin;
+  } else {
+    size_t ltoir_size;
+    DBCOMPILER_NVRTC_TRY(nvrtcGetLTOIRSize(prog, &ltoir_size));
+    std::vector<char> ltoir(ltoir_size);
+    DBCOMPILER_NVRTC_TRY(nvrtcGetLTOIR(prog, ltoir.data()));
+    DBCOMPILER_NVRTC_TRY(nvrtcDestroyProgram(&prog));
+    return ltoir;
+  }
 }
 
 std::vector<char> compile_nvrtc_to_ltoir(std::string const& source,
                                          char const* program_name,
                                          char const* arch)
 {
-  std::vector<char const*> options = {"-dlto",
-                                      arch,
-                                      "-nvvm-version=nvvm-latest",
-                                      jit_include_opt.c_str(),
-                                      pre_include_opt.c_str(),
-                                      nvrtc_pch_option().c_str()};
+  // LTO mode stops after LTO IR generation. No-LTO mode instead asks NVRTC to generate
+  // relocatable device code and omits the LTO-output version option.
+  std::vector<char const*> options;
+  if (no_lto_mode()) {
+    options = {"--relocatable-device-code=true",
+               arch,
+               jit_include_opt.c_str(),
+               pre_include_opt.c_str(),
+               nvrtc_pch_option().c_str()};
+  } else {
+    options = {"-dlto",
+               arch,
+               "-nvvm-version=nvvm-latest",
+               jit_include_opt.c_str(),
+               pre_include_opt.c_str(),
+               nvrtc_pch_option().c_str()};
+  }
 
   std::string log;
   if (std::optional<std::vector<char>> ltoir =
@@ -198,8 +256,8 @@ std::vector<char> compile_nvrtc_to_ltoir(std::string const& source,
     return std::move(*ltoir);
   }
 
-  // The first NVRTC compilation failed. Retry again without the PCH option.
-  options.resize(options.size() - 2);
+  // PCH reuse is only an optimization. Before reporting a compile failure, retry once without it.
+  options.pop_back();
   std::string retry_log;
   if (std::optional<std::vector<char>> ltoir =
         try_nvrtc_compile(source, program_name, options, retry_log)) {
@@ -213,6 +271,42 @@ std::vector<char> compile_nvrtc_to_ltoir(std::string const& source,
   throw CUDAError{"NVRTC compilation failed: " + retry_log};
 }
 
+/// Converts libNVVM PTX into a relocatable cubin for the no-LTO linker.
+///
+/// Compiling only the current fragment moves SASS generation before the device-link stage, so
+/// independent libNVVM fragments can perform code generation concurrently.
+std::vector<char> assemble_ptx_to_relocatable_cubin(std::vector<char> const& ptx)
+{
+  // libNVVM includes a terminating NUL in its PTX result, but nvPTXCompiler expects the source
+  // length without trailing terminators.
+  size_t ptx_size = ptx.size();
+  while (ptx_size > 0 && ptx[ptx_size - 1] == '\0') {
+    --ptx_size;
+  }
+
+  nvPTXCompilerHandle compiler;
+  DBCOMPILER_NVPTXCOMPILER_TRY(nvPTXCompilerCreate(&compiler, ptx_size, ptx.data()));
+  // `--compile-only` is the in-process equivalent of `ptxas -c`.
+  std::array<char const*, 2> options = {get_device_arch().ptxas.c_str(), "--compile-only"};
+  nvPTXCompileResult const compile_result =
+    nvPTXCompilerCompile(compiler, static_cast<int>(options.size()), options.data());
+  if (compile_result != NVPTXCOMPILE_SUCCESS) {
+    size_t log_size = 0;
+    nvPTXCompilerGetErrorLogSize(compiler, &log_size);
+    std::string log(log_size, '\0');
+    nvPTXCompilerGetErrorLog(compiler, log.data());
+    nvPTXCompilerDestroy(&compiler);
+    throw CUDAError{"nvPTXCompiler PTX assembly failed: " + log};
+  }
+
+  size_t cubin_size;
+  DBCOMPILER_NVPTXCOMPILER_TRY(nvPTXCompilerGetCompiledProgramSize(compiler, &cubin_size));
+  std::vector<char> cubin(cubin_size);
+  DBCOMPILER_NVPTXCOMPILER_TRY(nvPTXCompilerGetCompiledProgram(compiler, cubin.data()));
+  DBCOMPILER_NVPTXCOMPILER_TRY(nvPTXCompilerDestroy(&compiler));
+  return cubin;
+}
+
 std::vector<char> compile_nvvm_to_ltoir(std::vector<char> const& bitcode,
                                         char const* program_name,
                                         char const* arch)
@@ -221,7 +315,16 @@ std::vector<char> compile_nvvm_to_ltoir(std::vector<char> const& bitcode,
   DBCOMPILER_NVVM_TRY(nvvmCreateProgram(&prog));
   DBCOMPILER_NVVM_TRY(nvvmAddModuleToProgram(prog, bitcode.data(), bitcode.size(), program_name));
 
-  std::array<char const*, 3> nvvm_opts = {arch, "-gen-lto", "-nvvm-version=nvvm-latest"};
+  // LTO mode requests LTO IR; no-LTO mode requests PTX for subsequent assembly into a relocatable
+  // cubin. Both modes need `-nvvm-version=nvvm-latest` to select the reader compatible with the
+  // LLVM 21 bitcode produced by this project. Without it, libNVVM selects its LLVM 7 reader and
+  // rejects the module.
+  std::vector<char const*> nvvm_opts;
+  if (no_lto_mode()) {
+    nvvm_opts = {arch, "-nvvm-version=nvvm-latest"};
+  } else {
+    nvvm_opts = {arch, "-gen-lto", "-nvvm-version=nvvm-latest"};
+  }
   nvvmResult const compile_result =
     nvvmCompileProgram(prog, static_cast<int>(nvvm_opts.size()), nvvm_opts.data());
   if (compile_result != NVVM_SUCCESS) {
@@ -235,16 +338,18 @@ std::vector<char> compile_nvvm_to_ltoir(std::vector<char> const& bitcode,
 
   size_t result_size;
   DBCOMPILER_NVVM_TRY(nvvmGetCompiledResultSize(prog, &result_size));
-  std::vector<char> ltoir(result_size);
-  DBCOMPILER_NVVM_TRY(nvvmGetCompiledResult(prog, ltoir.data()));
+  std::vector<char> compiled(result_size);
+  DBCOMPILER_NVVM_TRY(nvvmGetCompiledResult(prog, compiled.data()));
   DBCOMPILER_NVVM_TRY(nvvmDestroyProgram(&prog));
-  return ltoir;
+
+  if (no_lto_mode()) { return assemble_ptx_to_relocatable_cubin(compiled); }
+  return compiled;
 }
 
 std::vector<char> read_file(std::filesystem::path const& path)
 {
   std::ifstream file(path, std::ios::binary | std::ios::ate);
-  if (!file.is_open()) { throw CUDAError{"Failed to open kernel LTO IR file: " + path.string()}; }
+  if (!file.is_open()) { throw CUDAError{"Failed to open kernel object file: " + path.string()}; }
   auto const size = static_cast<size_t>(file.tellg());
   file.seekg(0);
   std::vector<char> data(size);
@@ -253,6 +358,9 @@ std::vector<char> read_file(std::filesystem::path const& path)
 }
 
 }  // namespace
+
+std::filesystem::path const& KernelObject::path() const
+{ return no_lto_mode() ? reloc_path : ltoir_path; }
 
 void initialize_jit_compiler()
 {
@@ -282,8 +390,8 @@ LTOIRFragment compile_to_ltoir(NvvmSource const& source)
 
 namespace {
 
-// Serially compiles all sources to LTO IR; the single-threaded compilation stage backing the
-// source-taking LTOIRModule constructor.
+// Serial implementation of the LTOIRModule constructor's compile stage. Each result contains LTO IR
+// or a relocatable cubin according to the process-wide mode.
 std::vector<LTOIRFragment> compile_sources_to_ltoir(std::vector<NvrtcSource> const& nvrtc_sources,
                                                     std::vector<NvvmSource> const& nvvm_sources)
 {
@@ -312,30 +420,38 @@ LTOIRModule::LTOIRModule(std::vector<LTOIRFragment> const& ltoir_fragments,
 {
   CudaArchArgs const& arch = get_device_arch();
 
-  // 1. Read kernel LTO IR objects from files.
+  // Load the representation of each precompiled kernel that matches the active link mode.
   auto const fatbin_start = std::chrono::steady_clock::now();
 
   std::vector<std::vector<char>> kernel_data;
   kernel_data.reserve(kernel_objects.size());
   for (auto const& obj : kernel_objects) {
-    kernel_data.push_back(read_file(obj.path));
+    kernel_data.push_back(read_file(obj.path()));
   }
 
   auto const fatbin_end = std::chrono::steady_clock::now();
 
-  // 2. Create nvJitLink handle, add all inputs, and link.
+  // Link the compiled fragments and precompiled kernels into an executable cubin.
   auto const jitlink_start = std::chrono::steady_clock::now();
 
-  std::array<char const*, 3> jitlink_opts = {
-    "-lto", arch.nvrtc.c_str(), "-nvvm-version=nvvm-latest"};
+  // The default mode enables cross-module LTO. No-LTO mode omits the LTO-only options because all
+  // inputs already contain architecture-specific code.
+  std::vector<char const*> jitlink_opts;
+  if (no_lto_mode()) {
+    jitlink_opts = {arch.nvrtc.c_str()};
+  } else {
+    jitlink_opts = {"-lto", arch.nvrtc.c_str(), "-nvvm-version=nvvm-latest"};
+  }
   nvJitLinkHandle handle;
   DBCOMPILER_NVJITLINK_TRY(
     nvJitLinkCreate(&handle, static_cast<uint32_t>(jitlink_opts.size()), jitlink_opts.data()));
 
-  // Add compiled LTO IR inputs.
+  // Tell nvJitLink which representation compile_to_ltoir() placed in each fragment.
+  nvJitLinkInputType const fragment_input_type =
+    no_lto_mode() ? NVJITLINK_INPUT_CUBIN : NVJITLINK_INPUT_LTOIR;
   for (auto const& ltoir_fragment : ltoir_fragments) {
     DBCOMPILER_NVJITLINK_TRY(nvJitLinkAddData(handle,
-                                              NVJITLINK_INPUT_LTOIR,
+                                              fragment_input_type,
                                               ltoir_fragment.data.data(),
                                               ltoir_fragment.data.size(),
                                               ltoir_fragment.name.c_str()));
@@ -368,13 +484,16 @@ LTOIRModule::LTOIRModule(std::vector<LTOIRFragment> const& ltoir_fragments,
 
   auto const module_end = std::chrono::steady_clock::now();
 
-  // Fold per-source compile times into a total. With parallel compilation this sums host times
-  // across threads, which can exceed the compilation wall time.
-  double compile_ms = 0.0;
-  size_t ltoir_size = 0;
+  // Sum host work across fragments rather than measuring wall time. Parallel compilation can make
+  // this total exceed elapsed time; cache hits contribute zero so each distinct compile is charged
+  // only to its producer.
+  double compile_ms        = 0.0;
+  size_t ltoir_size        = 0;
+  size_t deduped_fragments = 0;
   for (auto const& ltoir_fragment : ltoir_fragments) {
     compile_ms += ltoir_fragment.compile_ms;
     ltoir_size += ltoir_fragment.data.size();
+    if (ltoir_fragment.deduped) { ++deduped_fragments; }
   }
   size_t kernel_object_size = 0;
   for (auto const& kd : kernel_data) {
@@ -387,7 +506,8 @@ LTOIRModule::LTOIRModule(std::vector<LTOIRFragment> const& ltoir_fragments,
                   .module_load_ms     = elapsed_ms(module_start, module_end),
                   .ltoir_size         = ltoir_size,
                   .kernel_object_size = kernel_object_size,
-                  .cubin_size         = cubin_size};
+                  .cubin_size         = cubin_size,
+                  .deduped_fragments  = deduped_fragments};
 }
 
 LTOIRModule::~LTOIRModule()

@@ -49,11 +49,12 @@ std::vector<NvrtcSource> generic_inner_probe_sources(NvrtcSource left_hasher, Nv
 GenericInnerJoinProbeCodeContainer::GenericInnerJoinProbeCodeContainer(NvrtcSource left_hasher,
                                                                        NvrtcSource predicate)
 {
-  add_link_unit(
-    generic_inner_probe_sources(std::move(left_hasher), std::move(predicate)),
-    {},
-    {KernelObject{GENERIC_INNER_JOIN_PROBE_LTOIR_PATH, "generic_inner_join_probe_kernel"}},
-    [this](LTOIRModule const& module) { resolve_kernels(module); });
+  add_link_unit(generic_inner_probe_sources(std::move(left_hasher), std::move(predicate)),
+                {},
+                {KernelObject{GENERIC_INNER_JOIN_PROBE_LTOIR_PATH,
+                              GENERIC_INNER_JOIN_PROBE_RELOC_PATH,
+                              "generic_inner_join_probe_kernel"}},
+                [this](LTOIRModule const& module) { resolve_kernels(module); });
 }
 
 void GenericInnerJoinProbeCodeContainer::resolve_kernels(LTOIRModule const& module)

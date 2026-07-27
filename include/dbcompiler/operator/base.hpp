@@ -81,6 +81,7 @@ class Operator {
 };
 
 class CodeContainer;
+class FragmentCache;
 
 // Forward-declare here to be the friend of LinkUnit and CodeContainer. See runtime/compile.hpp
 // for the documentation.
@@ -107,10 +108,10 @@ class LinkUnit {
   /**
    * @brief Captures the inputs of one link.
    *
-   * @param[in] nvrtc_sources  NVRTC sources to compile to LTO IR (may be empty)
-   * @param[in] nvvm_sources   libNVVM bitcode buffers to compile to LTO IR (may be empty)
-   * @param[in] kernel_objects Pre-compiled kernel LTO IR object files to link
-   * @param[in] resolve        Hook that resolves the kernel handles from the linked module
+   * @param[in] nvrtc_sources  CUDA sources to compile into linker fragments; may be empty.
+   * @param[in] nvvm_sources   LLVM bitcode to compile into linker fragments; may be empty.
+   * @param[in] kernel_objects Precompiled kernel representations to link with the fragments.
+   * @param[in] resolve        Hook that resolves kernel handles from the linked module.
    */
   LinkUnit(std::vector<NvrtcSource> nvrtc_sources,
            std::vector<NvvmSource> nvvm_sources,
@@ -123,10 +124,11 @@ class LinkUnit {
   LinkUnit& operator=(LinkUnit&&)      = delete;
 
   /**
-   * @brief Compiles the sources serially, then links and resolves.
+   * @brief Compiles, links, and resolves this unit on the calling thread.
    *
-   * Requires a current CUDA context on the calling thread. Throws LogicError when called more
-   * than once.
+   * Sources are compiled one at a time without a fragment cache, so duplicate inputs are compiled
+   * independently. Linking begins after every source has compiled. Requires a current CUDA context
+   * and throws `LogicError` if the unit is already compiled.
    */
   void compile();
 
@@ -145,21 +147,23 @@ class LinkUnit {
   friend void compile_in_parallel(std::vector<CodeContainer*> const& containers,
                                   SizeType num_threads);
 
-  // Number of per-source compilation tasks.
+  // One task is created for each captured NVRTC or libNVVM source.
   [[nodiscard]] SizeType num_compile_tasks() const;
 
-  // Compiles source `task_idx` to LTO IR. Distinct task indices may run concurrently.
-  void run_compile_task(SizeType task_idx);
+  // Compiles source `task_idx` into the linker representation required by the active JIT mode.
+  // Distinct indices write to distinct fragment slots and may run concurrently. A non-null cache
+  // shares byte-identical inputs; a null cache always compiles the source.
+  void run_compile_task(SizeType task_idx, FragmentCache* fragment_cache);
 
-  // Links the compiled LTO IR with the kernel objects, loads the module, and runs the resolve
-  // hook. Requires all compile tasks to have completed and a current CUDA context.
+  // Links the compiled fragments with the active kernel representations, loads the CUDA module,
+  // and invokes the resolve hook. All compile tasks must be complete, and the calling thread must
+  // have a current CUDA context.
   void link_and_resolve();
 
   std::vector<NvrtcSource> nvrtc_sources_;  ///< Released by link_and_resolve().
   std::vector<NvvmSource> nvvm_sources_;    ///< Released by link_and_resolve().
   std::vector<KernelObject> kernel_objects_;
-  std::vector<LTOIRFragment> ltoir_fragments_;  ///< One slot per compile task; released after
-                                                ///< linking.
+  std::vector<LTOIRFragment> ltoir_fragments_;  ///< Compiled fragment slots; released after link.
   ResolveFn resolve_;                           ///< Released by link_and_resolve().
   std::optional<LTOIRModule> ltoir_module_;
 };
@@ -184,10 +188,11 @@ class CodeContainer {
   CodeContainer& operator=(CodeContainer const&) = delete;
 
   /**
-   * @brief Compiles every link unit, one after another.
+   * @brief Compiles every link unit serially on the calling thread.
    *
-   * Requires a current CUDA context on the calling thread. Throws LogicError when called more
-   * than once. Distinct containers may compile concurrently on different host threads.
+   * Units do not share a fragment cache, so duplicate inputs are compiled independently. Requires
+   * a current CUDA context and throws `LogicError` if any unit is already compiled. Distinct
+   * containers may be compiled concurrently on separate host threads.
    */
   void compile();
 

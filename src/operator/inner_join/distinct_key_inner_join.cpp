@@ -56,6 +56,7 @@ DistinctKeyInnerJoinProbeCodeContainer::DistinctKeyInnerJoinProbeCodeContainer(
   add_link_unit(distinct_inner_probe_sources(std::move(left_hasher), std::move(predicate)),
                 {},
                 {KernelObject{DISTINCT_KEY_INNER_JOIN_PROBE_LTOIR_PATH,
+                              DISTINCT_KEY_INNER_JOIN_PROBE_RELOC_PATH,
                               "distinct_key_inner_join_probe_kernel"}},
                 [this](LTOIRModule const& module) { resolve_kernels(module); });
 }

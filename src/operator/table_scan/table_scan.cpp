@@ -50,7 +50,7 @@ TableScanOperator::TableScanOperator(Catalog const* catalog,
     // emitted as a single chunk regardless of chunk_size.
     bool partition_has_compressed = false;
     for (auto const col_idx : projection_) {
-      if (partitions_[partition_idx]->column(col_idx)->data_compression() != Compression::NONE) {
+      if (partitions_[partition_idx]->column(col_idx)->is_data_compressed()) {
         partition_has_compressed = true;
         break;
       }

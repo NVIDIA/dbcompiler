@@ -62,7 +62,7 @@ void emit_sum_aggregate_init(llvm::Module& module)
 
 void emit_sum_aggregate_update(llvm::Module& module,
                                Expression const& input_expr,
-                               std::vector<ColumnAccessInfo> const& access_info)
+                               std::vector<AccessPlan> const& access_info)
 {
   auto& context = module.getContext();
   auto* void_ty = llvm::Type::getVoidTy(context);
@@ -189,7 +189,7 @@ DataType sum_output_type(DataType const input)
 
 ReduceBitcode emit_reduce(Expression const* predicate,
                           std::vector<AggregationNode::Aggregate> const& aggregates,
-                          SizeType num_input_columns,
+                          std::vector<DataType> const& input_column_types,
                           std::vector<SizeType> const& preload_columns,
                           std::vector<SizeType> const& bitpacked_columns,
                           std::vector<SizeType> const& pos_list_columns)
@@ -218,8 +218,8 @@ ReduceBitcode emit_reduce(Expression const* predicate,
                      NotImplementedError);
   // Per-column routing descriptors shared by the aggregate and filter emission below; the
   // DualIndexAccess constructor validates them.
-  std::vector<ColumnAccessInfo> const access_info = make_column_access_info(
-    num_input_columns, preload_columns, bitpacked_columns, pos_list_columns);
+  std::vector<AccessPlan> const access_info = make_access_plans_from_index_sets(
+    input_column_types, preload_columns, bitpacked_columns, pos_list_columns);
 
   // Build the aggregate bitcode in its own LLVMContext, scoped to this call. The four
   // emit_sum_* helpers produce IR whose storage is i64-wide for any SUM (INT32 widens

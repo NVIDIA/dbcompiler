@@ -125,7 +125,7 @@ std::unique_ptr<Table> concatenate(std::vector<std::unique_ptr<Table>> tables,
       // past its packed payload and silently corrupt the result. Zero-row chunks contribute no
       // reads and are exempt, so schema-preserving empty chunks still pass through.
       if (table->num_rows() > 0) {
-        DBCOMPILER_EXPECTS(column->data_compression() == Compression::NONE,
+        DBCOMPILER_EXPECTS(!column->is_data_compressed(),
                            "concatenate: compressed input columns are not supported",
                            NotImplementedError);
         std::shared_ptr<PositionList> const& pos_list = column->pos_list();

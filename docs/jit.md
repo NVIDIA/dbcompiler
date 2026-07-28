@@ -18,6 +18,24 @@ extern "C" __device__ bool filter_predicate(
 
 This dual-index ABI allows buffers staged into the shared-memory tile read at `local_idx`, everything else from global memory at `global_idx`, and `ColumnLayout` carries the per-buffer compression metadata so the fragment can decode bitpacked data in place. The kernel itself handles tile iteration, TMA staging, warp-level ballot, and atomic output compaction. It calls `filter_predicate()` per row but does not define it -- that symbol is resolved at link time.
 
+## Authoring fragments: FragmentBuilder
+
+Fragment sources are generated, not hand-written. `FragmentBuilder` (`include/dbcompiler/codegen/fragment_builder.hpp`) emits the `extern "C"` wrapper, the includes, and one typed local per column the fragment reads; the caller supplies only the body, as verbatim CUDA over those locals. This keeps slot indices, element casts, staging, and codec decoding out of query code:
+
+```cpp
+FragmentBuilder{FragmentKind::filter_predicate}
+  .set_columns(FragmentSide::primary, descriptors, preload_columns)
+  .bind("shipdate", 6)
+  .set_body("  return shipdate <= 10471;")
+  .render("filter_predicate.cu");
+```
+
+How a column is reached -- which `ColumnLayout` slot, from the staged tile or global memory, decoded or read directly, gathered through a position list or not -- is resolved from its `ColumnDescriptor` by `resolve_access` (`include/dbcompiler/codegen/access_plan.hpp`). That same routing core backs the LLVM backend's `DualIndexAccess`, so the IR and source-text paths cannot derive access differently for the same column. Because fragments are compiled per query after the schema is known, all of this is decided on the host and spliced in as constants.
+
+`bind` hoists a column's read into a named local at the top of the fragment. Where the body must control *when* a read happens -- a predicate whose conjuncts short-circuit most-selective-first, so later columns load only for surviving rows -- use `value_expression(column_idx)` and place the read yourself. A bound STRING column yields both its 8-byte StringView word and its varlen base as `<name>_chars`.
+
+Fragments that read no input columns (`aggregate_init`, `aggregate_merge`) and writes to a fragment's output columns (which go through the interleaved `void**` array, not `ColumnLayout`) stay plain source.
+
 ## Runtime: JIT compilation and linking
 
 Each operator family has a code container deriving from `CodeContainer` (`include/dbcompiler/operator/base.hpp`). A container owns one or more `LinkUnit`s. Each unit is one nvJitLink invocation that pairs a set of JIT-compiled sources with the precompiled kernel objects they link against. Container constructors only capture the units' inputs. The actual compilation happens when `CodeContainer::compile()` (or `compile_in_parallel`) runs, which drives each unit's `LTOIRModule` (`include/dbcompiler/ltoir_module.hpp`) through these steps:

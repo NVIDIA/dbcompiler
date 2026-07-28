@@ -78,7 +78,6 @@ extern "C" __global__ void reduce_extract_kernel(void const* global_state, void*
 /// host sizes the matching tile-buffer reservation from `bit_width` and `tile_rows` (the two must
 /// agree). `tile_rows` is the shared tile size (positive multiple of 128).
 extern "C" __global__ void reduce_accumulate_kernel(__grid_constant__ const ColumnLayout cols,
-                                                    SizeType num_cols,
                                                     SizeType num_rows,
                                                     SizeType tile_rows,
                                                     void* global_state,
@@ -119,7 +118,7 @@ extern "C" __global__ void reduce_accumulate_kernel(__grid_constant__ const Colu
 
     // Stage this tile's column slices into shared, then wait for the bulk copies to land.
     cuda::barrier<cuda::thread_scope_block>::arrival_token token =
-      stage_tile(bar, tile_buffer, cols, num_cols, tile_start_row, tile_num_rows);
+      stage_tile(bar, tile_buffer, cols, tile_start_row, tile_num_rows);
     bar.wait(std::move(token));
 
     // Fold this tile's rows: preloaded columns read at the tile-local row; non-preloaded columns at

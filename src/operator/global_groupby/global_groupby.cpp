@@ -287,7 +287,6 @@ void GlobalGroupbyOperator::finalize(rmm::cuda_stream_view stream,
 
     ColumnLayout const* chunk_layouts_ptr = chunk_layouts_device->data();
     uint16_t chunk_idx_arg                = chunk_idx;
-    SizeType num_cols_arg                 = valid_chunks[chunk_idx]->num_columns();
     SizeType num_rows_arg                 = chunk_rows;
     SizeType tile_rows_arg                = tile_rows_;
     hash_map::Slot* slots_ptr             = slots->data();
@@ -298,7 +297,6 @@ void GlobalGroupbyOperator::finalize(rmm::cuda_stream_view stream,
     void* args[]                          = {&host_layout_descriptors[chunk_idx],
                                              &chunk_layouts_ptr,
                                              &chunk_idx_arg,
-                                             &num_cols_arg,
                                              &num_rows_arg,
                                              &tile_rows_arg,
                                              &slots_ptr,

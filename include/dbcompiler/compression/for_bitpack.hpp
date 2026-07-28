@@ -12,7 +12,7 @@
 
 #pragma once
 
-#include <dbcompiler/table/buffer.hpp>
+#include <dbcompiler/compression/encoded_sequence.hpp>
 #include <dbcompiler/types.hpp>
 
 #include <rmm/cuda_stream_view.hpp>
@@ -23,8 +23,9 @@ namespace dbcompiler {
 // Whole-column FOR + bit-packing payload (little-endian); decode side in
 // `compression/for_bitpack_device.cuh`. The blob is payload only: uint32 words of LSB-first
 // `value - min` deltas from byte 0, plus a 16 B tail pad so the 64-bit unpack's 3-word read of the
-// last value stays in bounds. The (min_val, bit_width) live on the host in the `Buffer`'s
-// `CompressionMetadata`. `bit_width == 0` means every value equals `min` and the region is empty.
+// last value stays in bounds. The (min_val, bit_width) live on the host in the leaf's
+// `EncodedSlot::metadata`. `bit_width == 0` means every value equals `min` and the region is
+// empty.
 
 /**
  * @brief Encodes a device-resident fixed-width column into a whole-column FOR + bit-packing payload
@@ -39,13 +40,13 @@ namespace dbcompiler {
  * @param[in] stream    CUDA stream for all work.
  * @param[in] mr        Device memory resource for the blob and scratch.
  *
- * @return An owning `Compression::FOR_BITPACK` buffer holding the payload-only blob, with its
- *         `CompressionMetadata{.packed = {min_val, bit_width}}` attached.
+ * @return An owning single-node `for_bitpack` sequence holding the payload-only blob, with its
+ *         `CompressionMetadata{.packed = {min_val, bit_width}}` in the leaf's slot.
  */
 template <typename T>
-Buffer encode_for_bitpack(T const* d_values,
-                          SizeType num_rows,
-                          rmm::cuda_stream_view stream,
-                          rmm::device_async_resource_ref mr);
+EncodedSequence encode_for_bitpack(T const* d_values,
+                                   SizeType num_rows,
+                                   rmm::cuda_stream_view stream,
+                                   rmm::device_async_resource_ref mr);
 
 }  // namespace dbcompiler

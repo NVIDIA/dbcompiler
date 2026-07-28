@@ -32,12 +32,14 @@ revenue.
 #include "tpch_common.hpp"
 
 #include <dbcompiler/catalog.hpp>
+#include <dbcompiler/codegen/fragment_builder.hpp>
 #include <dbcompiler/compression/compression.hpp>
 #include <dbcompiler/error.hpp>
 #include <dbcompiler/ltoir_module.hpp>
 #include <dbcompiler/operator/base.hpp>
 #include <dbcompiler/operator/reduce.hpp>
 #include <dbcompiler/operator/table_scan.hpp>
+#include <dbcompiler/plan/column_descriptor.hpp>
 #include <dbcompiler/runtime/compile.hpp>
 #include <dbcompiler/runtime/execute.hpp>
 #include <dbcompiler/types.hpp>
@@ -49,6 +51,7 @@ revenue.
 
 #include <chrono>
 #include <cstdint>
+#include <format>
 #include <memory>
 #include <string>
 #include <utility>
@@ -61,33 +64,47 @@ namespace {
 //   col 1: l_extendedprice  (int64)  -- global, unpacked only on a filter hit
 //   col 2: l_discount       (int64)  -- staged
 //   col 3: l_shipdate       (int32)  -- staged
-//
-// Filter columns are staged into shared memory and read at `local_idx`; l_extendedprice stays in
-// global memory and is read at `global_idx` for the ~2% of rows that pass. Conjuncts run
-// most-selective first (shipdate -> discount -> quantity).
-std::string build_filter_src()
+using dbcompiler::ColumnDescriptor;
+using dbcompiler::DataType;
+using dbcompiler::for_bitpack_spec;
+using dbcompiler::FragmentBuilder;
+using dbcompiler::FragmentKind;
+using dbcompiler::FragmentSide;
+
+/// The projected lineitem columns, every one whole-column FOR-bitpacked.
+std::vector<ColumnDescriptor> lineitem_descriptors()
 {
-  return R"(
-#include <dbcompiler/compression/for_bitpack_device.cuh>
-
-using namespace dbcompiler;
-
-extern "C" __device__ bool filter_predicate(ColumnLayout const* cols,
-                                            void const* shared_base,
-                                            unsigned int local_idx,
-                                            unsigned int global_idx) {
-  int const ship_date = decode_for_bitpack_staged_data<int>(cols, shared_base, 3u, local_idx);
-  if (ship_date < 8766 || ship_date > 9130) { return false; }
-
-  long long const discount =
-      decode_for_bitpack_staged_data<long long>(cols, shared_base, 2u, local_idx);
-  if (discount < 5 || discount > 7) { return false; }
-
-  long long const quantity =
-      decode_for_bitpack_staged_data<long long>(cols, shared_base, 0u, local_idx);
-  return quantity < 2400;
+  return {ColumnDescriptor{.type       = DataType{DataType::DECIMAL64, /*scale=*/2},
+                           .value_spec = for_bitpack_spec()},
+          ColumnDescriptor{.type       = DataType{DataType::DECIMAL64, /*scale=*/2},
+                           .value_spec = for_bitpack_spec()},
+          ColumnDescriptor{.type       = DataType{DataType::DECIMAL64, /*scale=*/2},
+                           .value_spec = for_bitpack_spec()},
+          ColumnDescriptor{.type = DataType{DataType::DATE}, .value_spec = for_bitpack_spec()}};
 }
-)";
+
+/// The filter columns are staged; l_extendedprice (col 1) stays in global memory.
+std::vector<dbcompiler::SizeType> const preload_columns = {0u, 2u, 3u};
+
+dbcompiler::NvrtcSource make_filter_source()
+{
+  FragmentBuilder builder{FragmentKind::filter_predicate};
+  builder.set_columns(FragmentSide::primary, lineitem_descriptors(), preload_columns)
+    .bind("ship_date", 3);
+  // Conjuncts run most-selective first (shipdate -> discount -> quantity), so discount and
+  // quantity are declared inside the predicate rather than bound: they decode only for the rows
+  // shipdate kept.
+  return builder
+    .set_body(std::format("  if (ship_date < 8766 || ship_date > 9130) {{ return false; }}\n"
+                          "\n"
+                          "{}"
+                          "  if (discount < 5 || discount > 7) {{ return false; }}\n"
+                          "\n"
+                          "{}"
+                          "  return quantity < 2400;",
+                          builder.declare("discount", 2),
+                          builder.declare("quantity", 0)))
+    .render("filter_predicate.cu");
 }
 
 std::string const init_src = R"(
@@ -99,25 +116,17 @@ extern "C" __device__ void aggregate_init(void* aggregate) {
 // Runs only for rows that passed the filter. l_discount (col 2) is staged, so it is read at
 // `local_idx`; l_extendedprice (col 1) stays in global memory and is reconstructed lazily here at
 // `global_idx` (whole-column FOR).
-std::string const update_src = R"(
-#include <dbcompiler/compression/for_bitpack_device.cuh>
-
-using namespace dbcompiler;
-
-extern "C" __device__ void aggregate_update(ColumnLayout const* cols,
-                                            void const* shared_base,
-                                            unsigned int local_idx,
-                                            unsigned int global_idx,
-                                            void* aggregate) {
-  long long const discount =
-      decode_for_bitpack_staged_data<long long>(cols, shared_base, 2u, local_idx);
-  long long const extendedprice = decode_for_bitpack_global_data<long long>(cols, 1u, global_idx);
-
-  // The preload kernel hands each thread its own (uncontended) accumulator slot, so the per-row
-  // update is a plain add; cross-thread/-block combination happens in aggregate_merge.
-  *static_cast<long long*>(aggregate) += extendedprice * discount;
+dbcompiler::NvrtcSource make_update_source()
+{
+  return FragmentBuilder{FragmentKind::reduce_aggregate_update}
+    .set_columns(FragmentSide::primary, lineitem_descriptors(), preload_columns)
+    .bind("discount", 2)
+    .bind("extendedprice", 1)
+    // The preload kernel hands each thread its own (uncontended) accumulator slot, so the per-row
+    // update is a plain add; cross-thread/-block combination happens in aggregate_merge.
+    .set_body("  *static_cast<long long*>(aggregate) += extendedprice * discount;")
+    .render("aggregate_update.cu");
 }
-)";
 
 std::string const merge_src = R"(
 extern "C" __device__ void aggregate_merge(void* dst, void const* src) {
@@ -159,8 +168,9 @@ int main(int argc, char** argv)
   rmm::device_async_resource_ref mr         = memory_resources.scratch;
   rmm::device_async_resource_ref storage_mr = memory_resources.storage;
 
-  using dbcompiler::Compression;
   using dbcompiler::DataType;
+  using dbcompiler::for_bitpack_spec;
+  using dbcompiler::queries::ColumnEncoding;
 
   // 1. Register lineitem with all four projected columns marked FOR_BITPACK, then load: the parquet
   // loader compresses each column on the device as it ingests, so the catalog holds packed blobs.
@@ -171,10 +181,10 @@ int main(int argc, char** argv)
     "lineitem",
     {"l_quantity", "l_extendedprice", "l_discount", "l_shipdate"},
     {dbcompiler::queries::tpch_table_path(cmd_arguments->dataset_path, "lineitem.parquet")},
-    {Compression::FOR_BITPACK,
-     Compression::FOR_BITPACK,
-     Compression::FOR_BITPACK,
-     Compression::FOR_BITPACK},
+    {ColumnEncoding{.value_spec = for_bitpack_spec()},
+     ColumnEncoding{.value_spec = for_bitpack_spec()},
+     ColumnEncoding{.value_spec = for_bitpack_spec()},
+     ColumnEncoding{.value_spec = for_bitpack_spec()}},
     /*soft_row_limit=*/700'000'000,
     /*identifier_type=*/DataType::INT64,
     stream,
@@ -182,16 +192,14 @@ int main(int argc, char** argv)
     storage_mr);
   stream.synchronize();
 
-  std::string const filter_src = build_filter_src();
-
   // 2. JIT compile the four aggregate fragments and the filter predicate.
   dbcompiler::initialize_jit_compiler();
   auto const jit_start = std::chrono::steady_clock::now();
   dbcompiler::ReduceCodeContainer code(dbcompiler::NvrtcSource{init_src, "aggregate_init.cu"},
-                                       dbcompiler::NvrtcSource{update_src, "aggregate_update.cu"},
+                                       make_update_source(),
                                        dbcompiler::NvrtcSource{merge_src, "aggregate_merge.cu"},
                                        dbcompiler::NvrtcSource{extract_src, "aggregate_extract.cu"},
-                                       dbcompiler::NvrtcSource{filter_src, "filter_predicate.cu"});
+                                       make_filter_source());
   dbcompiler::compile_in_parallel({&code});
   auto const jit_end = std::chrono::steady_clock::now();
 

@@ -97,20 +97,20 @@ TEST_F(MaterializeOperatorTest, RelocatePreservesValuesAndReportsTargetResource)
             values);
 }
 
-// A compressed data blob is carried through `relocate` byte-for-byte: the compression tag and size
-// survive and the buffer lands on the target resource.
+// A compressed data blob is carried through `relocate` byte-for-byte: the encoding and size survive
+// and the buffer lands on the target resource.
 TEST_F(MaterializeOperatorTest, RelocateCarriesCompressedDataBufferThrough)
 {
   std::vector<int32_t> const values = {100, 100, 250, 300, 100, 250};
   std::unique_ptr<Column> column    = make_for_bitpack_int32_column(values, stream(), mr());
-  ASSERT_EQ(column->data_compression(), Compression::FOR_BITPACK);
+  ASSERT_EQ(column->data_spec().kind(), CodecKind::for_bitpack);
   std::size_t const blob_size = column->data_size();
 
   column->relocate(stream(), pool_ref(), all_buffers);
   stream().synchronize();
 
   EXPECT_TRUE(column->data_memory_resource() == pool_ref());
-  EXPECT_EQ(column->data_compression(), Compression::FOR_BITPACK);
+  EXPECT_EQ(column->data_spec().kind(), CodecKind::for_bitpack);
   EXPECT_EQ(column->data_size(), blob_size);
 }
 
@@ -168,7 +168,7 @@ TEST_F(MaterializeOperatorTest, RelocateReleasesReplacedStorageOnCopyStream)
   auto storage                      = std::make_unique<rmm::device_buffer>(
     values.data(), values.size() * sizeof(int32_t), allocation_stream.view(), recording_mr);
   std::unique_ptr<Column> column = std::make_unique<Column>(
-    DataType{DataType::INT32}, static_cast<SizeType>(values.size()), std::move(storage));
+    DataType{DataType::INT32}, static_cast<SizeType>(values.size()), Buffer{std::move(storage)});
   allocation_stream.synchronize();
 
   column->relocate(stream(), pool_ref(), all_buffers);

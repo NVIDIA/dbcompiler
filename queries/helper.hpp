@@ -12,7 +12,9 @@
 
 #pragma once
 
+#include <dbcompiler/codegen/fragment_builder.hpp>
 #include <dbcompiler/operator/base.hpp>
+#include <dbcompiler/plan/column_descriptor.hpp>
 #include <dbcompiler/runtime/execute.hpp>
 #include <dbcompiler/runtime/thp_host_memory_resource.hpp>
 #include <dbcompiler/table/table.hpp>
@@ -99,21 +101,24 @@ struct CmdArguments {
 /**
  * @brief Builds NVRTC source for a single-column INT64 join-key hasher.
  *
- * Emits a device function named `function_name` with the standardhasher signature
+ * Emits a device function named `function_name` with the standard hasher signature
  * `(ColumnLayout const* cols, void const* shared_base, unsigned int local_idx, unsigned int
- * global_idx)` that hashes the INT64 key in column `column_idx` with `xxhash32` (seed 0).
+ * global_idx)` that hashes the INT64 key in column `column_idx` with `xxhash32` (seed 0). Whether
+ * the key resolves through a position list follows from its descriptor, as does its layout slot,
+ * which is why the whole column list is needed and not just the key's index.
  *
  * The emitted code reads the key from global memory at the absolute row, so the operator must not
  * TMA-preload the column.
  *
- * @param[in] function_name    Name of the emitted `extern "C" __device__` hasher.
- * @param[in] column_idx       Index of the column holding the INT64 key.
- * @param[in] resolve_pos_list Whether to resolve the column's position list before reading the key.
+ * @param[in] function_name Name of the emitted `extern "C" __device__` hasher.
+ * @param[in] descriptors   One descriptor per column of the probed table, in column order.
+ * @param[in] column_idx    Index of the column holding the INT64 key.
  * @return NVRTC source defining the hasher.
  */
-[[nodiscard]] std::string make_int64_join_hasher_src(std::string const& function_name,
-                                                     unsigned int column_idx,
-                                                     bool resolve_pos_list);
+[[nodiscard]] std::string make_int64_join_hasher_src(
+  std::string const& function_name,
+  std::vector<dbcompiler::ColumnDescriptor> descriptors,
+  dbcompiler::SizeType column_idx);
 
 /**
  * @brief Returns 90% of the current device's total memory, rounded up to 256 bytes.

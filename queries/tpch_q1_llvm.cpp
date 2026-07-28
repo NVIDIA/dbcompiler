@@ -169,6 +169,7 @@ int main(int argc, char** argv)
 
   using dbcompiler::DataType;
 
+  using dbcompiler::queries::ColumnEncoding;
   dbcompiler::Catalog catalog;
   dbcompiler::queries::register_and_load_tpch(
     &catalog,
@@ -181,13 +182,13 @@ int main(int argc, char** argv)
      "l_tax",
      "l_shipdate"},
     {dbcompiler::queries::tpch_table_path(cmd_arguments->dataset_path, "lineitem.parquet")},
-    {dbcompiler::Compression::NONE,
-     dbcompiler::Compression::NONE,
-     dbcompiler::Compression::NONE,
-     dbcompiler::Compression::NONE,
-     dbcompiler::Compression::NONE,
-     dbcompiler::Compression::NONE,
-     dbcompiler::Compression::NONE},
+    {ColumnEncoding{},
+     ColumnEncoding{},
+     ColumnEncoding{},
+     ColumnEncoding{},
+     ColumnEncoding{},
+     ColumnEncoding{},
+     ColumnEncoding{}},
     /*soft_row_limit=*/chunk_size,
     /*identifier_type=*/DataType::INT64,
     stream,
@@ -204,19 +205,33 @@ int main(int argc, char** argv)
   auto const aggregates = build_q1_aggregates();
   dbcompiler::AggregationNode agg_node{input, predicate, aggregates, keys};
 
+  // The projected lineitem schema listed above. Slot assignment follows from it -- the two STRING
+  // columns each own a varlen slot -- so it must match the table the operators are handed.
+  std::vector<dbcompiler::DataType> const lineitem_types{
+    dbcompiler::DataType{dbcompiler::DataType::STRING},
+    dbcompiler::DataType{dbcompiler::DataType::STRING},
+    dbcompiler::DataType{dbcompiler::DataType::DECIMAL64, /*scale=*/2},
+    dbcompiler::DataType{dbcompiler::DataType::DECIMAL64, /*scale=*/2},
+    dbcompiler::DataType{dbcompiler::DataType::DECIMAL64, /*scale=*/2},
+    dbcompiler::DataType{dbcompiler::DataType::DECIMAL64, /*scale=*/2},
+    dbcompiler::DataType{dbcompiler::DataType::DATE}};
+
   dbcompiler::initialize_jit_compiler();
-  auto const jit_start                = std::chrono::steady_clock::now();
-  auto local_bitcode                  = dbcompiler::emit_local_groupby(agg_node.predicate(),
-                                                                       agg_node.key_expressions(),
-                                                                       agg_node.aggregates(),
-                                                                       /*num_input_columns=*/7u,
-                                                                       {},
-                                                                       {},
-                                                                       {});
-  auto const num_local_output_columns = static_cast<dbcompiler::SizeType>(
-    local_bitcode.key_column_types.size() + local_bitcode.partial_column_types.size());
+  auto const jit_start = std::chrono::steady_clock::now();
+  auto local_bitcode   = dbcompiler::emit_local_groupby(agg_node.predicate(),
+                                                        agg_node.key_expressions(),
+                                                        agg_node.aggregates(),
+                                                        lineitem_types,
+                                                        {},
+                                                        {},
+                                                        {});
+  // The global phase reads the local output: the key columns followed by the partials.
+  std::vector<dbcompiler::DataType> local_output_types = local_bitcode.key_column_types;
+  local_output_types.insert(local_output_types.end(),
+                            local_bitcode.partial_column_types.begin(),
+                            local_bitcode.partial_column_types.end());
   auto global_bitcode = dbcompiler::emit_global_groupby(
-    agg_node.key_expressions(), agg_node.aggregates(), num_local_output_columns, {}, {});
+    agg_node.key_expressions(), agg_node.aggregates(), local_output_types, {}, {});
 
   dbcompiler::LocalGroupbyCodeContainer local_code{std::move(local_bitcode.hasher_source),
                                                    std::move(local_bitcode.comparator_source),

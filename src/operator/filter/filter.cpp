@@ -79,7 +79,6 @@ OperatorState FilterOperator::execute(std::unique_ptr<Table> input,
                                       rmm::device_async_resource_ref mr)
 {
   SizeType const num_rows   = input->num_rows();
-  SizeType const num_cols   = input->num_columns();
   ColumnLayoutResult layout = input->column_layout(preload_columns_, tile_rows_, stream);
 
   // Allocate output indices (worst case = num_rows) and counter.
@@ -100,13 +99,11 @@ OperatorState FilterOperator::execute(std::unique_ptr<Table> input,
     SizeType const grid_size = std::min(divide_round_up(num_rows, tile_rows_),
                                         static_cast<SizeType>(filter_internal::max_grid_size));
 
-    auto num_cols_arg  = num_cols;
     auto num_rows_arg  = num_rows;
     auto tile_rows_arg = tile_rows_;
     auto indices_ptr   = output_indices.data();
     auto count_ptr     = device_output_count.data();
-    void* args[]       = {
-      &layout.cols, &num_cols_arg, &num_rows_arg, &tile_rows_arg, &indices_ptr, &count_ptr};
+    void* args[]       = {&layout.cols, &num_rows_arg, &tile_rows_arg, &indices_ptr, &count_ptr};
 
     DBCOMPILER_CU_TRY(cuLaunchKernel(code_->filter_kernel(),
                                      grid_size,

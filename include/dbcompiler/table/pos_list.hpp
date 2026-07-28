@@ -12,7 +12,7 @@
 
 #pragma once
 
-#include <dbcompiler/table/buffer.hpp>
+#include <dbcompiler/compression/encoded_sequence.hpp>
 #include <dbcompiler/types.hpp>
 
 #include <rmm/cuda_stream_view.hpp>
@@ -21,7 +21,6 @@
 #include <rmm/resource_ref.hpp>
 
 #include <memory>
-#include <optional>
 
 namespace dbcompiler {
 
@@ -30,8 +29,10 @@ class Table;
 /**
  * @brief Class representing a position list.
  *
- * The indices are held in a `Buffer`, so they may be owning or non-owning. Logical indices are
- * `SizeType`; their backing bytes may be a dense array or a compressed codec blob.
+ * The indices are one of a column's parallel streams and are held as an `EncodedSequence`, so they
+ * may be owning or non-owning and carry their own encoding. Logical indices are `SizeType`; their
+ * backing bytes may be a dense array or a codec payload. The stream is a single node today, so
+ * `spec()` and `metadata()` describe the whole of it.
  *
  * Position lists are shared across columns through `std::shared_ptr<PositionList>`. The inner
  * `Buffer` decides ownership of the bytes. For a non-owning position list the caller must ensure
@@ -66,22 +67,22 @@ class PositionList {
                                                             rmm::device_async_resource_ref mr);
 
   /**
-   * @brief Creates a position list over a compressed buffer.
+   * @brief Creates a position list over an encoded index stream.
    *
-   * @param[in] buffer Buffer holding the payload-only compressed blob, tagged with its compression
-   *                   scheme (must not be `Compression::NONE`) and compression metadata.
-   * @param[in] count  Logical number of indices.
+   * @param[in] indices Encoded indices; the spec must not be a lone plain node, which
+   *                    `from_device_uvector` and `borrow` already cover.
+   * @param[in] count   Logical number of indices.
    *
    * @return A shared compressed position list.
    */
-  [[nodiscard]] static std::shared_ptr<PositionList> from_compressed_buffer(Buffer buffer,
-                                                                            SizeType count);
+  [[nodiscard]] static std::shared_ptr<PositionList> from_encoded(EncodedSequence indices,
+                                                                  SizeType count);
 
   /**
    * @brief Returns the dense `SizeType` index array.
    *
-   * A compressed position list is a codec blob, not a random-access index array; use `raw_data()`
-   * with `compression_metadata()` and the matching codec helper for compressed indices.
+   * A compressed position list is a codec payload, not a random-access index array; use
+   * `raw_data()` with `metadata()` and the matching codec helper for compressed indices.
    */
   [[nodiscard]] SizeType const* indices() const;
 
@@ -89,16 +90,15 @@ class PositionList {
    * @brief Returns the raw buffer base as an untyped device pointer (the payload-only codec blob
    *        for a compressed position list).
    */
-  [[nodiscard]] void const* raw_data() const { return data_.data(); }
+  [[nodiscard]] void const* raw_data() const { return data_.slot(0).buffer.data(); }
 
   /**
-   * @brief Returns the host-side compression metadata of the index bytes, if any.
+   * @brief Returns the index stream's codec parameters.
    *
-   * Present for a compressed position list (whose device bytes hold only the payload); empty for
-   * a dense one.
+   * Meaningful for a compressed position list, whose device bytes hold only the payload; zeroed
+   * for a dense one.
    */
-  [[nodiscard]] std::optional<CompressionMetadata> const& compression_metadata() const
-  { return data_.compression_metadata(); }
+  [[nodiscard]] CompressionMetadata metadata() const { return data_.slot(0).metadata; }
 
   /**
    * @brief Returns the number of indices.
@@ -108,35 +108,39 @@ class PositionList {
   /**
    * @brief Returns the size in bytes of the underlying buffer.
    */
-  [[nodiscard]] std::size_t byte_size() const { return data_.size(); }
+  [[nodiscard]] std::size_t byte_size() const { return data_.slot(0).buffer.size(); }
 
   /**
-   * @brief Returns the compression scheme of the index bytes.
+   * @brief Returns the index stream with its encoding.
    */
-  [[nodiscard]] Compression compression() const { return data_.compression(); }
+  [[nodiscard]] EncodedSequence const& sequence() const { return data_; }
+
+  /**
+   * @brief Returns the shape of the index stream's encoding.
+   */
+  [[nodiscard]] CodecSpec const& spec() const { return data_.spec(); }
 
   /**
    * @brief Returns whether the index bytes are codec-compressed (not a dense `SizeType` array).
    */
-  [[nodiscard]] bool is_compressed() const { return data_.compression() != Compression::NONE; }
+  [[nodiscard]] bool is_compressed() const { return !data_.spec().is_plain(); }
 
   /**
    * @brief Returns whether this position list owns its index bytes.
    */
-  [[nodiscard]] bool owns() const { return data_.owns(); }
+  [[nodiscard]] bool owns() const { return data_.slot(0).buffer.owns(); }
 
   /**
    * @brief Returns the memory resource the index bytes reside on.
    */
   [[nodiscard]] rmm::device_async_resource_ref memory_resource() const
-  { return data_.memory_resource(); }
+  { return data_.slot(0).buffer.memory_resource(); }
 
   /**
    * @brief Copies this position list's index bytes into `mr`.
    *
-   * The compression scheme and logical count are carried through unchanged: a compressed blob is
-   * copied byte-for-byte and stays compressed, a dense array stays dense. The result is always
-   * owning.
+   * The encoding and logical count are carried through unchanged: a compressed blob is copied
+   * byte-for-byte and stays compressed, a dense array stays dense. The result is always owning.
    *
    * @param[in] stream CUDA stream used for the async copy.
    * @param[in] mr     Device memory resource the copy is allocated from.
@@ -156,15 +160,15 @@ class PositionList {
 
  private:
   /**
-   * @brief Construct from index bytes and their element count.
+   * @brief Construct from an index stream and its element count.
    *
-   * @param[in] data  Index bytes (owning or non-owning). For an uncompressed list, its size must
+   * @param[in] data  Index stream (owning or non-owning). For an uncompressed list, its size must
    *                  be at least `count * sizeof(SizeType)`.
    * @param[in] count Number of indices.
    */
-  PositionList(Buffer data, SizeType count);
+  PositionList(EncodedSequence data, SizeType count);
 
-  Buffer data_;
+  EncodedSequence data_;
   SizeType count_ = 0;
 };
 

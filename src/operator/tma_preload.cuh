@@ -48,7 +48,6 @@ __device__ __forceinline__ cuda::barrier<cuda::thread_scope_block>::arrival_toke
   cuda::barrier<cuda::thread_scope_block>& bar,
   std::byte* tile_buffer,
   ColumnLayout const& cols,
-  SizeType num_cols,
   SizeType tile_start_row,
   SizeType tile_num_rows)
 {
@@ -58,7 +57,7 @@ __device__ __forceinline__ cuda::barrier<cuda::thread_scope_block>::arrival_toke
   // A slot issues a copy iff its alias flag is clear: the not-preloaded sentinel and alias slots
   // (columns sharing an already-staged buffer) both carry the flag bit.
   unsigned total_bytes = 0;
-  for (SizeType slot = 0; slot < 4 * num_cols; ++slot) {
+  for (unsigned int slot = 0; slot < cols.num_slots; ++slot) {
     if (cols.shared_offset[slot] & column_layout_alias_flag) { continue; }
     total_bytes += preload_tile_bytes(cols.comp_metadata[slot].packed.bit_width, tile_num_rows);
   }
@@ -66,7 +65,7 @@ __device__ __forceinline__ cuda::barrier<cuda::thread_scope_block>::arrival_toke
     cuda::device::barrier_arrive_tx(bar, 1, total_bytes);
 
   // Issue one bulk copy per owned slice of the shared-memory buffer.
-  for (SizeType slot = 0; slot < 4 * num_cols; ++slot) {
+  for (unsigned int slot = 0; slot < cols.num_slots; ++slot) {
     if (cols.shared_offset[slot] & column_layout_alias_flag) { continue; }
     unsigned const bit_width  = cols.comp_metadata[slot].packed.bit_width;
     unsigned const bulk_bytes = preload_tile_bytes(bit_width, tile_num_rows);

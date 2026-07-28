@@ -77,7 +77,6 @@ static_assert(alignof(SharedSlot) == 8, "SharedSlot must be 8-byte aligned");
  * aggregate kernel.
  *
  * @param[in]  cols                   Input table columns descriptor.
- * @param[in]  num_cols               Number of input columns.
  * @param[in]  num_rows               Number of input rows.
  * @param[in]  tile_rows              Rows per processing tile (positive multiple of 128).
  * @param[in]  tile_buffer_bytes      Shared-memory bytes reserved for the staged tile (may be 0).
@@ -93,7 +92,6 @@ static_assert(alignof(SharedSlot) == 8, "SharedSlot must be 8-byte aligned");
  * @param[out] spilled_flag           Set to nonzero if any block exceeds `cardinality_threshold`.
  */
 extern "C" __global__ void preagg_mapping_kernel(__grid_constant__ const ColumnLayout cols,
-                                                 SizeType num_cols,
                                                  SizeType num_rows,
                                                  SizeType tile_rows,
                                                  SizeType tile_buffer_bytes,
@@ -145,7 +143,7 @@ extern "C" __global__ void preagg_mapping_kernel(__grid_constant__ const ColumnL
 
     // Stage this tile's mapping-column slices into shared, then wait for the bulk copies to land.
     cuda::barrier<cuda::thread_scope_block>::arrival_token token =
-      stage_tile(bar, tile_buffer, cols, num_cols, tile_start_row, tile_num_rows);
+      stage_tile(bar, tile_buffer, cols, tile_start_row, tile_num_rows);
     bar.wait(std::move(token));
 
     for (SizeType local_row = threadIdx.x; local_row < tile_num_rows; local_row += blockDim.x) {

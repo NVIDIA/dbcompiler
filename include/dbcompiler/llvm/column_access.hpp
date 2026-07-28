@@ -12,8 +12,10 @@
 
 #pragma once
 
+#include <dbcompiler/codegen/access_plan.hpp>
 #include <dbcompiler/types.hpp>
 
+#include <llvm/IR/DerivedTypes.h>
 #include <llvm/IR/IRBuilder.h>
 #include <llvm/IR/Value.h>
 
@@ -24,39 +26,18 @@ namespace dbcompiler {
 class ColumnRefExpression;
 
 /**
- * @brief Per-column codegen routing for DualIndexAccess, mirroring `ColumnLayout`'s per-slot
- * state. Emitters carry one descriptor per input column, indexed by column index.
+ * @brief The LLVM struct type mirroring `dbcompiler::ColumnLayout`.
+ *
+ * The emitters address the layout through this type, so it and the C++ definition must describe
+ * the same bytes: a disagreement produces a kernel that reads the wrong offsets, which is a wrong
+ * answer rather than a build error. `layout_contract_test` pins the two together, which is why
+ * this is exported rather than kept internal to the emitter.
+ *
+ * @param[in] context LLVM context the type is interned in.
+ *
+ * @return The mirror type.
  */
-struct ColumnAccessInfo {
-  bool has_pos_list       = false;  ///< Need to gather through position list.
-  bool data_bitpacked     = false;  ///< The data buffer is FOR-bitpack encoded.
-  bool data_preloaded     = false;  ///< The data buffer is staged into the shared memory.
-  bool pos_list_bitpacked = false;  ///< The position list is FOR-bitpack encoded.
-  bool pos_list_preloaded = false;  ///< The position list is staged into the shared memory.
-};
-
-/**
- * @brief Builds the dense per-column descriptors from the emitters' compact index-set form.
- *
- * A column in `pos_list_columns` maps its `preload_columns`/`bitpacked_columns` membership onto
- * its position-list slot; any other column maps it onto its data slot.
- *
- * @note This function is a temporary adapter so that we don't have to change the current emitters
- * too much. This function will be removed once the emitters are updated to use ColumnAccessInfo
- * directly.
- *
- * @param[in] num_columns       Number of columns in the input table.
- * @param[in] preload_columns   Indices of input columns staged into shared memory.
- * @param[in] bitpacked_columns Indices of FOR-bitpack encoded input columns.
- * @param[in] pos_list_columns  Indices of input columns read through a position list.
- *
- * @return `num_columns` descriptors.
- */
-[[nodiscard]] std::vector<ColumnAccessInfo> make_column_access_info(
-  SizeType num_columns,
-  std::vector<SizeType> const& preload_columns,
-  std::vector<SizeType> const& bitpacked_columns,
-  std::vector<SizeType> const& pos_list_columns);
+[[nodiscard]] llvm::StructType* column_layout_struct_type(llvm::LLVMContext& context);
 
 /**
  * @brief Emits IR to read a column's value at the operator's current row through the dual-index
@@ -70,12 +51,12 @@ class DualIndexAccess {
   /// @param[in] shared_base SSA value for the `void const* shared_base` parameter (ptr).
   /// @param[in] local_idx   SSA value for the tile-local row index (i32).
   /// @param[in] global_idx  SSA value for the absolute row index (i32).
-  /// @param[in] access_info Per-column routing descriptors.
+  /// @param[in] access_plans Per-column routing, indexed by column index.
   DualIndexAccess(llvm::Value* cols,
                   llvm::Value* shared_base,
                   llvm::Value* local_idx,
                   llvm::Value* global_idx,
-                  std::vector<ColumnAccessInfo> access_info);
+                  std::vector<AccessPlan> access_plans);
 
   /// Emits IR loading `column_ref_expr`'s value at the current row. The returned SSA value's
   /// LLVM type matches the column DataType's storage (For example, i32 for INT32/DATE, i64 for
@@ -84,27 +65,27 @@ class DualIndexAccess {
                                               ColumnRefExpression const& column_ref_expr) const;
 
   /// Emits IR with type i1 of whether the current row is valid (not null) for column
-  /// `column_ref_expr`.
+  /// `column_ref_expr`. A column the access plan gave no validity slot -- which is exactly a
+  /// column whose table type is not nullable -- has no mask to test and folds to the constant
+  /// `true` without emitting any control flow.
   [[nodiscard]] llvm::Value* emit_column_validity(llvm::IRBuilder<>& builder,
                                                   ColumnRefExpression const& column_ref_expr) const;
 
  private:
-  [[nodiscard]] ColumnAccessInfo const& column_info(SizeType column_idx) const;
+  [[nodiscard]] AccessPlan const& column_plan(SizeType column_idx) const;
 
-  /// Emits IR loading the element of the buffer in slot `slot_idx` at the current row: from its
-  /// shared tile slice at `local_idx` when `preloaded`, from its global base at `global_idx`
-  /// otherwise, and FOR-bitpack decoded when `bitpacked`.
+  /// Emits IR loading the element `slot` addresses at the current row: from its shared tile slice
+  /// at `local_idx` when staged, from its global base at `global_idx` otherwise, and FOR-bitpack
+  /// decoded when the slot is bitpacked.
   [[nodiscard]] llvm::Value* emit_slot_value(llvm::IRBuilder<>& builder,
-                                             unsigned slot_idx,
-                                             bool preloaded,
-                                             bool bitpacked,
+                                             SlotAccess const& slot,
                                              llvm::Type* elem_ty) const;
 
   llvm::Value* cols_;
   llvm::Value* shared_base_;
   llvm::Value* local_idx_;
   llvm::Value* global_idx_;
-  std::vector<ColumnAccessInfo> access_info_;
+  std::vector<AccessPlan> access_plans_;
 };
 
 }  // namespace dbcompiler

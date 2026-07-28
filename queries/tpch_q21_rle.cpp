@@ -52,8 +52,10 @@ needed. The build, orders semi-join, groupby, and sort stages are unchanged.
 #include "tpch_common.hpp"
 
 #include <dbcompiler/catalog.hpp>
+#include <dbcompiler/codegen/fragment_builder.hpp>
 #include <dbcompiler/compression/compression.hpp>
 #include <dbcompiler/error.hpp>
+#include <dbcompiler/ltoir_module.hpp>
 #include <dbcompiler/operator/anti_join.hpp>
 #include <dbcompiler/operator/base.hpp>
 #include <dbcompiler/operator/filter.hpp>
@@ -68,6 +70,7 @@ needed. The build, orders semi-join, groupby, and sort stages are unchanged.
 #include <dbcompiler/operator/single_emitter.hpp>
 #include <dbcompiler/operator/sort.hpp>
 #include <dbcompiler/operator/table_scan.hpp>
+#include <dbcompiler/plan/column_descriptor.hpp>
 #include <dbcompiler/runtime/compile.hpp>
 #include <dbcompiler/runtime/execute.hpp>
 #include <dbcompiler/table/table.hpp>
@@ -91,6 +94,53 @@ namespace {
 
 constexpr dbcompiler::SizeType chunk_size = 200'000'000;
 
+using dbcompiler::ColumnDescriptor;
+using dbcompiler::DataType;
+using dbcompiler::for_bitpack_spec;
+using dbcompiler::FragmentBuilder;
+using dbcompiler::FragmentKind;
+using dbcompiler::FragmentSide;
+using dbcompiler::plain_spec;
+using dbcompiler::rle_spec;
+
+// ---------------------------------------------------------------------------------------------
+// Column descriptors, one set per table shape a built fragment reads. nation, supplier, and orders
+// are loaded with a NONE compression intent, so every buffer below is plain; lineitem is the only
+// encoded table, and its encodings are stated in full below even though no fragment reads the RLE
+// column -- the run-oriented probes consume it in the kernel. Every other set describes its columns
+// as dense: the columns the fragments read are either fresh scan output or were resolved by the
+// MaterializeOperator that precedes the stage, and the remaining entries only keep the column
+// indices aligned.
+// ---------------------------------------------------------------------------------------------
+
+/// nation as the scan projects it: (n_nationkey, n_name). Also the shape of build_nation's
+/// buffered build table, whose n_nationkey the pipeline materializes before the build.
+std::vector<ColumnDescriptor> nation_descriptors()
+{
+  return {ColumnDescriptor{.type = DataType{DataType::INT64}},
+          ColumnDescriptor{.type = DataType{DataType::STRING}}};
+}
+
+/// supplier as the scan projects it: (s_suppkey, s_name, s_nationkey).
+std::vector<ColumnDescriptor> supplier_descriptors()
+{
+  return {ColumnDescriptor{.type = DataType{DataType::INT64}},
+          ColumnDescriptor{.type = DataType{DataType::STRING}},
+          ColumnDescriptor{.type = DataType{DataType::INT64}}};
+}
+
+/// The local groupby's input: the single materialized s_name column build_l1_semi emits.
+std::vector<ColumnDescriptor> s_name_descriptors()
+{ return {ColumnDescriptor{.type = DataType{DataType::STRING}}}; }
+
+/// The local groupby's output, which the global groupby stage reads: the s_name group key followed
+/// by the partial count.
+std::vector<ColumnDescriptor> partial_descriptors()
+{
+  return {ColumnDescriptor{.type = DataType{DataType::STRING}},
+          ColumnDescriptor{.type = DataType{DataType::INT64}}};
+}
+
 // ---------------------------------------------------------------------------------------------
 // Key hashers. All join keys are INT64. The source builder is shared via helper.hpp.
 // ---------------------------------------------------------------------------------------------
@@ -104,99 +154,107 @@ std::string const hash_left_col0_src =
   make_int64_join_hasher_src_legacy("row_hash_left", 0u, /*resolve_pos_list=*/true);
 // The lineitem-supplier probe TMA-stages the FOR-bitpacked l_suppkey column and hashes the decoded
 // value from the shared tile.
-std::string const hash_left_col1_src = R"(
-#include <dbcompiler/compression/for_bitpack_device.cuh>
-#include <dbcompiler/nvrtc/row_hasher.cuh>
-
-using namespace dbcompiler;
-
-extern "C" __device__ unsigned int row_hash_left(ColumnLayout const* cols,
-                                                  void const* shared_base,
-                                                  unsigned int local_idx,
-                                                  unsigned int global_idx) {
-  long long const key =
-    decode_for_bitpack_staged_data<long long>(cols, shared_base, 1u, local_idx);
-  return xxhash32(static_cast<unsigned long long>(key), 0u);
+/// The lineitem scan. `l_orderkey` (col 0) stays whole-column RLE all the way through the
+/// run-oriented probes, which consume it run by run in the kernel rather than through a fragment;
+/// no fragment here reads it, so its encoding is stated truthfully and simply never resolved.
+std::vector<ColumnDescriptor> lineitem_descriptors()
+{
+  return {ColumnDescriptor{.type       = DataType{DataType::INT64},
+                           .value_spec = rle_spec(plain_spec(), plain_spec())},
+          ColumnDescriptor{.type = DataType{DataType::INT64}, .value_spec = for_bitpack_spec()},
+          ColumnDescriptor{.type = DataType{DataType::DATE}, .value_spec = for_bitpack_spec()},
+          ColumnDescriptor{.type = DataType{DataType::DATE}, .value_spec = for_bitpack_spec()}};
 }
-)";
+
+/// The l1 candidate table the run-oriented probes are built over: (l_orderkey, l_suppkey, s_name),
+/// dense by the time the build runs.
+std::vector<ColumnDescriptor> l1_candidate_descriptors()
+{
+  return {ColumnDescriptor{.type = DataType{DataType::INT64}},
+          ColumnDescriptor{.type = DataType{DataType::INT64}},
+          ColumnDescriptor{.type = DataType{DataType::STRING}}};
+}
+
+/// The lineitem-supplier probe TMA-stages the three FOR-bitpacked columns it reads.
+std::vector<dbcompiler::SizeType> const lineitem_supplier_preload_columns = {1u, 2u, 3u};
+
+dbcompiler::NvrtcSource make_lineitem_suppkey_hasher_source()
+{
+  return FragmentBuilder{FragmentKind::row_hash}
+    .set_entry_name("row_hash_left")
+    .set_columns(FragmentSide::primary, lineitem_descriptors(), lineitem_supplier_preload_columns)
+    .add_include("<dbcompiler/nvrtc/row_hasher.cuh>")
+    .bind("key", 1)
+    .set_body("  return xxhash32(static_cast<unsigned long long>(key), 0u);")
+    .render("row_hash_left.cu");
+}
 // The supplier-nation probe reads a fresh dense supplier scan.
 std::string const hash_left_col2_src =
-  make_int64_join_hasher_src("row_hash_left", 2u, /*resolve_pos_list=*/false);
+  make_int64_join_hasher_src("row_hash_left", supplier_descriptors(), 2u);
 
 // ---------------------------------------------------------------------------------------------
 // Dimension filter.
 // ---------------------------------------------------------------------------------------------
 
-// n_name == 'SAUDI ARABIA' (col 1).
-std::string const nation_filter_src = R"(
-#include <dbcompiler/nvrtc/row_hasher.cuh>
-#include <dbcompiler/nvrtc/string_view.cuh>
-#include <dbcompiler/nvrtc/table.cuh>
-
-using namespace dbcompiler;
-
-extern "C" __device__ bool filter_predicate(ColumnLayout const* cols,
-                                            void const* shared_base,
-                                            unsigned int local_idx,
-                                            unsigned int global_idx) {
-  unsigned long long const word =
-    static_cast<unsigned long long const*>(column_data(cols, 1))[global_idx];
-  char const target[] = {'S', 'A', 'U', 'D', 'I', ' ', 'A', 'R', 'A', 'B', 'I', 'A'};
-  if (string_length(word) != sizeof(target)) { return false; }
-  char const* chars = string_chars(word, column_varlen(cols, 1));
+// n_name == 'SAUDI ARABIA' (col 1). The filter stages nothing, so n_name is read from global
+// memory. `string_chars` comes from row_hasher.cuh; string_view.cuh follows from the STRING column.
+dbcompiler::NvrtcSource make_nation_filter_source()
+{
+  return FragmentBuilder{FragmentKind::filter_predicate}
+    .set_columns(FragmentSide::primary, nation_descriptors())
+    .add_include("<dbcompiler/nvrtc/row_hasher.cuh>")
+    .bind("n_name", 1)
+    .set_body(
+      R"(  char const target[] = {'S', 'A', 'U', 'D', 'I', ' ', 'A', 'R', 'A', 'B', 'I', 'A'};
+  if (string_length(n_name) != sizeof(target)) { return false; }
+  char const* chars = string_chars(n_name, n_name_chars);
   for (unsigned int i = 0; i < sizeof(target); ++i) {
     if (chars[i] != target[i]) { return false; }
   }
-  return true;
+  return true;)")
+    .render("nation_filter.cu");
 }
-)";
 
 // ---------------------------------------------------------------------------------------------
 // Join predicates, in logical (left, right) order.
 // ---------------------------------------------------------------------------------------------
 
 // supplier (left) inner join nation (right): s_nationkey (left col 2) == n_nationkey (right col 0).
-std::string const supplier_nation_predicate_src = R"(
-#include <dbcompiler/nvrtc/table.cuh>
-
-using namespace dbcompiler;
-
-extern "C" __device__ bool row_predicate(ColumnLayout const* left_cols, void const* left_shared,
-                                         unsigned int left_local_idx, unsigned int left_global_idx,
-                                         ColumnLayout const* right_cols,
-                                         unsigned int right_row_idx) {
-  long long const s_nationkey =
-    static_cast<long long const*>(column_data(left_cols, 2))[left_global_idx];
-  auto const* n_nationkey = static_cast<long long const*>(column_data(right_cols, 0));
-  return s_nationkey == n_nationkey[right_row_idx];
+// Both keys are read unconditionally, so both are bound. The probe stages nothing.
+dbcompiler::NvrtcSource make_supplier_nation_predicate_source()
+{
+  return FragmentBuilder{FragmentKind::join_row_predicate}
+    .set_columns(FragmentSide::primary, supplier_descriptors())
+    .set_columns(FragmentSide::secondary, nation_descriptors())
+    .bind("s_nationkey", 2, FragmentSide::primary)
+    .bind("n_nationkey", 0, FragmentSide::secondary)
+    .set_body("  return s_nationkey == n_nationkey;")
+    .render("row_predicate.cu");
 }
-)";
 
 // lineitem (left) inner join supplier (right): l_suppkey (left col 1) == s_suppkey (right col 0),
 // with the l1 predicate l_receiptdate (left col 3) > l_commitdate (left col 2) fused in. The three
 // referenced lineitem columns are FOR-bitpacked and TMA-staged; l_orderkey (col 0) stays RLE
 // encoded through this join and is decoded later by the materialize step.
-std::string const lineitem_supplier_predicate_src = R"(
-#include <dbcompiler/compression/for_bitpack_device.cuh>
-#include <dbcompiler/nvrtc/table.cuh>
-
-using namespace dbcompiler;
-
-extern "C" __device__ bool row_predicate(ColumnLayout const* left_cols, void const* left_shared,
-                                         unsigned int left_local_idx, unsigned int left_global_idx,
-                                         ColumnLayout const* right_cols,
-                                         unsigned int right_row_idx) {
-  long long const l_suppkey =
-    decode_for_bitpack_staged_data<long long>(left_cols, left_shared, 1u, left_local_idx);
-  auto const* s_suppkey = static_cast<long long const*>(column_data(right_cols, 0));
-  if (l_suppkey != s_suppkey[right_row_idx]) { return false; }
-  int const l_commitdate =
-    decode_for_bitpack_staged_data<int>(left_cols, left_shared, 2u, left_local_idx);
-  int const l_receiptdate =
-    decode_for_bitpack_staged_data<int>(left_cols, left_shared, 3u, left_local_idx);
-  return l_receiptdate > l_commitdate;
+dbcompiler::NvrtcSource make_lineitem_supplier_predicate_source()
+{
+  FragmentBuilder builder{FragmentKind::join_row_predicate};
+  builder
+    .set_columns(FragmentSide::primary, lineitem_descriptors(), lineitem_supplier_preload_columns)
+    .set_columns(FragmentSide::secondary, supplier_descriptors())
+    .bind("l_suppkey", 1, FragmentSide::primary)
+    .bind("s_suppkey", 0, FragmentSide::secondary);
+  // The fused date predicate runs only after the key matched, so the two dates are declared inside
+  // the predicate rather than bound: they decode only for the rows the key equality kept.
+  return builder
+    .set_body(std::format("  if (l_suppkey != s_suppkey) {{ return false; }}\n"
+                          "{}"
+                          "{}"
+                          "  return l_receiptdate > l_commitdate;",
+                          builder.declare("l_commitdate", 2),
+                          builder.declare("l_receiptdate", 3)))
+    .render("row_predicate.cu");
 }
-)";
 
 // lineitem-orders semi-join (left = l1 candidate, right = orders), with the o_orderstatus = 'F'
 // filter fused into the join condition: candidate.l_orderkey (left col 0) == o_orderkey (right col
@@ -239,81 +297,66 @@ extern "C" __device__ unsigned int rle_probe_hash(long long run_value) {
 )";
 
 // EXISTS residual: candidate.l_suppkey (build col 1) != l2.l_suppkey (probe col 1).
-std::string const exists_rle_residual_src = R"(
-#include <dbcompiler/compression/for_bitpack_device.cuh>
-#include <dbcompiler/nvrtc/table.cuh>
-
-using namespace dbcompiler;
-
-extern "C" __device__ bool rle_probe_residual(ColumnLayout const* build_cols,
-                                              unsigned int build_row,
-                                              ColumnLayout const* probe_cols,
-                                              unsigned int probe_row) {
-  auto const* l1_suppkey = static_cast<long long const*>(column_data(build_cols, 1));
-  long long const l2_suppkey =
-    decode_for_bitpack_global_data<long long>(probe_cols, 1u, probe_row);
-  return l1_suppkey[build_row] != l2_suppkey;
+dbcompiler::NvrtcSource make_exists_rle_residual_source()
+{
+  return FragmentBuilder{FragmentKind::rle_probe_residual}
+    .set_columns(FragmentSide::primary, l1_candidate_descriptors())
+    .set_columns(FragmentSide::secondary, lineitem_descriptors())
+    .bind("l1_suppkey", 1, FragmentSide::primary)
+    .bind("l2_suppkey", 1, FragmentSide::secondary)
+    .set_body("  return l1_suppkey != l2_suppkey;")
+    .render("rle_probe_residual.cu");
 }
-)";
 
 // NOT EXISTS residual: candidate.l_suppkey (build col 1) != l3.l_suppkey (probe col 1)
 // and l3.l_receiptdate (probe col 3) > l3.l_commitdate (probe col 2). The key hash is the shared
 // orderkey_rle_hash_src above.
-std::string const not_exists_rle_residual_src = R"(
-#include <dbcompiler/compression/for_bitpack_device.cuh>
-#include <dbcompiler/nvrtc/table.cuh>
-
-using namespace dbcompiler;
-
-extern "C" __device__ bool rle_probe_residual(ColumnLayout const* build_cols,
-                                              unsigned int build_row,
-                                              ColumnLayout const* probe_cols,
-                                              unsigned int probe_row) {
-  auto const* l1_suppkey = static_cast<long long const*>(column_data(build_cols, 1));
-  long long const l3_suppkey =
-    decode_for_bitpack_global_data<long long>(probe_cols, 1u, probe_row);
-  if (l1_suppkey[build_row] == l3_suppkey) { return false; }
-  int const l3_commitdate = decode_for_bitpack_global_data<int>(probe_cols, 2u, probe_row);
-  int const l3_receiptdate = decode_for_bitpack_global_data<int>(probe_cols, 3u, probe_row);
-  return l3_receiptdate > l3_commitdate;
+dbcompiler::NvrtcSource make_not_exists_rle_residual_source()
+{
+  FragmentBuilder builder{FragmentKind::rle_probe_residual};
+  builder.set_columns(FragmentSide::primary, l1_candidate_descriptors())
+    .set_columns(FragmentSide::secondary, lineitem_descriptors())
+    .bind("l1_suppkey", 1, FragmentSide::primary)
+    .bind("l3_suppkey", 1, FragmentSide::secondary);
+  // The date comparison runs only for run members that survived the supplier inequality.
+  return builder
+    .set_body(std::format("  if (l1_suppkey == l3_suppkey) {{ return false; }}\n"
+                          "{}"
+                          "{}"
+                          "  return l3_receiptdate > l3_commitdate;",
+                          builder.declare("l3_commitdate", 2, FragmentSide::secondary),
+                          builder.declare("l3_receiptdate", 3, FragmentSide::secondary)))
+    .render("rle_probe_residual.cu");
 }
-)";
 
 // ---------------------------------------------------------------------------------------------
 // Group by s_name (STRING), aggregate count(*).
 // ---------------------------------------------------------------------------------------------
 
-std::string const groupby_hasher_src = R"(
-#include <dbcompiler/nvrtc/row_hasher.cuh>
-#include <dbcompiler/nvrtc/table.cuh>
-
-using namespace dbcompiler;
-
-extern "C" __device__ unsigned int row_hash(ColumnLayout const* cols,
-                                            void const* shared_base,
-                                            unsigned int local_idx,
-                                            unsigned int global_idx) {
-  auto const* views = static_cast<unsigned long long const*>(column_data(cols, 0));
-  return xxhash32_string(views[global_idx], column_varlen(cols, 0), 0u);
+// Both groupby stages key on the s_name StringView word in column 0, so the hasher and the
+// comparator differ only in the descriptors that resolve that column.
+dbcompiler::NvrtcSource make_groupby_hasher_source(std::vector<ColumnDescriptor> descriptors)
+{
+  return FragmentBuilder{FragmentKind::row_hash}
+    .set_columns(FragmentSide::primary, std::move(descriptors))
+    .add_include("<dbcompiler/nvrtc/row_hasher.cuh>")
+    .bind("s_name", 0)
+    .set_body("  return xxhash32_string(s_name, s_name_chars, 0u);")
+    .render("row_hash.cu");
 }
-)";
 
-std::string const groupby_comparator_src = R"(
-#include <dbcompiler/nvrtc/row_comparator.cuh>
-#include <dbcompiler/nvrtc/table.cuh>
-
-using namespace dbcompiler;
-
-extern "C" __device__ bool row_equal(ColumnLayout const* lhs_cols,
-                                     void const* shared_base,
-                                     unsigned int lhs_local_idx,
-                                     unsigned int lhs_global_idx,
-                                     ColumnLayout const* rhs_cols,
-                                     unsigned int rhs_global_idx) {
-  return string_column_equal(
-           lhs_cols, 0, lhs_global_idx, rhs_cols, 0, rhs_global_idx);
+dbcompiler::NvrtcSource make_groupby_comparator_source(std::vector<ColumnDescriptor> descriptors)
+{
+  return FragmentBuilder{FragmentKind::row_equal}
+    .set_columns(FragmentSide::primary, descriptors)
+    .set_columns(FragmentSide::secondary, std::move(descriptors))
+    .add_include("<dbcompiler/nvrtc/row_comparator.cuh>")
+    .bind("lhs_s_name", 0, FragmentSide::primary)
+    .bind("rhs_s_name", 0, FragmentSide::secondary)
+    .set_body(R"(  return string_view_equal(lhs_s_name, lhs_s_name_chars,
+                          rhs_s_name, rhs_s_name_chars);)")
+    .render("row_equal.cu");
 }
-)";
 
 // count(*): the state is a single int64 counter.
 std::string const count_init_src = R"(
@@ -322,80 +365,57 @@ extern "C" __device__ void aggregate_init(void* state) {
 }
 )";
 
-// Local update folds one qualifying l1 row into the count.
-std::string const count_local_update_src = R"(
-#include <dbcompiler/nvrtc/table.cuh>
-
-using namespace dbcompiler;
-
-extern "C" __device__ void aggregate_update(void* state,
-                                            ColumnLayout const* cols,
-                                            void const* shared_base,
-                                            unsigned int local_idx,
-                                            unsigned int global_idx) {
-  atomicAdd(reinterpret_cast<unsigned long long*>(state), 1ULL);
+// Local update folds one qualifying l1 row into the count; it reads no input column.
+dbcompiler::NvrtcSource make_count_local_update_source()
+{
+  return FragmentBuilder{FragmentKind::groupby_aggregate_update}
+    .set_columns(FragmentSide::primary, s_name_descriptors())
+    .set_body("  atomicAdd(reinterpret_cast<unsigned long long*>(state), 1ULL);")
+    .render("aggregate_update.cu");
 }
-)";
 
 // Global update merges a local partial count (column 1) into the count.
-std::string const count_global_update_src = R"(
-#include <dbcompiler/nvrtc/table.cuh>
-
-using namespace dbcompiler;
-
-extern "C" __device__ void aggregate_update(void* state,
-                                            ColumnLayout const* cols,
-                                            void const* shared_base,
-                                            unsigned int local_idx,
-                                            unsigned int global_idx) {
-  long long const partial =
-    static_cast<long long const*>(column_data(cols, 1))[global_idx];
-  atomicAdd(reinterpret_cast<unsigned long long*>(state), static_cast<unsigned long long>(partial));
+dbcompiler::NvrtcSource make_count_global_update_source()
+{
+  return FragmentBuilder{FragmentKind::groupby_aggregate_update}
+    .set_columns(FragmentSide::primary, partial_descriptors())
+    .bind("partial", 1)
+    .set_body(
+      "  atomicAdd(reinterpret_cast<unsigned long long*>(state),\n"
+      "            static_cast<unsigned long long>(partial));")
+    .render("aggregate_update.cu");
 }
-)";
 
 // Local extract: copy the materialized s_name StringView word into output key column 0 and the
 // count into column 1. The operator's varlen fixup compacts the bytes the word references.
-std::string const local_groupby_extract_src = R"(
-#include <dbcompiler/nvrtc/table.cuh>
-
-using namespace dbcompiler;
-
-extern "C" __device__ void aggregate_extract(ColumnLayout const* input_cols,
-                                             unsigned int input_global_idx,
-                                             void const* state,
-                                             void** output_columns,
-                                             unsigned int output_row_idx,
-                                             unsigned short chunk_idx) {
-  auto const* s_name_in =
-    static_cast<unsigned long long const*>(column_data(input_cols, 0));
-  static_cast<unsigned long long*>(column_data(output_columns, 0))[output_row_idx] =
-    s_name_in[input_global_idx];
+dbcompiler::NvrtcSource make_local_groupby_extract_source()
+{
+  return FragmentBuilder{FragmentKind::groupby_aggregate_extract}
+    .set_columns(FragmentSide::primary, s_name_descriptors())
+    .bind("s_name", 0)
+    .set_body(
+      R"(  static_cast<unsigned long long*>(column_data(output_columns, 0))[output_row_idx] =
+    s_name;
   static_cast<long long*>(column_data(output_columns, 1))[output_row_idx] =
-    *static_cast<long long const*>(state);
+    *static_cast<long long const*>(state);)")
+    .render("aggregate_extract.cu");
 }
-)";
 
 // Global extract: write a packed (chunk_idx, row_idx) reference for the string key (resolved
 // against the stored partial chunks by the operator's varlen gather), and copy the merged count.
-std::string const global_groupby_extract_src = R"(
-#include <dbcompiler/nvrtc/table.cuh>
-
-using namespace dbcompiler;
-
-extern "C" __device__ void aggregate_extract(ColumnLayout const* input_cols,
-                                             unsigned int input_global_idx,
-                                             void const* state,
-                                             void** output_columns,
-                                             unsigned int output_row_idx,
-                                             unsigned short chunk_idx) {
-  static_cast<unsigned long long*>(column_data(output_columns, 0))[output_row_idx] =
+// It reads no input column.
+dbcompiler::NvrtcSource make_global_groupby_extract_source()
+{
+  return FragmentBuilder{FragmentKind::groupby_aggregate_extract}
+    .set_columns(FragmentSide::primary, partial_descriptors())
+    .set_body(
+      R"(  static_cast<unsigned long long*>(column_data(output_columns, 0))[output_row_idx] =
     static_cast<unsigned long long>(chunk_idx) |
     (static_cast<unsigned long long>(input_global_idx) << 16);
   static_cast<long long*>(column_data(output_columns, 1))[output_row_idx] =
-    *static_cast<long long const*>(state);
+    *static_cast<long long const*>(state);)")
+    .render("aggregate_extract.cu");
 }
-)";
 
 double to_ms(std::chrono::steady_clock::duration duration)
 { return std::chrono::duration_cast<std::chrono::microseconds>(duration).count() / 1e3; }
@@ -415,9 +435,12 @@ int main(int argc, char** argv)
   rmm::device_async_resource_ref mr         = memory_resources.scratch;
   rmm::device_async_resource_ref storage_mr = memory_resources.storage;
 
-  using dbcompiler::Compression;
   using dbcompiler::DataType;
+  using dbcompiler::for_bitpack_spec;
   using dbcompiler::NvrtcSource;
+  using dbcompiler::plain_spec;
+  using dbcompiler::rle_spec;
+  using dbcompiler::queries::ColumnEncoding;
 
   // All identifier columns use INT64.
   auto const& dataset = cmd_arguments->dataset_path;
@@ -427,7 +450,7 @@ int main(int argc, char** argv)
     "nation",
     {"n_nationkey", "n_name"},
     {dbcompiler::queries::tpch_table_path(dataset, "nation.parquet")},
-    {dbcompiler::Compression::NONE, dbcompiler::Compression::NONE},
+    {ColumnEncoding{}, ColumnEncoding{}},
     chunk_size,
     DataType::INT64,
     stream,
@@ -438,7 +461,7 @@ int main(int argc, char** argv)
     "supplier",
     {"s_suppkey", "s_name", "s_nationkey"},
     {dbcompiler::queries::tpch_table_path(dataset, "supplier.parquet")},
-    {dbcompiler::Compression::NONE, dbcompiler::Compression::NONE, dbcompiler::Compression::NONE},
+    {ColumnEncoding{}, ColumnEncoding{}, ColumnEncoding{}},
     chunk_size,
     DataType::INT64,
     stream,
@@ -449,7 +472,7 @@ int main(int argc, char** argv)
     "orders",
     {"o_orderkey", "o_orderstatus"},
     {dbcompiler::queries::tpch_table_path(dataset, "orders.parquet")},
-    {dbcompiler::Compression::NONE, dbcompiler::Compression::NONE},
+    {ColumnEncoding{}, ColumnEncoding{}},
     chunk_size,
     DataType::INT64,
     stream,
@@ -460,10 +483,10 @@ int main(int argc, char** argv)
     "lineitem",
     {"l_orderkey", "l_suppkey", "l_commitdate", "l_receiptdate"},
     {dbcompiler::queries::tpch_table_path(dataset, "lineitem.parquet")},
-    {Compression::RLE,
-     Compression::FOR_BITPACK,
-     Compression::FOR_BITPACK,
-     Compression::FOR_BITPACK},
+    {ColumnEncoding{.value_spec = rle_spec(plain_spec(), plain_spec())},
+     ColumnEncoding{.value_spec = for_bitpack_spec()},
+     ColumnEncoding{.value_spec = for_bitpack_spec()},
+     ColumnEncoding{.value_spec = for_bitpack_spec()}},
     chunk_size,
     DataType::INT64,
     stream,
@@ -482,39 +505,34 @@ int main(int argc, char** argv)
   dbcompiler::JoinBuildCodeContainer l1_build_code(
     NvrtcSource{hash_left_col0_src, "row_hash_left.cu"}, dbcompiler::JoinBuildSide::left);
 
-  dbcompiler::FilterCodeContainer nation_filter_code(
-    NvrtcSource{nation_filter_src, "nation_filter.cu"});
+  dbcompiler::FilterCodeContainer nation_filter_code(make_nation_filter_source());
 
   dbcompiler::DistinctKeyInnerJoinProbeCodeContainer supplier_nation_probe_code(
-    NvrtcSource{hash_left_col2_src, "row_hash_left.cu"},
-    NvrtcSource{supplier_nation_predicate_src, "row_predicate.cu"});
+    NvrtcSource{hash_left_col2_src, "row_hash_left.cu"}, make_supplier_nation_predicate_source());
   dbcompiler::DistinctKeyInnerJoinProbeCodeContainer lineitem_supplier_probe_code(
-    NvrtcSource{hash_left_col1_src, "row_hash_left.cu"},
-    NvrtcSource{lineitem_supplier_predicate_src, "row_predicate.cu"});
+    make_lineitem_suppkey_hasher_source(), make_lineitem_supplier_predicate_source());
   // EXISTS now probes the RLE-encoded l_orderkey run by run.
   dbcompiler::RleSemiJoinBuildLeftProbeCodeContainer exists_probe_code(
-    NvrtcSource{orderkey_rle_hash_src, "rle_probe_hash.cu"},
-    NvrtcSource{exists_rle_residual_src, "rle_probe_residual.cu"});
+    NvrtcSource{orderkey_rle_hash_src, "rle_probe_hash.cu"}, make_exists_rle_residual_source());
   dbcompiler::SemiJoinBuildLeftProbeCodeContainer orders_semi_probe_code(
     NvrtcSource{hash_right_col0_src, "row_hash_right.cu"},
     NvrtcSource{orders_f_equal_predicate_src, "row_predicate.cu"});
   // NOT EXISTS also probes the RLE-encoded l_orderkey run by run, sharing the self-join run hash.
   dbcompiler::RleAntiJoinBuildLeftProbeCodeContainer not_exists_probe_code(
-    NvrtcSource{orderkey_rle_hash_src, "rle_probe_hash.cu"},
-    NvrtcSource{not_exists_rle_residual_src, "rle_probe_residual.cu"});
+    NvrtcSource{orderkey_rle_hash_src, "rle_probe_hash.cu"}, make_not_exists_rle_residual_source());
 
   dbcompiler::LocalGroupbyCodeContainer local_code(
-    NvrtcSource{groupby_hasher_src, "row_hash.cu"},
-    NvrtcSource{groupby_comparator_src, "row_equal.cu"},
+    make_groupby_hasher_source(s_name_descriptors()),
+    make_groupby_comparator_source(s_name_descriptors()),
     NvrtcSource{count_init_src, "aggregate_init.cu"},
-    NvrtcSource{count_local_update_src, "aggregate_update.cu"},
-    NvrtcSource{local_groupby_extract_src, "aggregate_extract.cu"});
+    make_count_local_update_source(),
+    make_local_groupby_extract_source());
   dbcompiler::GlobalGroupbyCodeContainer global_code(
-    NvrtcSource{groupby_hasher_src, "row_hash.cu"},
-    NvrtcSource{groupby_comparator_src, "row_equal.cu"},
+    make_groupby_hasher_source(partial_descriptors()),
+    make_groupby_comparator_source(partial_descriptors()),
     NvrtcSource{count_init_src, "aggregate_init.cu"},
-    NvrtcSource{count_global_update_src, "aggregate_update.cu"},
-    NvrtcSource{global_groupby_extract_src, "aggregate_extract.cu"});
+    make_count_global_update_source(),
+    make_global_groupby_extract_source());
 
   dbcompiler::compile_in_parallel({&right_build_code,
                                    &l1_build_code,

@@ -12,6 +12,7 @@
 
 #pragma once
 
+#include <dbcompiler/compression/encoded_sequence.hpp>
 #include <dbcompiler/table/buffer.hpp>
 #include <dbcompiler/table/pos_list.hpp>
 #include <dbcompiler/types.hpp>
@@ -23,7 +24,6 @@
 
 #include <cstdint>
 #include <memory>
-#include <optional>
 
 namespace dbcompiler {
 
@@ -55,7 +55,7 @@ constexpr BufferMask operator|(BufferMask lhs, BufferMask rhs)
 struct ColumnContents {
   DataType type;                           ///< Element data type.
   SizeType num_rows;                       ///< Number of rows.
-  Buffer data;                             ///< Fixed-width data.
+  EncodedSequence data;                    ///< Fixed-width data, one slot per codec-tree node.
   Buffer varlen;                           ///< Variable-width data (strings).
   std::shared_ptr<PositionList> pos_list;  ///< Position list into `data`.
   Buffer validity;                         ///< Validity mask (1 byte per row).
@@ -64,8 +64,10 @@ struct ColumnContents {
 /**
  * @brief A GPU column whose buffers are each independently owning or non-owning.
  *
- * Each of the three device buffers (`data`, `varlen`, `validity`) is held in a `Buffer`,
- * which encapsulates the owning-or-borrowed decision.
+ * A column is a bundle of parallel streams. The fixed-width values are an `EncodedSequence`, so
+ * they carry their own encoding as a codec tree with one buffer per node; `varlen` and `validity`
+ * are plain `Buffer`s, degenerate single-leaf streams that nothing encodes yet. Each buffer
+ * encapsulates the owning-or-borrowed decision independently.
  *
  * A column may optionally carry a validity mask (1 byte per physical row, `1` = valid, `0` = NULL).
  * The validity mask applies to the physical data buffer. For columns indirected through a position
@@ -81,14 +83,15 @@ class Column {
    *
    * @param[in] type     Element data type.
    * @param[in] num_rows Number of rows.
-   * @param[in] data     Fixed-width data buffer (may be empty when `num_rows` is 0).
+   * @param[in] data     Fixed-width value stream (may be empty when `num_rows` is 0). A plain
+   *                     `Buffer` converts to the unencoded single-node form.
    * @param[in] validity Validity mask buffer (empty when no mask is materialized).
    * @param[in] varlen   Variable-length data buffer (empty for non-string columns).
    * @param[in] pos_list Position list into `data` (nullptr if rows index `data` directly).
    */
   Column(DataType type,
          SizeType num_rows,
-         Buffer data,
+         EncodedSequence data,
          Buffer validity                        = {},
          Buffer varlen                          = {},
          std::shared_ptr<PositionList> pos_list = nullptr);
@@ -141,9 +144,17 @@ class Column {
   [[nodiscard]] SizeType num_rows() const { return num_rows_; }
 
   /**
-   * @brief Returns a raw device pointer to the column data.
+   * @brief Returns the fixed-width value stream with its encoding.
    */
-  [[nodiscard]] void const* data() const { return data_.data(); }
+  [[nodiscard]] EncodedSequence const& data_sequence() const { return data_; }
+
+  /**
+   * @brief Returns a raw device pointer to the column data.
+   *
+   * This is the value tree's root payload. For an unencoded column that is the dense array; for an
+   * encoded one it is the root node's bytes, which only a codec-aware reader can interpret.
+   */
+  [[nodiscard]] void const* data() const { return data_.slot(0).buffer.data(); }
 
   /**
    * @brief Returns a mutable raw device pointer to the column data.
@@ -155,26 +166,30 @@ class Column {
   /**
    * @brief Returns the size in bytes of the fixed-width data buffer.
    */
-  [[nodiscard]] std::size_t data_size() const { return data_.size(); }
+  [[nodiscard]] std::size_t data_size() const { return data_.slot(0).buffer.size(); }
 
   /**
-   * @brief Returns the compression scheme of the fixed-width data buffer.
+   * @brief Returns the shape of the value stream's encoding.
    */
-  [[nodiscard]] Compression data_compression() const { return data_.compression(); }
+  [[nodiscard]] CodecSpec const& data_spec() const { return data_.spec(); }
 
   /**
-   * @brief Returns the host-side compression metadata of the fixed-width data buffer, if any.
+   * @brief Returns whether the value stream is encoded rather than a dense array of values.
+   */
+  [[nodiscard]] bool is_data_compressed() const { return !data_.spec().is_plain(); }
+
+  /**
+   * @brief Returns the value stream root node's codec parameters.
    *
-   * Present for compressed columns (whose device bytes hold only the payload); empty otherwise.
+   * Meaningful for an encoded column, whose device bytes hold only the payload; zeroed otherwise.
    */
-  [[nodiscard]] std::optional<CompressionMetadata> const& data_compression_metadata() const
-  { return data_.compression_metadata(); }
+  [[nodiscard]] CompressionMetadata data_metadata() const { return data_.slot(0).metadata; }
 
   /**
    * @brief Returns the memory resource the fixed-width data buffer resides on.
    */
   [[nodiscard]] rmm::device_async_resource_ref data_memory_resource() const
-  { return data_.memory_resource(); }
+  { return data_.slot(0).buffer.memory_resource(); }
 
   /**
    * @brief Returns a raw device pointer to the variable-length data buffer.
@@ -247,7 +262,7 @@ class Column {
   /**
    * @brief Returns whether this column owns its fixed-width data buffer.
    */
-  [[nodiscard]] bool owns_data() const { return data_.owns(); }
+  [[nodiscard]] bool owns_data() const { return data_.slot(0).buffer.owns(); }
 
   /**
    * @brief Returns whether this column owns its variable-length data buffer.
@@ -330,7 +345,7 @@ class Column {
  private:
   DataType type_;
   SizeType num_rows_ = 0;
-  Buffer data_;
+  EncodedSequence data_;
   Buffer varlen_;
   Buffer validity_;
   std::shared_ptr<PositionList> pos_list_;

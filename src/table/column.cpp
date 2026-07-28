@@ -10,11 +10,13 @@
  * its affiliates is strictly prohibited.
  */
 
+#include <dbcompiler/compression/rle.hpp>
 #include <dbcompiler/error.hpp>
 #include <dbcompiler/table/column.hpp>
 
 #include <rmm/device_buffer.hpp>
 
+#include <algorithm>
 #include <limits>
 #include <memory>
 #include <utility>
@@ -25,13 +27,20 @@ namespace {
 
 void check_buffer_invariants(DataType type,
                              SizeType num_rows,
-                             Buffer const& data,
+                             EncodedSequence const& data,
                              Buffer const& varlen,
                              Buffer const& validity,
                              std::shared_ptr<PositionList> const& pos_list)
 {
-  DBCOMPILER_EXPECTS(num_rows == 0 || !data.empty(),
-                     "Column data buffer must not be empty when num_rows is positive");
+  DBCOMPILER_EXPECTS(!data.empty(), "Column data must be a value stream, even an empty one");
+  // Rows have to be stored somewhere, but which node stores them is the codec's business: an
+  // interior node like RLE's carries parameters and no payload at all.
+  bool const has_payload =
+    std::any_of(data.slots().begin(), data.slots().end(), [](EncodedSlot const& slot) {
+      return !slot.buffer.empty();
+    });
+  DBCOMPILER_EXPECTS(num_rows == 0 || has_payload,
+                     "Column data must hold bytes when num_rows is positive");
   DBCOMPILER_EXPECTS(varlen.data() != nullptr || varlen.size() == 0,
                      "varlen size must be zero when varlen is empty");
   DBCOMPILER_EXPECTS(type.type_id() == DataType::STRING || varlen.empty(),
@@ -40,15 +49,11 @@ void check_buffer_invariants(DataType type,
   auto const elem_size    = fixed_element_size(type.type_id());
   bool const has_pos_list = pos_list != nullptr;
 
-  // Compression is only supported on the fixed-width data buffer for now.
-  DBCOMPILER_EXPECTS(
-    varlen.compression() == Compression::NONE && validity.compression() == Compression::NONE,
-    "Only the data buffer may be compressed",
-    NotImplementedError);
-
-  if (data.compression() == Compression::FOR_BITPACK) {
-    DBCOMPILER_EXPECTS(data.compression_metadata().has_value(),
-                       "FOR_BITPACK columns must carry host-side CompressionMetadata");
+  // These are properties of a whole-column codec: it consumes every row of the column, so nothing
+  // else may reinterpret the rows underneath it. Once a codec tree can sit behind a position list
+  // -- which is exactly what peeling an RLE node's run values produces -- they become properties of
+  // individual nodes instead.
+  if (data.spec().kind() == CodecKind::for_bitpack) {
     auto const type_id = type.type_id();
     DBCOMPILER_EXPECTS(type_id == DataType::INT32 || type_id == DataType::DATE ||
                          type_id == DataType::INT64 || type_id == DataType::DECIMAL64,
@@ -63,16 +68,23 @@ void check_buffer_invariants(DataType type,
     return;
   }
 
-  if (data.compression() == Compression::RLE) {
-    DBCOMPILER_EXPECTS(data.compression_metadata().has_value(),
-                       "RLE columns must carry host-side CompressionMetadata");
+  if (data.spec().kind() == CodecKind::rle) {
     DBCOMPILER_EXPECTS(!type.nullable(), "RLE columns must be non-nullable", NotImplementedError);
     DBCOMPILER_EXPECTS(
       validity.empty(), "RLE columns don't carry a validity mask", NotImplementedError);
     DBCOMPILER_EXPECTS(
       !has_pos_list, "RLE columns don't carry a position list", NotImplementedError);
+    DBCOMPILER_EXPECTS(data.slot(rle_node_offset).buffer.empty(),
+                       "an RLE node carries a run count, not a payload of its own");
+    DBCOMPILER_EXPECTS(num_rows == 0 || !data.slot(rle_run_ends_offset).buffer.empty(),
+                       "an RLE column with rows must have run boundaries");
     return;
   }
+
+  DBCOMPILER_EXPECTS(data.spec().is_plain(),
+                     "Column: this codec is not supported on a value stream yet",
+                     NotImplementedError);
+  Buffer const& data_buffer = data.slot(0).buffer;
 
   // pos_list, when present, indexes the physical data buffer once per logical row.
   if (has_pos_list) {
@@ -80,7 +92,7 @@ void check_buffer_invariants(DataType type,
                        "Column pos_list size must equal num_rows");
   } else {
     // Without a position list, the data buffer must hold one element per row.
-    DBCOMPILER_EXPECTS(data.size() >= static_cast<std::size_t>(num_rows) * elem_size,
+    DBCOMPILER_EXPECTS(data_buffer.size() >= static_cast<std::size_t>(num_rows) * elem_size,
                        "Column data buffer is smaller than num_rows * element_size");
   }
 
@@ -88,7 +100,7 @@ void check_buffer_invariants(DataType type,
   // entries in `data`; otherwise it applies to `num_rows`.
   if (!validity.empty()) {
     auto const physical_rows =
-      has_pos_list ? data.size() / elem_size : static_cast<std::size_t>(num_rows);
+      has_pos_list ? data_buffer.size() / elem_size : static_cast<std::size_t>(num_rows);
     DBCOMPILER_EXPECTS(validity.size() >= physical_rows,
                        "Column validity buffer is smaller than the row count it covers");
   }
@@ -98,7 +110,7 @@ void check_buffer_invariants(DataType type,
 
 Column::Column(DataType type,
                SizeType num_rows,
-               Buffer data,
+               EncodedSequence data,
                Buffer validity,
                Buffer varlen,
                std::shared_ptr<PositionList> pos_list)
@@ -133,18 +145,15 @@ std::unique_ptr<Column> Column::create_fixed_width_column(DataType type,
   Buffer validity{};
   if (type.nullable()) { validity = std::make_unique<rmm::device_buffer>(num_rows, stream, mr); }
 
-  return std::make_unique<Column>(type, num_rows, std::move(data_buffer), std::move(validity));
+  return std::make_unique<Column>(
+    type, num_rows, Buffer{std::move(data_buffer)}, std::move(validity));
 }
 
 std::unique_ptr<Column> Column::view() const
 {
   return std::make_unique<Column>(type_,
                                   num_rows_,
-                                  Buffer{data(),
-                                         data_size(),
-                                         data_.memory_resource(),
-                                         data_.compression(),
-                                         data_.compression_metadata()},
+                                  data_.view(),
                                   Buffer{validity(), validity_size(), validity_.memory_resource()},
                                   Buffer{varlen(), varlen_size(), varlen_.memory_resource()},
                                   pos_list_);
@@ -152,8 +161,8 @@ std::unique_ptr<Column> Column::view() const
 
 void* Column::mutable_data()
 {
-  DBCOMPILER_EXPECTS(data_.owns(), "mutable_data() requires an owning column");
-  return data_.mutable_data();
+  DBCOMPILER_EXPECTS(owns_data(), "mutable_data() requires an owning column");
+  return data_.slot(0).buffer.mutable_data();
 }
 
 void Column::reindex(std::shared_ptr<PositionList> pos_list)
@@ -179,7 +188,12 @@ void Column::relocate(rmm::cuda_stream_view stream,
     buffer.set_stream(stream);
     buffer = std::move(copied);
   };
-  if ((buffers & data_buffer) != 0) { relocate_buffer(data_); }
+  // Every node of the value tree is its own allocation, so residency is decided per node.
+  if ((buffers & data_buffer) != 0) {
+    for (unsigned int slot_idx = 0; slot_idx < data_.num_slots(); ++slot_idx) {
+      relocate_buffer(data_.slot(slot_idx).buffer);
+    }
+  }
   if ((buffers & validity_buffer) != 0) { relocate_buffer(validity_); }
   if ((buffers & varlen_buffer) != 0) { relocate_buffer(varlen_); }
   if ((buffers & pos_list_buffer) != 0 && pos_list_ != nullptr &&

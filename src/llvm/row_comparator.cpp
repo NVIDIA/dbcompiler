@@ -35,21 +35,25 @@ llvm::Function* emit_string_column_equal(llvm::Module& module)
   auto* i64_ty = llvm::Type::getInt64Ty(context);
   auto* ptr_ty = llvm::PointerType::get(context, /*AddrSpace=*/0);
 
-  auto* func_ty =
-    llvm::FunctionType::get(i1_ty, {ptr_ty, i32_ty, i32_ty, ptr_ty, i32_ty, i32_ty}, false);
+  auto* func_ty = llvm::FunctionType::get(
+    i1_ty, {ptr_ty, i32_ty, i32_ty, i32_ty, ptr_ty, i32_ty, i32_ty, i32_ty}, false);
   auto* func = llvm::Function::Create(
     func_ty, llvm::Function::InternalLinkage, "dbc_string_column_equal", &module);
   auto it           = func->arg_begin();
   auto* lhs_columns = &*it++;
   lhs_columns->setName("lhs_columns");
-  auto* lhs_col = &*it++;
-  lhs_col->setName("lhs_col");
+  auto* lhs_data_slot = &*it++;
+  lhs_data_slot->setName("lhs_data_slot");
+  auto* lhs_varlen_slot = &*it++;
+  lhs_varlen_slot->setName("lhs_varlen_slot");
   auto* lhs_row = &*it++;
   lhs_row->setName("lhs_row");
   auto* rhs_columns = &*it++;
   rhs_columns->setName("rhs_columns");
-  auto* rhs_col = &*it++;
-  rhs_col->setName("rhs_col");
+  auto* rhs_data_slot = &*it++;
+  rhs_data_slot->setName("rhs_data_slot");
+  auto* rhs_varlen_slot = &*it++;
+  rhs_varlen_slot->setName("rhs_varlen_slot");
   auto* rhs_row = &*it++;
   rhs_row->setName("rhs_row");
 
@@ -65,9 +69,9 @@ llvm::Function* emit_string_column_equal(llvm::Module& module)
 
   llvm::IRBuilder<> builder{entry};
   auto* lhs_word =
-    emit_load_string_word(builder, lhs_columns, lhs_col, lhs_row, i64_ty, i32_ty, ptr_ty);
+    emit_load_string_word(builder, lhs_columns, lhs_data_slot, lhs_row, i64_ty, ptr_ty);
   auto* rhs_word =
-    emit_load_string_word(builder, rhs_columns, rhs_col, rhs_row, i64_ty, i32_ty, ptr_ty);
+    emit_load_string_word(builder, rhs_columns, rhs_data_slot, rhs_row, i64_ty, ptr_ty);
   auto* mask16  = llvm::ConstantInt::get(i64_ty, 0xFFFFu);
   auto* lhs_len = builder.CreateAnd(lhs_word, mask16, "lhs_len");
   auto* rhs_len = builder.CreateAnd(rhs_word, mask16, "rhs_len");
@@ -84,8 +88,8 @@ llvm::Function* emit_string_column_equal(llvm::Module& module)
   builder.CreateBr(merge);
 
   builder.SetInsertPoint(long_bb);
-  auto* lhs_varlen = emit_load_string_varlen(builder, lhs_columns, lhs_col, i32_ty, ptr_ty);
-  auto* rhs_varlen = emit_load_string_varlen(builder, rhs_columns, rhs_col, i32_ty, ptr_ty);
+  auto* lhs_varlen = emit_load_string_varlen(builder, lhs_columns, lhs_varlen_slot, ptr_ty);
+  auto* rhs_varlen = emit_load_string_varlen(builder, rhs_columns, rhs_varlen_slot, ptr_ty);
   auto* lhs_base =
     builder.CreateInBoundsGEP(i8_ty, lhs_varlen, builder.CreateLShr(lhs_word, 16), "lhs_base");
   auto* rhs_base =

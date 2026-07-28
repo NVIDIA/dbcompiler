@@ -31,6 +31,13 @@ void validate_schema(std::vector<CatalogColumnSchema> const& schema)
                        "Catalog::register_table: column names must be non-empty");
     auto const [_, inserted] = seen_names.insert(col.name);
     DBCOMPILER_EXPECTS(inserted, "Catalog::register_table: duplicate column name");
+    DBCOMPILER_EXPECTS(col.value_spec != nullptr && col.pos_list_spec != nullptr,
+                       "Catalog::register_table: column encodings must not be null");
+    // The same rule `validate_column_descriptors` applies downstream: an encoding for codes that
+    // do not exist is a declaration that means nothing, and reads as one that was meant to.
+    DBCOMPILER_EXPECTS(col.has_pos_list || col.pos_list_spec->is_plain(),
+                       "Catalog::register_table: position-list encoding declared on a column that "
+                       "is not dictionary-encoded");
   }
 }
 
@@ -60,9 +67,9 @@ void Catalog::register_file_table(std::string table_name,
   column_names.reserve(schema.size());
   column_types.reserve(schema.size());
   for (auto const& col : schema) {
-    DBCOMPILER_EXPECTS(col.compression_format == Compression::NONE,
-                       "Catalog::register_file_table: file-backed columns must use "
-                       "Compression::NONE; the streaming scan emits dense columns only",
+    DBCOMPILER_EXPECTS(col.value_spec->is_plain() && !col.has_pos_list,
+                       "Catalog::register_file_table: file-backed columns must be unencoded; the "
+                       "streaming scan emits dense columns only",
                        NotImplementedError);
     column_names.push_back(col.name);
     column_types.push_back(col.type);

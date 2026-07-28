@@ -90,6 +90,21 @@ TEST_F(CatalogTest, RegisterTwiceThrows)
                dbcompiler::LogicError);
 }
 
+TEST_F(CatalogTest, RegisterCodesEncodingWithoutADictionaryThrows)
+{
+  // Dictionary encoding is `has_pos_list`, and the codes' encoding is a separate field. Setting
+  // only the second is a declaration that reads as an intent nothing will carry out: the column
+  // would load dense with no error at all.
+  dbcompiler::Catalog catalog;
+  EXPECT_THROW(catalog.register_table("t",
+                                      {{"a",
+                                        DataType{DataType::INT32},
+                                        dbcompiler::plain_spec(),
+                                        /*has_pos_list=*/false,
+                                        dbcompiler::for_bitpack_spec()}}),
+               dbcompiler::LogicError);
+}
+
 TEST_F(CatalogTest, RegisterEmptySchemaThrows)
 {
   dbcompiler::Catalog catalog;
@@ -152,8 +167,8 @@ TEST_F(CatalogTest, AppendMismatchedDecimalScaleThrows)
   auto buffer =
     std::make_unique<rmm::device_buffer>(data.data(), data.size() * sizeof(int64_t), stream());
   stream().synchronize();
-  auto col =
-    std::make_unique<Column>(DataType{DataType::DECIMAL64, /*scale=*/3}, 4u, std::move(buffer));
+  auto col = std::make_unique<Column>(
+    DataType{DataType::DECIMAL64, /*scale=*/3}, 4u, dbcompiler::Buffer{std::move(buffer)});
   std::vector<std::unique_ptr<Column>> columns;
   columns.push_back(std::move(col));
   auto partition = std::make_unique<Table>(4u, std::move(columns));

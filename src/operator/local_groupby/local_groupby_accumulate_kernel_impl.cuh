@@ -61,7 +61,6 @@ extern "C" __device__ bool filter_predicate(ColumnLayout const* cols,
  * @brief Accumulates input rows into the local groupby hash table.
  *
  * @param[in]     cols            Input table columns.
- * @param[in]     num_cols        Number of input columns.
  * @param[in]     num_rows        Number of input rows.
  * @param[in]     tile_rows       Rows per processing tile (positive multiple of 128).
  * @param[in,out] slots           Device-wide open-addressed hash table. Each occupied slot has
@@ -73,7 +72,6 @@ extern "C" __device__ bool filter_predicate(ColumnLayout const* cols,
  */
 extern "C" __global__ void local_groupby_accumulate_kernel(__grid_constant__ const ColumnLayout
                                                              cols,
-                                                           SizeType num_cols,
                                                            SizeType num_rows,
                                                            SizeType tile_rows,
                                                            hash_map::Slot* slots,
@@ -110,7 +108,7 @@ extern "C" __global__ void local_groupby_accumulate_kernel(__grid_constant__ con
 
     // Stage this tile's column slices into shared, then wait for the bulk copies to land.
     cuda::barrier<cuda::thread_scope_block>::arrival_token token =
-      stage_tile(bar, tile_buffer, cols, num_cols, tile_start_row, tile_num_rows);
+      stage_tile(bar, tile_buffer, cols, tile_start_row, tile_num_rows);
     bar.wait(std::move(token));
 
     for (SizeType local_row = threadIdx.x; local_row < tile_num_rows; local_row += blockDim.x) {

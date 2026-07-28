@@ -226,28 +226,33 @@ std::unique_ptr<Table> compress_partition(std::unique_ptr<Table> partition,
                                           rmm::cuda_stream_view stream,
                                           rmm::device_async_resource_ref mr)
 {
-  bool any_compressed = false;
-  for (auto const& column_schema : schema) {
-    if (column_schema.compression_format != Compression::NONE) {
-      any_compressed = true;
-      break;
-    }
-  }
-  if (!any_compressed) { return partition; }
+  auto const is_encoded = [](CatalogColumnSchema const& column_schema) {
+    return column_schema.has_pos_list || !column_schema.value_spec->is_plain() ||
+           !column_schema.pos_list_spec->is_plain();
+  };
+  if (std::none_of(schema.begin(), schema.end(), is_encoded)) { return partition; }
 
   auto const num_rows = partition->num_rows();
   auto columns        = partition->release();
   for (std::size_t col_idx = 0; col_idx < columns.size(); ++col_idx) {
-    Compression const compression_format = schema[col_idx].compression_format;
-    if (compression_format == Compression::NONE) { continue; }
+    CatalogColumnSchema const& column_schema = schema[col_idx];
+    if (!is_encoded(column_schema)) { continue; }
+    DBCOMPILER_EXPECTS(column_schema.has_pos_list || column_schema.pos_list_spec->is_plain(),
+                       "load_parquet_to_catalog: position-list encoding declared on a column that "
+                       "is not dictionary-encoded");
 
-    if (compression_format == Compression::DICT) {
+    // Dictionary encoding first, because it is what decides what the value stream holds: the
+    // distinct values, reached through a position list of codes.
+    if (column_schema.has_pos_list) {
+      DBCOMPILER_EXPECTS(column_schema.value_spec->is_plain(),
+                         "load_parquet_to_catalog: encoding a dictionary's values is not supported",
+                         NotImplementedError);
       build_dict(columns[col_idx].get(), stream, mr);
-      continue;
     }
 
-    if (compression_format == Compression::FOR_BITPACK) {
-      // FOR_BITPACK: whole-column frame-of-reference bit-packing of the dense data buffer.
+    // Then the value stream, in place, against whatever the dictionary step left there.
+    if (column_schema.value_spec->kind() == CodecKind::for_bitpack) {
+      // Whole-column frame-of-reference bit-packing of the dense data buffer.
       Column const* column = columns[col_idx].get();
       DBCOMPILER_EXPECTS(
         !column->type().nullable() && !column->has_validity_mask() && column->pos_list() == nullptr,
@@ -256,7 +261,7 @@ std::unique_ptr<Table> compress_partition(std::unique_ptr<Table> partition,
         NotImplementedError);
 
       auto const type_id = column->type().type_id();
-      Buffer encoded;
+      EncodedSequence encoded;
       if (type_id == DataType::INT32 || type_id == DataType::DATE) {
         encoded = encode_for_bitpack<int32_t>(
           static_cast<int32_t const*>(column->data()), num_rows, stream, mr);
@@ -268,13 +273,14 @@ std::unique_ptr<Table> compress_partition(std::unique_ptr<Table> partition,
           "load_parquet_to_catalog: FOR_BITPACK supports only INT32/DATE/INT64/DECIMAL64 columns"};
       }
       columns[col_idx] = std::make_unique<Column>(column->type(), num_rows, std::move(encoded));
-      continue;
-    }
-
-    if (compression_format == Compression::RLE) {
-      // RLE: whole-column run-length encoding of the dense data buffer (values + per-run start-row
-      // offsets); non-nullable INT64 only.
+    } else if (column_schema.value_spec->kind() == CodecKind::rle) {
+      // Whole-column run-length encoding of the dense data buffer, emitted as run values and run
+      // boundaries in separate streams; non-nullable INT64 only.
       Column const* column = columns[col_idx].get();
+      DBCOMPILER_EXPECTS(column_schema.value_spec->serialize() == "rle(plain,plain)",
+                         "load_parquet_to_catalog: encoding an RLE tree's own streams is not "
+                         "supported",
+                         NotImplementedError);
       DBCOMPILER_EXPECTS(
         !column->type().nullable() && !column->has_validity_mask() && column->pos_list() == nullptr,
         "load_parquet_to_catalog: RLE columns must be non-nullable, mask-free, and without a "
@@ -287,30 +293,29 @@ std::unique_ptr<Table> compress_partition(std::unique_ptr<Table> partition,
         column->type(),
         num_rows,
         encode_rle<int64_t>(static_cast<int64_t const*>(column->data()), num_rows, stream, mr));
-      continue;
+    } else if (!column_schema.value_spec->is_plain()) {
+      throw NotImplementedError{"load_parquet_to_catalog: cannot encode a value stream as " +
+                                column_schema.value_spec->serialize()};
     }
 
-    if (compression_format == Compression::DICT_FOR_BITPACK) {
-      // DICT_FOR_BITPACK: dictionary-encode the column, then FOR-bitpack the resulting position
-      // list. The dictionary's data/varlen buffers stay uncompressed.
-      Column* column = columns[col_idx].get();
-      build_dict(column, stream, mr);
+    // Finally the codes, which exist only if the dictionary step ran.
+    if (column_schema.pos_list_spec->kind() == CodecKind::for_bitpack) {
+      Column* column                             = columns[col_idx].get();
       std::shared_ptr<PositionList> const& codes = column->pos_list();
       DBCOMPILER_EXPECTS(codes != nullptr && !codes->is_compressed(),
                          "load_parquet_to_catalog: build_dict must produce an uncompressed "
                          "position list of codes");
       // Indices are technically non-negative SizeType (uint32) values. Reinterpreting them as int32
       // is lossless for the FOR-bitpack codec.
-      Buffer encoded = encode_for_bitpack<int32_t>(
+      EncodedSequence encoded = encode_for_bitpack<int32_t>(
         reinterpret_cast<int32_t const*>(codes->indices()), num_rows, stream, mr);
       ColumnContents contents = column->release();
-      contents.pos_list       = PositionList::from_compressed_buffer(std::move(encoded), num_rows);
+      contents.pos_list       = PositionList::from_encoded(std::move(encoded), num_rows);
       columns[col_idx]        = std::make_unique<Column>(std::move(contents));
-      continue;
+    } else if (!column_schema.pos_list_spec->is_plain()) {
+      throw NotImplementedError{"load_parquet_to_catalog: cannot encode a position list as " +
+                                column_schema.pos_list_spec->serialize()};
     }
-
-    // Any other scheme is not yet implemented.
-    throw NotImplementedError{"load_parquet_to_catalog: compression scheme is not yet implemented"};
   }
   return std::make_unique<Table>(num_rows, std::move(columns));
 }

@@ -12,6 +12,7 @@
 
 #include "helper.hpp"
 
+#include <dbcompiler/codegen/fragment_builder.hpp>
 #include <dbcompiler/error.hpp>
 #include <dbcompiler/io/io_cache.hpp>
 #include <dbcompiler/runtime/thp_host_memory_resource.hpp>
@@ -133,28 +134,16 @@ extern "C" __device__ unsigned int )" +
 }
 
 std::string make_int64_join_hasher_src(std::string const& function_name,
-                                       unsigned int column_idx,
-                                       bool resolve_pos_list)
+                                       std::vector<dbcompiler::ColumnDescriptor> descriptors,
+                                       dbcompiler::SizeType column_idx)
 {
-  std::string const column = std::to_string(column_idx);
-  std::string src          = R"(
-#include <dbcompiler/nvrtc/row_hasher.cuh>
-#include <dbcompiler/nvrtc/table.cuh>
-
-using namespace dbcompiler;
-
-extern "C" __device__ unsigned int )" +
-                             function_name + R"((ColumnLayout const* cols,
-                                                 void const* shared_base,
-                                                 unsigned int local_idx,
-                                                 unsigned int global_idx) {
-)";
-  src += "  auto const* keys = static_cast<unsigned long long const*>(column_data(cols, " + column +
-         "));\n";
-  src += "  return xxhash32(keys[";
-  src += resolve_pos_list ? "column_pos_list(cols, " + column + ")[global_idx]" : "global_idx";
-  src += "], 0u);\n}\n";
-  return src;
+  return dbcompiler::FragmentBuilder{dbcompiler::FragmentKind::row_hash}
+    .set_entry_name(function_name)
+    .set_columns(dbcompiler::FragmentSide::primary, std::move(descriptors))
+    .add_include("<dbcompiler/nvrtc/row_hasher.cuh>")
+    .bind("key", column_idx)
+    .set_body("  return xxhash32(static_cast<unsigned long long>(key), 0u);")
+    .render_source();
 }
 
 std::size_t device_memory_pool_size()

@@ -207,7 +207,7 @@ ColumnContents convert_offsets_to_string_column(OffsetType const* d_offsets,
   auto data = std::make_unique<rmm::device_buffer>(
     static_cast<std::size_t>(num_rows) * fixed_element_size(DataType::STRING), stream, mr);
   if (num_rows == 0) {
-    return {DataType{DataType::STRING}, 0, std::move(data), Buffer{}, nullptr, Buffer{}};
+    return {DataType{DataType::STRING}, 0, Buffer{std::move(data)}, Buffer{}, nullptr, Buffer{}};
   }
 
   auto const grid_size =
@@ -246,7 +246,7 @@ ColumnContents convert_offsets_to_string_column(OffsetType const* d_offsets,
   Buffer varlen_buffer = varlen ? Buffer{std::move(varlen)} : Buffer{};
   return {DataType{DataType::STRING},
           num_rows,
-          std::move(data),
+          Buffer{std::move(data)},
           std::move(varlen_buffer),
           nullptr,
           Buffer{}};

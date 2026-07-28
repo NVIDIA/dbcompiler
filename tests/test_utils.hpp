@@ -13,6 +13,7 @@
 #pragma once
 
 #include <dbcompiler/compression/compression.hpp>
+#include <dbcompiler/compression/encoded_sequence.hpp>
 #include <dbcompiler/compression/for_bitpack.hpp>
 #include <dbcompiler/error.hpp>
 #include <dbcompiler/table/column.hpp>
@@ -59,7 +60,7 @@ inline std::unique_ptr<Column> make_int32_column(std::vector<int32_t> const& hos
   std::unique_ptr<rmm::device_buffer> buffer = copy_host_to_device(host_data, stream);
   stream.synchronize();
   return std::make_unique<Column>(
-    DataType{DataType::INT32}, static_cast<SizeType>(host_data.size()), std::move(buffer));
+    DataType{DataType::INT32}, static_cast<SizeType>(host_data.size()), Buffer{std::move(buffer)});
 }
 
 /// Builds an owning int64 Column from a host vector.
@@ -69,7 +70,7 @@ inline std::unique_ptr<Column> make_int64_column(std::vector<int64_t> const& hos
   std::unique_ptr<rmm::device_buffer> buffer = copy_host_to_device(host_data, stream);
   stream.synchronize();
   return std::make_unique<Column>(
-    DataType{DataType::INT64}, static_cast<SizeType>(host_data.size()), std::move(buffer));
+    DataType{DataType::INT64}, static_cast<SizeType>(host_data.size()), Buffer{std::move(buffer)});
 }
 
 /// Builds an owning FLOAT64 Column from a host vector.
@@ -78,8 +79,9 @@ inline std::unique_ptr<Column> make_float64_column(std::vector<double> const& ho
 {
   std::unique_ptr<rmm::device_buffer> buffer = copy_host_to_device(host_data, stream);
   stream.synchronize();
-  return std::make_unique<Column>(
-    DataType{DataType::FLOAT64}, static_cast<SizeType>(host_data.size()), std::move(buffer));
+  return std::make_unique<Column>(DataType{DataType::FLOAT64},
+                                  static_cast<SizeType>(host_data.size()),
+                                  Buffer{std::move(buffer)});
 }
 
 /// Builds an owning BOOL column (1 byte per row) from a host vector.
@@ -89,7 +91,7 @@ inline std::unique_ptr<Column> make_bool_column(std::vector<uint8_t> const& host
   std::unique_ptr<rmm::device_buffer> buffer = copy_host_to_device(host_data, stream);
   stream.synchronize();
   return std::make_unique<Column>(
-    DataType{DataType::BOOL}, static_cast<SizeType>(host_data.size()), std::move(buffer));
+    DataType{DataType::BOOL}, static_cast<SizeType>(host_data.size()), Buffer{std::move(buffer)});
 }
 
 /// Builds an owning DECIMAL64 column (int64 storage) with the given scale from a host vector.
@@ -101,7 +103,7 @@ inline std::unique_ptr<Column> make_decimal64_column(std::vector<int64_t> const&
   stream.synchronize();
   return std::make_unique<Column>(DataType{DataType::DECIMAL64, scale},
                                   static_cast<SizeType>(host_data.size()),
-                                  std::move(buffer));
+                                  Buffer{std::move(buffer)});
 }
 
 template <typename T>
@@ -149,16 +151,16 @@ inline std::unique_ptr<Column> make_dict_int32_column(std::vector<int32_t> const
   std::shared_ptr<PositionList> pos_list;
   if (bitpack_codes) {
     // Codes are non-negative, so reinterpreting SizeType as int32 is lossless for the codec.
-    Buffer encoded = encode_for_bitpack<int32_t>(
+    EncodedSequence encoded = encode_for_bitpack<int32_t>(
       reinterpret_cast<int32_t const*>(codes_device->data()), num_rows, stream, mr);
-    pos_list = PositionList::from_compressed_buffer(std::move(encoded), num_rows);
+    pos_list = PositionList::from_encoded(std::move(encoded), num_rows);
   } else {
     pos_list = PositionList::from_device_uvector(std::move(*codes_device));
   }
   stream.synchronize();
   return std::make_unique<Column>(DataType{DataType::INT32},
                                   num_rows,
-                                  std::move(dict_buffer),
+                                  Buffer{std::move(dict_buffer)},
                                   /*validity=*/Buffer{},
                                   /*varlen=*/Buffer{},
                                   std::move(pos_list));
@@ -303,10 +305,10 @@ inline std::unique_ptr<Column> make_dict_for_bitpack_int32_column(
   std::vector<int32_t> codes_i32(codes.begin(), codes.end());
   std::unique_ptr<rmm::device_buffer> d_codes = copy_host_to_device(codes_i32, stream);
   stream.synchronize();
-  Buffer encoded = encode_for_bitpack<int32_t>(
+  EncodedSequence encoded = encode_for_bitpack<int32_t>(
     static_cast<int32_t const*>(d_codes->data()), static_cast<SizeType>(codes.size()), stream, mr);
   std::shared_ptr<PositionList> pos_list =
-    PositionList::from_compressed_buffer(std::move(encoded), static_cast<SizeType>(codes.size()));
+    PositionList::from_encoded(std::move(encoded), static_cast<SizeType>(codes.size()));
   return std::make_unique<Column>(DataType{DataType::INT32},
                                   static_cast<SizeType>(codes.size()),
                                   Buffer{std::move(dict_buf)},

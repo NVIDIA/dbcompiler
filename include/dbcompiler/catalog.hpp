@@ -12,7 +12,7 @@
 
 #pragma once
 
-#include <dbcompiler/compression/compression.hpp>
+#include <dbcompiler/compression/codec_spec.hpp>
 #include <dbcompiler/io/nvcomp_parquet.hpp>
 #include <dbcompiler/table/table.hpp>
 #include <dbcompiler/types.hpp>
@@ -27,18 +27,25 @@
 namespace dbcompiler {
 
 /**
- * @brief Schema entry: a column name, its data type, and how its data is compressed/encoded.
+ * @brief Schema entry: a column name, its data type, and how its data is encoded.
  *
- * `compression_format` is the encoding intent recorded at `register_table` time (before any Buffer
- * exists); the parquet loader applies it on the device while ingesting. `NONE` keeps the column
- * dense; `FOR_BITPACK` encodes the whole column with a single reference and bit width; `DICT`
- * dictionary-encodes it (a dictionary plus a position list of codes); `DICT_FOR_BITPACK`
- * additionally FOR-bitpacks the codes.
+ * The encoding is the intent recorded at `register_table` time, before any buffer exists; the
+ * parquet loader applies it on the device while ingesting, and it is what the column's descriptor
+ * says once loaded. Dictionary encoding is spelled as `has_pos_list`: the values become the
+ * distinct set and the rows reach them through a position list of codes, whose own encoding is
+ * `pos_list_spec`. That composition is why there is no dictionary codec and no
+ * dictionary-plus-bitpacking codec -- "dictionary with FOR-bitpacked codes" is two independent
+ * fields rather than a third enumerator.
  */
 struct CatalogColumnSchema {
   std::string name;
   DataType type;
-  Compression compression_format = Compression::NONE;
+  /// Encoding of the value stream; the dictionary's values when `has_pos_list`.
+  std::shared_ptr<CodecSpec const> value_spec = plain_spec();
+  /// Dictionary-encode the column: distinct values plus a position list of codes.
+  bool has_pos_list = false;
+  /// Encoding of the codes; meaningful only when `has_pos_list`.
+  std::shared_ptr<CodecSpec const> pos_list_spec = plain_spec();
 };
 
 /**
@@ -92,8 +99,8 @@ class Catalog {
    *
    * @throw LogicError if `table_name` is already registered, the schema is invalid (see
    *        `register_table`), `file_paths` is empty, or a file fails footer validation.
-   * @throw NotImplementedError if any column declares a non-NONE `compression_format` (the
-   *        streaming scan emits dense columns only) or a file feature is unsupported.
+   * @throw NotImplementedError if any column declares an encoding (the streaming scan emits dense
+   *        columns only) or a file feature is unsupported.
    */
   void register_file_table(std::string table_name,
                            std::vector<CatalogColumnSchema> schema,

@@ -56,7 +56,6 @@ __device__ __forceinline__ void flush_buffered_indices(SizeType const* buffered_
 }
 
 extern "C" __global__ void filter_kernel(__grid_constant__ const ColumnLayout cols,
-                                         SizeType num_cols,
                                          SizeType num_rows,
                                          SizeType tile_rows,
                                          SizeType* out_indices,
@@ -99,7 +98,7 @@ extern "C" __global__ void filter_kernel(__grid_constant__ const ColumnLayout co
 
     // Stage this tile's buffer slices into shared memory, then wait for the bulk copies to land.
     cuda::barrier<cuda::thread_scope_block>::arrival_token token =
-      stage_tile(bar, tile_buffer, cols, num_cols, tile_start_row, tile_num_rows);
+      stage_tile(bar, tile_buffer, cols, tile_start_row, tile_num_rows);
     bar.wait(std::move(token));
 
     // Each warp processes a contiguous chunk of the tile (rather than block-size-strided rows) to

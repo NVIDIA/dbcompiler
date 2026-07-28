@@ -179,7 +179,7 @@ std::unique_ptr<Table> from_cudf(std::unique_ptr<cudf::table> cudf_table,
       contents.type     = output_type;
       contents.validity = std::move(validity);
       if (has_nulls && !contents.validity.empty()) {
-        fill_sentinels(contents.data.mutable_data(),
+        fill_sentinels(contents.data.slot(0).buffer.mutable_data(),
                        contents.validity.data(),
                        num_rows,
                        output_type.type_id(),
@@ -196,7 +196,7 @@ std::unique_ptr<Table> from_cudf(std::unique_ptr<cudf::table> cudf_table,
           data_buffer->data(), validity->data(), num_rows, output_type.type_id(), stream);
       }
       columns.push_back(std::make_unique<Column>(
-        output_type, num_rows, std::move(data_buffer), std::move(validity)));
+        output_type, num_rows, Buffer{std::move(data_buffer)}, std::move(validity)));
     }
   }
   return std::make_unique<Table>(num_rows, std::move(columns));
@@ -234,7 +234,7 @@ std::unique_ptr<cudf::table> to_cudf(std::unique_ptr<Table> table,
     }
 
     if (is_string) {
-      auto data_storage   = materialize_buffer(std::move(contents.data), stream, mr);
+      auto data_storage   = materialize_buffer(std::move(contents.data.slot(0).buffer), stream, mr);
       auto varlen_storage = materialize_buffer(std::move(contents.varlen), stream, mr);
       cudf_columns.push_back(convert_dbcompiler_string_to_cudf_column(num_rows,
                                                                       std::move(data_storage),
@@ -244,7 +244,7 @@ std::unique_ptr<cudf::table> to_cudf(std::unique_ptr<Table> table,
                                                                       stream,
                                                                       mr));
     } else {
-      auto data_storage = materialize_buffer(std::move(contents.data), stream, mr);
+      auto data_storage = materialize_buffer(std::move(contents.data.slot(0).buffer), stream, mr);
       auto data_buffer  = data_storage ? std::move(*data_storage) : rmm::device_buffer{};
       cudf_columns.push_back(
         std::make_unique<cudf::column>(cudf_type,

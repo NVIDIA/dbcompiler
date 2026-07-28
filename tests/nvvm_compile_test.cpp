@@ -37,7 +37,8 @@ namespace {
 std::unique_ptr<dbcompiler::LTOIRModule> compile_via_nvvm(dbcompiler::Expression const& root)
 {
   // All-dense routing: the test predicates reference column 0 as a plain global column.
-  std::vector<dbcompiler::ColumnAccessInfo> access_info(1);
+  std::vector<dbcompiler::AccessPlan> access_info = dbcompiler::make_access_plans_from_index_sets(
+    {dbcompiler::DataType{dbcompiler::DataType::INT32}}, {}, {}, {});
   return std::make_unique<dbcompiler::LTOIRModule>(
     std::vector<dbcompiler::NvrtcSource>{},
     std::vector<dbcompiler::NvvmSource>{

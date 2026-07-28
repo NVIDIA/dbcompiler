@@ -22,10 +22,11 @@ namespace dbcompiler {
 /**
  * @brief Defines or returns the internal string-column equality helper.
  *
- * The helper has signature `bool dbc_string_column_equal(ptr lhs_columns, i32 lhs_col, i32 lhs_row,
- * ptr rhs_columns, i32 rhs_col, i32 rhs_row)`. It compares the project StringView layout: short
- * strings are masked-word compares, and long strings compare ceil(len / 4) zero-padded 32-bit
- * words from the varlen buffers.
+ * The helper has signature `bool dbc_string_column_equal(ptr lhs_columns, i32 lhs_data_slot,
+ * i32 lhs_varlen_slot, i32 lhs_row, ptr rhs_columns, i32 rhs_data_slot, i32 rhs_varlen_slot,
+ * i32 rhs_row)`. It compares the project StringView layout: short strings are masked-word
+ * compares, and long strings compare ceil(len / 4) zero-padded 32-bit words from the varlen
+ * buffers. The slots are runtime arguments so one body serves every string column.
  *
  * @param[in,out] module Module that owns the helper function.
  *

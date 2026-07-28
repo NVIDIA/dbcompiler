@@ -151,16 +151,14 @@ int main(int argc, char** argv)
 
   // 1. Register the projected lineitem schema and load the parquet partition (shared with
   // the hand-coded NVRTC path).
+  using dbcompiler::queries::ColumnEncoding;
   dbcompiler::Catalog catalog;
   dbcompiler::queries::register_and_load_tpch(
     &catalog,
     "lineitem",
     {"l_quantity", "l_extendedprice", "l_discount", "l_shipdate"},
     {dbcompiler::queries::tpch_table_path(cmd_arguments->dataset_path, "lineitem.parquet")},
-    {dbcompiler::Compression::NONE,
-     dbcompiler::Compression::NONE,
-     dbcompiler::Compression::NONE,
-     dbcompiler::Compression::NONE},
+    {ColumnEncoding{}, ColumnEncoding{}, ColumnEncoding{}, ColumnEncoding{}},
     /*soft_row_limit=*/100'000'000,
     /*identifier_type=*/DataType::INT64,
     stream,
@@ -187,8 +185,14 @@ int main(int argc, char** argv)
   // the hand-coded NVRTC path (tpch_q6.cpp). The same set must feed emit_reduce and ReduceOperator
   // so the baked per-column routing agrees.
   std::vector<dbcompiler::SizeType> const preload_columns{col_shipdate};
+  // The projected lineitem schema, in column order; slot assignment follows from it.
+  std::vector<dbcompiler::DataType> const lineitem_types{
+    dbcompiler::DataType{dbcompiler::DataType::DECIMAL64, /*scale=*/2},  // l_quantity
+    dbcompiler::DataType{dbcompiler::DataType::DECIMAL64, /*scale=*/2},  // l_extendedprice
+    dbcompiler::DataType{dbcompiler::DataType::DECIMAL64, /*scale=*/2},  // l_discount
+    dbcompiler::DataType{dbcompiler::DataType::DATE}};                   // l_shipdate
   auto bitcode = dbcompiler::emit_reduce(
-    agg_node.predicate(), agg_node.aggregates(), /*num_input_columns=*/4u, preload_columns);
+    agg_node.predicate(), agg_node.aggregates(), lineitem_types, preload_columns);
   dbcompiler::ReduceCodeContainer code{std::move(bitcode.aggregate_source),
                                        std::move(bitcode.filter_source)};
   dbcompiler::compile_in_parallel({&code});

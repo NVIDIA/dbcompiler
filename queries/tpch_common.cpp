@@ -154,11 +154,10 @@ std::unordered_map<std::string, DataType> schema_for_table(std::string const& ta
 }
 
 // Builds the projected catalog schema for a TPC-H table from the canonical type mapping.
-std::vector<CatalogColumnSchema> build_catalog_schema(
-  std::string const& table_name,
-  std::vector<std::string> const& column_names,
-  std::vector<Compression> const& compression_formats,
-  DataType::TypeId identifier_type)
+std::vector<CatalogColumnSchema> build_catalog_schema(std::string const& table_name,
+                                                      std::vector<std::string> const& column_names,
+                                                      std::vector<ColumnEncoding> const& encodings,
+                                                      DataType::TypeId identifier_type)
 {
   std::unordered_map<std::string, DataType> const table_schema =
     schema_for_table(table_name, identifier_type);
@@ -170,7 +169,9 @@ std::vector<CatalogColumnSchema> build_catalog_schema(
     auto const it        = table_schema.find(col_name);
     DBCOMPILER_EXPECTS(it != table_schema.end(),
                        "register_and_load_tpch: column name is not part of the TPC-H table");
-    catalog_schema.push_back({col_name, it->second, compression_formats[col_idx]});
+    ColumnEncoding const& encoding = encodings[col_idx];
+    catalog_schema.push_back(
+      {col_name, it->second, encoding.value_spec, encoding.has_pos_list, encoding.pos_list_spec});
   }
   return catalog_schema;
 }
@@ -181,7 +182,7 @@ void register_and_load_tpch(Catalog* catalog,
                             std::string const& table_name,
                             std::vector<std::string> const& column_names,
                             std::vector<std::string> const& parquet_paths,
-                            std::vector<Compression> const& compression_formats,
+                            std::vector<ColumnEncoding> const& encodings,
                             std::size_t soft_row_limit,
                             DataType::TypeId identifier_type,
                             rmm::cuda_stream_view stream,
@@ -191,12 +192,11 @@ void register_and_load_tpch(Catalog* catalog,
   DBCOMPILER_EXPECTS(catalog != nullptr, "register_and_load_tpch: catalog must not be null");
   DBCOMPILER_EXPECTS(!column_names.empty(),
                      "register_and_load_tpch: column_names must not be empty");
-  DBCOMPILER_EXPECTS(compression_formats.size() == column_names.size(),
-                     "register_and_load_tpch: compression_formats must have one entry per column");
+  DBCOMPILER_EXPECTS(encodings.size() == column_names.size(),
+                     "register_and_load_tpch: encodings must have one entry per column");
 
   catalog->register_table(
-    table_name,
-    build_catalog_schema(table_name, column_names, compression_formats, identifier_type));
+    table_name, build_catalog_schema(table_name, column_names, encodings, identifier_type));
   load_parquet_to_catalog(*catalog,
                           table_name,
                           parquet_paths,
@@ -218,21 +218,21 @@ void register_tpch_table(Catalog* catalog,
                          rmm::device_async_resource_ref scratch_mr,
                          rmm::device_async_resource_ref storage_mr)
 {
-  std::vector<Compression> const compression_formats(column_names.size(), Compression::NONE);
+  std::vector<ColumnEncoding> const encodings(column_names.size(), ColumnEncoding{});
   if (input_location == InputLocation::file) {
     DBCOMPILER_EXPECTS(catalog != nullptr, "register_tpch_table: catalog must not be null");
     DBCOMPILER_EXPECTS(!column_names.empty(),
                        "register_tpch_table: column_names must not be empty");
     catalog->register_file_table(
       table_name,
-      build_catalog_schema(table_name, column_names, compression_formats, identifier_type),
+      build_catalog_schema(table_name, column_names, encodings, identifier_type),
       parquet_paths);
   } else {
     register_and_load_tpch(catalog,
                            table_name,
                            column_names,
                            parquet_paths,
-                           compression_formats,
+                           encodings,
                            soft_row_limit,
                            identifier_type,
                            stream,

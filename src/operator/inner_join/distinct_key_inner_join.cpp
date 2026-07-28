@@ -100,13 +100,11 @@ OperatorState DistinctKeyInnerJoinProbeOperator::execute(std::unique_ptr<Table> 
   DBCOMPILER_EXPECTS(input != nullptr,
                      "DistinctKeyInnerJoinProbeOperator::execute: input must not be null");
 
-  // The kernel describes the probe columns with a fixed-capacity ColumnLayout. Check the width up
-  // front so an over-wide probe table fails loudly.
+  // The kernel describes the probe columns with a fixed-capacity ColumnLayout. Assign the slots up
+  // front so an over-wide probe table fails loudly even for an empty chunk, which never reaches
+  // the layout build below.
   SizeType const num_probe_cols = input->num_columns();
-  DBCOMPILER_EXPECTS(num_probe_cols <= static_cast<SizeType>(column_layout_max_columns),
-                     "DistinctKeyInnerJoinProbeOperator: probe column count exceeds the "
-                     "ColumnLayout capacity (column_layout_max_columns)",
-                     NotImplementedError);
+  (void)input->slot_map();
 
   // Validate the requested preload columns up front so a bad request fails loudly even on an empty
   // probe chunk. A FOR-bitpacked data buffer is eligible because staging is codec-agnostic: it
@@ -118,8 +116,8 @@ OperatorState DistinctKeyInnerJoinProbeOperator::execute(std::unique_ptr<Table> 
                        "DistinctKeyInnerJoinProbeOperator: tma_preload_columns index out of range");
     Column const* col = input->column(col_idx);
     DBCOMPILER_EXPECTS(col->type().type_id() != DataType::STRING && !col->has_validity_mask() &&
-                         (col->data_compression() == Compression::NONE ||
-                          col->data_compression() == Compression::FOR_BITPACK),
+                         (col->data_spec().kind() == CodecKind::plain ||
+                          col->data_spec().kind() == CodecKind::for_bitpack),
                        "DistinctKeyInnerJoinProbeOperator: a tma_preload_columns entry is not "
                        "eligible for TMA preload; string, nullable, and columns whose data buffer "
                        "is compressed with a codec other than FOR-bitpack are not supported",
@@ -155,7 +153,6 @@ OperatorState DistinctKeyInnerJoinProbeOperator::execute(std::unique_ptr<Table> 
     SizeType const grid_size =
       std::min(divide_round_up(num_rows, tile_rows_), join_internal::max_grid_size);
 
-    SizeType num_cols_arg           = num_probe_cols;
     SizeType num_rows_arg           = num_rows;
     SizeType tile_rows_arg          = tile_rows_;
     hash_map::Slot const* slots_ptr = build_->slots();
@@ -169,7 +166,6 @@ OperatorState DistinctKeyInnerJoinProbeOperator::execute(std::unique_ptr<Table> 
     // The no-preload fast path skips barrier init and stage_tile entirely in the kernel.
     SizeType preload_enabled_arg = preload_columns.empty() ? 0 : 1;
     void* args[]                 = {&probe_cols,
-                                    &num_cols_arg,
                                     &num_rows_arg,
                                     &tile_rows_arg,
                                     &slots_ptr,

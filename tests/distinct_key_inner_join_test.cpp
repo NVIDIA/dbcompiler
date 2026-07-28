@@ -526,16 +526,17 @@ TEST_F(DistinctKeyInnerJoinTest, DictIndirectedProbe)
   probe_cols.push_back(std::move(id_col));
   auto probe = std::make_unique<Table>(3u, std::move(probe_cols));
 
-  auto const gathered = run_distinct_inner(join::int32_left_hasher_dual(),
-                                           join::int32_right_hasher(),
-                                           join::int32_equality_predicate_dual(),
-                                           {1},
-                                           int32_type(),
-                                           std::move(build),
-                                           one_chunk(std::move(probe)),
-                                           {1, 2},
-                                           stream(),
-                                           mr());
+  auto const gathered =
+    run_distinct_inner(join::int32_left_hasher_dual(/*probe_has_pos_list=*/true),
+                       join::int32_right_hasher(),
+                       join::int32_equality_predicate_dual(/*probe_has_pos_list=*/true),
+                       {1},
+                       int32_type(),
+                       std::move(build),
+                       one_chunk(std::move(probe)),
+                       {1, 2},
+                       stream(),
+                       mr());
   // Logical probe rows after the pos list {3,1,0}: (key 40,id 4), (key 20,id 2), (key 10,id 1).
   EXPECT_EQ(zip_sorted(gathered[0], gathered[1]), (std::vector<Int32Pair>{{1, 100}, {2, 200}}));
 }
@@ -558,9 +559,9 @@ TEST_F(DistinctKeyInnerJoinTest, TmaPreloadPositionListColumn)
     probe_cols.push_back(std::move(key_col));
     probe_cols.push_back(std::move(id_col));
     auto probe = std::make_unique<Table>(3u, std::move(probe_cols));
-    return run_distinct_inner(join::int32_left_hasher_dual(),
+    return run_distinct_inner(join::int32_left_hasher_dual(/*probe_has_pos_list=*/true),
                               join::int32_right_hasher(),
-                              join::int32_equality_predicate_dual(),
+                              join::int32_equality_predicate_dual(/*probe_has_pos_list=*/true),
                               /*build_output_cols=*/{1},
                               int32_type(),
                               std::move(build),

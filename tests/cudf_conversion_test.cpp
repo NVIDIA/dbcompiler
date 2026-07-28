@@ -85,8 +85,10 @@ std::unique_ptr<dbcompiler::Column> make_nullable_column(DataType type,
   auto validity_buf =
     std::make_unique<rmm::device_buffer>(validity.data(), validity.size() * sizeof(int8_t), stream);
   stream.synchronize();
-  return std::make_unique<dbcompiler::Column>(
-    type, static_cast<SizeType>(data.size()), std::move(data_buf), std::move(validity_buf));
+  return std::make_unique<dbcompiler::Column>(type,
+                                              static_cast<SizeType>(data.size()),
+                                              dbcompiler::Buffer{std::move(data_buf)},
+                                              dbcompiler::Buffer{std::move(validity_buf)});
 }
 
 template <typename T>
@@ -98,7 +100,7 @@ std::unique_ptr<dbcompiler::Column> make_column(DataType type,
     std::make_unique<rmm::device_buffer>(data.data(), data.size() * sizeof(T), stream);
   stream.synchronize();
   return std::make_unique<dbcompiler::Column>(
-    type, static_cast<SizeType>(data.size()), std::move(data_buf));
+    type, static_cast<SizeType>(data.size()), dbcompiler::Buffer{std::move(data_buf)});
 }
 
 template <typename T>

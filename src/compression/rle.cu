@@ -30,9 +30,12 @@ namespace {
 
 constexpr int gather_block_size = 256;
 
+/// Tail pad on each payload so a run-oriented kernel's vectorized over-read stays in bounds.
+constexpr std::size_t payload_tail_pad = 16;
+
 // One thread per output row: binary-search the run containing row `row_indices[output_idx]` and
-// write that run's index (a position into the run_values section) to `out`.
-__global__ void rle_gather_run_index_kernel(SizeType const* run_offsets,
+// write that run's index (a position into the run-values stream) to `out`.
+__global__ void rle_gather_run_index_kernel(SizeType const* run_ends,
                                             unsigned int num_runs,
                                             SizeType const* row_indices,
                                             SizeType count,
@@ -42,13 +45,13 @@ __global__ void rle_gather_run_index_kernel(SizeType const* run_offsets,
   if (output_idx >= count) { return; }
   long long const row = row_indices[output_idx];
 
-  // Largest run `lo` with run_offsets[lo] <= row; run_offsets[num_runs] == num_rows is the upper
+  // Largest run `lo` with run_ends[lo] <= row; run_ends[num_runs] == num_rows is the upper
   // sentinel so the search always lands on a real run.
   unsigned int lo = 0;
   unsigned int hi = num_runs;
   while (hi - lo > 1) {
     unsigned int const mid = lo + (hi - lo) / 2;
-    if (static_cast<long long>(run_offsets[mid]) <= row) {
+    if (static_cast<long long>(run_ends[mid]) <= row) {
       lo = mid;
     } else {
       hi = mid;
@@ -61,10 +64,10 @@ __global__ void rle_gather_run_index_kernel(SizeType const* run_offsets,
 }  // namespace
 
 template <typename T>
-Buffer encode_rle(T const* d_values,
-                  SizeType num_rows,
-                  rmm::cuda_stream_view stream,
-                  rmm::device_async_resource_ref mr)
+EncodedSequence encode_rle(T const* d_values,
+                           SizeType num_rows,
+                           rmm::cuda_stream_view stream,
+                           rmm::device_async_resource_ref mr)
 {
   DBCOMPILER_EXPECTS(num_rows > 0, "encode_rle: num_rows must be positive");
 
@@ -95,21 +98,16 @@ Buffer encode_rle(T const* d_values,
 
   SizeType const num_runs = num_runs_scalar.value(stream);  // syncs the stream
 
-  // 2. Size the two payload sections: run_values (int64[num_runs]) at offset 0, then run_offsets
-  // (SizeType[num_runs + 1], the per-run start rows plus a trailing num_rows sentinel).
-  std::size_t const run_values_bytes  = static_cast<std::size_t>(num_runs) * sizeof(int64_t);
-  std::size_t const run_offsets_bytes = (static_cast<std::size_t>(num_runs) + 1) * sizeof(SizeType);
+  // 2. Size the two payload streams: run_values (int64[num_runs]) and run_ends (SizeType[num_runs +
+  // 1], the run boundaries plus a trailing num_rows sentinel).
+  std::size_t const run_values_bytes = static_cast<std::size_t>(num_runs) * sizeof(int64_t);
+  std::size_t const run_ends_bytes   = (static_cast<std::size_t>(num_runs) + 1) * sizeof(SizeType);
 
-  std::size_t const run_values_offset  = 0;
-  std::size_t const run_offsets_offset = rle_run_offsets_offset(num_runs);
-  // Pad the tail so any vectorized over-read by a run-oriented kernel stays in bounds.
-  std::size_t const total_blob_bytes = run_offsets_offset + run_offsets_bytes + 16;
-
-  // Inflation guard: if the blob is not smaller than the dense layout the column is too run-poor
-  // for RLE to help. A dense fallback is not implemented yet, so fail loudly.
+  // Inflation guard: if the encoded streams are not smaller than the dense layout the column is too
+  // run-poor for RLE to help. A dense fallback is not implemented yet, so fail loudly.
   std::size_t const dense_bytes = static_cast<std::size_t>(num_rows) * sizeof(T);
   DBCOMPILER_EXPECTS(
-    total_blob_bytes < dense_bytes,
+    run_values_bytes + run_ends_bytes + 2 * payload_tail_pad < dense_bytes,
     "encode_rle: column is too run-poor for RLE to help (dense fallback is not yet "
     "implemented)",
     NotImplementedError);
@@ -117,61 +115,72 @@ Buffer encode_rle(T const* d_values,
   // 3. Exclusive prefix sum of the run lengths gives each run's absolute start row; the entry at
   // num_runs is the trailing sentinel equal to num_rows (the total length), which bounds the last
   // run during lookup.
-  rmm::device_uvector<SizeType> run_offsets(static_cast<std::size_t>(num_runs) + 1, stream, mr);
+  rmm::device_uvector<SizeType> run_ends_scratch(
+    static_cast<std::size_t>(num_runs) + 1, stream, mr);
   run_cub([&](void* d_temp, std::size_t& temp_bytes) {
-    return cub::DeviceScan::ExclusiveSum(
-      d_temp, temp_bytes, run_lengths_scratch.data(), run_offsets.data(), num_runs, stream.value());
+    return cub::DeviceScan::ExclusiveSum(d_temp,
+                                         temp_bytes,
+                                         run_lengths_scratch.data(),
+                                         run_ends_scratch.data(),
+                                         num_runs,
+                                         stream.value());
   });
   // ExclusiveSum writes entries [0, num_runs); set the sentinel at num_runs to num_rows.
-  DBCOMPILER_CUDA_TRY(cudaMemcpyAsync(run_offsets.data() + num_runs,
+  DBCOMPILER_CUDA_TRY(cudaMemcpyAsync(run_ends_scratch.data() + num_runs,
                                       &num_rows,
                                       sizeof(SizeType),
                                       cudaMemcpyHostToDevice,
                                       stream.value()));
 
-  // 4. Assemble the payload-only blob: copy the two device sections into place (run_values at
-  // offset 0, run_offsets right after). num_runs is returned in the CompressionMetadata, not stored
-  // in the blob.
-  auto blob = std::make_unique<rmm::device_buffer>(total_blob_bytes, stream, mr);
-
-  auto* const blob_bytes = static_cast<unsigned char*>(blob->data());
-  cudaMemcpyAsync(blob_bytes + run_values_offset,
-                  run_values_scratch.data(),
-                  run_values_bytes,
-                  cudaMemcpyDeviceToDevice,
-                  stream.value());
-  cudaMemcpyAsync(blob_bytes + run_offsets_offset,
-                  run_offsets.data(),
-                  run_offsets_bytes,
-                  cudaMemcpyDeviceToDevice,
-                  stream.value());
+  // 4. Copy each stream into a right-sized buffer of its own. The scratch vectors are sized for the
+  // worst case (run_values) or lack the tail pad (run_ends), so neither can simply be released.
+  auto run_values =
+    std::make_unique<rmm::device_buffer>(run_values_bytes + payload_tail_pad, stream, mr);
+  auto run_ends =
+    std::make_unique<rmm::device_buffer>(run_ends_bytes + payload_tail_pad, stream, mr);
+  DBCOMPILER_CUDA_TRY(cudaMemcpyAsync(run_values->data(),
+                                      run_values_scratch.data(),
+                                      run_values_bytes,
+                                      cudaMemcpyDeviceToDevice,
+                                      stream.value()));
+  DBCOMPILER_CUDA_TRY(cudaMemcpyAsync(run_ends->data(),
+                                      run_ends_scratch.data(),
+                                      run_ends_bytes,
+                                      cudaMemcpyDeviceToDevice,
+                                      stream.value()));
   stream.synchronize();
-  return Buffer{std::move(blob),
-                Compression::RLE,
-                CompressionMetadata{.rle = {.num_runs = static_cast<unsigned int>(num_runs)}}};
+
+  // 5. Assemble the tree: the interior node carries the run count and no payload of its own, then
+  // the two streams in the spec's pre-order.
+  std::vector<EncodedSlot> slots;
+  slots.reserve(3);
+  slots.push_back(EncodedSlot{
+    Buffer{}, CompressionMetadata{.rle = {.num_runs = static_cast<unsigned int>(num_runs)}}});
+  slots.push_back(EncodedSlot{Buffer{std::move(run_values)}, CompressionMetadata{}});
+  slots.push_back(EncodedSlot{Buffer{std::move(run_ends)}, CompressionMetadata{}});
+  return EncodedSequence{rle_spec(plain_spec(), plain_spec()), std::move(slots)};
 }
 
-template Buffer encode_rle<int64_t>(int64_t const*,
-                                    SizeType,
-                                    rmm::cuda_stream_view,
-                                    rmm::device_async_resource_ref);
+template EncodedSequence encode_rle<int64_t>(int64_t const*,
+                                             SizeType,
+                                             rmm::cuda_stream_view,
+                                             rmm::device_async_resource_ref);
 
-rmm::device_uvector<SizeType> gather_rle_run_indices(void const* blob,
+rmm::device_uvector<SizeType> gather_rle_run_indices(SizeType const* run_ends,
                                                      unsigned int num_runs,
                                                      SizeType const* row_indices,
                                                      SizeType count,
                                                      rmm::cuda_stream_view stream,
                                                      rmm::device_async_resource_ref mr)
 {
-  DBCOMPILER_EXPECTS(blob != nullptr, "gather_rle_run_indices: blob must not be null");
+  DBCOMPILER_EXPECTS(run_ends != nullptr, "gather_rle_run_indices: run_ends must not be null");
 
   rmm::device_uvector<SizeType> out(static_cast<std::size_t>(count), stream, mr);
   if (count == 0) { return out; }
 
-  RleSectionPointers const sections = rle_section_pointers(blob, num_runs);
   SizeType const grid = divide_round_up(count, static_cast<SizeType>(gather_block_size));
   rle_gather_run_index_kernel<<<grid, gather_block_size, 0, stream.value()>>>(
-    sections.run_offsets, num_runs, row_indices, count, out.data());
+    run_ends, num_runs, row_indices, count, out.data());
   DBCOMPILER_CUDA_TRY(cudaGetLastError());
 
   return out;

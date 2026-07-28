@@ -107,7 +107,7 @@ extern "C" __device__ void aggregate_update(ColumnLayout const* cols,
                                             unsigned int global_idx,
                                             void* aggregate) {
   // No columns are staged here, so the value column is read from global memory at global_idx.
-  auto const* col = static_cast<int const*>(column_data(cols->buffer_ptr, 0));
+  auto const* col = static_cast<int const*>(slot_ptr(cols, 0u));
   // CUDA's atomicAdd has no signed-long-long overload, but unsigned long long add has
   // identical two's-complement bit semantics, so reinterpret the pointer/value.
   atomicAdd(static_cast<unsigned long long*>(aggregate),
@@ -155,7 +155,7 @@ extern "C" __device__ void aggregate_update(ColumnLayout const* cols,
                                             unsigned int local_idx,
                                             unsigned int global_idx,
                                             void* aggregate) {
-  auto const* col = static_cast<int const*>(column_data(cols->buffer_ptr, 0));
+  auto const* col = static_cast<int const*>(slot_ptr(cols, 0u));
   atomicAdd(static_cast<unsigned long long*>(aggregate),
             static_cast<unsigned long long>(static_cast<long long>(col[global_idx])));
 }
@@ -205,7 +205,7 @@ extern "C" __device__ void aggregate_update(ColumnLayout const* cols,
                                             unsigned int global_idx,
                                             void* aggregate) {
   auto* s = static_cast<AggState*>(aggregate);
-  auto const* col = static_cast<int const*>(column_data(cols->buffer_ptr, 0));
+  auto const* col = static_cast<int const*>(slot_ptr(cols, 0u));
   int const v = col[global_idx];
   atomicAdd(reinterpret_cast<unsigned long long*>(&s->sum),
             static_cast<unsigned long long>(static_cast<long long>(v)));
@@ -284,7 +284,7 @@ extern "C" __device__ bool filter_predicate(ColumnLayout const* cols,
                                             void const* shared_base,
                                             unsigned int local_idx,
                                             unsigned int global_idx) {
-  auto const* col = static_cast<int const*>(column_data(cols->buffer_ptr, 0));
+  auto const* col = static_cast<int const*>(slot_ptr(cols, 0u));
   return (col[global_idx] % 2) == 0;
 }
 )";
@@ -318,7 +318,7 @@ TEST_F(ReduceTest, SumInt32NvvmUnfiltered)
   std::vector<dbcompiler::AggregationNode::Aggregate> const aggregates{
     {col_for_agg, dbcompiler::AggregationNode::AggregateFunction::SUM}};
 
-  auto bitcode = dbcompiler::emit_reduce(nullptr, aggregates, /*num_input_columns=*/1u);
+  auto bitcode = dbcompiler::emit_reduce(nullptr, aggregates, {col_for_agg->type()});
 
   dbcompiler::ReduceCodeContainer code{std::move(bitcode.aggregate_source)};
   code.compile();
@@ -350,7 +350,7 @@ TEST_F(ReduceTest, SumInt32ForBitpackGlobalNvvm)
 
   auto bitcode = dbcompiler::emit_reduce(nullptr,
                                          aggregates,
-                                         /*num_input_columns=*/1u,
+                                         {col_for_agg->type()},
                                          /*preload_columns=*/{},
                                          /*bitpacked_columns=*/{0u});
   dbcompiler::ReduceCodeContainer code{std::move(bitcode.aggregate_source)};
@@ -392,7 +392,7 @@ TEST_F(ReduceTest, SumInt32ForBitpackPreloadNvvm)
 
   auto bitcode = dbcompiler::emit_reduce(nullptr,
                                          aggregates,
-                                         /*num_input_columns=*/1u,
+                                         {col_for_agg->type()},
                                          /*preload_columns=*/{0u},
                                          /*bitpacked_columns=*/{0u});
   dbcompiler::ReduceCodeContainer code{std::move(bitcode.aggregate_source)};
@@ -438,7 +438,7 @@ TEST_F(ReduceTest, SumDecimal64ForBitpackGlobalNvvm)
 
   auto bitcode = dbcompiler::emit_reduce(nullptr,
                                          aggregates,
-                                         /*num_input_columns=*/1u,
+                                         {col_for_agg->type()},
                                          /*preload_columns=*/{},
                                          /*bitpacked_columns=*/{0u});
   dbcompiler::ReduceCodeContainer code{std::move(bitcode.aggregate_source)};
@@ -478,7 +478,7 @@ TEST_F(ReduceTest, SumDecimal64ForBitpackPreloadNvvm)
 
   auto bitcode = dbcompiler::emit_reduce(nullptr,
                                          aggregates,
-                                         /*num_input_columns=*/1u,
+                                         {col_for_agg->type()},
                                          /*preload_columns=*/{0u},
                                          /*bitpacked_columns=*/{0u});
   dbcompiler::ReduceCodeContainer code{std::move(bitcode.aggregate_source)};
@@ -545,7 +545,7 @@ TEST_F(ReduceTest, SumInt32DictForBitpackGlobalNvvm)
 
   auto bitcode = dbcompiler::emit_reduce(nullptr,
                                          aggregates,
-                                         /*num_input_columns=*/1u,
+                                         {col_for_agg->type()},
                                          /*preload_columns=*/{},
                                          /*bitpacked_columns=*/{0u},
                                          /*pos_list_columns=*/{0u});
@@ -582,7 +582,7 @@ TEST_F(ReduceTest, SumInt32DictForBitpackPreloadNvvm)
 
   auto bitcode = dbcompiler::emit_reduce(nullptr,
                                          aggregates,
-                                         /*num_input_columns=*/1u,
+                                         {col_for_agg->type()},
                                          /*preload_columns=*/{0u},
                                          /*bitpacked_columns=*/{0u},
                                          /*pos_list_columns=*/{0u});
@@ -621,7 +621,7 @@ TEST_F(ReduceTest, SumInt32DictDensePreloadNvvm)
 
   auto bitcode = dbcompiler::emit_reduce(nullptr,
                                          aggregates,
-                                         /*num_input_columns=*/1u,
+                                         {col_for_agg->type()},
                                          /*preload_columns=*/{0u},
                                          /*bitpacked_columns=*/{},
                                          /*pos_list_columns=*/{0u});
@@ -675,7 +675,7 @@ TEST_F(ReduceTest, SumInt32WithPredicateNvvm)
   // Emit aggregate + filter bitcodes, then plumb them into the filtered NVVM ctor. The
   // emitter reports the SUM-output rule via output_column_types so the test no longer
   // mirrors it manually (SUM(INT32) -> INT64 here).
-  auto bitcode = dbcompiler::emit_reduce(&predicate, aggregates, /*num_input_columns=*/1u);
+  auto bitcode = dbcompiler::emit_reduce(&predicate, aggregates, {col_for_agg->type()});
   ASSERT_EQ(bitcode.output_column_types.size(), 1u);
   EXPECT_EQ(bitcode.output_column_types[0], dbcompiler::DataType{dbcompiler::DataType::INT64});
 
@@ -721,7 +721,7 @@ TEST_F(ReduceTest, SumDecimal64WithPredicateNvvm)
   std::vector<dbcompiler::AggregationNode::Aggregate> const aggregates{
     {col_for_agg, dbcompiler::AggregationNode::AggregateFunction::SUM}};
 
-  auto bitcode = dbcompiler::emit_reduce(&predicate, aggregates, /*num_input_columns=*/1u);
+  auto bitcode = dbcompiler::emit_reduce(&predicate, aggregates, {col_for_agg->type()});
   ASSERT_EQ(bitcode.output_column_types.size(), 1u);
   EXPECT_EQ(bitcode.output_column_types[0], dec_type);
 
@@ -738,8 +738,10 @@ TEST_F(ReduceTest, SumDecimal64WithPredicateNvvm)
   auto input_buffer = std::make_unique<rmm::device_buffer>(input_raw.data(), bytes, stream());
   stream().synchronize();
   std::vector<std::unique_ptr<dbcompiler::Column>> input_columns;
-  input_columns.push_back(std::make_unique<dbcompiler::Column>(
-    dec_type, static_cast<dbcompiler::SizeType>(input_raw.size()), std::move(input_buffer)));
+  input_columns.push_back(
+    std::make_unique<dbcompiler::Column>(dec_type,
+                                         static_cast<dbcompiler::SizeType>(input_raw.size()),
+                                         dbcompiler::Buffer{std::move(input_buffer)}));
   auto input_table = std::make_unique<dbcompiler::Table>(
     static_cast<dbcompiler::SizeType>(input_raw.size()), std::move(input_columns));
 

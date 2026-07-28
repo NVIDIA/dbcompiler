@@ -69,10 +69,10 @@ __global__ void pack_kernel(
 }  // namespace
 
 template <typename T>
-Buffer encode_for_bitpack(T const* d_values,
-                          SizeType num_rows,
-                          rmm::cuda_stream_view stream,
-                          rmm::device_async_resource_ref mr)
+EncodedSequence encode_for_bitpack(T const* d_values,
+                                   SizeType num_rows,
+                                   rmm::cuda_stream_view stream,
+                                   rmm::device_async_resource_ref mr)
 {
   DBCOMPILER_EXPECTS(num_rows > 0, "encode_for_bitpack: num_rows must be positive");
 
@@ -112,19 +112,20 @@ Buffer encode_for_bitpack(T const* d_values,
   }
   stream.synchronize();
   // The int32 codec stores its min sign-extended into the int64 metadata field.
-  return Buffer{std::move(blob),
-                Compression::FOR_BITPACK,
-                CompressionMetadata{
-                  .packed = {.min_val = static_cast<long long>(min_val), .bit_width = bit_width}}};
+  return make_leaf_sequence(
+    for_bitpack_spec(),
+    Buffer{std::move(blob)},
+    CompressionMetadata{
+      .packed = {.min_val = static_cast<long long>(min_val), .bit_width = bit_width}});
 }
 
-template Buffer encode_for_bitpack<int32_t>(int32_t const*,
-                                            SizeType,
-                                            rmm::cuda_stream_view,
-                                            rmm::device_async_resource_ref);
-template Buffer encode_for_bitpack<int64_t>(int64_t const*,
-                                            SizeType,
-                                            rmm::cuda_stream_view,
-                                            rmm::device_async_resource_ref);
+template EncodedSequence encode_for_bitpack<int32_t>(int32_t const*,
+                                                     SizeType,
+                                                     rmm::cuda_stream_view,
+                                                     rmm::device_async_resource_ref);
+template EncodedSequence encode_for_bitpack<int64_t>(int64_t const*,
+                                                     SizeType,
+                                                     rmm::cuda_stream_view,
+                                                     rmm::device_async_resource_ref);
 
 }  // namespace dbcompiler

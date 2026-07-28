@@ -77,15 +77,14 @@ void expect_supported_groupby_sum_partial(PartialAccumulator const& partial)
                      NotImplementedError);
 }
 
-// Returns a copy of `access_info` with the preload routing cleared, for fragments that read rows
+// Returns a copy of `access_plans` with the preload routing cleared, for fragments that read rows
 // from global memory only (stored representatives and extract inputs are never staged).
-std::vector<ColumnAccessInfo> strip_preload(std::vector<ColumnAccessInfo> access_info)
+std::vector<AccessPlan> strip_preload(std::vector<AccessPlan> access_plans)
 {
-  for (ColumnAccessInfo& info : access_info) {
-    info.data_preloaded     = false;
-    info.pos_list_preloaded = false;
+  for (AccessPlan& plan : access_plans) {
+    plan.row_slot.preloaded = false;
   }
-  return access_info;
+  return access_plans;
 }
 
 // Emits `void aggregate_init(ptr state)` that zeroes every i64 partial slot.
@@ -115,7 +114,7 @@ void emit_groupby_aggregate_init(llvm::Module& module, AggregateLayout const& la
 // i32 local_idx, i32 global_idx)` that folds one raw input row into the partial aggregate state.
 void emit_groupby_aggregate_update_local(llvm::Module& module,
                                          AggregateLayout const& layout,
-                                         std::vector<ColumnAccessInfo> const& access_info)
+                                         std::vector<AccessPlan> const& access_info)
 {
   auto& context = module.getContext();
   auto* void_ty = llvm::Type::getVoidTy(context);
@@ -177,7 +176,7 @@ void emit_groupby_aggregate_update_local(llvm::Module& module,
 void emit_groupby_aggregate_update_global(llvm::Module& module,
                                           AggregateLayout const& layout,
                                           SizeType num_key_columns,
-                                          std::vector<ColumnAccessInfo> const& access_info)
+                                          std::vector<AccessPlan> const& access_info)
 {
   auto& context = module.getContext();
   auto* void_ty = llvm::Type::getVoidTy(context);
@@ -291,7 +290,7 @@ std::vector<KeyColumn> key_columns_from_expressions(
 // its own ColumnLayout at rhs_global_idx.
 void emit_groupby_row_equal(llvm::Module& module,
                             std::vector<KeyColumn> const& keys,
-                            std::vector<ColumnAccessInfo> const& access_info)
+                            std::vector<AccessPlan> const& access_info)
 {
   auto& context = module.getContext();
   auto* i1_ty   = llvm::Type::getInt1Ty(context);
@@ -336,11 +335,20 @@ void emit_groupby_row_equal(llvm::Module& module,
     llvm::Value* key_equal = nullptr;
     if (key.type.type_id() == DataType::STRING) {
       if (equal_helper == nullptr) { equal_helper = emit_string_column_equal(module); }
-      auto* column_idx = llvm::ConstantInt::get(i32_ty, key.column_idx);
-      key_equal        = builder.CreateCall(
-        equal_helper,
-        {lhs_cols, column_idx, lhs_global_idx, rhs_cols, column_idx, rhs_global_idx},
-        "str_key_equal");
+      // Both sides read the same column of the same schema, so they share its slots.
+      AccessPlan const& plan = access_info[key.column_idx];
+      auto* data_slot        = llvm::ConstantInt::get(i32_ty, plan.data_slot);
+      auto* varlen_slot      = llvm::ConstantInt::get(i32_ty, plan.varlen_slot);
+      key_equal              = builder.CreateCall(equal_helper,
+                                                  {lhs_cols,
+                                                   data_slot,
+                                                   varlen_slot,
+                                                   lhs_global_idx,
+                                                   rhs_cols,
+                                                   data_slot,
+                                                   varlen_slot,
+                                                   rhs_global_idx},
+                                                  "str_key_equal");
     } else {
       ColumnRefExpression const key_column{key.column_idx, key.type};
       auto* lhs_value = lhs_access.emit_column_data(builder, key_column);
@@ -356,7 +364,7 @@ void emit_groupby_row_equal(llvm::Module& module,
 // incoming row.
 void emit_groupby_row_hash(llvm::Module& module,
                            std::vector<KeyColumn> const& keys,
-                           std::vector<ColumnAccessInfo> const& access_info)
+                           std::vector<AccessPlan> const& access_info)
 {
   auto& context = module.getContext();
   auto* i32_ty  = llvm::Type::getInt32Ty(context);
@@ -385,8 +393,11 @@ void emit_groupby_row_hash(llvm::Module& module,
   for (KeyColumn const& key : keys) {
     if (key.type.type_id() == DataType::STRING) {
       if (hash_helper == nullptr) { hash_helper = emit_string_key_hash_helper(module); }
-      auto* col = llvm::ConstantInt::get(i32_ty, key.column_idx);
-      hash      = builder.CreateCall(hash_helper, {cols, col, global_idx, hash}, "str_key_hash");
+      AccessPlan const& plan = access_info[key.column_idx];
+      auto* data_slot        = llvm::ConstantInt::get(i32_ty, plan.data_slot);
+      auto* varlen_slot      = llvm::ConstantInt::get(i32_ty, plan.varlen_slot);
+      hash                   = builder.CreateCall(
+        hash_helper, {cols, data_slot, varlen_slot, global_idx, hash}, "str_key_hash");
     } else {
       ColumnRefExpression const key_column{key.column_idx, key.type};
       auto* value = access.emit_column_data(builder, key_column);
@@ -429,7 +440,7 @@ void emit_extract_key_columns(llvm::IRBuilder<>& builder,
                               llvm::Value* output_row,
                               llvm::Value* chunk_idx,
                               bool global_phase,
-                              std::vector<ColumnAccessInfo> const& access_info,
+                              std::vector<AccessPlan> const& access_info,
                               llvm::Type* i64_ty,
                               llvm::Type* ptr_ty)
 {
@@ -490,7 +501,7 @@ llvm::Function* create_aggregate_extract(llvm::Module& module, llvm::IRBuilder<>
 void emit_groupby_local_extract(llvm::Module& module,
                                 std::vector<KeyColumn> const& keys,
                                 AggregateLayout const& layout,
-                                std::vector<ColumnAccessInfo> const& access_info)
+                                std::vector<AccessPlan> const& access_info)
 {
   auto& context = module.getContext();
   auto* i64_ty  = llvm::Type::getInt64Ty(context);
@@ -535,7 +546,7 @@ void emit_groupby_local_extract(llvm::Module& module,
 void emit_groupby_global_extract(llvm::Module& module,
                                  std::vector<KeyColumn> const& keys,
                                  AggregateLayout const& layout,
-                                 std::vector<ColumnAccessInfo> const& access_info)
+                                 std::vector<AccessPlan> const& access_info)
 {
   auto& context = module.getContext();
   auto* i64_ty  = llvm::Type::getInt64Ty(context);
@@ -646,15 +657,15 @@ NvvmSource emit_symbol_module(char const* symbol_name, EmitFn&& emit_fn)
 LocalGroupbyBitcode emit_local_groupby(Expression const* predicate,
                                        std::vector<std::shared_ptr<Expression const>> const& keys,
                                        std::vector<AggregationNode::Aggregate> const& aggregates,
-                                       SizeType num_input_columns,
+                                       std::vector<DataType> const& input_column_types,
                                        std::vector<SizeType> const& mapping_preload_columns,
                                        std::vector<SizeType> const& aggregate_preload_columns,
                                        std::vector<SizeType> const& bitpacked_columns)
 {
-  std::vector<ColumnAccessInfo> const mapping_access_info = make_column_access_info(
-    num_input_columns, mapping_preload_columns, bitpacked_columns, /*pos_list_columns=*/{});
-  std::vector<ColumnAccessInfo> const aggregate_access_info = make_column_access_info(
-    num_input_columns, aggregate_preload_columns, bitpacked_columns, /*pos_list_columns=*/{});
+  std::vector<AccessPlan> const mapping_access_info = make_access_plans_from_index_sets(
+    input_column_types, mapping_preload_columns, bitpacked_columns, /*pos_list_columns=*/{});
+  std::vector<AccessPlan> const aggregate_access_info = make_access_plans_from_index_sets(
+    input_column_types, aggregate_preload_columns, bitpacked_columns, /*pos_list_columns=*/{});
   std::vector<KeyColumn> const key_columns = key_columns_from_expressions(keys);
   AggregateLayout const layout             = build_aggregate_layout(aggregates);
 
@@ -686,14 +697,14 @@ LocalGroupbyBitcode emit_local_groupby(Expression const* predicate,
 
 GlobalGroupbyBitcode emit_global_groupby(std::vector<std::shared_ptr<Expression const>> const& keys,
                                          std::vector<AggregationNode::Aggregate> const& aggregates,
-                                         SizeType num_input_columns,
+                                         std::vector<DataType> const& input_column_types,
                                          std::vector<SizeType> const& preload_columns,
                                          std::vector<SizeType> const& bitpacked_columns)
 {
-  std::vector<ColumnAccessInfo> const access_info = make_column_access_info(
-    num_input_columns, preload_columns, bitpacked_columns, /*pos_list_columns=*/{});
-  // Global input is the local output (keys ++ partials), so keys live at positions 0..num_keys-1,
-  // not the original scan columns.
+  std::vector<AccessPlan> const access_info = make_access_plans_from_index_sets(
+    input_column_types, preload_columns, bitpacked_columns, /*pos_list_columns=*/{});
+  // The operator consumes the local output, so the key mapping is the local-output positions
+  // 0..num_keys-1, not the original scan columns.
   std::vector<KeyColumn> const key_columns =
     remap_keys_to_local_output(key_columns_from_expressions(keys));
   AggregateLayout const layout = build_aggregate_layout(aggregates);

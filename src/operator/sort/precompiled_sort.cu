@@ -167,7 +167,7 @@ DeviceKeyDescriptors make_device_key_descriptors(Table const& input,
     DBCOMPILER_EXPECTS(key.column_idx < input.num_columns(),
                        "PrecompiledSortOperator: sort key column index out of range");
     Column const* column = input.column(key.column_idx);
-    DBCOMPILER_EXPECTS(column->data_compression() == Compression::NONE,
+    DBCOMPILER_EXPECTS(!column->is_data_compressed(),
                        "PrecompiledSortOperator: compressed key columns are not supported",
                        NotImplementedError);
     std::shared_ptr<PositionList> const& pos_list = column->pos_list();

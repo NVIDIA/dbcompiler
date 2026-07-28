@@ -27,7 +27,6 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
-#include <optional>
 #include <utility>
 #include <vector>
 
@@ -109,16 +108,19 @@ OperatorState RleSemiJoinBuildLeftProbeOperator::execute(std::unique_ptr<Table> 
 
   SizeType const num_rows = input->num_rows();
   if (num_rows > 0) {
-    // Column 0 is the RLE key blob. num_runs comes from the host-cached CompressionMetadata; it is
+    // Column 0 is the RLE key blob. num_runs comes from the value stream's node metadata; it is
     // read here to size the grid (one warp per `rle_runs_per_warp` runs with no grid-stride loop,
     // so the grid must cover them all) and also reaches the kernel through the ColumnLayout below.
     Column const* const probe_column = input->column(0);
-    std::optional<CompressionMetadata> const& probe_metadata =
-      probe_column->data_compression_metadata();
-    DBCOMPILER_EXPECTS(
-      probe_metadata.has_value(),
-      "RleSemiJoinBuildLeftProbeOperator: RLE probe column is missing its CompressionMetadata");
-    unsigned int const num_runs = probe_metadata->rle.num_runs;
+    // The kernel reads the two streams as dense arrays at fixed slot offsets, so it needs this
+    // exact shape: anything else it would read straight through as though it were not encoded. The
+    // check also stands in for "column 0 is RLE at all" -- a plain column's zeroed metadata would
+    // otherwise read as a run count of zero and quietly mark nothing.
+    DBCOMPILER_EXPECTS(probe_column->data_spec().serialize() == "rle(plain,plain)",
+                       "RleSemiJoinBuildLeftProbeOperator: the probe key must be a run-length "
+                       "encoded column whose own streams are unencoded",
+                       NotImplementedError);
+    unsigned int const num_runs = probe_column->data_metadata().rle.num_runs;
 
     if (num_runs > 0) {
       ColumnLayoutResult layout = input->column_layout({}, 0, stream);

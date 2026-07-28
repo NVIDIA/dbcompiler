@@ -34,7 +34,6 @@ namespace {
 
 using dbcompiler::Buffer;
 using dbcompiler::Column;
-using dbcompiler::Compression;
 using dbcompiler::concatenate;
 using dbcompiler::DataType;
 using dbcompiler::LogicError;

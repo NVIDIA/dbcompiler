@@ -12,8 +12,8 @@
 
 #pragma once
 
-#include "dict_preagg_types.hpp"
 #include "../tma_preload.cuh"
+#include "dict_preagg_types.hpp"
 
 #include <dbcompiler/compression/for_bitpack_device.cuh>
 #include <dbcompiler/nvrtc/table.hpp>
@@ -71,7 +71,6 @@ constexpr uint8_t invalid_mapping_index = 0xFFu;
  * needs: `num_agg_locations = cardinality * multiplication_factor`.
  *
  * @param[in]  cols                    Input table columns descriptor.
- * @param[in]  num_cols                Number of input columns.
  * @param[in]  num_rows                Number of input rows.
  * @param[in]  tile_rows               Rows per processing tile (positive multiple of 128).
  * @param[in]  tile_buffer_bytes       Shared-memory bytes reserved for the staged tile (may be 0).
@@ -79,18 +78,18 @@ constexpr uint8_t invalid_mapping_index = 0xFFu;
  * @param[out] output_count            Global counter used to reserve output rows.
  * @param[in]  agg_state_size          Size in bytes of one generated aggregate state.
  * @param[in]  max_agg_locations       Maximum aggregate states available in shared memory.
- * @param[in]  dict_key_cols           Key column indices for the dict-encoding preagg path.
+ * @param[in]  dict_key_cols           Key position-list slots for the dict-encoding preagg path.
  */
 extern "C" __global__ void preagg_dict_aggregate_kernel(__grid_constant__ const ColumnLayout cols,
-                                                   SizeType num_cols,
-                                                   SizeType num_rows,
-                                                   SizeType tile_rows,
-                                                   SizeType tile_buffer_bytes,
-                                                   void** output_columns,
-                                                   SizeType* output_count,
-                                                   SizeType agg_state_size,
-                                                   SizeType max_agg_locations,
-                                                   __grid_constant__ const DictKeyColumns dict_key_cols)
+                                                        SizeType num_rows,
+                                                        SizeType tile_rows,
+                                                        SizeType tile_buffer_bytes,
+                                                        void** output_columns,
+                                                        SizeType* output_count,
+                                                        SizeType agg_state_size,
+                                                        SizeType max_agg_locations,
+                                                        __grid_constant__ const DictKeyColumns
+                                                          dict_key_cols)
 {
   // Compute dict cardinality from the per-key cardinalities stored in dict_key_cols.
   SizeType cardinality = 1;
@@ -103,8 +102,8 @@ extern "C" __global__ void preagg_dict_aggregate_kernel(__grid_constant__ const 
   // max_agg_locations to allow multiplication_factor > 1); then a SizeType array holding the
   // first global row seen for each group (sentinel = SizeType max means no row seen yet).
   extern __shared__ __align__(16) char shared_mem[];
-  auto* tile_buffer = reinterpret_cast<std::byte*>(shared_mem);
-  auto* agg_states  = reinterpret_cast<std::byte*>(shared_mem + tile_buffer_bytes);
+  auto* tile_buffer  = reinterpret_cast<std::byte*>(shared_mem);
+  auto* agg_states   = reinterpret_cast<std::byte*>(shared_mem + tile_buffer_bytes);
   SizeType* rep_rows = reinterpret_cast<SizeType*>(
     agg_states + static_cast<std::size_t>(max_agg_locations) * agg_state_size);
 
@@ -155,7 +154,7 @@ extern "C" __global__ void preagg_dict_aggregate_kernel(__grid_constant__ const 
 
     // Stage this tile's aggregate-column slices into shared, then wait for the bulk copies to land.
     cuda::barrier<cuda::thread_scope_block>::arrival_token token =
-      stage_tile(bar, tile_buffer, cols, num_cols, tile_start_row, tile_num_rows);
+      stage_tile(bar, tile_buffer, cols, tile_start_row, tile_num_rows);
     bar.wait(std::move(token));
 
     for (SizeType local_row = threadIdx.x; local_row < tile_num_rows; local_row += blockDim.x) {
@@ -164,24 +163,23 @@ extern "C" __global__ void preagg_dict_aggregate_kernel(__grid_constant__ const 
       unsigned int row_group_id = 0;
       unsigned int stride       = 1;
       for (unsigned int key_idx = dict_key_cols.num_keys; key_idx-- > 0;) {
-        unsigned int const col  = dict_key_cols.col_indices[key_idx];
+        unsigned int const slot = dict_key_cols.pos_list_slots[key_idx];
         unsigned int const card = dict_key_cols.cardinalities[key_idx];
-        bool const pos_list_staged =
-          cols.shared_offset[4 * col + 2] != column_layout_not_preloaded;
+        // The codes are FOR-bitpacked in either place; only the base differs.
+        void const* const codes_base = slot_is_preloaded(&cols, slot)
+                                         ? preload_slot_ptr(&cols, tile_buffer, slot)
+                                         : slot_ptr(&cols, slot);
+        unsigned int const code_row  = slot_is_preloaded(&cols, slot) ? local_row : global_row;
         unsigned int const code =
-          pos_list_staged
-            ? decode_for_bitpack_staged_pos_list(&cols, tile_buffer, col, local_row)
-            : decode_for_bitpack_global_pos_list(&cols, col, global_row);
+          static_cast<unsigned int>(decode_for_bitpack_slot_i32(&cols, codes_base, slot, code_row));
         row_group_id += code * stride;
-        stride       *= card;
+        stride *= card;
       }
       SizeType const group_idx = static_cast<SizeType>(row_group_id);
 #if DBCOMPILER_PREAGG_WITH_FILTER
       if (!filter_predicate(&cols, tile_buffer, local_row, global_row)) { continue; }
 #endif
-      if (rep_rows[group_idx] == empty_sentinel) {
-        atomicMin(&rep_rows[group_idx], global_row);
-      }
+      if (rep_rows[group_idx] == empty_sentinel) { atomicMin(&rep_rows[group_idx], global_row); }
       SizeType const loc = agg_copy_offset + group_idx;
       aggregate_update(agg_states + static_cast<std::size_t>(loc) * agg_state_size,
                        &cols,
@@ -198,9 +196,9 @@ extern "C" __global__ void preagg_dict_aggregate_kernel(__grid_constant__ const 
     SizeType const group_idx = loc % cardinality;
     SizeType const rep_row   = rep_rows[group_idx];
     if (rep_row == empty_sentinel) { continue; }
-    SizeType const copy      = loc / cardinality;
-    SizeType const agg_idx   = copy * cardinality + group_idx;
-    SizeType const out_row   = atomicAdd(output_count, static_cast<SizeType>(1));
+    SizeType const copy    = loc / cardinality;
+    SizeType const agg_idx = copy * cardinality + group_idx;
+    SizeType const out_row = atomicAdd(output_count, static_cast<SizeType>(1));
     aggregate_extract(&cols,
                       rep_row,
                       agg_states + static_cast<std::size_t>(agg_idx) * agg_state_size,

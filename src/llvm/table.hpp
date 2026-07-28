@@ -25,44 +25,42 @@ class Value;
 namespace dbcompiler {
 
 /**
- * @brief Emits IR to load the 8-byte StringView word from a string column.
+ * @brief Emits IR to load the 8-byte StringView word from a string column's value slot.
  *
- * The column and row are runtime i32 values so one emitted helper body can serve every string
- * column.
+ * The slot and row are runtime i32 values so one emitted helper body can serve every string
+ * column. `columns` addresses the layout's `buffer_ptr` array, which a column contributes a
+ * variable number of slots to, so the caller resolves the slot through the column's `AccessPlan`
+ * rather than deriving it from a column index here.
  *
  * @param[in,out] builder IR builder positioned at the insertion point for the load sequence.
- * @param[in] columns Pointer to the table column-slot array.
- * @param[in] col Runtime string column index.
+ * @param[in] columns Pointer to the table's buffer-pointer slot array.
+ * @param[in] data_slot Runtime slot index of the column's StringView words.
  * @param[in] row Runtime row index.
  * @param[in] i64_ty i64 element type for the StringView word.
- * @param[in] i32_ty i32 type for slot arithmetic.
  * @param[in] ptr_ty Opaque pointer type for slot loads.
  *
  * @return Loaded StringView word.
  */
 [[nodiscard]] llvm::Value* emit_load_string_word(llvm::IRBuilder<>& builder,
                                                  llvm::Value* columns,
-                                                 llvm::Value* col,
+                                                 llvm::Value* data_slot,
                                                  llvm::Value* row,
                                                  llvm::Type* i64_ty,
-                                                 llvm::Type* i32_ty,
                                                  llvm::Type* ptr_ty);
 
 /**
- * @brief Emits IR to load the varlen byte-buffer pointer for a string column.
+ * @brief Emits IR to load the varlen byte-buffer pointer from a string column's varlen slot.
  *
  * @param[in,out] builder IR builder positioned at the insertion point for the load sequence.
- * @param[in] columns Pointer to the table column-slot array.
- * @param[in] col Runtime string column index.
- * @param[in] i32_ty i32 type for slot arithmetic.
+ * @param[in] columns Pointer to the table's buffer-pointer slot array.
+ * @param[in] varlen_slot Runtime slot index of the column's varlen byte heap.
  * @param[in] ptr_ty Opaque pointer type for slot loads.
  *
  * @return Loaded varlen byte-buffer pointer.
  */
 [[nodiscard]] llvm::Value* emit_load_string_varlen(llvm::IRBuilder<>& builder,
                                                    llvm::Value* columns,
-                                                   llvm::Value* col,
-                                                   llvm::Type* i32_ty,
+                                                   llvm::Value* varlen_slot,
                                                    llvm::Type* ptr_ty);
 
 /**

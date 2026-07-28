@@ -53,35 +53,6 @@ __device__ inline signed char const* column_validity(void const* const* columns,
 { return static_cast<signed char const*>(columns[4 * col_idx + 3]); }
 
 /**
- * @brief Returns the fixed-width data pointer for a column of a ColumnLayout.
- */
-__device__ inline void const* column_data(ColumnLayout const* cols, unsigned int col_idx)
-{ return column_data(cols->buffer_ptr, col_idx); }
-
-/**
- * @brief Returns the varlen byte pointer for a column of a ColumnLayout.
- */
-__device__ inline char const* column_varlen(ColumnLayout const* cols, unsigned int col_idx)
-{ return column_varlen(cols->buffer_ptr, col_idx); }
-
-/**
- * @brief Returns the position list pointer for a column of a ColumnLayout.
- *
- * Returns nullptr when rows index the column data directly.
- */
-__device__ inline unsigned int const* column_pos_list(ColumnLayout const* cols,
-                                                      unsigned int col_idx)
-{ return column_pos_list(cols->buffer_ptr, col_idx); }
-
-/**
- * @brief Returns the validity mask pointer for a column of a ColumnLayout.
- *
- * Returns nullptr when no validity mask is materialized.
- */
-__device__ inline signed char const* column_validity(ColumnLayout const* cols, unsigned int col_idx)
-{ return column_validity(cols->buffer_ptr, col_idx); }
-
-/**
  * @brief Returns a mutable fixed-width data pointer for a column from an interleaved column pointer
  * array.
  */
@@ -102,31 +73,30 @@ __device__ inline char* column_varlen(void** columns, unsigned int col_idx)
 __device__ inline signed char* column_validity(void** columns, unsigned int col_idx)
 { return static_cast<signed char*>(columns[4 * col_idx + 3]); }
 
-// --- TMA-preload contract helpers -------------------------------------------------------------
+// --- Slot-indexed accessors -------------------------------------------------------------------
+//
+// `ColumnLayout` is addressed by slot index, never by column index: a column contributes only the
+// slots it needs, so there is no stride to multiply by. The host resolves which slot holds a
+// column's data, varlen, position list, or validity through `make_slot_map` and splices the
+// resolved index into the emitted source. The column-indexed accessors above are the separate
+// interleaved `void**` ABI, which stays four entries per column.
 
-/// Base of column `col_idx`'s staged data buffer slice within the preloaded shared tile
-__device__ inline void const* preload_column_data(ColumnLayout const* cols,
-                                                  void const* shared_base,
-                                                  unsigned int col_idx)
-{
-  return static_cast<unsigned char const*>(shared_base) +
-         (cols->shared_offset[4 * col_idx] & ~column_layout_alias_flag);
-}
+/// Returns the global pointer held in layout slot `slot_idx`.
+__device__ inline void const* slot_ptr(ColumnLayout const* cols, unsigned int slot_idx)
+{ return cols->buffer_ptr[slot_idx]; }
 
-/// Typed pointer to column `col_idx`'s staged data buffer slice
-template <typename T>
-__device__ inline T const* preload_column_data(ColumnLayout const* cols,
+/// Returns the base of slot `slot_idx`'s staged slice within the preloaded shared tile.
+__device__ inline void const* preload_slot_ptr(ColumnLayout const* cols,
                                                void const* shared_base,
-                                               unsigned int col_idx)
-{ return static_cast<T const*>(preload_column_data(cols, shared_base, col_idx)); }
-
-/// Base of column `col_idx`'s staged position-list buffer slice within the preloaded shared tile
-__device__ inline void const* preload_column_pos_list(ColumnLayout const* cols,
-                                                      void const* shared_base,
-                                                      unsigned int col_idx)
+                                               unsigned int slot_idx)
 {
   return static_cast<unsigned char const*>(shared_base) +
-         (cols->shared_offset[4 * col_idx + 2] & ~column_layout_alias_flag);
+         (cols->shared_offset[slot_idx] & ~column_layout_alias_flag);
 }
+
+/// Whether slot `slot_idx`'s buffer was staged into the preloaded shared tile. The not-preloaded
+/// sentinel carries the alias flag, so an aliased staged slot still reads as staged.
+__device__ inline bool slot_is_preloaded(ColumnLayout const* cols, unsigned int slot_idx)
+{ return cols->shared_offset[slot_idx] != column_layout_not_preloaded; }
 
 }  // namespace dbcompiler

@@ -52,7 +52,7 @@ dbcompiler::NvrtcSource make_predicate(std::string const& body)
 std::string make_threshold_predicate(char const* cmp, int threshold)
 {
   return std::string{
-           "auto const* c = static_cast<int const*>(column_data(cols, 0));\n"
+           "auto const* c = static_cast<int const*>(slot_ptr(cols, 0u));\n"
            "  return c[global_idx] "} +
          cmp + " " + std::to_string(threshold) + ";";
 }

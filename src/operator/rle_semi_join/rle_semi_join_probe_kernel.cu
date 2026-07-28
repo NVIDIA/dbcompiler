@@ -42,7 +42,7 @@ constexpr int items_per_thread = rle_items_per_thread;
 
 // Run-oriented build-left semi-join probe over an int64 RLE probe key. Each warp covers
 // `rle_runs_per_warp` consecutive runs (one per lane per item); each run's row span comes straight
-// from the `run_offsets` section -- `[run_offsets[run_idx], run_offsets[run_idx + 1])`. The kernel
+// from the run-boundary stream -- `[run_ends[run_idx], run_ends[run_idx + 1])`. The kernel
 // runs in two phases per lane: a first pass batches each run's value and span into registers so the
 // metadata loads overlap, then a second pass does the latency-bound hash probing off the critical
 // path of those loads. The warp probes the build hash table once per run; on an int64 key match it
@@ -62,11 +62,15 @@ extern "C" __global__ void rle_semi_join_probe_kernel(__grid_constant__ const Co
   int const warp_in_block = threadIdx.x / warp_size;
   unsigned int const global_warp =
     blockIdx.x * static_cast<unsigned int>(rle_probe_warps_per_block) + warp_in_block;
-  unsigned int const num_runs      = cols.comp_metadata[0].rle.num_runs;
-  auto const* const blob_base      = static_cast<unsigned char const*>(cols.buffer_ptr[0]);
-  long long const* run_values_base = reinterpret_cast<long long const*>(blob_base);
-  SizeType const* run_offsets_base =
-    reinterpret_cast<SizeType const*>(blob_base + rle_run_offsets_offset(num_runs));
+  // The RLE probe key is column 0's value stream, and slots are handed out in column order with a
+  // column's value first, so its tree occupies slots 0..2 for every table shape: the interior node,
+  // then run values, then run boundaries, in the spec's pre-order. Nothing before it can claim a
+  // slot, which is why these indices are safe to spell out rather than pass in.
+  unsigned int const num_runs = cols.comp_metadata[rle_node_offset].rle.num_runs;
+  auto const* const run_values_base =
+    static_cast<long long const*>(cols.buffer_ptr[rle_run_values_offset]);
+  auto const* const run_ends_base =
+    static_cast<SizeType const*>(cols.buffer_ptr[rle_run_ends_offset]);
 
   // runs_per_warp is the fixed compile-time geometry the encoder stamped into the blob.
   unsigned int const tile_first_run = global_warp * static_cast<unsigned int>(rle_runs_per_warp);
@@ -74,7 +78,7 @@ extern "C" __global__ void rle_semi_join_probe_kernel(__grid_constant__ const Co
 
   // Two-phase to keep the per-run metadata loads off the latency-bound probe's critical path: first
   // batch each run's value and [start, end) span into registers (the loads overlap), then probe.
-  // run_offsets has num_runs + 1 entries, so run_idx + 1 <= num_runs stays in bounds; out-of-range
+  // run_ends has num_runs + 1 entries, so run_idx + 1 <= num_runs stays in bounds; out-of-range
   // tail runs are zeroed to start == end so the probe loop skips them.
   long long run_value[items_per_thread];
   SizeType run_start[items_per_thread];
@@ -84,8 +88,8 @@ extern "C" __global__ void rle_semi_join_probe_kernel(__grid_constant__ const Co
       tile_first_run + static_cast<unsigned int>(item) * warp_size + lane;
     bool const valid = run_idx < num_runs;
     run_value[item]  = valid ? run_values_base[run_idx] : 0;
-    run_start[item]  = valid ? run_offsets_base[run_idx] : 0;
-    run_end[item]    = valid ? run_offsets_base[run_idx + 1] : 0;
+    run_start[item]  = valid ? run_ends_base[run_idx] : 0;
+    run_end[item]    = valid ? run_ends_base[run_idx + 1] : 0;
   }
 
   // Probe the build hash table once per run.
@@ -108,8 +112,10 @@ extern "C" __global__ void rle_semi_join_probe_kernel(__grid_constant__ const Co
       if (slot.row_idx == hash_map::empty_slot.row_idx) { break; }  // empty slot: end of chain
       if (slot.hash_value == hash16) {
         ColumnLayout const* build_cols = &build_chunk_layouts[slot.chunk_idx];
+        // Like the probe key above, the build key is column 0's data buffer, which always owns
+        // layout slot 0.
         long long const build_key =
-          static_cast<long long const*>(column_data(build_cols, 0))[slot.row_idx];
+          static_cast<long long const*>(slot_ptr(build_cols, 0u))[slot.row_idx];
         if (build_key == probe_key) {
           // EXISTS: the build row is matched if any row of this run satisfies the residual.
           for (SizeType row = run_start[item]; row < run_end[item]; ++row) {

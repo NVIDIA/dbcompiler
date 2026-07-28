@@ -15,7 +15,7 @@
 #include "helper.hpp"
 
 #include <dbcompiler/catalog.hpp>
-#include <dbcompiler/compression/compression.hpp>
+#include <dbcompiler/compression/codec_spec.hpp>
 #include <dbcompiler/operator/base.hpp>
 #include <dbcompiler/types.hpp>
 
@@ -31,6 +31,19 @@
 namespace dbcompiler::queries {
 
 /**
+ * @brief One column's ingest encoding: the `CatalogColumnSchema` fields a caller chooses.
+ *
+ * The name and type come from the TPC-H schema, so this is the rest of it. Dictionary encoding is
+ * `has_pos_list` with whatever `pos_list_spec` the codes should carry, which is why "dictionary"
+ * and "dictionary with FOR-bitpacked codes" are not two different things to name.
+ */
+struct ColumnEncoding {
+  std::shared_ptr<CodecSpec const> value_spec    = plain_spec();
+  bool has_pos_list                              = false;
+  std::shared_ptr<CodecSpec const> pos_list_spec = plain_spec();
+};
+
+/**
  * @brief Registers a TPC-H table on `catalog` with the dbcompiler types prescribed by the TPC-H
  * spec, then loads the listed parquet files into it.
  *
@@ -44,9 +57,9 @@ namespace dbcompiler::queries {
  * @param[in]     table_name       Canonical TPC-H table name.
  * @param[in]     column_names     Canonical TPC-H column names to project.
  * @param[in]     parquet_paths    Parquet files to load, in order.
- * @param[in]     compression_formats Per-column encoding intent applied by the loader while
- *                                 ingesting (see `CatalogColumnSchema::compression_format`), one
- *                                 entry per name in `column_names`.
+ * @param[in]     encodings        Per-column encoding intent applied by the loader while
+ *                                 ingesting (see `CatalogColumnSchema`), one entry per name in
+ *                                 `column_names`.
  * @param[in]     soft_row_limit   Soft upper bound on rows per emitted partition.
  * @param[in]     identifier_type  Width to use for identifier columns (l_orderkey, l_partkey,
  *                                 l_suppkey). Must be `DataType::INT32` or `DataType::INT64`.
@@ -60,14 +73,14 @@ namespace dbcompiler::queries {
  *                                 pass a host resource to stage the loaded table in host memory.
  *
  * @throw LogicError if `catalog` is null, `table_name` is not a supported TPC-H table, any name
- *        in `column_names` is not part of that table's schema, `compression_formats` does not have
- *        one entry per column name, or `identifier_type` is not INT32 or INT64.
+ *        in `column_names` is not part of that table's schema, `encodings` does not have one
+ *        entry per column name, or `identifier_type` is not INT32 or INT64.
  */
 void register_and_load_tpch(Catalog* catalog,
                             std::string const& table_name,
                             std::vector<std::string> const& column_names,
                             std::vector<std::string> const& parquet_paths,
-                            std::vector<Compression> const& compression_formats,
+                            std::vector<ColumnEncoding> const& encodings,
                             std::size_t soft_row_limit,
                             DataType::TypeId identifier_type,
                             rmm::cuda_stream_view stream,
@@ -80,7 +93,7 @@ void register_and_load_tpch(Catalog* catalog,
  * (`register_and_load_tpch`).
  *
  * `soft_row_limit`, `stream`, and the memory resources only apply to the loading path. Queries
- * that apply non-NONE compression intents keep calling `register_and_load_tpch` directly.
+ * that apply an encoding intent keep calling `register_and_load_tpch` directly.
  */
 void register_tpch_table(Catalog* catalog,
                          std::string const& table_name,

@@ -61,7 +61,6 @@ extern "C" __device__ bool row_predicate(ColumnLayout const* left_cols,
  * The caller sizes the dynamic shared memory to the tile buffer bytes.
  *
  * @param[in]     probe_cols        Probe column layout (buffer bases, staged-tile offsets, codec).
- * @param[in]     num_probe_cols    Number of probe columns.
  * @param[in]     num_probe_rows    Number of probe rows.
  * @param[in]     tile_rows         Rows per staged tile (positive multiple of 128, >= block_size).
  * @param[in]     slots             Finalized hash table built over the concatenated right table.
@@ -77,7 +76,6 @@ extern "C" __device__ bool row_predicate(ColumnLayout const* left_cols,
  */
 extern "C" __global__ void distinct_key_inner_join_probe_kernel(
   __grid_constant__ const ColumnLayout probe_cols,
-  SizeType num_probe_cols,
   SizeType num_probe_rows,
   SizeType tile_rows,
   hash_map::Slot const* slots,
@@ -119,7 +117,7 @@ extern "C" __global__ void distinct_key_inner_join_probe_kernel(
     // Stage this tile's probe column slices into shared, then wait for the bulk copies to land.
     if (preload_enabled) {
       cuda::barrier<cuda::thread_scope_block>::arrival_token token =
-        stage_tile(bar, tile_buffer, probe_cols, num_probe_cols, tile_start_row, tile_num_rows);
+        stage_tile(bar, tile_buffer, probe_cols, tile_start_row, tile_num_rows);
       bar.wait(std::move(token));
     }
 

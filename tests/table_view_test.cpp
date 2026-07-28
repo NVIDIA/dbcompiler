@@ -326,9 +326,11 @@ TEST_F(TableViewTest, PreloadLayoutSharesStagedSliceAcrossPositionListAliases)
 
   dbcompiler::ColumnLayoutResult const layout = table.column_layout({0u, 1u, 2u}, 128u, stream());
 
-  unsigned int const col0_offset = layout.cols.shared_offset[4 * 0 + 2];
-  unsigned int const col1_offset = layout.cols.shared_offset[4 * 1 + 2];
-  unsigned int const col2_offset = layout.cols.shared_offset[4 * 2 + 2];
+  // Three dict columns: each owns a value slot then a position-list slot, so the lists are at
+  // slots 1, 3, and 5.
+  unsigned int const col0_offset = layout.cols.shared_offset[1];
+  unsigned int const col1_offset = layout.cols.shared_offset[3];
+  unsigned int const col2_offset = layout.cols.shared_offset[5];
   // Columns 0 and 2 own their slices, so their offsets are plain (alias flag clear) and distinct.
   // Column 1 aliases column 0's buffer: it carries column 0's offset tagged with the alias flag,
   // which tells stage_tile to skip the copy.

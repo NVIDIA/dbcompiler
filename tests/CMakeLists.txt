@@ -147,3 +147,36 @@ gtest_discover_tests(io_cache_test WORKING_DIRECTORY ${CMAKE_RUNTIME_OUTPUT_DIRE
 add_executable(materialize_test materialize_test.cpp)
 target_link_libraries(materialize_test PRIVATE dbcompiler GTest::gtest_main)
 gtest_discover_tests(materialize_test)
+
+# Pure-host test of the NVRTC fragment source generator. No CUDA or LLVM needed.
+add_executable(fragment_builder_test fragment_builder_test.cpp)
+target_link_libraries(fragment_builder_test PRIVATE dbcompiler GTest::gtest_main)
+gtest_discover_tests(fragment_builder_test WORKING_DIRECTORY ${CMAKE_RUNTIME_OUTPUT_DIRECTORY})
+
+# Pure-host test of the ColumnLayout slot assignment. No CUDA or LLVM needed.
+add_executable(slot_map_test slot_map_test.cpp)
+target_link_libraries(slot_map_test PRIVATE dbcompiler GTest::gtest_main)
+gtest_discover_tests(slot_map_test WORKING_DIRECTORY ${CMAKE_RUNTIME_OUTPUT_DIRECTORY})
+
+# Pure-host test of the codec-tree shape: pre-order numbering, access classes, cache keys.
+add_executable(codec_spec_test codec_spec_test.cpp)
+target_link_libraries(codec_spec_test PRIVATE dbcompiler GTest::gtest_main)
+gtest_discover_tests(codec_spec_test WORKING_DIRECTORY ${CMAKE_RUNTIME_OUTPUT_DIRECTORY})
+
+# Pins the RLE wire format: the three-node shape, both streams' contents, and the zero-copy peel.
+add_executable(rle_test rle_test.cpp)
+target_link_libraries(rle_test PRIVATE dbcompiler GTest::gtest_main)
+gtest_discover_tests(rle_test WORKING_DIRECTORY ${CMAKE_RUNTIME_OUTPUT_DIRECTORY})
+
+add_executable(encoded_sequence_test encoded_sequence_test.cpp)
+target_link_libraries(encoded_sequence_test PRIVATE dbcompiler GTest::gtest_main)
+gtest_discover_tests(encoded_sequence_test WORKING_DIRECTORY ${CMAKE_RUNTIME_OUTPUT_DIRECTORY})
+
+# Pins the LLVM backend's ColumnLayout mirror to the C++ struct. It inspects the llvm::Type
+# directly, so it includes LLVM headers and links the LLVM libs itself; SYSTEM include keeps
+# -Werror from firing on them.
+add_executable(layout_contract_test layout_contract_test.cpp)
+target_include_directories(layout_contract_test SYSTEM PRIVATE ${LLVM_INCLUDE_DIRS})
+target_link_libraries(layout_contract_test PRIVATE dbcompiler ${DBCOMPILER_LLVM_LIBS}
+                                                   GTest::gtest_main)
+gtest_discover_tests(layout_contract_test WORKING_DIRECTORY ${CMAKE_RUNTIME_OUTPUT_DIRECTORY})

@@ -28,32 +28,36 @@
 
 namespace dbcompiler {
 
-namespace {
-
-/// LLVM struct type mirroring `dbcompiler::ColumnLayout`.
 llvm::StructType* column_layout_struct_type(llvm::LLVMContext& context)
 {
   // Mirrors:
   //   struct ColumnLayout {
-  //     void const* buffer_ptr[4 * column_layout_max_columns];
-  //     unsigned int shared_offset[4 * column_layout_max_columns];
-  //     CompressionMetadata comp_metadata[4 * column_layout_max_columns];
+  //     void const* buffer_ptr[column_layout_max_slots];
+  //     unsigned int shared_offset[column_layout_max_slots];
+  //     CompressionMetadata comp_metadata[column_layout_max_slots];
+  //     unsigned int num_slots;
   //   };
   // where CompressionMetadata is a union of per-codec variants sized to its largest member (16
   // bytes). The LLVM type models that max-size layout as `{ i64; i32; i32 }`: the query fragments
   // only ever decode FOR-bitpack, so field 0 = `packed.min_val` and field 1 = `packed.bit_width`,
   // and the trailing i32 is padding to the union's size (the `rle` variant's `num_runs` is host
-  // only and never read through this type).
+  // only and never read through this type). `num_slots` is mirrored so the struct's size matches
+  // the C++ one, though the IR emitted here never reads it. `layout_contract_test.cpp` pins the
+  // two definitions together; a silent disagreement here is a wrong-answer kernel, not a build
+  // error.
   auto* ptr_ty       = llvm::PointerType::get(context, /*AddrSpace=*/0);
   auto* i32_ty       = llvm::Type::getInt32Ty(context);
   auto* i64_ty       = llvm::Type::getInt64Ty(context);
-  unsigned const len = 4u * column_layout_max_columns;
+  unsigned const len = column_layout_max_slots;
   auto* meta_ty      = llvm::StructType::get(context, {i64_ty, i32_ty, i32_ty});
   return llvm::StructType::get(context,
                                {llvm::ArrayType::get(ptr_ty, len),
                                 llvm::ArrayType::get(i32_ty, len),
-                                llvm::ArrayType::get(meta_ty, len)});
+                                llvm::ArrayType::get(meta_ty, len),
+                                i32_ty});
 }
+
+namespace {
 
 /// Loads the FOR metadata {packed.min_val (i64), packed.bit_width (i32)}.
 std::pair<llvm::Value*, llvm::Value*> load_comp_metadata(llvm::IRBuilder<>& builder,
@@ -195,82 +199,33 @@ llvm::Value* emit_for_bitpack_decode(llvm::IRBuilder<>& builder,
 
 }  // namespace
 
-std::vector<ColumnAccessInfo> make_column_access_info(
-  SizeType num_columns,
-  std::vector<SizeType> const& preload_columns,
-  std::vector<SizeType> const& bitpacked_columns,
-  std::vector<SizeType> const& pos_list_columns)
-{
-  auto const expect_in_range = [num_columns](SizeType column_idx) {
-    DBCOMPILER_EXPECTS(column_idx < num_columns,
-                       "make_column_access_info: column index exceeds num_columns");
-  };
-
-  std::vector<ColumnAccessInfo> access_info(num_columns);
-  for (SizeType const column_idx : pos_list_columns) {
-    expect_in_range(column_idx);
-    access_info[column_idx].has_pos_list = true;
-  }
-  for (SizeType const column_idx : preload_columns) {
-    expect_in_range(column_idx);
-    ColumnAccessInfo& info = access_info[column_idx];
-    if (info.has_pos_list) {
-      info.pos_list_preloaded = true;
-    } else {
-      info.data_preloaded = true;
-    }
-  }
-  for (SizeType const column_idx : bitpacked_columns) {
-    expect_in_range(column_idx);
-    ColumnAccessInfo& info = access_info[column_idx];
-    if (info.has_pos_list) {
-      info.pos_list_bitpacked = true;
-    } else {
-      info.data_bitpacked = true;
-    }
-  }
-  return access_info;
-}
-
 DualIndexAccess::DualIndexAccess(llvm::Value* cols,
                                  llvm::Value* shared_base,
                                  llvm::Value* local_idx,
                                  llvm::Value* global_idx,
-                                 std::vector<ColumnAccessInfo> access_info)
+                                 std::vector<AccessPlan> access_plans)
   : cols_{cols},
     shared_base_{shared_base},
     local_idx_{local_idx},
     global_idx_{global_idx},
-    access_info_{std::move(access_info)}
+    access_plans_{std::move(access_plans)}
 {
-  // Slot indices must fit the ColumnLayout cap.
-  DBCOMPILER_EXPECTS(access_info_.size() <= column_layout_max_columns,
-                     "DualIndexAccess: descriptor count exceeds column_layout_max_columns");
-  for (ColumnAccessInfo const& descriptor : access_info_) {
-    DBCOMPILER_EXPECTS(
-      descriptor.has_pos_list || (!descriptor.pos_list_bitpacked && !descriptor.pos_list_preloaded),
-      "DualIndexAccess: position-list routing set on a column without a position list");
-    DBCOMPILER_EXPECTS(!(descriptor.has_pos_list && descriptor.data_bitpacked),
-                       "DualIndexAccess: gathering from a compressed data buffer is not supported",
-                       NotImplementedError);
-    DBCOMPILER_EXPECTS(!(descriptor.has_pos_list && descriptor.data_preloaded),
-                       "DualIndexAccess: staging the data buffer of a position-list-backed column "
-                       "is not supported",
-                       NotImplementedError);
-  }
+  // A column needs at least one slot, so the plan count bounds the slot count from below. The
+  // exact assignment is `make_slot_map`'s to check; routing validity itself is established by
+  // `resolve_access`, which is the only way to build a plan.
+  DBCOMPILER_EXPECTS(access_plans_.size() <= column_layout_max_slots,
+                     "DualIndexAccess: plan count exceeds column_layout_max_slots");
 }
 
-ColumnAccessInfo const& DualIndexAccess::column_info(SizeType column_idx) const
+AccessPlan const& DualIndexAccess::column_plan(SizeType column_idx) const
 {
-  DBCOMPILER_EXPECTS(column_idx < access_info_.size(),
-                     "DualIndexAccess: column reference has no access-info descriptor");
-  return access_info_[column_idx];
+  DBCOMPILER_EXPECTS(column_idx < access_plans_.size(),
+                     "DualIndexAccess: column reference has no access plan");
+  return access_plans_[column_idx];
 }
 
 llvm::Value* DualIndexAccess::emit_slot_value(llvm::IRBuilder<>& builder,
-                                              unsigned slot_idx,
-                                              bool preloaded,
-                                              bool bitpacked,
+                                              SlotAccess const& slot_access,
                                               llvm::Type* elem_ty) const
 {
   auto& context   = builder.getContext();
@@ -279,11 +234,11 @@ llvm::Value* DualIndexAccess::emit_slot_value(llvm::IRBuilder<>& builder,
   auto* i8_ty     = llvm::Type::getInt8Ty(context);
   auto* layout_ty = column_layout_struct_type(context);
   auto* zero      = llvm::ConstantInt::get(i32_ty, 0);
-  auto* slot      = llvm::ConstantInt::get(i32_ty, slot_idx);
+  auto* slot      = llvm::ConstantInt::get(i32_ty, slot_access.slot_idx);
 
   llvm::Value* base_ptr = nullptr;
   llvm::Value* row_idx  = nullptr;
-  if (preloaded) {
+  if (slot_access.preloaded) {
     // base_ptr = shared_base + (cols->shared_offset[slot_idx] & ~column_layout_alias_flag).
     // 0: struct object, 1: .shared_offset, slot: [slot_idx].
     auto* one = llvm::ConstantInt::get(i32_ty, 1);
@@ -303,8 +258,8 @@ llvm::Value* DualIndexAccess::emit_slot_value(llvm::IRBuilder<>& builder,
     row_idx  = global_idx_;
   }
 
-  if (bitpacked) {
-    auto const metadata = load_comp_metadata(builder, cols_, slot_idx);
+  if (slot_access.bitpacked) {
+    auto const metadata = load_comp_metadata(builder, cols_, slot_access.slot_idx);
     return emit_for_bitpack_decode(
       builder, base_ptr, row_idx, metadata.first, metadata.second, elem_ty);
   } else {
@@ -327,23 +282,20 @@ llvm::Value* DualIndexAccess::emit_column_data(llvm::IRBuilder<>& builder,
   auto* i64_ty        = llvm::Type::getInt64Ty(context);
   auto* layout_ty     = column_layout_struct_type(context);
 
-  SizeType const column_idx    = column_ref_expr.column_idx();
-  unsigned const data_slot_idx = 4u * static_cast<unsigned>(column_idx);
-  ColumnAccessInfo const& info = column_info(column_idx);
+  SizeType const column_idx = column_ref_expr.column_idx();
+  AccessPlan const& plan    = column_plan(column_idx);
 
-  if (!info.has_pos_list) {
+  if (plan.route == AccessRoute::direct) {
     // Plain column: the value lives in the data slot.
-    return emit_slot_value(
-      builder, data_slot_idx, info.data_preloaded, info.data_bitpacked, elem_ty);
+    return emit_slot_value(builder, plan.row_slot, elem_ty);
   } else {
     // Position-list-backed column: read the i32 value index from the position-list slot, then
     // gather the value from the uncompressed data buffer in global memory.
-    llvm::Value* value_index = emit_slot_value(
-      builder, data_slot_idx + 2u, info.pos_list_preloaded, info.pos_list_bitpacked, i32_ty);
-    // data_ptr = cols->buffer_ptr[data_slot_idx]
-    // 0: struct object, 0: .buffer_ptr, data_slot_idx: [data_slot_idx].
+    llvm::Value* value_index = emit_slot_value(builder, plan.row_slot, i32_ty);
+    // data_ptr = cols->buffer_ptr[plan.data_slot]
+    // 0: struct object, 0: .buffer_ptr, data_slot: [plan.data_slot].
     auto* zero      = llvm::ConstantInt::get(i32_ty, 0);
-    auto* data_slot = llvm::ConstantInt::get(i32_ty, data_slot_idx);
+    auto* data_slot = llvm::ConstantInt::get(i32_ty, plan.data_slot);
     auto* data_slot_ptr =
       builder.CreateInBoundsGEP(layout_ty, cols_, {zero, zero, data_slot}, "dict_data_slot_ptr");
     auto* data_ptr = builder.CreateLoad(ptr_ty, data_slot_ptr, "dict_data_ptr");
@@ -360,9 +312,21 @@ llvm::Value* DualIndexAccess::emit_column_validity(llvm::IRBuilder<>& builder,
                                                    ColumnRefExpression const& column_ref_expr) const
 {
   SizeType const column_idx = column_ref_expr.column_idx();
+  AccessPlan const& plan    = column_plan(column_idx);
+
+  // A column whose type is not nullable owns no validity slot, so there is nothing to load and
+  // every row is valid. Returning the constant here is not just an optimization: `no_slot` as a
+  // GEP index would address `buffer_ptr[-1]` and read the bytes in front of the layout object.
+  // Nullability is read off the slot assignment rather than the expression's type, because the
+  // slot exists only if the *table* column is nullable and a caller may reference it through a
+  // non-nullable ColumnRefExpression.
+  if (plan.validity_slot == no_slot) {
+    return llvm::ConstantInt::get(llvm::Type::getInt1Ty(builder.getContext()), 1);
+  }
+
   // The mask covers physical entries, so a position-list-backed column would have to gather it
   // through the list; no consumer needs that yet.
-  DBCOMPILER_EXPECTS(!column_info(column_idx).has_pos_list,
+  DBCOMPILER_EXPECTS(plan.route == AccessRoute::direct,
                      "DualIndexAccess: validity of a position-list-backed column is not supported",
                      NotImplementedError);
 
@@ -373,9 +337,9 @@ llvm::Value* DualIndexAccess::emit_column_validity(llvm::IRBuilder<>& builder,
   auto* ptr_ty    = llvm::PointerType::get(context, /*AddrSpace=*/0);
   auto* layout_ty = column_layout_struct_type(context);
 
-  // validity_ptr = cols->buffer_ptr[4 * column_idx + 3]
+  // validity_ptr = cols->buffer_ptr[plan.validity_slot]
   auto* zero = llvm::ConstantInt::get(i32_ty, 0);
-  auto* slot = llvm::ConstantInt::get(i32_ty, 4u * static_cast<unsigned>(column_idx) + 3u);
+  auto* slot = llvm::ConstantInt::get(i32_ty, plan.validity_slot);
   auto* validity_slot_ptr =
     builder.CreateInBoundsGEP(layout_ty, cols_, {zero, zero, slot}, "validity_slot_ptr");
   auto* validity_ptr = builder.CreateLoad(ptr_ty, validity_slot_ptr, "validity_ptr");

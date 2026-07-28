@@ -35,7 +35,7 @@ class Expression;
  *
  * @return LLVM bitcode bytes.
  */
-[[nodiscard]] std::vector<char> emit_filter_bitcode(
-  Expression const& root, std::vector<ColumnAccessInfo> const& access_info);
+[[nodiscard]] std::vector<char> emit_filter_bitcode(Expression const& root,
+                                                    std::vector<AccessPlan> const& access_info);
 
 }  // namespace dbcompiler

@@ -163,7 +163,6 @@ void ReduceOperator::launch(std::unique_ptr<Table> input,
                             rmm::cuda_stream_view stream,
                             rmm::device_async_resource_ref mr)
 {
-  SizeType const num_cols = input->num_columns();
   // Build the per-launch descriptor passed to the kernel as a __grid_constant__ parameter so it is
   // located in the constant memory. Each launch is self-describing, so concurrent streams never
   // alias it.
@@ -194,12 +193,11 @@ void ReduceOperator::launch(std::unique_ptr<Table> input,
   // The descriptor is passed by value; the driver copies it into the launch's constant-bank
   // parameter space, so it only needs to outlive this launch call. The per-launch scalars follow as
   // ordinary arguments.
-  auto num_cols_arg   = num_cols;
   auto num_rows_arg   = num_rows;
   auto tile_rows_arg  = tile_rows_;
   auto state_ptr      = global_state_.data();
   auto state_size_arg = agg_state_size_;
-  void* args[] = {&cols, &num_cols_arg, &num_rows_arg, &tile_rows_arg, &state_ptr, &state_size_arg};
+  void* args[]        = {&cols, &num_rows_arg, &tile_rows_arg, &state_ptr, &state_size_arg};
 
   DBCOMPILER_CU_TRY(cuLaunchKernel(code_->accumulate_kernel(),
                                    grid_size,

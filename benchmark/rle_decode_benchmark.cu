@@ -784,7 +784,6 @@ int main(int argc, char** argv)
   rmm::mr::pool_memory_resource<rmm::mr::cuda_memory_resource> pool_mr{&cuda_mr, pool_size};
   rmm::device_async_resource_ref mr{&pool_mr};
 
-  using dbcompiler::Compression;
   using dbcompiler::DataType;
 
   // Resolve the length-format RLE blob from whichever source was requested. length_blob owns the
@@ -802,8 +801,7 @@ int main(int argc, char** argv)
     // Load lineitem.l_orderkey dense (uncompressed), then length-encode it locally -- the library's
     // canonical RLE is the offset format now, so the length-format blob this benchmark compares
     // against is built here. A large soft row limit keeps the whole column in a single partition.
-    catalog.register_table("lineitem",
-                           {{"l_orderkey", DataType{DataType::INT64}, Compression::NONE}});
+    catalog.register_table("lineitem", {{"l_orderkey", DataType{DataType::INT64}}});
     dbcompiler::load_parquet_to_catalog(catalog,
                                         "lineitem",
                                         {lineitem_path},
@@ -816,7 +814,7 @@ int main(int argc, char** argv)
     auto const& partitions = catalog.get_partitions("lineitem");
     DBCOMPILER_EXPECTS(partitions.size() == 1, "expected lineitem to load as a single partition");
     dbcompiler::Column const* orderkey_column = partitions.front()->column(0);
-    DBCOMPILER_EXPECTS(orderkey_column->data_compression() == Compression::NONE,
+    DBCOMPILER_EXPECTS(!orderkey_column->is_data_compressed(),
                        "expected l_orderkey to load uncompressed (dense)");
     num_rows = orderkey_column->num_rows();
     length_blob =

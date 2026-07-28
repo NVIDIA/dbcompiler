@@ -59,14 +59,24 @@ dbcompiler::NvrtcSource make_predicate(std::string const& body)
 }
 
 /// Lowers an Expression AST to bitcode and wraps it as an NvvmSource ready to hand to
-/// FilterCodeContainer. The test predicates reference column 0 as a plain (dense, global)
-/// column, so a single default-constructed routing descriptor suffices.
-dbcompiler::NvvmSource make_ast_predicate(dbcompiler::Expression const& expr)
+/// FilterCodeContainer. The test predicates reference column 0 as a plain (dense, global) column,
+/// so a single all-dense routing plan suffices. `column_type` describes the *table* column, not the
+/// expression: a nullable one owns a validity slot and a non-nullable one does not, so a predicate
+/// reading validity has to be lowered against the nullable type or the emitter folds the test to
+/// the constant "every row is valid".
+dbcompiler::NvvmSource make_ast_predicate(dbcompiler::Expression const& expr,
+                                          dbcompiler::DataType column_type = dbcompiler::DataType{
+                                            dbcompiler::DataType::INT32})
 {
-  std::vector<dbcompiler::ColumnAccessInfo> access_info(1);
+  std::vector<dbcompiler::AccessPlan> access_info =
+    dbcompiler::make_access_plans_from_index_sets({column_type}, {}, {}, {});
   return dbcompiler::NvvmSource{dbcompiler::emit_filter_bitcode(expr, access_info),
                                 "filter_predicate.bc"};
 }
+
+/// The table type of a column carrying a validity mask, for `make_ast_predicate`.
+inline dbcompiler::DataType const nullable_int32_type{dbcompiler::DataType::INT32,
+                                                      /*nullable=*/true};
 
 using dbcompiler::test::make_int32_column;
 using dbcompiler::test::make_int32_column_nullable_no_mask;
@@ -214,7 +224,7 @@ TEST_F(FilterTest, EvenRows)
   constexpr dbcompiler::SizeType num_expected = 500;
   // Read column 0's int32 data from its global buffer at the absolute row index.
   dbcompiler::FilterCodeContainer code(
-    make_predicate("auto const* col0 = static_cast<int const*>(column_data(cols, 0));\n"
+    make_predicate("auto const* col0 = static_cast<int const*>(slot_ptr(cols, 0u));\n"
                    "  return col0[global_idx] % 2 == 0;"));
   code.compile();
   print_jit_timings("EvenRows", code.jit_timings());
@@ -250,9 +260,9 @@ TEST_F(FilterTest, SkipsNullsOnComparison)
 {
   constexpr dbcompiler::SizeType num_rows = 1000;
   dbcompiler::FilterCodeContainer code(
-    make_predicate("auto const* v = column_validity(cols, 0);\n"
+    make_predicate("auto const* v = static_cast<signed char const*>(slot_ptr(cols, 1u));\n"
                    "  if (v && !v[global_idx]) return false;\n"
-                   "  auto const* c = static_cast<int const*>(column_data(cols, 0));\n"
+                   "  auto const* c = static_cast<int const*>(slot_ptr(cols, 0u));\n"
                    "  return c[global_idx] > 500;"));
   code.compile();
   print_jit_timings("SkipsNullsOnComparison", code.jit_timings());
@@ -289,7 +299,7 @@ TEST_F(FilterTest, IsNullKeepsOnlyNulls)
 {
   constexpr dbcompiler::SizeType num_rows = 1000;
   dbcompiler::FilterCodeContainer code(
-    make_predicate("auto const* v = column_validity(cols, 0);\n"
+    make_predicate("auto const* v = static_cast<signed char const*>(slot_ptr(cols, 1u));\n"
                    "  return v && !v[global_idx];"));
   code.compile();
   print_jit_timings("IsNullKeepsOnlyNulls", code.jit_timings());
@@ -326,9 +336,9 @@ TEST_F(FilterTest, NullableNoMaskFastPath)
 {
   constexpr dbcompiler::SizeType num_rows = 1000;
   dbcompiler::FilterCodeContainer code(
-    make_predicate("auto const* v = column_validity(cols, 0);\n"
+    make_predicate("auto const* v = static_cast<signed char const*>(slot_ptr(cols, 1u));\n"
                    "  if (v && !v[global_idx]) return false;\n"
-                   "  auto const* c = static_cast<int const*>(column_data(cols, 0));\n"
+                   "  auto const* c = static_cast<int const*>(slot_ptr(cols, 0u));\n"
                    "  return c[global_idx] > 500;"));
   code.compile();
   print_jit_timings("NullableNoMaskFastPath", code.jit_timings());
@@ -374,7 +384,7 @@ TEST_F(FilterTest, InlineStringEquals)
   }
 
   dbcompiler::FilterCodeContainer code(
-    make_predicate("auto const* data = static_cast<unsigned char const*>(column_data(cols, 0));\n"
+    make_predicate("auto const* data = static_cast<unsigned char const*>(slot_ptr(cols, 0u));\n"
                    "  auto const* row_bytes = data + global_idx * 8;\n"
                    "  unsigned short len = (unsigned short)row_bytes[0] |\n"
                    "                       ((unsigned short)row_bytes[1] << 8);\n"
@@ -410,8 +420,8 @@ TEST_F(FilterTest, LongStringPrefix)
   }
 
   dbcompiler::FilterCodeContainer code(make_predicate(
-    "auto const* data = static_cast<unsigned char const*>(column_data(cols, 0));\n"
-    "  auto const* varlen = reinterpret_cast<unsigned char const*>(column_varlen(cols, 0));\n"
+    "auto const* data = static_cast<unsigned char const*>(slot_ptr(cols, 0u));\n"
+    "  auto const* varlen = static_cast<unsigned char const*>(slot_ptr(cols, 1u));\n"
     "  auto const* row_bytes = data + global_idx * 8;\n"
     "  unsigned long long offset = 0;\n"
     "  for (int b = 0; b < 6; ++b) offset |= ((unsigned long long)row_bytes[2 + b]) << (8 * b);\n"
@@ -447,7 +457,7 @@ TEST_F(FilterTest, MixedShortAndLong)
   }
 
   dbcompiler::FilterCodeContainer code(make_predicate(
-    "auto const* data = static_cast<unsigned char const*>(column_data(cols, 0));\n"
+    "auto const* data = static_cast<unsigned char const*>(slot_ptr(cols, 0u));\n"
     "  auto const* row_bytes = data + global_idx * 8;\n"
     "  unsigned short len = (unsigned short)row_bytes[0] |\n"
     "                       ((unsigned short)row_bytes[1] << 8);\n"
@@ -456,7 +466,7 @@ TEST_F(FilterTest, MixedShortAndLong)
     "  if (len <= 6) {\n"
     "    first = row_bytes[2];\n"
     "  } else {\n"
-    "    auto const* varlen = reinterpret_cast<unsigned char const*>(column_varlen(cols, 0));\n"
+    "    auto const* varlen = static_cast<unsigned char const*>(slot_ptr(cols, 1u));\n"
     "    unsigned long long offset = 0;\n"
     "    for (int b = 0; b < 6; ++b) offset |= ((unsigned long long)row_bytes[2 + b]) << (8 * b);\n"
     "    first = varlen[offset];\n"
@@ -488,7 +498,7 @@ TEST_F(FilterTest, EmptyAndMaxLen)
   auto const num_rows = static_cast<dbcompiler::SizeType>(strings.size());
 
   dbcompiler::FilterCodeContainer code(
-    make_predicate("auto const* data = static_cast<unsigned char const*>(column_data(cols, 0));\n"
+    make_predicate("auto const* data = static_cast<unsigned char const*>(slot_ptr(cols, 0u));\n"
                    "  auto const* row_bytes = data + global_idx * 8;\n"
                    "  unsigned short len = (unsigned short)row_bytes[0] |\n"
                    "                       ((unsigned short)row_bytes[1] << 8);\n"
@@ -576,7 +586,7 @@ TEST_F(FilterTest, BoundedRangeViaAstDifferentialVsNvrtc)
   dbcompiler::BinaryExpression ast_predicate{dbcompiler::BinaryOperator::LOGICAL_AND, gt, lt};
 
   auto const source_predicate = make_predicate(
-    "auto const* col0 = static_cast<int const*>(column_data(cols, 0));\n"
+    "auto const* col0 = static_cast<int const*>(slot_ptr(cols, 0u));\n"
     "  return col0[global_idx] > 100 && col0[global_idx] < 800;");
 
   dbcompiler::FilterCodeContainer ast_code{make_ast_predicate(ast_predicate)};
@@ -632,7 +642,7 @@ TEST_F(FilterTest, SkipsNullsOnComparisonViaAst)
     dbcompiler::BinaryOperator::GREATER, col_for_cmp, lit_500);
   dbcompiler::BinaryExpression predicate{dbcompiler::BinaryOperator::LOGICAL_AND, is_not_null, gt};
 
-  dbcompiler::FilterCodeContainer code{make_ast_predicate(predicate)};
+  dbcompiler::FilterCodeContainer code{make_ast_predicate(predicate, nullable_int32_type)};
   code.compile();
   print_jit_timings("SkipsNullsOnComparisonViaAst", code.jit_timings());
   dbcompiler::FilterOperator filter(&code);
@@ -671,7 +681,7 @@ TEST_F(FilterTest, IsNullKeepsOnlyNullsViaAst)
     0u, dbcompiler::DataType{dbcompiler::DataType::INT32});
   dbcompiler::UnaryExpression predicate{dbcompiler::UnaryOperator::IS_NULL, col0};
 
-  dbcompiler::FilterCodeContainer code{make_ast_predicate(predicate)};
+  dbcompiler::FilterCodeContainer code{make_ast_predicate(predicate, nullable_int32_type)};
   code.compile();
   print_jit_timings("IsNullKeepsOnlyNullsViaAst", code.jit_timings());
   dbcompiler::FilterOperator filter(&code);
@@ -718,7 +728,7 @@ TEST_F(FilterTest, NullableNoMaskFastPathViaAst)
     dbcompiler::BinaryOperator::GREATER, col_for_cmp, lit_500);
   dbcompiler::BinaryExpression predicate{dbcompiler::BinaryOperator::LOGICAL_AND, is_not_null, gt};
 
-  dbcompiler::FilterCodeContainer code{make_ast_predicate(predicate)};
+  dbcompiler::FilterCodeContainer code{make_ast_predicate(predicate, nullable_int32_type)};
   code.compile();
   print_jit_timings("NullableNoMaskFastPathViaAst", code.jit_timings());
   dbcompiler::FilterOperator filter(&code);
@@ -773,7 +783,7 @@ TEST_F(FilterTest, JitTimingsAstColdAndWarm)
 TEST_F(FilterTest, JitTimingsNvrtcColdAndWarm)
 {
   auto const src = make_predicate(
-    "auto const* col0 = static_cast<int const*>(column_data(cols, 0));\n"
+    "auto const* col0 = static_cast<int const*>(slot_ptr(cols, 0u));\n"
     "  return col0[global_idx] > 500;");
 
   dbcompiler::FilterCodeContainer nvrtc_cold{src};
@@ -797,24 +807,32 @@ TEST_F(FilterTest, ChainedFiltersComposePositionList)
 {
   constexpr dbcompiler::SizeType num_rows = 1000;
 
-  // Predicate is identical for both stages, parameterized by a literal threshold; it follows the
-  // canonical "phys = pos_list ? pos_list[row_idx] : row_idx" pattern that an AST emitter would
-  // produce for any column access.
-  auto make_threshold_predicate = [](char const* cmp, int threshold) {
-    return std::string{
-             "auto const* p = column_pos_list(cols, 0);\n"
-             "  auto phys = p ? p[global_idx] : global_idx;\n"
-             "  auto const* v = column_validity(cols, 0);\n"
-             "  if (v && !v[phys]) return false;\n"
-             "  auto const* c = static_cast<int const*>(column_data(cols, 0));\n"
-             "  return c[phys] "} +
+  // Same predicate logic for both stages, parameterized by a literal threshold. The two stages do
+  // not share a source: stage 2's input carries a position list and stage 1's does not, which both
+  // adds the position-list slot and pushes the nullable column's validity from slot 1 to slot 2.
+  // Resolving the row through the list is a property of the schema the fragment is compiled
+  // against, not a runtime branch on a possibly-null pointer.
+  auto make_threshold_predicate = [](char const* cmp, int threshold, bool has_pos_list) {
+    std::string const read_phys =
+      has_pos_list ? "auto const* p = static_cast<unsigned int const*>(slot_ptr(cols, 1u));\n"
+                     "  auto phys = p[global_idx];\n"
+                   : "auto phys = global_idx;\n";
+    char const* validity_slot = has_pos_list ? "2u" : "1u";
+    return read_phys + "  auto const* v = static_cast<signed char const*>(slot_ptr(cols, " +
+           validity_slot +
+           "));\n"
+           "  if (v && !v[phys]) return false;\n"
+           "  auto const* c = static_cast<int const*>(slot_ptr(cols, 0u));\n"
+           "  return c[phys] " +
            cmp + " " + std::to_string(threshold) + ";";
   };
 
-  dbcompiler::FilterCodeContainer code1(make_predicate(make_threshold_predicate(">", 100)));
+  dbcompiler::FilterCodeContainer code1(
+    make_predicate(make_threshold_predicate(">", 100, /*has_pos_list=*/false)));
   code1.compile();
   print_jit_timings("Chained.Stage1", code1.jit_timings());
-  dbcompiler::FilterCodeContainer code2(make_predicate(make_threshold_predicate("<", 800)));
+  dbcompiler::FilterCodeContainer code2(
+    make_predicate(make_threshold_predicate("<", 800, /*has_pos_list=*/true)));
   code2.compile();
   print_jit_timings("Chained.Stage2", code2.jit_timings());
   dbcompiler::FilterOperator filter1(&code1);
@@ -870,7 +888,8 @@ TEST_F(FilterTest, BitpackedColumnGlobalDecodeAndMaterialize)
 {
   constexpr dbcompiler::SizeType num_rows = 5000;  // several tiles plus a ragged tail
   dbcompiler::FilterCodeContainer code(
-    make_predicate("return decode_for_bitpack_global_data<int>(cols, 0, global_idx) % 5 == 0;"));
+    make_predicate("return decode_for_bitpack_slot_i32(cols, slot_ptr(cols, 0u), 0u, global_idx)\n"
+                   "         % 5 == 0;"));
   code.compile();
   print_jit_timings("BitpackedColumnGlobalDecodeAndMaterialize", code.jit_timings());
   dbcompiler::FilterOperator filter(&code);
@@ -915,7 +934,8 @@ TEST_F(FilterTest, BitpackedColumnPreloadedDecode)
 {
   constexpr dbcompiler::SizeType num_rows = 5000;
   dbcompiler::FilterCodeContainer code(make_predicate(
-    "return decode_for_bitpack_staged_data<int>(cols, shared_base, 0u, local_idx) % 5 == 0;"));
+    "return decode_for_bitpack_slot_i32(\n"
+    "           cols, preload_slot_ptr(cols, shared_base, 0u), 0u, local_idx) % 5 == 0;"));
   code.compile();
   print_jit_timings("BitpackedColumnPreloadedDecode", code.jit_timings());
   dbcompiler::FilterOperator filter(&code, /*preload_columns=*/{0});
@@ -947,7 +967,8 @@ TEST_F(FilterTest, PreloadedDenseColumn)
 {
   constexpr dbcompiler::SizeType num_rows = 10000;
   dbcompiler::FilterCodeContainer code(
-    make_predicate("auto const* col0 = preload_column_data<int>(cols, shared_base, 0u);\n"
+    make_predicate("auto const* col0 =\n"
+                   "    static_cast<int const*>(preload_slot_ptr(cols, shared_base, 0u));\n"
                    "  return col0[local_idx] > 500;"));
   code.compile();
   print_jit_timings("PreloadedDenseColumn", code.jit_timings());

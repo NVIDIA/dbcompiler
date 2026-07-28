@@ -140,7 +140,12 @@ endif()
 add_library(dbcompiler
   ${dbcompiler_parquet_sources}
   src/catalog.cpp
+  src/codegen/access_plan.cpp
+  src/codegen/fragment_builder.cpp
+  src/codegen/slot_map.cpp
+  src/compression/codec_spec.cpp
   src/compression/dictionary.cu
+  src/compression/encoded_sequence.cpp
   src/compression/for_bitpack.cu
   src/compression/rle.cu
   src/io/io_cache.cpp

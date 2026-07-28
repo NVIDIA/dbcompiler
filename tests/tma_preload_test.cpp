@@ -153,7 +153,7 @@ extern "C" __device__ void aggregate_update(ColumnLayout const* cols,
                                             unsigned int local_idx,
                                             unsigned int global_idx,
                                             void* aggregate) {
-  auto const* value_col = static_cast<int const*>(column_data(cols->buffer_ptr, 1));
+  auto const* value_col = static_cast<int const*>(slot_ptr(cols, 1u));
   atomicAdd(static_cast<unsigned long long*>(aggregate),
             static_cast<unsigned long long>(static_cast<long long>(value_col[global_idx])));
 }
@@ -171,7 +171,7 @@ extern "C" __device__ bool filter_predicate(ColumnLayout const* cols,
                                             void const* shared_base,
                                             unsigned int local_idx,
                                             unsigned int global_idx) {
-  auto const* filter_col = preload_column_data<int>(cols, shared_base, 0u);
+  auto const* filter_col = static_cast<int const*>(preload_slot_ptr(cols, shared_base, 0u));
   return (filter_col[local_idx] % 3) == 0;
 }
 )";
@@ -220,8 +220,9 @@ extern "C" __device__ void aggregate_update(ColumnLayout const* cols,
                                             unsigned int local_idx,
                                             unsigned int global_idx,
                                             void* aggregate) {
-  unsigned int const code = decode_for_bitpack_staged_pos_list(cols, shared_base, 0u, local_idx);
-  auto const* dict_values = static_cast<int const*>(column_data(cols, 0u));
+  unsigned int const code = static_cast<unsigned int>(decode_for_bitpack_slot_i32(
+    cols, preload_slot_ptr(cols, shared_base, 1u), 1u, local_idx));
+  auto const* dict_values = static_cast<int const*>(slot_ptr(cols, 0u));
   atomicAdd(static_cast<unsigned long long*>(aggregate),
             static_cast<unsigned long long>(static_cast<long long>(dict_values[code])));
 }
@@ -275,11 +276,11 @@ extern "C" __device__ void aggregate_update(ColumnLayout const* cols,
                                             unsigned int global_idx,
                                             void* aggregate) {
   auto const* codes0 =
-    static_cast<unsigned int const*>(preload_column_pos_list(cols, shared_base, 0u));
+    static_cast<unsigned int const*>(preload_slot_ptr(cols, shared_base, 1u));
   auto const* codes1 =
-    static_cast<unsigned int const*>(preload_column_pos_list(cols, shared_base, 1u));
-  auto const* dict0 = static_cast<int const*>(column_data(cols, 0u));
-  auto const* dict1 = static_cast<int const*>(column_data(cols, 1u));
+    static_cast<unsigned int const*>(preload_slot_ptr(cols, shared_base, 3u));
+  auto const* dict0 = static_cast<int const*>(slot_ptr(cols, 0u));
+  auto const* dict1 = static_cast<int const*>(slot_ptr(cols, 2u));
   long long const row_sum = static_cast<long long>(dict0[codes0[local_idx]]) +
                             static_cast<long long>(dict1[codes1[local_idx]]);
   atomicAdd(static_cast<unsigned long long*>(aggregate),
@@ -299,8 +300,8 @@ extern "C" __device__ void aggregate_update(ColumnLayout const* cols,
   // The aliased position-list slots must resolve to one staged slice reserved exactly once:
   // column 1 carries column 0's offset tagged with the alias flag.
   dbcompiler::ColumnLayoutResult const layout = input->column_layout({0u, 1u}, 1024u, stream());
-  EXPECT_EQ(layout.cols.shared_offset[4 * 1 + 2],
-            layout.cols.shared_offset[4 * 0 + 2] | dbcompiler::column_layout_alias_flag);
+  EXPECT_EQ(layout.cols.shared_offset[3],
+            layout.cols.shared_offset[1] | dbcompiler::column_layout_alias_flag);
   EXPECT_EQ(layout.tile_buffer_bytes, 1024u * sizeof(dbcompiler::SizeType) + 16u);
 
   int64_t const device_sum = run_sum_reduce(std::move(input), {0u, 1u}, update_src);
@@ -327,11 +328,10 @@ TEST_F(TmaPreloadTest, ColumnLayoutFillsMetadataForNonPreloadedRleColumn)
   std::unique_ptr<rmm::device_buffer> d_values =
     dbcompiler::test::copy_host_to_device(host_values, stream());
   stream().synchronize();
-  dbcompiler::Buffer rle_data = dbcompiler::encode_rle<int64_t>(
+  dbcompiler::EncodedSequence rle_data = dbcompiler::encode_rle<int64_t>(
     static_cast<int64_t const*>(d_values->data()), 16, stream(), mr());
-  ASSERT_EQ(rle_data.compression(), dbcompiler::Compression::RLE);
-  ASSERT_TRUE(rle_data.compression_metadata().has_value());
-  unsigned int const expected_num_runs = rle_data.compression_metadata()->rle.num_runs;  // 2 runs
+  ASSERT_EQ(rle_data.spec().kind(), dbcompiler::CodecKind::rle);
+  unsigned int const expected_num_runs = rle_data.slot(0).metadata.rle.num_runs;  // 2 runs
 
   std::vector<std::unique_ptr<dbcompiler::Column>> columns;
   columns.push_back(std::make_unique<dbcompiler::Column>(
@@ -344,8 +344,21 @@ TEST_F(TmaPreloadTest, ColumnLayoutFillsMetadataForNonPreloadedRleColumn)
   // not-preloaded sentinel, but its metadata (num_runs) is filled so the probe kernel can use it.
   dbcompiler::ColumnLayoutResult layout;
   ASSERT_NO_THROW(layout = input->column_layout({}, 1024u, stream()));
-  EXPECT_EQ(layout.cols.shared_offset[4 * 0 + 0], dbcompiler::column_layout_not_preloaded);
-  EXPECT_EQ(layout.cols.comp_metadata[4 * 0 + 0].rle.num_runs, expected_num_runs);
+  EXPECT_EQ(layout.cols.shared_offset[0], dbcompiler::column_layout_not_preloaded);
+  EXPECT_EQ(layout.cols.comp_metadata[0].rle.num_runs, expected_num_runs);
+
+  // The RLE column is three nodes, so it holds slots 0..2 and the next column starts at 3. The
+  // interior node has parameters and no payload; the two streams below it have payloads and no
+  // parameters. This is the shape the run-oriented probe kernel addresses by constant offset.
+  EXPECT_EQ(layout.cols.num_slots, 4u);
+  EXPECT_EQ(layout.cols.buffer_ptr[0], nullptr);
+  EXPECT_NE(layout.cols.buffer_ptr[1], nullptr);
+  EXPECT_NE(layout.cols.buffer_ptr[2], nullptr);
+  EXPECT_EQ(layout.cols.buffer_ptr[3], input->column(1)->data());
+  // Interior nodes never stage: only a column's value root or its position list is ever a
+  // candidate, and this column's root is not stageable at all.
+  EXPECT_EQ(layout.cols.shared_offset[1], dbcompiler::column_layout_not_preloaded);
+  EXPECT_EQ(layout.cols.shared_offset[2], dbcompiler::column_layout_not_preloaded);
 
   // Requesting the RLE column for preload still fails loudly (its codec is not stageable).
   EXPECT_THROW((void)input->column_layout({0u}, 1024u, stream()), dbcompiler::NotImplementedError);
@@ -376,7 +389,8 @@ extern "C" __device__ void aggregate_update(ColumnLayout const* cols,
                                             unsigned int local_idx,
                                             unsigned int global_idx,
                                             void* aggregate) {
-  long long const value = decode_for_bitpack_staged_data<long long>(cols, shared_base, 0u, local_idx);
+  long long const value =
+    decode_for_bitpack_slot_i64(cols, preload_slot_ptr(cols, shared_base, 0u), 0u, local_idx);
   atomicAdd(static_cast<unsigned long long*>(aggregate),
             static_cast<unsigned long long>(value));
 }

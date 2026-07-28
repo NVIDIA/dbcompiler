@@ -39,7 +39,9 @@ order by
 #include "tpch_common.hpp"
 
 #include <dbcompiler/catalog.hpp>
+#include <dbcompiler/codegen/fragment_builder.hpp>
 #include <dbcompiler/error.hpp>
+#include <dbcompiler/ltoir_module.hpp>
 #include <dbcompiler/operator/base.hpp>
 #include <dbcompiler/operator/filter.hpp>
 #include <dbcompiler/operator/global_groupby.hpp>
@@ -50,6 +52,7 @@ order by
 #include <dbcompiler/operator/single_emitter.hpp>
 #include <dbcompiler/operator/sort.hpp>
 #include <dbcompiler/operator/table_scan.hpp>
+#include <dbcompiler/plan/column_descriptor.hpp>
 #include <dbcompiler/runtime/compile.hpp>
 #include <dbcompiler/runtime/execute.hpp>
 #include <dbcompiler/table/table.hpp>
@@ -93,21 +96,43 @@ constexpr int orderdate_hi = 8674;
 // col 1 l_commitdate (DATE/int32)
 // col 2 l_receiptdate (DATE/int32)
 
+using dbcompiler::ColumnDescriptor;
+using dbcompiler::DataType;
+using dbcompiler::FragmentBuilder;
+using dbcompiler::FragmentKind;
+using dbcompiler::FragmentSide;
+
+/// The projected orders columns the date filter reads. All are dense and uncompressed.
+std::vector<ColumnDescriptor> orders_descriptors()
+{
+  return {ColumnDescriptor{.type = DataType{DataType::INT64}},
+          ColumnDescriptor{.type = DataType{DataType::DATE}},
+          ColumnDescriptor{.type = DataType{DataType::STRING}}};
+}
+
+/// The single o_orderpriority column the local groupby stage reads. The emit's position list is
+/// resolved by the materialize ahead of it, so the column is dense.
+std::vector<ColumnDescriptor> groupby_key_descriptors()
+{ return {ColumnDescriptor{.type = DataType{DataType::STRING}}}; }
+
+/// The local groupby's output, which the global groupby stage reads: the string group key followed
+/// by the partial count.
+std::vector<ColumnDescriptor> partial_descriptors()
+{
+  return {ColumnDescriptor{.type = DataType{DataType::STRING}},
+          ColumnDescriptor{.type = DataType{DataType::INT64}}};
+}
+
 // o_orderdate >= 1993-07-01 and o_orderdate < 1993-10-01. The scan feeds the filter dense rows, so
 // no position-list resolution is needed here.
-std::string const orders_filter_src = R"(
-#include <dbcompiler/nvrtc/table.cuh>
-
-using namespace dbcompiler;
-
-extern "C" __device__ bool filter_predicate(ColumnLayout const* cols,
-                                            void const* shared_base,
-                                            unsigned int local_idx,
-                                            unsigned int global_idx) {
-  int const orderdate = static_cast<int const*>(column_data(cols, 1))[global_idx];
-  return orderdate >= 8582 && orderdate < 8674;
+dbcompiler::NvrtcSource make_orders_filter_source()
+{
+  return FragmentBuilder{FragmentKind::filter_predicate}
+    .set_columns(FragmentSide::primary, orders_descriptors())
+    .bind("orderdate", 1)
+    .set_body("  return orderdate >= 8582 && orderdate < 8674;")
+    .render("orders_filter.cu");
 }
-)";
 
 // Build-side hasher on o_orderkey (col 0, int64). The filtered orders key is materialized before
 // build, so row_idx directly addresses the key buffer.
@@ -163,68 +188,32 @@ extern "C" __device__ bool row_predicate(void const* const* left_columns,
 // The local groupby consumes materialized o_orderpriority, so the local fragments read it directly.
 // The local output is dense, so the global fragments also read it directly.
 
-std::string const local_groupby_hasher_src = R"(
-#include <dbcompiler/nvrtc/row_hasher.cuh>
-#include <dbcompiler/nvrtc/table.cuh>
-
-using namespace dbcompiler;
-
-extern "C" __device__ unsigned int row_hash(ColumnLayout const* cols,
-                                            void const* shared_base,
-                                            unsigned int local_idx,
-                                            unsigned int global_idx) {
-  auto const* views = static_cast<unsigned long long const*>(column_data(cols, 0));
-  return xxhash32_string(views[global_idx], column_varlen(cols, 0), 0u);
+// Hashes the o_orderpriority group key. The two groupby stages hash a positionally identical key
+// column, so they differ only in the descriptors that resolve it.
+dbcompiler::NvrtcSource make_hasher_source(std::vector<ColumnDescriptor> descriptors)
+{
+  return FragmentBuilder{FragmentKind::row_hash}
+    .set_columns(FragmentSide::primary, std::move(descriptors))
+    .add_include("<dbcompiler/nvrtc/row_hasher.cuh>")
+    .bind("orderpriority", 0)
+    .set_body("  return xxhash32_string(orderpriority, orderpriority_chars, 0u);")
+    .render("row_hash.cu");
 }
-)";
 
-std::string const local_groupby_comparator_src = R"(
-#include <dbcompiler/nvrtc/row_comparator.cuh>
-#include <dbcompiler/nvrtc/table.cuh>
-
-using namespace dbcompiler;
-
-extern "C" __device__ bool row_equal(ColumnLayout const* lhs_cols,
-                                     void const* shared_base,
-                                     unsigned int lhs_local_idx,
-                                     unsigned int lhs_global_idx,
-                                     ColumnLayout const* rhs_cols,
-                                     unsigned int rhs_global_idx) {
-  return string_column_equal(
-           lhs_cols, 0, lhs_global_idx, rhs_cols, 0, rhs_global_idx);
+// Compares the o_orderpriority group key for equality.
+dbcompiler::NvrtcSource make_comparator_source(std::vector<ColumnDescriptor> descriptors)
+{
+  return FragmentBuilder{FragmentKind::row_equal}
+    .set_columns(FragmentSide::primary, descriptors)
+    .set_columns(FragmentSide::secondary, std::move(descriptors))
+    .add_include("<dbcompiler/nvrtc/row_comparator.cuh>")
+    .bind("lhs_orderpriority", 0, FragmentSide::primary)
+    .bind("rhs_orderpriority", 0, FragmentSide::secondary)
+    .set_body(
+      R"(  return string_view_equal(lhs_orderpriority, lhs_orderpriority_chars,
+                           rhs_orderpriority, rhs_orderpriority_chars);)")
+    .render("row_equal.cu");
 }
-)";
-
-std::string const global_groupby_hasher_src = R"(
-#include <dbcompiler/nvrtc/row_hasher.cuh>
-#include <dbcompiler/nvrtc/table.cuh>
-
-using namespace dbcompiler;
-
-extern "C" __device__ unsigned int row_hash(ColumnLayout const* cols,
-                                            void const* shared_base,
-                                            unsigned int local_idx,
-                                            unsigned int global_idx) {
-  auto const* views = static_cast<unsigned long long const*>(column_data(cols, 0));
-  return xxhash32_string(views[global_idx], column_varlen(cols, 0), 0u);
-}
-)";
-
-std::string const global_groupby_comparator_src = R"(
-#include <dbcompiler/nvrtc/row_comparator.cuh>
-
-using namespace dbcompiler;
-
-extern "C" __device__ bool row_equal(ColumnLayout const* lhs_cols,
-                                     void const* shared_base,
-                                     unsigned int lhs_local_idx,
-                                     unsigned int lhs_global_idx,
-                                     ColumnLayout const* rhs_cols,
-                                     unsigned int rhs_global_idx) {
-  return string_column_equal(
-           lhs_cols, 0, lhs_global_idx, rhs_cols, 0, rhs_global_idx);
-}
-)";
 
 // count(*) aggregate: the state is a single int64 counter.
 std::string const count_init_src = R"(
@@ -233,81 +222,56 @@ extern "C" __device__ void aggregate_init(void* state) {
 }
 )";
 
-// Local update folds one matched orders row into the count.
-std::string const count_local_update_src = R"(
-#include <dbcompiler/nvrtc/table.cuh>
-
-using namespace dbcompiler;
-
-extern "C" __device__ void aggregate_update(void* state,
-                                            ColumnLayout const* cols,
-                                            void const* shared_base,
-                                            unsigned int local_idx,
-                                            unsigned int global_idx) {
-  atomicAdd(reinterpret_cast<unsigned long long*>(state), 1ULL);
+// Local update folds one matched orders row into the count; it reads no input column.
+dbcompiler::NvrtcSource make_local_update_source()
+{
+  return FragmentBuilder{FragmentKind::groupby_aggregate_update}
+    .set_columns(FragmentSide::primary, groupby_key_descriptors())
+    .set_body("  atomicAdd(reinterpret_cast<unsigned long long*>(state), 1ULL);")
+    .render("aggregate_update.cu");
 }
-)";
 
 // Global update merges a local partial count (column 1) into the count.
-std::string const count_global_update_src = R"(
-#include <dbcompiler/nvrtc/table.cuh>
-
-using namespace dbcompiler;
-
-extern "C" __device__ void aggregate_update(void* state,
-                                            ColumnLayout const* cols,
-                                            void const* shared_base,
-                                            unsigned int local_idx,
-                                            unsigned int global_idx) {
-  long long const partial =
-    static_cast<long long const*>(column_data(cols, 1))[global_idx];
-  atomicAdd(reinterpret_cast<unsigned long long*>(state), static_cast<unsigned long long>(partial));
+dbcompiler::NvrtcSource make_global_update_source()
+{
+  return FragmentBuilder{FragmentKind::groupby_aggregate_update}
+    .set_columns(FragmentSide::primary, partial_descriptors())
+    .bind("partial", 1)
+    .set_body(R"(  atomicAdd(reinterpret_cast<unsigned long long*>(state),
+            static_cast<unsigned long long>(partial));)")
+    .render("aggregate_update.cu");
 }
-)";
 
 // Local extract: copy the materialized o_orderpriority StringView word into output key column 0 and
 // the count into output column 1. The operator's varlen fixup then compacts the long-string bytes
 // the copied word still references in the source column.
-std::string const local_groupby_extract_src = R"(
-#include <dbcompiler/nvrtc/table.cuh>
-
-using namespace dbcompiler;
-
-extern "C" __device__ void aggregate_extract(ColumnLayout const* input_cols,
-                                             unsigned int input_global_idx,
-                                             void const* state,
-                                             void** output_columns,
-                                             unsigned int output_row_idx,
-                                             unsigned short chunk_idx) {
-  auto const* orderpriority =
-    static_cast<unsigned long long const*>(column_data(input_cols, 0));
-  static_cast<unsigned long long*>(column_data(output_columns, 0))[output_row_idx] =
-    orderpriority[input_global_idx];
+dbcompiler::NvrtcSource make_local_extract_source()
+{
+  return FragmentBuilder{FragmentKind::groupby_aggregate_extract}
+    .set_columns(FragmentSide::primary, groupby_key_descriptors())
+    .bind("orderpriority", 0)
+    .set_body(
+      R"(  static_cast<unsigned long long*>(column_data(output_columns, 0))[output_row_idx] =
+    orderpriority;
   static_cast<long long*>(column_data(output_columns, 1))[output_row_idx] =
-    *static_cast<long long const*>(state);
+    *static_cast<long long const*>(state);)")
+    .render("aggregate_extract.cu");
 }
-)";
 
 // Global extract: write a packed (chunk_idx, row_idx) reference for the string key (resolved
 // against the stored partial chunks by the operator's varlen gather), and copy the merged count.
-std::string const global_groupby_extract_src = R"(
-#include <dbcompiler/nvrtc/table.cuh>
-
-using namespace dbcompiler;
-
-extern "C" __device__ void aggregate_extract(ColumnLayout const* input_cols,
-                                             unsigned int input_global_idx,
-                                             void const* state,
-                                             void** output_columns,
-                                             unsigned int output_row_idx,
-                                             unsigned short chunk_idx) {
-  static_cast<unsigned long long*>(column_data(output_columns, 0))[output_row_idx] =
+dbcompiler::NvrtcSource make_global_extract_source()
+{
+  return FragmentBuilder{FragmentKind::groupby_aggregate_extract}
+    .set_columns(FragmentSide::primary, partial_descriptors())
+    .set_body(
+      R"(  static_cast<unsigned long long*>(column_data(output_columns, 0))[output_row_idx] =
     static_cast<unsigned long long>(chunk_idx) |
     (static_cast<unsigned long long>(input_global_idx) << 16);
   static_cast<long long*>(column_data(output_columns, 1))[output_row_idx] =
-    *static_cast<long long const*>(state);
+    *static_cast<long long const*>(state);)")
+    .render("aggregate_extract.cu");
 }
-)";
 
 double to_ms(std::chrono::steady_clock::duration duration)
 { return std::chrono::duration_cast<std::chrono::microseconds>(duration).count() / 1e3; }
@@ -365,8 +329,7 @@ int main(int argc, char** argv)
   dbcompiler::initialize_jit_compiler();
   auto const jit_start = std::chrono::steady_clock::now();
 
-  dbcompiler::FilterCodeContainer orders_filter_code(
-    dbcompiler::NvrtcSource{orders_filter_src, "orders_filter.cu"});
+  dbcompiler::FilterCodeContainer orders_filter_code(make_orders_filter_source());
   dbcompiler::JoinBuildCodeContainer build_code(
     dbcompiler::NvrtcSource{orderkey_build_hasher_src, "row_hash_left.cu"},
     dbcompiler::JoinBuildSide::left);
@@ -374,17 +337,17 @@ int main(int argc, char** argv)
     dbcompiler::NvrtcSource{orderkey_probe_hasher_src, "row_hash_right.cu"},
     dbcompiler::NvrtcSource{orderkey_predicate_src, "row_predicate.cu"});
   dbcompiler::LocalGroupbyCodeContainer local_code(
-    dbcompiler::NvrtcSource{local_groupby_hasher_src, "row_hash.cu"},
-    dbcompiler::NvrtcSource{local_groupby_comparator_src, "row_equal.cu"},
+    make_hasher_source(groupby_key_descriptors()),
+    make_comparator_source(groupby_key_descriptors()),
     dbcompiler::NvrtcSource{count_init_src, "aggregate_init.cu"},
-    dbcompiler::NvrtcSource{count_local_update_src, "aggregate_update.cu"},
-    dbcompiler::NvrtcSource{local_groupby_extract_src, "aggregate_extract.cu"});
+    make_local_update_source(),
+    make_local_extract_source());
   dbcompiler::GlobalGroupbyCodeContainer global_code(
-    dbcompiler::NvrtcSource{global_groupby_hasher_src, "row_hash.cu"},
-    dbcompiler::NvrtcSource{global_groupby_comparator_src, "row_equal.cu"},
+    make_hasher_source(partial_descriptors()),
+    make_comparator_source(partial_descriptors()),
     dbcompiler::NvrtcSource{count_init_src, "aggregate_init.cu"},
-    dbcompiler::NvrtcSource{count_global_update_src, "aggregate_update.cu"},
-    dbcompiler::NvrtcSource{global_groupby_extract_src, "aggregate_extract.cu"});
+    make_global_update_source(),
+    make_global_extract_source());
 
   dbcompiler::compile_in_parallel(
     {&orders_filter_code, &build_code, &semi_join_code, &local_code, &global_code});

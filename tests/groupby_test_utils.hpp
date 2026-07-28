@@ -14,13 +14,16 @@
 
 #include "test_utils.hpp"
 
+#include <dbcompiler/codegen/slot_map.hpp>
 #include <dbcompiler/operator/global_groupby.hpp>
 #include <dbcompiler/operator/local_groupby.hpp>
+#include <dbcompiler/plan/column_descriptor.hpp>
 #include <dbcompiler/table/string_conversion.hpp>
 #include <dbcompiler/table/table.hpp>
 
 #include <algorithm>
 #include <cstdint>
+#include <format>
 #include <memory>
 #include <string>
 #include <vector>
@@ -39,7 +42,28 @@ struct StringGroupResult {
   int64_t count;
 };
 
-inline std::string const int32_hasher_source = R"(
+// The fragments below address `ColumnLayout` by slot, so each fixture states the shape of the table
+// its fragments run against and splices the resolved slots into the source -- the same thing
+// `FragmentBuilder` does for a query, done by hand because these fragments are hand-written. Every
+// table here is dense (no position lists) and non-nullable, so a column's slots are its value slot
+// plus, for STRING, a varlen slot.
+inline SlotMap dense_slot_map(std::vector<DataType> const& column_types)
+{
+  std::vector<ColumnDescriptor> descriptors;
+  descriptors.reserve(column_types.size());
+  for (DataType const type : column_types) {
+    descriptors.push_back(ColumnDescriptor{.type = type});
+  }
+  return make_slot_map(descriptors);
+}
+
+inline DataType const int32_type{DataType::INT32};
+inline DataType const int64_type{DataType::INT64};
+inline DataType const string_type{DataType::STRING};
+
+inline std::string int32_hasher_source(unsigned int key_slot)
+{
+  return std::format(R"(
 #include <dbcompiler/nvrtc/row_hasher.cuh>
 #include <dbcompiler/nvrtc/table.cuh>
 
@@ -48,13 +72,17 @@ using namespace dbcompiler;
 extern "C" __device__ unsigned int row_hash(ColumnLayout const* cols,
                                             void const* shared_base,
                                             unsigned int local_idx,
-                                            unsigned int global_idx) {
-  auto const* keys = static_cast<int const*>(column_data(cols->buffer_ptr, 0));
+                                            unsigned int global_idx) {{
+  auto const* keys = static_cast<int const*>(slot_ptr(cols, {}u));
   return xxhash32(static_cast<unsigned int>(keys[global_idx]), 0u);
+}}
+)",
+                     key_slot);
 }
-)";
 
-inline std::string const int32_comparator_source = R"(
+inline std::string int32_comparator_source(unsigned int key_slot)
+{
+  return std::format(R"(
 #include <dbcompiler/nvrtc/table.cuh>
 
 using namespace dbcompiler;
@@ -64,12 +92,14 @@ extern "C" __device__ bool row_equal(ColumnLayout const* lhs_cols,
                                      unsigned int lhs_local_idx,
                                      unsigned int lhs_global_idx,
                                      ColumnLayout const* rhs_cols,
-                                     unsigned int rhs_global_idx) {
-  auto const* lhs_keys = static_cast<int const*>(column_data(lhs_cols->buffer_ptr, 0));
-  auto const* rhs_keys = static_cast<int const*>(column_data(rhs_cols->buffer_ptr, 0));
+                                     unsigned int rhs_global_idx) {{
+  auto const* lhs_keys = static_cast<int const*>(slot_ptr(lhs_cols, {0}u));
+  auto const* rhs_keys = static_cast<int const*>(slot_ptr(rhs_cols, {0}u));
   return lhs_keys[lhs_global_idx] == rhs_keys[rhs_global_idx];
+}}
+)",
+                     key_slot);
 }
-)";
 
 // Common preamble prepended to every aggregate fragment: the table-access helpers plus the
 // AggState layout shared by aggregate_init, aggregate_update, and aggregate_extract.
@@ -92,52 +122,69 @@ extern "C" __device__ void aggregate_init(void* state) {
 }
 )";
 
-inline std::string const raw_update_source = agg_preamble_source + R"(
+inline std::string raw_update_source(unsigned int value_slot)
+{
+  return agg_preamble_source + std::format(R"(
 extern "C" __device__ void aggregate_update(void* state,
                                             ColumnLayout const* cols,
                                             void const* shared_base,
                                             unsigned int local_idx,
-                                            unsigned int global_idx) {
+                                            unsigned int global_idx) {{
   auto* agg = static_cast<AggState*>(state);
-  auto const* values = static_cast<long long const*>(column_data(cols->buffer_ptr, 1));
+  auto const* values = static_cast<long long const*>(slot_ptr(cols, {}u));
   atomicAdd(reinterpret_cast<unsigned long long*>(&agg->sum),
             static_cast<unsigned long long>(values[global_idx]));
   atomicAdd(reinterpret_cast<unsigned long long*>(&agg->count), 1ULL);
+}}
+)",
+                                           value_slot);
 }
-)";
 
-inline std::string const partial_update_source = agg_preamble_source + R"(
+inline std::string partial_update_source(unsigned int sum_slot, unsigned int count_slot)
+{
+  return agg_preamble_source + std::format(R"(
 extern "C" __device__ void aggregate_update(void* state,
                                             ColumnLayout const* cols,
                                             void const* shared_base,
                                             unsigned int local_idx,
-                                            unsigned int global_idx) {
+                                            unsigned int global_idx) {{
   auto* agg = static_cast<AggState*>(state);
-  auto const* sums = static_cast<long long const*>(column_data(cols->buffer_ptr, 1));
-  auto const* counts = static_cast<long long const*>(column_data(cols->buffer_ptr, 2));
+  auto const* sums = static_cast<long long const*>(slot_ptr(cols, {}u));
+  auto const* counts = static_cast<long long const*>(slot_ptr(cols, {}u));
   atomicAdd(reinterpret_cast<unsigned long long*>(&agg->sum),
             static_cast<unsigned long long>(sums[global_idx]));
   atomicAdd(reinterpret_cast<unsigned long long*>(&agg->count),
             static_cast<unsigned long long>(counts[global_idx]));
+}}
+)",
+                                           sum_slot,
+                                           count_slot);
 }
-)";
 
-inline std::string const extract_source = agg_preamble_source + R"(
+inline std::string extract_source(unsigned int key_slot)
+{
+  // Output columns are written through the interleaved `void**` ABI, which is four entries per
+  // column and unaffected by the input layout's slots.
+  return agg_preamble_source + std::format(R"(
 extern "C" __device__ void aggregate_extract(ColumnLayout const* input_cols,
                                              unsigned int input_global_idx,
                                              void const* state,
                                              void** output_columns,
                                              unsigned int output_row_idx,
-                                             unsigned short chunk_idx) {
+                                             unsigned short chunk_idx) {{
   static_cast<int*>(column_data(output_columns, 0))[output_row_idx] =
-    static_cast<int const*>(column_data(input_cols->buffer_ptr, 0))[input_global_idx];
+    static_cast<int const*>(slot_ptr(input_cols, {}u))[input_global_idx];
   auto const* agg = static_cast<AggState const*>(state);
   static_cast<long long*>(column_data(output_columns, 1))[output_row_idx] = agg->sum;
   static_cast<long long*>(column_data(output_columns, 2))[output_row_idx] = agg->count;
+}}
+)",
+                                           key_slot);
 }
-)";
 
-inline std::string const even_key_filter_source = R"(
+inline std::string even_key_filter_source(unsigned int key_slot)
+{
+  return std::format(R"(
 #include <dbcompiler/nvrtc/table.cuh>
 
 using namespace dbcompiler;
@@ -145,15 +192,17 @@ using namespace dbcompiler;
 extern "C" __device__ bool filter_predicate(ColumnLayout const* cols,
                                             void const* shared_base,
                                             unsigned int local_idx,
-                                            unsigned int global_idx) {
-  auto const* keys = static_cast<int const*>(column_data(cols->buffer_ptr, 0));
+                                            unsigned int global_idx) {{
+  auto const* keys = static_cast<int const*>(slot_ptr(cols, {}u));
   return (keys[global_idx] % 2) == 0;
+}}
+)",
+                     key_slot);
 }
-)";
 
-inline std::string string_key_hasher_source(SizeType source_col_idx)
+inline std::string string_key_hasher_source(unsigned int key_slot, unsigned int key_varlen_slot)
 {
-  return R"(
+  return std::format(R"(
 #include <dbcompiler/nvrtc/row_hasher.cuh>
 #include <dbcompiler/nvrtc/table.cuh>
 
@@ -162,20 +211,19 @@ using namespace dbcompiler;
 extern "C" __device__ unsigned int row_hash(ColumnLayout const* cols,
                                             void const* shared_base,
                                             unsigned int local_idx,
-                                            unsigned int global_idx) {
-  constexpr unsigned int source_col_idx = )" +
-         std::to_string(source_col_idx) + R"(;
-  auto const* views =
-    static_cast<unsigned long long const*>(column_data(cols->buffer_ptr, source_col_idx));
-  return fnv1a_string(
-    views[global_idx], column_varlen(cols->buffer_ptr, source_col_idx), 2166136261u);
-}
-)";
+                                            unsigned int global_idx) {{
+  auto const* views = static_cast<unsigned long long const*>(slot_ptr(cols, {}u));
+  auto const* chars = static_cast<char const*>(slot_ptr(cols, {}u));
+  return fnv1a_string(views[global_idx], chars, 2166136261u);
+}}
+)",
+                     key_slot,
+                     key_varlen_slot);
 }
 
-inline std::string string_key_comparator_source(SizeType source_col_idx)
+inline std::string string_key_comparator_source(unsigned int key_slot, unsigned int key_varlen_slot)
 {
-  return R"(
+  return std::format(R"(
 #include <dbcompiler/nvrtc/row_comparator.cuh>
 #include <dbcompiler/nvrtc/table.cuh>
 
@@ -186,53 +234,37 @@ extern "C" __device__ bool row_equal(ColumnLayout const* lhs_cols,
                                      unsigned int lhs_local_idx,
                                      unsigned int lhs_global_idx,
                                      ColumnLayout const* rhs_cols,
-                                     unsigned int rhs_global_idx) {
-  constexpr unsigned int source_col_idx = )" +
-         std::to_string(source_col_idx) + R"(;
-  return string_column_equal(lhs_cols->buffer_ptr,
-                             source_col_idx,
-                             lhs_global_idx,
-                             rhs_cols->buffer_ptr,
-                             source_col_idx,
-                             rhs_global_idx);
-}
-)";
+                                     unsigned int rhs_global_idx) {{
+  auto const* lhs_views = static_cast<unsigned long long const*>(slot_ptr(lhs_cols, {0}u));
+  auto const* rhs_views = static_cast<unsigned long long const*>(slot_ptr(rhs_cols, {0}u));
+  return string_view_equal(lhs_views[lhs_global_idx],
+                           static_cast<char const*>(slot_ptr(lhs_cols, {1}u)),
+                           rhs_views[rhs_global_idx],
+                           static_cast<char const*>(slot_ptr(rhs_cols, {1}u)));
+}}
+)",
+                     key_slot,
+                     key_varlen_slot);
 }
 
-inline std::string const mapped_string_raw_update_source = agg_preamble_source + R"(
-extern "C" __device__ void aggregate_update(void* state,
-                                            ColumnLayout const* cols,
-                                            void const* shared_base,
-                                            unsigned int local_idx,
-                                            unsigned int global_idx) {
-  auto* agg = static_cast<AggState*>(state);
-  auto const* values = static_cast<long long const*>(column_data(cols->buffer_ptr, 2));
-  atomicAdd(reinterpret_cast<unsigned long long*>(&agg->sum),
-            static_cast<unsigned long long>(values[global_idx]));
-  atomicAdd(reinterpret_cast<unsigned long long*>(&agg->count), 1ULL);
-}
-)";
-
-inline std::string mapped_string_local_extract_source(SizeType source_col_idx)
+inline std::string mapped_string_local_extract_source(unsigned int key_slot)
 {
-  return agg_preamble_source + R"(
+  return agg_preamble_source + std::format(R"(
 extern "C" __device__ void aggregate_extract(ColumnLayout const* input_cols,
                                              unsigned int input_global_idx,
                                              void const* state,
                                              void** output_columns,
                                              unsigned int output_row_idx,
-                                             unsigned short chunk_idx) {
-  constexpr unsigned int source_col_idx = )" +
-         std::to_string(source_col_idx) + R"(;
-  auto const* input_views =
-    static_cast<unsigned long long const*>(column_data(input_cols->buffer_ptr, source_col_idx));
+                                             unsigned short chunk_idx) {{
+  auto const* input_views = static_cast<unsigned long long const*>(slot_ptr(input_cols, {}u));
   static_cast<unsigned long long*>(column_data(output_columns, 0))[output_row_idx] =
     input_views[input_global_idx];
   auto const* agg = static_cast<AggState const*>(state);
   static_cast<long long*>(column_data(output_columns, 1))[output_row_idx] = agg->sum;
   static_cast<long long*>(column_data(output_columns, 2))[output_row_idx] = agg->count;
-}
-)";
+}}
+)",
+                                           key_slot);
 }
 
 inline std::string const string_global_extract_source = agg_preamble_source + R"(
@@ -358,77 +390,107 @@ inline std::vector<StringGroupResult> read_string_results(Table const& table,
   return results;
 }
 
+// (INT32 key, INT64 value): the shape `make_key_value_table` builds.
+inline SlotMap key_value_slots() { return dense_slot_map({int32_type, int64_type}); }
+
+// (INT32 key, INT64 sum, INT64 count): a local groupby's output, and a partial aggregation's input.
+inline SlotMap int32_partial_slots()
+{ return dense_slot_map({int32_type, int64_type, int64_type}); }
+
+// (INT32 filler, STRING key, INT64 value): the shape `make_mapped_string_value_table` builds. The
+// key sits behind the filler and carries a varlen slot, so the value lands at slot 3, not 2 --
+// exactly the arithmetic a hand-written fragment must not guess at.
+inline SlotMap mapped_string_slots()
+{ return dense_slot_map({int32_type, string_type, int64_type}); }
+
+// (STRING key, INT64 sum, INT64 count): a string-keyed local groupby's output.
+inline SlotMap string_partial_slots()
+{ return dense_slot_map({string_type, int64_type, int64_type}); }
+
 inline LocalGroupbyCodeContainer make_local_code(bool use_preagg = false)
 {
-  return LocalGroupbyCodeContainer{NvrtcSource{int32_hasher_source, "row_hash.cu"},
-                                   NvrtcSource{int32_comparator_source, "row_equal.cu"},
-                                   NvrtcSource{init_source, "aggregate_init.cu"},
-                                   NvrtcSource{raw_update_source, "aggregate_update.cu"},
-                                   NvrtcSource{extract_source, "aggregate_extract.cu"},
-                                   use_preagg};
+  SlotMap const slots = key_value_slots();
+  return LocalGroupbyCodeContainer{
+    NvrtcSource{int32_hasher_source(slots.columns[0].data), "row_hash.cu"},
+    NvrtcSource{int32_comparator_source(slots.columns[0].data), "row_equal.cu"},
+    NvrtcSource{init_source, "aggregate_init.cu"},
+    NvrtcSource{raw_update_source(slots.columns[1].data), "aggregate_update.cu"},
+    NvrtcSource{extract_source(slots.columns[0].data), "aggregate_extract.cu"},
+    use_preagg};
 }
 
 inline LocalGroupbyCodeContainer make_mapped_string_local_code(bool use_preagg = false)
 {
-  constexpr SizeType source_col_idx = 1;
+  SlotMap const slots    = mapped_string_slots();
+  ColumnSlots const& key = slots.columns[1];
   return LocalGroupbyCodeContainer{
-    NvrtcSource{string_key_hasher_source(source_col_idx), "row_hash.cu"},
-    NvrtcSource{string_key_comparator_source(source_col_idx), "row_equal.cu"},
+    NvrtcSource{string_key_hasher_source(key.data, key.varlen), "row_hash.cu"},
+    NvrtcSource{string_key_comparator_source(key.data, key.varlen), "row_equal.cu"},
     NvrtcSource{init_source, "aggregate_init.cu"},
-    NvrtcSource{mapped_string_raw_update_source, "aggregate_update.cu"},
-    NvrtcSource{mapped_string_local_extract_source(source_col_idx), "aggregate_extract.cu"},
+    NvrtcSource{raw_update_source(slots.columns[2].data), "aggregate_update.cu"},
+    NvrtcSource{mapped_string_local_extract_source(key.data), "aggregate_extract.cu"},
     use_preagg};
 }
 
 inline LocalGroupbyCodeContainer make_filtered_local_code(bool use_preagg = false)
 {
-  return LocalGroupbyCodeContainer{NvrtcSource{int32_hasher_source, "row_hash.cu"},
-                                   NvrtcSource{int32_comparator_source, "row_equal.cu"},
-                                   NvrtcSource{init_source, "aggregate_init.cu"},
-                                   NvrtcSource{raw_update_source, "aggregate_update.cu"},
-                                   NvrtcSource{extract_source, "aggregate_extract.cu"},
-                                   NvrtcSource{even_key_filter_source, "filter_predicate.cu"},
-                                   use_preagg};
+  SlotMap const slots = key_value_slots();
+  return LocalGroupbyCodeContainer{
+    NvrtcSource{int32_hasher_source(slots.columns[0].data), "row_hash.cu"},
+    NvrtcSource{int32_comparator_source(slots.columns[0].data), "row_equal.cu"},
+    NvrtcSource{init_source, "aggregate_init.cu"},
+    NvrtcSource{raw_update_source(slots.columns[1].data), "aggregate_update.cu"},
+    NvrtcSource{extract_source(slots.columns[0].data), "aggregate_extract.cu"},
+    NvrtcSource{even_key_filter_source(slots.columns[0].data), "filter_predicate.cu"},
+    use_preagg};
 }
 
 inline GlobalGroupbyCodeContainer make_mapped_string_global_raw_code()
 {
-  constexpr SizeType source_col_idx = 1;
+  SlotMap const slots    = mapped_string_slots();
+  ColumnSlots const& key = slots.columns[1];
   return GlobalGroupbyCodeContainer{
-    NvrtcSource{string_key_hasher_source(source_col_idx), "row_hash.cu"},
-    NvrtcSource{string_key_comparator_source(source_col_idx), "row_equal.cu"},
+    NvrtcSource{string_key_hasher_source(key.data, key.varlen), "row_hash.cu"},
+    NvrtcSource{string_key_comparator_source(key.data, key.varlen), "row_equal.cu"},
     NvrtcSource{init_source, "aggregate_init.cu"},
-    NvrtcSource{mapped_string_raw_update_source, "aggregate_update.cu"},
+    NvrtcSource{raw_update_source(slots.columns[2].data), "aggregate_update.cu"},
     NvrtcSource{string_global_extract_source, "aggregate_extract.cu"}};
 }
 
 inline GlobalGroupbyCodeContainer make_string_global_partial_code()
 {
-  constexpr SizeType source_col_idx = 0;
+  SlotMap const slots    = string_partial_slots();
+  ColumnSlots const& key = slots.columns[0];
   return GlobalGroupbyCodeContainer{
-    NvrtcSource{string_key_hasher_source(source_col_idx), "row_hash.cu"},
-    NvrtcSource{string_key_comparator_source(source_col_idx), "row_equal.cu"},
+    NvrtcSource{string_key_hasher_source(key.data, key.varlen), "row_hash.cu"},
+    NvrtcSource{string_key_comparator_source(key.data, key.varlen), "row_equal.cu"},
     NvrtcSource{init_source, "aggregate_init.cu"},
-    NvrtcSource{partial_update_source, "aggregate_update.cu"},
+    NvrtcSource{partial_update_source(slots.columns[1].data, slots.columns[2].data),
+                "aggregate_update.cu"},
     NvrtcSource{string_global_extract_source, "aggregate_extract.cu"}};
 }
 
 inline GlobalGroupbyCodeContainer make_global_raw_code()
 {
-  return GlobalGroupbyCodeContainer{NvrtcSource{int32_hasher_source, "row_hash.cu"},
-                                    NvrtcSource{int32_comparator_source, "row_equal.cu"},
-                                    NvrtcSource{init_source, "aggregate_init.cu"},
-                                    NvrtcSource{raw_update_source, "aggregate_update.cu"},
-                                    NvrtcSource{extract_source, "aggregate_extract.cu"}};
+  SlotMap const slots = key_value_slots();
+  return GlobalGroupbyCodeContainer{
+    NvrtcSource{int32_hasher_source(slots.columns[0].data), "row_hash.cu"},
+    NvrtcSource{int32_comparator_source(slots.columns[0].data), "row_equal.cu"},
+    NvrtcSource{init_source, "aggregate_init.cu"},
+    NvrtcSource{raw_update_source(slots.columns[1].data), "aggregate_update.cu"},
+    NvrtcSource{extract_source(slots.columns[0].data), "aggregate_extract.cu"}};
 }
 
 inline GlobalGroupbyCodeContainer make_global_partial_code()
 {
-  return GlobalGroupbyCodeContainer{NvrtcSource{int32_hasher_source, "row_hash.cu"},
-                                    NvrtcSource{int32_comparator_source, "row_equal.cu"},
-                                    NvrtcSource{init_source, "aggregate_init.cu"},
-                                    NvrtcSource{partial_update_source, "aggregate_update.cu"},
-                                    NvrtcSource{extract_source, "aggregate_extract.cu"}};
+  SlotMap const slots = int32_partial_slots();
+  return GlobalGroupbyCodeContainer{
+    NvrtcSource{int32_hasher_source(slots.columns[0].data), "row_hash.cu"},
+    NvrtcSource{int32_comparator_source(slots.columns[0].data), "row_equal.cu"},
+    NvrtcSource{init_source, "aggregate_init.cu"},
+    NvrtcSource{partial_update_source(slots.columns[1].data, slots.columns[2].data),
+                "aggregate_update.cu"},
+    NvrtcSource{extract_source(slots.columns[0].data), "aggregate_extract.cu"}};
 }
 
 }  // namespace dbcompiler::test::groupby

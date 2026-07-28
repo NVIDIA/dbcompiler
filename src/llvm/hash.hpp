@@ -44,7 +44,8 @@ namespace dbcompiler {
 /**
  * @brief Defines or returns the internal string-key hash helper.
  *
- * The helper has signature `uint32_t dbc_string_key_hash(ptr columns, i32 col, i32 row, i32 seed)`.
+ * The helper has signature `uint32_t dbc_string_key_hash(ptr columns, i32 data_slot,
+ * i32 varlen_slot, i32 row, i32 seed)`.
  * Short strings hash their masked 8-byte StringView word as a u64; long strings fold
  * ceil(len / 4) zero-padded 32-bit words through the xxHash32 small-input round, then mix in the
  * length and avalanche.

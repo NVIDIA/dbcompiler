@@ -12,7 +12,9 @@
 
 #pragma once
 
+#include <dbcompiler/codegen/slot_map.hpp>
 #include <dbcompiler/nvrtc/table.hpp>
+#include <dbcompiler/plan/column_descriptor.hpp>
 #include <dbcompiler/table/column.hpp>
 
 #include <rmm/cuda_stream_view.hpp>
@@ -99,13 +101,35 @@ class Table {
     rmm::cuda_stream_view stream, rmm::device_async_resource_ref mr);
 
   /**
+   * @brief Describes this table's columns as the code generators see them.
+   *
+   * The descriptors observe what the columns physically are -- element type, position-list
+   * presence, and per-buffer codec. Code generation runs before any data exists and so states the
+   * same shape by hand; the two must agree, because the slot assignment both sides derive from
+   * them has to come out identical.
+   *
+   * @return One descriptor per column, in column order.
+   */
+  [[nodiscard]] std::vector<ColumnDescriptor> column_descriptors() const;
+
+  /**
+   * @brief Assigns `ColumnLayout` slots to this table's columns.
+   *
+   * @throw LogicError if the assignment does not fit `column_layout_max_slots`.
+   *
+   * @return The per-column slot assignment and the total slot count.
+   */
+  [[nodiscard]] SlotMap slot_map() const;
+
+  /**
    * @brief Builds the kernel `ColumnLayout` descriptor for this table.
    *
-   * A preloaded column stages its fixed-width data buffer or, when position-list-backed, its
-   * position list. Each preloaded column must be fixed-width (<= 8 bytes), non-STRING, and without
-   * a validity mask (throws `NotImplementedError` otherwise).
+   * Slots are assigned by `slot_map()`, so a buffer lands where every code generation backend
+   * expects to find it. A preloaded column stages its fixed-width data buffer or, when
+   * position-list-backed, its position list. Each preloaded column must be fixed-width (<= 8
+   * bytes), non-STRING, and without a validity mask (throws `NotImplementedError` otherwise).
    *
-   * The number of columns must not exceed `column_layout_max_columns`.
+   * The table's total slot count must not exceed `column_layout_max_slots`.
    *
    * @param[in] preload_columns Input-column indices to stage into shared memory.
    * @param[in] tile_rows       Rows per staged tile. Must be a positive multiple of 128.

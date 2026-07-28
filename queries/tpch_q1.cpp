@@ -39,13 +39,16 @@ order by
 #include "tpch_common.hpp"
 
 #include <dbcompiler/catalog.hpp>
+#include <dbcompiler/codegen/fragment_builder.hpp>
 #include <dbcompiler/error.hpp>
+#include <dbcompiler/ltoir_module.hpp>
 #include <dbcompiler/operator/base.hpp>
 #include <dbcompiler/operator/global_groupby.hpp>
 #include <dbcompiler/operator/local_groupby.hpp>
 #include <dbcompiler/operator/single_emitter.hpp>
 #include <dbcompiler/operator/sort.hpp>
 #include <dbcompiler/operator/table_scan.hpp>
+#include <dbcompiler/plan/column_descriptor.hpp>
 #include <dbcompiler/runtime/compile.hpp>
 #include <dbcompiler/runtime/execute.hpp>
 #include <dbcompiler/table/table.hpp>
@@ -77,73 +80,51 @@ constexpr dbcompiler::SizeType chunk_size = 200'000'000;
 //   col 5: l_tax            (DECIMAL64 scale 2, stored as int64)
 //   col 6: l_shipdate       (DATE,             stored as int32 days-since-epoch)
 
-// Filter literal:
-//   date '1998-12-01' - interval '90' day = 1998-09-02 -> days <= 10471
-std::string const filter_src = R"(
-#include <dbcompiler/nvrtc/table.cuh>
+using dbcompiler::ColumnDescriptor;
+using dbcompiler::DataType;
+using dbcompiler::FragmentBuilder;
+using dbcompiler::FragmentKind;
+using dbcompiler::FragmentSide;
 
-using namespace dbcompiler;
-
-extern "C" __device__ bool filter_predicate(ColumnLayout const* cols,
-                                            void const* shared_base,
-                                            unsigned int local_idx,
-                                            unsigned int global_idx) {
-  int const shipdate = static_cast<int const*>(column_data(cols, 6))[global_idx];
-  return shipdate <= 10471;
+/// The projected lineitem columns the local groupby stage reads. All are dense and uncompressed.
+std::vector<ColumnDescriptor> lineitem_descriptors()
+{
+  return {ColumnDescriptor{.type = DataType{DataType::STRING}},
+          ColumnDescriptor{.type = DataType{DataType::STRING}},
+          ColumnDescriptor{.type = DataType{DataType::DECIMAL64, /*scale=*/2}},
+          ColumnDescriptor{.type = DataType{DataType::DECIMAL64, /*scale=*/2}},
+          ColumnDescriptor{.type = DataType{DataType::DECIMAL64, /*scale=*/2}},
+          ColumnDescriptor{.type = DataType{DataType::DECIMAL64, /*scale=*/2}},
+          ColumnDescriptor{.type = DataType{DataType::DATE}}};
 }
-)";
 
-// Hash the two string group keys, l_returnflag (col 0) and l_linestatus (col 1), by chaining
-// xxHash32 across both StringView words.
-std::string const string_key_hasher_src = R"(
-#include <dbcompiler/nvrtc/row_hasher.cuh>
-#include <dbcompiler/nvrtc/table.cuh>
-
-using namespace dbcompiler;
-
-extern "C" __device__ unsigned int row_hash(ColumnLayout const* cols,
-                                            void const* shared_base,
-                                            unsigned int local_idx,
-                                            unsigned int global_idx) {
-  auto const* returnflag_views =
-    static_cast<unsigned long long const*>(column_data(cols, 0));
-  auto const* linestatus_views =
-    static_cast<unsigned long long const*>(column_data(cols, 1));
-  unsigned int hash =
-    xxhash32_string(returnflag_views[global_idx], column_varlen(cols, 0), 0u);
-  hash = xxhash32_string(linestatus_views[global_idx], column_varlen(cols, 1), hash);
-  return hash;
+/// The local groupby's output, which the global groupby stage reads: the two string group keys
+/// followed by the six partial aggregates.
+std::vector<ColumnDescriptor> partial_descriptors()
+{
+  return {ColumnDescriptor{.type = DataType{DataType::STRING}},
+          ColumnDescriptor{.type = DataType{DataType::STRING}},
+          ColumnDescriptor{.type = DataType{DataType::DECIMAL64, /*scale=*/2}},
+          ColumnDescriptor{.type = DataType{DataType::DECIMAL64, /*scale=*/2}},
+          ColumnDescriptor{.type = DataType{DataType::DECIMAL64, /*scale=*/4}},
+          ColumnDescriptor{.type = DataType{DataType::DECIMAL64, /*scale=*/4}},
+          ColumnDescriptor{.type = DataType{DataType::DECIMAL64, /*scale=*/2}},
+          ColumnDescriptor{.type = DataType{DataType::INT64}}};
 }
-)";
 
-// Compare the two string group keys, l_returnflag (col 0) and l_linestatus (col 1), for equality.
-std::string const string_key_comparator_src = R"(
-#include <dbcompiler/nvrtc/row_comparator.cuh>
+// The aggregate state layout, shared by the local and global groupby stages: both allocate a
+// sizeof(int64_t) * 6 slot, run the same init fragment over it, and accumulate into this struct.
+std::string const agg_state_decl = R"(struct AggState {
+  long long sum_qty;
+  long long sum_base_price;
+  long long sum_disc_price;
+  long long sum_charge;
+  long long sum_discount;
+  long long count_order;
+};)";
 
-using namespace dbcompiler;
-
-extern "C" __device__ bool row_equal(ColumnLayout const* lhs_cols,
-                                     void const* shared_base,
-                                     unsigned int lhs_local_idx,
-                                     unsigned int lhs_global_idx,
-                                     ColumnLayout const* rhs_cols,
-                                     unsigned int rhs_global_idx) {
-  return string_column_equal(
-           lhs_cols, 0, lhs_global_idx, rhs_cols, 0, rhs_global_idx) &&
-         string_column_equal(
-           lhs_cols, 1, lhs_global_idx, rhs_cols, 1, rhs_global_idx);
-}
-)";
-
-// Common preamble prepended to every Q1 aggregate fragment: the table-access helpers plus the
-// AggState layout. The AggState layout is shared by the local and global groupby stages -- both
-// allocate a sizeof(int64_t) * 6 aggregate slot, run this same init_src over it, and accumulate
-// into this exact struct.
-std::string const agg_preamble_src = R"(
-#include <dbcompiler/nvrtc/table.cuh>
-
-using namespace dbcompiler;
-
+// The init fragment touches no input columns, so it is plain source rather than a built fragment.
+std::string const init_src = R"(
 struct AggState {
   long long sum_qty;
   long long sum_base_price;
@@ -152,9 +133,7 @@ struct AggState {
   long long sum_discount;
   long long count_order;
 };
-)";
 
-std::string const init_src = agg_preamble_src + R"(
 extern "C" __device__ void aggregate_init(void* state) {
   auto* aggregate = static_cast<AggState*>(state);
   aggregate->sum_qty = 0;
@@ -166,20 +145,61 @@ extern "C" __device__ void aggregate_init(void* state) {
 }
 )";
 
-std::string const local_update_src = agg_preamble_src + R"(
-extern "C" __device__ void aggregate_update(void* state,
-                                            ColumnLayout const* cols,
-                                            void const* shared_base,
-                                            unsigned int local_idx,
-                                            unsigned int global_idx) {
-  auto* aggregate = static_cast<AggState*>(state);
-  long long const quantity =
-    static_cast<long long const*>(column_data(cols, 2))[global_idx];
-  long long const extendedprice =
-    static_cast<long long const*>(column_data(cols, 3))[global_idx];
-  long long const discount =
-    static_cast<long long const*>(column_data(cols, 4))[global_idx];
-  long long const tax = static_cast<long long const*>(column_data(cols, 5))[global_idx];
+// Filter literal:
+//   date '1998-12-01' - interval '90' day = 1998-09-02 -> days <= 10471
+dbcompiler::NvrtcSource make_filter_source()
+{
+  return FragmentBuilder{FragmentKind::filter_predicate}
+    .set_columns(FragmentSide::primary, lineitem_descriptors())
+    .bind("shipdate", 6)
+    .set_body("  return shipdate <= 10471;")
+    .render("filter_predicate.cu");
+}
+
+// Hashes the two string group keys by chaining xxHash32 across both StringView words. The two
+// groupby stages hash positionally identical key columns, so they differ only in the descriptors
+// that resolve them.
+dbcompiler::NvrtcSource make_hasher_source(std::vector<ColumnDescriptor> descriptors)
+{
+  return FragmentBuilder{FragmentKind::row_hash}
+    .set_columns(FragmentSide::primary, std::move(descriptors))
+    .add_include("<dbcompiler/nvrtc/row_hasher.cuh>")
+    .bind("returnflag", 0)
+    .bind("linestatus", 1)
+    .set_body(R"(  unsigned int const hash = xxhash32_string(returnflag, returnflag_chars, 0u);
+  return xxhash32_string(linestatus, linestatus_chars, hash);)")
+    .render("row_hash.cu");
+}
+
+// Compares the two string group keys for equality.
+dbcompiler::NvrtcSource make_comparator_source(std::vector<ColumnDescriptor> descriptors)
+{
+  return FragmentBuilder{FragmentKind::row_equal}
+    .set_columns(FragmentSide::primary, descriptors)
+    .set_columns(FragmentSide::secondary, std::move(descriptors))
+    .add_include("<dbcompiler/nvrtc/row_comparator.cuh>")
+    .bind("lhs_returnflag", 0, FragmentSide::primary)
+    .bind("lhs_linestatus", 1, FragmentSide::primary)
+    .bind("rhs_returnflag", 0, FragmentSide::secondary)
+    .bind("rhs_linestatus", 1, FragmentSide::secondary)
+    .set_body(
+      R"(  return string_view_equal(lhs_returnflag, lhs_returnflag_chars,
+                           rhs_returnflag, rhs_returnflag_chars) &&
+         string_view_equal(lhs_linestatus, lhs_linestatus_chars,
+                           rhs_linestatus, rhs_linestatus_chars);)")
+    .render("row_equal.cu");
+}
+
+dbcompiler::NvrtcSource make_local_update_source()
+{
+  return FragmentBuilder{FragmentKind::groupby_aggregate_update}
+    .set_columns(FragmentSide::primary, lineitem_descriptors())
+    .add_preamble(agg_state_decl)
+    .bind("quantity", 2)
+    .bind("extendedprice", 3)
+    .bind("discount", 4)
+    .bind("tax", 5)
+    .set_body(R"(  auto* aggregate = static_cast<AggState*>(state);
   long long const discount_multiplier = 100 - discount;
   long long const tax_multiplier = 100 + tax;
   long long const disc_price = extendedprice * discount_multiplier;
@@ -195,30 +215,22 @@ extern "C" __device__ void aggregate_update(void* state,
             static_cast<unsigned long long>(charge));
   atomicAdd(reinterpret_cast<unsigned long long*>(&aggregate->sum_discount),
             static_cast<unsigned long long>(discount));
-  atomicAdd(reinterpret_cast<unsigned long long*>(&aggregate->count_order), 1ULL);
+  atomicAdd(reinterpret_cast<unsigned long long*>(&aggregate->count_order), 1ULL);)")
+    .render("aggregate_update.cu");
 }
-)";
 
-std::string const global_update_src = agg_preamble_src + R"(
-extern "C" __device__ void aggregate_update(void* state,
-                                            ColumnLayout const* cols,
-                                            void const* shared_base,
-                                            unsigned int local_idx,
-                                            unsigned int global_idx) {
-  auto* aggregate = static_cast<AggState*>(state);
-  long long const sum_qty =
-    static_cast<long long const*>(column_data(cols, 2))[global_idx];
-  long long const sum_base_price =
-    static_cast<long long const*>(column_data(cols, 3))[global_idx];
-  long long const sum_disc_price =
-    static_cast<long long const*>(column_data(cols, 4))[global_idx];
-  long long const sum_charge =
-    static_cast<long long const*>(column_data(cols, 5))[global_idx];
-  long long const sum_discount =
-    static_cast<long long const*>(column_data(cols, 6))[global_idx];
-  long long const count_order =
-    static_cast<long long const*>(column_data(cols, 7))[global_idx];
-
+dbcompiler::NvrtcSource make_global_update_source()
+{
+  return FragmentBuilder{FragmentKind::groupby_aggregate_update}
+    .set_columns(FragmentSide::primary, partial_descriptors())
+    .add_preamble(agg_state_decl)
+    .bind("sum_qty", 2)
+    .bind("sum_base_price", 3)
+    .bind("sum_disc_price", 4)
+    .bind("sum_charge", 5)
+    .bind("sum_discount", 6)
+    .bind("count_order", 7)
+    .set_body(R"(  auto* aggregate = static_cast<AggState*>(state);
   atomicAdd(reinterpret_cast<unsigned long long*>(&aggregate->sum_qty),
             static_cast<unsigned long long>(sum_qty));
   atomicAdd(reinterpret_cast<unsigned long long*>(&aggregate->sum_base_price),
@@ -230,25 +242,22 @@ extern "C" __device__ void aggregate_update(void* state,
   atomicAdd(reinterpret_cast<unsigned long long*>(&aggregate->sum_discount),
             static_cast<unsigned long long>(sum_discount));
   atomicAdd(reinterpret_cast<unsigned long long*>(&aggregate->count_order),
-            static_cast<unsigned long long>(count_order));
+            static_cast<unsigned long long>(count_order));)")
+    .render("aggregate_update.cu");
 }
-)";
 
-std::string const local_extract_src = agg_preamble_src + R"(
-extern "C" __device__ void aggregate_extract(ColumnLayout const* input_cols,
-                                             unsigned int input_global_idx,
-                                             void const* state,
-                                             void** output_columns,
-                                             unsigned int output_row_idx,
-                                             unsigned short chunk_idx) {
-  auto const* returnflag_in =
-    static_cast<unsigned long long const*>(column_data(input_cols, 0));
-  auto const* linestatus_in =
-    static_cast<unsigned long long const*>(column_data(input_cols, 1));
-  static_cast<unsigned long long*>(column_data(output_columns, 0))[output_row_idx] =
-    returnflag_in[input_global_idx];
+dbcompiler::NvrtcSource make_local_extract_source()
+{
+  return FragmentBuilder{FragmentKind::groupby_aggregate_extract}
+    .set_columns(FragmentSide::primary, lineitem_descriptors())
+    .add_preamble(agg_state_decl)
+    .bind("returnflag", 0)
+    .bind("linestatus", 1)
+    .set_body(
+      R"(  static_cast<unsigned long long*>(column_data(output_columns, 0))[output_row_idx] =
+    returnflag;
   static_cast<unsigned long long*>(column_data(output_columns, 1))[output_row_idx] =
-    linestatus_in[input_global_idx];
+    linestatus;
 
   auto const* aggregate = static_cast<AggState const*>(state);
   static_cast<long long*>(column_data(output_columns, 2))[output_row_idx] = aggregate->sum_qty;
@@ -258,18 +267,20 @@ extern "C" __device__ void aggregate_extract(ColumnLayout const* input_cols,
     aggregate->sum_disc_price;
   static_cast<long long*>(column_data(output_columns, 5))[output_row_idx] = aggregate->sum_charge;
   static_cast<long long*>(column_data(output_columns, 6))[output_row_idx] = aggregate->sum_discount;
-  static_cast<long long*>(column_data(output_columns, 7))[output_row_idx] = aggregate->count_order;
+  static_cast<long long*>(column_data(output_columns, 7))[output_row_idx] =
+    aggregate->count_order;)")
+    .render("aggregate_extract.cu");
 }
-)";
 
-std::string const global_extract_src = agg_preamble_src + R"(
-extern "C" __device__ void aggregate_extract(ColumnLayout const* input_cols,
-                                             unsigned int input_global_idx,
-                                             void const* state,
-                                             void** output_columns,
-                                             unsigned int output_row_idx,
-                                             unsigned short chunk_idx) {
-  static_cast<unsigned long long*>(column_data(output_columns, 0))[output_row_idx] =
+// The final extract reads no input column: it re-emits the group's identity from the chunk and row
+// index, which the sort resolves afterwards.
+dbcompiler::NvrtcSource make_global_extract_source()
+{
+  return FragmentBuilder{FragmentKind::groupby_aggregate_extract}
+    .set_columns(FragmentSide::primary, partial_descriptors())
+    .add_preamble(agg_state_decl)
+    .set_body(
+      R"(  static_cast<unsigned long long*>(column_data(output_columns, 0))[output_row_idx] =
     static_cast<unsigned long long>(chunk_idx) |
     (static_cast<unsigned long long>(input_global_idx) << 16);
   static_cast<unsigned long long*>(column_data(output_columns, 1))[output_row_idx] =
@@ -290,9 +301,9 @@ extern "C" __device__ void aggregate_extract(ColumnLayout const* input_cols,
     aggregate->sum_base_price / count_order;
   static_cast<long long*>(column_data(output_columns, 8))[output_row_idx] =
     aggregate->sum_discount / count_order;
-  static_cast<long long*>(column_data(output_columns, 9))[output_row_idx] = count_order;
+  static_cast<long long*>(column_data(output_columns, 9))[output_row_idx] = count_order;)")
+    .render("aggregate_extract.cu");
 }
-)";
 
 double to_ms(std::chrono::steady_clock::duration duration)
 { return std::chrono::duration_cast<std::chrono::microseconds>(duration).count() / 1e3; }
@@ -361,19 +372,19 @@ int main(int argc, char** argv)
   dbcompiler::initialize_jit_compiler();
   auto const jit_start = std::chrono::steady_clock::now();
   dbcompiler::LocalGroupbyCodeContainer local_code(
-    dbcompiler::NvrtcSource{string_key_hasher_src, "row_hash.cu"},
-    dbcompiler::NvrtcSource{string_key_comparator_src, "row_equal.cu"},
+    make_hasher_source(lineitem_descriptors()),
+    make_comparator_source(lineitem_descriptors()),
     dbcompiler::NvrtcSource{init_src, "aggregate_init.cu"},
-    dbcompiler::NvrtcSource{local_update_src, "aggregate_update.cu"},
-    dbcompiler::NvrtcSource{local_extract_src, "aggregate_extract.cu"},
-    dbcompiler::NvrtcSource{filter_src, "filter_predicate.cu"},
+    make_local_update_source(),
+    make_local_extract_source(),
+    make_filter_source(),
     /*use_preagg=*/true);
   dbcompiler::GlobalGroupbyCodeContainer global_code(
-    dbcompiler::NvrtcSource{string_key_hasher_src, "row_hash.cu"},
-    dbcompiler::NvrtcSource{string_key_comparator_src, "row_equal.cu"},
+    make_hasher_source(partial_descriptors()),
+    make_comparator_source(partial_descriptors()),
     dbcompiler::NvrtcSource{init_src, "aggregate_init.cu"},
-    dbcompiler::NvrtcSource{global_update_src, "aggregate_update.cu"},
-    dbcompiler::NvrtcSource{global_extract_src, "aggregate_extract.cu"});
+    make_global_update_source(),
+    make_global_extract_source());
   dbcompiler::compile_in_parallel({&local_code, &global_code});
   auto const jit_end = std::chrono::steady_clock::now();
 

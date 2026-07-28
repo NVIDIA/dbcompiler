@@ -24,15 +24,14 @@
 #include <algorithm>
 #include <cstdint>
 #include <memory>
-#include <optional>
 #include <vector>
 
 namespace {
 
-using dbcompiler::Buffer;
 using dbcompiler::Column;
 using dbcompiler::CompressionMetadata;
 using dbcompiler::DataType;
+using dbcompiler::EncodedSequence;
 using dbcompiler::JoinBuildCodeContainer;
 using dbcompiler::JoinBuildMultiChunkOperator;
 using dbcompiler::JoinBuildSide;
@@ -77,9 +76,12 @@ extern "C" __device__ bool rle_probe_residual(ColumnLayout const* build_cols,
                                                unsigned int build_row,
                                                ColumnLayout const* probe_cols,
                                                unsigned int probe_row) {
+  // Build is (INT64 key, FOR-bitpacked INT64 value, INT32 id): every column is one node, so each
+  // owns the slot at its own index. Probe is (RLE INT64 key, INT64 threshold), and the RLE key is
+  // three nodes -- interior, run values, run ends -- so the threshold column starts at slot 3.
   long long const build_value =
-    decode_for_bitpack_global_data<long long>(build_cols, 1u, build_row);
-  auto const* probe_thresholds = static_cast<long long const*>(column_data(probe_cols, 1u));
+    decode_for_bitpack_slot_i64(build_cols, slot_ptr(build_cols, 1u), 1u, build_row);
+  auto const* probe_thresholds = static_cast<long long const*>(slot_ptr(probe_cols, 3u));
   return build_value > probe_thresholds[probe_row];
 }
 )";
@@ -113,7 +115,7 @@ std::unique_ptr<Table> make_rle_probe_chunk(std::vector<int64_t> const& keys,
   EXPECT_EQ(keys.size(), thresholds.size());
   std::unique_ptr<rmm::device_buffer> device_keys =
     dbcompiler::test::copy_host_to_device(keys, stream);
-  Buffer encoded_keys =
+  EncodedSequence encoded_keys =
     dbcompiler::encode_rle<int64_t>(static_cast<int64_t const*>(device_keys->data()),
                                     static_cast<SizeType>(keys.size()),
                                     stream,
@@ -147,14 +149,10 @@ TEST_F(RleSemiJoinBuildLeftTest, ResidualUsesCompressionMetadataForMatchedBuildC
   build.finalize(stream(), mr());
 
   EXPECT_NE(build.chunk_column_layouts(), nullptr);
-  std::optional<CompressionMetadata> const& first_metadata =
-    build.build_chunk(0)->column(1)->data_compression_metadata();
-  std::optional<CompressionMetadata> const& second_metadata =
-    build.build_chunk(1)->column(1)->data_compression_metadata();
-  ASSERT_TRUE(first_metadata.has_value());
-  ASSERT_TRUE(second_metadata.has_value());
-  EXPECT_NE(first_metadata->packed.min_val, second_metadata->packed.min_val);
-  EXPECT_NE(first_metadata->packed.bit_width, second_metadata->packed.bit_width);
+  CompressionMetadata const first_metadata  = build.build_chunk(0)->column(1)->data_metadata();
+  CompressionMetadata const second_metadata = build.build_chunk(1)->column(1)->data_metadata();
+  EXPECT_NE(first_metadata.packed.min_val, second_metadata.packed.min_val);
+  EXPECT_NE(first_metadata.packed.bit_width, second_metadata.packed.bit_width);
 
   RleSemiJoinBuildLeftProbeCodeContainer probe_code(
     NvrtcSource{rle_probe_hash_source, "rle_probe_hash.cu"},

@@ -66,10 +66,12 @@ class LlvmGroupbyTest : public dbcompiler::test::TestWithRmm {
     std::vector<AggregationNode::Aggregate> aggregates{
       {agg_expr, AggregationNode::AggregateFunction::SUM}};
 
+    // (INT32 key, INT32 value), dense and non-nullable: one slot each.
+    std::vector<DataType> const input_types{DataType{DataType::INT32}, DataType{DataType::INT32}};
     auto bitcode = emit_local_groupby(nullptr,
                                       keys,
                                       aggregates,
-                                      /*num_input_columns=*/2u,
+                                      input_types,
                                       mapping_preload_columns,
                                       aggregate_preload_columns,
                                       bitpacked_columns);
@@ -118,8 +120,8 @@ class LlvmGroupbyTest : public dbcompiler::test::TestWithRmm {
     std::vector<AggregationNode::Aggregate> aggregates{
       {agg_expr, AggregationNode::AggregateFunction::SUM}};
 
-    auto local_bitcode =
-      emit_local_groupby(nullptr, keys, aggregates, /*num_input_columns=*/2u, {}, {}, {});
+    std::vector<DataType> const input_types{DataType{DataType::INT32}, DataType{DataType::INT32}};
+    auto local_bitcode = emit_local_groupby(nullptr, keys, aggregates, input_types, {}, {}, {});
     LocalGroupbyCodeContainer local_code{std::move(local_bitcode.hasher_source),
                                          std::move(local_bitcode.comparator_source),
                                          std::move(local_bitcode.init_source),
@@ -132,9 +134,10 @@ class LlvmGroupbyTest : public dbcompiler::test::TestWithRmm {
                                   local_bitcode.key_column_types,
                                   local_bitcode.partial_column_types);
 
-    // The global input is the local output: 1 key ++ 1 partial.
-    auto global_bitcode = emit_global_groupby(
-      keys, aggregates, /*num_input_columns=*/2u, global_preload, /*bitpacked=*/{});
+    // The global input is the local output: 1 key ++ 1 partial (SUM(INT32) widens to INT64).
+    std::vector<DataType> const partial_types{DataType{DataType::INT32}, DataType{DataType::INT64}};
+    auto global_bitcode =
+      emit_global_groupby(keys, aggregates, partial_types, global_preload, /*bitpacked=*/{});
     GlobalGroupbyCodeContainer global_code{std::move(global_bitcode.hasher_source),
                                            std::move(global_bitcode.comparator_source),
                                            std::move(global_bitcode.init_source),

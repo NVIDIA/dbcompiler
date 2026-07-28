@@ -18,12 +18,55 @@
 namespace dbcompiler {
 
 /**
+ * @brief Compares two StringView words for equality.
+ *
+ * Short strings (length <= short_string_inline_max_len) are compared in-register using a mask that
+ * ignores the padding bytes beyond the logical string length. Long strings are resolved through
+ * the varlen buffers and compared in 4-byte words over the zero-padded tail, so the varlen
+ * pointers are only dereferenced when both strings are long.
+ *
+ * @param[in] lhs_word   Left 8-byte StringView word
+ * @param[in] lhs_varlen Left varlen buffer base
+ * @param[in] rhs_word   Right 8-byte StringView word
+ * @param[in] rhs_varlen Right varlen buffer base
+ *
+ * @return true if the two strings are byte-equal
+ */
+__device__ inline bool string_view_equal(unsigned long long lhs_word,
+                                         char const* lhs_varlen,
+                                         unsigned long long rhs_word,
+                                         char const* rhs_varlen)
+{
+  unsigned short const length = string_length(lhs_word);
+  if (length != string_length(rhs_word)) { return false; }
+
+  if (length <= short_string_inline_max_len) {
+    // The mask covers the 2-byte length field plus `length` inline character bytes, i.e. the low
+    // (16 + 8 * length) bits of the word on little-endian. At the inline maximum that is all 64
+    // bits, so guard the shift to avoid undefined behavior.
+    unsigned int const meaningful_bits = 16u + 8u * static_cast<unsigned int>(length);
+    unsigned long long const mask =
+      meaningful_bits >= 64u ? ~0ull : ((1ull << meaningful_bits) - 1ull);
+    return (lhs_word & mask) == (rhs_word & mask);
+  }
+
+  // Long strings are 4-byte aligned and zero-padded, so compare in 4-byte words.
+  auto const* lhs_words =
+    reinterpret_cast<unsigned int const*>(lhs_varlen + string_offset(lhs_word));
+  auto const* rhs_words =
+    reinterpret_cast<unsigned int const*>(rhs_varlen + string_offset(rhs_word));
+  unsigned int const num_words = (static_cast<unsigned int>(length) + 3) / 4;
+  for (unsigned int word_idx = 0; word_idx < num_words; ++word_idx) {
+    if (lhs_words[word_idx] != rhs_words[word_idx]) { return false; }
+  }
+  return true;
+}
+
+/**
  * @brief Compares two rows' string column entries for equality.
  *
- * Loads each row's 8-byte StringView word into a register. Short strings (length <=
- * short_string_inline_max_len) are compared in-register using a mask that ignores the padding bytes
- * beyond the logical string length. Long strings are resolved through the varlen buffer and
- * compared in 4-byte words over the zero-padded tail.
+ * Loads each row's 8-byte StringView word from the interleaved column pointer arrays and delegates
+ * to `string_view_equal`.
  *
  * @param[in] lhs_columns Left column pointer array
  * @param[in] lhs_col_idx Left column index
@@ -45,31 +88,10 @@ __device__ inline bool string_column_equal(void const* const* lhs_columns,
     static_cast<unsigned long long const*>(column_data(lhs_columns, lhs_col_idx));
   auto const* rhs_views =
     static_cast<unsigned long long const*>(column_data(rhs_columns, rhs_col_idx));
-  unsigned long long const lhs_word = lhs_views[lhs_row_idx];
-  unsigned long long const rhs_word = rhs_views[rhs_row_idx];
-  unsigned short const length       = string_length(lhs_word);
-  if (length != string_length(rhs_word)) { return false; }
-
-  if (length <= short_string_inline_max_len) {
-    // The mask covers the 2-byte length field plus `length` inline character bytes, i.e. the low
-    // (16 + 8 * length) bits of the word on little-endian. At the inline maximum that is all 64
-    // bits, so guard the shift to avoid undefined behavior.
-    unsigned int const meaningful_bits = 16u + 8u * static_cast<unsigned int>(length);
-    unsigned long long const mask =
-      meaningful_bits >= 64u ? ~0ull : ((1ull << meaningful_bits) - 1ull);
-    return (lhs_word & mask) == (rhs_word & mask);
-  }
-
-  // Long strings are 4-byte aligned and zero-padded, so compare in 4-byte words.
-  auto const* lhs_words = reinterpret_cast<unsigned int const*>(
-    column_varlen(lhs_columns, lhs_col_idx) + string_offset(lhs_word));
-  auto const* rhs_words = reinterpret_cast<unsigned int const*>(
-    column_varlen(rhs_columns, rhs_col_idx) + string_offset(rhs_word));
-  unsigned int const num_words = (static_cast<unsigned int>(length) + 3) / 4;
-  for (unsigned int word_idx = 0; word_idx < num_words; ++word_idx) {
-    if (lhs_words[word_idx] != rhs_words[word_idx]) { return false; }
-  }
-  return true;
+  return string_view_equal(lhs_views[lhs_row_idx],
+                           column_varlen(lhs_columns, lhs_col_idx),
+                           rhs_views[rhs_row_idx],
+                           column_varlen(rhs_columns, rhs_col_idx));
 }
 
 /**
@@ -176,32 +198,8 @@ __device__ inline int string_column_compare(void const* const* lhs_columns,
                              column_varlen(rhs_columns, rhs_col_idx));
 }
 
-/**
- * @brief ColumnLayout overload of string_column_equal.
- */
-__device__ inline bool string_column_equal(ColumnLayout const* lhs_cols,
-                                           unsigned int lhs_col_idx,
-                                           unsigned int lhs_row_idx,
-                                           ColumnLayout const* rhs_cols,
-                                           unsigned int rhs_col_idx,
-                                           unsigned int rhs_row_idx)
-{
-  return string_column_equal(
-    lhs_cols->buffer_ptr, lhs_col_idx, lhs_row_idx, rhs_cols->buffer_ptr, rhs_col_idx, rhs_row_idx);
-}
-
-/**
- * @brief ColumnLayout overload of string_column_compare.
- */
-__device__ inline int string_column_compare(ColumnLayout const* lhs_cols,
-                                            unsigned int lhs_col_idx,
-                                            unsigned int lhs_row_idx,
-                                            ColumnLayout const* rhs_cols,
-                                            unsigned int rhs_col_idx,
-                                            unsigned int rhs_row_idx)
-{
-  return string_column_compare(
-    lhs_cols->buffer_ptr, lhs_col_idx, lhs_row_idx, rhs_cols->buffer_ptr, rhs_col_idx, rhs_row_idx);
-}
+// `ColumnLayout` has no column-indexed overloads of the two helpers above: its slots are not
+// four-per-column, so a caller holding a layout resolves the value and varlen slots on the host and
+// calls `string_view_equal` / `string_view_compare` with the loaded word and byte base directly.
 
 }  // namespace dbcompiler

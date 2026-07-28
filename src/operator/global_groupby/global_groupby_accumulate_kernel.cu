@@ -55,7 +55,6 @@ extern "C" __device__ void aggregate_update(void* state,
  * @param[in]     chunk_layouts   Per-chunk descriptors indexed by a slot's stored `chunk_idx`, used
  *                                to read an existing key's row from whichever chunk inserted it.
  * @param[in]     chunk_idx       Index of the chunk being accumulated.
- * @param[in]     num_cols        Number of input columns (same schema across chunks).
  * @param[in]     num_rows        Number of rows in the current chunk.
  * @param[in]     tile_rows       Number of rows for each processing tile (positive multiple of
  *                                128).
@@ -69,7 +68,6 @@ extern "C" __global__ void global_groupby_accumulate_kernel(__grid_constant__ co
                                                               current_cols,
                                                             ColumnLayout const* chunk_layouts,
                                                             uint16_t chunk_idx,
-                                                            SizeType num_cols,
                                                             SizeType num_rows,
                                                             SizeType tile_rows,
                                                             hash_map::Slot* slots,
@@ -103,7 +101,7 @@ extern "C" __global__ void global_groupby_accumulate_kernel(__grid_constant__ co
     SizeType const tile_num_rows  = min(tile_rows, num_rows - tile_start_row);
 
     cuda::barrier<cuda::thread_scope_block>::arrival_token token =
-      stage_tile(bar, tile_buffer, current_cols, num_cols, tile_start_row, tile_num_rows);
+      stage_tile(bar, tile_buffer, current_cols, tile_start_row, tile_num_rows);
     bar.wait(std::move(token));
 
     for (SizeType local_row = threadIdx.x; local_row < tile_num_rows; local_row += blockDim.x) {

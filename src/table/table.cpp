@@ -22,7 +22,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
-#include <optional>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -99,14 +98,32 @@ std::unique_ptr<rmm::device_uvector<void*>> Table::mutable_column_device_ptrs(
   return copy_to_device(host_ptrs, stream, mr);
 }
 
+std::vector<ColumnDescriptor> Table::column_descriptors() const
+{
+  std::vector<ColumnDescriptor> descriptors;
+  descriptors.reserve(columns_.size());
+  for (std::unique_ptr<Column> const& table_column : columns_) {
+    std::shared_ptr<PositionList> const& pos_list = table_column->pos_list();
+    // The descriptor and the column now name the encoding with the same object: a chunk's actual
+    // shape is what code generation sees, with nothing in between to translate or lose.
+    descriptors.push_back(
+      ColumnDescriptor{.type          = table_column->type(),
+                       .has_pos_list  = pos_list != nullptr,
+                       .value_spec    = table_column->data_sequence().spec_ptr(),
+                       .pos_list_spec = pos_list ? pos_list->sequence().spec_ptr() : plain_spec()});
+  }
+  return descriptors;
+}
+
+SlotMap Table::slot_map() const { return make_slot_map(column_descriptors()); }
+
 ColumnLayoutResult Table::column_layout(std::vector<SizeType> const& preload_columns,
                                         SizeType tile_rows,
                                         rmm::cuda_stream_view stream) const
 {
   SizeType const num_cols = num_columns();
-  DBCOMPILER_EXPECTS(num_cols <= static_cast<SizeType>(column_layout_max_columns),
-                     "Table::column_layout: table exceeds column_layout_max_columns columns",
-                     NotImplementedError);
+  // Throws when the assignment does not fit `column_layout_max_slots`.
+  SlotMap const slot_map = this->slot_map();
   if (!preload_columns.empty()) {
     DBCOMPILER_EXPECTS(tile_rows > 0 && tile_rows % 128 == 0,
                        "Table::column_layout: tile_rows must be a positive multiple of 128 when "
@@ -116,20 +133,20 @@ ColumnLayoutResult Table::column_layout(std::vector<SizeType> const& preload_col
   ColumnLayoutResult result;
   ColumnLayout& cols = result.cols;
 
-  auto buffer_metadata = [](Compression compression,
-                            std::optional<CompressionMetadata> const& cached,
-                            std::size_t elem_size) -> CompressionMetadata {
-    if (compression == Compression::NONE) {
+  // A slot's metadata is the codec's own, except for an unencoded stream: there the element width
+  // is not a property of the encoding at all, and the staging path reads it from here, so the
+  // layout is what supplies it.
+  auto slot_metadata = [](CodecSpec const& spec,
+                          CompressionMetadata const& node_metadata,
+                          std::size_t elem_size) -> CompressionMetadata {
+    if (spec.is_plain()) {
       return CompressionMetadata{.packed = {0, static_cast<unsigned int>(8 * elem_size)}};
     }
-    DBCOMPILER_EXPECTS(
-      cached.has_value(),
-      "Table::column_layout: compressed buffer is missing its host CompressionMetadata");
-    return *cached;
+    return node_metadata;
   };
 
   // staged[slot] marks a buffer to preload into the shared-memory tile.
-  std::vector<bool> staged(static_cast<std::size_t>(4 * num_cols), false);
+  std::vector<bool> staged(static_cast<std::size_t>(slot_map.num_slots), false);
   for (SizeType const col : preload_columns) {
     DBCOMPILER_EXPECTS(col < num_cols, "Table::column_layout: preload column index out of range");
     Column const* table_column = column(col);
@@ -143,10 +160,10 @@ ColumnLayoutResult Table::column_layout(std::vector<SizeType> const& preload_col
       // rather than the variable-width data buffer. This allows preloading dict-encoded columns
       // including STRING. RLE is not stageable: the tile holds a run payload the decode path can't
       // expand from shared memory.
-      DBCOMPILER_EXPECTS(pos_list->compression() != Compression::RLE,
+      DBCOMPILER_EXPECTS(pos_list->spec().kind() != CodecKind::rle,
                          "Table::column_layout: preloading an RLE position list is not supported",
                          NotImplementedError);
-      staged[4 * col + 2] = true;
+      staged[slot_map.columns[col].pos_list] = true;
     } else {
       // No position list: stage the data buffer directly. Must be fixed-width and not RLE (see
       // above).
@@ -154,7 +171,7 @@ ColumnLayoutResult Table::column_layout(std::vector<SizeType> const& preload_col
                          "Table::column_layout: preloading variable-length columns without a "
                          "position list is not supported",
                          NotImplementedError);
-      DBCOMPILER_EXPECTS(table_column->data_compression() != Compression::RLE,
+      DBCOMPILER_EXPECTS(table_column->data_spec().kind() != CodecKind::rle,
                          "Table::column_layout: preloading an RLE data column is not supported",
                          NotImplementedError);
       std::size_t const elem_size = fixed_element_size(table_column->type().type_id());
@@ -162,7 +179,7 @@ ColumnLayoutResult Table::column_layout(std::vector<SizeType> const& preload_col
         elem_size > 0 && elem_size <= 8,
         "Table::column_layout: preloaded columns must be fixed-width and at most 8 bytes",
         NotImplementedError);
-      staged[4 * col + 0] = true;
+      staged[slot_map.columns[col].data] = true;
     }
     void const* staged_buffer = pos_list != nullptr ? pos_list->raw_data() : table_column->data();
     DBCOMPILER_EXPECTS(
@@ -170,38 +187,47 @@ ColumnLayoutResult Table::column_layout(std::vector<SizeType> const& preload_col
       "Table::column_layout: preloaded buffer must be 16-byte aligned for cp.async.bulk");
   }
 
-  // Fill the descriptor per column: codec metadata + buffer bases (header stripped). Non-staged
-  // columns keep the `column_layout_not_preloaded` sentinel.
+  // Every slot in use starts not preloaded; staged buffers take their offsets below.
+  cols.num_slots = slot_map.num_slots;
+  for (unsigned int slot = 0; slot < cols.num_slots; ++slot) {
+    cols.shared_offset[slot] = column_layout_not_preloaded;
+  }
+
+  // Fill each column's slots: codec metadata + buffer bases (header stripped). A column only has
+  // the slots its shape calls for, so an absent buffer contributes no slot rather than a null one.
   for (SizeType col = 0; col < num_cols; ++col) {
-    Column const* table_column    = column(col);
-    Compression const compression = table_column->data_compression();
-    std::size_t const elem_size   = fixed_element_size(table_column->type().type_id());
-    // Fixed-width data buffer. A compressed blob is payload only, so the pointer already addresses
-    // the payload and the codec metadata comes from the host-cached metadata. Fill the metadata for
-    // every codec (NONE / FOR-bitpack / RLE): the staging and non-staged FOR-bitpack global-decode
-    // paths read `min_val`/`bit_width`, and the RLE semi-join probe reads `num_runs` from this slot
-    // even though the RLE blob itself is never staged.
-    cols.buffer_ptr[4 * col + 0] = table_column->data();
-    cols.comp_metadata[4 * col + 0] =
-      buffer_metadata(compression, table_column->data_compression_metadata(), elem_size);
+    Column const* table_column  = column(col);
+    ColumnSlots const& slots    = slot_map.columns[col];
+    std::size_t const elem_size = fixed_element_size(table_column->type().type_id());
+    // The value stream, one slot per codec-tree node in the spec's pre-order, which is the order
+    // generated code and the run-oriented kernels address them in. A payload is bytes only, so the
+    // pointer already addresses it and the parameters come from the node's own metadata: the
+    // staging and global FOR-bitpack decode paths read `min_val`/`bit_width`, and the RLE semi-join
+    // probe reads `num_runs` from the interior node, whose buffer is null.
+    EncodedSequence const& values = table_column->data_sequence();
+    for (unsigned int offset = 0; offset < values.num_slots(); ++offset) {
+      cols.buffer_ptr[slots.data + offset]    = values.slot(offset).buffer.data();
+      cols.comp_metadata[slots.data + offset] = values.slot(offset).metadata;
+    }
+    // Only an unencoded root needs a width synthesized for it; every other node's metadata is what
+    // its own codec put there, which the loop above already copied.
+    cols.comp_metadata[slots.data] =
+      slot_metadata(values.spec(), values.slot(0).metadata, elem_size);
     // Varlen buffer
-    cols.buffer_ptr[4 * col + 1] = table_column->varlen();
+    if (slots.varlen != no_slot) { cols.buffer_ptr[slots.varlen] = table_column->varlen(); }
     // Position list
     std::shared_ptr<PositionList> const& pos_list = table_column->pos_list();
     if (pos_list) {
-      cols.buffer_ptr[4 * col + 2]    = pos_list->raw_data();
-      cols.comp_metadata[4 * col + 2] = buffer_metadata(
-        pos_list->compression(), pos_list->compression_metadata(), sizeof(SizeType));
-    } else {
-      cols.buffer_ptr[4 * col + 2] = nullptr;
+      cols.buffer_ptr[slots.pos_list] = pos_list->raw_data();
+      cols.comp_metadata[slots.pos_list] =
+        slot_metadata(pos_list->spec(), pos_list->metadata(), sizeof(SizeType));
     }
-    // Validity mask
-    cols.buffer_ptr[4 * col + 3] = table_column->validity();
-    // Initialize the shared offsets for the column's buffers. Staged buffers are set to their
-    // preloaded offsets below.
-    for (SizeType slot_idx = 0; slot_idx < 4; ++slot_idx) {
-      cols.shared_offset[4 * col + slot_idx] = column_layout_not_preloaded;
-    }
+    // Validity mask. The slot follows schema nullability, so a mask on a non-nullable column would
+    // have nowhere to go: fail loudly rather than silently dropping it.
+    DBCOMPILER_EXPECTS(!table_column->has_validity_mask() || slots.validity != no_slot,
+                       "Table::column_layout: a validity mask on a column whose type is not "
+                       "nullable has no layout slot");
+    if (slots.validity != no_slot) { cols.buffer_ptr[slots.validity] = table_column->validity(); }
   }
 
   // Reserve a 16B-aligned shared tile slice for each staged buffer: one tile's packed bytes padded
@@ -216,7 +242,7 @@ ColumnLayoutResult Table::column_layout(std::vector<SizeType> const& preload_col
     unsigned int bit_width;
   };
   std::unordered_map<void const*, StagedSlice> slice_by_staged_buffer;
-  for (SizeType slot = 0; slot < 4 * num_cols; ++slot) {
+  for (unsigned int slot = 0; slot < slot_map.num_slots; ++slot) {
     if (!staged[slot]) { continue; }
     unsigned int const bit_width    = cols.comp_metadata[slot].packed.bit_width;
     auto const [slice_it, inserted] = slice_by_staged_buffer.try_emplace(
@@ -281,7 +307,7 @@ std::unique_ptr<Table> Table::view(SizeType start_idx,
     // A compressed column's data buffer is a whole-column codec payload, not a dense array, so it
     // cannot be row-sliced; only whole-partition views are supported. The view carries the full
     // blob, its compression tag, and its host-side CompressionMetadata through unchanged.
-    if (col->data_compression() != Compression::NONE) {
+    if (col->is_data_compressed()) {
       DBCOMPILER_EXPECTS(start_idx == 0 && end_idx == num_rows_,
                          "Table::view: row-slicing a compressed column is not yet supported",
                          NotImplementedError);
@@ -351,12 +377,8 @@ std::unique_ptr<Table> Table::copy(rmm::cuda_stream_view stream,
   for (auto const& column : columns_) {
     // Construct the intermediate Buffer instances to be copied into `mr` below.
     // Each carries the resource of the buffer it borrows from only for consistency since
-    // `Buffer::copy` allocates from `mr` regardless.
-    Buffer data{column->data(),
-                column->data_size(),
-                column->data_memory_resource(),
-                column->data_compression(),
-                column->data_compression_metadata()};
+    // `Buffer::copy` allocates from `mr` regardless. The value stream needs no intermediate: it
+    // copies itself, shape and per-node metadata included.
     Buffer validity{
       column->validity(), column->validity_size(), column->validity_memory_resource()};
     Buffer varlen{column->varlen(), column->varlen_size(), column->varlen_memory_resource()};
@@ -365,7 +387,7 @@ std::unique_ptr<Table> Table::copy(rmm::cuda_stream_view stream,
 
     copied_columns.push_back(std::make_unique<Column>(column->type(),
                                                       column->num_rows(),
-                                                      data.copy(stream, mr),
+                                                      column->data_sequence().copy(stream, mr),
                                                       validity.copy(stream, mr),
                                                       varlen.copy(stream, mr),
                                                       std::move(pos_list)));

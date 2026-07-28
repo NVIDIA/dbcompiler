@@ -450,8 +450,6 @@ OperatorState LocalGroupbyOperator::execute(std::unique_ptr<Table> input,
     return OperatorState::finished;
   }
 
-  SizeType const num_cols = input->num_columns();
-
   // aggregate_extract materializes fixed-width StringView words, but long-string payload bytes
   // still live in the source input column selected by key_input_column_indices_. Repair the output
   // column after extraction by either compacting referenced bytes, moving the whole source varlen
@@ -484,11 +482,12 @@ OperatorState LocalGroupbyOperator::execute(std::unique_ptr<Table> input,
         // The extract fragment copied StringView words into output key column `col_idx`, but
         // those long-string offsets still point into the mapped input column's varlen buffer.
         // Compacting rewrites the offsets and copies only the referenced bytes.
-        auto compacted_varlen  = groupby::compact_varlen(output_contents.data.mutable_data(),
-                                                         output_cardinality,
-                                                         input_column->varlen(),
-                                                         stream.value(),
-                                                         mr);
+        auto compacted_varlen =
+          groupby::compact_varlen(output_contents.data.slot(0).buffer.mutable_data(),
+                                  output_cardinality,
+                                  input_column->varlen(),
+                                  stream.value(),
+                                  mr);
         output_contents.varlen = compacted_varlen ? Buffer{std::move(compacted_varlen)} : Buffer{};
       } else if (input_column->owns_varlen()) {
         // When most rows survive, moving the whole source varlen buffer is cheaper than compacting.
@@ -550,14 +549,21 @@ OperatorState LocalGroupbyOperator::execute(std::unique_ptr<Table> input,
     SizeType max_agg_locations = 0;
     if (code_->preagg_dict_aggregate_kernel() != nullptr &&
         num_key_columns() <= dict_preagg_max_key_columns) {
+      // The kernel reads each key's dictionary codes from its position-list slot, so resolve the
+      // slots here through the same assignment the layout was built from.
+      SlotMap const slot_map = input->slot_map();
       dict_key_cols.num_keys = static_cast<unsigned int>(num_key_columns());
       for (unsigned int key_idx = 0; key_idx < dict_key_cols.num_keys; ++key_idx) {
-        SizeType const col_cardinality =
-          input->column(key_input_column_indices_[key_idx])->data_size() /
-          fixed_element_size(key_column_types_[key_idx].type_id());
-        dict_key_cols.col_indices[key_idx] =
-          static_cast<unsigned int>(key_input_column_indices_[key_idx]);
-        dict_key_cols.cardinalities[key_idx] = static_cast<unsigned int>(col_cardinality);
+        SizeType const key_col         = key_input_column_indices_[key_idx];
+        SizeType const col_cardinality = input->column(key_col)->data_size() /
+                                         fixed_element_size(key_column_types_[key_idx].type_id());
+        // The dict path exists only for key columns whose rows indirect through a position list of
+        // codes; without one there is nothing to read a group id from.
+        DBCOMPILER_EXPECTS(slot_map.columns[key_col].pos_list != no_slot,
+                           "LocalGroupbyOperator: the dict preaggregation path needs every key "
+                           "column to be position-list-backed");
+        dict_key_cols.pos_list_slots[key_idx] = slot_map.columns[key_col].pos_list;
+        dict_key_cols.cardinalities[key_idx]  = static_cast<unsigned int>(col_cardinality);
         dict_cardinality *= col_cardinality;
       }
       max_agg_locations = compute_max_agg_locations(code_->preagg_dict_aggregate_kernel(),
@@ -611,7 +617,6 @@ OperatorState LocalGroupbyOperator::execute(std::unique_ptr<Table> input,
 
       SizeType const shared_memory_hash_map_capacity = 2 * cardinality_threshold;
       if (!do_dict_opt) {
-        SizeType num_cols_arg    = num_cols;
         SizeType num_rows_arg    = num_rows;
         SizeType tile_rows_arg   = tile_rows_;
         SizeType tile_bytes_arg  = static_cast<SizeType>(mapping_layout.tile_buffer_bytes);
@@ -622,7 +627,6 @@ OperatorState LocalGroupbyOperator::execute(std::unique_ptr<Table> input,
         SizeType capacity_arg    = shared_memory_hash_map_capacity;
         SizeType* spilled_ptr    = spilled_flag.data();
         void* args[]             = {&mapping_layout.cols,
-                                    &num_cols_arg,
                                     &num_rows_arg,
                                     &tile_rows_arg,
                                     &tile_bytes_arg,
@@ -664,7 +668,6 @@ OperatorState LocalGroupbyOperator::execute(std::unique_ptr<Table> input,
           static_cast<unsigned int>(static_cast<std::size_t>(max_agg_locations) * agg_state_stride +
                                     agg_tile_buffer_bytes + dict_active_overhead);
         {
-          SizeType num_cols_arg          = num_cols;
           SizeType num_rows_arg          = num_rows;
           SizeType tile_rows_arg         = tile_rows_;
           SizeType tile_bytes_arg        = static_cast<SizeType>(agg_tile_buffer_bytes);
@@ -677,10 +680,9 @@ OperatorState LocalGroupbyOperator::execute(std::unique_ptr<Table> input,
           SizeType threshold_arg         = cardinality_threshold;
           SizeType max_locations_arg     = max_agg_locations;
 
-          std::array<void*, 14> args;
+          std::array<void*, 12> args;
           if (do_dict_opt) {
             args = {&union_layout.cols,
-                    &num_cols_arg,
                     &num_rows_arg,
                     &tile_rows_arg,
                     &tile_bytes_arg,
@@ -691,7 +693,6 @@ OperatorState LocalGroupbyOperator::execute(std::unique_ptr<Table> input,
                     &dict_key_cols};
           } else {
             args = {&aggregate_layout.cols,
-                    &num_cols_arg,
                     &num_rows_arg,
                     &tile_rows_arg,
                     &tile_bytes_arg,
@@ -766,7 +767,6 @@ OperatorState LocalGroupbyOperator::execute(std::unique_ptr<Table> input,
   {
     SizeType const grid_size =
       std::min(divide_round_up(num_rows, tile_rows_), local_groupby_internal::max_grid_size);
-    SizeType num_cols_arg     = num_cols;
     SizeType num_rows_arg     = num_rows;
     SizeType tile_rows_arg    = tile_rows_;
     hash_map::Slot* slots_ptr = slots->data();
@@ -775,7 +775,6 @@ OperatorState LocalGroupbyOperator::execute(std::unique_ptr<Table> input,
     SizeType state_size_arg   = agg_state_size_;
     SizeType* cardinality_ptr = cardinality.data();
     void* args[]              = {&union_layout.cols,
-                                 &num_cols_arg,
                                  &num_rows_arg,
                                  &tile_rows_arg,
                                  &slots_ptr,

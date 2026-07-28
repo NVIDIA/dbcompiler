@@ -23,9 +23,13 @@
 #include <unistd.h>
 
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <exception>
+#include <filesystem>
+#include <format>
 #include <fstream>
 #include <optional>
 #include <string>
@@ -186,6 +190,35 @@ std::string const& nvrtc_pch_option()
   return prelude_pch.option();
 }
 
+/// Writes a source that failed to compile next to the process's temporary files and returns the
+/// path, or a short explanation if the write itself failed. Best effort: it runs while an error is
+/// already being reported, so every failure becomes part of the returned string rather than a
+/// second exception thrown over the first.
+std::string dump_failed_source(std::string const& source, char const* program_name)
+{
+  try {
+    std::error_code error;
+    std::filesystem::path const directory = std::filesystem::temp_directory_path(error);
+    if (error) { return "<no temporary directory: " + error.message() + ">"; }
+    // Program names repeat across containers (`row_hash.cu`, `aggregate_update.cu`, ...), and
+    // `compile_in_parallel` compiles them from several threads of one process, so the pid alone
+    // does not make the path unique. Two fragments failing at once would otherwise overwrite each
+    // other and report source belonging to the wrong one, which is worse than no dump at all.
+    static std::atomic<unsigned int> next_dump_sequence{0};
+    unsigned int const sequence = next_dump_sequence.fetch_add(1, std::memory_order_relaxed);
+    std::string const path =
+      (directory / std::format("dbcompiler-nvrtc-{}-{}-{}", getpid(), sequence, program_name))
+        .string();
+    std::ofstream out{path};
+    if (!out) { return "<could not open " + path + ">"; }
+    out << source;
+    if (!out) { return "<could not write " + path + ">"; }
+    return path;
+  } catch (std::exception const& error) {
+    return std::string{"<could not dump source: "} + error.what() + ">";
+  }
+}
+
 /// Compiles one NVRTC source and returns the linker input for the active mode.
 ///
 /// The result contains LTO IR in the default mode and a relocatable cubin in no-LTO mode. An NVRTC
@@ -268,7 +301,12 @@ std::vector<char> compile_nvrtc_to_ltoir(std::string const& source,
                  log.c_str());
     return std::move(*ltoir);
   }
-  throw CUDAError{"NVRTC compilation failed: " + retry_log};
+  // NVRTC's diagnostic cites line numbers in a source the author never wrote: fragments are
+  // generated, and their slot indices follow from the whole column list rather than from anything
+  // visible at the call site. Dump the exact text that failed so the message can be read against
+  // it.
+  throw CUDAError{"NVRTC compilation failed: " + retry_log + "\nfailing source dumped to " +
+                  dump_failed_source(source, program_name)};
 }
 
 /// Converts libNVVM PTX into a relocatable cubin for the no-LTO linker.

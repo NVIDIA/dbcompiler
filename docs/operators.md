@@ -25,7 +25,9 @@ Source and sink operators must be parallel-aware because multiple worker threads
 
 ## Column pointer passing
 
-All kernels receive column data through a `void const* const* columns` parameter. `Table::column_device_ptrs()` builds this array on the device with **4N** entries for N columns:
+There are two column-addressing ABIs, and they index differently. The dual-index kernels take a `ColumnLayout` by value, whose arrays are indexed by **slot**: a column contributes only the slots it needs, so there is no stride to multiply by and the host resolves every index through `make_slot_map` (see [JIT](jit.md)). Everything below is the other ABI, the interleaved pointer array, which is unaffected by that and stays four entries per column.
+
+The single-index kernels receive column data through a `void const* const* columns` parameter. `Table::column_device_ptrs()` builds this array on the device with **4N** entries for N columns:
 
 | Index       | Content                                                                    |
 |-------------|----------------------------------------------------------------------------|

@@ -35,7 +35,7 @@ namespace {
 
 void generate_filter_predicate(llvm::Module& module,
                                Expression const& root,
-                               std::vector<ColumnAccessInfo> const& access_info)
+                               std::vector<AccessPlan> const& access_info)
 {
   DBCOMPILER_EXPECTS(root.type().type_id() == DataType::BOOL,
                      "filter predicate root expression must have BOOL type");
@@ -70,9 +70,7 @@ void generate_filter_predicate(llvm::Module& module,
 }
 
 std::unique_ptr<llvm::Module> emit_dual_index_filter_module(
-  Expression const& root,
-  llvm::LLVMContext& context,
-  std::vector<ColumnAccessInfo> const& access_info)
+  Expression const& root, llvm::LLVMContext& context, std::vector<AccessPlan> const& access_info)
 {
   auto module = create_nvvm_module("filter_predicate_module", context);
   generate_filter_predicate(*module, root, access_info);
@@ -82,7 +80,7 @@ std::unique_ptr<llvm::Module> emit_dual_index_filter_module(
 }  // namespace
 
 std::vector<char> emit_filter_bitcode(Expression const& root,
-                                      std::vector<ColumnAccessInfo> const& access_info)
+                                      std::vector<AccessPlan> const& access_info)
 {
   llvm::LLVMContext context;
   auto const module = emit_dual_index_filter_module(root, context, access_info);

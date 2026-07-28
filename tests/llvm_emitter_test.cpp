@@ -51,16 +51,32 @@ std::unique_ptr<llvm::Module> parse_bitcode(std::vector<char> const& bitcode,
   return llvm::cantFail(llvm::parseBitcodeFile(buffer, context));
 }
 
-/// All-dense (global, uncompressed, no position list) routing descriptors covering any column
-/// index the test predicates reference.
-std::vector<dbcompiler::ColumnAccessInfo> dense_access_info()
-{ return std::vector<dbcompiler::ColumnAccessInfo>(8); }
+/// All-dense (global, uncompressed, no position list) routing covering any column index the test
+/// predicates reference. Fixed-width and non-nullable, so each column costs exactly one slot and a
+/// column's index is also its slot -- what the predicates below assume when they name a column.
+std::vector<dbcompiler::AccessPlan> dense_access_info()
+{
+  std::vector<dbcompiler::DataType> const column_types(
+    8, dbcompiler::DataType{dbcompiler::DataType::INT64});
+  return dbcompiler::make_access_plans_from_index_sets(column_types, {}, {}, {});
+}
+
+/// The same all-dense routing over nullable columns, so a column owns a validity slot next to its
+/// data slot. A predicate that reads validity has to be lowered against this routing: the slot
+/// exists only when the table column is nullable, and without it there is no mask to test.
+std::vector<dbcompiler::AccessPlan> nullable_access_info()
+{
+  std::vector<dbcompiler::DataType> const column_types(
+    8, dbcompiler::DataType{dbcompiler::DataType::INT64, /*nullable=*/true});
+  return dbcompiler::make_access_plans_from_index_sets(column_types, {}, {}, {});
+}
 
 /// Emits the predicate IR for `root` and returns it as text.
-std::string emit_text(dbcompiler::Expression const& root)
+std::string emit_text(dbcompiler::Expression const& root,
+                      std::vector<dbcompiler::AccessPlan> const& access_info = dense_access_info())
 {
   llvm::LLVMContext context;
-  auto module = parse_bitcode(dbcompiler::emit_filter_bitcode(root, dense_access_info()), context);
+  auto module = parse_bitcode(dbcompiler::emit_filter_bitcode(root, access_info), context);
   std::string text;
   llvm::raw_string_ostream stream{text};
   module->print(stream, /*AAW=*/nullptr);
@@ -69,10 +85,11 @@ std::string emit_text(dbcompiler::Expression const& root)
 
 /// Emits and runs llvm::verifyModule. Returns true when the module is well-formed.
 /// LLVM's verifyModule has the unusual convention of returning true on FAILURE.
-bool emit_and_verify(dbcompiler::Expression const& root)
+bool emit_and_verify(dbcompiler::Expression const& root,
+                     std::vector<dbcompiler::AccessPlan> const& access_info = dense_access_info())
 {
   llvm::LLVMContext context;
-  auto module = parse_bitcode(dbcompiler::emit_filter_bitcode(root, dense_access_info()), context);
+  auto module = parse_bitcode(dbcompiler::emit_filter_bitcode(root, access_info), context);
   return !llvm::verifyModule(*module, &llvm::errs());
 }
 
@@ -114,6 +131,26 @@ void expect_decimal(dbcompiler::DataType type, int32_t expected_scale)
 namespace {
 // Two string keys + a SUM/AVG/COUNT mix: partials = {sum(c2), sum(c3), count, sum(c4)} = 4;
 // outputs = {sum, sum, avg, avg, count} = 5; AVGs = 2.
+// The scan schema the local phase reads: two STRING keys (each owning a varlen slot too) followed
+// by DECIMAL64(2) measures.
+std::vector<dbcompiler::DataType> extract_input_types()
+{
+  using namespace dbcompiler;
+  auto const decimal2 = DataType{DataType::DECIMAL64, /*scale=*/2};
+  return {DataType{DataType::STRING}, DataType{DataType::STRING}, decimal2, decimal2, decimal2};
+}
+// The local output the global phase reads: the two STRING keys followed by the four partials.
+std::vector<dbcompiler::DataType> extract_partial_types()
+{
+  using namespace dbcompiler;
+  auto const decimal2 = DataType{DataType::DECIMAL64, /*scale=*/2};
+  return {DataType{DataType::STRING},
+          DataType{DataType::STRING},
+          decimal2,
+          decimal2,
+          DataType{DataType::INT64},
+          decimal2};
+}
 std::vector<std::shared_ptr<dbcompiler::Expression const>> extract_keys()
 {
   using namespace dbcompiler;
@@ -133,7 +170,7 @@ TEST(LlvmEmitterTest, GroupbyLocalAssemblyMetadata)
   using namespace dbcompiler;
   auto predicate    = make_true_predicate();
   auto const result = emit_local_groupby(
-    &predicate, extract_keys(), extract_aggregates(), /*num_input_columns=*/5u, {}, {}, {});
+    &predicate, extract_keys(), extract_aggregates(), extract_input_types(), {}, {}, {});
 
   EXPECT_TRUE(result.has_filter);
   EXPECT_FALSE(result.filter_source.bitcode.empty());
@@ -157,7 +194,7 @@ TEST(LlvmEmitterTest, GroupbyLocalAssemblyMetadata)
 
   // No predicate -> no fused filter.
   auto const unfiltered = emit_local_groupby(
-    nullptr, extract_keys(), extract_aggregates(), /*num_input_columns=*/5u, {}, {}, {});
+    nullptr, extract_keys(), extract_aggregates(), extract_input_types(), {}, {}, {});
   EXPECT_FALSE(unfiltered.has_filter);
 }
 
@@ -167,7 +204,7 @@ TEST(LlvmEmitterTest, GroupbyGlobalAssemblyMetadata)
   using namespace dbcompiler;
   // The global input is the local output: 2 keys ++ 4 partials.
   auto const result =
-    emit_global_groupby(extract_keys(), extract_aggregates(), /*num_input_columns=*/6u, {}, {});
+    emit_global_groupby(extract_keys(), extract_aggregates(), extract_partial_types(), {}, {});
 
   EXPECT_FALSE(result.hasher_source.bitcode.empty());
   EXPECT_FALSE(result.comparator_source.bitcode.empty());
@@ -191,13 +228,13 @@ TEST(LlvmEmitterTest, GroupbyInitBitcodeIdenticalAcrossPhases)
 {
   using namespace dbcompiler;
   auto const local = emit_local_groupby(
-    nullptr, extract_keys(), extract_aggregates(), /*num_input_columns=*/5u, {}, {}, {});
+    nullptr, extract_keys(), extract_aggregates(), extract_input_types(), {}, {}, {});
   auto const global =
-    emit_global_groupby(extract_keys(), extract_aggregates(), /*num_input_columns=*/6u, {}, {});
+    emit_global_groupby(extract_keys(), extract_aggregates(), extract_partial_types(), {}, {});
   EXPECT_EQ(local.init_source.bitcode, global.init_source.bitcode);
   // Emission is also deterministic run to run.
   auto const local_again = emit_local_groupby(
-    nullptr, extract_keys(), extract_aggregates(), /*num_input_columns=*/5u, {}, {}, {});
+    nullptr, extract_keys(), extract_aggregates(), extract_input_types(), {}, {}, {});
   EXPECT_EQ(local.hasher_source.bitcode, local_again.hasher_source.bitcode);
   EXPECT_EQ(local.update_source.bitcode, local_again.update_source.bitcode);
 }
@@ -215,12 +252,16 @@ TEST(LlvmEmitterTest, GroupbyGlobalRemapsKeysToLocalOutputPositions)
   std::vector<AggregationNode::Aggregate> aggregates{make_sum(2, 2), make_count_star()};
 
   // Local reads the scan, so it keeps the original column indices.
-  auto const local =
-    emit_local_groupby(nullptr, keys, aggregates, /*num_input_columns=*/9u, {}, {}, {});
+  std::vector<DataType> const scan_types(9, DataType{DataType::INT32});
+  auto const local = emit_local_groupby(nullptr, keys, aggregates, scan_types, {}, {}, {});
   EXPECT_EQ(local.key_input_column_indices, (std::vector<SizeType>{8u, 3u}));
 
   // Global reads the local output (2 keys ++ 2 partials), so keys are remapped to positions 0,1.
-  auto const global = emit_global_groupby(keys, aggregates, /*num_input_columns=*/4u, {}, {});
+  std::vector<DataType> const partial_types{DataType{DataType::INT32},
+                                            DataType{DataType::INT32},
+                                            DataType{DataType::DECIMAL64, /*scale=*/2},
+                                            DataType{DataType::INT64}};
+  auto const global = emit_global_groupby(keys, aggregates, partial_types, {}, {});
   EXPECT_EQ(global.key_input_column_indices, (std::vector<SizeType>{0u, 1u}));
 }
 
@@ -537,8 +578,8 @@ TEST(LlvmEmitterTest, ShortCircuitAndPicksUpIsNullLhsMergeBlock)
     dbcompiler::BinaryOperator::GREATER, col0_for_cmp, lit_0);
   dbcompiler::BinaryExpression root{dbcompiler::BinaryOperator::LOGICAL_AND, is_null, gt};
 
-  EXPECT_TRUE(emit_and_verify(root));
-  auto const text = emit_text(root);
+  EXPECT_TRUE(emit_and_verify(root, nullable_access_info()));
+  auto const text = emit_text(root, nullable_access_info());
   EXPECT_NE(text.find("validity_merge"), std::string::npos);
   EXPECT_NE(text.find("and_merge"), std::string::npos);
 }
@@ -580,8 +621,8 @@ TEST(LlvmEmitterTest, IsNullEmitsBranchAndPhi)
   auto col0 = std::make_shared<dbcompiler::ColumnRefExpression>(
     0u, dbcompiler::DataType{dbcompiler::DataType::INT32});
   dbcompiler::UnaryExpression is_null{dbcompiler::UnaryOperator::IS_NULL, col0};
-  EXPECT_TRUE(emit_and_verify(is_null));
-  auto const text = emit_text(is_null);
+  EXPECT_TRUE(emit_and_verify(is_null, nullable_access_info()));
+  auto const text = emit_text(is_null, nullable_access_info());
 
   EXPECT_NE(text.find("icmp ne ptr"), std::string::npos);    // has_mask check
   EXPECT_NE(text.find("br i1"), std::string::npos);          // conditional branch
@@ -596,13 +637,37 @@ TEST(LlvmEmitterTest, IsNotNullSkipsTheNegation)
   auto col0 = std::make_shared<dbcompiler::ColumnRefExpression>(
     0u, dbcompiler::DataType{dbcompiler::DataType::INT32});
   dbcompiler::UnaryExpression is_not_null{dbcompiler::UnaryOperator::IS_NOT_NULL, col0};
-  EXPECT_TRUE(emit_and_verify(is_not_null));
-  auto const text = emit_text(is_not_null);
+  EXPECT_TRUE(emit_and_verify(is_not_null, nullable_access_info()));
+  auto const text = emit_text(is_not_null, nullable_access_info());
 
   // The branch + phi infrastructure is the same as IS NULL.
   EXPECT_NE(text.find("phi i1"), std::string::npos);
   // But no final xor: IS NOT NULL returns the is_valid value directly.
   EXPECT_EQ(text.find("xor i1"), std::string::npos);
+}
+
+// A non-nullable column owns no validity slot, so there is no mask to address. The emitter must
+// fold the test to a constant instead of indexing the layout with the `no_slot` sentinel, which
+// would read the bytes in front of the layout object.
+TEST(LlvmEmitterTest, NullTestOnNonNullableColumnFoldsToConstant)
+{
+  auto col_type = dbcompiler::DataType{dbcompiler::DataType::INT32};
+  auto col0     = std::make_shared<dbcompiler::ColumnRefExpression>(0u, col_type);
+  dbcompiler::UnaryExpression is_not_null{dbcompiler::UnaryOperator::IS_NOT_NULL, col0};
+
+  EXPECT_TRUE(emit_and_verify(is_not_null, dense_access_info()));
+  auto const not_null_text = emit_text(is_not_null, dense_access_info());
+  EXPECT_EQ(not_null_text.find("validity"), std::string::npos);
+  EXPECT_EQ(not_null_text.find("phi i1"), std::string::npos);
+  EXPECT_NE(not_null_text.find("ret i1 true"), std::string::npos);
+
+  auto col0_again = std::make_shared<dbcompiler::ColumnRefExpression>(0u, col_type);
+  dbcompiler::UnaryExpression is_null{dbcompiler::UnaryOperator::IS_NULL, col0_again};
+
+  EXPECT_TRUE(emit_and_verify(is_null, dense_access_info()));
+  auto const is_null_text = emit_text(is_null, dense_access_info());
+  EXPECT_EQ(is_null_text.find("validity"), std::string::npos);
+  EXPECT_NE(is_null_text.find("ret i1 false"), std::string::npos);
 }
 
 TEST(LlvmEmitterTest, IsNullOnNonColumnExpressionThrows)

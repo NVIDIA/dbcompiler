@@ -631,7 +631,7 @@ int main(int argc, char** argv)
       }
 
       // ORDER BY numwait DESC, s_name ASC.
-      SingleEmitter<GlobalGroupbyOperator> emit_groupby(&global_groupby);
+      SingleEmitter emit_groupby(&global_groupby);
       dbcompiler::PrecompiledGlobalSortOperator global_sort(
         {{.column_idx = 1, .ascending = false}, {.column_idx = 0}});
       Operator* sort_pipeline[] = {&emit_groupby, &global_sort};

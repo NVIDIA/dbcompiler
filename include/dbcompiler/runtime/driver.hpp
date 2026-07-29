@@ -1,0 +1,123 @@
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights
+ * reserved. SPDX-License-Identifier: LicenseRef-NvidiaProprietary
+ *
+ * NVIDIA CORPORATION, its affiliates and licensors retain all intellectual
+ * property and proprietary rights in and to this material, related
+ * documentation and any modifications thereto. Any use, reproduction,
+ * disclosure or distribution of this material and related documentation
+ * without an express license agreement from NVIDIA CORPORATION or
+ * its affiliates is strictly prohibited.
+ */
+
+#pragma once
+
+#include <dbcompiler/catalog.hpp>
+#include <dbcompiler/operator/table_scan.hpp>
+#include <dbcompiler/plan/base.hpp>
+#include <dbcompiler/table/table.hpp>
+#include <dbcompiler/types.hpp>
+
+#include <rmm/cuda_stream_view.hpp>
+#include <rmm/resource_ref.hpp>
+
+#include <memory>
+#include <vector>
+
+namespace dbcompiler {
+
+struct Pipeline;
+
+/**
+ * @brief Per-run tuning knobs for `CompiledQuery::execute`.
+ *
+ * These are properties a particular run sees, not of the compiled code. This is helpful, for
+ * example, by running a parameter sweep without regenerating the compiled code.
+ */
+struct ExecuteOptions {
+  /// Maximum rows per scan chunk; see `TableScanOperator`.
+  SizeType chunk_size = TableScanOperator::default_chunk_size;
+};
+
+/**
+ * @brief A compiled plan, ready to execute as often as wanted.
+ *
+ * Produced by `compile_plan`. A compiled query is a program, not a running one: it holds the
+ * generated GPU code and nothing that belongs to any single run, which is what lets one query be
+ * timed over repeated runs or shared by runs on separate streams (safe as long as `mr` is
+ * thread-safe). docs/runtime.md explains the reasoning behind that separation.
+ */
+class CompiledQuery {
+ public:
+  // We can only declare but not define these functions here because pipelines_ holds Pipeline,
+  // which is only forward-declared. Destroying or replacing it requires the complete class
+  // definition. Therefore, the destructor and move operations are defaulted in driver.cpp
+  CompiledQuery(CompiledQuery&&) noexcept;
+  CompiledQuery& operator=(CompiledQuery&&) noexcept;
+  ~CompiledQuery();
+
+  CompiledQuery(CompiledQuery const&)            = delete;
+  CompiledQuery& operator=(CompiledQuery const&) = delete;
+
+  /**
+   * @brief Runs the query and returns its result.
+   *
+   * Each call executes the query afresh and leaves nothing behind, so the same compiled query can
+   * serve a benchmarking loop or several runs at once. The catalog need not be the instance the
+   * plan was compiled against, as long as it registers the same schema; a query can therefore
+   * outlive the data it was compiled for and run again over reloaded or swapped tables.
+   *
+   * The result never points into the query's internal state, so it stays valid once the call
+   * returns and outlives the query itself. It may still reference catalog storage.
+   *
+   * The stream is not synchronized here, so a caller timing the query must do that itself.
+   *
+   * @param[in] catalog Tables the query reads; must outlive the call and the returned table.
+   * @param[in] stream  CUDA stream on which all work is launched.
+   * @param[in] mr      Device memory resource for temporary and result allocations; must outlive
+   *                    the returned table.
+   * @param[in] options Per-run tuning knobs.
+   *
+   * @return The result table.
+   */
+  [[nodiscard]] std::unique_ptr<Table> execute(Catalog const& catalog,
+                                               rmm::cuda_stream_view stream,
+                                               rmm::device_async_resource_ref mr,
+                                               ExecuteOptions const& options = {}) const;
+
+ private:
+  friend CompiledQuery compile_plan(PlanNode const& root, Catalog const& catalog);
+
+  CompiledQuery() = default;
+
+  /// Pipelines in execution order; the last one produces the query result.
+  std::vector<Pipeline> pipelines_;
+};
+
+/**
+ * @brief Compiles a plan into a query that can be executed repeatedly.
+ *
+ * Compiling generates GPU code for the plan, which costs enough that it is worth doing once and
+ * reusing. Nothing about the compiled query depends on the data, so a plan can be compiled before
+ * its tables are loaded, and only the registered schema is consulted here. Column names are
+ * resolved and every column reference is type-checked while compiling, so a malformed plan is
+ * rejected up front instead of producing wrong answers on the device.
+ *
+ * The set of plan nodes the driver can compile grows over time; today it covers a table scan and a
+ * grouped aggregation. A plan using anything else is rejected rather than quietly mishandled.
+ *
+ * Requires an initialized CUDA context on the calling thread.
+ *
+ * @param[in] root    Root of the plan to compile.
+ * @param[in] catalog Catalog registering the schemas the plan reads. Its tables do not need to
+ *                    hold any data yet.
+ * @return The compiled query.
+ *
+ * @throw NotImplementedError if the plan uses a node the driver cannot compile yet, or reads a
+ *        column whose compression format it cannot handle yet.
+ * @throw LogicError if a column name is not part of the table's schema, or a column reference is
+ *        out of range or mistyped against the schema it reads.
+ */
+[[nodiscard]] CompiledQuery compile_plan(PlanNode const& root, Catalog const& catalog);
+
+}  // namespace dbcompiler

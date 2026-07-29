@@ -408,7 +408,7 @@ int main(int argc, char** argv)
     }
 
     // ORDER BY o_orderpriority.
-    dbcompiler::SingleEmitter<dbcompiler::GlobalGroupbyOperator> emit_groupby(&global_groupby);
+    dbcompiler::SingleEmitter emit_groupby(&global_groupby);
     dbcompiler::PrecompiledGlobalSortOperator global_sort({{.column_idx = 0}});
     dbcompiler::Operator* sort_pipeline[] = {&emit_groupby, &global_sort};
     dbcompiler::execute_single_thread(sort_pipeline, stream, mr);

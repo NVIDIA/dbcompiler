@@ -75,8 +75,26 @@ Run the conversion script from the project root after building with NVCOMP-Parqu
 
 Run `./build/parquet_writer` without arguments to see its full usage, including the optional data-page-size argument.
 
+## Build and Run with Python
+
+The Python interface binds the plan-node API (see [Python Interface](docs/python_wrapper.md)). Install it with pip, which drives the same CMake project through scikit-build-core and keeps its build tree under `build/skbuild-*`:
+
+```bash
+pip install --no-build-isolation -e .
+```
+
+The install is editable: edits to the Python sources take effect immediately, and after changing C++ sources rerun the same command, which rebuilds only what changed.
+
+Python query plans live in `queries/` next to their C++ siblings. The shared TPC-H runner loads the required table projections, compiles and times the selected plan, and verifies it against the reference output:
+
+```bash
+python queries/tpch.py 1 <dataset_dir> <reference_dir>
+```
+
 ## Documentation
 
 - [Operators and Execution Model](docs/operators.md)
 - [JIT Compilation](docs/jit.md)
 - [String Representation](docs/strings.md)
+- [Query Runtime and Operator Lifetime](docs/runtime.md)
+- [Python Wrapper](docs/python_wrapper.md)

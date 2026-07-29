@@ -160,7 +160,7 @@ class ReduceCodeContainer : public CodeContainer {
  * be called again. Concurrent execute() from multiple worker threads on distinct streams is
  * supported; the user's aggregate_merge must use device-scope atomicity.
  */
-class ReduceOperator : public Operator {
+class ReduceOperator : public Operator, public ResultSink {
  public:
   /**
    * @brief Constructs a reduce operator and initializes its aggregate state.
@@ -227,7 +227,7 @@ class ReduceOperator : public Operator {
    * One-shot: ownership of the stored result is transferred to the caller. Throws if
    * `finalize()` has not been called yet or if `release_result()` was already called.
    */
-  [[nodiscard]] std::unique_ptr<Table> release_result();
+  [[nodiscard]] std::unique_ptr<Table> release_result() override;
 
  private:
   void launch(std::unique_ptr<Table> input,

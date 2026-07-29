@@ -1,0 +1,138 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: LicenseRef-NvidiaProprietary
+#
+# NVIDIA CORPORATION, its affiliates and licensors retain all intellectual
+# property and proprietary rights in and to this material, related
+# documentation and any modifications thereto. Any use, reproduction,
+# disclosure or distribution of this material and related documentation
+# without an express license agreement from NVIDIA CORPORATION or
+# its affiliates is strictly prohibited.
+
+"""Session facade: catalog management, plan compilation, execution, and cudf conversion."""
+
+from __future__ import annotations
+
+from collections.abc import Iterable, Sequence
+
+from dbcompiler import _dbcompiler as _core
+from dbcompiler.plan import PlanNode
+
+_default_chunk_size = 200_000_000
+_default_soft_row_limit = 200_000_000
+
+
+class _ArrowDeviceArrayCapsules:
+    """Minimal producer of the Arrow C device data interface PyCapsule protocol."""
+
+    __slots__ = ("_schema_capsule", "_array_capsule")
+
+    def __init__(self, schema_capsule, array_capsule):
+        self._schema_capsule = schema_capsule
+        self._array_capsule = array_capsule
+
+    def __arrow_c_device_array__(self, requested_schema=None, **kwargs):
+        return self._schema_capsule, self._array_capsule
+
+
+class Table:
+    """GPU-resident result-table handle.
+
+    ``to_cudf`` moves the device buffers into a cudf DataFrame and consumes the handle, so the
+    conversion cost stays out of any timing around ``CompiledQuery.execute``.
+    """
+
+    __slots__ = ("_session", "_core")
+
+    def __init__(self, session: Session, core):
+        self._session = session
+        self._core = core
+
+    @property
+    def num_rows(self) -> int:
+        return self._core.num_rows
+
+    @property
+    def num_columns(self) -> int:
+        return self._core.num_columns
+
+    @property
+    def is_valid(self) -> bool:
+        return self._core.is_valid
+
+    def to_cudf(self, column_names: Sequence[str] | None = None):
+        """Converts to a ``cudf.DataFrame`` (zero-copy via the Arrow C device interface).
+
+        One-shot: the underlying device buffers are moved out, so the handle is consumed and
+        further use raises.
+        """
+        import cudf
+        import pylibcudf
+
+        if column_names is None:
+            column_names = [f"column{column_idx}" for column_idx in range(self.num_columns)]
+        else:
+            column_names = list(column_names)
+        capsules = self._core._arrow_device_capsules(self._session._core, column_names)
+        table = pylibcudf.Table.from_arrow(_ArrowDeviceArrayCapsules(*capsules))
+        return cudf.DataFrame.from_pylibcudf(table, metadata={"columns": column_names})
+
+
+class CompiledQuery:
+    """A plan lowered to JIT-compiled GPU code; ``execute`` can be called any number of times."""
+
+    __slots__ = ("_session", "_core")
+
+    def __init__(self, session: Session, core):
+        self._session = session
+        self._core = core
+
+    def execute(self, chunk_size: int = _default_chunk_size) -> Table:
+        """Runs the compiled pipeline and returns the GPU-resident result handle.
+
+        Synchronizes the stream before returning, so wall-clock timing around this call measures
+        the complete device work. ``chunk_size`` caps the rows per scan chunk and may differ
+        between runs of one compiled query, since it tunes the run rather than the compiled code.
+        """
+        return Table(self._session, self._core.execute(self._session._core, chunk_size))
+
+
+class Session:
+    """Owns the engine state: CUDA/JIT initialization, the RMM device pool, and the catalog.
+
+    Construction reserves ``pool_percent_of_free_memory`` (default 50%) of the free device memory
+    as an RMM pool that grows on demand; the headroom is left for other allocators in the process,
+    such as cudf Python's. All tables, intermediates, and results are allocated from this pool, so
+    the session must outlive every :class:`Table` handle and DataFrame view derived from it.
+    """
+
+    __slots__ = ("_core",)
+
+    def __init__(self, pool_percent_of_free_memory: int = 50):
+        self._core = _core.Session(pool_percent_of_free_memory)
+
+    def register_table(self, table_name: str, schema: Iterable[tuple[str, object]]) -> None:
+        """Declares a table. ``schema`` is an iterable of (column_name, DataType) pairs."""
+        self._core.register_table(table_name, list(schema))
+
+    def load_parquet(
+        self,
+        table_name: str,
+        paths: Iterable[str],
+        schema: Iterable[tuple[str, object]] | None = None,
+        soft_row_limit: int = _default_soft_row_limit,
+    ) -> None:
+        """Loads parquet files into ``table_name``, registering it first when ``schema`` is given.
+
+        The parquet files must contain every registered column name; columns are cast to the
+        registered types while loading.
+        """
+        if schema is not None:
+            self.register_table(table_name, schema)
+        self._core.load_parquet(table_name, [str(path) for path in paths], soft_row_limit)
+
+    def table_schema(self, table_name: str) -> list[tuple[str, object]]:
+        return self._core.table_schema(table_name)
+
+    def compile(self, plan: PlanNode) -> CompiledQuery:
+        """Lowers ``plan`` to JIT-compiled GPU code (see ``compile_plan`` in the C++ driver)."""
+        return CompiledQuery(self, _core.compile_plan(self._core, plan._core))

@@ -4,3 +4,5 @@
 /dataset/
 report.md
 __pycache__/
+# Written by cuDF's GPUDirect Storage layer wherever a parquet read runs.
+cufile.log

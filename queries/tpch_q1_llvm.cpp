@@ -54,6 +54,7 @@ identical so the two binaries are diff-comparable on the same input.
 #include <dbcompiler/plan/aggregate.hpp>
 #include <dbcompiler/plan/column_descriptor.hpp>
 #include <dbcompiler/plan/expression.hpp>
+#include <dbcompiler/plan/table_scan.hpp>
 #include <dbcompiler/runtime/compile.hpp>
 #include <dbcompiler/runtime/execute.hpp>
 #include <dbcompiler/table/cudf_conversion.hpp>
@@ -210,8 +211,19 @@ int main(int argc, char** argv)
 
   // Build the Q1 plan and lower it to libNVVM bitcode. The emitter reports the aggregate state
   // size, key mapping/types, and aggregate output column types, so this file no longer mirrors the
-  // partial/final schema by hand. The predicate is fused into the local groupby.
-  auto const input      = std::make_shared<dbcompiler::PlanNode>();
+  // partial/final schema by hand. The predicate is fused into the local groupby. The TableScanNode
+  // input documents the scanned columns at the plan level; this binary still configures the
+  // TableScanOperator manually below (the plan driver in runtime/driver.hpp is what resolves and
+  // validates scan nodes).
+  auto const input =
+    std::make_shared<dbcompiler::TableScanNode>("lineitem",
+                                                std::vector<std::string>{"l_returnflag",
+                                                                         "l_linestatus",
+                                                                         "l_quantity",
+                                                                         "l_extendedprice",
+                                                                         "l_discount",
+                                                                         "l_tax",
+                                                                         "l_shipdate"});
   auto const predicate  = build_q1_predicate();
   auto const keys       = build_q1_keys();
   auto const aggregates = build_q1_aggregates();

@@ -400,7 +400,7 @@ int main(int argc, char** argv)
     dbcompiler::Operator* pipeline_ops[] = {scan.get(), &local_groupby, &global_groupby};
     dbcompiler::queries::execute_pipeline(pipeline_ops, cmd_arguments->num_threads, stream, mr);
 
-    dbcompiler::SingleEmitter<dbcompiler::GlobalGroupbyOperator> emit_groupby(&global_groupby);
+    dbcompiler::SingleEmitter emit_groupby(&global_groupby);
     // ORDER BY l_returnflag, l_linestatus.
     dbcompiler::PrecompiledGlobalSortOperator global_sort({{.column_idx = 0}, {.column_idx = 1}});
     dbcompiler::Operator* sort_pipeline[] = {&emit_groupby, &global_sort};

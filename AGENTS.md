@@ -12,3 +12,10 @@
 - Check if we can use helper functions in `include/dbcompiler/utilities` to simplify the implementation.
 - If a feature is left unimplemented on purpose, fail loudly by throwing `NotImplementedError`.
 - We should build in parallel, but run tests one after another.
+
+# Documentation
+
+- Organize documentation for a human reader encountering the abstraction for the first time.
+- Prefer concrete and easy-to-understand language. Avoid unexplained jargon.
+- Explain intent and non-obvious design decisions. Avoid narrating self-explanatory code.
+- In public headers, document observable behavior rather than internal implementation.

@@ -18,6 +18,12 @@ project(dbcompiler LANGUAGES CXX CUDA)
 
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
+if (SKBUILD)
+  # The static dbcompiler library links into the Python shared extension module, so every object
+  # must be position-independent.
+  set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+endif()
+
 # ##################################################################################################
 # * compiler options ------------------------------------------------------------------------------
 
@@ -102,14 +108,18 @@ find_path(NVVM_INCLUDE_DIR nvvm.h REQUIRED
   HINTS $ENV{CONDA_PREFIX}/nvvm/include
         ${CUDAToolkit_ROOT}/nvvm/include)
 
-include(FetchContent)
-FetchContent_Declare(googletest
-  GIT_REPOSITORY https://github.com/google/googletest.git
-  GIT_TAG v1.15.2)
-FetchContent_MakeAvailable(googletest)
+# Tests, benchmarks, and query binaries are for the development build only; scikit-build-core
+# (SKBUILD) builds just the library and the Python extension.
+if (NOT SKBUILD)
+  include(FetchContent)
+  FetchContent_Declare(googletest
+    GIT_REPOSITORY https://github.com/google/googletest.git
+    GIT_TAG v1.15.2)
+  FetchContent_MakeAvailable(googletest)
 
-enable_testing()
-include(GoogleTest)
+  enable_testing()
+  include(GoogleTest)
+endif()
 
 # ##################################################################################################
 # * targets ---------------------------------------------------------------------------------------
@@ -188,6 +198,7 @@ add_library(dbcompiler
   src/primitive/concatenate.cu
   src/primitive/hash_map.cpp
   src/runtime/compile.cpp
+  src/runtime/driver.cpp
   src/runtime/execute.cpp
   src/runtime/fragment_cache.cpp
   src/runtime/thp_host_memory_resource.cpp
@@ -392,14 +403,27 @@ add_dependencies(dbcompiler dbcompiler_ltoir)
 # ##################################################################################################
 # * tests -----------------------------------------------------------------------------------------
 
-add_subdirectory(tests)
+if (NOT SKBUILD)
+  add_subdirectory(tests)
+endif()
 
 # ##################################################################################################
 # * benchmark -------------------------------------------------------------------------------------
 
-add_subdirectory(benchmark)
+if (NOT SKBUILD)
+  add_subdirectory(benchmark)
+endif()
 
 # ##################################################################################################
 # * queries ---------------------------------------------------------------------------------------
 
-add_subdirectory(queries)
+if (NOT SKBUILD)
+  add_subdirectory(queries)
+endif()
+
+# ##################################################################################################
+# * python bindings -------------------------------------------------------------------------------
+
+if (SKBUILD)
+  add_subdirectory(python)
+endif()

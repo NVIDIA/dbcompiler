@@ -837,7 +837,7 @@ int main(int argc, char** argv)
 
     // ORDER BY nation ASC, o_year DESC.
     // After emit_groupby: nation(0), o_year(1), sum_profit(2).
-    SingleEmitter<GlobalGroupbyOperator> emit_groupby(&global_groupby);
+    SingleEmitter emit_groupby(&global_groupby);
     // After global_sort: nation(0), o_year(1), sum_profit(2).
     dbcompiler::PrecompiledGlobalSortOperator global_sort(
       {{.column_idx = 0}, {.column_idx = 1, .ascending = false}});

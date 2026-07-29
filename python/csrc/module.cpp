@@ -1,0 +1,438 @@
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights
+ * reserved. SPDX-License-Identifier: LicenseRef-NvidiaProprietary
+ *
+ * NVIDIA CORPORATION, its affiliates and licensors retain all intellectual
+ * property and proprietary rights in and to this material, related
+ * documentation and any modifications thereto. Any use, reproduction,
+ * disclosure or distribution of this material and related documentation
+ * without an express license agreement from NVIDIA CORPORATION or
+ * its affiliates is strictly prohibited.
+ */
+
+// nanobind extension module `dbcompiler._dbcompiler`. Thin bindings over the plan-node AST, the
+// Catalog + parquet loader, and the plan driver; the ergonomic layer (operator overloading, name
+// resolution, cudf conversion) lives in the pure-Python `dbcompiler` package. See
+// docs/python_wrapper.md for the design.
+
+#include "arrow_c_abi.hpp"
+
+#include <dbcompiler/catalog.hpp>
+#include <dbcompiler/compression/compression.hpp>
+#include <dbcompiler/error.hpp>
+#include <dbcompiler/llvm/aggregate_layout.hpp>
+#include <dbcompiler/ltoir_module.hpp>
+#include <dbcompiler/plan/aggregate.hpp>
+#include <dbcompiler/plan/expression.hpp>
+#include <dbcompiler/plan/table_scan.hpp>
+#include <dbcompiler/runtime/driver.hpp>
+#include <dbcompiler/table/cudf_conversion.hpp>
+#include <dbcompiler/table/table.hpp>
+#include <dbcompiler/types.hpp>
+#include <dbcompiler/utilities/parquet_loader.hpp>
+
+#include <cudf/interop.hpp>
+#include <cudf/table/table.hpp>
+
+#include <rmm/cuda_device.hpp>
+#include <rmm/cuda_stream_view.hpp>
+#include <rmm/mr/cuda_memory_resource.hpp>
+#include <rmm/mr/pool_memory_resource.hpp>
+#include <rmm/resource_ref.hpp>
+
+#include <cuda_runtime.h>
+
+#include <nanobind/nanobind.h>
+#include <nanobind/stl/optional.h>
+#include <nanobind/stl/pair.h>
+#include <nanobind/stl/string.h>
+#include <nanobind/stl/vector.h>
+
+#include <cstdint>
+#include <memory>
+#include <optional>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace nb = nanobind;
+using namespace nb::literals;
+
+namespace {
+
+using dbcompiler::DataType;
+using dbcompiler::SizeType;
+
+/// Shared-ptr wrapper so the immutable expression AST crosses the binding boundary without
+/// exposing the C++ class hierarchy or const-holder subtleties to nanobind.
+struct PyExpression {
+  std::shared_ptr<dbcompiler::Expression const> expression;
+};
+
+/// Shared-ptr wrapper for plan nodes (TableScanNode and AggregationNode both come back as this).
+struct PyPlanNode {
+  std::shared_ptr<dbcompiler::PlanNode const> node;
+};
+
+/// One aggregate descriptor: a null expression is only valid for COUNT(*).
+struct PyAggregate {
+  std::shared_ptr<dbcompiler::Expression const> expression;
+  dbcompiler::AggregationNode::AggregateFunction function;
+};
+
+/// Uses the engine's aggregate layout rules so Python plan schemas never duplicate result-type
+/// inference performed during lowering.
+DataType aggregate_output_type(PyAggregate const& aggregate)
+{
+  std::vector<dbcompiler::AggregationNode::Aggregate> aggregates{
+    {aggregate.expression, aggregate.function}};
+  dbcompiler::AggregateLayout const layout = dbcompiler::build_aggregate_layout(aggregates);
+  DBCOMPILER_EXPECTS(layout.outputs.size() == 1,
+                     "aggregate_output_type must produce exactly one output");
+  return layout.outputs.front().output_type;
+}
+
+/**
+ * @brief Owns the process execution state used by every bound entry point: the CUDA context /
+ * JIT-compiler initialization, an RMM pool over the device, and the Catalog.
+ */
+class Session {
+ public:
+  explicit Session(int32_t pool_percent_of_free_memory)
+  {
+    DBCOMPILER_CUDA_TRY(cudaFree(nullptr));
+    dbcompiler::initialize_jit_compiler();
+    pool_mr_ = std::make_unique<rmm::mr::pool_memory_resource<rmm::mr::cuda_memory_resource>>(
+      &cuda_mr_, rmm::percent_of_free_device_memory(pool_percent_of_free_memory));
+  }
+
+  void register_table(std::string const& table_name,
+                      std::vector<std::pair<std::string, DataType>> const& schema)
+  {
+    std::vector<dbcompiler::CatalogColumnSchema> catalog_schema;
+    catalog_schema.reserve(schema.size());
+    for (auto const& [column_name, column_type] : schema) {
+      // Plain, non-dictionary columns: the only encoding the driver can lower today.
+      catalog_schema.push_back({column_name, column_type});
+    }
+    catalog_.register_table(table_name, std::move(catalog_schema));
+  }
+
+  void load_parquet(std::string const& table_name,
+                    std::vector<std::string> const& parquet_paths,
+                    std::size_t soft_row_limit)
+  {
+    // The parquet-side projection names are the registered schema names.
+    std::vector<std::string> column_names;
+    for (dbcompiler::CatalogColumnSchema const& column : catalog_.get_schema(table_name)) {
+      column_names.push_back(column.name);
+    }
+    dbcompiler::load_parquet_to_catalog(
+      catalog_, table_name, parquet_paths, column_names, soft_row_limit, stream(), mr(), mr());
+    stream().synchronize();
+  }
+
+  [[nodiscard]] std::vector<std::pair<std::string, DataType>> table_schema(
+    std::string const& table_name) const
+  {
+    std::vector<std::pair<std::string, DataType>> schema;
+    for (dbcompiler::CatalogColumnSchema const& column : catalog_.get_schema(table_name)) {
+      schema.emplace_back(column.name, column.type);
+    }
+    return schema;
+  }
+
+  [[nodiscard]] dbcompiler::Catalog const& catalog() const { return catalog_; }
+
+  [[nodiscard]] rmm::cuda_stream_view stream() const { return rmm::cuda_stream_default; }
+
+  [[nodiscard]] rmm::device_async_resource_ref mr() { return *pool_mr_; }
+
+ private:
+  rmm::mr::cuda_memory_resource cuda_mr_;
+  std::unique_ptr<rmm::mr::pool_memory_resource<rmm::mr::cuda_memory_resource>> pool_mr_;
+  dbcompiler::Catalog catalog_;
+};
+
+/// Result-table handle. `table` becomes null once the handle is consumed by the Arrow export.
+struct PyTable {
+  std::unique_ptr<dbcompiler::Table> table;
+
+  [[nodiscard]] SizeType num_rows() const
+  {
+    require_valid();
+    return table->num_rows();
+  }
+
+  [[nodiscard]] SizeType num_columns() const
+  {
+    require_valid();
+    return table->num_columns();
+  }
+
+  void require_valid() const
+  { DBCOMPILER_EXPECTS(table != nullptr, "Table handle has already been consumed by to_cudf()"); }
+};
+
+/// Move-only wrapper so the bound class follows the same wrapper pattern as the other bindings.
+struct PyCompiledQuery {
+  dbcompiler::CompiledQuery query;
+};
+
+/**
+ * @brief Consumes the table handle and exports it as Arrow C device interface PyCapsules.
+ *
+ * The dbcompiler table is converted with to_cudf (buffers are moved, not copied) and exported via
+ * cudf::to_arrow_device. Returns the (ArrowSchema, ArrowDeviceArray) capsule pair mandated by the
+ * `__arrow_c_device_array__` protocol; ownership of both structs transfers to the capsules, whose
+ * destructors call the embedded release callbacks if a consumer has not already taken the data.
+ */
+nb::object export_arrow_device(PyTable& self,
+                               Session& session,
+                               std::vector<std::string> const& column_names)
+{
+  self.require_valid();
+  DBCOMPILER_EXPECTS(column_names.size() == self.table->num_columns(),
+                     "to_cudf: column_names must have one entry per result column");
+
+  cudf::unique_schema_t schema{nullptr, [](ArrowSchema*) {}};
+  cudf::unique_device_array_t device_array{nullptr, [](ArrowDeviceArray*) {}};
+  {
+    nb::gil_scoped_release release;
+    std::unique_ptr<cudf::table> cudf_table =
+      dbcompiler::to_cudf(std::move(self.table), session.stream(), session.mr());
+
+    std::vector<cudf::column_metadata> metadata;
+    metadata.reserve(column_names.size());
+    for (std::string const& column_name : column_names) {
+      metadata.emplace_back(column_name);
+    }
+    schema       = cudf::to_arrow_schema(cudf_table->view(), metadata);
+    device_array = cudf::to_arrow_device(std::move(*cudf_table), session.stream(), session.mr());
+    session.stream().synchronize();
+  }
+
+  nb::capsule schema_capsule{schema.release(), "arrow_schema", [](void* pointer) noexcept {
+                               auto* arrow_schema = static_cast<ArrowSchema*>(pointer);
+                               if (arrow_schema->release != nullptr) {
+                                 arrow_schema->release(arrow_schema);
+                               }
+                               delete arrow_schema;
+                             }};
+  nb::capsule array_capsule{
+    device_array.release(), "arrow_device_array", [](void* pointer) noexcept {
+      auto* arrow_array = static_cast<ArrowDeviceArray*>(pointer);
+      if (arrow_array->array.release != nullptr) {
+        arrow_array->array.release(&arrow_array->array);
+      }
+      delete arrow_array;
+    }};
+  return nb::make_tuple(schema_capsule, array_capsule);
+}
+
+}  // namespace
+
+NB_MODULE(_dbcompiler, m)
+{
+  m.doc() = "DBCompiler core bindings; use the pure-Python `dbcompiler` package instead.";
+
+  // Map dbcompiler::NotImplementedError to Python's built-in NotImplementedError so unsupported
+  // plan shapes are distinguishable from other failures. Every other dbcompiler exception
+  // (LogicError, CUDAError, ...) escapes this translator and hits nanobind's default handler,
+  // which raises RuntimeError with the original message.
+  nb::register_exception_translator([](std::exception_ptr const& exception, void*) {
+    try {
+      std::rethrow_exception(exception);
+    } catch (dbcompiler::NotImplementedError const& error) {
+      PyErr_SetString(PyExc_NotImplementedError, error.what());
+    }
+  });
+
+  // ------------------------------------------------------------------------------------ DataType
+  nb::class_<DataType> data_type(m, "DataType");
+  nb::enum_<DataType::TypeId>(data_type, "TypeId")
+    .value("BOOL", DataType::BOOL)
+    .value("INT32", DataType::INT32)
+    .value("INT64", DataType::INT64)
+    .value("FLOAT32", DataType::FLOAT32)
+    .value("FLOAT64", DataType::FLOAT64)
+    .value("DATE", DataType::DATE)
+    .value("DECIMAL64", DataType::DECIMAL64)
+    .value("STRING", DataType::STRING);
+  data_type.def_prop_ro("type_id", &DataType::type_id)
+    .def_prop_ro("nullable", &DataType::nullable)
+    .def_prop_ro("scale", &DataType::scale)
+    .def("__eq__",
+         [](DataType const& self, nb::object const& other) {
+           if (!nb::isinstance<DataType>(other)) { return false; }
+           return self == nb::cast<DataType>(other);
+         })
+    .def("__repr__", [](DataType const& self) {
+      std::string repr = "DataType(" + std::to_string(static_cast<int>(self.type_id()));
+      if (self.type_id() == DataType::DECIMAL64) {
+        repr += ", scale=" + std::to_string(self.scale());
+      }
+      if (self.nullable()) { repr += ", nullable=True"; }
+      return repr + ")";
+    });
+
+  // Single keyword-friendly factory instead of binding the two DataType constructors, so that
+  // `scale` is always spellable by keyword and passing it for a non-decimal type fails loudly
+  // instead of silently selecting a different overload.
+  m.def(
+    "make_data_type",
+    [](DataType::TypeId type_id, int32_t scale, bool nullable) {
+      if (type_id == DataType::DECIMAL64) { return DataType{type_id, scale, nullable}; }
+      DBCOMPILER_EXPECTS(scale == 0, "scale is only supported for DECIMAL64");
+      return DataType{type_id, nullable};
+    },
+    "type_id"_a,
+    "scale"_a    = 0,
+    "nullable"_a = false);
+
+  // --------------------------------------------------------------------------------- Expressions
+  nb::enum_<dbcompiler::BinaryOperator>(m, "BinaryOperator")
+    .value("ADD", dbcompiler::BinaryOperator::ADD)
+    .value("SUB", dbcompiler::BinaryOperator::SUB)
+    .value("MUL", dbcompiler::BinaryOperator::MUL)
+    .value("DIV", dbcompiler::BinaryOperator::DIV)
+    .value("LOGICAL_AND", dbcompiler::BinaryOperator::LOGICAL_AND)
+    .value("LOGICAL_OR", dbcompiler::BinaryOperator::LOGICAL_OR)
+    .value("EQUAL", dbcompiler::BinaryOperator::EQUAL)
+    .value("NOT_EQUAL", dbcompiler::BinaryOperator::NOT_EQUAL)
+    .value("LESS", dbcompiler::BinaryOperator::LESS)
+    .value("GREATER", dbcompiler::BinaryOperator::GREATER)
+    .value("LESS_EQUAL", dbcompiler::BinaryOperator::LESS_EQUAL)
+    .value("GREATER_EQUAL", dbcompiler::BinaryOperator::GREATER_EQUAL);
+
+  nb::enum_<dbcompiler::UnaryOperator>(m, "UnaryOperator")
+    .value("IS_NULL", dbcompiler::UnaryOperator::IS_NULL)
+    .value("IS_NOT_NULL", dbcompiler::UnaryOperator::IS_NOT_NULL);
+
+  nb::class_<PyExpression>(m, "Expression").def_prop_ro("data_type", [](PyExpression const& self) {
+    return self.expression->type();
+  });
+
+  m.def("literal_int32", [](int32_t value) {
+    return PyExpression{std::make_shared<dbcompiler::LiteralExpression>(value)};
+  });
+  m.def("literal_int64", [](int64_t value) {
+    return PyExpression{
+      std::make_shared<dbcompiler::LiteralExpression>(dbcompiler::LiteralExpression::int64(value))};
+  });
+  m.def("literal_date", [](int32_t days_since_epoch) {
+    return PyExpression{std::make_shared<dbcompiler::LiteralExpression>(
+      dbcompiler::LiteralExpression::date(days_since_epoch))};
+  });
+  m.def("literal_decimal64", [](int64_t raw_value, int32_t scale) {
+    return PyExpression{std::make_shared<dbcompiler::LiteralExpression>(
+      dbcompiler::LiteralExpression::decimal64(raw_value, scale))};
+  });
+  m.def("column_ref", [](SizeType column_idx, DataType column_type) {
+    return PyExpression{std::make_shared<dbcompiler::ColumnRefExpression>(column_idx, column_type)};
+  });
+  m.def("binary_expression",
+        [](dbcompiler::BinaryOperator op, PyExpression const& left, PyExpression const& right) {
+          return PyExpression{
+            std::make_shared<dbcompiler::BinaryExpression>(op, left.expression, right.expression)};
+        });
+  m.def("unary_expression", [](dbcompiler::UnaryOperator op, PyExpression const& child) {
+    return PyExpression{std::make_shared<dbcompiler::UnaryExpression>(op, child.expression)};
+  });
+
+  // ---------------------------------------------------------------------------------- Plan nodes
+  nb::enum_<dbcompiler::AggregationNode::AggregateFunction>(m, "AggregateFunction")
+    .value("SUM", dbcompiler::AggregationNode::AggregateFunction::SUM)
+    .value("COUNT", dbcompiler::AggregationNode::AggregateFunction::COUNT)
+    .value("AVG", dbcompiler::AggregationNode::AggregateFunction::AVG)
+    .value("MIN", dbcompiler::AggregationNode::AggregateFunction::MIN)
+    .value("MAX", dbcompiler::AggregationNode::AggregateFunction::MAX);
+
+  nb::class_<PyAggregate>(m, "Aggregate")
+    .def(
+      "__init__",
+      [](PyAggregate* self,
+         std::optional<PyExpression> const& expression,
+         dbcompiler::AggregationNode::AggregateFunction function) {
+        new (self) PyAggregate{expression ? expression->expression : nullptr, function};
+      },
+      "expression"_a.none(),
+      "function"_a)
+    .def_prop_ro("data_type", &aggregate_output_type);
+
+  nb::class_<PyPlanNode>(m, "PlanNode");
+
+  m.def("table_scan_node",
+        [](std::string const& table_name, std::vector<std::string> const& column_names) {
+          return PyPlanNode{std::make_shared<dbcompiler::TableScanNode>(table_name, column_names)};
+        });
+
+  m.def(
+    "aggregation_node",
+    [](PyPlanNode const& input,
+       std::optional<PyExpression> const& predicate,
+       std::vector<PyAggregate> const& aggregates,
+       std::vector<PyExpression> const& keys) {
+      std::vector<dbcompiler::AggregationNode::Aggregate> core_aggregates;
+      core_aggregates.reserve(aggregates.size());
+      for (PyAggregate const& aggregate : aggregates) {
+        core_aggregates.push_back({aggregate.expression, aggregate.function});
+      }
+      std::vector<std::shared_ptr<dbcompiler::Expression const>> core_keys;
+      core_keys.reserve(keys.size());
+      for (PyExpression const& key : keys) {
+        core_keys.push_back(key.expression);
+      }
+      return PyPlanNode{
+        std::make_shared<dbcompiler::AggregationNode>(input.node,
+                                                      predicate ? predicate->expression : nullptr,
+                                                      std::move(core_aggregates),
+                                                      std::move(core_keys))};
+    },
+    "input"_a,
+    "predicate"_a.none(),
+    "aggregates"_a,
+    "keys"_a);
+
+  // ----------------------------------------------------------------------------- Session / query
+  nb::class_<Session>(m, "Session")
+    .def(nb::init<int32_t>(), "pool_percent_of_free_memory"_a = 50)
+    .def("register_table", &Session::register_table, "table_name"_a, "schema"_a)
+    .def("load_parquet",
+         &Session::load_parquet,
+         "table_name"_a,
+         "parquet_paths"_a,
+         "soft_row_limit"_a,
+         nb::call_guard<nb::gil_scoped_release>())
+    .def("table_schema", &Session::table_schema, "table_name"_a);
+
+  nb::class_<PyTable>(m, "Table")
+    .def_prop_ro("num_rows", &PyTable::num_rows)
+    .def_prop_ro("num_columns", &PyTable::num_columns)
+    .def_prop_ro("is_valid", [](PyTable const& self) { return self.table != nullptr; })
+    .def("_arrow_device_capsules", &export_arrow_device, "session"_a, "column_names"_a);
+
+  nb::class_<PyCompiledQuery>(m, "CompiledQuery")
+    .def(
+      "execute",
+      [](PyCompiledQuery const& self, Session& session, SizeType chunk_size) {
+        dbcompiler::ExecuteOptions options;
+        options.chunk_size = chunk_size;
+        std::unique_ptr<dbcompiler::Table> result =
+          self.query.execute(session.catalog(), session.stream(), session.mr(), options);
+        session.stream().synchronize();
+        return PyTable{std::move(result)};
+      },
+      "session"_a,
+      "chunk_size"_a = dbcompiler::TableScanOperator::default_chunk_size,
+      nb::call_guard<nb::gil_scoped_release>());
+
+  m.def(
+    "compile_plan",
+    [](Session& session, PyPlanNode const& plan) {
+      return PyCompiledQuery{dbcompiler::compile_plan(*plan.node, session.catalog())};
+    },
+    "session"_a,
+    "plan"_a,
+    nb::call_guard<nb::gil_scoped_release>());
+}

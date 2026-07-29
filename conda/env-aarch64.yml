@@ -32,3 +32,10 @@ dependencies:
   # Reference query engines for verifying results.
   - duckdb
   - polars
+  # Python bindings (python/): build tooling and cudf result interop.
+  - python
+  - nanobind
+  - scikit-build-core
+  - ninja
+  - cudf=26.04
+  - pyarrow

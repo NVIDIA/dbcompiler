@@ -116,7 +116,7 @@ class SortOperator : public Operator {
  * same SortCodeContainer and invoking SortOperator::execute(). The sorted result is exposed through
  * release_result(). Callers must ensure no execute() call is in flight when finalize() starts.
  */
-class GlobalSortOperator : public Operator {
+class GlobalSortOperator : public Operator, public ResultSink {
  public:
   /**
    * @brief Constructs a global sort sink.
@@ -158,7 +158,7 @@ class GlobalSortOperator : public Operator {
    * One-shot transfer of ownership. Returns nullptr if no input chunk was buffered. Throws if
    * finalize() has not been called.
    */
-  [[nodiscard]] std::unique_ptr<Table> release_result();
+  [[nodiscard]] std::unique_ptr<Table> release_result() override;
 
  private:
   SortCodeContainer const* code_;
@@ -234,7 +234,7 @@ class PrecompiledSortOperator : public Operator {
  * sorts it with a PrecompiledSortOperator. The sorted result is exposed through release_result().
  * Callers must ensure no execute() call is in flight when finalize() starts.
  */
-class PrecompiledGlobalSortOperator : public Operator {
+class PrecompiledGlobalSortOperator : public Operator, public ResultSink {
  public:
   /**
    * @brief Constructs a precompiled global sort sink.
@@ -276,7 +276,7 @@ class PrecompiledGlobalSortOperator : public Operator {
    * One-shot transfer of ownership. Returns nullptr if no input chunk was buffered. Throws if
    * finalize() has not been called.
    */
-  [[nodiscard]] std::unique_ptr<Table> release_result();
+  [[nodiscard]] std::unique_ptr<Table> release_result() override;
 
  private:
   std::vector<SortKey> keys_;

@@ -181,3 +181,7 @@ target_include_directories(layout_contract_test SYSTEM PRIVATE ${LLVM_INCLUDE_DI
 target_link_libraries(layout_contract_test PRIVATE dbcompiler ${DBCOMPILER_LLVM_LIBS}
                                                    GTest::gtest_main)
 gtest_discover_tests(layout_contract_test WORKING_DIRECTORY ${CMAKE_RUNTIME_OUTPUT_DIRECTORY})
+
+add_executable(driver_test driver_test.cpp)
+target_link_libraries(driver_test PRIVATE dbcompiler GTest::gtest_main)
+gtest_discover_tests(driver_test WORKING_DIRECTORY ${CMAKE_RUNTIME_OUTPUT_DIRECTORY})

@@ -80,6 +80,27 @@ class Operator {
   }
 };
 
+/**
+ * @brief Implemented by operators that collect a result for the caller.
+ *
+ * Most operators hand their rows downstream and keep nothing. A few instead gather an answer that
+ * someone outside the pipeline wants, and hold it until asked. Stating that difference in the type
+ * system lets a caller take the result from an operator it knows nothing else about, and keeps the
+ * operators with nothing to hand back from advertising a result they cannot produce.
+ */
+class ResultSink {
+ public:
+  virtual ~ResultSink() = default;
+
+  /**
+   * @brief Hands the collected result to the caller.
+   *
+   * Callable once the operator's pipeline has finished, and only once: the result is moved out
+   * rather than copied.
+   */
+  [[nodiscard]] virtual std::unique_ptr<Table> release_result() = 0;
+};
+
 class CodeContainer;
 class FragmentCache;
 

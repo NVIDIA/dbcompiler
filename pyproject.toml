@@ -1,0 +1,31 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: LicenseRef-NvidiaProprietary
+#
+# NVIDIA CORPORATION, its affiliates and licensors retain all intellectual
+# property and proprietary rights in and to this material, related
+# documentation and any modifications thereto. Any use, reproduction,
+# disclosure or distribution of this material and related documentation
+# without an express license agreement from NVIDIA CORPORATION or
+# its affiliates is strictly prohibited.
+
+[build-system]
+# ninja makes scikit-build-core pick the Ninja generator, which builds in parallel by default;
+# without it the Makefiles fallback compiles the whole library serially.
+requires = ["scikit-build-core>=0.10", "nanobind>=2.0", "ninja"]
+build-backend = "scikit_build_core.build"
+
+[project]
+name = "dbcompiler"
+version = "0.1.0"
+description = "Python bindings for the DBCompiler GPU query compiler"
+requires-python = ">=3.10"
+
+[tool.scikit-build]
+cmake.version = ">=3.21"
+cmake.build-type = "Release"
+wheel.packages = ["python/dbcompiler"]
+# Persistent build tree (build/ is gitignored) so repeated pip installs rebuild incrementally.
+build-dir = "build/skbuild-{wheel_tag}"
+
+[tool.scikit-build.cmake.define]
+DBCOMPILER_BUILD_PYTHON = "ON"

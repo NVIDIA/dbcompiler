@@ -453,7 +453,7 @@ int main(int argc, char** argv)
       &scan, &preload_keys_and_quantity_dictionary, &local_groupby, &global_groupby};
     dbcompiler::execute_single_thread(pipeline_ops, stream, mr);
 
-    dbcompiler::SingleEmitter<dbcompiler::GlobalGroupbyOperator> emit_groupby(&global_groupby);
+    dbcompiler::SingleEmitter emit_groupby(&global_groupby);
     // ORDER BY l_returnflag, l_linestatus.
     dbcompiler::PrecompiledGlobalSortOperator global_sort({{.column_idx = 0}, {.column_idx = 1}});
     dbcompiler::Operator* sort_pipeline[] = {&emit_groupby, &global_sort};

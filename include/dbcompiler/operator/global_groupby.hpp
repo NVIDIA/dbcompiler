@@ -118,7 +118,7 @@ class GlobalGroupbyCodeContainer : public CodeContainer {
  * it is essential for STRING keys because final varlen gather resolves extracted string
  * references against the stored source chunks.
  */
-class GlobalGroupbyOperator : public Operator {
+class GlobalGroupbyOperator : public Operator, public ResultSink {
  public:
   /**
    * @brief Constructs a global groupby sink.
@@ -178,7 +178,7 @@ class GlobalGroupbyOperator : public Operator {
    * One-shot: ownership of the stored result is transferred to the caller. Throws if finalize()
    * has not been called yet or if release_result() was already called.
    */
-  [[nodiscard]] std::unique_ptr<Table> release_result();
+  [[nodiscard]] std::unique_ptr<Table> release_result() override;
 
  private:
   [[nodiscard]] SizeType num_key_columns() const;

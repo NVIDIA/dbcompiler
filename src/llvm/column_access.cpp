@@ -30,21 +30,7 @@ namespace dbcompiler {
 
 llvm::StructType* column_layout_struct_type(llvm::LLVMContext& context)
 {
-  // Mirrors:
-  //   struct ColumnLayout {
-  //     void const* buffer_ptr[column_layout_max_slots];
-  //     unsigned int shared_offset[column_layout_max_slots];
-  //     CompressionMetadata comp_metadata[column_layout_max_slots];
-  //     unsigned int num_slots;
-  //   };
-  // where CompressionMetadata is a union of per-codec variants sized to its largest member (16
-  // bytes). The LLVM type models that max-size layout as `{ i64; i32; i32 }`: the query fragments
-  // only ever decode FOR-bitpack, so field 0 = `packed.min_val` and field 1 = `packed.bit_width`,
-  // and the trailing i32 is padding to the union's size (the `rle` variant's `num_runs` is host
-  // only and never read through this type). `num_slots` is mirrored so the struct's size matches
-  // the C++ one, though the IR emitted here never reads it. `layout_contract_test.cpp` pins the
-  // two definitions together; a silent disagreement here is a wrong-answer kernel, not a build
-  // error.
+
   auto* ptr_ty       = llvm::PointerType::get(context, /*AddrSpace=*/0);
   auto* i32_ty       = llvm::Type::getInt32Ty(context);
   auto* i64_ty       = llvm::Type::getInt64Ty(context);
@@ -258,14 +244,19 @@ llvm::Value* DualIndexAccess::emit_slot_value(llvm::IRBuilder<>& builder,
     row_idx  = global_idx_;
   }
 
-  if (slot_access.bitpacked) {
-    auto const metadata = load_comp_metadata(builder, cols_, slot_access.slot_idx);
-    return emit_for_bitpack_decode(
-      builder, base_ptr, row_idx, metadata.first, metadata.second, elem_ty);
-  } else {
-    auto* elem_ptr = builder.CreateInBoundsGEP(elem_ty, base_ptr, row_idx, "col_elem_ptr");
-    return builder.CreateLoad(elem_ty, elem_ptr, "col_value");
+  switch (slot_access.codec) {
+    case CodecKind::plain: {
+      auto* elem_ptr = builder.CreateInBoundsGEP(elem_ty, base_ptr, row_idx, "col_elem_ptr");
+      return builder.CreateLoad(elem_ty, elem_ptr, "col_value");
+    }
+    case CodecKind::for_bitpack: {
+      auto const metadata = load_comp_metadata(builder, cols_, slot_access.slot_idx);
+      return emit_for_bitpack_decode(
+        builder, base_ptr, row_idx, metadata.first, metadata.second, elem_ty);
+    }
+    case CodecKind::rle: break;
   }
+  throw NotImplementedError{"DualIndexAccess: unsupported slot codec"};
 }
 
 llvm::Value* DualIndexAccess::emit_column_data(llvm::IRBuilder<>& builder,

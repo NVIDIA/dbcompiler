@@ -17,14 +17,15 @@ namespace dbcompiler {
 /**
  * @brief Metadata variant for a plain or FOR-bitpacked node.
  *
- * FOR-bitpacking uses both fields; an unencoded node uses only `bit_width` (set to
+ * FOR-bitpacking uses both value fields; an unencoded node uses only `bit_width` (set to
  * `8 * elem_size` by the layout builder) so the TMA preload path can size its staging. Kept as the
  * first `CompressionMetadata` member so `min_val`/`bit_width` land at the offsets the device
  * decoders and LLVM mirror address.
  */
 struct FixedWidthMetadata {
-  long long min_val      = 0;  ///< FOR_BITPACK: whole-column reference (sign-extended into int64).
-  unsigned int bit_width = 0;  ///< FOR_BITPACK / uncompressed: bits per row.
+  long long min_val             = 0;  ///< FOR_BITPACK: whole-column reference (sign-extended).
+  unsigned int bit_width        = 0;  ///< FOR_BITPACK / uncompressed: bits per row.
+  unsigned int reserved = 0;  ///< Reserved for metadata alignment. Must be zero.
 };
 
 /// @brief Metadata variant for a run-length-encoded node.
@@ -32,17 +33,9 @@ struct RleMetadata {
   unsigned int num_runs = 0;  ///< Number of runs in the payload.
 };
 
-/**
- * @brief One codec-tree node's parameters, shared by host and device.
- *
- * Held on the host in the node's `EncodedSlot` and copied per slot into the device `ColumnLayout`.
- * A union of per-codec variants selected by the node's `CodecKind`: plain and FOR-bitpacked nodes
- * use `packed`, run-length-encoded ones use `rle`. Nothing tags which member is live, because the
- * spec already says.
- */
 union CompressionMetadata {
-  FixedWidthMetadata packed{};  ///< Plain / FOR-bitpacked.
-  RleMetadata rle;              ///< Run-length encoded.
+  FixedWidthMetadata packed{};            ///< Plain / FOR-bitpacked.
+  RleMetadata rle;                        ///< Run-length encoded.
 };
 
 }  // namespace dbcompiler

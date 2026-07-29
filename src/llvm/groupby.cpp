@@ -657,15 +657,14 @@ NvvmSource emit_symbol_module(char const* symbol_name, EmitFn&& emit_fn)
 LocalGroupbyBitcode emit_local_groupby(Expression const* predicate,
                                        std::vector<std::shared_ptr<Expression const>> const& keys,
                                        std::vector<AggregationNode::Aggregate> const& aggregates,
-                                       std::vector<DataType> const& input_column_types,
+                                       std::vector<ColumnDescriptor> const& input_columns,
                                        std::vector<SizeType> const& mapping_preload_columns,
-                                       std::vector<SizeType> const& aggregate_preload_columns,
-                                       std::vector<SizeType> const& bitpacked_columns)
+                                       std::vector<SizeType> const& aggregate_preload_columns)
 {
-  std::vector<AccessPlan> const mapping_access_info = make_access_plans_from_index_sets(
-    input_column_types, mapping_preload_columns, bitpacked_columns, /*pos_list_columns=*/{});
-  std::vector<AccessPlan> const aggregate_access_info = make_access_plans_from_index_sets(
-    input_column_types, aggregate_preload_columns, bitpacked_columns, /*pos_list_columns=*/{});
+  std::vector<AccessPlan> const mapping_access_info =
+    make_access_plans(input_columns, mapping_preload_columns);
+  std::vector<AccessPlan> const aggregate_access_info =
+    make_access_plans(input_columns, aggregate_preload_columns);
   std::vector<KeyColumn> const key_columns = key_columns_from_expressions(keys);
   AggregateLayout const layout             = build_aggregate_layout(aggregates);
 
@@ -697,12 +696,10 @@ LocalGroupbyBitcode emit_local_groupby(Expression const* predicate,
 
 GlobalGroupbyBitcode emit_global_groupby(std::vector<std::shared_ptr<Expression const>> const& keys,
                                          std::vector<AggregationNode::Aggregate> const& aggregates,
-                                         std::vector<DataType> const& input_column_types,
-                                         std::vector<SizeType> const& preload_columns,
-                                         std::vector<SizeType> const& bitpacked_columns)
+                                         std::vector<ColumnDescriptor> const& input_columns,
+                                         std::vector<SizeType> const& preload_columns)
 {
-  std::vector<AccessPlan> const access_info = make_access_plans_from_index_sets(
-    input_column_types, preload_columns, bitpacked_columns, /*pos_list_columns=*/{});
+  std::vector<AccessPlan> const access_info = make_access_plans(input_columns, preload_columns);
   // The operator consumes the local output, so the key mapping is the local-output positions
   // 0..num_keys-1, not the original scan columns.
   std::vector<KeyColumn> const key_columns =

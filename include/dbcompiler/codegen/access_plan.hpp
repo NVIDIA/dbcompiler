@@ -13,6 +13,7 @@
 #pragma once
 
 #include <dbcompiler/codegen/slot_map.hpp>
+#include <dbcompiler/compression/codec_spec.hpp>
 #include <dbcompiler/plan/column_descriptor.hpp>
 #include <dbcompiler/types.hpp>
 
@@ -22,11 +23,16 @@ namespace dbcompiler {
 
 /**
  * @brief How generated code reads one `ColumnLayout` slot at the operator's current row.
+ *
+ * Direct access: slot_idx = slots.data.
+ * Position-list access: slot_idx = slots.pos_list, because the current row first reads an index
+ * from the position list. The actual value buffer is identified separately by
+ * `AccessPlan::data_slot`.
  */
 struct SlotAccess {
   unsigned int slot_idx = 0;      ///< Index into the `ColumnLayout` arrays.
   bool preloaded        = false;  ///< Read from the staged shared slice at the tile-local row.
-  bool bitpacked        = false;  ///< FOR-bitpack decode on read.
+  CodecKind codec       = CodecKind::plain;  ///< Picks the decoder the read goes through.
 };
 
 /// Selects how a column's value at the current row is reached.
@@ -109,28 +115,6 @@ void validate_column_descriptors(std::vector<ColumnDescriptor> const& descriptor
 [[nodiscard]] std::vector<AccessPlan> make_access_plans(
   std::vector<ColumnDescriptor> const& descriptors, std::vector<SizeType> const& preload_columns);
 
-/**
- * @brief Builds access plans from the emitters' compact index-set form.
- *
- * A column in `pos_list_columns` maps its `preload_columns`/`bitpacked_columns` membership onto its
- * position-list slot; any other column maps it onto its data slot.
- *
- * The types are not decoration: slot assignment depends on them, because a STRING column also owns
- * a varlen slot and a nullable one also owns a validity slot, and every later column's slots shift
- * accordingly. The LLVM backend still takes the element type it *loads* from the
- * column-reference expression it is compiling; these types describe the table's shape.
- *
- * @note This is a temporary adapter for emitters that still receive index lists from their
- * operators instead of descriptors. It is removed once the plan layer supplies descriptors
- * directly.
- *
- * @param[in] column_types      Element type of each input column, in column order.
- * @param[in] preload_columns   Indices of input columns staged into shared memory.
- * @param[in] bitpacked_columns Indices of FOR-bitpack encoded input columns.
- * @param[in] pos_list_columns  Indices of input columns read through a position list.
- *
- * @return One plan per column type, in column order.
- */
 [[nodiscard]] std::vector<AccessPlan> make_access_plans_from_index_sets(
   std::vector<DataType> const& column_types,
   std::vector<SizeType> const& preload_columns,

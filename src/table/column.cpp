@@ -13,6 +13,7 @@
 #include <dbcompiler/compression/rle.hpp>
 #include <dbcompiler/error.hpp>
 #include <dbcompiler/table/column.hpp>
+#include <dbcompiler/utilities/helper.hpp>
 
 #include <rmm/device_buffer.hpp>
 
@@ -53,18 +54,20 @@ void check_buffer_invariants(DataType type,
   // else may reinterpret the rows underneath it. Once a codec tree can sit behind a position list
   // -- which is exactly what peeling an RLE node's run values produces -- they become properties of
   // individual nodes instead.
-  if (data.spec().kind() == CodecKind::for_bitpack) {
+  CodecKind const data_kind = data.spec().kind();
+  if (data_kind == CodecKind::for_bitpack) {
     auto const type_id = type.type_id();
     DBCOMPILER_EXPECTS(type_id == DataType::INT32 || type_id == DataType::DATE ||
                          type_id == DataType::INT64 || type_id == DataType::DECIMAL64,
-                       "FOR_BITPACK supports only INT32/DATE/INT64/DECIMAL64 columns",
+                       "FOR-bitpack supports only INT32/DATE/INT64/DECIMAL64 columns",
                        NotImplementedError);
     DBCOMPILER_EXPECTS(
-      !type.nullable(), "FOR_BITPACK columns must be non-nullable", NotImplementedError);
+      !type.nullable(), "FOR-bitpack columns must be non-nullable", NotImplementedError);
     DBCOMPILER_EXPECTS(
-      validity.empty(), "FOR_BITPACK columns must not carry a validity mask", NotImplementedError);
+      validity.empty(), "FOR-bitpack columns must not carry a validity mask", NotImplementedError);
     DBCOMPILER_EXPECTS(
-      !has_pos_list, "FOR_BITPACK columns must not carry a position list", NotImplementedError);
+      !has_pos_list, "FOR-bitpack columns must not carry a position list", NotImplementedError);
+    
     return;
   }
 

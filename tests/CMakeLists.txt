@@ -163,6 +163,7 @@ add_executable(codec_spec_test codec_spec_test.cpp)
 target_link_libraries(codec_spec_test PRIVATE dbcompiler GTest::gtest_main)
 gtest_discover_tests(codec_spec_test WORKING_DIRECTORY ${CMAKE_RUNTIME_OUTPUT_DIRECTORY})
 
+
 # Pins the RLE wire format: the three-node shape, both streams' contents, and the zero-copy peel.
 add_executable(rle_test rle_test.cpp)
 target_link_libraries(rle_test PRIVATE dbcompiler GTest::gtest_main)

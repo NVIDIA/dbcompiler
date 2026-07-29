@@ -15,6 +15,7 @@
 #include <dbcompiler/nvrtc/table.hpp>
 
 #include <algorithm>
+#include <memory>
 #include <vector>
 
 namespace dbcompiler {
@@ -23,7 +24,9 @@ namespace {
 
 /// Whether a stream's encoding is one the backends can emit a read for.
 bool is_emittable_codec(CodecSpec const& spec)
-{ return spec.kind() == CodecKind::plain || spec.kind() == CodecKind::for_bitpack; }
+{
+  return spec.kind() == CodecKind::plain || spec.kind() == CodecKind::for_bitpack;
+}
 
 }  // namespace
 
@@ -81,15 +84,15 @@ AccessPlan resolve_access(ColumnDescriptor const& descriptor,
     DBCOMPILER_EXPECTS(descriptor.value_spec->is_plain(),
                        "resolve_access: gathering from a compressed data buffer is not supported",
                        NotImplementedError);
+
     plan.route    = AccessRoute::gather_pos_list;
     plan.row_slot = {.slot_idx  = slots.pos_list,
                      .preloaded = preloaded,
-                     .bitpacked = descriptor.pos_list_spec->kind() == CodecKind::for_bitpack};
+                     .codec     = descriptor.pos_list_spec->kind()};
   } else {
     plan.route    = AccessRoute::direct;
-    plan.row_slot = {.slot_idx  = slots.data,
-                     .preloaded = preloaded,
-                     .bitpacked = descriptor.value_spec->kind() == CodecKind::for_bitpack};
+    plan.row_slot = {
+      .slot_idx = slots.data, .preloaded = preloaded, .codec = descriptor.value_spec->kind()};
   }
   return plan;
 }
@@ -115,15 +118,19 @@ std::vector<AccessPlan> make_access_plans_from_index_sets(
     expect_in_range(column_idx);
     descriptors[column_idx].has_pos_list = true;
   }
-  for (SizeType const column_idx : bitpacked_columns) {
-    expect_in_range(column_idx);
-    ColumnDescriptor& descriptor = descriptors[column_idx];
-    if (descriptor.has_pos_list) {
-      descriptor.pos_list_spec = for_bitpack_spec();
-    } else {
-      descriptor.value_spec = for_bitpack_spec();
+  auto const set_codec = [&](std::vector<SizeType> const& column_indices,
+                             std::shared_ptr<CodecSpec const> const& spec) {
+    for (SizeType const column_idx : column_indices) {
+      expect_in_range(column_idx);
+      ColumnDescriptor& descriptor = descriptors[column_idx];
+      if (descriptor.has_pos_list) {
+        descriptor.pos_list_spec = spec;
+      } else {
+        descriptor.value_spec = spec;
+      }
     }
-  }
+  };
+  set_codec(bitpacked_columns, for_bitpack_spec());
   for (SizeType const column_idx : preload_columns) {
     expect_in_range(column_idx);
   }

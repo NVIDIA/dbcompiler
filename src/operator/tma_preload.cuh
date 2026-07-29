@@ -16,8 +16,8 @@
 // input buffers into a shared memory tile buffer. Staging is per buffer, so a column may stage its
 // fixed-width data or its position list independently. Slots aliasing one buffer (e.g. columns
 // sharing a position list) carry the owning slot's offset tagged with `column_layout_alias_flag`,
-// so only the owner issues the copy. The staging is codec-independent: it copies `bit_width` bits
-// per value and never decodes (It's the JIT fragments' responsibility to decode).
+// so only the owner issues the copy. Staging never decodes -- that is the JIT fragments' job -- it
+// only copies the payload bytes the tile's rows live in, which is what `preload_slice` works out.
 
 #include <dbcompiler/nvrtc/table.hpp>
 #include <dbcompiler/types.hpp>
@@ -31,14 +31,21 @@
 
 namespace dbcompiler {
 
-/// Number of bytes one preloaded column needs, padded to cp.async.bulk's 16B granularity.
-/// `bit_width` is the bits per stored value (the FOR packed width, or `8 * elem_size` for an
-/// uncompressed column).
-__device__ __forceinline__ unsigned preload_tile_bytes(unsigned bit_width, SizeType tile_num_rows)
+/// What one slot's tile copy reads: where in the slot's payload it starts and how many bytes it
+/// takes, padded to cp.async.bulk's 16B granularity.
+struct PreloadSlice {
+  std::size_t src_offset;
+  unsigned num_bytes;
+};
+
+__device__ __forceinline__ PreloadSlice preload_slice(CompressionMetadata const& metadata,
+                                                      SizeType tile_start_row,
+                                                      SizeType tile_num_rows)
 {
+  unsigned const bit_width = metadata.packed.bit_width;
   unsigned const num_bytes = static_cast<unsigned>(
     divide_round_up(static_cast<unsigned long long>(tile_num_rows) * bit_width, 8ull));
-  return (num_bytes + 15u) & ~15u;
+  return {static_cast<std::size_t>(tile_start_row) * bit_width / 8, (num_bytes + 15u) & ~15u};
 }
 
 /// Preloads a tile's global memory buffers into the shared-memory and returns the token to wait on.
@@ -59,7 +66,7 @@ __device__ __forceinline__ cuda::barrier<cuda::thread_scope_block>::arrival_toke
   unsigned total_bytes = 0;
   for (unsigned int slot = 0; slot < cols.num_slots; ++slot) {
     if (cols.shared_offset[slot] & column_layout_alias_flag) { continue; }
-    total_bytes += preload_tile_bytes(cols.comp_metadata[slot].packed.bit_width, tile_num_rows);
+    total_bytes += preload_slice(cols.comp_metadata[slot], tile_start_row, tile_num_rows).num_bytes;
   }
   cuda::barrier<cuda::thread_scope_block>::arrival_token token =
     cuda::device::barrier_arrive_tx(bar, 1, total_bytes);
@@ -67,18 +74,17 @@ __device__ __forceinline__ cuda::barrier<cuda::thread_scope_block>::arrival_toke
   // Issue one bulk copy per owned slice of the shared-memory buffer.
   for (unsigned int slot = 0; slot < cols.num_slots; ++slot) {
     if (cols.shared_offset[slot] & column_layout_alias_flag) { continue; }
-    unsigned const bit_width  = cols.comp_metadata[slot].packed.bit_width;
-    unsigned const bulk_bytes = preload_tile_bytes(bit_width, tile_num_rows);
-    if (bulk_bytes == 0) { continue; }
-    void const* src = static_cast<std::byte const*>(cols.buffer_ptr[slot]) +
-                      static_cast<std::size_t>(tile_start_row) * bit_width / 8;
+    PreloadSlice const slice =
+      preload_slice(cols.comp_metadata[slot], tile_start_row, tile_num_rows);
+    if (slice.num_bytes == 0) { continue; }
+    void const* src = static_cast<std::byte const*>(cols.buffer_ptr[slot]) + slice.src_offset;
     cuda::ptx::cp_async_bulk(
       cuda::ptx::space_shared,
       cuda::ptx::space_global,
       // Owner offsets have the flag bit clear, so they are used without masking.
       tile_buffer + cols.shared_offset[slot],
       src,
-      bulk_bytes,
+      slice.num_bytes,
       cuda::device::barrier_native_handle(bar));
   }
   return token;

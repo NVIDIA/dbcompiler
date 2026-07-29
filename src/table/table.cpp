@@ -244,18 +244,21 @@ ColumnLayoutResult Table::column_layout(std::vector<SizeType> const& preload_col
   std::unordered_map<void const*, StagedSlice> slice_by_staged_buffer;
   for (unsigned int slot = 0; slot < slot_map.num_slots; ++slot) {
     if (!staged[slot]) { continue; }
-    unsigned int const bit_width    = cols.comp_metadata[slot].packed.bit_width;
-    auto const [slice_it, inserted] = slice_by_staged_buffer.try_emplace(
+    unsigned int const bit_width        = cols.comp_metadata[slot].packed.bit_width;
+    auto const [slice_it, inserted]     = slice_by_staged_buffer.try_emplace(
       cols.buffer_ptr[slot], StagedSlice{running_offset, bit_width});
     DBCOMPILER_EXPECTS(slice_it->second.bit_width == bit_width,
-                       "Table::column_layout: aliased staged buffers must agree on bit width");
+                       "Table::column_layout: aliased staged buffers must agree on their layout");
     cols.shared_offset[slot] = inserted
                                  ? slice_it->second.shared_offset
                                  : (slice_it->second.shared_offset | column_layout_alias_flag);
     if (!inserted) { continue; }
-    std::size_t const packed_bits  = static_cast<std::size_t>(tile_rows) * bit_width;
-    std::size_t const packed_bytes = divide_round_up(packed_bits, std::size_t{8});
-    std::size_t const reservation  = ((packed_bytes + 15) & ~std::size_t{15}) + 16;
+    std::size_t reservation = 0;
+    
+      std::size_t const packed_bits  = static_cast<std::size_t>(tile_rows) * bit_width;
+      std::size_t const packed_bytes = divide_round_up(packed_bits, std::size_t{8});
+      reservation                    = ((packed_bytes + 15) & ~std::size_t{15}) + 16;
+    
     running_offset += static_cast<unsigned int>(reservation);
     result.tile_buffer_bytes += reservation;
   }

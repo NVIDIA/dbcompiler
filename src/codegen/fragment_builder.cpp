@@ -197,18 +197,23 @@ std::string emit_slot_expr(SlotAccess const& slot_access,
     row  = context.global_idx;
   }
 
-  if (slot_access.bitpacked) {
-    // The FOR-bitpack codec only encodes 32-bit and 64-bit values.
-    DBCOMPILER_EXPECTS(value_type == "int" || value_type == "long long",
-                       "FragmentBuilder: FOR-bitpack decode supports only 32-bit and 64-bit "
-                       "element types",
-                       NotImplementedError);
-    char const* decoder =
-      value_type == "int" ? "decode_for_bitpack_slot_i32" : "decode_for_bitpack_slot_i64";
+  if (slot_access.codec == CodecKind::plain) {
+    return std::format("static_cast<{} const*>({})[{}]", value_type, base, row);
+  }
+
+  // Both FOR codecs encode only 32-bit and 64-bit values.
+  DBCOMPILER_EXPECTS(value_type == "int" || value_type == "long long",
+                     "FragmentBuilder: FOR-bitpack decode supports only 32-bit and 64-bit "
+                     "element types",
+                     NotImplementedError);
+  bool const is_32_bit = value_type == "int";
+  if (slot_access.codec == CodecKind::for_bitpack) {
+    char const* decoder = is_32_bit ? "decode_for_bitpack_slot_i32" : "decode_for_bitpack_slot_i64";
     return std::format(
       "{}({}, {}, {}u, {})", decoder, context.cols_param, base, slot_access.slot_idx, row);
   }
-  return std::format("static_cast<{} const*>({})[{}]", value_type, base, row);
+
+  throw NotImplementedError{"FragmentBuilder: unsupported slot codec"};
 }
 
 }  // namespace
@@ -326,9 +331,9 @@ std::string FragmentBuilder::value_expression(SizeType column_idx, FragmentSide 
   }
   // Position-list entries are unsigned; the FOR decoder yields a signed 32-bit value.
   std::string const index_expr =
-    plan.row_slot.bitpacked
-      ? std::format("static_cast<unsigned int>({})", emit_slot_expr(plan.row_slot, context, "int"))
-      : emit_slot_expr(plan.row_slot, context, "unsigned int");
+    plan.row_slot.codec == CodecKind::plain
+      ? emit_slot_expr(plan.row_slot, context, "unsigned int")
+      : std::format("static_cast<unsigned int>({})", emit_slot_expr(plan.row_slot, context, "int"));
   return std::format("static_cast<{} const*>(slot_ptr({}, {}u))[{}]",
                      value_type,
                      context.cols_param,
@@ -361,10 +366,10 @@ std::string FragmentBuilder::declare(std::string const& name,
   std::string declarations;
   if (plan.route == AccessRoute::gather_pos_list) {
     // Position-list entries are unsigned; the FOR decoder yields a signed 32-bit value.
-    std::string const index_expr = plan.row_slot.bitpacked
-                                     ? std::format("static_cast<unsigned int>({})",
-                                                   emit_slot_expr(plan.row_slot, context, "int"))
-                                     : emit_slot_expr(plan.row_slot, context, "unsigned int");
+    std::string const index_expr = plan.row_slot.codec == CodecKind::plain
+                                     ? emit_slot_expr(plan.row_slot, context, "unsigned int")
+                                     : std::format("static_cast<unsigned int>({})",
+                                                   emit_slot_expr(plan.row_slot, context, "int"));
     declarations += std::format("  unsigned int const {}_index = {};\n", name, index_expr);
     declarations +=
       std::format("  {} const {} = static_cast<{} const*>(slot_ptr({}, {}u))[{}_index];\n",
@@ -405,9 +410,11 @@ std::string FragmentBuilder::render_source() const
   bool any_string    = false;
   for (SideColumns const& columns : sides_) {
     for (ColumnDescriptor const& descriptor : columns.descriptors) {
-      any_bitpacked = any_bitpacked || descriptor.value_spec->kind() == CodecKind::for_bitpack ||
-                      descriptor.pos_list_spec->kind() == CodecKind::for_bitpack;
-      any_string    = any_string || descriptor.type.type_id() == DataType::STRING;
+      for (CodecKind const kind :
+           {descriptor.value_spec->kind(), descriptor.pos_list_spec->kind()}) {
+        any_bitpacked = any_bitpacked || kind == CodecKind::for_bitpack;
+      }
+      any_string = any_string || descriptor.type.type_id() == DataType::STRING;
     }
   }
   if (any_bitpacked) { includes.emplace_back("<dbcompiler/compression/for_bitpack_device.cuh>"); }

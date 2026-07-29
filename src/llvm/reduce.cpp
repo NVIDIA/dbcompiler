@@ -218,8 +218,11 @@ ReduceBitcode emit_reduce(Expression const* predicate,
                      NotImplementedError);
   // Per-column routing descriptors shared by the aggregate and filter emission below; the
   // DualIndexAccess constructor validates them.
-  std::vector<AccessPlan> const access_info = make_access_plans_from_index_sets(
-    input_column_types, preload_columns, bitpacked_columns, pos_list_columns);
+  std::vector<AccessPlan> const access_info =
+    make_access_plans_from_index_sets(input_column_types,
+                                      preload_columns,
+                                      bitpacked_columns,
+                                      pos_list_columns);
 
   // Build the aggregate bitcode in its own LLVMContext, scoped to this call. The four
   // emit_sum_* helpers produce IR whose storage is i64-wide for any SUM (INT32 widens

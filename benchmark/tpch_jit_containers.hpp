@@ -412,11 +412,6 @@ inline std::vector<NamedContainer> make_q1_compressed_containers()
   return containers;
 }
 
-// ------------------------------------------------------------------------------------------
-// TPC-H Q4-compressed fragments (from queries/tpch_q4_compressed.cpp). o_orderkey and o_orderdate
-// are FOR-bitpacked; lineitem's l_orderkey is RLE and consumed run by run by the probe kernel.
-// ------------------------------------------------------------------------------------------
-
 namespace q4_compressed {
 
 using dbcompiler::ColumnDescriptor;
@@ -429,11 +424,12 @@ using dbcompiler::NvrtcSource;
 using dbcompiler::plain_spec;
 using dbcompiler::rle_spec;
 
-/// The projected orders columns as the loader ingested them: o_orderkey and o_orderdate are
-/// whole-column FOR-bitpacked, o_orderpriority is plain.
+/// The projected orders columns as the loader ingested them: o_orderkey uses 16-byte-group
+/// FOR-bitpacking, o_orderdate uses whole-column FOR-bitpacking, and o_orderpriority is plain.
 inline std::vector<ColumnDescriptor> orders_descriptors()
 {
-  return {ColumnDescriptor{.type = DataType{DataType::INT64}, .value_spec = for_bitpack_spec()},
+  return {ColumnDescriptor{.type = DataType{DataType::INT64},
+                           .value_spec = for_bitpack_spec()},
           ColumnDescriptor{.type = DataType{DataType::DATE}, .value_spec = for_bitpack_spec()},
           ColumnDescriptor{.type = DataType{DataType::STRING}}};
 }
@@ -471,17 +467,9 @@ inline NvrtcSource make_orders_filter_source()
 }
 
 // Build-side hasher on o_orderkey: the legacy interleaved `void**` ABI, which is not the builder's.
-inline std::string const orderkey_build_hasher_src = R"(
-#include <dbcompiler/nvrtc/row_hasher.cuh>
-#include <dbcompiler/nvrtc/table.cuh>
-
-using namespace dbcompiler;
-
-extern "C" __device__ unsigned int row_hash_left(void const* const* columns, unsigned int row_idx) {
-  auto const* keys = static_cast<unsigned long long const*>(column_data(columns, 0));
-  return xxhash32(keys[row_idx], 0u);
-}
-)";
+inline std::string const orderkey_build_hasher_src =
+  make_int64_join_hasher_src_legacy(
+    "row_hash_left", /*column_idx=*/0u, /*resolve_pos_list=*/false);
 
 // Probe-side run hasher: reads no column, so it stays plain source.
 inline std::string const rle_probe_hash_src = R"(
@@ -580,8 +568,6 @@ inline NvrtcSource make_global_extract_source()
 
 }  // namespace q4_compressed
 
-/// Constructs the Q4-compressed containers with the same sources as
-/// queries/tpch_q4_compressed.cpp.
 inline std::vector<NamedContainer> make_q4_compressed_containers()
 {
   using dbcompiler::NvrtcSource;

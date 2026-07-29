@@ -251,29 +251,30 @@ std::unique_ptr<Table> compress_partition(std::unique_ptr<Table> partition,
     }
 
     // Then the value stream, in place, against whatever the dictionary step left there.
-    if (column_schema.value_spec->kind() == CodecKind::for_bitpack) {
-      // Whole-column frame-of-reference bit-packing of the dense data buffer.
+    CodecKind const value_kind = column_schema.value_spec->kind();
+    if (value_kind == CodecKind::for_bitpack) {
+
       Column const* column = columns[col_idx].get();
       DBCOMPILER_EXPECTS(
         !column->type().nullable() && !column->has_validity_mask() && column->pos_list() == nullptr,
-        "load_parquet_to_catalog: FOR_BITPACK columns must be non-nullable, mask-free, and without "
+        "load_parquet_to_catalog: FOR-bitpack columns must be non-nullable, mask-free, and without "
         "a position list",
         NotImplementedError);
 
       auto const type_id = column->type().type_id();
       EncodedSequence encoded;
       if (type_id == DataType::INT32 || type_id == DataType::DATE) {
-        encoded = encode_for_bitpack<int32_t>(
-          static_cast<int32_t const*>(column->data()), num_rows, stream, mr);
+        int32_t const* values = static_cast<int32_t const*>(column->data());
+        encoded = encode_for_bitpack<int32_t>(values, num_rows, stream, mr);
       } else if (type_id == DataType::INT64 || type_id == DataType::DECIMAL64) {
-        encoded = encode_for_bitpack<int64_t>(
-          static_cast<int64_t const*>(column->data()), num_rows, stream, mr);
+        int64_t const* values = static_cast<int64_t const*>(column->data());
+        encoded = encode_for_bitpack<int64_t>(values, num_rows, stream, mr);
       } else {
         throw NotImplementedError{
-          "load_parquet_to_catalog: FOR_BITPACK supports only INT32/DATE/INT64/DECIMAL64 columns"};
+          "load_parquet_to_catalog: FOR-bitpack supports only INT32/DATE/INT64/DECIMAL64 columns"};
       }
       columns[col_idx] = std::make_unique<Column>(column->type(), num_rows, std::move(encoded));
-    } else if (column_schema.value_spec->kind() == CodecKind::rle) {
+    } else if (value_kind == CodecKind::rle) {
       // Whole-column run-length encoding of the dense data buffer, emitted as run values and run
       // boundaries in separate streams; non-nullable INT64 only.
       Column const* column = columns[col_idx].get();

@@ -52,6 +52,7 @@ identical so the two binaries are diff-comparable on the same input.
 #include <dbcompiler/operator/local_groupby.hpp>
 #include <dbcompiler/operator/table_scan.hpp>
 #include <dbcompiler/plan/aggregate.hpp>
+#include <dbcompiler/plan/column_descriptor.hpp>
 #include <dbcompiler/plan/expression.hpp>
 #include <dbcompiler/runtime/compile.hpp>
 #include <dbcompiler/runtime/execute.hpp>
@@ -151,6 +152,17 @@ std::vector<dbcompiler::AggregationNode::Aggregate> build_q1_aggregates()
           {nullptr, Fn::COUNT}};  // count_order
 }
 
+std::vector<dbcompiler::ColumnDescriptor> make_plain_descriptors(
+  std::vector<dbcompiler::DataType> const& column_types)
+{
+  std::vector<dbcompiler::ColumnDescriptor> descriptors;
+  descriptors.reserve(column_types.size());
+  for (dbcompiler::DataType const column_type : column_types) {
+    descriptors.push_back(dbcompiler::ColumnDescriptor{.type = column_type});
+  }
+  return descriptors;
+}
+
 double to_ms(std::chrono::steady_clock::duration duration)
 { return std::chrono::duration_cast<std::chrono::microseconds>(duration).count() / 1e3; }
 
@@ -218,20 +230,23 @@ int main(int argc, char** argv)
 
   dbcompiler::initialize_jit_compiler();
   auto const jit_start = std::chrono::steady_clock::now();
-  auto local_bitcode   = dbcompiler::emit_local_groupby(agg_node.predicate(),
-                                                        agg_node.key_expressions(),
-                                                        agg_node.aggregates(),
-                                                        lineitem_types,
-                                                        {},
-                                                        {},
-                                                        {});
+  std::vector<dbcompiler::ColumnDescriptor> const lineitem_columns =
+    make_plain_descriptors(lineitem_types);
+  auto local_bitcode = dbcompiler::emit_local_groupby(agg_node.predicate(),
+                                                      agg_node.key_expressions(),
+                                                      agg_node.aggregates(),
+                                                      lineitem_columns,
+                                                      {},
+                                                      {});
   // The global phase reads the local output: the key columns followed by the partials.
   std::vector<dbcompiler::DataType> local_output_types = local_bitcode.key_column_types;
   local_output_types.insert(local_output_types.end(),
                             local_bitcode.partial_column_types.begin(),
                             local_bitcode.partial_column_types.end());
+  std::vector<dbcompiler::ColumnDescriptor> const local_output_columns =
+    make_plain_descriptors(local_output_types);
   auto global_bitcode = dbcompiler::emit_global_groupby(
-    agg_node.key_expressions(), agg_node.aggregates(), local_output_types, {}, {});
+    agg_node.key_expressions(), agg_node.aggregates(), local_output_columns, {});
 
   dbcompiler::LocalGroupbyCodeContainer local_code{std::move(local_bitcode.hasher_source),
                                                    std::move(local_bitcode.comparator_source),

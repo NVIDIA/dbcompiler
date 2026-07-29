@@ -10,30 +10,6 @@
  * its affiliates is strictly prohibited.
  */
 
-/*
-select
-        o_orderpriority,
-        count(*) as order_count
-from
-        orders
-where
-        o_orderdate >= date '1993-07-01'
-        and o_orderdate < date '1993-07-01' + interval '3' month
-        and exists (
-                select
-                        *
-                from
-                        lineitem
-                where
-                        l_orderkey = o_orderkey
-                        and l_commitdate < l_receiptdate
-        )
-group by
-        o_orderpriority
-order by
-        o_orderpriority
-*/
-
 #include "helper.hpp"
 #include "tpch_common.hpp"
 
@@ -85,16 +61,6 @@ constexpr int orderdate_hi = 8674;
 // o_orderkey, lets the probe reject the large majority of lineitem rows whose orderkey is not among
 // the qualifying orders before touching the hash table.
 
-// orders projection:
-// col 0 o_orderkey (int64, FOR-bitpacked)
-// col 1 o_orderdate (DATE/int32, FOR-bitpacked)
-// col 2 o_orderpriority (STRING)
-//
-// lineitem projection:
-// col 0 l_orderkey (int64, RLE encoded)
-// col 1 l_commitdate (DATE/int32)
-// col 2 l_receiptdate (DATE/int32)
-
 using dbcompiler::ColumnDescriptor;
 using dbcompiler::DataType;
 using dbcompiler::for_bitpack_spec;
@@ -104,9 +70,6 @@ using dbcompiler::FragmentSide;
 using dbcompiler::plain_spec;
 using dbcompiler::rle_spec;
 
-/// The projected orders columns as the loader ingested them: o_orderkey and o_orderdate are
-/// whole-column FOR-bitpacked, o_orderpriority is plain. None of them indirects through a position
-/// list.
 std::vector<ColumnDescriptor> orders_descriptors()
 {
   return {ColumnDescriptor{.type = DataType{DataType::INT64}, .value_spec = for_bitpack_spec()},
@@ -141,19 +104,13 @@ dbcompiler::NvrtcSource make_orders_filter_source()
     .render("orders_filter.cu");
 }
 
-// Build-side hasher on o_orderkey (col 0, int64). The filtered orders key is materialized before
-// build, so row_idx directly addresses the key buffer.
-std::string const orderkey_build_hasher_src = R"(
-#include <dbcompiler/nvrtc/row_hasher.cuh>
-#include <dbcompiler/nvrtc/table.cuh>
-
-using namespace dbcompiler;
-
-extern "C" __device__ unsigned int row_hash_left(void const* const* columns, unsigned int row_idx) {
-  auto const* keys = static_cast<unsigned long long const*>(column_data(columns, 0));
-  return xxhash32(keys[row_idx], 0u);
-}
-)";
+// Build-side hasher on o_orderkey (col 0, int64). The build kernel takes the untyped
+// `(columns, row_idx)` hasher ABI, so this is templated source rather than a FragmentBuilder
+// fragment. The filtered orders key is materialized before build, so row_idx directly addresses the
+// key buffer and no position list needs resolving.
+std::string const orderkey_build_hasher_src =
+  dbcompiler::queries::make_int64_join_hasher_src_legacy(
+    "row_hash_left", /*column_idx=*/0u, /*resolve_pos_list=*/false);
 
 // Probe-side run hasher: hashes one int64 l_orderkey run value. Must agree with the build hasher
 // (row_hash_left) so equal keys hash identically and the Bloom/slot protocol lines up.
@@ -167,9 +124,6 @@ extern "C" __device__ unsigned int rle_probe_hash(long long run_value) {
 }
 )";
 
-// Probe-side residual for the EXISTS subquery. The run's key equality is checked in the kernel, so
-// this applies only the non-key condition l_commitdate < l_receiptdate to one probe (lineitem) row
-// (l_commitdate is column 1, l_receiptdate column 2). The build columns/row are unused here.
 /// The probed lineitem scan. `l_orderkey` (col 0) is whole-column RLE and is consumed run by run
 /// by the probe kernel itself, never by this fragment, so its encoding is described truthfully and
 /// simply never resolved.
@@ -380,7 +334,7 @@ int main(int argc, char** argv)
       dbcompiler::FilterOperator orders_filter(&orders_filter_code, /*preload_columns=*/{1u});
       // Resolve the date filter's position list on the join key (o_orderkey, col 0) once, so the
       // build hasher and the semi-join probe predicate read it densely instead of indirecting per
-      // access.
+      // access. This is the 16-byte-group decode-gather path: only the qualifying rows are decoded.
       dbcompiler::MaterializeOperator orders_key_materialize(/*preload_columns=*/{},
                                                              /*resolve_columns=*/{0u});
       dbcompiler::JoinBuildMultiChunkOperator build(

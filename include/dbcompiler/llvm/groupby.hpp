@@ -14,6 +14,7 @@
 
 #include <dbcompiler/ltoir_module.hpp>
 #include <dbcompiler/plan/aggregate.hpp>
+#include <dbcompiler/plan/column_descriptor.hpp>
 #include <dbcompiler/types.hpp>
 
 #include <cstdint>
@@ -85,10 +86,9 @@ struct GlobalGroupbyBitcode {
   Expression const* predicate,
   std::vector<std::shared_ptr<Expression const>> const& keys,
   std::vector<AggregationNode::Aggregate> const& aggregates,
-  std::vector<DataType> const& input_column_types,
+  std::vector<ColumnDescriptor> const& input_columns,
   std::vector<SizeType> const& mapping_preload_columns,
-  std::vector<SizeType> const& aggregate_preload_columns,
-  std::vector<SizeType> const& bitpacked_columns);
+  std::vector<SizeType> const& aggregate_preload_columns);
 
 /**
  * @brief Assembles the global groupby bitcode and metadata from the keys and aggregates.
@@ -96,8 +96,7 @@ struct GlobalGroupbyBitcode {
 [[nodiscard]] GlobalGroupbyBitcode emit_global_groupby(
   std::vector<std::shared_ptr<Expression const>> const& keys,
   std::vector<AggregationNode::Aggregate> const& aggregates,
-  std::vector<DataType> const& input_column_types,
-  std::vector<SizeType> const& preload_columns,
-  std::vector<SizeType> const& bitpacked_columns);
+  std::vector<ColumnDescriptor> const& input_columns,
+  std::vector<SizeType> const& preload_columns);
 
 }  // namespace dbcompiler

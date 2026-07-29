@@ -114,11 +114,11 @@ Slot existence depends on the schema and codec shape, not on incidental runtime 
 
 ## Generated column access
 
-`AccessPlan` is the shared routing decision for the LLVM and NVRTC backends. Given a `ColumnDescriptor`, its assigned slots, and the operator's preload choice, it records whether a read is direct or gathered through a position list, which slot supplies the row index, whether that slot is FOR-bitpacked, and whether it is read from shared or global memory.
+`AccessPlan` is the shared routing decision for the LLVM and NVRTC backends. Given a `ColumnDescriptor`, its assigned slots, and the operator's preload choice, it records whether a read is direct or gathered through a position list, which slot supplies the row index, which codec that slot uses, and whether it is read from shared or global memory.
 
 `FragmentBuilder` uses the same routing core to generate typed, decode-aware CUDA reads for runtime fragments. Query code binds a column by logical column index and works with a named local; it does not hard-code layout slots, casts, preload routing, or bit-unpacking calls. LLVM's `DualIndexAccess` consumes the equivalent `AccessPlan`, so both code-generation paths agree with the layout builder.
 
-The generated access path currently supports plain and FOR-bitpacked value leaves for direct reads, plus plain values gathered through a plain or FOR-bitpacked position list. RLE is handled by run-oriented kernels or by materialization rather than by the generic reader.
+The generated access path currently supports plain, FOR-bitpacked value leaves for direct reads, plus plain values gathered through a plain or FOR-bitpacked position list. RLE is handled by run-oriented kernels or by materialization rather than by the generic reader.
 
 ## Worked example
 
@@ -132,7 +132,7 @@ If a filter later selects rows from the RLE column, its position list names rows
 
 The data model is more general than the combinations currently executed:
 
-- Value specs can represent nested codec trees, but ingest currently produces only plain leaves, FOR leaves, and `rle(plain,plain)`.
+- Value specs can represent nested codec trees, but ingest currently produces only plain leaves, the FOR leaf, and `rle(plain,plain)`.
 - Dictionary encoding is supported outside the value tree as plain distinct values plus a plain or FOR-bitpacked position list of codes.
 - Position lists are encoded sequences but are restricted to one node; plain and FOR-bitpacked indices are supported.
 - Varlen heaps and validity masks are plain buffers.

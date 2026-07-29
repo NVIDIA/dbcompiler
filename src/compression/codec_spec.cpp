@@ -65,7 +65,7 @@ AccessClass CodecSpec::access_class() const
 {
   switch (kind()) {
     case CodecKind::plain:
-    case CodecKind::for_bitpack: return AccessClass::random;
+    case CodecKind::for_bitpack:
     case CodecKind::rle: {
       RleSpec const& rle = std::get<RleSpec>(node_);
       // The binary search needs to land on an arbitrary run end; without that there is no way in

@@ -15,6 +15,7 @@
 #include <dbcompiler/llvm/filter.hpp>
 #include <dbcompiler/llvm/groupby.hpp>
 #include <dbcompiler/plan/aggregate.hpp>
+#include <dbcompiler/plan/column_descriptor.hpp>
 #include <dbcompiler/plan/expression.hpp>
 
 #include <gtest/gtest.h>
@@ -133,23 +134,27 @@ namespace {
 // outputs = {sum, sum, avg, avg, count} = 5; AVGs = 2.
 // The scan schema the local phase reads: two STRING keys (each owning a varlen slot too) followed
 // by DECIMAL64(2) measures.
-std::vector<dbcompiler::DataType> extract_input_types()
+std::vector<dbcompiler::ColumnDescriptor> extract_input_columns()
 {
   using namespace dbcompiler;
   auto const decimal2 = DataType{DataType::DECIMAL64, /*scale=*/2};
-  return {DataType{DataType::STRING}, DataType{DataType::STRING}, decimal2, decimal2, decimal2};
+  return {ColumnDescriptor{.type = DataType{DataType::STRING}},
+          ColumnDescriptor{.type = DataType{DataType::STRING}},
+          ColumnDescriptor{.type = decimal2},
+          ColumnDescriptor{.type = decimal2},
+          ColumnDescriptor{.type = decimal2}};
 }
 // The local output the global phase reads: the two STRING keys followed by the four partials.
-std::vector<dbcompiler::DataType> extract_partial_types()
+std::vector<dbcompiler::ColumnDescriptor> extract_partial_columns()
 {
   using namespace dbcompiler;
   auto const decimal2 = DataType{DataType::DECIMAL64, /*scale=*/2};
-  return {DataType{DataType::STRING},
-          DataType{DataType::STRING},
-          decimal2,
-          decimal2,
-          DataType{DataType::INT64},
-          decimal2};
+  return {ColumnDescriptor{.type = DataType{DataType::STRING}},
+          ColumnDescriptor{.type = DataType{DataType::STRING}},
+          ColumnDescriptor{.type = decimal2},
+          ColumnDescriptor{.type = decimal2},
+          ColumnDescriptor{.type = DataType{DataType::INT64}},
+          ColumnDescriptor{.type = decimal2}};
 }
 std::vector<std::shared_ptr<dbcompiler::Expression const>> extract_keys()
 {
@@ -170,7 +175,7 @@ TEST(LlvmEmitterTest, GroupbyLocalAssemblyMetadata)
   using namespace dbcompiler;
   auto predicate    = make_true_predicate();
   auto const result = emit_local_groupby(
-    &predicate, extract_keys(), extract_aggregates(), extract_input_types(), {}, {}, {});
+    &predicate, extract_keys(), extract_aggregates(), extract_input_columns(), {}, {});
 
   EXPECT_TRUE(result.has_filter);
   EXPECT_FALSE(result.filter_source.bitcode.empty());
@@ -194,7 +199,7 @@ TEST(LlvmEmitterTest, GroupbyLocalAssemblyMetadata)
 
   // No predicate -> no fused filter.
   auto const unfiltered = emit_local_groupby(
-    nullptr, extract_keys(), extract_aggregates(), extract_input_types(), {}, {}, {});
+    nullptr, extract_keys(), extract_aggregates(), extract_input_columns(), {}, {});
   EXPECT_FALSE(unfiltered.has_filter);
 }
 
@@ -204,7 +209,7 @@ TEST(LlvmEmitterTest, GroupbyGlobalAssemblyMetadata)
   using namespace dbcompiler;
   // The global input is the local output: 2 keys ++ 4 partials.
   auto const result =
-    emit_global_groupby(extract_keys(), extract_aggregates(), extract_partial_types(), {}, {});
+    emit_global_groupby(extract_keys(), extract_aggregates(), extract_partial_columns(), {});
 
   EXPECT_FALSE(result.hasher_source.bitcode.empty());
   EXPECT_FALSE(result.comparator_source.bitcode.empty());
@@ -228,13 +233,13 @@ TEST(LlvmEmitterTest, GroupbyInitBitcodeIdenticalAcrossPhases)
 {
   using namespace dbcompiler;
   auto const local = emit_local_groupby(
-    nullptr, extract_keys(), extract_aggregates(), extract_input_types(), {}, {}, {});
+    nullptr, extract_keys(), extract_aggregates(), extract_input_columns(), {}, {});
   auto const global =
-    emit_global_groupby(extract_keys(), extract_aggregates(), extract_partial_types(), {}, {});
+    emit_global_groupby(extract_keys(), extract_aggregates(), extract_partial_columns(), {});
   EXPECT_EQ(local.init_source.bitcode, global.init_source.bitcode);
   // Emission is also deterministic run to run.
   auto const local_again = emit_local_groupby(
-    nullptr, extract_keys(), extract_aggregates(), extract_input_types(), {}, {}, {});
+    nullptr, extract_keys(), extract_aggregates(), extract_input_columns(), {}, {});
   EXPECT_EQ(local.hasher_source.bitcode, local_again.hasher_source.bitcode);
   EXPECT_EQ(local.update_source.bitcode, local_again.update_source.bitcode);
 }
@@ -252,16 +257,18 @@ TEST(LlvmEmitterTest, GroupbyGlobalRemapsKeysToLocalOutputPositions)
   std::vector<AggregationNode::Aggregate> aggregates{make_sum(2, 2), make_count_star()};
 
   // Local reads the scan, so it keeps the original column indices.
-  std::vector<DataType> const scan_types(9, DataType{DataType::INT32});
-  auto const local = emit_local_groupby(nullptr, keys, aggregates, scan_types, {}, {}, {});
+  std::vector<ColumnDescriptor> const scan_columns(
+    9, ColumnDescriptor{.type = DataType{DataType::INT32}});
+  auto const local = emit_local_groupby(nullptr, keys, aggregates, scan_columns, {}, {});
   EXPECT_EQ(local.key_input_column_indices, (std::vector<SizeType>{8u, 3u}));
 
   // Global reads the local output (2 keys ++ 2 partials), so keys are remapped to positions 0,1.
-  std::vector<DataType> const partial_types{DataType{DataType::INT32},
-                                            DataType{DataType::INT32},
-                                            DataType{DataType::DECIMAL64, /*scale=*/2},
-                                            DataType{DataType::INT64}};
-  auto const global = emit_global_groupby(keys, aggregates, partial_types, {}, {});
+  std::vector<ColumnDescriptor> const partial_columns{
+    ColumnDescriptor{.type = DataType{DataType::INT32}},
+    ColumnDescriptor{.type = DataType{DataType::INT32}},
+    ColumnDescriptor{.type = DataType{DataType::DECIMAL64, /*scale=*/2}},
+    ColumnDescriptor{.type = DataType{DataType::INT64}}};
+  auto const global = emit_global_groupby(keys, aggregates, partial_columns, {});
   EXPECT_EQ(global.key_input_column_indices, (std::vector<SizeType>{0u, 1u}));
 }
 

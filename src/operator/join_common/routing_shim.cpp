@@ -37,18 +37,4 @@ NvrtcSource make_hash_routing_shim(char const* physical_name, char const* logica
   return NvrtcSource{std::move(source), std::string{physical_name} + "_shim.cu"};
 }
 
-NvrtcSource make_hash_routing_shim_legacy(char const* physical_name, char const* logical_name)
-{
-  std::string source;
-  source += "extern \"C\" __device__ unsigned int ";
-  source += logical_name;
-  source += "(void const* const* columns, unsigned int row_idx);\n";
-  source += "extern \"C\" __device__ unsigned int ";
-  source += physical_name;
-  source += "(void const* const* columns, unsigned int row_idx) { return ";
-  source += logical_name;
-  source += "(columns, row_idx); }\n";
-  return NvrtcSource{std::move(source), std::string{physical_name} + "_shim.cu"};
-}
-
 }  // namespace dbcompiler::join_common

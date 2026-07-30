@@ -42,8 +42,7 @@
 // logical, so the same fragments serve build-left, build-right, and distinct-inner unchanged.
 namespace dbcompiler::test::join {
 
-// Resolves a logical row index to a physical one through a column's optional position list, so the
-// fragments work whether or not the input is dict/position-list indirected.
+// Shared preamble: the table accessors plus the slot-based row read every fragment below uses.
 inline std::string const join_preamble = R"(
 #include <dbcompiler/nvrtc/row_comparator.cuh>
 #include <dbcompiler/nvrtc/row_hasher.cuh>
@@ -51,153 +50,7 @@ inline std::string const join_preamble = R"(
 
 using namespace dbcompiler;
 
-__device__ inline unsigned int resolve_row(void const* const* columns,
-                                           unsigned int col_idx,
-                                           unsigned int row_idx) {
-  unsigned int const* pos = column_pos_list(columns, col_idx);
-  return pos ? pos[row_idx] : row_idx;
-}
-)";
-
-// ---- INT32 single-column key (key in column 0 on both sides) ----
-
-inline NvrtcSource int32_left_hasher()
-{
-  return NvrtcSource{join_preamble + R"(
-extern "C" __device__ unsigned int row_hash_left(void const* const* columns,
-                                                 unsigned int row_idx) {
-  auto const* keys = static_cast<int const*>(column_data(columns, 0));
-  return xxhash32(static_cast<unsigned int>(keys[resolve_row(columns, 0, row_idx)]), 0u);
-}
-)",
-                     "row_hash_left.cu"};
-}
-
-inline NvrtcSource int32_right_hasher()
-{
-  return NvrtcSource{join_preamble + R"(
-extern "C" __device__ unsigned int row_hash_right(void const* const* columns,
-                                                  unsigned int row_idx) {
-  auto const* keys = static_cast<int const*>(column_data(columns, 0));
-  return xxhash32(static_cast<unsigned int>(keys[resolve_row(columns, 0, row_idx)]), 0u);
-}
-)",
-                     "row_hash_right.cu"};
-}
-
-inline NvrtcSource int32_equality_predicate()
-{
-  return NvrtcSource{join_preamble + R"(
-extern "C" __device__ bool row_predicate(void const* const* left_columns,
-                                         unsigned int left_row_idx,
-                                         void const* const* right_columns,
-                                         unsigned int right_row_idx) {
-  auto const* left_keys  = static_cast<int const*>(column_data(left_columns, 0));
-  auto const* right_keys = static_cast<int const*>(column_data(right_columns, 0));
-  return left_keys[resolve_row(left_columns, 0, left_row_idx)] ==
-         right_keys[resolve_row(right_columns, 0, right_row_idx)];
-}
-)",
-                     "row_predicate.cu"};
-}
-
-// Equality on the column-0 key plus a residual: right.value (column 1) strictly greater than
-// left.value (column 1). The residual is asymmetric, so it only yields the intended result if the
-// kernel feeds (left, right) in logical order -- which exposes any comparator argument-order bug.
-inline NvrtcSource int32_residual_predicate()
-{
-  return NvrtcSource{join_preamble + R"(
-extern "C" __device__ bool row_predicate(void const* const* left_columns,
-                                         unsigned int left_row_idx,
-                                         void const* const* right_columns,
-                                         unsigned int right_row_idx) {
-  unsigned int const left_row  = resolve_row(left_columns, 0, left_row_idx);
-  unsigned int const right_row = resolve_row(right_columns, 0, right_row_idx);
-  auto const* left_keys  = static_cast<int const*>(column_data(left_columns, 0));
-  auto const* right_keys = static_cast<int const*>(column_data(right_columns, 0));
-  if (left_keys[left_row] != right_keys[right_row]) { return false; }
-  auto const* left_vals  = static_cast<int const*>(column_data(left_columns, 1));
-  auto const* right_vals = static_cast<int const*>(column_data(right_columns, 1));
-  return right_vals[right_row] > left_vals[left_row];
-}
-)",
-                     "row_predicate.cu"};
-}
-
-// ---- STRING single-column key (key in column 0 on both sides) ----
-
-inline NvrtcSource string_left_hasher()
-{
-  return NvrtcSource{join_preamble + R"(
-extern "C" __device__ unsigned int row_hash_left(void const* const* columns,
-                                                 unsigned int row_idx) {
-  auto const* views = static_cast<unsigned long long const*>(column_data(columns, 0));
-  return fnv1a_string(views[resolve_row(columns, 0, row_idx)], column_varlen(columns, 0),
-                      2166136261u);
-}
-)",
-                     "row_hash_left.cu"};
-}
-
-inline NvrtcSource string_right_hasher()
-{
-  return NvrtcSource{join_preamble + R"(
-extern "C" __device__ unsigned int row_hash_right(void const* const* columns,
-                                                  unsigned int row_idx) {
-  auto const* views = static_cast<unsigned long long const*>(column_data(columns, 0));
-  return fnv1a_string(views[resolve_row(columns, 0, row_idx)], column_varlen(columns, 0),
-                      2166136261u);
-}
-)",
-                     "row_hash_right.cu"};
-}
-
-inline NvrtcSource string_equality_predicate()
-{
-  return NvrtcSource{join_preamble + R"(
-extern "C" __device__ bool row_predicate(void const* const* left_columns,
-                                         unsigned int left_row_idx,
-                                         void const* const* right_columns,
-                                         unsigned int right_row_idx) {
-  return string_column_equal(left_columns, 0, resolve_row(left_columns, 0, left_row_idx),
-                             right_columns, 0, resolve_row(right_columns, 0, right_row_idx));
-}
-)",
-                     "row_predicate.cu"};
-}
-
-// ---- Dual-index probe fragments for the distinct-key inner join (ColumnLayout ABI) ----
-// Same logic as the single-index left/predicate helpers above, but on the distinct-key probe
-// kernel's dual-index ABI: the left (probe) side reads via `read_probe_row`, the right (build) side
-// reads a ColumnLayout at the absolute build row. Strings are never preloaded (read global).
-//
-// These fragments address `ColumnLayout` by slot, so each factory below is parameterized by the
-// shape of the table it will run against and splices the resolved slots into the source. Whether a
-// probe column indirects through a position list is part of that shape: it decides both which slot
-// the row addresses and where every later column's slots land, so the dense and indirected forms
-// are different sources. Preload staging is not part of the shape -- it moves a buffer without
-// renumbering slots -- so one source still serves both sides of the TMA A/B tests, which is what
-// the runtime dispatch in `read_probe_row` is for. Query fragments instead bake in each column's
-// read path at generation time, so do not move these helpers into the production NVRTC headers.
-
-/// Slot assignment of a table of `num_columns` dense INT32 columns, each indirected through a
-/// position list when `has_pos_list`: the shape `make_int32_table` builds, optionally reindexed.
-inline SlotMap int32_table_slots(SizeType num_columns, bool has_pos_list = false)
-{
-  ColumnDescriptor descriptor{.type = DataType{DataType::INT32}, .has_pos_list = has_pos_list};
-  return make_slot_map(std::vector<ColumnDescriptor>(num_columns, descriptor));
-}
-
-/// Slot assignment of the (STRING key, INT32 id) shape `make_string_id_table` builds. The key owns
-/// a varlen slot, so the id lands at slot 2.
-inline SlotMap string_id_table_slots()
-{
-  return make_slot_map({ColumnDescriptor{.type = DataType{DataType::STRING}},
-                        ColumnDescriptor{.type = DataType{DataType::INT32}}});
-}
-
-inline std::string const dual_join_preamble = join_preamble + R"(
-// Reads a probe column's fixed-width value on the dual-index ABI. `data_slot` holds the values;
+// Reads a column's fixed-width value on the dual-index ABI. `data_slot` holds the values;
 // `row_slot` is the slot the current row addresses -- the same slot for a dense column, the column's
 // position list for an indirected one. When `row_slot` is staged, read it from the shared tile at
 // `local_idx`; otherwise read it from global at `global_idx`. An indirected column then gathers the
@@ -219,9 +72,34 @@ __device__ inline T read_probe_row(ColumnLayout const* cols,
 }
 )";
 
-// `dual_join_preamble` plus the FOR-bitpack analog of `read_probe_row` for a dense column: staged
+/// Slot assignment of a table of `num_columns` dense INT32 columns, each indirected through a
+/// position list when `has_pos_list`: the shape `make_int32_table` builds, optionally reindexed.
+inline SlotMap int32_table_slots(SizeType num_columns, bool has_pos_list = false)
+{
+  ColumnDescriptor descriptor{.type = DataType{DataType::INT32}, .has_pos_list = has_pos_list};
+  return make_slot_map(std::vector<ColumnDescriptor>(num_columns, descriptor));
+}
+
+/// Slot assignment of the (STRING key, INT32 id) shape `make_string_id_table` builds. The key owns
+/// a varlen slot, so the id lands at slot 2.
+inline SlotMap string_id_table_slots()
+{
+  return make_slot_map({ColumnDescriptor{.type = DataType{DataType::STRING}},
+                        ColumnDescriptor{.type = DataType{DataType::INT32}}});
+}
+
+/// The `read_probe_row` argument pair for probe column `col_idx`: its value slot, then the slot its
+/// rows address.
+inline std::string probe_row_slots(SlotMap const& probe, SizeType col_idx)
+{
+  ColumnSlots const& slots    = probe.columns[col_idx];
+  unsigned int const row_slot = slots.pos_list == no_slot ? slots.data : slots.pos_list;
+  return std::format("{}u, {}u", slots.data, row_slot);
+}
+
+// `join_preamble` plus the FOR-bitpack analog of `read_probe_row` for a dense column: staged
 // -> decode from the shared tile, else decode from the global packed blob.
-inline std::string const bitpack_dual_join_preamble = dual_join_preamble + R"(
+inline std::string const bitpack_join_preamble = join_preamble + R"(
 #include <dbcompiler/compression/for_bitpack_device.cuh>
 
 template <typename T>
@@ -250,35 +128,51 @@ __device__ inline T read_probe_row_for_bitpack(ColumnLayout const* cols,
 }
 )";
 
-/// The `read_probe_row` argument pair for probe column `col_idx`: its value slot, then the slot its
-/// rows address.
-inline std::string probe_row_slots(SlotMap const& probe, SizeType col_idx)
-{
-  ColumnSlots const& slots    = probe.columns[col_idx];
-  unsigned int const row_slot = slots.pos_list == no_slot ? slots.data : slots.pos_list;
-  return std::format("{}u, {}u", slots.data, row_slot);
-}
+// ---- INT32 single-column key (key in column 0 on both sides) ----
+//
+// These fragments address `ColumnLayout` by slot, so each factory is parameterized by the shape of
+// the table it runs against and splices the resolved slots into the source. Whether a probe column
+// indirects through a position list is part of that shape: it decides both which slot the row
+// addresses and where every later column's slots land, so the dense and indirected forms are
+// different sources. Preload staging is not part of the shape -- it moves a buffer without
+// renumbering slots -- so one source serves both sides of the TMA A/B tests, which is what the
+// runtime dispatch in `read_probe_row` is for.
 
-inline NvrtcSource int32_left_hasher_dual(bool probe_has_pos_list = false)
+inline NvrtcSource int32_left_hasher(bool probe_has_pos_list = false)
 {
   SlotMap const probe = int32_table_slots(/*num_columns=*/2, probe_has_pos_list);
-  return NvrtcSource{dual_join_preamble + std::format(R"(
+  return NvrtcSource{join_preamble + std::format(R"(
 extern "C" __device__ unsigned int row_hash_left(ColumnLayout const* cols, void const* shared_base,
                                                  unsigned int local_idx, unsigned int global_idx) {{
   return xxhash32(static_cast<unsigned int>(
     read_probe_row<int>(cols, shared_base, {}, local_idx, global_idx)), 0u);
 }}
 )",
-                                                      probe_row_slots(probe, 0)),
+                                                 probe_row_slots(probe, 0)),
                      "row_hash_left.cu"};
 }
 
-inline NvrtcSource int32_equality_predicate_dual(bool probe_has_pos_list = false)
+// The build side is always dense: it is the output of the build concatenation or a stored chunk.
+inline NvrtcSource int32_right_hasher()
+{
+  SlotMap const build = int32_table_slots(/*num_columns=*/2);
+  return NvrtcSource{join_preamble + std::format(R"(
+extern "C" __device__ unsigned int row_hash_right(ColumnLayout const* cols, void const* shared_base,
+                                                  unsigned int local_idx,
+                                                  unsigned int global_idx) {{
+  auto const* keys = static_cast<int const*>(slot_ptr(cols, {}u));
+  return xxhash32(static_cast<unsigned int>(keys[global_idx]), 0u);
+}}
+)",
+                                                 build.columns[0].data),
+                     "row_hash_right.cu"};
+}
+
+inline NvrtcSource int32_equality_predicate(bool probe_has_pos_list = false)
 {
   SlotMap const probe = int32_table_slots(/*num_columns=*/2, probe_has_pos_list);
-  // The build side is always the dense output of the build concatenation.
   SlotMap const build = int32_table_slots(/*num_columns=*/2);
-  return NvrtcSource{dual_join_preamble + std::format(R"(
+  return NvrtcSource{join_preamble + std::format(R"(
 extern "C" __device__ bool row_predicate(ColumnLayout const* left_cols, void const* left_shared,
                                          unsigned int left_local_idx, unsigned int left_global_idx,
                                          ColumnLayout const* right_cols,
@@ -289,17 +183,19 @@ extern "C" __device__ bool row_predicate(ColumnLayout const* left_cols, void con
   return left_key == right_keys[right_row_idx];
 }}
 )",
-                                                      probe_row_slots(probe, 0),
-                                                      build.columns[0].data),
+                                                 probe_row_slots(probe, 0),
+                                                 build.columns[0].data),
                      "row_predicate.cu"};
 }
 
-inline NvrtcSource int32_residual_predicate_dual()
+// Equality on the column-0 key plus a residual: right.value (column 1) strictly greater than
+// left.value (column 1). The residual is asymmetric, so it only yields the intended result if the
+// kernel feeds (left, right) in logical order -- which exposes any comparator argument-order bug.
+inline NvrtcSource int32_residual_predicate()
 {
-  // Probe: (key, threshold, id); build: (key, val). Both dense.
-  SlotMap const probe = int32_table_slots(/*num_columns=*/3);
+  SlotMap const probe = int32_table_slots(/*num_columns=*/2);
   SlotMap const build = int32_table_slots(/*num_columns=*/2);
-  return NvrtcSource{dual_join_preamble + std::format(R"(
+  return NvrtcSource{join_preamble + std::format(R"(
 extern "C" __device__ bool row_predicate(ColumnLayout const* left_cols, void const* left_shared,
                                          unsigned int left_local_idx, unsigned int left_global_idx,
                                          ColumnLayout const* right_cols,
@@ -314,35 +210,95 @@ extern "C" __device__ bool row_predicate(ColumnLayout const* left_cols, void con
   return right_vals[right_row_idx] > left_val;
 }}
 )",
-                                                      probe_row_slots(probe, 0),
-                                                      build.columns[0].data,
-                                                      probe_row_slots(probe, 1),
-                                                      build.columns[1].data),
+                                                 probe_row_slots(probe, 0),
+                                                 build.columns[0].data,
+                                                 probe_row_slots(probe, 1),
+                                                 build.columns[1].data),
                      "row_predicate.cu"};
 }
 
-// Dual-index probe fragments for a FOR-bitpack-encoded INT32 key column (mirrors the int32 dual
-// fragments but decodes the left key via `read_probe_row_for_bitpack`: the staged shared tile when
-// preloaded, else the global packed blob). The right (build) key is uncompressed.
-inline NvrtcSource int32_left_hasher_for_bitpack_dual()
+// ---- STRING single-column key (key in column 0 on both sides) ----
+// Strings are never preloaded, so both sides read the StringView word and varlen base from global.
+
+inline NvrtcSource string_left_hasher()
+{
+  SlotMap const probe = string_id_table_slots();
+  return NvrtcSource{join_preamble + std::format(R"(
+extern "C" __device__ unsigned int row_hash_left(ColumnLayout const* cols, void const* shared_base,
+                                                 unsigned int local_idx, unsigned int global_idx) {{
+  auto const* views = static_cast<unsigned long long const*>(slot_ptr(cols, {0}u));
+  return fnv1a_string(views[global_idx], static_cast<char const*>(slot_ptr(cols, {1}u)),
+                      2166136261u);
+}}
+)",
+                                                 probe.columns[0].data,
+                                                 probe.columns[0].varlen),
+                     "row_hash_left.cu"};
+}
+
+inline NvrtcSource string_right_hasher()
+{
+  SlotMap const build = string_id_table_slots();
+  return NvrtcSource{join_preamble + std::format(R"(
+extern "C" __device__ unsigned int row_hash_right(ColumnLayout const* cols, void const* shared_base,
+                                                  unsigned int local_idx,
+                                                  unsigned int global_idx) {{
+  auto const* views = static_cast<unsigned long long const*>(slot_ptr(cols, {0}u));
+  return fnv1a_string(views[global_idx], static_cast<char const*>(slot_ptr(cols, {1}u)),
+                      2166136261u);
+}}
+)",
+                                                 build.columns[0].data,
+                                                 build.columns[0].varlen),
+                     "row_hash_right.cu"};
+}
+
+inline NvrtcSource string_equality_predicate()
+{
+  SlotMap const probe = string_id_table_slots();
+  SlotMap const build = string_id_table_slots();
+  return NvrtcSource{join_preamble + std::format(R"(
+extern "C" __device__ bool row_predicate(ColumnLayout const* left_cols, void const* left_shared,
+                                         unsigned int left_local_idx, unsigned int left_global_idx,
+                                         ColumnLayout const* right_cols,
+                                         unsigned int right_row_idx) {{
+  auto const* left_views  = static_cast<unsigned long long const*>(slot_ptr(left_cols, {0}u));
+  auto const* right_views = static_cast<unsigned long long const*>(slot_ptr(right_cols, {2}u));
+  return string_view_equal(left_views[left_global_idx],
+                           static_cast<char const*>(slot_ptr(left_cols, {1}u)),
+                           right_views[right_row_idx],
+                           static_cast<char const*>(slot_ptr(right_cols, {3}u)));
+}}
+)",
+                                                 probe.columns[0].data,
+                                                 probe.columns[0].varlen,
+                                                 build.columns[0].data,
+                                                 build.columns[0].varlen),
+                     "row_predicate.cu"};
+}
+
+// ---- FOR-bitpack probe fragments ----
+// The probe column is FOR-bitpack encoded, so its value is decoded on read rather than loaded.
+
+inline NvrtcSource int32_left_hasher_for_bitpack()
 {
   SlotMap const probe = int32_table_slots(/*num_columns=*/2);
-  return NvrtcSource{bitpack_dual_join_preamble + std::format(R"(
+  return NvrtcSource{bitpack_join_preamble + std::format(R"(
 extern "C" __device__ unsigned int row_hash_left(ColumnLayout const* cols, void const* shared_base,
                                                  unsigned int local_idx, unsigned int global_idx) {{
   return xxhash32(static_cast<unsigned int>(
     read_probe_row_for_bitpack<int>(cols, shared_base, {}u, local_idx, global_idx)), 0u);
 }}
 )",
-                                                              probe.columns[0].data),
+                                                         probe.columns[0].data),
                      "row_hash_left.cu"};
 }
 
-inline NvrtcSource int32_equality_predicate_for_bitpack_dual()
+inline NvrtcSource int32_equality_predicate_for_bitpack()
 {
   SlotMap const probe = int32_table_slots(/*num_columns=*/2);
   SlotMap const build = int32_table_slots(/*num_columns=*/2);
-  return NvrtcSource{bitpack_dual_join_preamble + std::format(R"(
+  return NvrtcSource{bitpack_join_preamble + std::format(R"(
 extern "C" __device__ bool row_predicate(ColumnLayout const* left_cols, void const* left_shared,
                                          unsigned int left_local_idx, unsigned int left_global_idx,
                                          ColumnLayout const* right_cols,
@@ -353,45 +309,8 @@ extern "C" __device__ bool row_predicate(ColumnLayout const* left_cols, void con
   return left_key == right_keys[right_row_idx];
 }}
 )",
-                                                              probe.columns[0].data,
-                                                              build.columns[0].data),
-                     "row_predicate.cu"};
-}
-
-inline NvrtcSource string_left_hasher_dual()
-{
-  ColumnSlots const key = string_id_table_slots().columns[0];
-  return NvrtcSource{dual_join_preamble + std::format(R"(
-extern "C" __device__ unsigned int row_hash_left(ColumnLayout const* cols, void const* shared_base,
-                                                 unsigned int local_idx, unsigned int global_idx) {{
-  auto const* views = static_cast<unsigned long long const*>(slot_ptr(cols, {}u));
-  return fnv1a_string(
-    views[global_idx], static_cast<char const*>(slot_ptr(cols, {}u)), 2166136261u);
-}}
-)",
-                                                      key.data,
-                                                      key.varlen),
-                     "row_hash_left.cu"};
-}
-
-inline NvrtcSource string_equality_predicate_dual()
-{
-  ColumnSlots const key = string_id_table_slots().columns[0];
-  return NvrtcSource{dual_join_preamble + std::format(R"(
-extern "C" __device__ bool row_predicate(ColumnLayout const* left_cols, void const* left_shared,
-                                         unsigned int left_local_idx, unsigned int left_global_idx,
-                                         ColumnLayout const* right_cols,
-                                         unsigned int right_row_idx) {{
-  auto const* left_views = static_cast<unsigned long long const*>(slot_ptr(left_cols, {0}u));
-  auto const* right_views = static_cast<unsigned long long const*>(slot_ptr(right_cols, {0}u));
-  return string_view_equal(left_views[left_global_idx],
-                           static_cast<char const*>(slot_ptr(left_cols, {1}u)),
-                           right_views[right_row_idx],
-                           static_cast<char const*>(slot_ptr(right_cols, {1}u)));
-}}
-)",
-                                                      key.data,
-                                                      key.varlen),
+                                                         probe.columns[0].data,
+                                                         build.columns[0].data),
                      "row_predicate.cu"};
 }
 
@@ -401,86 +320,115 @@ extern "C" __device__ bool row_predicate(ColumnLayout const* left_cols, void con
 
 inline NvrtcSource composite_left_hasher()
 {
-  return NvrtcSource{join_preamble + R"(
-extern "C" __device__ unsigned int row_hash_left(void const* const* columns,
-                                                 unsigned int row_idx) {
-  unsigned int const row = resolve_row(columns, 0, row_idx);
-  auto const* a = static_cast<int const*>(column_data(columns, 0));
-  auto const* b = static_cast<int const*>(column_data(columns, 1));
-  return xxhash32(static_cast<unsigned int>(a[row] + b[row]), 0u);
-}
+  SlotMap const probe = int32_table_slots(/*num_columns=*/2);
+  return NvrtcSource{join_preamble + std::format(R"(
+extern "C" __device__ unsigned int row_hash_left(ColumnLayout const* cols, void const* shared_base,
+                                                 unsigned int local_idx, unsigned int global_idx) {{
+  int const a = read_probe_row<int>(cols, shared_base, {}, local_idx, global_idx);
+  int const b = read_probe_row<int>(cols, shared_base, {}, local_idx, global_idx);
+  return xxhash32(static_cast<unsigned int>(a + b), 0u);
+}}
 )",
+                                                 probe_row_slots(probe, 0),
+                                                 probe_row_slots(probe, 1)),
                      "row_hash_left.cu"};
 }
 
 inline NvrtcSource composite_right_hasher()
 {
-  return NvrtcSource{join_preamble + R"(
-extern "C" __device__ unsigned int row_hash_right(void const* const* columns,
-                                                  unsigned int row_idx) {
-  auto const* c = static_cast<int const*>(column_data(columns, 0));
-  return xxhash32(static_cast<unsigned int>(c[resolve_row(columns, 0, row_idx)]), 0u);
-}
+  SlotMap const build = int32_table_slots(/*num_columns=*/1);
+  return NvrtcSource{join_preamble + std::format(R"(
+extern "C" __device__ unsigned int row_hash_right(ColumnLayout const* cols, void const* shared_base,
+                                                  unsigned int local_idx,
+                                                  unsigned int global_idx) {{
+  auto const* c = static_cast<int const*>(slot_ptr(cols, {}u));
+  return xxhash32(static_cast<unsigned int>(c[global_idx]), 0u);
+}}
 )",
+                                                 build.columns[0].data),
                      "row_hash_right.cu"};
 }
 
 inline NvrtcSource composite_equality_predicate()
 {
-  return NvrtcSource{join_preamble + R"(
-extern "C" __device__ bool row_predicate(void const* const* left_columns,
-                                         unsigned int left_row_idx,
-                                         void const* const* right_columns,
-                                         unsigned int right_row_idx) {
-  unsigned int const left_row = resolve_row(left_columns, 0, left_row_idx);
-  auto const* a = static_cast<int const*>(column_data(left_columns, 0));
-  auto const* b = static_cast<int const*>(column_data(left_columns, 1));
-  auto const* c = static_cast<int const*>(column_data(right_columns, 0));
-  return (a[left_row] + b[left_row]) == c[resolve_row(right_columns, 0, right_row_idx)];
-}
+  SlotMap const probe = int32_table_slots(/*num_columns=*/2);
+  SlotMap const build = int32_table_slots(/*num_columns=*/1);
+  return NvrtcSource{join_preamble + std::format(R"(
+extern "C" __device__ bool row_predicate(ColumnLayout const* left_cols, void const* left_shared,
+                                         unsigned int left_local_idx, unsigned int left_global_idx,
+                                         ColumnLayout const* right_cols,
+                                         unsigned int right_row_idx) {{
+  int const a = read_probe_row<int>(left_cols, left_shared, {}, left_local_idx, left_global_idx);
+  int const b = read_probe_row<int>(left_cols, left_shared, {}, left_local_idx, left_global_idx);
+  auto const* c = static_cast<int const*>(slot_ptr(right_cols, {}u));
+  return (a + b) == c[right_row_idx];
+}}
 )",
+                                                 probe_row_slots(probe, 0),
+                                                 probe_row_slots(probe, 1),
+                                                 build.columns[0].data),
                      "row_predicate.cu"};
 }
 
 // ---- Multi-column key: (col 0, col 1) compared element-wise on both sides ----
 
-inline std::string multi_column_hasher(char const* function_name)
-{
-  return join_preamble + R"(
-extern "C" __device__ unsigned int )" +
-         function_name + R"((void const* const* columns, unsigned int row_idx) {
-  unsigned int const row = resolve_row(columns, 0, row_idx);
-  auto const* key0 = static_cast<int const*>(column_data(columns, 0));
-  auto const* key1 = static_cast<int const*>(column_data(columns, 1));
-  unsigned int hash = xxhash32(static_cast<unsigned int>(key0[row]), 0u);
-  return xxhash32(static_cast<unsigned int>(key1[row]), hash);
-}
-)";
-}
-
 inline NvrtcSource multi_column_left_hasher()
-{ return NvrtcSource{multi_column_hasher("row_hash_left"), "row_hash_left.cu"}; }
+{
+  SlotMap const probe = int32_table_slots(/*num_columns=*/2);
+  return NvrtcSource{join_preamble + std::format(R"(
+extern "C" __device__ unsigned int row_hash_left(ColumnLayout const* cols, void const* shared_base,
+                                                 unsigned int local_idx, unsigned int global_idx) {{
+  int const key0 = read_probe_row<int>(cols, shared_base, {}, local_idx, global_idx);
+  int const key1 = read_probe_row<int>(cols, shared_base, {}, local_idx, global_idx);
+  unsigned int hash = xxhash32(static_cast<unsigned int>(key0), 0u);
+  return xxhash32(static_cast<unsigned int>(key1), hash);
+}}
+)",
+                                                 probe_row_slots(probe, 0),
+                                                 probe_row_slots(probe, 1)),
+                     "row_hash_left.cu"};
+}
 
 inline NvrtcSource multi_column_right_hasher()
-{ return NvrtcSource{multi_column_hasher("row_hash_right"), "row_hash_right.cu"}; }
+{
+  SlotMap const build = int32_table_slots(/*num_columns=*/2);
+  return NvrtcSource{join_preamble + std::format(R"(
+extern "C" __device__ unsigned int row_hash_right(ColumnLayout const* cols, void const* shared_base,
+                                                  unsigned int local_idx,
+                                                  unsigned int global_idx) {{
+  auto const* key0 = static_cast<int const*>(slot_ptr(cols, {}u));
+  auto const* key1 = static_cast<int const*>(slot_ptr(cols, {}u));
+  unsigned int hash = xxhash32(static_cast<unsigned int>(key0[global_idx]), 0u);
+  return xxhash32(static_cast<unsigned int>(key1[global_idx]), hash);
+}}
+)",
+                                                 build.columns[0].data,
+                                                 build.columns[1].data),
+                     "row_hash_right.cu"};
+}
 
 inline NvrtcSource multi_column_equality_predicate()
 {
-  return NvrtcSource{join_preamble + R"(
-extern "C" __device__ bool row_predicate(void const* const* left_columns,
-                                         unsigned int left_row_idx,
-                                         void const* const* right_columns,
-                                         unsigned int right_row_idx) {
-  unsigned int const left_row  = resolve_row(left_columns, 0, left_row_idx);
-  unsigned int const right_row = resolve_row(right_columns, 0, right_row_idx);
-  auto const* left_key0  = static_cast<int const*>(column_data(left_columns, 0));
-  auto const* left_key1  = static_cast<int const*>(column_data(left_columns, 1));
-  auto const* right_key0 = static_cast<int const*>(column_data(right_columns, 0));
-  auto const* right_key1 = static_cast<int const*>(column_data(right_columns, 1));
-  return left_key0[left_row] == right_key0[right_row] &&
-         left_key1[left_row] == right_key1[right_row];
-}
+  SlotMap const probe = int32_table_slots(/*num_columns=*/2);
+  SlotMap const build = int32_table_slots(/*num_columns=*/2);
+  return NvrtcSource{join_preamble + std::format(R"(
+extern "C" __device__ bool row_predicate(ColumnLayout const* left_cols, void const* left_shared,
+                                         unsigned int left_local_idx, unsigned int left_global_idx,
+                                         ColumnLayout const* right_cols,
+                                         unsigned int right_row_idx) {{
+  int const left_key0 =
+    read_probe_row<int>(left_cols, left_shared, {}, left_local_idx, left_global_idx);
+  int const left_key1 =
+    read_probe_row<int>(left_cols, left_shared, {}, left_local_idx, left_global_idx);
+  auto const* right_key0 = static_cast<int const*>(slot_ptr(right_cols, {}u));
+  auto const* right_key1 = static_cast<int const*>(slot_ptr(right_cols, {}u));
+  return left_key0 == right_key0[right_row_idx] && left_key1 == right_key1[right_row_idx];
+}}
 )",
+                                                 probe_row_slots(probe, 0),
+                                                 probe_row_slots(probe, 1),
+                                                 build.columns[0].data,
+                                                 build.columns[1].data),
                      "row_predicate.cu"};
 }
 

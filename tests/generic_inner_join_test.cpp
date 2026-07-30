@@ -352,9 +352,12 @@ TEST_F(GenericInnerJoinTest, DictIndirectedProbe)
   probe_cols.push_back(std::move(id_col));
   auto probe = std::make_unique<Table>(3u, std::move(probe_cols));
 
-  auto const gathered = run_generic_inner(join::int32_left_hasher(),
+  // The probe indirects through a position list, which is part of the shape the fragments resolve
+  // their slots from, so both probe-side fragments are generated for the indirected form.
+  auto const gathered = run_generic_inner(join::int32_left_hasher(/*probe_has_pos_list=*/true),
                                           join::int32_right_hasher(),
-                                          join::int32_equality_predicate(),
+                                          join::int32_equality_predicate(
+                                            /*probe_has_pos_list=*/true),
                                           {1},
                                           int32_type(),
                                           std::move(build),
@@ -681,9 +684,9 @@ TEST_F(GenericInnerJoinTest, MatchesDistinctKeyOnUniqueBuild)
                                           {1, 2},
                                           stream(),
                                           mr());
-  auto const distinct = run_distinct_inner(join::int32_left_hasher_dual(),
+  auto const distinct = run_distinct_inner(join::int32_left_hasher(),
                                            join::int32_right_hasher(),
-                                           join::int32_equality_predicate_dual(),
+                                           join::int32_equality_predicate(),
                                            {1},
                                            int32_type(),
                                            make_build(),

@@ -10,6 +10,7 @@
  * its affiliates is strictly prohibited.
  */
 
+#include <dbcompiler/nvrtc/table.hpp>
 #include <dbcompiler/primitive/bloom_filter.cuh>
 #include <dbcompiler/primitive/hash_map.hpp>
 #include <dbcompiler/types.hpp>
@@ -22,7 +23,10 @@ namespace dbcompiler {
 
 // The build-side hasher. The code container routes the caller's logical `row_hash_left` or
 // `row_hash_right` into this fixed symbol per variant.
-extern "C" __device__ uint32_t row_hash_build(void const* const* columns, SizeType row_idx);
+extern "C" __device__ uint32_t row_hash_build(ColumnLayout const* cols,
+                                              void const* shared_base,
+                                              SizeType local_idx,
+                                              SizeType global_idx);
 
 /**
  * @brief Inserts one build chunk's rows into the shared open-addressed hash table as a multimap.
@@ -31,7 +35,7 @@ extern "C" __device__ uint32_t row_hash_build(void const* const* columns, SizeTy
  * the table persists across chunks. Every build row claims its own slot: there is no equality check
  * and no deduplication, so duplicate keys each get a slot (a multimap).
  *
- * @param[in]     input_columns Columns of the chunk being inserted.
+ * @param[in]     cols          Column layout of the chunk being inserted.
  * @param[in]     num_rows      Number of rows in the chunk.
  * @param[in,out] slots         Device-wide hash table shared across all chunks.
  * @param[in]     capacity      Number of slots in `slots`.
@@ -41,7 +45,7 @@ extern "C" __device__ uint32_t row_hash_build(void const* const* columns, SizeTy
  *                              row's key hash is inserted so probes can reject non-matching rows.
  * @param[in]     bloom_num_words Number of 32-bit words in `bloom_filter` (the index modulus).
  */
-extern "C" __global__ void join_build_kernel(void const* const* input_columns,
+extern "C" __global__ void join_build_kernel(__grid_constant__ const ColumnLayout cols,
                                              SizeType num_rows,
                                              hash_map::Slot* slots,
                                              SizeType capacity,
@@ -51,7 +55,7 @@ extern "C" __global__ void join_build_kernel(void const* const* input_columns,
 {
   for (SizeType row_idx = blockIdx.x * blockDim.x + threadIdx.x; row_idx < num_rows;
        row_idx += gridDim.x * blockDim.x) {
-    uint32_t const hash = row_hash_build(input_columns, row_idx);
+    uint32_t const hash = row_hash_build(&cols, nullptr, row_idx, row_idx);
     if (bloom_filter != nullptr) { bloom_filter_insert(bloom_filter, bloom_num_words, hash); }
     uint16_t const hash16 = static_cast<uint16_t>(hash);
     hash_map::Slot new_slot{hash16, chunk_idx, row_idx};

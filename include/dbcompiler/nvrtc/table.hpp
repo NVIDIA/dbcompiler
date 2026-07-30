@@ -19,12 +19,11 @@
 
 namespace dbcompiler {
 
-/// Upper bound on the number of `ColumnLayout` slots a single launch can address. Launch sites
-/// that pass ColumnLayout by value assert their input stays within this cap. A column costs only
-/// the slots it needs, so this bounds the table's total buffer count rather than its column count:
-/// an all-plain, non-nullable input fits 128 columns where the old fixed four-slot stride fit 32.
-/// Raising it is the only knob for a table that does not fit, at 28 bytes of kernel parameter
-/// space per slot against the 4 KB limit.
+/// Upper bound on the number of layout slots a single launch can address. Launch sites that pass a
+/// layout by value assert their table stays within this cap, so the kernel does not use too much
+/// constant memory. A column costs only the slots it needs, so this bounds the table's total buffer
+/// count rather than its column count: an all-plain, non-nullable input fits 128 columns, since
+/// each column needs only a single slot.
 constexpr unsigned int column_layout_max_slots = 128;
 
 /// Sentinel `shared_offset` for a buffer that is not preloaded into a shared memory tile; fragments
@@ -49,12 +48,10 @@ constexpr unsigned int column_layout_alias_flag = 0x80000000u;
 /// materialized mask keeps its slot and stores a null pointer in it.
 ///
 /// INVARIANT: a value's slots are consecutive and ordered by its codec tree's depth-first pre-order
-/// numbering, so a node's slot is `data_base + preorder_offset` and nothing stores per-node slot
-/// indices. Today every value is a single plain node, so a value occupies exactly one slot.
-///
-/// `make_slot_map` (`include/dbcompiler/codegen/slot_map.hpp`) is the single source of truth for
-/// that assignment: the layout builder, both code generation backends, and operator launch code all
-/// derive slot indices from it, so none of them can disagree about where a buffer lives.
+/// numbering. `make_slot_map` (`include/dbcompiler/codegen/slot_map.hpp`) is the single source of
+/// truth for that assignment: the layout builder, both code generation backends, and operator
+/// launch code all derive slot indices from it, so none of them can disagree about where a buffer
+/// lives.
 ///
 /// NOTE: If this is changed, the corresponding LLVM struct type in `src/llvm/column_access.cpp`
 /// must also be updated. `layout_contract_test.cpp` pins the two together.

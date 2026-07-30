@@ -78,27 +78,6 @@ struct CmdArguments {
                                           std::string const& table_file_name);
 
 /**
- * @brief Builds NVRTC source for a single-column INT64 join-key hasher using the legacy ABI.
- *
- * Emits a device function named `function_name` with the standard hasher signature
- * `(void const* const* columns, unsigned int row_idx)` that hashes the INT64 key in column
- * `column_idx` with `xxhash32` (seed 0). Build and probe sides must hash the matching key column so
- * equal keys hash equally.
- *
- * When `resolve_pos_list` is true the function reads the column's position list and indexes through
- * it, so it works on late-materialized input (e.g. a filter or join-probe result). Pass false only
- * when the column is known to be dense, which skips the indirection.
- *
- * @param[in] function_name    Name of the emitted `extern "C" __device__` hasher.
- * @param[in] column_idx       Index of the column holding the INT64 key.
- * @param[in] resolve_pos_list Whether to resolve the column's position list before reading the key.
- * @return NVRTC source defining the hasher.
- */
-[[nodiscard]] std::string make_int64_join_hasher_src_legacy(std::string const& function_name,
-                                                            unsigned int column_idx,
-                                                            bool resolve_pos_list);
-
-/**
  * @brief Builds NVRTC source for a single-column INT64 join-key hasher.
  *
  * Emits a device function named `function_name` with the standard hasher signature

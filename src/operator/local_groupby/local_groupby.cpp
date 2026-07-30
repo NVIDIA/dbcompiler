@@ -656,7 +656,8 @@ OperatorState LocalGroupbyOperator::execute(std::unique_ptr<Table> input,
         SizeType const max_preagg_rows = preagg_grid_size * max_agg_locations;
         output                         = groupby::make_output_table(
           key_column_types_, output_agg_column_types_, max_preagg_rows, stream, mr);
-        auto output_column_ptrs = output->mutable_column_device_ptrs(stream, mr);
+        auto const output_cols_owner = output->mutable_column_layout(stream, mr);
+        void* const* output_cols     = output_cols_owner->data();
         rmm::device_scalar<SizeType> output_count(0, stream, mr);
 
         // For the dict path, dynamic shared memory also holds rep_rows (one SizeType per group).
@@ -674,7 +675,6 @@ OperatorState LocalGroupbyOperator::execute(std::unique_ptr<Table> input,
           uint8_t const* mapping_ptr     = mapping_index.data();
           SizeType const* block_card_ptr = block_cardinality.data();
           SizeType const* rep_rows_ptr   = rep_rows.data();
-          void** output_cols_ptr         = output_column_ptrs->data();
           SizeType* output_count_ptr     = output_count.data();
           SizeType state_size_arg        = agg_state_stride;
           SizeType threshold_arg         = cardinality_threshold;
@@ -686,7 +686,7 @@ OperatorState LocalGroupbyOperator::execute(std::unique_ptr<Table> input,
                     &num_rows_arg,
                     &tile_rows_arg,
                     &tile_bytes_arg,
-                    &output_cols_ptr,
+                    &output_cols,
                     &output_count_ptr,
                     &state_size_arg,
                     &max_locations_arg,
@@ -699,7 +699,7 @@ OperatorState LocalGroupbyOperator::execute(std::unique_ptr<Table> input,
                     &mapping_ptr,
                     &block_card_ptr,
                     &rep_rows_ptr,
-                    &output_cols_ptr,
+                    &output_cols,
                     &output_count_ptr,
                     &state_size_arg,
                     &threshold_arg,
@@ -803,7 +803,8 @@ OperatorState LocalGroupbyOperator::execute(std::unique_ptr<Table> input,
 
   output = groupby::make_output_table(
     key_column_types_, output_agg_column_types_, output_cardinality, stream, mr);
-  auto output_column_ptrs = output->mutable_column_device_ptrs(stream, mr);
+  auto const output_cols_owner = output->mutable_column_layout(stream, mr);
+  void* const* output_cols     = output_cols_owner->data();
   rmm::device_scalar<SizeType> output_count(0, stream, mr);
 
   {
@@ -814,14 +815,13 @@ OperatorState LocalGroupbyOperator::execute(std::unique_ptr<Table> input,
     SizeType capacity_arg           = capacity;
     void const* agg_ptr             = agg_states->data();
     SizeType state_size_arg         = agg_state_size_;
-    void** output_cols_ptr          = output_column_ptrs->data();
     SizeType* output_count_ptr      = output_count.data();
     void* args[]                    = {&union_layout.cols,
                                        &slots_ptr,
                                        &capacity_arg,
                                        &agg_ptr,
                                        &state_size_arg,
-                                       &output_cols_ptr,
+                                       &output_cols,
                                        &output_count_ptr};
     DBCOMPILER_CU_TRY(cuLaunchKernel(code_->extract_kernel(),
                                      grid_size,

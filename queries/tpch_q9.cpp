@@ -87,7 +87,6 @@ constexpr dbcompiler::SizeType chunk_size = 200'000'000;
 // output carrying a position list): the raw-string hashers through a flag, the built fragments
 // through their column descriptors.
 using dbcompiler::queries::make_int64_join_hasher_src;
-using dbcompiler::queries::make_int64_join_hasher_src_legacy;
 
 using dbcompiler::ColumnDescriptor;
 using dbcompiler::DataType;
@@ -220,37 +219,6 @@ std::vector<ColumnDescriptor> partial_descriptors()
           ColumnDescriptor{.type = DataType{DataType::DECIMAL64, /*scale=*/4}}};
 }
 
-// Compound (two-column) INT64 hasher: hash column_a with seed 0, then chain column_b.
-std::string make_int64_compound_hasher_src_legacy(std::string const& function_name,
-                                                  unsigned int column_a,
-                                                  unsigned int column_b)
-{
-  std::string const a = std::to_string(column_a);
-  std::string const b = std::to_string(column_b);
-  std::string src     = R"(
-#include <dbcompiler/nvrtc/row_hasher.cuh>
-#include <dbcompiler/nvrtc/table.cuh>
-
-using namespace dbcompiler;
-
-extern "C" __device__ unsigned int )" +
-                        function_name + R"((void const* const* columns,
-                                                 unsigned int row_idx) {
-)";
-  src += "  unsigned int const* pos_a = column_pos_list(columns, " + a + ");\n";
-  src += "  unsigned int const row_a  = pos_a ? pos_a[row_idx] : row_idx;\n";
-  src += "  unsigned int const* pos_b = column_pos_list(columns, " + b + ");\n";
-  src += "  unsigned int const row_b  = pos_b ? pos_b[row_idx] : row_idx;\n";
-  src += "  auto const* keys_a = static_cast<unsigned long long const*>(column_data(columns, " + a +
-         "));\n";
-  src += "  auto const* keys_b = static_cast<unsigned long long const*>(column_data(columns, " + b +
-         "));\n";
-  src += "  unsigned int hash = xxhash32(keys_a[row_a], 0u);\n";
-  src += "  hash = xxhash32(keys_b[row_b], hash);\n";
-  src += "  return hash;\n}\n";
-  return src;
-}
-
 // Compound (two-column) INT64 probe hasher. Reading both dense (never-preloaded) keys from global
 // at the absolute row.
 dbcompiler::NvrtcSource make_int64_compound_hasher_src(std::string const& function_name,
@@ -269,35 +237,6 @@ dbcompiler::NvrtcSource make_int64_compound_hasher_src(std::string const& functi
       "  unsigned int const hash = xxhash32(static_cast<unsigned long long>(key_a), 0u);\n"
       "  return xxhash32(static_cast<unsigned long long>(key_b), hash);")
     .render("row_hash_left.cu");
-}
-
-// Single-column INT64 equality predicate in logical (left, right) order, resolving each side's
-// position list when present.
-std::string make_eq_predicate_src_legacy(unsigned int left_col, unsigned int right_col)
-{
-  std::string const lc = std::to_string(left_col);
-  std::string const rc = std::to_string(right_col);
-  std::string src      = R"(
-#include <dbcompiler/nvrtc/table.cuh>
-
-using namespace dbcompiler;
-
-extern "C" __device__ bool row_predicate(void const* const* left_columns,
-                                         unsigned int left_row_idx,
-                                         void const* const* right_columns,
-                                         unsigned int right_row_idx) {
-)";
-  src += "  unsigned int const* left_pos  = column_pos_list(left_columns, " + lc + ");\n";
-  src += "  unsigned int const left_row   = left_pos ? left_pos[left_row_idx] : left_row_idx;\n";
-  src += "  unsigned int const* right_pos = column_pos_list(right_columns, " + rc + ");\n";
-  src +=
-    "  unsigned int const right_row  = right_pos ? right_pos[right_row_idx] : right_row_idx;\n";
-  src += "  auto const* left_keys  = static_cast<long long const*>(column_data(left_columns, " +
-         lc + "));\n";
-  src += "  auto const* right_keys = static_cast<long long const*>(column_data(right_columns, " +
-         rc + "));\n";
-  src += "  return left_keys[left_row] == right_keys[right_row];\n}\n";
-  return src;
 }
 
 // Single-column INT64 equality predicate on the distinct-key probe kernel's dual-index ABI. The
@@ -449,17 +388,20 @@ dbcompiler::NvrtcSource make_local_update_source()
 // varlen fixup compacts the long-string bytes the copied word still references.
 dbcompiler::NvrtcSource make_local_extract_source()
 {
-  return FragmentBuilder{FragmentKind::groupby_aggregate_extract}
-    .set_columns(FragmentSide::primary, local_groupby_descriptors())
+  FragmentBuilder builder{FragmentKind::groupby_aggregate_extract};
+  builder.set_columns(FragmentSide::primary, local_groupby_descriptors())
+    .set_output_columns(partial_descriptors())
     .add_include("<dbcompiler/nvrtc/datetime.cuh>")
     .bind("name", 6)
-    .bind("order_date", 1)
-    .set_body(
-      R"(  static_cast<unsigned long long*>(column_data(output_columns, 0))[output_row_idx] = name;
-  static_cast<long long*>(column_data(output_columns, 1))[output_row_idx] =
-    static_cast<long long>(year_from_epoch_days(order_date));
-  static_cast<long long*>(column_data(output_columns, 2))[output_row_idx] =
-    *static_cast<long long const*>(state);)")
+    .bind("order_date", 1);
+  return builder
+    .set_body(std::format(
+      R"(  {0} = name;
+  {1} = static_cast<long long>(year_from_epoch_days(order_date));
+  {2} = *static_cast<long long const*>(state);)",
+      builder.output_expression(0),
+      builder.output_expression(1),
+      builder.output_expression(2)))
     .render("aggregate_extract.cu");
 }
 
@@ -514,16 +456,20 @@ dbcompiler::NvrtcSource make_global_update_source()
 // sum.
 dbcompiler::NvrtcSource make_global_extract_source()
 {
-  return FragmentBuilder{FragmentKind::groupby_aggregate_extract}
-    .set_columns(FragmentSide::primary, partial_descriptors())
-    .bind("order_year", 1)
-    .set_body(
-      R"(  static_cast<unsigned long long*>(column_data(output_columns, 0))[output_row_idx] =
+  FragmentBuilder builder{FragmentKind::groupby_aggregate_extract};
+  builder.set_columns(FragmentSide::primary, partial_descriptors())
+    .set_output_columns(partial_descriptors())
+    .bind("order_year", 1);
+  return builder
+    .set_body(std::format(
+      R"(  {0} =
     static_cast<unsigned long long>(chunk_idx) |
     (static_cast<unsigned long long>(input_global_idx) << 16);
-  static_cast<long long*>(column_data(output_columns, 1))[output_row_idx] = order_year;
-  static_cast<long long*>(column_data(output_columns, 2))[output_row_idx] =
-    *static_cast<long long const*>(state);)")
+  {1} = order_year;
+  {2} = *static_cast<long long const*>(state);)",
+      builder.output_expression(0),
+      builder.output_expression(1),
+      builder.output_expression(2)))
     .render("aggregate_extract.cu");
 }
 
@@ -634,13 +580,23 @@ int main(int argc, char** argv)
   // One build-right hasher on column 0, shared by the three dimension builds (part, supplier,
   // nation) and the fan-out build_join3 (whose l_orderkey key sits at column 0 after the projection
   // in its pipeline below).
+  // Every fragment below reads only a table's leading INT64 join key (and,
+  // for the compound build hasher, the second one). A leading dense column always lands in slot 0
+  // and the next in slot 1, so the minimal descriptor list here resolves the same slots the full
+  // table shape would -- which is why these do not need each build's complete schema.
   dbcompiler::JoinBuildCodeContainer right_build_col0_code(
-    NvrtcSource{make_int64_join_hasher_src_legacy("row_hash_right", 0u, true), "row_hash_right.cu"},
+    NvrtcSource{make_int64_join_hasher_src(
+                  "row_hash_right", {ColumnDescriptor{.type = DataType{DataType::INT64}}}, 0u),
+                "row_hash_right.cu"},
     dbcompiler::JoinBuildSide::right);
   // Compound build-right hasher on (ps_suppkey, ps_partkey) for build_join2.
   dbcompiler::JoinBuildCodeContainer build_join2_code(
-    NvrtcSource{make_int64_compound_hasher_src_legacy("row_hash_right", 0u, 1u),
-                "row_hash_right.cu"},
+    make_int64_compound_hasher_src("row_hash_right",
+                                   {ColumnDescriptor{.type = DataType{DataType::INT64}},
+                                    ColumnDescriptor{.type = DataType{DataType::INT64}}},
+                                   {},
+                                   0u,
+                                   1u),
     dbcompiler::JoinBuildSide::right);
   dbcompiler::FilterCodeContainer part_filter_code(make_part_filter_source());
 
@@ -670,9 +626,13 @@ int main(int argc, char** argv)
                                    /*l_partkey=*/1u,
                                    /*ps_partkey=*/1u));
   dbcompiler::GenericInnerJoinProbeCodeContainer join4_code(
-    NvrtcSource{make_int64_join_hasher_src_legacy("row_hash_left", 0u, true), "row_hash_left.cu"},
-    NvrtcSource{make_eq_predicate_src_legacy(/*o_orderkey=*/0u, /*l_orderkey=*/0u),
-                "row_predicate.cu"});
+    NvrtcSource{make_int64_join_hasher_src(
+                  "row_hash_left", {ColumnDescriptor{.type = DataType{DataType::INT64}}}, 0u),
+                "row_hash_left.cu"},
+    make_eq_predicate_src({ColumnDescriptor{.type = DataType{DataType::INT64}}},
+                          {ColumnDescriptor{.type = DataType{DataType::INT64}}},
+                          /*o_orderkey=*/0u,
+                          /*l_orderkey=*/0u));
   dbcompiler::DistinctKeyInnerJoinProbeCodeContainer join5_code(
     NvrtcSource{make_int64_join_hasher_src("row_hash_left", join4_output_descriptors(), 6u),
                 "row_hash_left.cu"},

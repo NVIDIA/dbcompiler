@@ -12,6 +12,7 @@
 
 #include "../join_common/join_config.hpp"
 
+#include <dbcompiler/nvrtc/table.hpp>
 #include <dbcompiler/primitive/bloom_filter.cuh>
 #include <dbcompiler/primitive/hash_map.hpp>
 #include <dbcompiler/types.hpp>
@@ -23,12 +24,17 @@
 namespace dbcompiler {
 
 // The probe-side hasher (here probe == logical left) for keys.
-extern "C" __device__ uint32_t row_hash_probe(void const* const* columns, SizeType row_idx);
+extern "C" __device__ uint32_t row_hash_probe(ColumnLayout const* cols,
+                                              void const* shared_base,
+                                              SizeType local_idx,
+                                              SizeType global_idx);
 // Key equality AND any residual predicate, in logical (left, right) order. A row is included in the
 // output if and only if this function returns true.
-extern "C" __device__ bool row_predicate(void const* const* left_columns,
-                                         SizeType left_row_idx,
-                                         void const* const* right_columns,
+extern "C" __device__ bool row_predicate(ColumnLayout const* left_cols,
+                                         void const* left_shared,
+                                         SizeType left_local_idx,
+                                         SizeType left_global_idx,
+                                         ColumnLayout const* right_cols,
                                          SizeType right_row_idx);
 
 /**
@@ -39,23 +45,23 @@ extern "C" __device__ bool row_predicate(void const* const* left_columns,
  * BlockScan + one atomicAdd per block. Output has at most `num_probe_rows` entries since each probe
  * row emitted at most once.
  *
- * @param[in]     probe_columns       Interleaved column pointers for the probe (left) chunk.
+ * @param[in]     probe_cols          Column layout of the probe (left) chunk.
  * @param[in]     num_probe_rows      Number of probe rows.
  * @param[in]     slots               Finalized hash table built over the right table.
  * @param[in]     capacity            Number of slots.
- * @param[in]     build_chunk_columns Column pointers for all build chunks, indexed by a slot's
- * chunk_idx.
+ * @param[in]     build_chunk_layouts Column layouts for all build chunks, indexed by a slot's
+ *                                    chunk_idx.
  * @param[out]    out_indices         Compacted matched probe row indices.
  * @param[in,out] out_count           Number of matched probe rows; must start at 0.
  * @param[in]     bloom_filter        Optional build-side Bloom filter word array.
  * @param[in]     bloom_num_words     Number of 32-bit words in `bloom_filter`.
  */
 extern "C" __global__ void semi_join_build_right_probe_kernel(
-  void const* const* probe_columns,
+  __grid_constant__ const ColumnLayout probe_cols,
   SizeType num_probe_rows,
   hash_map::Slot const* slots,
   SizeType capacity,
-  void const* const* const* build_chunk_columns,
+  ColumnLayout const* build_chunk_layouts,
   SizeType* out_indices,
   SizeType* out_count,
   uint32_t const* bloom_filter,
@@ -73,7 +79,7 @@ extern "C" __global__ void semi_join_build_right_probe_kernel(
 
     bool matched = false;
     if (row_idx < num_probe_rows) {
-      uint32_t const hash = row_hash_probe(probe_columns, row_idx);
+      uint32_t const hash = row_hash_probe(&probe_cols, nullptr, row_idx, row_idx);
       // A negative Bloom answer means this probe key cannot be in the build, so skip the walk.
       if (bloom_filter == nullptr || bloom_filter_query(bloom_filter, bloom_num_words, hash)) {
         uint16_t const hash16 = static_cast<uint16_t>(hash);
@@ -82,8 +88,8 @@ extern "C" __global__ void semi_join_build_right_probe_kernel(
           hash_map::Slot const slot = slots[slot_idx];
           if (slot.row_idx == hash_map::empty_slot.row_idx) { break; }  // empty slot: miss
           if (slot.hash_value == hash16) {
-            void const* const* build_columns = build_chunk_columns[slot.chunk_idx];
-            if (row_predicate(probe_columns, row_idx, build_columns, slot.row_idx)) {
+            ColumnLayout const* build_cols = &build_chunk_layouts[slot.chunk_idx];
+            if (row_predicate(&probe_cols, nullptr, row_idx, row_idx, build_cols, slot.row_idx)) {
               matched = true;
               break;  // left semi join: emit this probe row once
             }

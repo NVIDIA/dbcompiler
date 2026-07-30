@@ -163,23 +163,27 @@ extern "C" __device__ void aggregate_update(void* state,
 
 inline std::string extract_source(unsigned int key_slot)
 {
-  // Output columns are written through the interleaved `void**` ABI, which is four entries per
-  // column and unaffected by the input layout's slots.
+  // Writes resolve through the output table's own shape (INT32 key, INT64 sum, INT64 count) exactly
+  // as reads resolve through the input's, so neither side guesses at slot arithmetic.
+  SlotMap const out = dense_slot_map({int32_type, int64_type, int64_type});
   return agg_preamble_source + std::format(R"(
 extern "C" __device__ void aggregate_extract(ColumnLayout const* input_cols,
                                              unsigned int input_global_idx,
                                              void const* state,
-                                             void** output_columns,
+                                             void* const* output_cols,
                                              unsigned int output_row_idx,
                                              unsigned short chunk_idx) {{
-  static_cast<int*>(column_data(output_columns, 0))[output_row_idx] =
-    static_cast<int const*>(slot_ptr(input_cols, {}u))[input_global_idx];
+  static_cast<int*>(output_cols[{1}u])[output_row_idx] =
+    static_cast<int const*>(slot_ptr(input_cols, {0}u))[input_global_idx];
   auto const* agg = static_cast<AggState const*>(state);
-  static_cast<long long*>(column_data(output_columns, 1))[output_row_idx] = agg->sum;
-  static_cast<long long*>(column_data(output_columns, 2))[output_row_idx] = agg->count;
+  static_cast<long long*>(output_cols[{2}u])[output_row_idx] = agg->sum;
+  static_cast<long long*>(output_cols[{3}u])[output_row_idx] = agg->count;
 }}
 )",
-                                           key_slot);
+                                           key_slot,
+                                           out.columns[0].data,
+                                           out.columns[1].data,
+                                           out.columns[2].data);
 }
 
 inline std::string even_key_filter_source(unsigned int key_slot)
@@ -249,39 +253,52 @@ extern "C" __device__ bool row_equal(ColumnLayout const* lhs_cols,
 
 inline std::string mapped_string_local_extract_source(unsigned int key_slot)
 {
+  // The output is (STRING key, INT64 sum, INT64 count). The key owns a varlen slot even though this
+  // fragment writes only its word, so the aggregates land at slots 2 and 3, not 1 and 2.
+  SlotMap const out = dense_slot_map({string_type, int64_type, int64_type});
   return agg_preamble_source + std::format(R"(
 extern "C" __device__ void aggregate_extract(ColumnLayout const* input_cols,
                                              unsigned int input_global_idx,
                                              void const* state,
-                                             void** output_columns,
+                                             void* const* output_cols,
                                              unsigned int output_row_idx,
                                              unsigned short chunk_idx) {{
-  auto const* input_views = static_cast<unsigned long long const*>(slot_ptr(input_cols, {}u));
-  static_cast<unsigned long long*>(column_data(output_columns, 0))[output_row_idx] =
+  auto const* input_views = static_cast<unsigned long long const*>(slot_ptr(input_cols, {0}u));
+  static_cast<unsigned long long*>(output_cols[{1}u])[output_row_idx] =
     input_views[input_global_idx];
   auto const* agg = static_cast<AggState const*>(state);
-  static_cast<long long*>(column_data(output_columns, 1))[output_row_idx] = agg->sum;
-  static_cast<long long*>(column_data(output_columns, 2))[output_row_idx] = agg->count;
+  static_cast<long long*>(output_cols[{2}u])[output_row_idx] = agg->sum;
+  static_cast<long long*>(output_cols[{3}u])[output_row_idx] = agg->count;
 }}
 )",
-                                           key_slot);
+                                           key_slot,
+                                           out.columns[0].data,
+                                           out.columns[1].data,
+                                           out.columns[2].data);
 }
 
-inline std::string const string_global_extract_source = agg_preamble_source + R"(
+inline std::string string_global_extract_source()
+{
+  SlotMap const out = dense_slot_map({string_type, int64_type, int64_type});
+  return agg_preamble_source + std::format(R"(
 extern "C" __device__ void aggregate_extract(ColumnLayout const* input_cols,
                                              unsigned int input_global_idx,
                                              void const* state,
-                                             void** output_columns,
+                                             void* const* output_cols,
                                              unsigned int output_row_idx,
-                                             unsigned short chunk_idx) {
-  static_cast<unsigned long long*>(column_data(output_columns, 0))[output_row_idx] =
+                                             unsigned short chunk_idx) {{
+  static_cast<unsigned long long*>(output_cols[{0}u])[output_row_idx] =
     static_cast<unsigned long long>(chunk_idx) |
     (static_cast<unsigned long long>(input_global_idx) << 16);
   auto const* agg = static_cast<AggState const*>(state);
-  static_cast<long long*>(column_data(output_columns, 1))[output_row_idx] = agg->sum;
-  static_cast<long long*>(column_data(output_columns, 2))[output_row_idx] = agg->count;
+  static_cast<long long*>(output_cols[{1}u])[output_row_idx] = agg->sum;
+  static_cast<long long*>(output_cols[{2}u])[output_row_idx] = agg->count;
+}}
+)",
+                                           out.columns[0].data,
+                                           out.columns[1].data,
+                                           out.columns[2].data);
 }
-)";
 
 inline constexpr SizeType agg_state_size = 16;
 
@@ -454,7 +471,7 @@ inline GlobalGroupbyCodeContainer make_mapped_string_global_raw_code()
     NvrtcSource{string_key_comparator_source(key.data, key.varlen), "row_equal.cu"},
     NvrtcSource{init_source, "aggregate_init.cu"},
     NvrtcSource{raw_update_source(slots.columns[2].data), "aggregate_update.cu"},
-    NvrtcSource{string_global_extract_source, "aggregate_extract.cu"}};
+    NvrtcSource{string_global_extract_source(), "aggregate_extract.cu"}};
 }
 
 inline GlobalGroupbyCodeContainer make_string_global_partial_code()
@@ -467,7 +484,7 @@ inline GlobalGroupbyCodeContainer make_string_global_partial_code()
     NvrtcSource{init_source, "aggregate_init.cu"},
     NvrtcSource{partial_update_source(slots.columns[1].data, slots.columns[2].data),
                 "aggregate_update.cu"},
-    NvrtcSource{string_global_extract_source, "aggregate_extract.cu"}};
+    NvrtcSource{string_global_extract_source(), "aggregate_extract.cu"}};
 }
 
 inline GlobalGroupbyCodeContainer make_global_raw_code()

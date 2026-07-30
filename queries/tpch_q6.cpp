@@ -137,8 +137,9 @@ std::string const extract_src = R"(
 
 using namespace dbcompiler;
 
-extern "C" __device__ void aggregate_extract(void const* state, void** output_columns) {
-  static_cast<long long*>(column_data(output_columns, 0))[0] =
+extern "C" __device__ void aggregate_extract(void const* state,
+                                             void* const* output_cols) {
+  static_cast<long long*>(output_cols[0u])[0] =
       *static_cast<long long const*>(state);
 }
 )";

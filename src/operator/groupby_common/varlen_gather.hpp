@@ -12,6 +12,7 @@
 
 #pragma once
 
+#include <dbcompiler/nvrtc/table.hpp>
 #include <dbcompiler/types.hpp>
 
 #include <rmm/device_buffer.hpp>
@@ -68,12 +69,10 @@ namespace dbcompiler::groupby {
  * short strings in place, copies long-string bytes into a freshly allocated buffer, and
  * rewrites the views into ordinary StringView words that index it.
  *
- * @param[in]     chunk_columns_array  Device array indexed by chunk index. Each entry is the
- *                                     chunk's column pointers in the interleaved
- *                                     four-pointers-per-column layout: data at `4*col`,
- *                                     varlen at `4*col + 1`, position list at `+2`,
- *                                     and validity at `+3`.
- * @param[in]     source_col_idx       Source column index for the string column being gathered.
+ * @param[in]     chunk_layouts        Device array of `ColumnLayout` indexed by chunk index.
+ * @param[in]     data_slot            Slot holding the string column's StringView words. Every
+ *                                     chunk shares it, because the chunks share a schema.
+ * @param[in]     varlen_slot          Slot holding the string column's varlen byte heap.
  * @param[in,out] output_views         Device array of `num_rows` words. On entry each word
  *                                     is a compact reference with the chunk index in bits
  *                                     [15:0] and the source row in bits [63:16]; on exit
@@ -86,12 +85,12 @@ namespace dbcompiler::groupby {
  * @return Newly allocated buffer with the gathered varlen bytes, or nullptr when `num_rows` is
  *         zero or every resolved string is short enough to be stored inline.
  */
-[[nodiscard]] std::unique_ptr<rmm::device_buffer> gather_varlen(
-  void const* const* const* chunk_columns_array,
-  SizeType source_col_idx,
-  void* output_views,
-  SizeType num_rows,
-  cudaStream_t stream,
-  rmm::device_async_resource_ref mr);
+[[nodiscard]] std::unique_ptr<rmm::device_buffer> gather_varlen(ColumnLayout const* chunk_layouts,
+                                                                unsigned int data_slot,
+                                                                unsigned int varlen_slot,
+                                                                void* output_views,
+                                                                SizeType num_rows,
+                                                                cudaStream_t stream,
+                                                                rmm::device_async_resource_ref mr);
 
 }  // namespace dbcompiler::groupby

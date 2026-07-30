@@ -139,12 +139,14 @@ std::vector<ColumnDescriptor> partial_descriptors()
 // ---------------------------------------------------------------------------------------------
 
 using dbcompiler::queries::make_int64_join_hasher_src;
-using dbcompiler::queries::make_int64_join_hasher_src_legacy;
 
-std::string const hash_right_col0_src =
-  make_int64_join_hasher_src_legacy("row_hash_right", 0u, /*resolve_pos_list=*/false);
-std::string const hash_left_col0_src =
-  make_int64_join_hasher_src_legacy("row_hash_left", 0u, /*resolve_pos_list=*/true);
+// Column 0 is the INT64 join key of every table these two hash, and it is dense in each: the probe
+// sides are fresh scans, and each candidate build is preceded by a materialize that resolves column
+// 0. A leading dense column always lands in slot 0, so one source serves them all.
+std::string const hash_right_col0_src = make_int64_join_hasher_src(
+  "row_hash_right", {ColumnDescriptor{.type = DataType{DataType::INT64}}}, 0u);
+std::string const hash_left_col0_src = make_int64_join_hasher_src(
+  "row_hash_left", {ColumnDescriptor{.type = DataType{DataType::INT64}}}, 0u);
 // Dual-index probe hashers for the two distinct-key inner joins (supplier_nation,
 // lineitem_supplier). Both probe fresh scan output, so the key columns are dense.
 std::string const hash_left_col1_src =
@@ -215,6 +217,9 @@ dbcompiler::NvrtcSource make_lineitem_supplier_predicate_source()
 // lineitem-orders semi-join (left = l1 candidate, right = orders), with the o_orderstatus = 'F'
 // filter fused into the join condition: candidate.l_orderkey (left col 0) == o_orderkey (right col
 // 0) and o_orderstatus (right col 1) == 'F'.
+// The right side is the dense orders scan (o_orderkey, o_orderstatus), so o_orderkey is slot 0 and
+// o_orderstatus occupies slots 1 (word) and 2 (varlen bytes). The left side is the candidate build,
+// whose l_orderkey the preceding materialize resolved dense into slot 0.
 std::string const orders_f_equal_predicate_src = R"(
 #include <dbcompiler/nvrtc/row_hasher.cuh>
 #include <dbcompiler/nvrtc/string_view.cuh>
@@ -222,17 +227,17 @@ std::string const orders_f_equal_predicate_src = R"(
 
 using namespace dbcompiler;
 
-extern "C" __device__ bool row_predicate(void const* const* left_columns,
-                                         unsigned int left_row_idx,
-                                         void const* const* right_columns,
+extern "C" __device__ bool row_predicate(ColumnLayout const* left_cols, void const* left_shared,
+                                         unsigned int left_local_idx, unsigned int left_global_idx,
+                                         ColumnLayout const* right_cols,
                                          unsigned int right_row_idx) {
-  auto const* l_orderkey = static_cast<long long const*>(column_data(left_columns, 0));
-  auto const* o_orderkey = static_cast<long long const*>(column_data(right_columns, 0));
-  if (l_orderkey[left_row_idx] != o_orderkey[right_row_idx]) { return false; }
+  auto const* l_orderkey = static_cast<long long const*>(slot_ptr(left_cols, 0u));
+  auto const* o_orderkey = static_cast<long long const*>(slot_ptr(right_cols, 0u));
+  if (l_orderkey[left_global_idx] != o_orderkey[right_row_idx]) { return false; }
   unsigned long long const status =
-    static_cast<unsigned long long const*>(column_data(right_columns, 1))[right_row_idx];
+    static_cast<unsigned long long const*>(slot_ptr(right_cols, 1u))[right_row_idx];
   if (string_length(status) != 1) { return false; }
-  return string_chars(status, column_varlen(right_columns, 1))[0] == 'F';
+  return string_chars(status, static_cast<char const*>(slot_ptr(right_cols, 2u)))[0] == 'F';
 }
 )";
 
@@ -244,16 +249,16 @@ std::string const exists_predicate_src = R"(
 
 using namespace dbcompiler;
 
-extern "C" __device__ bool row_predicate(void const* const* left_columns,
-                                         unsigned int left_row_idx,
-                                         void const* const* right_columns,
+extern "C" __device__ bool row_predicate(ColumnLayout const* left_cols, void const* left_shared,
+                                         unsigned int left_local_idx, unsigned int left_global_idx,
+                                         ColumnLayout const* right_cols,
                                          unsigned int right_row_idx) {
-  auto const* l1_orderkey = static_cast<long long const*>(column_data(left_columns, 0));
-  auto const* l2_orderkey = static_cast<long long const*>(column_data(right_columns, 0));
-  if (l1_orderkey[left_row_idx] != l2_orderkey[right_row_idx]) { return false; }
-  auto const* l1_suppkey = static_cast<long long const*>(column_data(left_columns, 1));
-  auto const* l2_suppkey = static_cast<long long const*>(column_data(right_columns, 1));
-  return l1_suppkey[left_row_idx] != l2_suppkey[right_row_idx];
+  auto const* l1_orderkey = static_cast<long long const*>(slot_ptr(left_cols, 0u));
+  auto const* l2_orderkey = static_cast<long long const*>(slot_ptr(right_cols, 0u));
+  if (l1_orderkey[left_global_idx] != l2_orderkey[right_row_idx]) { return false; }
+  auto const* l1_suppkey = static_cast<long long const*>(slot_ptr(left_cols, 1u));
+  auto const* l2_suppkey = static_cast<long long const*>(slot_ptr(right_cols, 1u));
+  return l1_suppkey[left_global_idx] != l2_suppkey[right_row_idx];
 }
 )";
 
@@ -266,18 +271,18 @@ std::string const not_exists_predicate_src = R"(
 
 using namespace dbcompiler;
 
-extern "C" __device__ bool row_predicate(void const* const* left_columns,
-                                         unsigned int left_row_idx,
-                                         void const* const* right_columns,
+extern "C" __device__ bool row_predicate(ColumnLayout const* left_cols, void const* left_shared,
+                                         unsigned int left_local_idx, unsigned int left_global_idx,
+                                         ColumnLayout const* right_cols,
                                          unsigned int right_row_idx) {
-  auto const* l1_orderkey = static_cast<long long const*>(column_data(left_columns, 0));
-  auto const* l3_orderkey = static_cast<long long const*>(column_data(right_columns, 0));
-  if (l1_orderkey[left_row_idx] != l3_orderkey[right_row_idx]) { return false; }
-  auto const* l1_suppkey = static_cast<long long const*>(column_data(left_columns, 1));
-  auto const* l3_suppkey = static_cast<long long const*>(column_data(right_columns, 1));
-  if (l1_suppkey[left_row_idx] == l3_suppkey[right_row_idx]) { return false; }
-  auto const* l3_commitdate  = static_cast<int const*>(column_data(right_columns, 2));
-  auto const* l3_receiptdate = static_cast<int const*>(column_data(right_columns, 3));
+  auto const* l1_orderkey = static_cast<long long const*>(slot_ptr(left_cols, 0u));
+  auto const* l3_orderkey = static_cast<long long const*>(slot_ptr(right_cols, 0u));
+  if (l1_orderkey[left_global_idx] != l3_orderkey[right_row_idx]) { return false; }
+  auto const* l1_suppkey = static_cast<long long const*>(slot_ptr(left_cols, 1u));
+  auto const* l3_suppkey = static_cast<long long const*>(slot_ptr(right_cols, 1u));
+  if (l1_suppkey[left_global_idx] == l3_suppkey[right_row_idx]) { return false; }
+  auto const* l3_commitdate  = static_cast<int const*>(slot_ptr(right_cols, 2u));
+  auto const* l3_receiptdate = static_cast<int const*>(slot_ptr(right_cols, 3u));
   return l3_receiptdate[right_row_idx] > l3_commitdate[right_row_idx];
 }
 )";
@@ -343,14 +348,16 @@ dbcompiler::NvrtcSource make_count_global_update_source()
 // count into column 1. The operator's varlen fixup compacts the bytes the word references.
 dbcompiler::NvrtcSource make_local_groupby_extract_source()
 {
-  return FragmentBuilder{FragmentKind::groupby_aggregate_extract}
-    .set_columns(FragmentSide::primary, s_name_descriptors())
-    .bind("s_name", 0)
-    .set_body(
-      R"(  static_cast<unsigned long long*>(column_data(output_columns, 0))[output_row_idx] =
-    s_name;
-  static_cast<long long*>(column_data(output_columns, 1))[output_row_idx] =
-    *static_cast<long long const*>(state);)")
+  FragmentBuilder builder{FragmentKind::groupby_aggregate_extract};
+  builder.set_columns(FragmentSide::primary, s_name_descriptors())
+    .set_output_columns(partial_descriptors())
+    .bind("s_name", 0);
+  return builder
+    .set_body(std::format(
+      R"(  {0} = s_name;
+  {1} = *static_cast<long long const*>(state);)",
+      builder.output_expression(0),
+      builder.output_expression(1)))
     .render("aggregate_extract.cu");
 }
 
@@ -359,14 +366,17 @@ dbcompiler::NvrtcSource make_local_groupby_extract_source()
 // It reads no input column.
 dbcompiler::NvrtcSource make_global_groupby_extract_source()
 {
-  return FragmentBuilder{FragmentKind::groupby_aggregate_extract}
-    .set_columns(FragmentSide::primary, partial_descriptors())
-    .set_body(
-      R"(  static_cast<unsigned long long*>(column_data(output_columns, 0))[output_row_idx] =
+  FragmentBuilder builder{FragmentKind::groupby_aggregate_extract};
+  builder.set_columns(FragmentSide::primary, partial_descriptors())
+    .set_output_columns(partial_descriptors());
+  return builder
+    .set_body(std::format(
+      R"(  {0} =
     static_cast<unsigned long long>(chunk_idx) |
     (static_cast<unsigned long long>(input_global_idx) << 16);
-  static_cast<long long*>(column_data(output_columns, 1))[output_row_idx] =
-    *static_cast<long long const*>(state);)")
+  {1} = *static_cast<long long const*>(state);)",
+      builder.output_expression(0),
+      builder.output_expression(1)))
     .render("aggregate_extract.cu");
 }
 

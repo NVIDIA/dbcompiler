@@ -127,11 +127,12 @@ __device__ inline SizeType gather_long_ref_row(unsigned long long gather_ref)
 
 // First pass for global string gather. aggregate_extract leaves output_views as compact source-row
 // references: [15:0] chunk_idx, [63:16] source row. The source column is not encoded in the view;
-// the caller supplies it via source_col_idx from key_input_column_indices. Short strings are
-// finalized in place. Long strings are rewritten to a temporary long-ref that carries the length
-// plus the same source row reference, and each block reserves its contribution in output_varlen.
-__global__ void gather_string_plan_kernel(void const* const* const* chunk_columns_array,
-                                          SizeType source_col_idx,
+// the caller supplies its resolved data slot, which every chunk shares because the chunks all have
+// the same schema. Short strings are finalized in place. Long strings are rewritten to a temporary
+// long-ref that carries the length plus the same source row reference, and each block reserves its
+// contribution in output_varlen.
+__global__ void gather_string_plan_kernel(ColumnLayout const* chunk_layouts,
+                                          unsigned int data_slot,
                                           unsigned long long* output_views,
                                           SizeType num_rows,
                                           unsigned long long* block_offsets,
@@ -143,12 +144,11 @@ __global__ void gather_string_plan_kernel(void const* const* const* chunk_column
   unsigned long long thread_total = 0;
   for (SizeType row_idx = blockIdx.x * blockDim.x + threadIdx.x; row_idx < num_rows;
        row_idx += gridDim.x * blockDim.x) {
-    unsigned long long const ref      = output_views[row_idx];
-    uint16_t const chunk_idx          = static_cast<uint16_t>(ref & 0xFFFFu);
-    SizeType const src_row_idx        = static_cast<SizeType>(ref >> 16);
-    void const* const* source_columns = chunk_columns_array[chunk_idx];
+    unsigned long long const ref = output_views[row_idx];
+    uint16_t const chunk_idx     = static_cast<uint16_t>(ref & 0xFFFFu);
+    SizeType const src_row_idx   = static_cast<SizeType>(ref >> 16);
     auto const* source_views =
-      static_cast<unsigned long long const*>(column_data(source_columns, source_col_idx));
+      static_cast<unsigned long long const*>(slot_ptr(&chunk_layouts[chunk_idx], data_slot));
     unsigned long long const word = source_views[src_row_idx];
     unsigned short const length   = string_length(word);
     if (length <= short_string_inline_max_len) {
@@ -170,8 +170,9 @@ __global__ void gather_string_plan_kernel(void const* const* const* chunk_column
 // newly allocated output varlen buffer using a block-local scan, then output_views are rewritten to
 // ordinary StringView words whose offsets point into that new buffer. Short strings were already
 // finalized by the plan kernel and make zero contribution here.
-__global__ void gather_string_scatter_kernel(void const* const* const* chunk_columns_array,
-                                             SizeType source_col_idx,
+__global__ void gather_string_scatter_kernel(ColumnLayout const* chunk_layouts,
+                                             unsigned int data_slot,
+                                             unsigned int varlen_slot,
                                              unsigned long long* output_views,
                                              SizeType num_rows,
                                              char* output_varlen,
@@ -198,14 +199,14 @@ __global__ void gather_string_scatter_kernel(void const* const* const* chunk_col
       if (length > short_string_inline_max_len) {
         uint16_t const chunk_idx          = gather_long_ref_chunk(gather_ref);
         SizeType const src_row_idx        = gather_long_ref_row(gather_ref);
-        void const* const* source_columns = chunk_columns_array[chunk_idx];
+        ColumnLayout const* source_layout = &chunk_layouts[chunk_idx];
         auto const* source_views =
-          static_cast<unsigned long long const*>(column_data(source_columns, source_col_idx));
+          static_cast<unsigned long long const*>(slot_ptr(source_layout, data_slot));
         unsigned long long const source_word = source_views[src_row_idx];
 
         contribution  = align_varlen_size(length);
         old_offset    = string_offset(source_word);
-        source_varlen = column_varlen(source_columns, source_col_idx);
+        source_varlen = static_cast<char const*>(slot_ptr(source_layout, varlen_slot));
       }
     }
 
@@ -286,8 +287,9 @@ std::unique_ptr<rmm::device_buffer> compact_varlen(void* string_views,
   return output_varlen;
 }
 
-std::unique_ptr<rmm::device_buffer> gather_varlen(void const* const* const* chunk_columns_array,
-                                                  SizeType source_col_idx,
+std::unique_ptr<rmm::device_buffer> gather_varlen(ColumnLayout const* chunk_layouts,
+                                                  unsigned int data_slot,
+                                                  unsigned int varlen_slot,
                                                   void* output_views,
                                                   SizeType num_rows,
                                                   cudaStream_t stream,
@@ -296,7 +298,7 @@ std::unique_ptr<rmm::device_buffer> gather_varlen(void const* const* const* chun
   // Like compact_varlen, materializing the output varlen buffer takes two passes because its
   // size is not known until every gathered long string has been measured. The twist is that the
   // bytes do not live in output_views: each entry arrives as a compact (chunk, row) reference,
-  // resolved through chunk_columns_array at source_col_idx.
+  // resolved through chunk_layouts at the source column's data and varlen slots.
   //
   // Pass 1 (gather_string_plan_kernel): each row dereferences its reference to the source
   // StringView. Short strings are self-contained and are finalized into output_views in place;
@@ -321,8 +323,8 @@ std::unique_ptr<rmm::device_buffer> gather_varlen(void const* const* const* chun
   rmm::device_scalar<unsigned long long> total_output_size(0, cuda_stream, mr);
 
   gather_string_plan_kernel<<<grid_size, block_size, 0, stream>>>(
-    chunk_columns_array,
-    source_col_idx,
+    chunk_layouts,
+    data_slot,
     static_cast<unsigned long long*>(output_views),
     num_rows,
     block_offsets.data(),
@@ -333,8 +335,9 @@ std::unique_ptr<rmm::device_buffer> gather_varlen(void const* const* const* chun
 
   auto output_varlen = std::make_unique<rmm::device_buffer>(gathered_size, cuda_stream, mr);
   gather_string_scatter_kernel<<<grid_size, block_size, 0, stream>>>(
-    chunk_columns_array,
-    source_col_idx,
+    chunk_layouts,
+    data_slot,
+    varlen_slot,
     static_cast<unsigned long long*>(output_views),
     num_rows,
     static_cast<char*>(output_varlen->data()),

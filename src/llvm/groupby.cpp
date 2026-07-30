@@ -15,6 +15,7 @@
 #include "row_comparator.hpp"
 #include "types.hpp"
 
+#include <dbcompiler/codegen/slot_map.hpp>
 #include <dbcompiler/error.hpp>
 #include <dbcompiler/llvm/aggregate_layout.hpp>
 #include <dbcompiler/llvm/column_access.hpp>
@@ -22,6 +23,7 @@
 #include <dbcompiler/llvm/filter.hpp>
 #include <dbcompiler/llvm/groupby.hpp>
 #include <dbcompiler/plan/aggregate.hpp>
+#include <dbcompiler/plan/column_descriptor.hpp>
 #include <dbcompiler/plan/expression.hpp>
 
 #include <llvm/IR/BasicBlock.h>
@@ -409,20 +411,37 @@ void emit_groupby_row_hash(llvm::Module& module,
 
 // ===== Groupby extract (materialize one output row per group) =====
 
-// Stores `value` into the data slot (4c+0) of output column `out_col_idx` at `output_row`.
-void emit_store_to_output_column(llvm::IRBuilder<>& builder,
-                                 llvm::Value* output_columns,
-                                 llvm::Value* output_row,
-                                 SizeType out_col_idx,
-                                 llvm::Value* value,
-                                 llvm::Type* elem_ty,
-                                 llvm::Type* ptr_ty)
+// The output table's slot assignment. Extract writes one row of `keys ++ values`: each key keeps
+// the type it had on the input, and each value uses its declared partial or final output type.
+SlotMap make_output_slot_map(std::vector<KeyColumn> const& keys,
+                             std::vector<DataType> const& value_types)
 {
-  unsigned const data_slot = 4u * out_col_idx;
+  std::vector<ColumnDescriptor> descriptors;
+  descriptors.reserve(keys.size() + value_types.size());
+  for (KeyColumn const& key : keys) {
+    descriptors.push_back(ColumnDescriptor{.type = key.type});
+  }
+  for (DataType const type : value_types) {
+    descriptors.push_back(ColumnDescriptor{.type = type});
+  }
+  return make_slot_map(descriptors);
+}
+
+// Stores `value` into output layout slot `slot_idx` at `output_row`.
+void emit_store_to_output_slot(llvm::IRBuilder<>& builder,
+                               llvm::Value* output_cols,
+                               llvm::Value* output_row,
+                               unsigned int slot_idx,
+                               llvm::Value* value,
+                               llvm::Type* elem_ty)
+{
+  auto& context = builder.getContext();
+  auto* ptr_ty  = llvm::PointerType::get(context, /*AddrSpace=*/0);
+
   auto* slot_ptr =
-    builder.CreateConstInBoundsGEP1_32(ptr_ty, output_columns, data_slot, "out_col_slot");
-  auto* data_ptr = builder.CreateLoad(ptr_ty, slot_ptr, "out_col_data");
-  auto* elem_ptr = builder.CreateInBoundsGEP(elem_ty, data_ptr, output_row, "out_col_elem");
+    builder.CreateConstInBoundsGEP1_32(ptr_ty, output_cols, slot_idx, "out_slot_ptr");
+  auto* data_ptr = builder.CreateLoad(ptr_ty, slot_ptr, "out_slot_data");
+  auto* elem_ptr = builder.CreateInBoundsGEP(elem_ty, data_ptr, output_row, "out_slot_elem");
   builder.CreateStore(value, elem_ptr);
 }
 
@@ -441,8 +460,8 @@ void emit_extract_key_columns(llvm::IRBuilder<>& builder,
                               llvm::Value* chunk_idx,
                               bool global_phase,
                               std::vector<AccessPlan> const& access_info,
-                              llvm::Type* i64_ty,
-                              llvm::Type* ptr_ty)
+                              SlotMap const& output_slots,
+                              llvm::Type* i64_ty)
 {
   // The representative is never preloaded, so read it from global memory directly. shared_base and
   // local_idx are unused on the global branch; pass a null base and reuse the global index.
@@ -458,8 +477,8 @@ void emit_extract_key_columns(llvm::IRBuilder<>& builder,
         builder.CreateOr(builder.CreateZExt(chunk_idx, i64_ty),
                          builder.CreateShl(builder.CreateZExt(input_global_idx, i64_ty), 16),
                          "key_ref");
-      emit_store_to_output_column(
-        builder, output_columns, output_row, out_col, ref, i64_ty, ptr_ty);
+      emit_store_to_output_slot(
+        builder, output_columns, output_row, output_slots.columns[out_col].data, ref, i64_ty);
       continue;
     }
     // Otherwise copy the key value verbatim: the i64 StringView word for STRING keys (in local
@@ -467,8 +486,8 @@ void emit_extract_key_columns(llvm::IRBuilder<>& builder,
     auto* elem_ty = fixed_width_llvm_type(context, key.type);
     ColumnRefExpression const key_column{key.column_idx, key.type};
     auto* value = input_access.emit_column_data(builder, key_column);
-    emit_store_to_output_column(
-      builder, output_columns, output_row, out_col, value, elem_ty, ptr_ty);
+    emit_store_to_output_slot(
+      builder, output_columns, output_row, output_slots.columns[out_col].data, value, elem_ty);
   }
 }
 
@@ -505,7 +524,6 @@ void emit_groupby_local_extract(llvm::Module& module,
 {
   auto& context = module.getContext();
   auto* i64_ty  = llvm::Type::getInt64Ty(context);
-  auto* ptr_ty  = llvm::PointerType::get(context, /*AddrSpace=*/0);
 
   llvm::IRBuilder<> builder{context};
   auto* func             = create_aggregate_extract(module, builder);
@@ -517,6 +535,7 @@ void emit_groupby_local_extract(llvm::Module& module,
   auto* output_row       = &*args++;
   auto* chunk_idx        = &*args++;
 
+  SlotMap const output_slots = make_output_slot_map(keys, partial_column_types(layout));
   emit_extract_key_columns(builder,
                            context,
                            keys,
@@ -527,15 +546,19 @@ void emit_groupby_local_extract(llvm::Module& module,
                            chunk_idx,
                            /*global_phase=*/false,
                            access_info,
-                           i64_ty,
-                           ptr_ty);
+                           output_slots,
+                           i64_ty);
 
   SizeType const num_keys = static_cast<SizeType>(keys.size());
   for (SizeType slot = 0; slot < static_cast<SizeType>(layout.partials.size()); ++slot) {
     auto* value =
       builder.CreateLoad(i64_ty, groupby_partial_slot_ptr(builder, state, i64_ty, slot), "partial");
-    emit_store_to_output_column(
-      builder, output_columns, output_row, num_keys + slot, value, i64_ty, ptr_ty);
+    emit_store_to_output_slot(builder,
+                              output_columns,
+                              output_row,
+                              output_slots.columns[num_keys + slot].data,
+                              value,
+                              i64_ty);
   }
   builder.CreateRetVoid();
 }
@@ -550,7 +573,6 @@ void emit_groupby_global_extract(llvm::Module& module,
 {
   auto& context = module.getContext();
   auto* i64_ty  = llvm::Type::getInt64Ty(context);
-  auto* ptr_ty  = llvm::PointerType::get(context, /*AddrSpace=*/0);
 
   llvm::IRBuilder<> builder{context};
   auto* func             = create_aggregate_extract(module, builder);
@@ -562,6 +584,12 @@ void emit_groupby_global_extract(llvm::Module& module,
   auto* output_row       = &*args++;
   auto* chunk_idx        = &*args++;
 
+  std::vector<DataType> output_types;
+  output_types.reserve(layout.outputs.size());
+  for (AggregateOutput const& output : layout.outputs) {
+    output_types.push_back(output.output_type);
+  }
+  SlotMap const output_slots = make_output_slot_map(keys, output_types);
   emit_extract_key_columns(builder,
                            context,
                            keys,
@@ -572,8 +600,8 @@ void emit_groupby_global_extract(llvm::Module& module,
                            chunk_idx,
                            /*global_phase=*/true,
                            access_info,
-                           i64_ty,
-                           ptr_ty);
+                           output_slots,
+                           i64_ty);
 
   SizeType const num_keys = static_cast<SizeType>(keys.size());
   for (SizeType out = 0; out < static_cast<SizeType>(layout.outputs.size()); ++out) {
@@ -602,8 +630,12 @@ void emit_groupby_global_extract(llvm::Module& module,
       case AggregationNode::AggregateFunction::MAX:
         throw NotImplementedError{"groupby MAX extract is not implemented"};
     }
-    emit_store_to_output_column(
-      builder, output_columns, output_row, num_keys + out, value, i64_ty, ptr_ty);
+    emit_store_to_output_slot(builder,
+                              output_columns,
+                              output_row,
+                              output_slots.columns[num_keys + out].data,
+                              value,
+                              i64_ty);
   }
   builder.CreateRetVoid();
 }

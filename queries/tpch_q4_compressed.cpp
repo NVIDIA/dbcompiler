@@ -42,6 +42,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <format>
 #include <iostream>
 #include <string>
 #include <utility>
@@ -104,13 +105,11 @@ dbcompiler::NvrtcSource make_orders_filter_source()
     .render("orders_filter.cu");
 }
 
-// Build-side hasher on o_orderkey (col 0, int64). The build kernel takes the untyped
-// `(columns, row_idx)` hasher ABI, so this is templated source rather than a FragmentBuilder
-// fragment. The filtered orders key is materialized before build, so row_idx directly addresses the
-// key buffer and no position list needs resolving.
-std::string const orderkey_build_hasher_src =
-  dbcompiler::queries::make_int64_join_hasher_src_legacy(
-    "row_hash_left", /*column_idx=*/0u, /*resolve_pos_list=*/false);
+// Build-side hasher on o_orderkey (col 0, int64). The materialize ahead of the build resolves the
+// key to a dense, decoded column, so it is described here as plain and lands in slot 0; the
+// remaining orders columns follow it and do not affect that slot.
+std::string const orderkey_build_hasher_src = dbcompiler::queries::make_int64_join_hasher_src(
+  "row_hash_left", {ColumnDescriptor{.type = DataType{DataType::INT64}}}, 0u);
 
 // Probe-side run hasher: hashes one int64 l_orderkey run value. Must agree with the build hasher
 // (row_hash_left) so equal keys hash identically and the Bloom/slot protocol lines up.
@@ -210,14 +209,16 @@ dbcompiler::NvrtcSource make_global_update_source()
 // the copied word still references in the source column.
 dbcompiler::NvrtcSource make_local_extract_source()
 {
-  return FragmentBuilder{FragmentKind::groupby_aggregate_extract}
-    .set_columns(FragmentSide::primary, groupby_key_descriptors())
-    .bind("orderpriority", 0)
-    .set_body(
-      R"(  static_cast<unsigned long long*>(column_data(output_columns, 0))[output_row_idx] =
-    orderpriority;
-  static_cast<long long*>(column_data(output_columns, 1))[output_row_idx] =
-    *static_cast<long long const*>(state);)")
+  FragmentBuilder builder{FragmentKind::groupby_aggregate_extract};
+  builder.set_columns(FragmentSide::primary, groupby_key_descriptors())
+    .set_output_columns(partial_descriptors())
+    .bind("orderpriority", 0);
+  return builder
+    .set_body(std::format(
+      R"(  {0} = orderpriority;
+  {1} = *static_cast<long long const*>(state);)",
+      builder.output_expression(0),
+      builder.output_expression(1)))
     .render("aggregate_extract.cu");
 }
 
@@ -225,14 +226,17 @@ dbcompiler::NvrtcSource make_local_extract_source()
 // against the stored partial chunks by the operator's varlen gather), and copy the merged count.
 dbcompiler::NvrtcSource make_global_extract_source()
 {
-  return FragmentBuilder{FragmentKind::groupby_aggregate_extract}
-    .set_columns(FragmentSide::primary, partial_descriptors())
-    .set_body(
-      R"(  static_cast<unsigned long long*>(column_data(output_columns, 0))[output_row_idx] =
+  FragmentBuilder builder{FragmentKind::groupby_aggregate_extract};
+  builder.set_columns(FragmentSide::primary, partial_descriptors())
+    .set_output_columns(partial_descriptors());
+  return builder
+    .set_body(std::format(
+      R"(  {0} =
     static_cast<unsigned long long>(chunk_idx) |
     (static_cast<unsigned long long>(input_global_idx) << 16);
-  static_cast<long long*>(column_data(output_columns, 1))[output_row_idx] =
-    *static_cast<long long const*>(state);)")
+  {1} = *static_cast<long long const*>(state);)",
+      builder.output_expression(0),
+      builder.output_expression(1)))
     .render("aggregate_extract.cu");
 }
 

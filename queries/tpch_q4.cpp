@@ -110,6 +110,24 @@ std::vector<ColumnDescriptor> orders_descriptors()
           ColumnDescriptor{.type = DataType{DataType::STRING}}};
 }
 
+/// The build side of the semi join: filtered orders with the join key materialized dense. The other
+/// two columns still indirect through the filter's position list, which is part of the shape
+/// because it decides where every later column's slots land.
+std::vector<ColumnDescriptor> orders_build_descriptors()
+{
+  return {ColumnDescriptor{.type = DataType{DataType::INT64}},
+          ColumnDescriptor{.type = DataType{DataType::DATE}, .has_pos_list = true},
+          ColumnDescriptor{.type = DataType{DataType::STRING}, .has_pos_list = true}};
+}
+
+/// The probe side of the semi join: the dense lineitem scan projection.
+std::vector<ColumnDescriptor> lineitem_descriptors()
+{
+  return {ColumnDescriptor{.type = DataType{DataType::INT64}},
+          ColumnDescriptor{.type = DataType{DataType::DATE}},
+          ColumnDescriptor{.type = DataType{DataType::DATE}}};
+}
+
 /// The single o_orderpriority column the local groupby stage reads. The emit's position list is
 /// resolved by the materialize ahead of it, so the column is dense.
 std::vector<ColumnDescriptor> groupby_key_descriptors()
@@ -135,54 +153,30 @@ dbcompiler::NvrtcSource make_orders_filter_source()
 }
 
 // Build-side hasher on o_orderkey (col 0, int64). The filtered orders key is materialized before
-// build, so row_idx directly addresses the key buffer.
-std::string const orderkey_build_hasher_src = R"(
-#include <dbcompiler/nvrtc/row_hasher.cuh>
-#include <dbcompiler/nvrtc/table.cuh>
-
-using namespace dbcompiler;
-
-extern "C" __device__ unsigned int row_hash_left(void const* const* columns, unsigned int row_idx) {
-  auto const* keys = static_cast<unsigned long long const*>(column_data(columns, 0));
-  return xxhash32(keys[row_idx], 0u);
-}
-)";
+// build, so the row index addresses the key buffer directly.
+std::string const orderkey_build_hasher_src =
+  dbcompiler::queries::make_int64_join_hasher_src("row_hash_left", orders_build_descriptors(), 0u);
 
 // Probe-side hasher on l_orderkey (col 0, int64). Must agree with the build hasher on equal keys.
-std::string const orderkey_probe_hasher_src = R"(
-#include <dbcompiler/nvrtc/row_hasher.cuh>
-#include <dbcompiler/nvrtc/table.cuh>
-
-using namespace dbcompiler;
-
-extern "C" __device__ unsigned int row_hash_right(void const* const* columns,
-                                                 unsigned int row_idx) {
-  auto const* keys = static_cast<unsigned long long const*>(column_data(columns, 0));
-  return xxhash32(keys[row_idx], 0u);
-}
-)";
+std::string const orderkey_probe_hasher_src =
+  dbcompiler::queries::make_int64_join_hasher_src("row_hash_right", lineitem_descriptors(), 0u);
 
 // Match predicate in logical (left = orders, right = lineitem) order: o_orderkey == l_orderkey with
 // the EXISTS subquery's lineitem condition l_commitdate < l_receiptdate fused in, so the 600M-row
 // probe is a single pass with no separate lineitem filter or materialization.
-std::string const orderkey_predicate_src = R"(
-#include <dbcompiler/nvrtc/table.cuh>
-
-using namespace dbcompiler;
-
-extern "C" __device__ bool row_predicate(void const* const* left_columns,
-                                         unsigned int left_row_idx,
-                                         void const* const* right_columns,
-                                         unsigned int right_row_idx) {
-  auto const* left_keys  = static_cast<long long const*>(column_data(left_columns, 0));
-  auto const* right_keys = static_cast<long long const*>(column_data(right_columns, 0));
-  if (left_keys[left_row_idx] != right_keys[right_row_idx]) { return false; }
-
-  auto const* commitdates  = static_cast<int const*>(column_data(right_columns, 1));
-  auto const* receiptdates = static_cast<int const*>(column_data(right_columns, 2));
-  return commitdates[right_row_idx] < receiptdates[right_row_idx];
+dbcompiler::NvrtcSource make_orderkey_predicate_source()
+{
+  return FragmentBuilder{FragmentKind::join_row_predicate}
+    .set_columns(FragmentSide::primary, orders_build_descriptors())
+    .set_columns(FragmentSide::secondary, lineitem_descriptors())
+    .bind("o_orderkey", 0, FragmentSide::primary)
+    .bind("l_orderkey", 0, FragmentSide::secondary)
+    .bind("commitdate", 1, FragmentSide::secondary)
+    .bind("receiptdate", 2, FragmentSide::secondary)
+    .set_body(R"(  if (o_orderkey != l_orderkey) { return false; }
+  return commitdate < receiptdate;)")
+    .render("row_predicate.cu");
 }
-)";
 
 // --- Groupby fragments: group by o_orderpriority (STRING), aggregate count(*). ---
 // The local groupby consumes materialized o_orderpriority, so the local fragments read it directly.
@@ -247,14 +241,16 @@ dbcompiler::NvrtcSource make_global_update_source()
 // the copied word still references in the source column.
 dbcompiler::NvrtcSource make_local_extract_source()
 {
-  return FragmentBuilder{FragmentKind::groupby_aggregate_extract}
-    .set_columns(FragmentSide::primary, groupby_key_descriptors())
-    .bind("orderpriority", 0)
-    .set_body(
-      R"(  static_cast<unsigned long long*>(column_data(output_columns, 0))[output_row_idx] =
-    orderpriority;
-  static_cast<long long*>(column_data(output_columns, 1))[output_row_idx] =
-    *static_cast<long long const*>(state);)")
+  FragmentBuilder builder{FragmentKind::groupby_aggregate_extract};
+  builder.set_columns(FragmentSide::primary, groupby_key_descriptors())
+    .set_output_columns(partial_descriptors())
+    .bind("orderpriority", 0);
+  return builder
+    .set_body(std::format(
+      R"(  {0} = orderpriority;
+  {1} = *static_cast<long long const*>(state);)",
+      builder.output_expression(0),
+      builder.output_expression(1)))
     .render("aggregate_extract.cu");
 }
 
@@ -262,14 +258,17 @@ dbcompiler::NvrtcSource make_local_extract_source()
 // against the stored partial chunks by the operator's varlen gather), and copy the merged count.
 dbcompiler::NvrtcSource make_global_extract_source()
 {
-  return FragmentBuilder{FragmentKind::groupby_aggregate_extract}
-    .set_columns(FragmentSide::primary, partial_descriptors())
-    .set_body(
-      R"(  static_cast<unsigned long long*>(column_data(output_columns, 0))[output_row_idx] =
+  FragmentBuilder builder{FragmentKind::groupby_aggregate_extract};
+  builder.set_columns(FragmentSide::primary, partial_descriptors())
+    .set_output_columns(partial_descriptors());
+  return builder
+    .set_body(std::format(
+      R"(  {0} =
     static_cast<unsigned long long>(chunk_idx) |
     (static_cast<unsigned long long>(input_global_idx) << 16);
-  static_cast<long long*>(column_data(output_columns, 1))[output_row_idx] =
-    *static_cast<long long const*>(state);)")
+  {1} = *static_cast<long long const*>(state);)",
+      builder.output_expression(0),
+      builder.output_expression(1)))
     .render("aggregate_extract.cu");
 }
 
@@ -335,7 +334,7 @@ int main(int argc, char** argv)
     dbcompiler::JoinBuildSide::left);
   dbcompiler::SemiJoinBuildLeftProbeCodeContainer semi_join_code(
     dbcompiler::NvrtcSource{orderkey_probe_hasher_src, "row_hash_right.cu"},
-    dbcompiler::NvrtcSource{orderkey_predicate_src, "row_predicate.cu"});
+    make_orderkey_predicate_source());
   dbcompiler::LocalGroupbyCodeContainer local_code(
     make_hasher_source(groupby_key_descriptors()),
     make_comparator_source(groupby_key_descriptors()),

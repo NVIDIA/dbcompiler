@@ -49,10 +49,12 @@ constexpr char build_hasher_source[] = R"(
 
 using namespace dbcompiler;
 
-extern "C" __device__ unsigned int row_hash_left(void const* const* columns,
-                                                  unsigned int row_idx) {
-  auto const* keys = static_cast<unsigned long long const*>(column_data(columns, 0u));
-  return xxhash32(keys[row_idx], 0u);
+extern "C" __device__ unsigned int row_hash_left(ColumnLayout const* cols,
+                                                 void const* shared_base,
+                                                 unsigned int local_idx,
+                                                 unsigned int global_idx) {
+  auto const* keys = static_cast<unsigned long long const*>(slot_ptr(cols, 0u));
+  return xxhash32(keys[global_idx], 0u);
 }
 )";
 

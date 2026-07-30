@@ -186,6 +186,35 @@ class FragmentBuilder {
                                               FragmentSide side = FragmentSide::primary) const;
 
   /**
+   * @brief Sets the columns of the output table the fragment writes.
+   *
+   * Only fragment kinds that write an output table need to call this. Without set_output_columns(),
+   * calling output_expression(column_idx) throws LogicError.
+   *
+   * @throw LogicError if this fragment kind writes no output table.
+   *
+   * @param[in] descriptors One descriptor per output column, in output column order.
+   */
+  FragmentBuilder& set_output_columns(std::vector<ColumnDescriptor> descriptors);
+
+  /**
+   * @brief Returns the assignable CUDA expression for output column `column_idx` at the fragment's
+   * current output row.
+   *
+   * The write-side counterpart of `value_expression`: it resolves the output slot so a body never
+   * writes slot arithmetic of its own, which is what keeps a hand-written extract from drifting out
+   * of agreement with the slot map when the output's shape changes. The result is an lvalue, so it
+   * is used as the left side of an assignment.
+   *
+   * Requires `set_output_columns` to have been called already.
+   *
+   * @throw LogicError if this kind writes no output table, or `column_idx` has no descriptor.
+   *
+   * @param[in] column_idx Index of the column within the output table.
+   */
+  [[nodiscard]] std::string output_expression(SizeType column_idx) const;
+
+  /**
    * @brief Adds an include emitted above the fragment.
    *
    * The table accessors, and the codec and string helpers implied by the bound columns, are
@@ -234,6 +263,14 @@ class FragmentBuilder {
     SlotMap slots;
   };
 
+  /// The output table's columns and their layout slots. An output is plain by construction, so
+  /// unlike an input side there is no routing, staging, or codec state to resolve -- only where
+  /// each column's buffer lives.
+  struct OutputColumns {
+    std::vector<ColumnDescriptor> descriptors;
+    SlotMap slots;
+  };
+
   /// A column bound to a body-visible identifier.
   struct Binding {
     std::string name;
@@ -253,6 +290,7 @@ class FragmentBuilder {
   FragmentKind kind_;
   std::string entry_name_;
   std::array<SideColumns, 2> sides_;
+  OutputColumns output_;
   std::vector<Binding> bindings_;
   std::vector<std::string> includes_;
   std::vector<std::string> preamble_;

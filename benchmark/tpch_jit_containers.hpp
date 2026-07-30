@@ -96,39 +96,10 @@ inline dbcompiler::JitTimings accumulate_totals(std::vector<NamedContainer> cons
 }
 
 // ------------------------------------------------------------------------------------------
-// Single-column INT64 join-key hasher source builders, copied from queries/helper.cpp so the
-// benchmark does not link the query_common library. The legacy builder emits the
-// `(void const* const* columns, unsigned int row_idx)` ABI; the other emits the distinct-key
-// probe kernel's dual-index ABI and reads the key from global memory at the absolute row, so the
-// operator must not TMA-preload the column.
+// Single-column INT64 join-key hasher source builder, copied from queries/helper.cpp so the
+// benchmark does not link the query_common library. It emits the dual-index ABI and reads the key
+// from global memory at the absolute row, so the operator must not TMA-preload the column.
 // ------------------------------------------------------------------------------------------
-
-inline std::string make_int64_join_hasher_src_legacy(std::string const& function_name,
-                                                     unsigned int column_idx,
-                                                     bool resolve_pos_list)
-{
-  std::string const column = std::to_string(column_idx);
-  std::string src          = R"(
-#include <dbcompiler/nvrtc/row_hasher.cuh>
-#include <dbcompiler/nvrtc/table.cuh>
-
-using namespace dbcompiler;
-
-extern "C" __device__ unsigned int )" +
-                             function_name + R"((void const* const* columns,
-                                                 unsigned int row_idx) {
-)";
-  if (resolve_pos_list) {
-    src += "  unsigned int const* pos    = column_pos_list(columns, " + column + ");\n";
-    src += "  unsigned int const key_row = pos ? pos[row_idx] : row_idx;\n";
-  }
-  src += "  auto const* keys = static_cast<unsigned long long const*>(column_data(columns, " +
-         column + "));\n";
-  src += "  return xxhash32(keys[";
-  src += resolve_pos_list ? "key_row" : "row_idx";
-  src += "], 0u);\n}\n";
-  return src;
-}
 
 inline std::string make_int64_join_hasher_src(std::string const& function_name,
                                               std::vector<dbcompiler::ColumnDescriptor> descriptors,
@@ -191,6 +162,22 @@ inline std::vector<ColumnDescriptor> partial_descriptors()
           ColumnDescriptor{.type = DataType{DataType::DECIMAL64, /*scale=*/2}},
           ColumnDescriptor{.type = DataType{DataType::DECIMAL64, /*scale=*/4}},
           ColumnDescriptor{.type = DataType{DataType::DECIMAL64, /*scale=*/4}},
+          ColumnDescriptor{.type = DataType{DataType::DECIMAL64, /*scale=*/2}},
+          ColumnDescriptor{.type = DataType{DataType::INT64}}};
+}
+
+/// The global groupby's output: the two string group keys followed by the eight finalized
+/// aggregates.
+inline std::vector<ColumnDescriptor> final_descriptors()
+{
+  return {ColumnDescriptor{.type = DataType{DataType::STRING}},
+          ColumnDescriptor{.type = DataType{DataType::STRING}},
+          ColumnDescriptor{.type = DataType{DataType::DECIMAL64, /*scale=*/2}},
+          ColumnDescriptor{.type = DataType{DataType::DECIMAL64, /*scale=*/2}},
+          ColumnDescriptor{.type = DataType{DataType::DECIMAL64, /*scale=*/4}},
+          ColumnDescriptor{.type = DataType{DataType::DECIMAL64, /*scale=*/4}},
+          ColumnDescriptor{.type = DataType{DataType::DECIMAL64, /*scale=*/2}},
+          ColumnDescriptor{.type = DataType{DataType::DECIMAL64, /*scale=*/2}},
           ColumnDescriptor{.type = DataType{DataType::DECIMAL64, /*scale=*/2}},
           ColumnDescriptor{.type = DataType{DataType::INT64}}};
 }
@@ -328,58 +315,70 @@ inline NvrtcSource make_global_update_source()
 
 inline NvrtcSource make_local_extract_source()
 {
-  return FragmentBuilder{FragmentKind::groupby_aggregate_extract}
-    .set_columns(FragmentSide::primary, lineitem_descriptors())
+  FragmentBuilder builder{FragmentKind::groupby_aggregate_extract};
+  builder.set_columns(FragmentSide::primary, lineitem_descriptors())
+    .set_output_columns(partial_descriptors())
     .add_preamble(agg_state_decl)
     .bind("returnflag", 0)
-    .bind("linestatus", 1)
-    .set_body(
-      R"(  static_cast<unsigned long long*>(column_data(output_columns, 0))[output_row_idx] =
-    returnflag;
-  static_cast<unsigned long long*>(column_data(output_columns, 1))[output_row_idx] =
-    linestatus;
+    .bind("linestatus", 1);
+  return builder
+    .set_body(std::format(
+      R"(  {0} = returnflag;
+  {1} = linestatus;
 
   auto const* aggregate = static_cast<AggState const*>(state);
-  static_cast<long long*>(column_data(output_columns, 2))[output_row_idx] = aggregate->sum_qty;
-  static_cast<long long*>(column_data(output_columns, 3))[output_row_idx] =
-    aggregate->sum_base_price;
-  static_cast<long long*>(column_data(output_columns, 4))[output_row_idx] =
-    aggregate->sum_disc_price;
-  static_cast<long long*>(column_data(output_columns, 5))[output_row_idx] = aggregate->sum_charge;
-  static_cast<long long*>(column_data(output_columns, 6))[output_row_idx] = aggregate->sum_discount;
-  static_cast<long long*>(column_data(output_columns, 7))[output_row_idx] =
-    aggregate->count_order;)")
+  {2} = aggregate->sum_qty;
+  {3} = aggregate->sum_base_price;
+  {4} = aggregate->sum_disc_price;
+  {5} = aggregate->sum_charge;
+  {6} = aggregate->sum_discount;
+  {7} = aggregate->count_order;)",
+      builder.output_expression(0),
+      builder.output_expression(1),
+      builder.output_expression(2),
+      builder.output_expression(3),
+      builder.output_expression(4),
+      builder.output_expression(5),
+      builder.output_expression(6),
+      builder.output_expression(7)))
     .render("aggregate_extract.cu");
 }
 
 inline NvrtcSource make_global_extract_source()
 {
-  return FragmentBuilder{FragmentKind::groupby_aggregate_extract}
-    .set_columns(FragmentSide::primary, partial_descriptors())
-    .add_preamble(agg_state_decl)
-    .set_body(
-      R"(  static_cast<unsigned long long*>(column_data(output_columns, 0))[output_row_idx] =
+  FragmentBuilder builder{FragmentKind::groupby_aggregate_extract};
+  builder.set_columns(FragmentSide::primary, partial_descriptors())
+    .set_output_columns(final_descriptors())
+    .add_preamble(agg_state_decl);
+  return builder
+    .set_body(std::format(
+      R"(  {0} =
     static_cast<unsigned long long>(chunk_idx) |
     (static_cast<unsigned long long>(input_global_idx) << 16);
-  static_cast<unsigned long long*>(column_data(output_columns, 1))[output_row_idx] =
+  {1} =
     static_cast<unsigned long long>(chunk_idx) |
     (static_cast<unsigned long long>(input_global_idx) << 16);
 
   auto const* aggregate = static_cast<AggState const*>(state);
   long long const count_order = aggregate->count_order;
-  static_cast<long long*>(column_data(output_columns, 2))[output_row_idx] = aggregate->sum_qty;
-  static_cast<long long*>(column_data(output_columns, 3))[output_row_idx] =
-    aggregate->sum_base_price;
-  static_cast<long long*>(column_data(output_columns, 4))[output_row_idx] =
-    aggregate->sum_disc_price;
-  static_cast<long long*>(column_data(output_columns, 5))[output_row_idx] = aggregate->sum_charge;
-  static_cast<long long*>(column_data(output_columns, 6))[output_row_idx] =
-    aggregate->sum_qty / count_order;
-  static_cast<long long*>(column_data(output_columns, 7))[output_row_idx] =
-    aggregate->sum_base_price / count_order;
-  static_cast<long long*>(column_data(output_columns, 8))[output_row_idx] =
-    aggregate->sum_discount / count_order;
-  static_cast<long long*>(column_data(output_columns, 9))[output_row_idx] = count_order;)")
+  {2} = aggregate->sum_qty;
+  {3} = aggregate->sum_base_price;
+  {4} = aggregate->sum_disc_price;
+  {5} = aggregate->sum_charge;
+  {6} = aggregate->sum_qty / count_order;
+  {7} = aggregate->sum_base_price / count_order;
+  {8} = aggregate->sum_discount / count_order;
+  {9} = count_order;)",
+      builder.output_expression(0),
+      builder.output_expression(1),
+      builder.output_expression(2),
+      builder.output_expression(3),
+      builder.output_expression(4),
+      builder.output_expression(5),
+      builder.output_expression(6),
+      builder.output_expression(7),
+      builder.output_expression(8),
+      builder.output_expression(9)))
     .render("aggregate_extract.cu");
 }
 
@@ -466,10 +465,10 @@ inline NvrtcSource make_orders_filter_source()
     .render("orders_filter.cu");
 }
 
-// Build-side hasher on o_orderkey: the legacy interleaved `void**` ABI, which is not the builder's.
-inline std::string const orderkey_build_hasher_src =
-  make_int64_join_hasher_src_legacy(
-    "row_hash_left", /*column_idx=*/0u, /*resolve_pos_list=*/false);
+// Build-side hasher on o_orderkey. The materialize ahead of the build resolves it to a dense,
+// decoded column, so it is described here as plain and lands in slot 0.
+inline std::string const orderkey_build_hasher_src = make_int64_join_hasher_src(
+  "row_hash_left", {ColumnDescriptor{.type = DataType{DataType::INT64}}}, 0u);
 
 // Probe-side run hasher: reads no column, so it stays plain source.
 inline std::string const rle_probe_hash_src = R"(
@@ -542,27 +541,32 @@ inline NvrtcSource make_global_update_source()
 
 inline NvrtcSource make_local_extract_source()
 {
-  return FragmentBuilder{FragmentKind::groupby_aggregate_extract}
-    .set_columns(FragmentSide::primary, groupby_key_descriptors())
-    .bind("orderpriority", 0)
-    .set_body(
-      R"(  static_cast<unsigned long long*>(column_data(output_columns, 0))[output_row_idx] =
-    orderpriority;
-  static_cast<long long*>(column_data(output_columns, 1))[output_row_idx] =
-    *static_cast<long long const*>(state);)")
+  FragmentBuilder builder{FragmentKind::groupby_aggregate_extract};
+  builder.set_columns(FragmentSide::primary, groupby_key_descriptors())
+    .set_output_columns(partial_descriptors())
+    .bind("orderpriority", 0);
+  return builder
+    .set_body(std::format(
+      R"(  {0} = orderpriority;
+  {1} = *static_cast<long long const*>(state);)",
+      builder.output_expression(0),
+      builder.output_expression(1)))
     .render("aggregate_extract.cu");
 }
 
 inline NvrtcSource make_global_extract_source()
 {
-  return FragmentBuilder{FragmentKind::groupby_aggregate_extract}
-    .set_columns(FragmentSide::primary, partial_descriptors())
-    .set_body(
-      R"(  static_cast<unsigned long long*>(column_data(output_columns, 0))[output_row_idx] =
+  FragmentBuilder builder{FragmentKind::groupby_aggregate_extract};
+  builder.set_columns(FragmentSide::primary, partial_descriptors())
+    .set_output_columns(partial_descriptors());
+  return builder
+    .set_body(std::format(
+      R"(  {0} =
     static_cast<unsigned long long>(chunk_idx) |
     (static_cast<unsigned long long>(input_global_idx) << 16);
-  static_cast<long long*>(column_data(output_columns, 1))[output_row_idx] =
-    *static_cast<long long const*>(state);)")
+  {1} = *static_cast<long long const*>(state);)",
+      builder.output_expression(0),
+      builder.output_expression(1)))
     .render("aggregate_extract.cu");
 }
 
@@ -679,8 +683,8 @@ inline std::string const extract_src = R"(
 
 using namespace dbcompiler;
 
-extern "C" __device__ void aggregate_extract(void const* state, void** output_columns) {
-  static_cast<long long*>(column_data(output_columns, 0))[0] =
+extern "C" __device__ void aggregate_extract(void const* state, void* const* output_cols) {
+  static_cast<long long*>(output_cols[0u])[0] =
       *static_cast<long long const*>(state);
 }
 )";
@@ -814,37 +818,6 @@ inline std::vector<ColumnDescriptor> partial_descriptors()
           ColumnDescriptor{.type = DataType{DataType::DECIMAL64, /*scale=*/4}}};
 }
 
-// Compound (two-column) INT64 hasher: hash column_a with seed 0, then chain column_b.
-inline std::string make_int64_compound_hasher_src_legacy(std::string const& function_name,
-                                                         unsigned int column_a,
-                                                         unsigned int column_b)
-{
-  std::string const a = std::to_string(column_a);
-  std::string const b = std::to_string(column_b);
-  std::string src     = R"(
-#include <dbcompiler/nvrtc/row_hasher.cuh>
-#include <dbcompiler/nvrtc/table.cuh>
-
-using namespace dbcompiler;
-
-extern "C" __device__ unsigned int )" +
-                        function_name + R"((void const* const* columns,
-                                                 unsigned int row_idx) {
-)";
-  src += "  unsigned int const* pos_a = column_pos_list(columns, " + a + ");\n";
-  src += "  unsigned int const row_a  = pos_a ? pos_a[row_idx] : row_idx;\n";
-  src += "  unsigned int const* pos_b = column_pos_list(columns, " + b + ");\n";
-  src += "  unsigned int const row_b  = pos_b ? pos_b[row_idx] : row_idx;\n";
-  src += "  auto const* keys_a = static_cast<unsigned long long const*>(column_data(columns, " + a +
-         "));\n";
-  src += "  auto const* keys_b = static_cast<unsigned long long const*>(column_data(columns, " + b +
-         "));\n";
-  src += "  unsigned int hash = xxhash32(keys_a[row_a], 0u);\n";
-  src += "  hash = xxhash32(keys_b[row_b], hash);\n";
-  src += "  return hash;\n}\n";
-  return src;
-}
-
 inline NvrtcSource make_int64_compound_hasher_source(std::string const& function_name,
                                                      std::vector<ColumnDescriptor> descriptors,
                                                      std::vector<SizeType> preload_columns,
@@ -861,35 +834,6 @@ inline NvrtcSource make_int64_compound_hasher_source(std::string const& function
       "  unsigned int const hash = xxhash32(static_cast<unsigned long long>(key_a), 0u);\n"
       "  return xxhash32(static_cast<unsigned long long>(key_b), hash);")
     .render("row_hash_left.cu");
-}
-
-// Single-column INT64 equality predicate in logical (left, right) order, resolving each side's
-// position list when present.
-inline std::string make_eq_predicate_src_legacy(unsigned int left_col, unsigned int right_col)
-{
-  std::string const lc = std::to_string(left_col);
-  std::string const rc = std::to_string(right_col);
-  std::string src      = R"(
-#include <dbcompiler/nvrtc/table.cuh>
-
-using namespace dbcompiler;
-
-extern "C" __device__ bool row_predicate(void const* const* left_columns,
-                                         unsigned int left_row_idx,
-                                         void const* const* right_columns,
-                                         unsigned int right_row_idx) {
-)";
-  src += "  unsigned int const* left_pos  = column_pos_list(left_columns, " + lc + ");\n";
-  src += "  unsigned int const left_row   = left_pos ? left_pos[left_row_idx] : left_row_idx;\n";
-  src += "  unsigned int const* right_pos = column_pos_list(right_columns, " + rc + ");\n";
-  src +=
-    "  unsigned int const right_row  = right_pos ? right_pos[right_row_idx] : right_row_idx;\n";
-  src += "  auto const* left_keys  = static_cast<long long const*>(column_data(left_columns, " +
-         lc + "));\n";
-  src += "  auto const* right_keys = static_cast<long long const*>(column_data(right_columns, " +
-         rc + "));\n";
-  src += "  return left_keys[left_row] == right_keys[right_row];\n}\n";
-  return src;
 }
 
 // Single-column INT64 equality predicate on the distinct-key probe kernel's dual-index ABI. The
@@ -1035,17 +979,19 @@ inline NvrtcSource make_local_update_source()
 // varlen fixup compacts the long-string bytes the copied word still references.
 inline NvrtcSource make_local_extract_source()
 {
-  return FragmentBuilder{FragmentKind::groupby_aggregate_extract}
-    .set_columns(FragmentSide::primary, local_groupby_descriptors())
+  FragmentBuilder builder{FragmentKind::groupby_aggregate_extract};
+  builder.set_columns(FragmentSide::primary, local_groupby_descriptors())
+    .set_output_columns(partial_descriptors())
     .add_include("<dbcompiler/nvrtc/datetime.cuh>")
     .bind("name", 6)
-    .bind("order_date", 1)
-    .set_body(
-      R"(  static_cast<unsigned long long*>(column_data(output_columns, 0))[output_row_idx] = name;
-  static_cast<long long*>(column_data(output_columns, 1))[output_row_idx] =
-    static_cast<long long>(year_from_epoch_days(order_date));
-  static_cast<long long*>(column_data(output_columns, 2))[output_row_idx] =
-    *static_cast<long long const*>(state);)")
+    .bind("order_date", 1);
+  return builder
+    .set_body(std::format(R"(  {0} = name;
+  {1} = static_cast<long long>(year_from_epoch_days(order_date));
+  {2} = *static_cast<long long const*>(state);)",
+                          builder.output_expression(0),
+                          builder.output_expression(1),
+                          builder.output_expression(2)))
     .render("aggregate_extract.cu");
 }
 
@@ -1098,16 +1044,19 @@ inline NvrtcSource make_global_update_source()
 // sum.
 inline NvrtcSource make_global_extract_source()
 {
-  return FragmentBuilder{FragmentKind::groupby_aggregate_extract}
-    .set_columns(FragmentSide::primary, partial_descriptors())
-    .bind("order_year", 1)
-    .set_body(
-      R"(  static_cast<unsigned long long*>(column_data(output_columns, 0))[output_row_idx] =
+  FragmentBuilder builder{FragmentKind::groupby_aggregate_extract};
+  builder.set_columns(FragmentSide::primary, partial_descriptors())
+    .set_output_columns(partial_descriptors())
+    .bind("order_year", 1);
+  return builder
+    .set_body(std::format(R"(  {0} =
     static_cast<unsigned long long>(chunk_idx) |
     (static_cast<unsigned long long>(input_global_idx) << 16);
-  static_cast<long long*>(column_data(output_columns, 1))[output_row_idx] = order_year;
-  static_cast<long long*>(column_data(output_columns, 2))[output_row_idx] =
-    *static_cast<long long const*>(state);)")
+  {1} = order_year;
+  {2} = *static_cast<long long const*>(state);)",
+                          builder.output_expression(0),
+                          builder.output_expression(1),
+                          builder.output_expression(2)))
     .render("aggregate_extract.cu");
 }
 
@@ -1122,17 +1071,27 @@ inline std::vector<NamedContainer> make_q9_compressed_containers()
   std::vector<NamedContainer> containers;
   // One build-right hasher on column 0, shared in the query by the three dimension builds (part,
   // supplier, nation) and the fan-out build_join3, so it is compiled once here as well.
-  containers.push_back({"q9c/right_build",
-                        std::make_unique<dbcompiler::JoinBuildCodeContainer>(
-                          NvrtcSource{make_int64_join_hasher_src_legacy("row_hash_right", 0u, true),
-                                      "row_hash_right.cu"},
-                          dbcompiler::JoinBuildSide::right)});
+  containers.push_back(
+    {"q9c/right_build",
+     std::make_unique<dbcompiler::JoinBuildCodeContainer>(
+       NvrtcSource{
+         make_int64_join_hasher_src("row_hash_right",
+                                    {dbcompiler::ColumnDescriptor{
+                                      .type = dbcompiler::DataType{dbcompiler::DataType::INT64}}},
+                                    0u),
+         "row_hash_right.cu"},
+       dbcompiler::JoinBuildSide::right)});
   // Compound build-right hasher on (ps_suppkey, ps_partkey) for build_join2.
   containers.push_back(
     {"q9c/join2_build",
      std::make_unique<dbcompiler::JoinBuildCodeContainer>(
-       NvrtcSource{q9c::make_int64_compound_hasher_src_legacy("row_hash_right", 0u, 1u),
-                   "row_hash_right.cu"},
+       q9c::make_int64_compound_hasher_source(
+         "row_hash_right",
+         {dbcompiler::ColumnDescriptor{.type = dbcompiler::DataType{dbcompiler::DataType::INT64}},
+          dbcompiler::ColumnDescriptor{.type = dbcompiler::DataType{dbcompiler::DataType::INT64}}},
+         {},
+         0u,
+         1u),
        dbcompiler::JoinBuildSide::right)});
   containers.push_back(
     {"q9c/part_filter",
@@ -1175,10 +1134,17 @@ inline std::vector<NamedContainer> make_q9_compressed_containers()
   containers.push_back(
     {"q9c/join4_probe",
      std::make_unique<dbcompiler::GenericInnerJoinProbeCodeContainer>(
-       NvrtcSource{make_int64_join_hasher_src_legacy("row_hash_left", 0u, true),
-                   "row_hash_left.cu"},
-       NvrtcSource{q9c::make_eq_predicate_src_legacy(/*o_orderkey=*/0u, /*l_orderkey=*/0u),
-                   "row_predicate.cu"})});
+       NvrtcSource{
+         make_int64_join_hasher_src("row_hash_left",
+                                    {dbcompiler::ColumnDescriptor{
+                                      .type = dbcompiler::DataType{dbcompiler::DataType::INT64}}},
+                                    0u),
+         "row_hash_left.cu"},
+       q9c::make_eq_predicate_source(
+         {dbcompiler::ColumnDescriptor{.type = dbcompiler::DataType{dbcompiler::DataType::INT64}}},
+         {dbcompiler::ColumnDescriptor{.type = dbcompiler::DataType{dbcompiler::DataType::INT64}}},
+         /*o_orderkey=*/0u,
+         /*l_orderkey=*/0u))});
   containers.push_back(
     {"q9c/join5_probe",
      std::make_unique<dbcompiler::DistinctKeyInnerJoinProbeCodeContainer>(
@@ -1269,10 +1235,10 @@ inline std::vector<ColumnDescriptor> partial_descriptors()
 
 inline std::vector<dbcompiler::SizeType> const lineitem_supplier_preload_columns = {1u, 2u, 3u};
 
-inline std::string const hash_right_col0_src =
-  make_int64_join_hasher_src_legacy("row_hash_right", 0u, /*resolve_pos_list=*/false);
-inline std::string const hash_left_col0_src =
-  make_int64_join_hasher_src_legacy("row_hash_left", 0u, /*resolve_pos_list=*/true);
+inline std::string const hash_right_col0_src = make_int64_join_hasher_src(
+  "row_hash_right", {ColumnDescriptor{.type = DataType{DataType::INT64}}}, 0u);
+inline std::string const hash_left_col0_src = make_int64_join_hasher_src(
+  "row_hash_left", {ColumnDescriptor{.type = DataType{DataType::INT64}}}, 0u);
 
 inline NvrtcSource make_lineitem_suppkey_hasher_source()
 {
@@ -1342,17 +1308,17 @@ inline std::string const orders_f_equal_predicate_src = R"(
 
 using namespace dbcompiler;
 
-extern "C" __device__ bool row_predicate(void const* const* left_columns,
-                                         unsigned int left_row_idx,
-                                         void const* const* right_columns,
+extern "C" __device__ bool row_predicate(ColumnLayout const* left_cols, void const* left_shared,
+                                         unsigned int left_local_idx, unsigned int left_global_idx,
+                                         ColumnLayout const* right_cols,
                                          unsigned int right_row_idx) {
-  auto const* l_orderkey = static_cast<long long const*>(column_data(left_columns, 0));
-  auto const* o_orderkey = static_cast<long long const*>(column_data(right_columns, 0));
-  if (l_orderkey[left_row_idx] != o_orderkey[right_row_idx]) { return false; }
+  auto const* l_orderkey = static_cast<long long const*>(slot_ptr(left_cols, 0u));
+  auto const* o_orderkey = static_cast<long long const*>(slot_ptr(right_cols, 0u));
+  if (l_orderkey[left_global_idx] != o_orderkey[right_row_idx]) { return false; }
   unsigned long long const status =
-    static_cast<unsigned long long const*>(column_data(right_columns, 1))[right_row_idx];
+    static_cast<unsigned long long const*>(slot_ptr(right_cols, 1u))[right_row_idx];
   if (string_length(status) != 1) { return false; }
-  return string_chars(status, column_varlen(right_columns, 1))[0] == 'F';
+  return string_chars(status, static_cast<char const*>(slot_ptr(right_cols, 2u)))[0] == 'F';
 }
 )";
 
@@ -1445,27 +1411,32 @@ inline NvrtcSource make_count_global_update_source()
 
 inline NvrtcSource make_local_groupby_extract_source()
 {
-  return FragmentBuilder{FragmentKind::groupby_aggregate_extract}
-    .set_columns(FragmentSide::primary, s_name_descriptors())
-    .bind("s_name", 0)
-    .set_body(
-      R"(  static_cast<unsigned long long*>(column_data(output_columns, 0))[output_row_idx] =
-    s_name;
-  static_cast<long long*>(column_data(output_columns, 1))[output_row_idx] =
-    *static_cast<long long const*>(state);)")
+  FragmentBuilder builder{FragmentKind::groupby_aggregate_extract};
+  builder.set_columns(FragmentSide::primary, s_name_descriptors())
+    .set_output_columns(partial_descriptors())
+    .bind("s_name", 0);
+  return builder
+    .set_body(std::format(
+      R"(  {0} = s_name;
+  {1} = *static_cast<long long const*>(state);)",
+      builder.output_expression(0),
+      builder.output_expression(1)))
     .render("aggregate_extract.cu");
 }
 
 inline NvrtcSource make_global_groupby_extract_source()
 {
-  return FragmentBuilder{FragmentKind::groupby_aggregate_extract}
-    .set_columns(FragmentSide::primary, partial_descriptors())
-    .set_body(
-      R"(  static_cast<unsigned long long*>(column_data(output_columns, 0))[output_row_idx] =
+  FragmentBuilder builder{FragmentKind::groupby_aggregate_extract};
+  builder.set_columns(FragmentSide::primary, partial_descriptors())
+    .set_output_columns(partial_descriptors());
+  return builder
+    .set_body(std::format(
+      R"(  {0} =
     static_cast<unsigned long long>(chunk_idx) |
     (static_cast<unsigned long long>(input_global_idx) << 16);
-  static_cast<long long*>(column_data(output_columns, 1))[output_row_idx] =
-    *static_cast<long long const*>(state);)")
+  {1} = *static_cast<long long const*>(state);)",
+      builder.output_expression(0),
+      builder.output_expression(1)))
     .render("aggregate_extract.cu");
 }
 

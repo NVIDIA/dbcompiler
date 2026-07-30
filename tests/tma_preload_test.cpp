@@ -53,8 +53,9 @@ extern "C" __device__ void aggregate_merge(void* dst, void const* src) {
 )";
 
 constexpr char sum_extract_source[] = R"(
-extern "C" __device__ void aggregate_extract(void const* state, void** output_columns) {
-  static_cast<long long*>(output_columns[0])[0] = *static_cast<long long const*>(state);
+extern "C" __device__ void aggregate_extract(void const* state,
+                                             void* const* output_cols) {
+  static_cast<long long*>(output_cols[0u])[0] = *static_cast<long long const*>(state);
 }
 )";
 

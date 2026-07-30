@@ -39,8 +39,9 @@ namespace {
 dbcompiler::NvrtcSource make_comparator(std::string const& body)
 {
   std::string source =
+    "using namespace dbcompiler;\n"
     "extern \"C\" __device__ bool sort_less(\n"
-    "    void const* const* columns, unsigned int lhs_row_idx, unsigned int rhs_row_idx) {\n"
+    "    ColumnLayout const* cols, unsigned int lhs_row_idx, unsigned int rhs_row_idx) {\n"
     "  " +
     body + "\n}\n";
   return dbcompiler::NvrtcSource{std::move(source), "comparator.cu"};
@@ -83,7 +84,7 @@ TEST_F(SortTest, AscendingInt32ViaNvrtc)
   constexpr dbcompiler::SizeType num_rows = 10;
 
   dbcompiler::SortCodeContainer code(
-    make_comparator("auto const* col0 = static_cast<int const*>(columns[0]);\n"
+    make_comparator("auto const* col0 = static_cast<int const*>(slot_ptr(cols, 0u));\n"
                     "  return col0[lhs_row_idx] < col0[rhs_row_idx];"));
   code.compile();
   dbcompiler::SortOperator sort(&code);

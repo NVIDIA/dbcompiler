@@ -97,11 +97,12 @@ __global__ void build_dict_kernel(build_dict_args_t args)
       // Need a general comparison here.
       bool matched;
       if (is_string) {
-        // build the form nvrtc row comparator expects.
-        // ok for now, but repeatedly reads our item to insert.
-        void const* lhs_args[] = {dict_data, args.dict_varlen_data};
-        void const* rhs_args[] = {data, args.varlen_data};
-        matched = string_column_equal(&lhs_args[0], 0, cand_idx, &rhs_args[0], 0, lin_tidx);
+        // Both sides are already resolved pointers here, so compare the StringView words directly
+        // rather than routing through a column-indexed wrapper.
+        matched = string_view_equal(static_cast<unsigned long long>(dict_data[cand_idx]),
+                                    args.dict_varlen_data,
+                                    static_cast<unsigned long long>(read_val),
+                                    args.varlen_data);
       } else {
         matched = dict_data[cand_idx] == read_val;
       }

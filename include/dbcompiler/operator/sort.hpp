@@ -44,7 +44,7 @@ class SortCodeContainer : public CodeContainer {
    * @param[in] source CUDA source wrapped as an NvrtcSource. The source must define
    * @code
    * extern "C" __device__ bool sort_less(
-   *     void const* const* columns, unsigned int lhs_row_idx, unsigned int rhs_row_idx);
+   *     ColumnLayout const* cols, unsigned int lhs_row_idx, unsigned int rhs_row_idx);
    * @endcode
    * Returning `true` orders `lhs_row_idx` before `rhs_row_idx`.
    */

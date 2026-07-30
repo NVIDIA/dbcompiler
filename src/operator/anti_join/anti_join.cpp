@@ -43,7 +43,7 @@ std::vector<NvrtcSource> build_right_probe_sources(NvrtcSource left_hasher, Nvrt
   sources.reserve(3);
   sources.push_back(std::move(left_hasher));
   sources.push_back(std::move(predicate));
-  sources.push_back(join_common::make_hash_routing_shim_legacy("row_hash_probe", "row_hash_left"));
+  sources.push_back(join_common::make_hash_routing_shim("row_hash_probe", "row_hash_left"));
   return sources;
 }
 
@@ -81,8 +81,9 @@ OperatorState AntiJoinBuildRightProbeOperator::execute(std::unique_ptr<Table> in
   DBCOMPILER_EXPECTS(input != nullptr,
                      "AntiJoinBuildRightProbeOperator::execute: input must not be null");
 
-  SizeType const num_rows      = input->num_rows();
-  auto const probe_column_ptrs = input->column_device_ptrs(stream, mr);
+  SizeType const num_rows = input->num_rows();
+  ColumnLayout probe_cols =
+    input->column_layout(/*preload_columns=*/{}, /*tile_rows=*/0, stream).cols;
 
   // Worst case every probe row is a non-match and is emitted, so size the output to num_rows.
   rmm::device_uvector<SizeType> output_indices(num_rows, stream, mr);
@@ -92,24 +93,23 @@ OperatorState AntiJoinBuildRightProbeOperator::execute(std::unique_ptr<Table> in
     SizeType const grid_size =
       std::min(divide_round_up(num_rows, join_internal::block_size), join_internal::max_grid_size);
 
-    void const* const* probe_ptr               = probe_column_ptrs->data();
-    SizeType num_rows_arg                      = num_rows;
-    hash_map::Slot const* slots_ptr            = build_->slots();
-    SizeType capacity_arg                      = build_->capacity();
-    void const* const* const* build_chunks_ptr = build_->chunk_columns_array();
-    SizeType* out_indices_ptr                  = output_indices.data();
-    SizeType* out_count_ptr                    = output_count.data();
-    uint32_t const* bloom_ptr                  = build_->bloom_filter();
-    SizeType bloom_num_words_arg               = build_->bloom_num_words();
-    void* args[]                               = {&probe_ptr,
-                                                  &num_rows_arg,
-                                                  &slots_ptr,
-                                                  &capacity_arg,
-                                                  &build_chunks_ptr,
-                                                  &out_indices_ptr,
-                                                  &out_count_ptr,
-                                                  &bloom_ptr,
-                                                  &bloom_num_words_arg};
+    SizeType num_rows_arg                   = num_rows;
+    hash_map::Slot const* slots_ptr         = build_->slots();
+    SizeType capacity_arg                   = build_->capacity();
+    ColumnLayout const* build_chunk_layouts = build_->chunk_column_layouts();
+    SizeType* out_indices_ptr               = output_indices.data();
+    SizeType* out_count_ptr                 = output_count.data();
+    uint32_t const* bloom_ptr               = build_->bloom_filter();
+    SizeType bloom_num_words_arg            = build_->bloom_num_words();
+    void* args[]                            = {&probe_cols,
+                                               &num_rows_arg,
+                                               &slots_ptr,
+                                               &capacity_arg,
+                                               &build_chunk_layouts,
+                                               &out_indices_ptr,
+                                               &out_count_ptr,
+                                               &bloom_ptr,
+                                               &bloom_num_words_arg};
     DBCOMPILER_CU_TRY(cuLaunchKernel(code_->probe_kernel(),
                                      grid_size,
                                      1,

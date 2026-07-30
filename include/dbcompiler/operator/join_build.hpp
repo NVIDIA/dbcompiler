@@ -191,7 +191,7 @@ class JoinBuildOperator : public Operator {
    * filter is enabled, `alloc_bloom_filter` must also run first so this kernel can
    * insert each row's key hash into `bloom_filter_`.
    */
-  void launch_build_kernel(void const* const* columns,
+  void launch_build_kernel(ColumnLayout const& cols,
                            SizeType num_rows,
                            uint16_t chunk_idx,
                            rmm::cuda_stream_view stream);
@@ -256,12 +256,6 @@ class JoinBuildMultiChunkOperator : public JoinBuildOperator {
   [[nodiscard]] Table const* build_chunk(SizeType chunk_idx) const;
 
   /**
-   * @brief Device array of per-chunk interleaved column pointers, indexed by a slot's `chunk_idx`.
-   * Null when there are no build chunks.
-   */
-  [[nodiscard]] void const* const* const* chunk_columns_array() const;
-
-  /**
    * @brief Device array of never-preloaded layouts, indexed by a slot's `chunk_idx`.
    *
    * Each layout preserves the corresponding build chunk's compression metadata. Returns nullptr
@@ -276,8 +270,6 @@ class JoinBuildMultiChunkOperator : public JoinBuildOperator {
 
  private:
   std::vector<std::unique_ptr<Table>> built_chunks_;
-  std::vector<std::unique_ptr<rmm::device_uvector<void const*>>> chunk_column_ptrs_;
-  std::unique_ptr<rmm::device_uvector<void const* const*>> chunk_columns_device_;
   std::unique_ptr<rmm::device_uvector<ColumnLayout>> chunk_column_layouts_device_;
 };
 
@@ -306,11 +298,6 @@ class JoinBuildConcatenateOperator : public JoinBuildOperator {
   [[nodiscard]] Table const* concatenated_build() const;
 
   /**
-   * @brief Device interleaved column pointers for the concatenated build table.
-   */
-  [[nodiscard]] void const* const* build_columns() const;
-
-  /**
    * @brief Never-preloaded ColumnLayout describing the concatenated build table's columns.
    */
   [[nodiscard]] ColumnLayout const& build_column_layout() const;
@@ -322,7 +309,6 @@ class JoinBuildConcatenateOperator : public JoinBuildOperator {
 
  private:
   std::unique_ptr<Table> concatenated_build_;
-  std::unique_ptr<rmm::device_uvector<void const*>> build_columns_device_;
   ColumnLayout build_column_layout_{};
 };
 

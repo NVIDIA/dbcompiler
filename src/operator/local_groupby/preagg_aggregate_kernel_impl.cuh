@@ -40,7 +40,7 @@ extern "C" __device__ void aggregate_update(void* state,
 extern "C" __device__ void aggregate_extract(ColumnLayout const* input_cols,
                                              SizeType input_global_idx,
                                              void const* state,
-                                             void** output_columns,
+                                             void* const* output_cols,
                                              SizeType output_row_idx,
                                              uint16_t chunk_idx);
 
@@ -71,7 +71,8 @@ constexpr uint8_t invalid_mapping_index = 0xFFu;
  *                                     invalid sentinel marks rows that failed the predicate.
  * @param[in]  block_cardinality       Number of local groups found by each non-spilled block.
  * @param[in]  rep_rows_global         Representative input rows for each block-local group.
- * @param[out] output_columns          Output columns that receive keys and partial states.
+ * @param[out] output_cols             Output buffers, indexed by slot, receiving keys and partial
+ * states.
  * @param[out] output_count            Global counter used to reserve output rows.
  * @param[in]  agg_state_size          Size in bytes of one generated aggregate state.
  * @param[in]  cardinality_threshold   Per-block stride used to index into `rep_rows_global`.
@@ -84,7 +85,7 @@ extern "C" __global__ void preagg_aggregate_kernel(__grid_constant__ const Colum
                                                    uint8_t const* mapping_index,
                                                    SizeType const* block_cardinality,
                                                    SizeType const* rep_rows_global,
-                                                   void** output_columns,
+                                                   void* const* output_cols,
                                                    SizeType* output_count,
                                                    SizeType agg_state_size,
                                                    SizeType cardinality_threshold,
@@ -180,7 +181,7 @@ extern "C" __global__ void preagg_aggregate_kernel(__grid_constant__ const Colum
     aggregate_extract(&cols,
                       block_rep_rows[group_idx],
                       agg_states + static_cast<std::size_t>(loc) * agg_state_size,
-                      output_columns,
+                      output_cols,
                       block_offset + loc,
                       0);
   }

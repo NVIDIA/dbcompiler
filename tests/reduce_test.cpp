@@ -121,8 +121,9 @@ extern "C" __device__ void aggregate_merge(void* dst, void const* src) {
 }
 )";
     std::string const extract_src = R"(
-extern "C" __device__ void aggregate_extract(void const* state, void** output_columns) {
-  static_cast<long long*>(output_columns[0])[0] =
+extern "C" __device__ void aggregate_extract(void const* state,
+                                             void* const* output_cols) {
+  static_cast<long long*>(output_cols[0u])[0] =
       *static_cast<long long const*>(state);
 }
 )";
@@ -167,8 +168,9 @@ extern "C" __device__ void aggregate_merge(void* dst, void const* src) {
 }
 )";
     std::string const extract_src = R"(
-extern "C" __device__ void aggregate_extract(void const* state, void** output_columns) {
-  static_cast<long long*>(output_columns[0])[0] =
+extern "C" __device__ void aggregate_extract(void const* state,
+                                             void* const* output_cols) {
+  static_cast<long long*>(output_cols[0u])[0] =
       *static_cast<long long const*>(state);
 }
 )";
@@ -227,11 +229,12 @@ extern "C" __device__ void aggregate_merge(void* dst, void const* src) {
 )";
     std::string const extract_src = R"(
 struct AggState { long long sum; int min; int pad; long long count; };
-extern "C" __device__ void aggregate_extract(void const* state, void** output_columns) {
+extern "C" __device__ void aggregate_extract(void const* state,
+                                             void* const* output_cols) {
   auto const* s = static_cast<AggState const*>(state);
-  static_cast<long long*>(output_columns[0])[0] = s->sum;
-  static_cast<int*>(output_columns[4])[0]       = s->min;
-  static_cast<long long*>(output_columns[8])[0] = s->count;
+  static_cast<long long*>(output_cols[0u])[0] = s->sum;
+  static_cast<int*>(output_cols[1u])[0]       = s->min;
+  static_cast<long long*>(output_cols[2u])[0] = s->count;
 }
 )";
 

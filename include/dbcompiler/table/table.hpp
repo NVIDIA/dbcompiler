@@ -71,33 +71,25 @@ class Table {
   { return columns_[column_idx].get(); }
 
   /**
-   * @brief Copies column data pointers to a device vector.
+   * @brief Copies this output table's slot-indexed buffer pointers to the device.
    *
-   * Returns an interleaved `rmm::device_uvector` with 4N entries for N columns: entry `4 * i` is
-   * the data pointer, entry `4 * i + 1` is the varlen pointer, entry `4 * i + 2` is the position
-   * list pointer (or nullptr), and entry `4 * i + 3` is the validity pointer (or nullptr).
-   * Useful for passing column pointers to CUDA kernels.
+   * Slots are assigned by `slot_map()`, the same assignment reads go through, so a fragment writing
+   * a column and a fragment reading it back derive the same slot index. An output table is plain by
+   * construction, so there is no codec or staging state to carry: the descriptor is exactly this
+   * array, which a fragment indexes at the slot.
    *
-   * @param[in] stream CUDA stream for the async memcpy
-   * @param[in] mr    Device memory resource used to allocate the returned uvector
-   * @return Device vector of column data pointers
-   */
-  [[nodiscard]] std::unique_ptr<rmm::device_uvector<void const*>> column_device_ptrs(
-    rmm::cuda_stream_view stream, rmm::device_async_resource_ref mr) const;
-
-  /**
-   * @brief Copies mutable column pointers to a device vector.
+   * Every column must be writable as it stands: no position list (rows are written densely), and no
+   * compressed buffer (nothing encodes on the way out).
    *
-   * Returns an interleaved `rmm::device_uvector` with 4N entries for N columns:
-   * entry `4 * i` is the mutable data pointer, entry `4 * i + 1` is the mutable varlen pointer,
-   * entry `4 * i + 2` is nullptr (output columns never carry a position list), and entry `4 * i +
-   * 3` is the mutable validity pointer (or nullptr).
+   * @throw LogicError if a column carries a position list.
+   * @throw NotImplementedError if a column's data buffer is compressed.
    *
    * @param[in] stream CUDA stream for the async memcpy
-   * @param[in] mr    Device memory resource used to allocate the returned uvector
-   * @return Device vector of mutable interleaved column pointers
+   * @param[in] mr     Device memory resource used to allocate the returned uvector
+   *
+   * @return Device vector of `slot_map().num_slots` writable buffer pointers, indexed by slot.
    */
-  [[nodiscard]] std::unique_ptr<rmm::device_uvector<void*>> mutable_column_device_ptrs(
+  [[nodiscard]] std::unique_ptr<rmm::device_uvector<void*>> mutable_column_layout(
     rmm::cuda_stream_view stream, rmm::device_async_resource_ref mr);
 
   /**

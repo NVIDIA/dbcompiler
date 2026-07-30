@@ -34,14 +34,4 @@ namespace dbcompiler::join_common {
  */
 NvrtcSource make_hash_routing_shim(char const* physical_name, char const* logical_name);
 
-/**
- * @brief Generates a hasher routing shim on the single-index ABI
- * `(void const* const* columns, unsigned row_idx)`, for join kernels not yet migrated to the
- * dual-index ABI.
- *
- * @param physical_name The symbol the kernel calls (e.g. "row_hash_build").
- * @param logical_name  The caller's hasher symbol to forward to (e.g. "row_hash_right").
- */
-NvrtcSource make_hash_routing_shim_legacy(char const* physical_name, char const* logical_name);
-
 }  // namespace dbcompiler::join_common

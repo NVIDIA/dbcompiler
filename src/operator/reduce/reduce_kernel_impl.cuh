@@ -38,7 +38,7 @@ namespace dbcompiler {
 /// User-defined aggregate fragments resolved at device link time.
 extern "C" __device__ void aggregate_init(void* aggregate);
 extern "C" __device__ void aggregate_merge(void* dst, void const* src);
-extern "C" __device__ void aggregate_extract(void const* state, void** output_columns);
+extern "C" __device__ void aggregate_extract(void const* state, void* const* output_cols);
 extern "C" __device__ void aggregate_update(ColumnLayout const* cols,
                                             void const* shared_base,
                                             SizeType local_idx,
@@ -58,9 +58,9 @@ extern "C" __global__ void reduce_init_kernel(void* global_state)
 }
 
 /// Extracts the accumulated state into the one-row output table. Launched with 1 thread.
-extern "C" __global__ void reduce_extract_kernel(void const* global_state, void** output_columns)
+extern "C" __global__ void reduce_extract_kernel(void const* global_state, void* const* output_cols)
 {
-  if (threadIdx.x == 0 && blockIdx.x == 0) { aggregate_extract(global_state, output_columns); }
+  if (threadIdx.x == 0 && blockIdx.x == 0) { aggregate_extract(global_state, output_cols); }
 }
 
 /// TMA-staged, codec-independent accumulate kernel.

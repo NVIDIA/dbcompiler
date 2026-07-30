@@ -59,43 +59,36 @@ Table::Table(SizeType num_rows, std::vector<std::unique_ptr<Column>> columns)
   }
 }
 
-std::unique_ptr<rmm::device_uvector<void const*>> Table::column_device_ptrs(
-  rmm::cuda_stream_view stream, rmm::device_async_resource_ref mr) const
-{
-  auto const num_cols    = num_columns();
-  auto const num_entries = 4 * num_cols;
-  std::vector<void const*> host_ptrs(num_entries);
-  for (SizeType col_idx = 0; col_idx < num_cols; ++col_idx) {
-    std::shared_ptr<PositionList> const& pos_list = column(col_idx)->pos_list();
-    // This interleaved-pointer path carries no per-slot codec metadata, so it cannot describe a
-    // compressed position list. Such columns must be consumed through ColumnLayout.
-    DBCOMPILER_EXPECTS(pos_list == nullptr || !pos_list->is_compressed(),
-                       "Table::column_device_ptrs: compressed position lists are not addressable "
-                       "through the interleaved-pointer path; use column_layout",
-                       NotImplementedError);
-    host_ptrs[4 * col_idx]     = column(col_idx)->data();
-    host_ptrs[4 * col_idx + 1] = column(col_idx)->varlen();
-    host_ptrs[4 * col_idx + 2] = pos_list ? pos_list->indices() : nullptr;
-    host_ptrs[4 * col_idx + 3] = column(col_idx)->validity();
-  }
-  return copy_to_device(host_ptrs, stream, mr);
-}
-
-std::unique_ptr<rmm::device_uvector<void*>> Table::mutable_column_device_ptrs(
+std::unique_ptr<rmm::device_uvector<void*>> Table::mutable_column_layout(
   rmm::cuda_stream_view stream, rmm::device_async_resource_ref mr)
 {
-  auto const num_cols    = num_columns();
-  auto const num_entries = 4 * num_cols;
-  std::vector<void*> host_ptrs(num_entries);
-  for (SizeType col_idx = 0; col_idx < num_cols; ++col_idx) {
-    DBCOMPILER_EXPECTS(column(col_idx)->pos_list() == nullptr,
-                       "mutable_column_device_ptrs: output columns must not carry a position list");
-    host_ptrs[4 * col_idx]     = column(col_idx)->mutable_data();
-    host_ptrs[4 * col_idx + 1] = column(col_idx)->mutable_varlen();
-    host_ptrs[4 * col_idx + 2] = nullptr;
-    host_ptrs[4 * col_idx + 3] = column(col_idx)->mutable_validity();
+  // Throws when the assignment does not fit `column_layout_max_slots`.
+  SlotMap const slot_map = this->slot_map();
+
+  std::vector<void*> buffers(slot_map.num_slots, nullptr);
+  for (SizeType col_idx = 0; col_idx < num_columns(); ++col_idx) {
+    Column* table_column = column(col_idx);
+    DBCOMPILER_EXPECTS(table_column->pos_list() == nullptr,
+                       "Table::mutable_column_layout: output columns must not carry a position "
+                       "list");
+    DBCOMPILER_EXPECTS(!table_column->is_data_compressed(),
+                       "Table::mutable_column_layout: writing a compressed column is not supported",
+                       NotImplementedError);
+
+    ColumnSlots const& slots = slot_map.columns[col_idx];
+    // An uncompressed value is a single codec-tree node, so it occupies exactly the one slot the
+    // writers address. Anything wider would mean the assertion above missed an encoded buffer.
+    DBCOMPILER_EXPECTS(slots.num_data_slots == 1,
+                       "Table::mutable_column_layout: an output column's value must occupy one "
+                       "slot");
+    buffers[slots.data] = table_column->mutable_data();
+    // A STRING column's varlen bytes and a nullable column's mask own slots from the moment the
+    // schema says so. Either may still be null here: the groupby extracts fill varlen in a later
+    // pass, and a nullable column need not have materialized a mask.
+    if (slots.varlen != no_slot) { buffers[slots.varlen] = table_column->mutable_varlen(); }
+    if (slots.validity != no_slot) { buffers[slots.validity] = table_column->mutable_validity(); }
   }
-  return copy_to_device(host_ptrs, stream, mr);
+  return copy_to_device(buffers, stream, mr);
 }
 
 std::vector<ColumnDescriptor> Table::column_descriptors() const

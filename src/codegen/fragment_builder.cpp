@@ -33,6 +33,12 @@ struct SideContext {
   char const* global_idx   = nullptr;
 };
 
+/// The output table one fragment kind writes. A null `cols_param` means the kind writes none.
+struct OutputContext {
+  char const* cols_param = nullptr;
+  char const* row_idx    = nullptr;
+};
+
 /// The emitted entry point of one fragment kind.
 struct FragmentSpec {
   char const* entry_name;
@@ -40,6 +46,7 @@ struct FragmentSpec {
   char const* parameters;
   SideContext primary;
   SideContext secondary;
+  OutputContext output = {};
 };
 
 FragmentSpec const& fragment_spec(FragmentKind kind)
@@ -113,12 +120,13 @@ FragmentSpec const& fragment_spec(FragmentKind kind)
       "ColumnLayout const* input_cols,\n"
       "                                             unsigned int input_global_idx,\n"
       "                                             void const* state,\n"
-      "                                             void** output_columns,\n"
+      "                                             void* const* output_cols,\n"
       "                                             unsigned int output_row_idx,\n"
       "                                             unsigned short chunk_idx",
     // Extract runs after the staged tile is gone, so its reads are global only.
     .primary   = {"input_cols", nullptr, nullptr, "input_global_idx"},
-    .secondary = {}};
+    .secondary = {},
+    .output    = {"output_cols", "output_row_idx"}};
 
   static constexpr FragmentSpec join_row_predicate{
     .entry_name  = "row_predicate",
@@ -250,6 +258,48 @@ FragmentBuilder& FragmentBuilder::set_columns(FragmentSide side,
   columns.descriptors     = std::move(descriptors);
   columns.preload_columns = std::move(preload_columns);
   return *this;
+}
+
+FragmentBuilder& FragmentBuilder::set_output_columns(std::vector<ColumnDescriptor> descriptors)
+{
+  DBCOMPILER_EXPECTS(fragment_spec(kind_).output.cols_param != nullptr,
+                     "FragmentBuilder: this fragment kind writes no output table");
+  validate_column_descriptors(descriptors, /*preload_columns=*/{});
+  // An output table is plain by construction, and `Table::mutable_column_layout` refuses to build a
+  // descriptor for one that is not. Refuse the same shapes here rather than assigning slots for a
+  // table that cannot exist.
+  for (ColumnDescriptor const& descriptor : descriptors) {
+    DBCOMPILER_EXPECTS(!descriptor.has_pos_list,
+                       "FragmentBuilder: an output column must not indirect through a position "
+                       "list");
+    DBCOMPILER_EXPECTS(descriptor.value_spec->is_plain(),
+                       "FragmentBuilder: writing a compressed output column is not supported",
+                       NotImplementedError);
+  }
+  // Assignment spans the whole output table, so it is fixed here rather than per write: getting one
+  // column's shape wrong shifts every later column's slots, not just its own.
+  output_.slots       = make_slot_map(descriptors);
+  output_.descriptors = std::move(descriptors);
+  return *this;
+}
+
+std::string FragmentBuilder::output_expression(SizeType column_idx) const
+{
+  OutputContext const& context = fragment_spec(kind_).output;
+  DBCOMPILER_EXPECTS(context.cols_param != nullptr,
+                     "FragmentBuilder: this fragment kind writes no output table");
+  DBCOMPILER_EXPECTS(column_idx < output_.descriptors.size(),
+                     "FragmentBuilder: output column index has no descriptor");
+
+  ColumnDescriptor const& descriptor = output_.descriptors[column_idx];
+  // An output column is written as its own storage type. A STRING column's word is written here;
+  // its varlen bytes are filled by a later pass, so there is no varlen write form.
+  std::string const value_type = cuda_value_type(descriptor.type);
+  return std::format("static_cast<{}*>({}[{}u])[{}]",
+                     value_type,
+                     context.cols_param,
+                     output_.slots.columns[column_idx].data,
+                     context.row_idx);
 }
 
 FragmentBuilder& FragmentBuilder::bind(std::string name, SizeType column_idx, FragmentSide side)

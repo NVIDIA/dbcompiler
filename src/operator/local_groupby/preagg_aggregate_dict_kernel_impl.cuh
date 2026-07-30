@@ -49,7 +49,7 @@ extern "C" __device__ bool filter_predicate(ColumnLayout const* cols,
 extern "C" __device__ void aggregate_extract(ColumnLayout const* input_cols,
                                              SizeType input_global_idx,
                                              void const* state,
-                                             void** output_columns,
+                                             void* const* output_cols,
                                              SizeType output_row_idx,
                                              uint16_t chunk_idx);
 
@@ -74,7 +74,8 @@ constexpr uint8_t invalid_mapping_index = 0xFFu;
  * @param[in]  num_rows                Number of input rows.
  * @param[in]  tile_rows               Rows per processing tile (positive multiple of 128).
  * @param[in]  tile_buffer_bytes       Shared-memory bytes reserved for the staged tile (may be 0).
- * @param[out] output_columns          Output columns that receive keys and partial states.
+ * @param[out] output_cols             Output buffers, indexed by slot, receiving keys and partial
+ * states.
  * @param[out] output_count            Global counter used to reserve output rows.
  * @param[in]  agg_state_size          Size in bytes of one generated aggregate state.
  * @param[in]  max_agg_locations       Maximum aggregate states available in shared memory.
@@ -84,7 +85,7 @@ extern "C" __global__ void preagg_dict_aggregate_kernel(__grid_constant__ const 
                                                         SizeType num_rows,
                                                         SizeType tile_rows,
                                                         SizeType tile_buffer_bytes,
-                                                        void** output_columns,
+                                                        void* const* output_cols,
                                                         SizeType* output_count,
                                                         SizeType agg_state_size,
                                                         SizeType max_agg_locations,
@@ -202,7 +203,7 @@ extern "C" __global__ void preagg_dict_aggregate_kernel(__grid_constant__ const 
     aggregate_extract(&cols,
                       rep_row,
                       agg_states + static_cast<std::size_t>(agg_idx) * agg_state_size,
-                      output_columns,
+                      output_cols,
                       out_row,
                       0);
   }

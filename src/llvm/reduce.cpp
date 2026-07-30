@@ -165,11 +165,11 @@ void emit_sum_aggregate_extract(llvm::Module& module)
   auto* entry = llvm::BasicBlock::Create(context, "entry", func);
   llvm::IRBuilder<> builder{entry};
 
-  // Single-aggregate single-column output: the data slot for output column 0 lives at
-  // `output_columns[0]` (the 4*i+0 slot, with i=0). Load that pointer and write the i64
-  // SUM value to its first row.
+  // Single-aggregate single-column output: the output table is one plain, non-nullable, fixed-width
+  // column, so `make_slot_map` gives its value slot 0. Load slot 0's buffer and write the i64 SUM
+  // value to its first row.
   auto* state_val   = builder.CreateLoad(i64_ty, state, "state_val");
-  auto* out_col_ptr = builder.CreateLoad(ptr_ty, output_columns, "out_col_ptr");
+  auto* out_col_ptr = builder.CreateLoad(ptr_ty, output_columns, "out_slot_data");
   builder.CreateStore(state_val, out_col_ptr);
   builder.CreateRetVoid();
 }

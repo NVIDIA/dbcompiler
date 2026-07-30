@@ -64,6 +64,7 @@ order by
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <format>
 #include <memory>
 #include <string>
 #include <utility>
@@ -124,6 +125,23 @@ std::vector<ColumnDescriptor> partial_descriptors()
           ColumnDescriptor{.type = DataType{DataType::DECIMAL64, /*scale=*/2}},
           ColumnDescriptor{.type = DataType{DataType::DECIMAL64, /*scale=*/4}},
           ColumnDescriptor{.type = DataType{DataType::DECIMAL64, /*scale=*/4}},
+          ColumnDescriptor{.type = DataType{DataType::DECIMAL64, /*scale=*/2}},
+          ColumnDescriptor{.type = DataType{DataType::INT64}}};
+}
+
+/// The global groupby's output: the two string group keys followed by the eight finalized
+/// aggregates. It must match `final_agg_column_types` in `run`, because that is the table the
+/// extract's writes actually land in.
+std::vector<ColumnDescriptor> final_descriptors()
+{
+  return {ColumnDescriptor{.type = DataType{DataType::STRING}},
+          ColumnDescriptor{.type = DataType{DataType::STRING}},
+          ColumnDescriptor{.type = DataType{DataType::DECIMAL64, /*scale=*/2}},
+          ColumnDescriptor{.type = DataType{DataType::DECIMAL64, /*scale=*/2}},
+          ColumnDescriptor{.type = DataType{DataType::DECIMAL64, /*scale=*/4}},
+          ColumnDescriptor{.type = DataType{DataType::DECIMAL64, /*scale=*/4}},
+          ColumnDescriptor{.type = DataType{DataType::DECIMAL64, /*scale=*/2}},
+          ColumnDescriptor{.type = DataType{DataType::DECIMAL64, /*scale=*/2}},
           ColumnDescriptor{.type = DataType{DataType::DECIMAL64, /*scale=*/2}},
           ColumnDescriptor{.type = DataType{DataType::INT64}}};
 }
@@ -285,27 +303,32 @@ dbcompiler::NvrtcSource make_global_update_source()
 // memory: the FOR-bitpacked code at the group's representative row selects the StringView word.
 dbcompiler::NvrtcSource make_local_extract_source()
 {
-  return FragmentBuilder{FragmentKind::groupby_aggregate_extract}
-    .set_columns(FragmentSide::primary, lineitem_descriptors())
+  FragmentBuilder builder{FragmentKind::groupby_aggregate_extract};
+  builder.set_columns(FragmentSide::primary, lineitem_descriptors())
+    .set_output_columns(partial_descriptors())
     .add_preamble(agg_state_decl)
     .bind("returnflag", 0)
-    .bind("linestatus", 1)
-    .set_body(
-      R"(  static_cast<unsigned long long*>(column_data(output_columns, 0))[output_row_idx] =
-    returnflag;
-  static_cast<unsigned long long*>(column_data(output_columns, 1))[output_row_idx] =
-    linestatus;
+    .bind("linestatus", 1);
+  return builder
+    .set_body(std::format(
+      R"(  {0} = returnflag;
+  {1} = linestatus;
 
   auto const* aggregate = static_cast<AggState const*>(state);
-  static_cast<long long*>(column_data(output_columns, 2))[output_row_idx] = aggregate->sum_qty;
-  static_cast<long long*>(column_data(output_columns, 3))[output_row_idx] =
-    aggregate->sum_base_price;
-  static_cast<long long*>(column_data(output_columns, 4))[output_row_idx] =
-    aggregate->sum_disc_price;
-  static_cast<long long*>(column_data(output_columns, 5))[output_row_idx] = aggregate->sum_charge;
-  static_cast<long long*>(column_data(output_columns, 6))[output_row_idx] = aggregate->sum_discount;
-  static_cast<long long*>(column_data(output_columns, 7))[output_row_idx] =
-    aggregate->count_order;)")
+  {2} = aggregate->sum_qty;
+  {3} = aggregate->sum_base_price;
+  {4} = aggregate->sum_disc_price;
+  {5} = aggregate->sum_charge;
+  {6} = aggregate->sum_discount;
+  {7} = aggregate->count_order;)",
+      builder.output_expression(0),
+      builder.output_expression(1),
+      builder.output_expression(2),
+      builder.output_expression(3),
+      builder.output_expression(4),
+      builder.output_expression(5),
+      builder.output_expression(6),
+      builder.output_expression(7)))
     .render("aggregate_extract.cu");
 }
 
@@ -313,32 +336,39 @@ dbcompiler::NvrtcSource make_local_extract_source()
 // index, which the sort resolves afterwards.
 dbcompiler::NvrtcSource make_global_extract_source()
 {
-  return FragmentBuilder{FragmentKind::groupby_aggregate_extract}
-    .set_columns(FragmentSide::primary, partial_descriptors())
-    .add_preamble(agg_state_decl)
-    .set_body(
-      R"(  static_cast<unsigned long long*>(column_data(output_columns, 0))[output_row_idx] =
+  FragmentBuilder builder{FragmentKind::groupby_aggregate_extract};
+  builder.set_columns(FragmentSide::primary, partial_descriptors())
+    .set_output_columns(final_descriptors())
+    .add_preamble(agg_state_decl);
+  return builder
+    .set_body(std::format(
+      R"(  {0} =
     static_cast<unsigned long long>(chunk_idx) |
     (static_cast<unsigned long long>(input_global_idx) << 16);
-  static_cast<unsigned long long*>(column_data(output_columns, 1))[output_row_idx] =
+  {1} =
     static_cast<unsigned long long>(chunk_idx) |
     (static_cast<unsigned long long>(input_global_idx) << 16);
 
   auto const* aggregate = static_cast<AggState const*>(state);
   long long const count_order = aggregate->count_order;
-  static_cast<long long*>(column_data(output_columns, 2))[output_row_idx] = aggregate->sum_qty;
-  static_cast<long long*>(column_data(output_columns, 3))[output_row_idx] =
-    aggregate->sum_base_price;
-  static_cast<long long*>(column_data(output_columns, 4))[output_row_idx] =
-    aggregate->sum_disc_price;
-  static_cast<long long*>(column_data(output_columns, 5))[output_row_idx] = aggregate->sum_charge;
-  static_cast<long long*>(column_data(output_columns, 6))[output_row_idx] =
-    aggregate->sum_qty / count_order;
-  static_cast<long long*>(column_data(output_columns, 7))[output_row_idx] =
-    aggregate->sum_base_price / count_order;
-  static_cast<long long*>(column_data(output_columns, 8))[output_row_idx] =
-    aggregate->sum_discount / count_order;
-  static_cast<long long*>(column_data(output_columns, 9))[output_row_idx] = count_order;)")
+  {2} = aggregate->sum_qty;
+  {3} = aggregate->sum_base_price;
+  {4} = aggregate->sum_disc_price;
+  {5} = aggregate->sum_charge;
+  {6} = aggregate->sum_qty / count_order;
+  {7} = aggregate->sum_base_price / count_order;
+  {8} = aggregate->sum_discount / count_order;
+  {9} = count_order;)",
+      builder.output_expression(0),
+      builder.output_expression(1),
+      builder.output_expression(2),
+      builder.output_expression(3),
+      builder.output_expression(4),
+      builder.output_expression(5),
+      builder.output_expression(6),
+      builder.output_expression(7),
+      builder.output_expression(8),
+      builder.output_expression(9)))
     .render("aggregate_extract.cu");
 }
 

@@ -239,18 +239,10 @@ void GlobalGroupbyOperator::finalize(rmm::cuda_stream_view stream,
     groupby::alloc_init_agg_states(code_->init_kernel(), capacity, agg_state_size_, stream, mr);
   rmm::device_scalar<SizeType> cardinality(0, stream, mr);
 
-  // Build chunk_columns_array: a device array indexed by chunk_idx whose entries point at each
-  // chunk's interleaved column-pointer array. The accumulate kernel needs it to compare a probe
-  // key against an existing slot's key inserted from a possibly different chunk, and the extract
-  // kernel needs it to read each group's representative row from whichever chunk it came from.
   uint16_t const num_chunks = static_cast<uint16_t>(valid_chunks.size());
-  std::vector<std::unique_ptr<rmm::device_uvector<void const*>>> chunk_column_ptrs(num_chunks);
-  std::vector<void const* const*> host_chunk_ptrs(num_chunks);
-  for (uint16_t chunk_idx = 0; chunk_idx < num_chunks; ++chunk_idx) {
-    chunk_column_ptrs[chunk_idx] = valid_chunks[chunk_idx]->column_device_ptrs(stream, mr);
-    host_chunk_ptrs[chunk_idx]   = chunk_column_ptrs[chunk_idx]->data();
-  }
-  auto chunk_columns_device = copy_to_device(host_chunk_ptrs, stream, mr);
+
+  // Every chunk has the same shape, so one slot assignment describes them all.
+  SlotMap const chunk_slots = valid_chunks[0]->slot_map();
 
   // Build one ColumnLayout per chunk. The accumulate kernel reads the current chunk's as
   // a __grid_constant__ value (staging `preload_columns_`), resolves a representative key from
@@ -332,7 +324,8 @@ void GlobalGroupbyOperator::finalize(rmm::cuda_stream_view stream,
   // with each slot's representative (chunk, row) to write the key and aggregate columns.
   auto output = groupby::make_output_table(
     key_column_types_, output_agg_column_types_, output_cardinality, stream, mr);
-  auto output_column_ptrs = output->mutable_column_device_ptrs(stream, mr);
+  auto const output_cols_owner = output->mutable_column_layout(stream, mr);
+  void* const* output_cols     = output_cols_owner->data();
   rmm::device_scalar<SizeType> output_count(0, stream, mr);
 
   {
@@ -344,14 +337,13 @@ void GlobalGroupbyOperator::finalize(rmm::cuda_stream_view stream,
     void const* agg_ptr                   = agg_states->data();
     SizeType state_size_arg               = agg_state_size_;
     ColumnLayout const* chunk_layouts_ptr = chunk_layouts_device->data();
-    void** output_cols_ptr                = output_column_ptrs->data();
     SizeType* output_count_ptr            = output_count.data();
     void* args[]                          = {&slots_ptr,
                                              &capacity_arg,
                                              &agg_ptr,
                                              &state_size_arg,
                                              &chunk_layouts_ptr,
-                                             &output_cols_ptr,
+                                             &output_cols,
                                              &output_count_ptr};
     DBCOMPILER_CU_TRY(cuLaunchKernel(code_->extract_kernel(),
                                      grid_size,
@@ -383,9 +375,11 @@ void GlobalGroupbyOperator::finalize(rmm::cuda_stream_view stream,
     SizeType const source_col_idx = key_input_column_indices_[col_idx];
     // aggregate_extract writes `(chunk_idx | row_idx << 16)` refs into output key column
     // `col_idx`. The mapping tells gather_varlen which chunk holds the actual StringView and
-    // varlen bytes.
-    varlen_buffers[col_idx] = groupby::gather_varlen(chunk_columns_device->data(),
-                                                     source_col_idx,
+    // varlen bytes, and the slot assignment tells it where in that chunk they live.
+    ColumnSlots const& source_slots = chunk_slots.columns[source_col_idx];
+    varlen_buffers[col_idx] = groupby::gather_varlen(chunk_layouts_device->data(),
+                                                     source_slots.data,
+                                                     source_slots.varlen,
                                                      output->column(col_idx)->mutable_data(),
                                                      output_cardinality,
                                                      stream.value(),

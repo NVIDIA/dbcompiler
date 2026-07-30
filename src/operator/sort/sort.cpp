@@ -93,8 +93,8 @@ OperatorState SortOperator::execute(std::unique_ptr<Table> input,
                                     rmm::cuda_stream_view stream,
                                     rmm::device_async_resource_ref mr)
 {
-  SizeType const num_rows       = input->num_rows();
-  auto const device_column_ptrs = input->column_device_ptrs(stream, mr);
+  SizeType const num_rows = input->num_rows();
+  ColumnLayout cols = input->column_layout(/*preload_columns=*/{}, /*tile_rows=*/0, stream).cols;
   rmm::device_uvector<SizeType> output_indices(num_rows, stream, mr);
 
   if (num_rows > 0) {
@@ -158,15 +158,13 @@ OperatorState SortOperator::execute(std::unique_ptr<Table> input,
       attrs[0].value.clusterDim.x /= 2;
     }
 
-    auto columns_ptr    = device_column_ptrs->data();
     auto n_arg          = num_rows;
     auto pad_n_arg      = pad_n_rows;
     auto in_ptr         = buf_in.data();
     auto out_ptr        = buf_out.data();
     auto chunk_arg      = chunk_size;
     auto cluster_arg    = static_cast<int>(attrs[0].value.clusterDim.x);
-    void* kernel_args[] = {
-      &columns_ptr, &n_arg, &pad_n_arg, &in_ptr, &out_ptr, &chunk_arg, &cluster_arg};
+    void* kernel_args[] = {&cols, &n_arg, &pad_n_arg, &in_ptr, &out_ptr, &chunk_arg, &cluster_arg};
     DBCOMPILER_CU_TRY(cuLaunchKernelEx(&launch_config, code_->sort_kernel(), kernel_args, nullptr));
 
     // The kernel ping-pongs between buf_in and buf_out, swapping after each w >= warp_size

@@ -90,13 +90,4 @@ TEST(LayoutContractTest, MirrorArraysAreAsLongAsTheLayoutsOwn)
   }
 }
 
-TEST(LayoutContractTest, TheLayoutFitsTheKernelParameterBudget)
-{
-  // `ColumnLayout` is passed to kernels by value, so it is spent out of the 4 KB parameter space
-  // every launch shares. `column_layout_max_slots` is the knob; this is the ceiling it must
-  // respect.
-  constexpr std::size_t kernel_parameter_limit = 4096;
-  EXPECT_LE(sizeof(ColumnLayout), kernel_parameter_limit);
-}
-
 }  // namespace

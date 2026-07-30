@@ -44,7 +44,7 @@ std::vector<NvrtcSource> join_build_sources(NvrtcSource build_hasher, JoinBuildS
   std::vector<NvrtcSource> sources;
   sources.reserve(2);
   sources.push_back(std::move(build_hasher));
-  sources.push_back(join_common::make_hash_routing_shim_legacy("row_hash_build", logical_name));
+  sources.push_back(join_common::make_hash_routing_shim("row_hash_build", logical_name));
   return sources;
 }
 
@@ -131,7 +131,7 @@ void JoinBuildOperator::finalize(rmm::cuda_stream_view stream, rmm::device_async
   finalized_ = true;
 }
 
-void JoinBuildOperator::launch_build_kernel(void const* const* columns,
+void JoinBuildOperator::launch_build_kernel(ColumnLayout const& cols,
                                             SizeType num_rows,
                                             uint16_t chunk_idx,
                                             rmm::cuda_stream_view stream)
@@ -140,15 +140,15 @@ void JoinBuildOperator::launch_build_kernel(void const* const* columns,
   SizeType constexpr block_size = 128;
   SizeType const grid_size      = divide_round_up(num_rows, block_size);
 
-  void const* const* columns_ptr = columns;
-  SizeType num_rows_arg          = num_rows;
-  hash_map::Slot* slots_ptr      = slots_->data();
-  SizeType capacity_arg          = capacity_;
-  uint16_t chunk_idx_arg         = chunk_idx;
+  ColumnLayout cols_arg     = cols;
+  SizeType num_rows_arg     = num_rows;
+  hash_map::Slot* slots_ptr = slots_->data();
+  SizeType capacity_arg     = capacity_;
+  uint16_t chunk_idx_arg    = chunk_idx;
   // Null bloom pointer disables the filter insert in the kernel.
   uint32_t* bloom_ptr          = bloom_filter_ ? bloom_filter_->data() : nullptr;
   SizeType bloom_num_words_arg = bloom_num_words_;
-  void* args[]                 = {&columns_ptr,
+  void* args[]                 = {&cols_arg,
                                   &num_rows_arg,
                                   &slots_ptr,
                                   &capacity_arg,
@@ -242,29 +242,21 @@ void JoinBuildMultiChunkOperator::build_hash_table(std::vector<std::unique_ptr<T
   alloc_bloom_filter(stream, mr);
   if (built_chunks_.empty()) { return; }
 
-  // Build a device array indexed by chunk_idx whose entries point at each chunk's interleaved
-  // column pointers, so a probe can read a matched build row from whichever chunk it was inserted
-  // from.
+  // Build a device array indexed by chunk_idx of each chunk's layout, so a probe can read a
+  // matched build row from whichever chunk it was inserted from.
   uint16_t const num_chunks = static_cast<uint16_t>(built_chunks_.size());
-  chunk_column_ptrs_.resize(num_chunks);
-  std::vector<void const* const*> host_chunk_ptrs(num_chunks);
   std::vector<ColumnLayout> host_chunk_layouts(num_chunks);
   for (uint16_t chunk_idx = 0; chunk_idx < num_chunks; ++chunk_idx) {
-    chunk_column_ptrs_[chunk_idx] = built_chunks_[chunk_idx]->column_device_ptrs(stream, mr);
-    host_chunk_ptrs[chunk_idx]    = chunk_column_ptrs_[chunk_idx]->data();
-    Table const* build_chunk      = built_chunks_[chunk_idx].get();
+    Table const* build_chunk = built_chunks_[chunk_idx].get();
     host_chunk_layouts[chunk_idx] =
       build_chunk->column_layout(/*preload_columns=*/{}, /*tile_rows=*/0, stream).cols;
   }
-  chunk_columns_device_        = copy_to_device(host_chunk_ptrs, stream, mr);
   chunk_column_layouts_device_ = copy_to_device(host_chunk_layouts, stream, mr);
 
   // Insert each chunk's rows, tagged with its chunk_idx, into the shared multimap.
   for (uint16_t chunk_idx = 0; chunk_idx < num_chunks; ++chunk_idx) {
-    launch_build_kernel(chunk_column_ptrs_[chunk_idx]->data(),
-                        built_chunks_[chunk_idx]->num_rows(),
-                        chunk_idx,
-                        stream);
+    launch_build_kernel(
+      host_chunk_layouts[chunk_idx], built_chunks_[chunk_idx]->num_rows(), chunk_idx, stream);
   }
 }
 
@@ -277,9 +269,6 @@ Table const* JoinBuildMultiChunkOperator::build_chunk(SizeType chunk_idx) const
                      "JoinBuildMultiChunkOperator::build_chunk index out of range");
   return built_chunks_[chunk_idx].get();
 }
-
-void const* const* const* JoinBuildMultiChunkOperator::chunk_columns_array() const
-{ return chunk_columns_device_ ? chunk_columns_device_->data() : nullptr; }
 
 ColumnLayout const* JoinBuildMultiChunkOperator::chunk_column_layouts() const
 { return chunk_column_layouts_device_ ? chunk_column_layouts_device_->data() : nullptr; }
@@ -316,10 +305,9 @@ void JoinBuildConcatenateOperator::build_hash_table(std::vector<std::unique_ptr<
     concatenated_build_ = concatenate(std::move(to_concat), stream, mr);
   }
 
-  total_build_rows_     = concatenated_build_->num_rows();
-  capacity_             = hash_table_capacity(total_build_rows_);
-  slots_                = hash_map::alloc_init_hash_map(capacity_, stream, mr);
-  build_columns_device_ = concatenated_build_->column_device_ptrs(stream, mr);
+  total_build_rows_ = concatenated_build_->num_rows();
+  capacity_         = hash_table_capacity(total_build_rows_);
+  slots_            = hash_map::alloc_init_hash_map(capacity_, stream, mr);
   build_column_layout_ =
     concatenated_build_->column_layout(/*preload_columns=*/{}, /*tile_rows=*/0, stream).cols;
   // Initialize the Bloom filter before the build launch populates it (no-op when disabled).
@@ -327,15 +315,12 @@ void JoinBuildConcatenateOperator::build_hash_table(std::vector<std::unique_ptr<
 
   // The build is one contiguous table, so a single launch over chunk_idx 0 inserts every row.
   if (total_build_rows_ > 0) {
-    launch_build_kernel(build_columns_device_->data(), total_build_rows_, 0, stream);
+    launch_build_kernel(build_column_layout_, total_build_rows_, 0, stream);
   }
 }
 
 Table const* JoinBuildConcatenateOperator::concatenated_build() const
 { return concatenated_build_.get(); }
-
-void const* const* JoinBuildConcatenateOperator::build_columns() const
-{ return build_columns_device_->data(); }
 
 ColumnLayout const& JoinBuildConcatenateOperator::build_column_layout() const
 { return build_column_layout_; }

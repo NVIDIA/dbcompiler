@@ -125,9 +125,9 @@ TEST_F(DistinctKeyInnerJoinTest, BasicPairs)
   auto build = one_chunk(join::make_int32_table({{10, 20, 30}, {100, 200, 300}}, stream()));
   auto probe = one_chunk(join::make_int32_table({{10, 20, 20, 40}, {1, 2, 3, 4}}, stream()));
 
-  auto const gathered = run_distinct_inner(join::int32_left_hasher_dual(),
+  auto const gathered = run_distinct_inner(join::int32_left_hasher(),
                                            join::int32_right_hasher(),
-                                           join::int32_equality_predicate_dual(),
+                                           join::int32_equality_predicate(),
                                            /*build_output_cols=*/{1},
                                            int32_type(),
                                            std::move(build),
@@ -148,9 +148,9 @@ TEST_F(DistinctKeyInnerJoinTest, TmaPreloadMatchesNoPreload)
   auto run = [&](std::vector<SizeType> preload, SizeType tile_rows) {
     auto build = one_chunk(join::make_int32_table({{10, 20, 30}, {100, 200, 300}}, stream()));
     auto probe = one_chunk(join::make_int32_table({{10, 20, 20, 40}, {1, 2, 3, 4}}, stream()));
-    return run_distinct_inner(join::int32_left_hasher_dual(),
+    return run_distinct_inner(join::int32_left_hasher(),
                               join::int32_right_hasher(),
-                              join::int32_equality_predicate_dual(),
+                              join::int32_equality_predicate(),
                               /*build_output_cols=*/{1},
                               int32_type(),
                               std::move(build),
@@ -180,9 +180,9 @@ TEST_F(DistinctKeyInnerJoinTest, TmaPreloadDenseTailTile)
     auto build = one_chunk(join::make_int32_table({{10, 20, 30}, {100, 200, 300}}, stream()));
     auto probe =
       one_chunk(join::make_int32_table({{10, 20, 20, 40, 30}, {1, 2, 3, 4, 5}}, stream()));
-    return run_distinct_inner(join::int32_left_hasher_dual(),
+    return run_distinct_inner(join::int32_left_hasher(),
                               join::int32_right_hasher(),
-                              join::int32_equality_predicate_dual(),
+                              join::int32_equality_predicate(),
                               /*build_output_cols=*/{1},
                               int32_type(),
                               std::move(build),
@@ -218,9 +218,9 @@ TEST_F(DistinctKeyInnerJoinTest, TmaPreloadMultiTile)
   auto run = [&](std::vector<SizeType> preload, SizeType tile_rows) {
     auto build = one_chunk(join::make_int32_table({build_keys, build_vals}, stream()));
     auto probe = one_chunk(join::make_int32_table({probe_keys, probe_ids}, stream()));
-    return run_distinct_inner(join::int32_left_hasher_dual(),
+    return run_distinct_inner(join::int32_left_hasher(),
                               join::int32_right_hasher(),
-                              join::int32_equality_predicate_dual(),
+                              join::int32_equality_predicate(),
                               /*build_output_cols=*/{1},
                               int32_type(),
                               std::move(build),
@@ -263,9 +263,9 @@ TEST_F(DistinctKeyInnerJoinTest, TmaPreloadForBitpackColumn)
       dbcompiler::test::make_for_bitpack_int32_column(probe_keys, stream(), mr()));
     probe_cols.push_back(dbcompiler::test::make_int32_column(probe_ids, stream()));
     auto probe = one_chunk(std::make_unique<Table>(400u, std::move(probe_cols)));
-    return run_distinct_inner(join::int32_left_hasher_for_bitpack_dual(),
+    return run_distinct_inner(join::int32_left_hasher_for_bitpack(),
                               join::int32_right_hasher(),
-                              join::int32_equality_predicate_for_bitpack_dual(),
+                              join::int32_equality_predicate_for_bitpack(),
                               /*build_output_cols=*/{1},
                               int32_type(),
                               std::move(build),
@@ -288,9 +288,9 @@ TEST_F(DistinctKeyInnerJoinTest, TmaPreloadIneligibleColumnThrows)
 {
   auto build = one_chunk(join::make_string_id_table({"a_long", "b_long"}, {1, 2}, stream(), mr()));
   auto probe = one_chunk(join::make_string_id_table({"a_long"}, {10}, stream(), mr()));
-  EXPECT_THROW(run_distinct_inner(join::string_left_hasher_dual(),
+  EXPECT_THROW(run_distinct_inner(join::string_left_hasher(),
                                   join::string_right_hasher(),
-                                  join::string_equality_predicate_dual(),
+                                  join::string_equality_predicate(),
                                   /*build_output_cols=*/{1},
                                   int32_type(),
                                   std::move(build),
@@ -309,9 +309,9 @@ TEST_F(DistinctKeyInnerJoinTest, TmaPreloadOutOfRangeIndexThrows)
 {
   auto build = one_chunk(join::make_int32_table({{10, 20}, {100, 200}}, stream()));
   auto probe = one_chunk(join::make_int32_table({{}, {}}, stream()));  // 2 columns, 0 rows
-  EXPECT_THROW(run_distinct_inner(join::int32_left_hasher_dual(),
+  EXPECT_THROW(run_distinct_inner(join::int32_left_hasher(),
                                   join::int32_right_hasher(),
-                                  join::int32_equality_predicate_dual(),
+                                  join::int32_equality_predicate(),
                                   /*build_output_cols=*/{1},
                                   int32_type(),
                                   std::move(build),
@@ -329,8 +329,8 @@ TEST_F(DistinctKeyInnerJoinTest, InvalidTileRowsThrows)
 {
   JoinBuildCodeContainer build_code(join::int32_right_hasher(), JoinBuildSide::right);
   JoinBuildConcatenateOperator build(&build_code, {1}, int32_type(), /*enable_bloom_filter=*/false);
-  DistinctKeyInnerJoinProbeCodeContainer code(join::int32_left_hasher_dual(),
-                                              join::int32_equality_predicate_dual());
+  DistinctKeyInnerJoinProbeCodeContainer code(join::int32_left_hasher(),
+                                              join::int32_equality_predicate());
   EXPECT_THROW(DistinctKeyInnerJoinProbeOperator(&code,
                                                  &build,
                                                  /*tma_preload_columns=*/{},
@@ -345,9 +345,9 @@ TEST_F(DistinctKeyInnerJoinTest, OutputColumnOrderLeftThenRight)
   auto build = one_chunk(join::make_int32_table({{10, 20}, {100, 200}}, stream()));
   auto probe = one_chunk(join::make_int32_table({{10, 20, 20}, {1, 2, 3}}, stream()));
 
-  auto const gathered = run_distinct_inner(join::int32_left_hasher_dual(),
+  auto const gathered = run_distinct_inner(join::int32_left_hasher(),
                                            join::int32_right_hasher(),
-                                           join::int32_equality_predicate_dual(),
+                                           join::int32_equality_predicate(),
                                            {1},
                                            int32_type(),
                                            std::move(build),
@@ -365,9 +365,9 @@ TEST_F(DistinctKeyInnerJoinTest, UnmatchedProbeRowsDropped)
   auto build = one_chunk(join::make_int32_table({{1, 2}, {10, 20}}, stream()));
   auto probe = one_chunk(join::make_int32_table({{7, 1, 8, 9}, {70, 1, 80, 90}}, stream()));
 
-  auto const gathered = run_distinct_inner(join::int32_left_hasher_dual(),
+  auto const gathered = run_distinct_inner(join::int32_left_hasher(),
                                            join::int32_right_hasher(),
-                                           join::int32_equality_predicate_dual(),
+                                           join::int32_equality_predicate(),
                                            {1},
                                            int32_type(),
                                            std::move(build),
@@ -391,8 +391,8 @@ TEST_F(DistinctKeyInnerJoinTest, EmptyBuildOutputEmitsProbeColumnsOnly)
     join::make_int32_table({{10, 20, 30}, {100, 200, 300}}, stream()), ignored, stream(), mr());
   build.finalize(stream(), mr());
 
-  DistinctKeyInnerJoinProbeCodeContainer probe_code(join::int32_left_hasher_dual(),
-                                                    join::int32_equality_predicate_dual());
+  DistinctKeyInnerJoinProbeCodeContainer probe_code(join::int32_left_hasher(),
+                                                    join::int32_equality_predicate());
   probe_code.compile();
   DistinctKeyInnerJoinProbeOperator probe(&probe_code, &build);
   std::unique_ptr<Table> output;
@@ -412,9 +412,9 @@ TEST_F(DistinctKeyInnerJoinTest, EmptyBuild)
   auto build = one_chunk(join::make_int32_table({{}, {}}, stream()));  // 0 rows, schema preserved
   auto probe = one_chunk(join::make_int32_table({{1, 2}, {10, 20}}, stream()));
 
-  auto const gathered = run_distinct_inner(join::int32_left_hasher_dual(),
+  auto const gathered = run_distinct_inner(join::int32_left_hasher(),
                                            join::int32_right_hasher(),
-                                           join::int32_equality_predicate_dual(),
+                                           join::int32_equality_predicate(),
                                            {1},
                                            int32_type(),
                                            std::move(build),
@@ -433,9 +433,9 @@ TEST_F(DistinctKeyInnerJoinTest, EmptyBuildNoChunks)
 {
   auto probe = one_chunk(join::make_int32_table({{1, 2}, {10, 20}}, stream()));
 
-  auto const gathered = run_distinct_inner(join::int32_left_hasher_dual(),
+  auto const gathered = run_distinct_inner(join::int32_left_hasher(),
                                            join::int32_right_hasher(),
-                                           join::int32_equality_predicate_dual(),
+                                           join::int32_equality_predicate(),
                                            {1},
                                            int32_type(),
                                            /*build_chunks=*/{},
@@ -452,9 +452,9 @@ TEST_F(DistinctKeyInnerJoinTest, EmptyProbe)
   auto build = one_chunk(join::make_int32_table({{1, 2}, {10, 20}}, stream()));
   auto probe = one_chunk(join::make_int32_table({{}, {}}, stream()));
 
-  auto const gathered = run_distinct_inner(join::int32_left_hasher_dual(),
+  auto const gathered = run_distinct_inner(join::int32_left_hasher(),
                                            join::int32_right_hasher(),
-                                           join::int32_equality_predicate_dual(),
+                                           join::int32_equality_predicate(),
                                            {1},
                                            int32_type(),
                                            std::move(build),
@@ -474,9 +474,9 @@ TEST_F(DistinctKeyInnerJoinTest, MultiChunkBuild)
   build.push_back(join::make_int32_table({{30, 40}, {300, 400}}, stream()));
   auto probe = one_chunk(join::make_int32_table({{20, 40, 50}, {1, 2, 3}}, stream()));
 
-  auto const gathered = run_distinct_inner(join::int32_left_hasher_dual(),
+  auto const gathered = run_distinct_inner(join::int32_left_hasher(),
                                            join::int32_right_hasher(),
-                                           join::int32_equality_predicate_dual(),
+                                           join::int32_equality_predicate(),
                                            {1},
                                            int32_type(),
                                            std::move(build),
@@ -497,9 +497,9 @@ TEST_F(DistinctKeyInnerJoinTest, MultiChunkStringBuild)
   auto probe = join::make_string_id_table(
     {"beta_long", "delta_long", "zeta_long"}, {10, 20, 30}, stream(), mr());
 
-  auto const gathered = run_distinct_inner(join::string_left_hasher_dual(),
+  auto const gathered = run_distinct_inner(join::string_left_hasher(),
                                            join::string_right_hasher(),
-                                           join::string_equality_predicate_dual(),
+                                           join::string_equality_predicate(),
                                            /*build_output_cols=*/{1},  // build val (int32)
                                            int32_type(),
                                            std::move(build),
@@ -527,9 +527,9 @@ TEST_F(DistinctKeyInnerJoinTest, DictIndirectedProbe)
   auto probe = std::make_unique<Table>(3u, std::move(probe_cols));
 
   auto const gathered =
-    run_distinct_inner(join::int32_left_hasher_dual(/*probe_has_pos_list=*/true),
+    run_distinct_inner(join::int32_left_hasher(/*probe_has_pos_list=*/true),
                        join::int32_right_hasher(),
-                       join::int32_equality_predicate_dual(/*probe_has_pos_list=*/true),
+                       join::int32_equality_predicate(/*probe_has_pos_list=*/true),
                        {1},
                        int32_type(),
                        std::move(build),
@@ -559,9 +559,9 @@ TEST_F(DistinctKeyInnerJoinTest, TmaPreloadPositionListColumn)
     probe_cols.push_back(std::move(key_col));
     probe_cols.push_back(std::move(id_col));
     auto probe = std::make_unique<Table>(3u, std::move(probe_cols));
-    return run_distinct_inner(join::int32_left_hasher_dual(/*probe_has_pos_list=*/true),
+    return run_distinct_inner(join::int32_left_hasher(/*probe_has_pos_list=*/true),
                               join::int32_right_hasher(),
-                              join::int32_equality_predicate_dual(/*probe_has_pos_list=*/true),
+                              join::int32_equality_predicate(/*probe_has_pos_list=*/true),
                               /*build_output_cols=*/{1},
                               int32_type(),
                               std::move(build),
@@ -586,9 +586,9 @@ TEST_F(DistinctKeyInnerJoinTest, ResidualPredicate)
   auto probe =
     one_chunk(join::make_int32_table({{1, 1, 2}, {5, 50, 15}, {100, 101, 102}}, stream()));
 
-  auto const gathered = run_distinct_inner(join::int32_left_hasher_dual(),
+  auto const gathered = run_distinct_inner(join::int32_left_hasher(),
                                            join::int32_right_hasher(),
-                                           join::int32_residual_predicate_dual(),
+                                           join::int32_residual_predicate(),
                                            /*build_output_cols=*/{1},  // build val
                                            int32_type(),
                                            std::move(build),
@@ -609,9 +609,9 @@ TEST_F(DistinctKeyInnerJoinTest, BloomFilterBasicPairs)
   auto build = one_chunk(join::make_int32_table({{10, 20, 30}, {100, 200, 300}}, stream()));
   auto probe = one_chunk(join::make_int32_table({{10, 20, 20, 40}, {1, 2, 3, 4}}, stream()));
 
-  auto const gathered = run_distinct_inner(join::int32_left_hasher_dual(),
+  auto const gathered = run_distinct_inner(join::int32_left_hasher(),
                                            join::int32_right_hasher(),
-                                           join::int32_equality_predicate_dual(),
+                                           join::int32_equality_predicate(),
                                            /*build_output_cols=*/{1},
                                            int32_type(),
                                            std::move(build),
@@ -632,9 +632,9 @@ TEST_F(DistinctKeyInnerJoinTest, BloomFilterMultiChunkStringBuild)
   auto probe = join::make_string_id_table(
     {"beta_long", "delta_long", "zeta_long"}, {10, 20, 30}, stream(), mr());
 
-  auto const gathered = run_distinct_inner(join::string_left_hasher_dual(),
+  auto const gathered = run_distinct_inner(join::string_left_hasher(),
                                            join::string_right_hasher(),
-                                           join::string_equality_predicate_dual(),
+                                           join::string_equality_predicate(),
                                            /*build_output_cols=*/{1},
                                            int32_type(),
                                            std::move(build),
@@ -652,9 +652,9 @@ TEST_F(DistinctKeyInnerJoinTest, BloomFilterResidualPredicate)
   auto probe =
     one_chunk(join::make_int32_table({{1, 1, 2}, {5, 50, 15}, {100, 101, 102}}, stream()));
 
-  auto const gathered = run_distinct_inner(join::int32_left_hasher_dual(),
+  auto const gathered = run_distinct_inner(join::int32_left_hasher(),
                                            join::int32_right_hasher(),
-                                           join::int32_residual_predicate_dual(),
+                                           join::int32_residual_predicate(),
                                            /*build_output_cols=*/{1},
                                            int32_type(),
                                            std::move(build),
@@ -672,9 +672,9 @@ TEST_F(DistinctKeyInnerJoinTest, BloomFilterEmptyBuild)
   auto build = one_chunk(join::make_int32_table({{}, {}}, stream()));
   auto probe = one_chunk(join::make_int32_table({{1, 2}, {10, 20}}, stream()));
 
-  auto const gathered = run_distinct_inner(join::int32_left_hasher_dual(),
+  auto const gathered = run_distinct_inner(join::int32_left_hasher(),
                                            join::int32_right_hasher(),
-                                           join::int32_equality_predicate_dual(),
+                                           join::int32_equality_predicate(),
                                            /*build_output_cols=*/{1},
                                            int32_type(),
                                            std::move(build),

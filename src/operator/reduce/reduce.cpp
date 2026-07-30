@@ -223,12 +223,12 @@ void ReduceOperator::finalize(rmm::cuda_stream_view stream, rmm::device_async_re
   for (auto const type : output_column_types_) {
     columns.push_back(Column::create_fixed_width_column(type, SizeType{1}, stream, mr));
   }
-  auto output_table    = std::make_unique<Table>(SizeType{1}, std::move(columns));
-  auto output_mut_ptrs = output_table->mutable_column_device_ptrs(stream, mr);
+  auto output_table = std::make_unique<Table>(SizeType{1}, std::move(columns));
 
-  void const* state_ptr = global_state_.data();
-  auto cols_ptr         = output_mut_ptrs->data();
-  void* args[]          = {&state_ptr, &cols_ptr};
+  void const* state_ptr     = global_state_.data();
+  auto const out_cols_owner = output_table->mutable_column_layout(stream, mr);
+  void* const* out_cols     = out_cols_owner->data();
+  void* args[]              = {&state_ptr, &out_cols};
 
   DBCOMPILER_CU_TRY(
     cuLaunchKernel(code_->extract_kernel(), 1, 1, 1, 1, 1, 1, 0, stream.value(), args, nullptr));

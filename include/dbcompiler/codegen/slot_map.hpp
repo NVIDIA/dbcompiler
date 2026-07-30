@@ -29,9 +29,10 @@ inline constexpr unsigned int no_slot = 0xFFFFFFFFu;
  * position-list slot only when its rows indirect through one, and a validity slot only when its
  * type is nullable. Absent buffers are `no_slot`.
  *
- * `data` is the first of `num_data_slots` consecutive slots: one per node of the value's codec
- * tree, in the depth-first pre-order the spec numbers them by, so a node's slot is
- * `data + preorder_offset` and nothing stores per-node slot indices.
+ * `data` is the only variable-sized slot range at the moment, so we have `num_data_slots`.
+ * `varlen`, `pos_list`, and `validity` are currently zero or one slot. If these streams later
+ * support an encoding with multiple slots, we will need to keep track of the number of slots for
+ * those streams as well.
  */
 struct ColumnSlots {
   unsigned int data           = no_slot;  ///< First slot of the value; `no_slot` never in practice.

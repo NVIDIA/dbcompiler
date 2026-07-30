@@ -12,6 +12,7 @@
 
 #include "sort_config.hpp"
 
+#include <dbcompiler/nvrtc/table.hpp>
 #include <dbcompiler/types.hpp>
 
 #include <cooperative_groups.h>
@@ -21,21 +22,21 @@ namespace cg = cooperative_groups;
 namespace dbcompiler {
 
 /// Less-than comparator to be linked at device link time.
-extern "C" __device__ bool sort_less(void const* const* columns,
+extern "C" __device__ bool sort_less(ColumnLayout const* cols,
                                      SizeType lhs_row_idx,
                                      SizeType rhs_row_idx);
 
 namespace sort_internal {
 
-/// Wraps `sort_less` with a padding guard. 
-__device__ __forceinline__ bool padded_less(void const* const* columns,
+/// Wraps `sort_less` with a padding guard.
+__device__ __forceinline__ bool padded_less(ColumnLayout const* cols,
                                             SizeType num_rows,
                                             SizeType lhs,
                                             SizeType rhs)
 {
   if (lhs >= num_rows) { return false; }
   if (rhs >= num_rows) { return true; }
-  return sort_less(columns, lhs, rhs);
+  return sort_less(cols, lhs, rhs);
 }
 
 }  // namespace sort_internal
@@ -43,14 +44,14 @@ __device__ __forceinline__ bool padded_less(void const* const* columns,
 /// Cluster-cooperative bitonic sort. Sorts `in[0..pad_n_rows)` and writes the result into
 /// either `in` or `out` depending on the parity of the number of swap phases.
 ///
-extern "C" __global__ __launch_bounds__(sort_internal::block_size, 1)
-void sort_kernel(void const* const* columns,
-                 SizeType num_rows,
-                 SizeType pad_n_rows,
-                 SizeType* in,
-                 SizeType* out,
-                 int chunk_size,
-                 int cluster_dim)
+extern "C" __global__ __launch_bounds__(sort_internal::block_size, 1) void sort_kernel(
+  __grid_constant__ const ColumnLayout cols,
+  SizeType num_rows,
+  SizeType pad_n_rows,
+  SizeType* in,
+  SizeType* out,
+  int chunk_size,
+  int cluster_dim)
 {
   cg::grid_group grid       = cg::this_grid();
   cg::cluster_group cluster = cg::this_cluster();
@@ -63,8 +64,8 @@ void sort_kernel(void const* const* columns,
   int const warp_idx = threadIdx.x / 32;
 
   // Walk the contiguous elements this warp owns.
-  SizeType const base =
-    (blockIdx.x * sort_internal::warps_per_block + warp_idx) * (chunk_size / sort_internal::warps_per_block);
+  SizeType const base  = (blockIdx.x * sort_internal::warps_per_block + warp_idx) *
+                         (chunk_size / sort_internal::warps_per_block);
   SizeType const bound = base + (chunk_size / sort_internal::warps_per_block);
 
   auto sorter_block =
@@ -75,7 +76,7 @@ void sort_kernel(void const* const* columns,
       bool sort_parity = (i & (t << 1)) != 0;
       bool is_left     = (i & w) == 0;
 
-      bool v1_lt_v2 = sort_internal::padded_less(columns, num_rows, v1, v2);
+      bool v1_lt_v2 = sort_internal::padded_less(&cols, num_rows, v1, v2);
       if (sort_parity ^ is_left ^ v1_lt_v2) {
         return v2;
       } else {

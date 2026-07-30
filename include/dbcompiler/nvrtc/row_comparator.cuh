@@ -63,38 +63,6 @@ __device__ inline bool string_view_equal(unsigned long long lhs_word,
 }
 
 /**
- * @brief Compares two rows' string column entries for equality.
- *
- * Loads each row's 8-byte StringView word from the interleaved column pointer arrays and delegates
- * to `string_view_equal`.
- *
- * @param[in] lhs_columns Left column pointer array
- * @param[in] lhs_col_idx Left column index
- * @param[in] lhs_row_idx Left row index
- * @param[in] rhs_columns Right column pointer array
- * @param[in] rhs_col_idx Right column index
- * @param[in] rhs_row_idx Right row index
- *
- * @return true if the two strings are byte-equal
- */
-__device__ inline bool string_column_equal(void const* const* lhs_columns,
-                                           unsigned int lhs_col_idx,
-                                           unsigned int lhs_row_idx,
-                                           void const* const* rhs_columns,
-                                           unsigned int rhs_col_idx,
-                                           unsigned int rhs_row_idx)
-{
-  auto const* lhs_views =
-    static_cast<unsigned long long const*>(column_data(lhs_columns, lhs_col_idx));
-  auto const* rhs_views =
-    static_cast<unsigned long long const*>(column_data(rhs_columns, rhs_col_idx));
-  return string_view_equal(lhs_views[lhs_row_idx],
-                           column_varlen(lhs_columns, lhs_col_idx),
-                           rhs_views[rhs_row_idx],
-                           column_varlen(rhs_columns, rhs_col_idx));
-}
-
-/**
  * @brief Three-way lexicographic comparison of two StringView words.
  *
  * When both strings are long (length > short_string_inline_max_len), compares in 4-byte words from
@@ -165,41 +133,5 @@ __device__ inline int string_view_compare(unsigned long long lhs_word,
   }
   return lhs_length < rhs_length ? -1 : (lhs_length > rhs_length ? 1 : 0);
 }
-
-/**
- * @brief Three-way lexicographic comparison of string column entries.
- *
- * Loads each row's StringView word from the interleaved column pointer arrays and delegates to
- * `string_view_compare`.
- *
- * @param[in] lhs_columns Left column pointer array
- * @param[in] lhs_col_idx Left column index
- * @param[in] lhs_row_idx Left row index
- * @param[in] rhs_columns Right column pointer array
- * @param[in] rhs_col_idx Right column index
- * @param[in] rhs_row_idx Right row index
- *
- * @return -1 if lhs < rhs, 0 if equal, 1 if lhs > rhs
- */
-__device__ inline int string_column_compare(void const* const* lhs_columns,
-                                            unsigned int lhs_col_idx,
-                                            unsigned int lhs_row_idx,
-                                            void const* const* rhs_columns,
-                                            unsigned int rhs_col_idx,
-                                            unsigned int rhs_row_idx)
-{
-  auto const* lhs_views =
-    static_cast<unsigned long long const*>(column_data(lhs_columns, lhs_col_idx));
-  auto const* rhs_views =
-    static_cast<unsigned long long const*>(column_data(rhs_columns, rhs_col_idx));
-  return string_view_compare(lhs_views[lhs_row_idx],
-                             column_varlen(lhs_columns, lhs_col_idx),
-                             rhs_views[rhs_row_idx],
-                             column_varlen(rhs_columns, rhs_col_idx));
-}
-
-// `ColumnLayout` has no column-indexed overloads of the two helpers above: its slots are not
-// four-per-column, so a caller holding a layout resolves the value and varlen slots on the host and
-// calls `string_view_equal` / `string_view_compare` with the loaded word and byte base directly.
 
 }  // namespace dbcompiler

@@ -29,7 +29,7 @@ namespace dbcompiler {
 extern "C" __device__ void aggregate_extract(ColumnLayout const* input_cols,
                                              SizeType input_global_idx,
                                              void const* state,
-                                             void** output_columns,
+                                             void* const* output_cols,
                                              SizeType output_row_idx,
                                              uint16_t chunk_idx);
 
@@ -38,7 +38,7 @@ extern "C" __global__ void local_groupby_extract_kernel(__grid_constant__ const 
                                                         SizeType capacity,
                                                         void const* agg_states,
                                                         SizeType agg_state_size,
-                                                        void** output_columns,
+                                                        void* const* output_cols,
                                                         SizeType* output_count)
 {
   using BlockScan = cub::BlockScan<SizeType, local_groupby_internal::block_size>;
@@ -71,7 +71,7 @@ extern "C" __global__ void local_groupby_extract_kernel(__grid_constant__ const 
       aggregate_extract(&cols,
                         slot.row_idx,
                         states + static_cast<std::size_t>(slot_idx) * agg_state_size,
-                        output_columns,
+                        output_cols,
                         output_row_idx,
                         0);
     }

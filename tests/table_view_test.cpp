@@ -79,17 +79,6 @@ TEST_F(TableViewTest, CompressedPositionListRejectsRowSlice)
   EXPECT_THROW((void)table.view(0u, 4u, {0u}), dbcompiler::NotImplementedError);
 }
 
-TEST_F(TableViewTest, CompressedPositionListRejectsInterleavedPointers)
-{
-  auto column = make_dict_for_bitpack_int32_column({5, 6, 7, 8}, {0u, 1u, 2u, 3u}, stream(), mr());
-  std::vector<std::unique_ptr<Column>> columns;
-  columns.push_back(std::move(column));
-  Table table(4u, std::move(columns));
-
-  // The interleaved-pointer path carries no codec metadata, so it cannot describe the packed codes.
-  EXPECT_THROW((void)table.column_device_ptrs(stream(), mr()), dbcompiler::NotImplementedError);
-}
-
 TEST_F(TableViewTest, CompressedPositionListMaterializeDecodes)
 {
   // Dictionary {10, 20, 30, 40} indexed by FOR-bitpacked codes (2-bit). materialize must decode

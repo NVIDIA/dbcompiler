@@ -40,7 +40,7 @@ std::vector<NvrtcSource> generic_inner_probe_sources(NvrtcSource left_hasher, Nv
   sources.reserve(3);
   sources.push_back(std::move(left_hasher));
   sources.push_back(std::move(predicate));
-  sources.push_back(join_common::make_hash_routing_shim_legacy("row_hash_probe", "row_hash_left"));
+  sources.push_back(join_common::make_hash_routing_shim("row_hash_probe", "row_hash_left"));
   return sources;
 }
 
@@ -83,8 +83,9 @@ OperatorState GenericInnerJoinProbeOperator::execute(std::unique_ptr<Table> inpu
   DBCOMPILER_EXPECTS(input != nullptr,
                      "GenericInnerJoinProbeOperator::execute: input must not be null");
 
-  SizeType const num_rows      = input->num_rows();
-  auto const probe_column_ptrs = input->column_device_ptrs(stream, mr);
+  SizeType const num_rows = input->num_rows();
+  ColumnLayout probe_cols =
+    input->column_layout(/*preload_columns=*/{}, /*tile_rows=*/0, stream).cols;
 
   // The output count is unbounded, so the index arrays are sized exactly after the counting pass
   // rather than presized to the probe row count.
@@ -101,21 +102,20 @@ OperatorState GenericInnerJoinProbeOperator::execute(std::unique_ptr<Table> inpu
     rmm::device_uvector<SizeType> block_match_counts(grid_size, stream, mr);
     rmm::device_uvector<SizeType> block_output_offsets(grid_size + 1, stream, mr);
 
-    void const* const* probe_ptr      = probe_column_ptrs->data();
-    SizeType num_rows_arg             = num_rows;
-    hash_map::Slot const* slots_ptr   = build_->slots();
-    SizeType capacity_arg             = build_->capacity();
-    void const* const* build_cols_ptr = build_->build_columns();
-    SizeType* block_counts_ptr        = block_match_counts.data();
-    uint32_t const* bloom_ptr         = build_->bloom_filter();
-    SizeType bloom_num_words_arg      = build_->bloom_num_words();
+    SizeType num_rows_arg           = num_rows;
+    hash_map::Slot const* slots_ptr = build_->slots();
+    SizeType capacity_arg           = build_->capacity();
+    ColumnLayout build_cols         = build_->build_column_layout();
+    SizeType* block_counts_ptr      = block_match_counts.data();
+    uint32_t const* bloom_ptr       = build_->bloom_filter();
+    SizeType bloom_num_words_arg    = build_->bloom_num_words();
 
     // Pass 1: count matches per block.
-    void* count_args[] = {&probe_ptr,
+    void* count_args[] = {&probe_cols,
                           &num_rows_arg,
                           &slots_ptr,
                           &capacity_arg,
-                          &build_cols_ptr,
+                          &build_cols,
                           &block_counts_ptr,
                           &bloom_ptr,
                           &bloom_num_words_arg};
@@ -148,11 +148,11 @@ OperatorState GenericInnerJoinProbeOperator::execute(std::unique_ptr<Table> inpu
       SizeType* block_offsets_ptr = block_output_offsets.data();
       SizeType* probe_indices_ptr = probe_indices.data();
       SizeType* build_indices_ptr = build_indices.data();
-      void* emit_args[]           = {&probe_ptr,
+      void* emit_args[]           = {&probe_cols,
                                      &num_rows_arg,
                                      &slots_ptr,
                                      &capacity_arg,
-                                     &build_cols_ptr,
+                                     &build_cols,
                                      &block_offsets_ptr,
                                      &probe_indices_ptr,
                                      &build_indices_ptr,

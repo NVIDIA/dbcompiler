@@ -362,4 +362,54 @@ TEST(FragmentBuilderTest, PreambleAndBodyAreEmittedVerbatim)
     << source;
 }
 
+// ---- Output columns (the write side of the extract fragments) ----
+
+TEST(FragmentBuilderTest, OutputExpressionResolvesTheSlotFromTheOutputShape)
+{
+  // (STRING key, INT64 sum): the key owns a varlen slot, so the aggregate is slot 2, not slot 1.
+  // Resolving that from the shape is the whole point of the write side going through the builder.
+  FragmentBuilder builder{FragmentKind::groupby_aggregate_extract};
+  builder.set_columns(FragmentSide::primary, {int64_column()})
+    .set_output_columns({string_column(), int64_column()});
+
+  EXPECT_EQ(builder.output_expression(0),
+            "static_cast<unsigned long long*>(output_cols[0u])[output_row_idx]");
+  EXPECT_EQ(builder.output_expression(1),
+            "static_cast<long long*>(output_cols[2u])[output_row_idx]");
+}
+
+TEST(FragmentBuilderTest, OutputColumnsRejectAPositionList)
+{
+  // An output table is written densely, so `Table::mutable_column_layout` refuses a position list.
+  // Accepting one here would add a slot on this side only and shift every later column's.
+  ColumnDescriptor indirected = int64_column();
+  indirected.has_pos_list     = true;
+
+  FragmentBuilder builder{FragmentKind::groupby_aggregate_extract};
+  EXPECT_THROW(builder.set_output_columns({indirected, int64_column()}), dbcompiler::LogicError);
+}
+
+TEST(FragmentBuilderTest, OutputColumnsRejectACompressedValue)
+{
+  ColumnDescriptor encoded = int64_column();
+  encoded.value_spec       = for_bitpack_spec();
+
+  FragmentBuilder builder{FragmentKind::groupby_aggregate_extract};
+  EXPECT_THROW(builder.set_output_columns({encoded}), dbcompiler::NotImplementedError);
+}
+
+TEST(FragmentBuilderTest, AFragmentKindThatWritesNoOutputRejectsOutputColumns)
+{
+  FragmentBuilder builder{FragmentKind::filter_predicate};
+  EXPECT_THROW(builder.set_output_columns({int64_column()}), dbcompiler::LogicError);
+  EXPECT_THROW((void)builder.output_expression(0), dbcompiler::LogicError);
+}
+
+TEST(FragmentBuilderTest, OutputExpressionRejectsAColumnWithNoDescriptor)
+{
+  FragmentBuilder builder{FragmentKind::groupby_aggregate_extract};
+  builder.set_columns(FragmentSide::primary, {int64_column()}).set_output_columns({int64_column()});
+  EXPECT_THROW((void)builder.output_expression(1), dbcompiler::LogicError);
+}
+
 }  // namespace

@@ -54,7 +54,8 @@ constexpr SizeType reduce_default_tile_rows = 1024;
  *     ColumnLayout const* cols, void const* shared_base, unsigned int local_idx,
  *     unsigned int global_idx, void* aggregate);
  * extern "C" __device__ void aggregate_merge(void* dst, void const* src);
- * extern "C" __device__ void aggregate_extract(void const* state, void** output_columns);
+ * extern "C" __device__ void aggregate_extract(void const* state,
+ *     void* const* output_cols);
  * @endcode
  * The kernel hands each thread its own (uncontended) accumulator slot, so `aggregate_update` is a
  * plain read-modify-write -- no atomics needed. `aggregate_merge` may be invoked concurrently on

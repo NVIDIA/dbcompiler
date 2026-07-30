@@ -45,7 +45,7 @@ namespace dbcompiler {
  *     SizeType global_idx);
  * extern "C" __device__ void aggregate_extract(
  *     ColumnLayout const* input_cols, SizeType input_global_idx, void const* state,
- *     void** output_columns, SizeType output_row_idx, uint16_t chunk_idx);
+ *     void* const* output_cols, SizeType output_row_idx, uint16_t chunk_idx);
  * @endcode
  * `row_hash` and `row_equal` define the grouping key. `aggregate_update` folds one input row into
  * the state and must be atomic-safe when multiple threads update the same group. The

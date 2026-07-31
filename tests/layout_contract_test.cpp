@@ -57,6 +57,12 @@ static_assert(offsetof(CompressionMetadata, packed.min_val) == 0,
 static_assert(offsetof(CompressionMetadata, packed.bit_width) == 8,
               "the mirror reads packed.bit_width as {i64, i32, i32} field 1");
 
+static_assert(offsetof(CompressionMetadata, delta_bitpack.base_value_bits) == 0,
+              "delta_bitpack.base_value_bits must cover the mirror's field 0");
+static_assert(offsetof(CompressionMetadata, delta_bitpack.bit_width) ==
+                offsetof(CompressionMetadata, packed.bit_width),
+              "delta_bitpack.bit_width must alias packed.bit_width");
+
 TEST(LayoutContractTest, MirrorFieldsMatchTheStructsOwnOffsets)
 {
   llvm::LLVMContext context;

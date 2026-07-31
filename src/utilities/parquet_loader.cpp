@@ -10,6 +10,7 @@
  * its affiliates is strictly prohibited.
  */
 
+#include <dbcompiler/compression/delta_bitpack.hpp>
 #include <dbcompiler/compression/dictionary.hpp>
 #include <dbcompiler/compression/for_bitpack.hpp>
 #include <dbcompiler/compression/rle.hpp>
@@ -37,6 +38,7 @@
 #include <string>
 #include <unordered_map>
 #include <utility>
+#include <variant>
 #include <vector>
 
 namespace dbcompiler {
@@ -215,12 +217,12 @@ std::unique_ptr<Table> bump_nullability_to_match_catalog(
 }
 
 // Compresses/encodes, on the device, each column whose schema requests it. FOR_BITPACK replaces the
-// dense data buffer with a whole-column FOR + bit-packing blob (non-nullable INT32/DATE/INT64/
-// DECIMAL64 only). RLE replaces it with a whole-column run-length-encoding blob (non-nullable INT64
-// only). DICT dictionary-encodes the column in place (dictionary data plus a position list).
-// DICT_FOR_BITPACK additionally FOR-bitpacks that position list (an uncompressed dictionary plus a
-// FOR-bitpacked position list). Encoding consumes the column's existing device pointers directly
-// (no D2H/H2D); unsupported cases fail loudly.
+// dense data buffer with a whole-column FOR + bit-packing blob, and DELTA_BITPACK with a
+// whole-column adjacent-delta one (both non-nullable INT32/DATE/INT64/DECIMAL64 only). RLE replaces
+// it with a whole-column run-length-encoding blob (non-nullable INT64 only). DICT
+// dictionary-encodes the column in place (dictionary data plus a position list), and a codec named
+// for the position list additionally encodes those codes. Encoding consumes the column's existing
+// device pointers directly (no D2H/H2D); unsupported cases fail loudly.
 std::unique_ptr<Table> compress_partition(std::unique_ptr<Table> partition,
                                           std::vector<CatalogColumnSchema> const& schema,
                                           rmm::cuda_stream_view stream,
@@ -252,36 +254,38 @@ std::unique_ptr<Table> compress_partition(std::unique_ptr<Table> partition,
 
     // Then the value stream, in place, against whatever the dictionary step left there.
     CodecKind const value_kind = column_schema.value_spec->kind();
-    if (value_kind == CodecKind::for_bitpack) {
+    if (value_kind == CodecKind::for_bitpack || value_kind == CodecKind::delta_bitpack) {
 
       Column const* column = columns[col_idx].get();
       DBCOMPILER_EXPECTS(
         !column->type().nullable() && !column->has_validity_mask() && column->pos_list() == nullptr,
-        "load_parquet_to_catalog: FOR-bitpack columns must be non-nullable, mask-free, and without "
+        "load_parquet_to_catalog: bit-packed columns must be non-nullable, mask-free, and without "
         "a position list",
         NotImplementedError);
+
+      // Which codec was asked for, over whichever of the two element widths the column holds.
+      auto const encode = [&](auto const* values) {
+        switch (value_kind) {
+          case CodecKind::delta_bitpack: return encode_delta_bitpack(values, num_rows, stream, mr);
+          default: return encode_for_bitpack(values, num_rows, stream, mr);
+        }
+      };
 
       auto const type_id = column->type().type_id();
       EncodedSequence encoded;
       if (type_id == DataType::INT32 || type_id == DataType::DATE) {
-        int32_t const* values = static_cast<int32_t const*>(column->data());
-        encoded = encode_for_bitpack<int32_t>(values, num_rows, stream, mr);
+        encoded = encode(static_cast<int32_t const*>(column->data()));
       } else if (type_id == DataType::INT64 || type_id == DataType::DECIMAL64) {
-        int64_t const* values = static_cast<int64_t const*>(column->data());
-        encoded = encode_for_bitpack<int64_t>(values, num_rows, stream, mr);
+        encoded = encode(static_cast<int64_t const*>(column->data()));
       } else {
         throw NotImplementedError{
-          "load_parquet_to_catalog: FOR-bitpack supports only INT32/DATE/INT64/DECIMAL64 columns"};
+          "load_parquet_to_catalog: bit-packing supports only INT32/DATE/INT64/DECIMAL64 columns"};
       }
       columns[col_idx] = std::make_unique<Column>(column->type(), num_rows, std::move(encoded));
     } else if (value_kind == CodecKind::rle) {
       // Whole-column run-length encoding of the dense data buffer, emitted as run values and run
       // boundaries in separate streams; non-nullable INT64 only.
       Column const* column = columns[col_idx].get();
-      DBCOMPILER_EXPECTS(column_schema.value_spec->serialize() == "rle(plain,plain)",
-                         "load_parquet_to_catalog: encoding an RLE tree's own streams is not "
-                         "supported",
-                         NotImplementedError);
       DBCOMPILER_EXPECTS(
         !column->type().nullable() && !column->has_validity_mask() && column->pos_list() == nullptr,
         "load_parquet_to_catalog: RLE columns must be non-nullable, mask-free, and without a "
@@ -290,26 +294,52 @@ std::unique_ptr<Table> compress_partition(std::unique_ptr<Table> partition,
       DBCOMPILER_EXPECTS(column->type().type_id() == DataType::INT64,
                          "load_parquet_to_catalog: RLE supports only INT64 columns",
                          NotImplementedError);
-      columns[col_idx] = std::make_unique<Column>(
-        column->type(),
-        num_rows,
-        encode_rle<int64_t>(static_cast<int64_t const*>(column->data()), num_rows, stream, mr));
+      RleSpec const& requested = std::get<RleSpec>(column_schema.value_spec->node());
+      DBCOMPILER_EXPECTS(requested.run_values->is_plain(),
+                         "load_parquet_to_catalog: encoding an RLE column's run values is not "
+                         "supported",
+                         NotImplementedError);
+      // The RLE encoder produces both streams dense. A schema that asks for packed boundaries gets
+      // that codec run over them afterwards, replacing the dense stream with what it produced.
+      EncodedSequence encoded =
+        encode_rle<int64_t>(static_cast<int64_t const*>(column->data()), num_rows, stream, mr);
+      if (!requested.run_ends->is_plain()) {
+        DBCOMPILER_EXPECTS(requested.run_ends->kind() == CodecKind::delta_bitpack,
+                           "load_parquet_to_catalog: cannot encode RLE run boundaries as " +
+                             requested.run_ends->serialize(),
+                           NotImplementedError);
+        // One boundary per run plus the row-count sentinel; the run count is the interior node's.
+        SizeType const num_boundaries = encoded.slot(rle_node_offset).metadata.rle.num_runs + 1;
+        encoded.replace_subtree(
+          rle_run_ends_offset,
+          encode_delta_bitpack<SizeType>(
+            static_cast<SizeType const*>(encoded.slot(rle_run_ends_offset).buffer.data()),
+            num_boundaries,
+            stream,
+            mr));
+      }
+      columns[col_idx] = std::make_unique<Column>(column->type(), num_rows, std::move(encoded));
     } else if (!column_schema.value_spec->is_plain()) {
       throw NotImplementedError{"load_parquet_to_catalog: cannot encode a value stream as " +
                                 column_schema.value_spec->serialize()};
     }
 
     // Finally the codes, which exist only if the dictionary step ran.
-    if (column_schema.pos_list_spec->kind() == CodecKind::for_bitpack) {
+    CodecKind const codes_kind = column_schema.pos_list_spec->kind();
+    if (codes_kind == CodecKind::for_bitpack || codes_kind == CodecKind::delta_bitpack) {
       Column* column                             = columns[col_idx].get();
       std::shared_ptr<PositionList> const& codes = column->pos_list();
       DBCOMPILER_EXPECTS(codes != nullptr && !codes->is_compressed(),
                          "load_parquet_to_catalog: build_dict must produce an uncompressed "
                          "position list of codes");
       // Indices are technically non-negative SizeType (uint32) values. Reinterpreting them as int32
-      // is lossless for the FOR-bitpack codec.
-      EncodedSequence encoded = encode_for_bitpack<int32_t>(
-        reinterpret_cast<int32_t const*>(codes->indices()), num_rows, stream, mr);
+      // is lossless for the FOR-bitpack codec; the delta codec takes them as the SizeType they are,
+      // which spares each delta a sign bit.
+      EncodedSequence encoded =
+        codes_kind == CodecKind::delta_bitpack
+          ? encode_delta_bitpack<SizeType>(codes->indices(), num_rows, stream, mr)
+          : encode_for_bitpack<int32_t>(
+              reinterpret_cast<int32_t const*>(codes->indices()), num_rows, stream, mr);
       ColumnContents contents = column->release();
       contents.pos_list       = PositionList::from_encoded(std::move(encoded), num_rows);
       columns[col_idx]        = std::make_unique<Column>(std::move(contents));

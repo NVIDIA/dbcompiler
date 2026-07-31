@@ -24,6 +24,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <memory>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -112,7 +113,8 @@ std::unique_ptr<Table> make_build_chunk(std::vector<int64_t> const& keys,
 std::unique_ptr<Table> make_rle_probe_chunk(std::vector<int64_t> const& keys,
                                             std::vector<int64_t> const& thresholds,
                                             rmm::cuda_stream_view stream,
-                                            rmm::device_async_resource_ref mr)
+                                            rmm::device_async_resource_ref mr,
+                                            bool delta_run_ends = false)
 {
   EXPECT_EQ(keys.size(), thresholds.size());
   std::unique_ptr<rmm::device_buffer> device_keys =
@@ -122,6 +124,18 @@ std::unique_ptr<Table> make_rle_probe_chunk(std::vector<int64_t> const& keys,
                                     static_cast<SizeType>(keys.size()),
                                     stream,
                                     mr);
+  if (delta_run_ends) {
+    SizeType const num_boundaries =
+      encoded_keys.slot(dbcompiler::rle_node_offset).metadata.rle.num_runs + 1;
+    encoded_keys.replace_subtree(
+      dbcompiler::rle_run_ends_offset,
+      dbcompiler::encode_delta_bitpack<SizeType>(
+        static_cast<SizeType const*>(
+          encoded_keys.slot(dbcompiler::rle_run_ends_offset).buffer.data()),
+        num_boundaries,
+        stream,
+        mr));
+  }
   stream.synchronize();
 
   std::vector<std::unique_ptr<Column>> columns;
@@ -129,6 +143,48 @@ std::unique_ptr<Table> make_rle_probe_chunk(std::vector<int64_t> const& keys,
     DataType{DataType::INT64}, static_cast<SizeType>(keys.size()), std::move(encoded_keys)));
   columns.push_back(dbcompiler::test::make_int64_column(thresholds, stream));
   return std::make_unique<Table>(static_cast<SizeType>(keys.size()), std::move(columns));
+}
+
+/// Four runs of 32 rows keyed 1 through 4, with the thresholds arranged so that keys 1, 2 and 3
+/// each have exactly one row satisfying `build_value > threshold` and key 4 has none.
+std::pair<std::vector<int64_t>, std::vector<int64_t>> make_probe_scenario()
+{
+  constexpr SizeType rows_per_run = 32;
+  std::vector<int64_t> keys(4 * rows_per_run);
+  std::vector<int64_t> thresholds(4 * rows_per_run);
+  std::vector<int64_t> const default_thresholds = {1'001, 2'000, 1'000'000, 5'000'000};
+  for (SizeType run_idx = 0; run_idx < 4; ++run_idx) {
+    for (SizeType row_in_run = 0; row_in_run < rows_per_run; ++row_in_run) {
+      SizeType const row_idx = run_idx * rows_per_run + row_in_run;
+      keys[row_idx]          = static_cast<int64_t>(run_idx + 1);
+      thresholds[row_idx]    = default_thresholds[run_idx];
+    }
+  }
+  thresholds[rows_per_run - 1]     = 999;
+  thresholds[rows_per_run]         = 1'999;
+  thresholds[2 * rows_per_run]     = 999'999;
+  thresholds[4 * rows_per_run - 1] = 5'000'001;
+  return {std::move(keys), std::move(thresholds)};
+}
+
+/// Drains the emit operator, returning the ids of the build rows the probe marked, in order.
+std::vector<int32_t> drain_matched_ids(RleSemiJoinBuildLeftEmitOperator& emit,
+                                       rmm::cuda_stream_view stream,
+                                       rmm::device_async_resource_ref mr)
+{
+  std::vector<int32_t> matched_ids;
+  while (true) {
+    std::unique_ptr<Table> output;
+    OperatorState const emit_state = emit.execute(nullptr, output, stream, mr);
+    if (output != nullptr) {
+      std::vector<int32_t> const chunk_ids =
+        dbcompiler::test::join::gather_pos_list_column<int32_t>(output->column(0), stream);
+      matched_ids.insert(matched_ids.end(), chunk_ids.begin(), chunk_ids.end());
+    }
+    if (emit_state == OperatorState::finished) { break; }
+  }
+  std::sort(matched_ids.begin(), matched_ids.end());
+  return matched_ids;
 }
 
 TEST_F(RleSemiJoinBuildLeftTest, ResidualUsesCompressionMetadataForMatchedBuildChunk)
@@ -162,23 +218,7 @@ TEST_F(RleSemiJoinBuildLeftTest, ResidualUsesCompressionMetadataForMatchedBuildC
   probe_code.compile();
   RleSemiJoinBuildLeftProbeOperator probe(&probe_code, &build);
 
-  constexpr SizeType rows_per_run = 32;
-  std::vector<int64_t> probe_keys(4 * rows_per_run);
-  std::vector<int64_t> probe_thresholds(4 * rows_per_run);
-  std::vector<int64_t> const default_thresholds = {1'001, 2'000, 1'000'000, 5'000'000};
-  for (SizeType run_idx = 0; run_idx < 4; ++run_idx) {
-    for (SizeType row_in_run = 0; row_in_run < rows_per_run; ++row_in_run) {
-      SizeType const row_idx    = run_idx * rows_per_run + row_in_run;
-      probe_keys[row_idx]       = static_cast<int64_t>(run_idx + 1);
-      probe_thresholds[row_idx] = default_thresholds[run_idx];
-    }
-  }
-  // Keys 1, 2, and 3 each have one row satisfying build_value > threshold. Key 4 has none.
-  probe_thresholds[rows_per_run - 1]     = 999;
-  probe_thresholds[rows_per_run]         = 1'999;
-  probe_thresholds[2 * rows_per_run]     = 999'999;
-  probe_thresholds[4 * rows_per_run - 1] = 5'000'001;
-
+  auto const [probe_keys, probe_thresholds] = make_probe_scenario();
   std::unique_ptr<Table> probe_output;
   OperatorState const probe_state =
     probe.execute(make_rle_probe_chunk(probe_keys, probe_thresholds, stream(), mr()),
@@ -189,20 +229,48 @@ TEST_F(RleSemiJoinBuildLeftTest, ResidualUsesCompressionMetadataForMatchedBuildC
   EXPECT_EQ(probe_output, nullptr);
 
   RleSemiJoinBuildLeftEmitOperator emit(&build, &probe);
-  std::vector<int32_t> matched_ids;
-  while (true) {
-    std::unique_ptr<Table> output;
-    OperatorState const emit_state = emit.execute(nullptr, output, stream(), mr());
-    if (output != nullptr) {
-      std::vector<int32_t> const chunk_ids =
-        dbcompiler::test::join::gather_pos_list_column<int32_t>(output->column(0), stream());
-      matched_ids.insert(matched_ids.end(), chunk_ids.begin(), chunk_ids.end());
-    }
-    if (emit_state == OperatorState::finished) { break; }
-  }
+  EXPECT_EQ(drain_matched_ids(emit, stream(), mr()), (std::vector<int32_t>{10, 20, 30}));
+}
 
-  std::sort(matched_ids.begin(), matched_ids.end());
-  EXPECT_EQ(matched_ids, (std::vector<int32_t>{10, 20, 30}));
+TEST_F(RleSemiJoinBuildLeftTest, DeltaBitpackedRunEndsProbeTheSameAsPlainOnes)
+{
+  // The probe kernel indexes the boundaries by run and knows nothing about codecs, so the operator
+  // restores a delta-bitpacked boundary stream before building the layout it launches with. Same
+  // scenario as above, one encoding lower, and the same rows have to come out.
+  JoinBuildCodeContainer build_code(NvrtcSource{build_hasher_source, "row_hash_left.cu"},
+                                    JoinBuildSide::left);
+  build_code.compile();
+  JoinBuildMultiChunkOperator build(
+    &build_code, /*build_output_column_indices=*/{2u}, {DataType{DataType::INT32}});
+
+  std::unique_ptr<Table> ignored_output;
+  build.execute(make_build_chunk({1, 2}, {1'000, 2'000}, {10, 20}, stream(), mr()),
+                ignored_output,
+                stream(),
+                mr());
+  build.execute(make_build_chunk({3, 4}, {1'000'000, 5'000'000}, {30, 40}, stream(), mr()),
+                ignored_output,
+                stream(),
+                mr());
+  build.finalize(stream(), mr());
+
+  RleSemiJoinBuildLeftProbeCodeContainer probe_code(
+    NvrtcSource{rle_probe_hash_source, "rle_probe_hash.cu"},
+    NvrtcSource{compressed_build_residual_source, "rle_probe_residual.cu"});
+  probe_code.compile();
+  RleSemiJoinBuildLeftProbeOperator probe(&probe_code, &build);
+
+  auto const [probe_keys, probe_thresholds] = make_probe_scenario();
+  std::unique_ptr<Table> probe_input =
+    make_rle_probe_chunk(probe_keys, probe_thresholds, stream(), mr(), /*delta_run_ends=*/true);
+  ASSERT_EQ(probe_input->column(0)->data_spec().serialize(), "rle(plain,delta_bitpack)");
+
+  std::unique_ptr<Table> probe_output;
+  EXPECT_EQ(probe.execute(std::move(probe_input), probe_output, stream(), mr()),
+            OperatorState::finished);
+
+  RleSemiJoinBuildLeftEmitOperator emit(&build, &probe);
+  EXPECT_EQ(drain_matched_ids(emit, stream(), mr()), (std::vector<int32_t>{10, 20, 30}));
 }
 
 }  // namespace

@@ -147,6 +147,23 @@ class EncodedSequence {
   [[nodiscard]] EncodedSequence release_subtree(unsigned int preorder_offset);
 
   /**
+   * @brief Swaps the subtree rooted at `preorder_offset` for `replacement`, in place.
+   *
+   * `replacement` may be any shape and node count; the spec is renumbered around its slots, so the
+   * offsets after it shift. Its buffers are moved in, and the slots outside the subtree are left
+   * alone.
+   *
+   * The old subtree's payloads are released here; call `set_stream` first if device work still in
+   * flight reads them.
+   *
+   * @throw LogicError if either sequence is empty or the offset names no node of this one.
+   *
+   * @param[in] preorder_offset Pre-order position of the subtree being replaced.
+   * @param[in] replacement     Sequence to put there.
+   */
+  void replace_subtree(unsigned int preorder_offset, EncodedSequence replacement);
+
+  /**
    * @brief Copies every slot's bytes into `mr`, sharing the shape and preserving the metadata.
    */
   [[nodiscard]] EncodedSequence copy(rmm::cuda_stream_view stream,

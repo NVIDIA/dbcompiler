@@ -10,6 +10,7 @@
  * its affiliates is strictly prohibited.
  */
 
+#include <dbcompiler/compression/delta_bitpack.hpp>
 #include <dbcompiler/compression/rle.hpp>
 #include <dbcompiler/error.hpp>
 #include <dbcompiler/table/column.hpp>
@@ -21,6 +22,7 @@
 #include <limits>
 #include <memory>
 #include <utility>
+#include <variant>
 
 namespace dbcompiler {
 
@@ -55,18 +57,29 @@ void check_buffer_invariants(DataType type,
   // -- which is exactly what peeling an RLE node's run values produces -- they become properties of
   // individual nodes instead.
   CodecKind const data_kind = data.spec().kind();
-  if (data_kind == CodecKind::for_bitpack) {
+  if (data_kind == CodecKind::for_bitpack || data_kind == CodecKind::delta_bitpack) {
     auto const type_id = type.type_id();
     DBCOMPILER_EXPECTS(type_id == DataType::INT32 || type_id == DataType::DATE ||
                          type_id == DataType::INT64 || type_id == DataType::DECIMAL64,
-                       "FOR-bitpack supports only INT32/DATE/INT64/DECIMAL64 columns",
+                       "bit-packing supports only INT32/DATE/INT64/DECIMAL64 columns",
                        NotImplementedError);
     DBCOMPILER_EXPECTS(
-      !type.nullable(), "FOR-bitpack columns must be non-nullable", NotImplementedError);
+      !type.nullable(), "bit-packed columns must be non-nullable", NotImplementedError);
     DBCOMPILER_EXPECTS(
-      validity.empty(), "FOR-bitpack columns must not carry a validity mask", NotImplementedError);
+      validity.empty(), "bit-packed columns must not carry a validity mask", NotImplementedError);
     DBCOMPILER_EXPECTS(
-      !has_pos_list, "FOR-bitpack columns must not carry a position list", NotImplementedError);
+      !has_pos_list, "bit-packed columns must not carry a position list", NotImplementedError);
+    if (data_kind == CodecKind::delta_bitpack) {
+      // The payload says nothing about itself, and unlike the FOR codecs it does not even say how
+      // many elements it holds: the width has to be one the element type can hold a delta in, and
+      // the bytes have to be the ones `num_rows` deltas of that width occupy.
+      DeltaBitpackMetadata const params = data.slot(0).metadata.delta_bitpack;
+      DBCOMPILER_EXPECTS(params.bit_width <= 8 * elem_size,
+                         "DELTA_BITPACK bit_width must fit the element type");
+      DBCOMPILER_EXPECTS(num_rows == 0 || data.slot(0).buffer.size() >=
+                                            delta_bitpack_payload_bytes(num_rows, params.bit_width),
+                         "DELTA_BITPACK payload is smaller than the rows it must cover");
+    }
     
     return;
   }
@@ -81,6 +94,19 @@ void check_buffer_invariants(DataType type,
                        "an RLE node carries a run count, not a payload of its own");
     DBCOMPILER_EXPECTS(num_rows == 0 || !data.slot(rle_run_ends_offset).buffer.empty(),
                        "an RLE column with rows must have run boundaries");
+    if (num_rows > 0 &&
+        data.spec().node_at(rle_run_ends_offset).kind() == CodecKind::delta_bitpack) {
+      // One boundary per run plus the row-count sentinel, all of them SizeType. The run count lives
+      // in the interior node, so it is what says how much of this payload has to be there.
+      EncodedSlot const& run_ends   = data.slot(rle_run_ends_offset);
+      SizeType const num_boundaries = data.slot(rle_node_offset).metadata.rle.num_runs + 1;
+      unsigned int const bit_width  = run_ends.metadata.delta_bitpack.bit_width;
+      DBCOMPILER_EXPECTS(bit_width <= 8 * sizeof(SizeType),
+                         "DELTA_BITPACK run-boundary bit_width must fit a SizeType");
+      DBCOMPILER_EXPECTS(
+        run_ends.buffer.size() >= delta_bitpack_payload_bytes(num_boundaries, bit_width),
+        "DELTA_BITPACK run-boundary payload is smaller than the run count needs");
+    }
     return;
   }
 
@@ -166,6 +192,34 @@ void* Column::mutable_data()
 {
   DBCOMPILER_EXPECTS(owns_data(), "mutable_data() requires an owning column");
   return data_.slot(0).buffer.mutable_data();
+}
+
+void Column::decode_rle_run_ends(rmm::cuda_stream_view stream, rmm::device_async_resource_ref mr)
+{
+  DBCOMPILER_EXPECTS(data_.spec().kind() == CodecKind::rle,
+                     "Column::decode_rle_run_ends: column is not RLE-encoded");
+  RleSpec const& node = std::get<RleSpec>(data_.spec().node());
+  if (node.run_ends->is_plain()) { return; }
+  DBCOMPILER_EXPECTS(node.run_ends->kind() == CodecKind::delta_bitpack,
+                     "Column::decode_rle_run_ends: this run-boundary encoding cannot be restored",
+                     NotImplementedError);
+  // `rle_run_ends_offset` names the boundary slot only while the run values occupy a single node.
+  DBCOMPILER_EXPECTS(node.run_values->num_nodes() == 1,
+                     "Column::decode_rle_run_ends: an RLE tree with a cascade under its run values "
+                     "is not supported",
+                     NotImplementedError);
+  SizeType const count              = data_.slot(rle_node_offset).metadata.rle.num_runs + 1;
+  EncodedSlot const& run_ends       = data_.slot(rle_run_ends_offset);
+  DeltaBitpackMetadata const params = run_ends.metadata.delta_bitpack;
+  DBCOMPILER_EXPECTS(
+    run_ends.buffer.size() >= delta_bitpack_payload_bytes(count, params.bit_width),
+    "Column::decode_rle_run_ends: the payload is smaller than the run count needs");
+
+  Buffer boundaries =
+    decode_delta_bitpack<SizeType>(run_ends.buffer.data(), params, count, stream, mr);
+  // The decode still reads the payload on `stream`; order its release after that.
+  data_.set_stream(stream);
+  data_.replace_subtree(rle_run_ends_offset, std::move(boundaries));
 }
 
 void Column::reindex(std::shared_ptr<PositionList> pos_list)

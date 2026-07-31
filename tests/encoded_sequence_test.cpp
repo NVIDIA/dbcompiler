@@ -204,6 +204,51 @@ TEST_F(EncodedSequenceTest, ReleasingRejectsOffsetsThatNameNoNode)
   EXPECT_THROW((void)empty.release_subtree(0), dbcompiler::LogicError);
 }
 
+TEST_F(EncodedSequenceTest, ReplacingANestedSubtreeRenumbersAroundItAndLeavesSiblingsAlone)
+{
+  // The decode-in-place shape: one stream of a tree is swapped for another encoding of the same
+  // elements, here an inner RLE subtree for a single plain leaf, and the rest of the tree stands.
+  std::vector<EncodedSlot> slots;
+  slots.push_back(EncodedSlot{Buffer{}, CompressionMetadata{.rle = {2}}});  // outer node
+  slots.push_back(EncodedSlot{Buffer{}, CompressionMetadata{.rle = {5}}});  // inner node
+  slots.push_back(
+    EncodedSlot{device_buffer({7}, stream()), CompressionMetadata{}});  // inner values
+  slots.push_back(EncodedSlot{device_buffer({8}, stream()), CompressionMetadata{}});  // inner ends
+  slots.push_back(EncodedSlot{device_buffer({9}, stream()), CompressionMetadata{}});  // outer ends
+  EncodedSequence sequence{rle_spec(rle_spec(plain_spec(), plain_spec()), plain_spec()),
+                           std::move(slots)};
+  void const* const outer_ends = sequence.slot(4).buffer.data();
+
+  Buffer replacement_buffer     = device_buffer({70, 71, 72}, stream());
+  void const* const replacement = replacement_buffer.data();
+  sequence.replace_subtree(
+    1,
+    make_leaf_sequence(
+      for_bitpack_spec(), std::move(replacement_buffer), CompressionMetadata{.packed = {70, 2}}));
+
+  // Three nodes became one, so the shape shrank and what followed the replacement moved up with it.
+  EXPECT_EQ(sequence.spec().serialize(), "rle(for_bitpack,plain)");
+  EXPECT_EQ(sequence.num_slots(), 3u);
+  EXPECT_EQ(sequence.spec().node_at(2).kind(), CodecKind::plain);
+  EXPECT_EQ(sequence.slot(0).metadata.rle.num_runs, 2u);
+  // The replacement's payload was moved in, and the untouched sibling is the same allocation.
+  EXPECT_EQ(sequence.slot(1).buffer.data(), replacement);
+  EXPECT_EQ(sequence.slot(1).metadata.packed.bit_width, 2u);
+  EXPECT_EQ(sequence.slot(2).buffer.data(), outer_ends);
+  EXPECT_EQ(read_back(sequence.slot(2).buffer, stream()), (std::vector<int64_t>{9}));
+}
+
+TEST_F(EncodedSequenceTest, ReplacingRejectsOffsetsThatNameNoNode)
+{
+  EncodedSequence sequence = make_rle_sequence(stream());
+  EXPECT_THROW(sequence.replace_subtree(3, device_buffer({1}, stream())), dbcompiler::LogicError);
+  EXPECT_THROW(sequence.replace_subtree(0, EncodedSequence{}), dbcompiler::LogicError);
+  EXPECT_EQ(sequence.num_slots(), 3u);  // A rejected replacement leaves the sequence intact.
+
+  EncodedSequence empty;
+  EXPECT_THROW(empty.replace_subtree(0, device_buffer({1}, stream())), dbcompiler::LogicError);
+}
+
 TEST_F(EncodedSequenceTest, CopyingDuplicatesEveryPayloadAndSharesTheShape)
 {
   EncodedSequence sequence = make_rle_sequence(stream());

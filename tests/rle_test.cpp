@@ -53,17 +53,33 @@ std::vector<T> read_back(void const* device_data, std::size_t count, rmm::cuda_s
   return host;
 }
 
+/// Encodes `values` as RLE, then packs the run boundaries when `delta_run_ends` asks for it, which
+/// is the two-step the loader performs to reach `rle(plain,delta_bitpack)`.
 EncodedSequence encode(std::vector<int64_t> const& values,
                        rmm::cuda_stream_view stream,
-                       rmm::device_async_resource_ref mr)
+                       rmm::device_async_resource_ref mr,
+                       bool delta_run_ends = false)
 {
   std::unique_ptr<rmm::device_buffer> device_values =
     dbcompiler::test::copy_host_to_device(values, stream);
   stream.synchronize();
-  return dbcompiler::encode_rle<int64_t>(static_cast<int64_t const*>(device_values->data()),
-                                         static_cast<SizeType>(values.size()),
-                                         stream,
-                                         mr);
+  EncodedSequence encoded =
+    dbcompiler::encode_rle<int64_t>(static_cast<int64_t const*>(device_values->data()),
+                                    static_cast<SizeType>(values.size()),
+                                    stream,
+                                    mr);
+  if (delta_run_ends) {
+    SizeType const num_boundaries =
+      encoded.slot(dbcompiler::rle_node_offset).metadata.rle.num_runs + 1;
+    encoded.replace_subtree(
+      dbcompiler::rle_run_ends_offset,
+      dbcompiler::encode_delta_bitpack<SizeType>(
+        static_cast<SizeType const*>(encoded.slot(dbcompiler::rle_run_ends_offset).buffer.data()),
+        num_boundaries,
+        stream,
+        mr));
+  }
+  return encoded;
 }
 
 TEST_F(RleTest, EncodingProducesTwoStreamsUnderOneInteriorNode)
@@ -171,6 +187,67 @@ TEST_F(RleTest, PeelingRefusesATreeWhoseOwnStreamsAreEncoded)
     static_cast<SizeType const*>(device_rows->data()), static_cast<SizeType>(rows.size()), mr()));
 
   EXPECT_THROW(column->decode_rle_to_pos_list(stream(), mr()), dbcompiler::NotImplementedError);
+}
+
+TEST_F(RleTest, DeltaBitpackedBoundariesRestoreToThePlainOnes)
+{
+  // The one encoded child there is. Only the boundary stream changes shape: the run count and the
+  // run values are what the plain encoder produces, and stay where they were.
+  std::vector<int64_t> const values = {7, 7, 7, 7, 7, 9, 9, 9, 4, 4, 4, 4, 9, 9, 9, 9, 9, 9, 9, 9};
+  auto column = std::make_unique<Column>(DataType{DataType::INT64},
+                                         static_cast<SizeType>(values.size()),
+                                         encode(values, stream(), mr(), /*delta_run_ends=*/true));
+
+  EncodedSequence const& encoded = column->data_sequence();
+  EXPECT_EQ(encoded.spec().serialize(), "rle(plain,delta_bitpack)");
+  EXPECT_EQ(encoded.num_slots(), 3u);
+  EXPECT_EQ(encoded.slot(dbcompiler::rle_node_offset).metadata.rle.num_runs, 4u);
+  EXPECT_EQ(
+    read_back<int64_t>(encoded.slot(dbcompiler::rle_run_values_offset).buffer.data(), 4u, stream()),
+    (std::vector<int64_t>{7, 9, 4, 9}));
+  // Boundaries start at row 0 and the widest gap of {5, 3, 4, 8} needs four unsigned bits.
+  dbcompiler::DeltaBitpackMetadata const params =
+    encoded.slot(dbcompiler::rle_run_ends_offset).metadata.delta_bitpack;
+  EXPECT_EQ(params.base_value_bits, 0u);
+  EXPECT_EQ(params.bit_width, 4u);
+
+  void const* const run_values = encoded.slot(dbcompiler::rle_run_values_offset).buffer.data();
+  column->decode_rle_run_ends(stream(), mr());
+  stream().synchronize();
+
+  // What comes back is an ordinary RLE tree, boundaries and all, and its sibling stream never
+  // moved.
+  EXPECT_EQ(encoded.spec().serialize(), "rle(plain,plain)");
+  EXPECT_EQ(encoded.num_slots(), 3u);
+  EXPECT_EQ(encoded.slot(dbcompiler::rle_run_values_offset).buffer.data(), run_values);
+  EXPECT_EQ(
+    read_back<SizeType>(encoded.slot(dbcompiler::rle_run_ends_offset).buffer.data(), 5u, stream()),
+    (std::vector<SizeType>{0, 5, 8, 12, 20}));
+}
+
+TEST_F(RleTest, AColumnWithDeltaBitpackedBoundariesMaterializesLikeAnyOther)
+{
+  // The Q21 path: the boundaries stay packed until the first thing that needs a run, which for a
+  // reindexed column is the binary search inside the peel.
+  std::vector<int64_t> const values = {7, 7, 7, 7, 7, 9, 9, 9, 4, 4, 4, 4, 9, 9, 9, 9, 9, 9, 9, 9};
+  auto column = std::make_unique<Column>(DataType{DataType::INT64},
+                                         static_cast<SizeType>(values.size()),
+                                         encode(values, stream(), mr(), /*delta_run_ends=*/true));
+
+  std::vector<SizeType> const rows = {0, 4, 5, 7, 8, 11, 12, 19};
+  std::unique_ptr<rmm::device_buffer> device_rows =
+    dbcompiler::test::copy_host_to_device(rows, stream());
+  stream().synchronize();
+  column->reindex(PositionList::borrow(
+    static_cast<SizeType const*>(device_rows->data()), static_cast<SizeType>(rows.size()), mr()));
+
+  column->materialize(stream(), mr());
+  stream().synchronize();
+
+  EXPECT_TRUE(column->data_spec().is_plain());
+  EXPECT_EQ(column->pos_list(), nullptr);
+  EXPECT_EQ(read_back<int64_t>(column->data(), rows.size(), stream()),
+            (std::vector<int64_t>{7, 7, 9, 9, 4, 4, 9, 9}));
 }
 
 TEST_F(RleTest, APositionListCannotCarryAMultiNodeEncoding)

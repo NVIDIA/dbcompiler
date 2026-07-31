@@ -254,7 +254,8 @@ llvm::Value* DualIndexAccess::emit_slot_value(llvm::IRBuilder<>& builder,
       return emit_for_bitpack_decode(
         builder, base_ptr, row_idx, metadata.first, metadata.second, elem_ty);
     }
-    case CodecKind::rle: break;
+    case CodecKind::rle:
+    case CodecKind::delta_bitpack: break;
   }
   throw NotImplementedError{"DualIndexAccess: unsupported slot codec"};
 }

@@ -66,6 +66,7 @@ AccessClass CodecSpec::access_class() const
   switch (kind()) {
     case CodecKind::plain:
     case CodecKind::for_bitpack:
+    case CodecKind::delta_bitpack: return AccessClass::sequential;
     case CodecKind::rle: {
       RleSpec const& rle = std::get<RleSpec>(node_);
       // The binary search needs to land on an arbitrary run end; without that there is no way in
@@ -83,6 +84,7 @@ std::string CodecSpec::serialize() const
   switch (kind()) {
     case CodecKind::plain: return "plain";
     case CodecKind::for_bitpack: return "for_bitpack";
+    case CodecKind::delta_bitpack: return "delta_bitpack";
     case CodecKind::rle: {
       RleSpec const& rle = std::get<RleSpec>(node_);
       return "rle(" + rle.run_values->serialize() + "," + rle.run_ends->serialize() + ")";
@@ -111,6 +113,36 @@ std::shared_ptr<CodecSpec const> CodecSpec::subtree(std::shared_ptr<CodecSpec co
   return rebase(owning_node_at(spec, preorder_offset), 0);
 }
 
+std::shared_ptr<CodecSpec const> CodecSpec::replace_subtree(
+  std::shared_ptr<CodecSpec const> const& spec,
+  unsigned int preorder_offset,
+  std::shared_ptr<CodecSpec const> const& replacement)
+{
+  DBCOMPILER_EXPECTS(spec != nullptr && replacement != nullptr,
+                     "CodecSpec::replace_subtree: spec and replacement must not be null");
+  DBCOMPILER_EXPECTS(replacement->preorder_offset_ == 0,
+                     "CodecSpec::replace_subtree: replacement must be the root of its tree");
+  DBCOMPILER_EXPECTS(preorder_offset >= spec->preorder_offset_ &&
+                       preorder_offset < spec->preorder_offset_ + spec->num_nodes_,
+                     "CodecSpec::replace_subtree: pre-order offset is outside this subtree");
+  if (preorder_offset == spec->preorder_offset_) {
+    return rebase(replacement, spec->preorder_offset_);
+  }
+
+  // RLE is the only interior node, so descending means picking one of its two children. Factor the
+  // child traversal out if a second composite codec is ever added.
+  DBCOMPILER_EXPECTS(spec->kind() == CodecKind::rle,
+                     "CodecSpec::replace_subtree: only an RLE node has children to descend into");
+  RleSpec replaced = std::get<RleSpec>(spec->node_);
+  if (preorder_offset < replaced.run_ends->preorder_offset_) {
+    replaced.run_values = replace_subtree(replaced.run_values, preorder_offset, replacement);
+  } else {
+    replaced.run_ends = replace_subtree(replaced.run_ends, preorder_offset, replacement);
+  }
+  return std::shared_ptr<CodecSpec const>{
+    new CodecSpec{Node{std::move(replaced)}, spec->preorder_offset_}};
+}
+
 std::shared_ptr<CodecSpec const> plain_spec()
 {
   // Shape carries no per-column state, so every plain sequence in the process shares one node.
@@ -123,6 +155,13 @@ std::shared_ptr<CodecSpec const> for_bitpack_spec()
 {
   static std::shared_ptr<CodecSpec const> const spec =
     std::make_shared<CodecSpec const>(CodecSpec::Node{ForBitpackSpec{}});
+  return spec;
+}
+
+std::shared_ptr<CodecSpec const> delta_bitpack_spec()
+{
+  static std::shared_ptr<CodecSpec const> const spec =
+    std::make_shared<CodecSpec const>(CodecSpec::Node{DeltaBitpackSpec{}});
   return spec;
 }
 

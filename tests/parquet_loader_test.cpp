@@ -674,4 +674,77 @@ TEST_F(ParquetLoaderTest, DictForBitpackEncodesAndRoundTrips)
   EXPECT_EQ(round_tripped, input_values);
 }
 
+// The three places a catalog can ask for the delta codec: a value stream, a dictionary's codes, and
+// an RLE tree's run boundaries. Nothing here chooses it -- the loader applies the shape the schema
+// names -- so what this pins down is that the request reaches each of the three.
+TEST_F(ParquetLoaderTest, DeltaBitpackAppliesWhereverTheCatalogAsksForIt)
+{
+  // Long runs of a slowly rising value: run-rich enough for RLE, and small enough between rows that
+  // the deltas are narrow either way.
+  std::vector<int64_t> input_values(600);
+  for (std::size_t row_idx = 0; row_idx < input_values.size(); ++row_idx) {
+    input_values[row_idx] = static_cast<int64_t>(row_idx / 20) * 3;
+  }
+  std::string const path = make_path("delta_bitpack.parquet");
+  write_single_column_parquet(path,
+                              "col",
+                              cudf::data_type{cudf::type_id::INT64},
+                              input_values,
+                              /*row_group_size_rows=*/128,
+                              stream());
+
+  auto const load_and_check = [&](CatalogColumnSchema schema, auto&& check) {
+    dbcompiler::Catalog catalog;
+    catalog.register_table("t", {std::move(schema)});
+    dbcompiler::load_parquet_to_catalog(
+      catalog, "t", {path}, {"col"}, /*soft_row_limit=*/10'000, stream(), mr(), mr());
+    stream().synchronize();
+    ASSERT_EQ(total_rows(catalog, "t"), input_values.size());
+    for (auto const& partition : catalog.get_partitions("t")) {
+      check(partition->column(0), partition->num_rows());
+    }
+  };
+
+  std::vector<int64_t> round_tripped;
+  load_and_check({"a", DataType{DataType::INT64}, dbcompiler::delta_bitpack_spec()},
+                 [&](dbcompiler::Column const* column, SizeType num_rows) {
+                   ASSERT_EQ(column->data_spec().kind(), dbcompiler::CodecKind::delta_bitpack);
+                   dbcompiler::Buffer const decoded =
+                     dbcompiler::decode_delta_bitpack(column->data(),
+                                                      column->data_metadata().delta_bitpack,
+                                                      column->type(),
+                                                      num_rows,
+                                                      stream(),
+                                                      mr());
+                   std::vector<int64_t> chunk(num_rows);
+                   DBCOMPILER_CUDA_TRY(cudaMemcpyAsync(chunk.data(),
+                                                       decoded.data(),
+                                                       chunk.size() * sizeof(int64_t),
+                                                       cudaMemcpyDeviceToHost,
+                                                       stream().value()));
+                   stream().synchronize();
+                   round_tripped.insert(round_tripped.end(), chunk.begin(), chunk.end());
+                 });
+  EXPECT_EQ(round_tripped, input_values);
+
+  load_and_check({"a",
+                  DataType{DataType::INT64},
+                  dbcompiler::plain_spec(),
+                  /*has_pos_list=*/true,
+                  dbcompiler::delta_bitpack_spec()},
+                 [](dbcompiler::Column const* column, SizeType) {
+                   EXPECT_FALSE(column->is_data_compressed());
+                   ASSERT_NE(column->pos_list(), nullptr);
+                   EXPECT_EQ(column->pos_list()->spec().kind(),
+                             dbcompiler::CodecKind::delta_bitpack);
+                 });
+
+  load_and_check({"a",
+                  DataType{DataType::INT64},
+                  dbcompiler::rle_spec(dbcompiler::plain_spec(), dbcompiler::delta_bitpack_spec())},
+                 [](dbcompiler::Column const* column, SizeType) {
+                   EXPECT_EQ(column->data_spec().serialize(), "rle(plain,delta_bitpack)");
+                 });
+}
+
 }  // namespace

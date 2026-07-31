@@ -151,6 +151,22 @@ class PositionList {
                                                    rmm::device_async_resource_ref mr) const;
 
   /**
+   * @brief Restores the indices to something that can be gathered through, if they are not already.
+   *
+   * A position list is a map read at arbitrary offsets, so an encoding that cannot serve an
+   * arbitrary index -- a delta-bitpacked index stream, whose element is the sum of everything
+   * before it -- has to be undone before the indices are used at all. This is that decode, done
+   * once and in place: the logical indices are unchanged, so every column sharing this list sees
+   * the restored form.
+   *
+   * Encodings a gather can read directly, dense or FOR-bitpacked, are left as they are.
+   *
+   * @param[in] stream CUDA stream for the decode.
+   * @param[in] mr     Device memory resource for the restored indices.
+   */
+  void decode_indices(rmm::cuda_stream_view stream, rmm::device_async_resource_ref mr);
+
+  /**
    * @brief Retargets the stream on which the owning index storage will be deallocated.
    *
    * Use this to order the release of the indices after asynchronous work still reading them, such

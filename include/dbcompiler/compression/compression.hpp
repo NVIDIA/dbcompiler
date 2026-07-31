@@ -28,6 +28,18 @@ struct FixedWidthMetadata {
   unsigned int reserved = 0;  ///< Reserved for metadata alignment. Must be zero.
 };
 
+/**
+ * @brief Metadata variant for a DELTA_BITPACK node.
+ *
+ * The payload holds only the packed deltas, so the first element lives here. The layout the two
+ * fields describe is in `compression/delta_bitpack.hpp`.
+ */
+struct DeltaBitpackMetadata {
+  unsigned long long base_value_bits = 0;  ///< Bit pattern of element 0 in the element's type.
+  unsigned int bit_width             = 0;  ///< Bits per packed delta; 0 when every delta is zero.
+  unsigned int reserved = 0;  ///< Reserved for metadata alignment. Must be zero.
+};
+
 /// @brief Metadata variant for a run-length-encoded node.
 struct RleMetadata {
   unsigned int num_runs = 0;  ///< Number of runs in the payload.
@@ -35,6 +47,7 @@ struct RleMetadata {
 
 union CompressionMetadata {
   FixedWidthMetadata packed{};            ///< Plain / FOR-bitpacked.
+  DeltaBitpackMetadata delta_bitpack;     ///< Adjacent-delta bit-packed.
   RleMetadata rle;                        ///< Run-length encoded.
 };
 

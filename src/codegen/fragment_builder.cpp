@@ -250,6 +250,18 @@ FragmentBuilder& FragmentBuilder::set_columns(FragmentSide side,
                      "columns cannot be staged");
 
   validate_column_descriptors(descriptors, preload_columns);
+  // A stream reachable only from its start has no generated read to emit, so it is not a shape a
+  // kernel can be built around at all. Refused over every column rather than only the ones a
+  // binding goes on to read, so the mistake surfaces where the shape is declared, and the refusal
+  // names the way out because the fix is a pipeline change and not a fragment change.
+  for (ColumnDescriptor const& descriptor : descriptors) {
+    DBCOMPILER_EXPECTS(descriptor.value_spec->kind() != CodecKind::delta_bitpack &&
+                         descriptor.pos_list_spec->kind() != CodecKind::delta_bitpack,
+                       "FragmentBuilder: generated code cannot read a delta-bitpacked stream at a "
+                       "row; restore the column with a MaterializeOperator before this fragment "
+                       "and describe it as what that leaves behind",
+                       NotImplementedError);
+  }
   SideColumns& columns = sides_[static_cast<std::size_t>(side)];
   // Slot assignment spans the whole side, so it is fixed here rather than per read. It is also
   // what makes a descriptor list a contract: getting one column's shape wrong shifts every later

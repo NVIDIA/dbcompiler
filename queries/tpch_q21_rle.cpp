@@ -97,6 +97,7 @@ constexpr dbcompiler::SizeType chunk_size = 200'000'000;
 
 using dbcompiler::ColumnDescriptor;
 using dbcompiler::DataType;
+using dbcompiler::delta_bitpack_spec;
 using dbcompiler::for_bitpack_spec;
 using dbcompiler::FragmentBuilder;
 using dbcompiler::FragmentKind;
@@ -156,11 +157,12 @@ std::string const hash_left_col0_src = make_int64_join_hasher_src(
 // value from the shared tile.
 /// The lineitem scan. `l_orderkey` (col 0) stays whole-column RLE all the way through the
 /// run-oriented probes, which consume it run by run in the kernel rather than through a fragment;
-/// no fragment here reads it, so its encoding is stated truthfully and simply never resolved.
+/// no fragment here reads it, so its encoding is stated truthfully and simply never resolved. Its
+/// run boundaries are delta-bitpacked, which each consumer undoes on first use.
 std::vector<ColumnDescriptor> lineitem_descriptors()
 {
   return {ColumnDescriptor{.type       = DataType{DataType::INT64},
-                           .value_spec = rle_spec(plain_spec(), plain_spec())},
+                           .value_spec = rle_spec(plain_spec(), delta_bitpack_spec())},
           ColumnDescriptor{.type = DataType{DataType::INT64}, .value_spec = for_bitpack_spec()},
           ColumnDescriptor{.type = DataType{DataType::DATE}, .value_spec = for_bitpack_spec()},
           ColumnDescriptor{.type = DataType{DataType::DATE}, .value_spec = for_bitpack_spec()}};
@@ -441,6 +443,7 @@ int main(int argc, char** argv)
   rmm::device_async_resource_ref storage_mr = memory_resources.storage;
 
   using dbcompiler::DataType;
+  using dbcompiler::delta_bitpack_spec;
   using dbcompiler::for_bitpack_spec;
   using dbcompiler::NvrtcSource;
   using dbcompiler::plain_spec;
@@ -488,7 +491,7 @@ int main(int argc, char** argv)
     "lineitem",
     {"l_orderkey", "l_suppkey", "l_commitdate", "l_receiptdate"},
     {dbcompiler::queries::tpch_table_path(dataset, "lineitem.parquet")},
-    {ColumnEncoding{.value_spec = rle_spec(plain_spec(), plain_spec())},
+    {ColumnEncoding{.value_spec = rle_spec(plain_spec(), delta_bitpack_spec())},
      ColumnEncoding{.value_spec = for_bitpack_spec()},
      ColumnEncoding{.value_spec = for_bitpack_spec()},
      ColumnEncoding{.value_spec = for_bitpack_spec()}},

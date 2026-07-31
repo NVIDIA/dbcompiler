@@ -31,9 +31,10 @@ A `CodecSpec` contains only information that changes generated code: the codec a
 
 - `plain`: a dense, directly indexable sequence.
 - `for_bitpack`: frame-of-reference bit packing.
+- `delta_bitpack`: whole-sequence adjacent-delta bit packing.
 - `rle`: an interior node with a `run_values` child and a `run_ends` child.
 
-RLE children are named because their roles are different. `run_values` holds one value per run, while `run_ends` holds the boundaries used to find a row's run. Modeling them as independent sequences allows the tree to represent shapes such as `rle(for_bitpack,plain)`, even though ingest and generic access currently support only `rle(plain,plain)`.
+RLE children are named because their roles are different. `run_values` holds one value per run, while `run_ends` holds the boundaries used to find a row's run. Modeling them as independent sequences allows the tree to represent shapes such as `rle(for_bitpack,plain)`; ingest produces `rle(plain,plain)` and `rle(plain,delta_bitpack)`, and generic access supports neither.
 
 Specs are immutable and shared. Data-dependent facts such as a reference value, bit width, or run count do not belong in the spec, so columns with the same codec shape can use the same generated kernel. `CodecSpec::serialize()` provides a canonical name for the shape, such as `rle(plain,plain)`.
 
@@ -53,6 +54,8 @@ Each `EncodedSlot` contains a `Buffer` and `CompressionMetadata`. A leaf normall
 
 The pre-order layout also makes a subtree a contiguous slice of slots. `EncodedSequence::release_subtree()` uses that property to move a subtree into a standalone sequence without copying its payload. The current RLE materialization path uses this operation to peel out the run-values stream after mapping logical rows to run indices.
 
+`EncodedSequence::replace_subtree()` is the inverse: it swaps one subtree for another sequence of any shape and node count, renumbers the spec around it with `CodecSpec::replace_subtree()`, and leaves every other slot untouched. This is how one stream of a column is re-encoded in place, which is what decoding a `delta_bitpack` leaf back to a plain one amounts to. Neither operation copies a sibling's payload.
+
 ## Implemented encodings
 
 ### Plain
@@ -69,25 +72,31 @@ The encoder supports `INT32`, `DATE`, `INT64`, and `DECIMAL64`. At ingest, a who
 
 Position-list codes may independently use FOR bit packing. This is how dictionary codes are compressed without introducing a separate combined codec.
 
+### Whole-sequence delta bit packing
+
+`delta_bitpack` stores the first element as a base and bit-packs the differences between adjacent elements. A bit width of zero represents a constant sequence or a single element.
+
+Because each value depends on all preceding differences, the codec supports only whole-sequence decoding, not random access. It can encode column values and position lists, which `Column::materialize()` restores when needed.
+
 ### Run-length encoding
 
-The RLE encoder currently supports non-nullable `INT64` columns and produces `rle(plain,plain)`. It uses three slots:
+The RLE encoder currently supports non-nullable `INT64` columns. It always produces `rle(plain,plain)`; encoding one of the two streams further is a separate step the caller takes on the result, which is how the Parquet loader reaches `rle(plain,delta_bitpack)` when a column's schema asks for it. It uses three slots:
 
 | Pre-order offset | Node | Payload | Metadata |
 |---|---|---|---|
 | 0 | RLE root | none | number of runs |
 | 1 | run values | one `INT64` value per run | none |
-| 2 | run ends | `SizeType[num_runs + 1]` boundaries | none |
+| 2 | run ends | `num_runs + 1` boundaries, plain `SizeType` or delta-bitpacked | the leaf's codec parameters |
 
-The final run-end entry is the total row count, which acts as a sentinel for binary search. The two leaf buffers are separate allocations, so the streams can be addressed and moved independently. The encoder fails loudly when the RLE representation would not be smaller than the dense input because a dense fallback is not implemented.
+The final run-end entry is the total row count, which acts as a sentinel for binary search. The two leaf buffers are separate allocations, so the streams can be addressed and moved independently.
 
-Generic generated column reads do not directly decode RLE. Run-oriented operators can consume its three slots explicitly. When an RLE column has acquired a dense position list and must be materialized, DBCompiler binary-searches the run ends to translate each logical row into a run index, moves the run-values subtree out without copying it, and then uses the ordinary position-list gather path.
+Generic generated column reads do not directly decode RLE. Run-oriented operators can consume its three slots explicitly. When an RLE column has acquired a dense position list and must be materialized, DBCompiler binary-searches the run ends to translate each logical row into a run index, moves the run-values subtree out without copying it, and then uses the ordinary position-list gather path. Both consumers reach an arbitrary boundary, so both restore delta-bitpacked boundaries first.
 
 ### Dictionary representation
 
 Dictionary encoding is represented as a composition of column streams rather than as a codec-tree node. `build_dict()` de-duplicates the original values; the value and optional varlen buffers then hold the distinct dictionary entries, while a position list holds one dictionary code per logical row. `ColumnDescriptor::has_pos_list` records this indirection, and `pos_list_spec` describes the codes.
 
-The dictionary values are currently plain. The codes may be plain or FOR-bitpacked, and generated column access resolves both forms as a gather through the position list. This makes “dictionary with bit-packed codes” the combination of a plain value stream, a position list, and a `for_bitpack` position-list spec rather than a special compression format.
+The dictionary values are currently plain. The codes may be plain, FOR-bitpacked or delta-bitpacked. Generated column access resolves the first two as a gather through the position list; delta-bitpacked codes are restored before the gather rather than read by it. This makes “dictionary with bit-packed codes” the combination of a plain value stream, a position list, and a position-list spec rather than a special compression format.
 
 ## From schema to device memory
 
@@ -120,6 +129,8 @@ Slot existence depends on the schema and codec shape, not on incidental runtime 
 
 The generated access path currently supports plain, FOR-bitpacked value leaves for direct reads, plus plain values gathered through a plain or FOR-bitpacked position list. RLE is handled by run-oriented kernels or by materialization rather than by the generic reader.
 
+A `sequential` codec has no generated read and no prospect of one, so a descriptor naming `delta_bitpack` as a whole value stream or position list is refused when the fragment's columns are declared, whether or not any binding reads that column. The refusal names the fix, which is to restore the column with a `MaterializeOperator` first and describe it as what that leaves behind. A `delta_bitpack` leaf nested inside another codec's tree is a different case and stays describable: nothing reads such a column through a fragment, and its owner restores that child before consuming it.
+
 ## Worked example
 
 Consider an `INT64` column with one million rows and 40,000 runs. The RLE encoder produces the spec `rle(plain,plain)` and an `EncodedSequence` with three slots: an empty root carrying `num_runs = 40000`, a dense 40,000-entry run-values buffer, and a 40,001-entry run-ends buffer.
@@ -132,11 +143,11 @@ If a filter later selects rows from the RLE column, its position list names rows
 
 The data model is more general than the combinations currently executed:
 
-- Value specs can represent nested codec trees, but ingest currently produces only plain leaves, the FOR leaf, and `rle(plain,plain)`.
-- Dictionary encoding is supported outside the value tree as plain distinct values plus a plain or FOR-bitpacked position list of codes.
-- Position lists are encoded sequences but are restricted to one node; plain and FOR-bitpacked indices are supported.
+- Value specs can represent nested codec trees, but ingest currently produces only plain leaves, the FOR leaf, `delta_bitpack`, `rle(plain,plain)` and `rle(plain,delta_bitpack)`.
+- Dictionary encoding is supported outside the value tree as plain distinct values plus a plain, FOR-bitpacked or delta-bitpacked position list of codes.
+- Position lists are encoded sequences but are restricted to one node; plain, FOR-bitpacked and delta-bitpacked indices are supported.
 - Varlen heaps and validity masks are plain buffers.
-- Generic generated reads support plain and FOR values, and dictionary-style gathers into plain values. Cascaded RLE children are not decoded by the generic reader.
-- RLE encoding and materialization support non-nullable `INT64` with plain run values and run ends.
-- `AccessClass` and subtree operations provide the representation needed for selective decoding, but automatic decode placement is not part of the current plan layer.
+- Generic generated reads support plain and FOR values, and dictionary-style gathers into plain values. Neither RLE nor `delta_bitpack` is decoded by the generic reader, and cascaded RLE children are not either.
+- RLE encoding and materialization support non-nullable `INT64` with plain run values, and plain or delta-bitpacked run ends.
+- `delta_bitpack` is restored whole before use rather than read in place, and only where a consumer needs the elements. `AccessClass` and subtree operations provide the representation needed for selective decoding, but automatic decode placement is not part of the current plan layer.
 - Some query and LLVM assembly paths still construct descriptors or codec index sets explicitly. The slot map and access resolver keep their layout and routing decisions centralized once those descriptions are provided.

@@ -309,6 +309,40 @@ TEST(FragmentBuilderTest, ReadingAnUnsupportedlyEncodedColumnStillThrows)
   EXPECT_THROW((void)builder.value_expression(0), dbcompiler::NotImplementedError);
 }
 
+TEST(FragmentBuilderTest, ASequentialStreamIsRejectedEvenWhenUnread)
+{
+  // Unlike an unreadable-but-describable encoding, there is no generated read for a stream
+  // reachable only from its start and no prospect of one, so declaring it is the mistake. The
+  // refusal has to name the way out, because the fix is a pipeline change and not a fragment
+  // change.
+  ColumnDescriptor delta_values = int64_column();
+  delta_values.value_spec       = dbcompiler::delta_bitpack_spec();
+  ColumnDescriptor delta_codes  = int64_column();
+  delta_codes.has_pos_list      = true;
+  delta_codes.pos_list_spec     = dbcompiler::delta_bitpack_spec();
+  for (ColumnDescriptor const& descriptor : {delta_values, delta_codes}) {
+    FragmentBuilder builder{FragmentKind::filter_predicate};
+    try {
+      builder.set_columns(FragmentSide::primary, {descriptor, int64_column()});
+      FAIL() << "declaring a delta-bitpacked stream was accepted";
+    } catch (dbcompiler::NotImplementedError const& error) {
+      EXPECT_NE(std::string{error.what()}.find("MaterializeOperator"), std::string::npos)
+        << error.what();
+    }
+  }
+
+  // A delta leaf inside another codec's tree is a different matter: the column as a whole is not
+  // one a fragment reads, and its owner restores that child before consuming it.
+  ColumnDescriptor delta_run_ends = int64_column();
+  delta_run_ends.value_spec       = rle_spec(plain_spec(), dbcompiler::delta_bitpack_spec());
+  std::string const source = FragmentBuilder{FragmentKind::filter_predicate}
+                               .set_columns(FragmentSide::primary, {delta_run_ends, int64_column()})
+                               .bind("readable", 1)
+                               .set_body("  return readable != 0;")
+                               .render_source();
+  EXPECT_NE(source.find("long long const readable ="), std::string::npos) << source;
+}
+
 TEST(FragmentBuilderTest, MalformedDescriptorsAreRejectedEvenWhenUnread)
 {
   // Well-formedness is a property of the descriptor itself, so it is checked up front for every
@@ -396,6 +430,20 @@ TEST(FragmentBuilderTest, OutputColumnsRejectACompressedValue)
 
   FragmentBuilder builder{FragmentKind::groupby_aggregate_extract};
   EXPECT_THROW(builder.set_output_columns({encoded}), dbcompiler::NotImplementedError);
+
+  // A sequential codec is refused for the same reason as any other compressed one, and has to be
+  // refused in those terms: the input side's advice to restore the column upstream names no fix for
+  // a column this fragment is itself producing.
+  ColumnDescriptor delta_values = int64_column();
+  delta_values.value_spec       = dbcompiler::delta_bitpack_spec();
+
+  FragmentBuilder output_builder{FragmentKind::groupby_aggregate_extract};
+  try {
+    output_builder.set_output_columns({delta_values});
+    FAIL() << "a delta-bitpacked output column was accepted";
+  } catch (dbcompiler::NotImplementedError const& error) {
+    EXPECT_NE(std::string{error.what()}.find("output column"), std::string::npos) << error.what();
+  }
 }
 
 TEST(FragmentBuilderTest, AFragmentKindThatWritesNoOutputRejectsOutputColumns)

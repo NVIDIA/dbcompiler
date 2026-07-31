@@ -164,6 +164,11 @@ target_link_libraries(codec_spec_test PRIVATE dbcompiler GTest::gtest_main)
 gtest_discover_tests(codec_spec_test WORKING_DIRECTORY ${CMAKE_RUNTIME_OUTPUT_DIRECTORY})
 
 
+# Pins the DELTA_BITPACK payload layout: the chosen width, the field sign convention, the decode.
+add_executable(delta_bitpack_test delta_bitpack_test.cpp)
+target_link_libraries(delta_bitpack_test PRIVATE dbcompiler GTest::gtest_main)
+gtest_discover_tests(delta_bitpack_test WORKING_DIRECTORY ${CMAKE_RUNTIME_OUTPUT_DIRECTORY})
+
 # Pins the RLE wire format: the three-node shape, both streams' contents, and the zero-copy peel.
 add_executable(rle_test rle_test.cpp)
 target_link_libraries(rle_test PRIVATE dbcompiler GTest::gtest_main)

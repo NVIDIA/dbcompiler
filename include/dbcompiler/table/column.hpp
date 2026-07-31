@@ -332,6 +332,21 @@ class Column {
   void decode_rle_to_pos_list(rmm::cuda_stream_view stream, rmm::device_async_resource_ref mr);
 
   /**
+   * @brief Ensures this RLE column's run boundaries are plain.
+   *
+   * Plain boundaries are unchanged. Delta-bitpacked boundaries are replaced with their decoded
+   * values without changing the RLE root or run values.
+   *
+   * @throw LogicError if the column is not RLE or its delta payload is too small.
+   * @throw NotImplementedError if the boundary codec is unsupported or run values form a
+   *        multi-node subtree.
+   *
+   * @param[in] stream CUDA stream for decoding.
+   * @param[in] mr     Device memory resource for decoded boundaries.
+   */
+  void decode_rle_run_ends(rmm::cuda_stream_view stream, rmm::device_async_resource_ref mr);
+
+  /**
    * @brief Transfers the column's buffers out as `ColumnContents`.
    *
    * After this call the column is in a moved-from state. Each `Buffer` is forwarded as-is:

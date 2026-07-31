@@ -42,10 +42,10 @@ struct PreloadSpec {
  *     relocated into the memory resource `mr`. Residency is tracked per buffer, so only buffers
  *     that live outside `mr` are copied and a buffer already resident there passes through
  *     untouched.
- *  2. Resolve: each column in the resolve set has its position list resolved in place
- *     (`Column::materialize`), gathering its data (and validity) into `mr` so downstream operators
- *     index it densely instead of resolving a position list on every access. (A still-RLE column
- *     is decoded by `Column::materialize`; see its docs.)
+ *  2. Resolve: `Column::materialize()` decodes a delta-bitpacked value stream and removes any
+ *     position-list indirection, decoding its indices and gathering the selected data when needed.
+ *     The resulting buffers are allocated from `mr`. Sequential streams must be resolved because
+ *     generated access cannot read them directly.
  *
  * A column may appear in either set or both. Because preload runs first, a column that is both
  * preloaded and resolved is gathered from its device-resident copy; the output of both passes is

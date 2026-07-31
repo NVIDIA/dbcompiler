@@ -20,47 +20,48 @@ namespace dbcompiler {
 
 class CodecSpec;
 
-/// Dense, directly indexable elements. The identity encoding, and every tree's base case.
+/**
+ * @brief Describes an unencoded sequence.
+ *
+ * A plain spec is a single leaf with directly indexable elements.
+ */
 struct PlainSpec {};
 
 /**
- * @brief Frame-of-reference bit packing; see `compression/for_bitpack.hpp`.
+ * @brief Describes a frame-of-reference bit-packed sequence.
  *
- * The reference value and the bit width are data, not shape: they live in the node's
- * `EncodedSlot::metadata` and are read by generated code at runtime, so two columns packed to
- * different widths share this spec and the kernel compiled for it.
+ * The reference value and bit width are stored in the encoded slot's metadata.
  */
 struct ForBitpackSpec {};
 
 /**
- * @brief Run-length encoding: a run-values stream and a run-ends stream, encoded independently.
+ * @brief Describes a whole-sequence adjacent-delta bit-packed sequence.
  *
- * The children are named rather than positional because they have roles: `run_values` holds one
- * value per run, and `run_ends` holds the run boundaries a row lookup binary-searches. Either may
- * carry its own encoding, which is the point of the split -- delta-encoding the boundaries while
- * dictionary-encoding the values is a single spec here.
+ * The base value and bit width are stored in the encoded slot's metadata. Individual elements
+ * cannot be read directly; the sequence must be fully decoded before use.
+ */
+struct DeltaBitpackSpec {};
+
+/**
+ * @brief Describes a run-length-encoded sequence.
  *
- * The run count is data, not shape, and lives in the interior node's `EncodedSlot::metadata`.
+ * `run_values` describes the per-run values and `run_ends` describes the run boundaries. The run
+ * count is stored in the encoded slot's metadata.
  */
 struct RleSpec {
   std::shared_ptr<CodecSpec const> run_values;  ///< One value per run.
-  std::shared_ptr<CodecSpec const> run_ends;    ///< Run boundaries, binary-searched by row.
+  std::shared_ptr<CodecSpec const> run_ends;    ///< Run boundaries.
 };
 
-/// The codecs a `CodecSpec` node can hold, in the order of `CodecSpec::Node`'s alternatives.
+/// @brief Identifies the codec stored by a `CodecSpec` node.
 enum class CodecKind {
   plain,
   for_bitpack,
   rle,
+  delta_bitpack,
 };
 
-/**
- * @brief How cheaply an encoding serves the value at an arbitrary row.
- *
- * Ordered by increasing cost, so a composite node's class is the maximum over the parts that a
- * lookup has to touch. A kernel that needs a class its input cannot provide does not decode the
- * column: it replaces the smallest offending subtree with its decoded equivalent.
- */
+/// @brief Identifies the access pattern supported by an encoding.
 enum class AccessClass {
   random,      ///< O(1), e.g. a plain or FOR-bitpacked leaf.
   searchable,  ///< O(log n), e.g. RLE resolved by binary search over its run ends.
@@ -68,31 +69,16 @@ enum class AccessClass {
 };
 
 /**
- * @brief The shape of an encoding: which codecs nest how, and nothing else.
+ * @brief Describes the codec tree for one logical sequence.
  *
- * A spec describes one logical sequence -- a column's values, or its position list. A column is a
- * bundle of parallel streams (values, validity, varlen heap, position list) and each carries its
- * own spec; nothing about validity or varlen ever appears inside a value tree.
- *
- * Specs hold exactly what code generation branches on. Data-dependent scalars (`min_val`,
- * `bit_width`, `num_runs`) are deliberately absent: they live in `EncodedSlot::metadata` and are
- * read at runtime, so one compiled kernel serves every column of the same shape. That is also why
- * a spec is immutable and shared by `shared_ptr`: the catalog names an encoding before any data
- * exists. `serialize()` names a shape and nothing else, so anything keyed on it -- file metadata,
- * or a cache that is not already keyed on generated source -- is keyed on exactly what matters.
- *
- * Every node knows its depth-first pre-order position in the tree it belongs to. This numbering is
- * the contract with the kernel boundary: a column's nodes occupy consecutive `ColumnLayout` slots
- * in pre-order, so a node's slot is `ColumnSlots::data + preorder_offset()` and nothing stores
- * per-node slot indices. A node reached through `node_at` is numbered within the whole tree; a
- * subtree taken out with `subtree` is renumbered from zero because it becomes a tree of its own.
- *
- * Build specs through the factory functions below rather than by hand; they finalize the numbering.
+ * A spec records the nested codec shape. Data-dependent parameters are stored separately in the
+ * corresponding encoded slots. Nodes are numbered in depth-first pre-order from zero.
  */
 class CodecSpec {
  public:
-  /// One node's codec. Alternatives are ordered to match `CodecKind`.
-  using Node = std::variant<PlainSpec, ForBitpackSpec, RleSpec>;
+  /// A codec node and its child specs, if any.
+  using Node =
+    std::variant<PlainSpec, ForBitpackSpec, RleSpec, DeltaBitpackSpec>;
 
   /**
    * @brief Constructs the root of a tree, numbering it and its descendants from zero.
@@ -120,19 +106,16 @@ class CodecSpec {
   [[nodiscard]] unsigned int num_nodes() const { return num_nodes_; }
 
   /**
-   * @brief Returns how cheaply this encoding serves the value at an arbitrary row.
+   * @brief Returns the access pattern supported by this encoding.
    *
-   * Computed recursively from the children a lookup has to touch: an RLE node is `searchable` only
-   * if its run ends are `random` (otherwise the binary search has nothing to search), and is no
-   * cheaper than reaching the run's value in `run_values`.
+   * Composite codecs include the access requirements of the child streams used for a row lookup.
    */
   [[nodiscard]] AccessClass access_class() const;
 
   /**
-   * @brief Returns the canonical serialization of this subtree, e.g. `rle(for_bitpack,plain)`.
+   * @brief Returns the canonical serialization of this subtree.
    *
-   * Two shapes serialize identically if and only if they are the same shape, which is what makes
-   * this usable as a kernel cache key and as file-format metadata.
+   * For example, an RLE spec may serialize as `rle(for_bitpack,plain)`.
    */
   [[nodiscard]] std::string serialize() const;
 
@@ -146,19 +129,37 @@ class CodecSpec {
   /**
    * @brief Returns the subtree rooted at `preorder_offset` as a tree of its own.
    *
-   * This is the shape half of replacing a subtree with a standalone sequence -- peeling an RLE
-   * node's run values out to stand on their own, say. The result is renumbered from zero;
-   * `spec` itself is returned unchanged when the offset names its root.
+   * The returned subtree is numbered from zero. If the offset names the root, `spec` is returned
+   * unchanged.
    *
    * @throw LogicError if `spec` is null or the offset is outside it.
    *
-   * @param[in] spec            Root of the tree to take the subtree from.
-   * @param[in] preorder_offset Pre-order position of the subtree's root within `spec`.
+   * @param[in] spec            Tree containing the subtree.
+   * @param[in] preorder_offset Depth-first pre-order offset of the subtree root.
    *
-   * @return The renumbered subtree.
+   * @return The selected subtree, numbered from zero.
    */
   [[nodiscard]] static std::shared_ptr<CodecSpec const> subtree(
     std::shared_ptr<CodecSpec const> const& spec, unsigned int preorder_offset);
+
+  /**
+   * @brief Returns `spec` with the subtree at `preorder_offset` swapped for `replacement`.
+   *
+   * The returned tree is numbered from zero. `spec` and `replacement` are not modified.
+   *
+   * @throw LogicError if either argument is null, `replacement` is not the root of its tree, or the
+   *        offset is outside `spec`.
+   *
+   * @param[in] spec            Tree containing the subtree to replace.
+   * @param[in] preorder_offset Depth-first pre-order offset of the subtree root.
+   * @param[in] replacement     Replacement tree, numbered from zero.
+   *
+   * @return The updated tree, numbered from zero.
+   */
+  [[nodiscard]] static std::shared_ptr<CodecSpec const> replace_subtree(
+    std::shared_ptr<CodecSpec const> const& spec,
+    unsigned int preorder_offset,
+    std::shared_ptr<CodecSpec const> const& replacement);
 
  private:
   /// Constructs a node numbered from `preorder_offset`, rebasing its children onto it.
@@ -182,6 +183,9 @@ class CodecSpec {
 
 /// @brief Returns the shared spec for a FOR-bitpacked sequence.
 [[nodiscard]] std::shared_ptr<CodecSpec const> for_bitpack_spec();
+
+/// @brief Returns the shared spec for an adjacent-delta bit-packed sequence.
+[[nodiscard]] std::shared_ptr<CodecSpec const> delta_bitpack_spec();
 
 /**
  * @brief Returns the spec for a run-length-encoded sequence with the given child encodings.

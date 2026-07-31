@@ -11,6 +11,7 @@
  */
 
 #include <dbcompiler/compression/compression.hpp>
+#include <dbcompiler/compression/delta_bitpack.hpp>
 #include <dbcompiler/compression/rle.hpp>
 #include <dbcompiler/error.hpp>
 #include <dbcompiler/primitive/gather.cuh>
@@ -44,6 +45,13 @@ PositionList::PositionList(EncodedSequence data, SizeType count)
     DBCOMPILER_EXPECTS(
       data_.slot(0).buffer.size() >= static_cast<std::size_t>(count) * sizeof(SizeType),
       "PositionList buffer is too small for its index count");
+  } else if (data_.spec().kind() == CodecKind::delta_bitpack) {
+    // A delta payload describes neither its width nor its length, and `decode_indices` reads a
+    // whole unpacking window around the last field, so this is what keeps that read in bounds.
+    DBCOMPILER_EXPECTS(count == 0 || data_.slot(0).buffer.size() >=
+                                       delta_bitpack_payload_bytes(
+                                         count, data_.slot(0).metadata.delta_bitpack.bit_width),
+                       "DELTA_BITPACK position-list payload is smaller than the index count needs");
   }
 }
 
@@ -68,6 +76,15 @@ SizeType const* PositionList::indices() const
   DBCOMPILER_EXPECTS(!is_compressed(),
                      "PositionList::indices requires an uncompressed position list");
   return static_cast<SizeType const*>(raw_data());
+}
+
+void PositionList::decode_indices(rmm::cuda_stream_view stream, rmm::device_async_resource_ref mr)
+{
+  if (data_.spec().kind() != CodecKind::delta_bitpack) { return; }
+  Buffer indices = decode_delta_bitpack<SizeType>(
+    data_.slot(0).buffer.data(), data_.slot(0).metadata.delta_bitpack, count_, stream, mr);
+  data_.set_stream(stream);
+  data_.replace_subtree(0, std::move(indices));
 }
 
 std::shared_ptr<PositionList> PositionList::copy(rmm::cuda_stream_view stream,
@@ -150,6 +167,10 @@ void Column::decode_rle_to_pos_list(rmm::cuda_stream_view stream, rmm::device_as
   DBCOMPILER_EXPECTS(type_.type_id() == DataType::INT64,
                      "Column::decode_rle_to_pos_list: RLE decode supports only INT64 columns",
                      NotImplementedError);
+  // The binary search below lands on an arbitrary boundary, so delta-bitpacked ones are restored
+  // first. This is the column's first use of them, and afterwards it is an ordinary RLE tree.
+  decode_rle_run_ends(stream, mr);
+
   // Both streams are read below as the dense arrays they are for this shape: the boundaries as
   // SizeType, and the peeled run values as whatever the position list later gathers. An encoding on
   // either would be read straight through as though it were not there -- packed bytes
@@ -185,8 +206,30 @@ void Column::decode_rle_to_pos_list(rmm::cuda_stream_view stream, rmm::device_as
 
 void Column::materialize(rmm::cuda_stream_view stream, rmm::device_async_resource_ref mr)
 {
+  // A sequential value stream cannot be read at a row by anything, gather included, so it is
+  // restored whole and before everything else -- this is the decode a query puts a
+  // `MaterializeOperator` in front of a delta-bitpacked column to get.
+  if (data_.spec().kind() == CodecKind::delta_bitpack) {
+    DBCOMPILER_EXPECTS(
+      pos_list_ == nullptr,
+      "Column::materialize: a delta-bitpacked value stream must be restored before "
+      "the column is reindexed",
+      NotImplementedError);
+    Buffer values = decode_delta_bitpack(data_.slot(0).buffer.data(),
+                                         data_.slot(0).metadata.delta_bitpack,
+                                         type_,
+                                         num_rows_,
+                                         stream,
+                                         mr);
+    data_.set_stream(stream);
+    data_.replace_subtree(0, std::move(values));
+  }
+
   // A column without a position list is already plain.
   if (pos_list_ == nullptr) { return; }
+
+  // Indices that cannot be gathered through are restored before they are used as a map.
+  pos_list_->decode_indices(stream, mr);
 
   bool const compressed = pos_list_->is_compressed();
 

@@ -112,10 +112,13 @@ OperatorState RleSemiJoinBuildLeftProbeOperator::execute(std::unique_ptr<Table> 
     // read here to size the grid (one warp per `rle_runs_per_warp` runs with no grid-stride loop,
     // so the grid must cover them all) and also reaches the kernel through the ColumnLayout below.
     Column const* const probe_column = input->column(0);
+    // The kernel indexes the boundaries by run, so delta-bitpacked ones are restored before the
+    // layout below is built from the slots. Only that child changes; the column stays RLE. This
+    // also rejects a column that is not RLE at all, whose zeroed metadata would otherwise read as
+    // a run count of zero and quietly mark nothing.
+    input->column(0)->decode_rle_run_ends(stream, mr);
     // The kernel reads the two streams as dense arrays at fixed slot offsets, so it needs this
-    // exact shape: anything else it would read straight through as though it were not encoded. The
-    // check also stands in for "column 0 is RLE at all" -- a plain column's zeroed metadata would
-    // otherwise read as a run count of zero and quietly mark nothing.
+    // exact shape: anything else it would read straight through as though it were not encoded.
     DBCOMPILER_EXPECTS(probe_column->data_spec().serialize() == "rle(plain,plain)",
                        "RleSemiJoinBuildLeftProbeOperator: the probe key must be a run-length "
                        "encoded column whose own streams are unencoded",

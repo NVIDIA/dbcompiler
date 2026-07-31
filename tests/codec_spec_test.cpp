@@ -23,6 +23,7 @@ namespace {
 using dbcompiler::AccessClass;
 using dbcompiler::CodecKind;
 using dbcompiler::CodecSpec;
+using dbcompiler::delta_bitpack_spec;
 using dbcompiler::for_bitpack_spec;
 using dbcompiler::plain_spec;
 using dbcompiler::rle_spec;
@@ -38,6 +39,8 @@ TEST(CodecSpecTest, ALeafIsOneNodeNumberedFromZero)
   EXPECT_EQ(plain_spec()->preorder_offset(), 0u);
   EXPECT_EQ(for_bitpack_spec()->kind(), CodecKind::for_bitpack);
   EXPECT_EQ(for_bitpack_spec()->num_nodes(), 1u);
+  EXPECT_EQ(delta_bitpack_spec()->kind(), CodecKind::delta_bitpack);
+  EXPECT_EQ(delta_bitpack_spec()->num_nodes(), 1u);
 }
 
 TEST(CodecSpecTest, OnlyALoneUnencodedLeafIsPlain)
@@ -107,7 +110,9 @@ TEST(CodecSpecTest, SerializationIsCanonical)
 {
   EXPECT_EQ(plain_spec()->serialize(), "plain");
   EXPECT_EQ(for_bitpack_spec()->serialize(), "for_bitpack");
+  EXPECT_EQ(delta_bitpack_spec()->serialize(), "delta_bitpack");
   EXPECT_EQ(rle_spec(for_bitpack_spec(), plain_spec())->serialize(), "rle(for_bitpack,plain)");
+  EXPECT_EQ(rle_spec(plain_spec(), delta_bitpack_spec())->serialize(), "rle(plain,delta_bitpack)");
   EXPECT_EQ(rle_spec(rle_spec(plain_spec(), plain_spec()), for_bitpack_spec())->serialize(),
             "rle(rle(plain,plain),for_bitpack)");
 
@@ -123,6 +128,16 @@ TEST(CodecSpecTest, LeavesAreRandomAccess)
 {
   EXPECT_EQ(plain_spec()->access_class(), AccessClass::random);
   EXPECT_EQ(for_bitpack_spec()->access_class(), AccessClass::random);
+}
+
+TEST(CodecSpecTest, DeltaBitpackIsSequential)
+{
+  EXPECT_EQ(delta_bitpack_spec()->access_class(), AccessClass::sequential);
+  // Delta-bitpacked boundaries leave nothing to binary-search, so the RLE node above them is
+  // sequential too -- which is why they are restored before a lookup rather than read in place.
+  EXPECT_EQ(rle_spec(plain_spec(), delta_bitpack_spec())->access_class(), AccessClass::sequential);
+  // On the other side the boundary search survives, but reaching the run's value still does not.
+  EXPECT_EQ(rle_spec(delta_bitpack_spec(), plain_spec())->access_class(), AccessClass::sequential);
 }
 
 TEST(CodecSpecTest, RleIsSearchableWhenItsRunEndsAreRandomAccess)

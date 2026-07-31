@@ -34,6 +34,8 @@
 namespace dbcompiler {
 namespace {
 
+using dbcompiler::test::make_delta_bitpack_int32_column;
+using dbcompiler::test::make_dict_delta_bitpack_int32_column;
 using dbcompiler::test::make_dict_for_bitpack_int32_column;
 using dbcompiler::test::make_for_bitpack_int32_column;
 using dbcompiler::test::make_int32_column;
@@ -331,6 +333,47 @@ TEST_F(MaterializeOperatorTest, ResolveOnlyMaterializesIntoExecuteResource)
   EXPECT_TRUE(output->column(0)->data_memory_resource() == pool_ref());
   EXPECT_EQ(read_int32_column(output->column(0), static_cast<SizeType>(codes.size()), stream()),
             expected);
+}
+
+// A sequential leaf has no read at a row, so resolve is not an optimization for it but the only way
+// its column is ever read. Both places one can sit -- the value stream and the position list --
+// come out dense, and a value stream that had nothing to resolve is resolved all the same.
+TEST_F(MaterializeOperatorTest, ResolveRestoresASequentialLeafWhereverItSits)
+{
+  std::vector<int32_t> const values = {40, 41, 39, 39, 500, -12, -12, 7};
+  std::unique_ptr<Table> value_input =
+    single_col_table(make_delta_bitpack_int32_column(values, stream(), mr()));
+  ASSERT_EQ(value_input->column(0)->data_spec().kind(), CodecKind::delta_bitpack);
+  ASSERT_EQ(value_input->column(0)->pos_list(), nullptr);
+
+  MaterializeOperator op(/*preload_columns=*/{}, /*resolve_columns=*/{0u});
+  std::unique_ptr<Table> value_output;
+  ASSERT_EQ(op.execute(std::move(value_input), value_output, stream(), pool_ref()),
+            OperatorState::finished);
+  stream().synchronize();
+
+  EXPECT_TRUE(value_output->column(0)->data_spec().is_plain());
+  EXPECT_EQ(
+    read_int32_column(value_output->column(0), static_cast<SizeType>(values.size()), stream()),
+    values);
+
+  // As a position list the leaf is a map read at arbitrary offsets, so it is restored before the
+  // gather rather than instead of it.
+  std::vector<int32_t> const dictionary = {10, 20, 30, 40};
+  std::vector<SizeType> const codes     = {0u, 1u, 1u, 3u, 2u, 0u};
+  std::unique_ptr<Table> codes_input =
+    single_col_table(make_dict_delta_bitpack_int32_column(dictionary, codes, stream(), mr()));
+  ASSERT_EQ(codes_input->column(0)->pos_list()->spec().kind(), CodecKind::delta_bitpack);
+
+  std::unique_ptr<Table> codes_output;
+  ASSERT_EQ(op.execute(std::move(codes_input), codes_output, stream(), pool_ref()),
+            OperatorState::finished);
+  stream().synchronize();
+
+  EXPECT_EQ(codes_output->column(0)->pos_list(), nullptr);
+  EXPECT_EQ(
+    read_int32_column(codes_output->column(0), static_cast<SizeType>(codes.size()), stream()),
+    (std::vector<int32_t>{10, 20, 20, 40, 30, 10}));
 }
 
 }  // namespace

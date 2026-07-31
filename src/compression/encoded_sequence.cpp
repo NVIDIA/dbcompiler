@@ -13,6 +13,7 @@
 #include <dbcompiler/compression/encoded_sequence.hpp>
 #include <dbcompiler/error.hpp>
 
+#include <iterator>
 #include <memory>
 #include <utility>
 #include <vector>
@@ -82,6 +83,23 @@ EncodedSequence EncodedSequence::release_subtree(unsigned int preorder_offset)
   slots_.clear();
   spec_.reset();
   return EncodedSequence{std::move(subtree_spec), std::move(subtree_slots)};
+}
+
+void EncodedSequence::replace_subtree(unsigned int preorder_offset, EncodedSequence replacement)
+{
+  DBCOMPILER_EXPECTS(!empty(), "EncodedSequence::replace_subtree: the sequence is empty");
+  DBCOMPILER_EXPECTS(!replacement.empty(),
+                     "EncodedSequence::replace_subtree: the replacement is empty");
+  // Validates the offset, and renumbers the tree around the replacement.
+  std::shared_ptr<CodecSpec const> spec =
+    CodecSpec::replace_subtree(spec_, preorder_offset, replacement.spec_);
+
+  std::vector<EncodedSlot>::iterator const first = slots_.begin() + preorder_offset;
+  slots_.erase(first, first + spec_->node_at(preorder_offset).num_nodes());
+  slots_.insert(slots_.begin() + preorder_offset,
+                std::make_move_iterator(replacement.slots_.begin()),
+                std::make_move_iterator(replacement.slots_.end()));
+  spec_ = std::move(spec);
 }
 
 EncodedSequence EncodedSequence::copy(rmm::cuda_stream_view stream,

@@ -13,6 +13,7 @@
 #pragma once
 
 #include <dbcompiler/compression/compression.hpp>
+#include <dbcompiler/compression/delta_bitpack.hpp>
 #include <dbcompiler/compression/encoded_sequence.hpp>
 #include <dbcompiler/compression/for_bitpack.hpp>
 #include <dbcompiler/error.hpp>
@@ -127,6 +128,23 @@ inline std::unique_ptr<Column> make_for_bitpack_int32_column(std::vector<int32_t
                                                              rmm::cuda_stream_view stream,
                                                              rmm::device_async_resource_ref mr)
 { return make_for_bitpack_column(host_data, DataType{DataType::INT32}, stream, mr); }
+
+/// Builds an owning INT32 Column whose data buffer is adjacent-delta bit-packed.
+inline std::unique_ptr<Column> make_delta_bitpack_int32_column(
+  std::vector<int32_t> const& host_data,
+  rmm::cuda_stream_view stream,
+  rmm::device_async_resource_ref mr)
+{
+  std::unique_ptr<rmm::device_buffer> d_values = copy_host_to_device(host_data, stream);
+  stream.synchronize();
+  return std::make_unique<Column>(
+    DataType{DataType::INT32},
+    static_cast<SizeType>(host_data.size()),
+    encode_delta_bitpack<int32_t>(static_cast<int32_t const*>(d_values->data()),
+                                  static_cast<SizeType>(host_data.size()),
+                                  stream,
+                                  mr));
+}
 
 /// Builds an owning DECIMAL64 Column (i64 storage) whose data buffer is FOR-bitpack encoded.
 inline std::unique_ptr<Column> make_for_bitpack_decimal64_column(
@@ -307,6 +325,29 @@ inline std::unique_ptr<Column> make_dict_for_bitpack_int32_column(
   stream.synchronize();
   EncodedSequence encoded = encode_for_bitpack<int32_t>(
     static_cast<int32_t const*>(d_codes->data()), static_cast<SizeType>(codes.size()), stream, mr);
+  std::shared_ptr<PositionList> pos_list =
+    PositionList::from_encoded(std::move(encoded), static_cast<SizeType>(codes.size()));
+  return std::make_unique<Column>(DataType{DataType::INT32},
+                                  static_cast<SizeType>(codes.size()),
+                                  Buffer{std::move(dict_buf)},
+                                  Buffer{},
+                                  Buffer{},
+                                  std::move(pos_list));
+}
+
+/// The same dictionary layout with the codes delta-bit-packed instead. They are `SizeType` here,
+/// which is what spares a monotone stretch of codes a sign bit.
+inline std::unique_ptr<Column> make_dict_delta_bitpack_int32_column(
+  std::vector<int32_t> const& dictionary,
+  std::vector<SizeType> const& codes,
+  rmm::cuda_stream_view stream,
+  rmm::device_async_resource_ref mr)
+{
+  std::unique_ptr<rmm::device_buffer> dict_buf = copy_host_to_device(dictionary, stream);
+  std::unique_ptr<rmm::device_buffer> d_codes  = copy_host_to_device(codes, stream);
+  stream.synchronize();
+  EncodedSequence encoded = encode_delta_bitpack<SizeType>(
+    static_cast<SizeType const*>(d_codes->data()), static_cast<SizeType>(codes.size()), stream, mr);
   std::shared_ptr<PositionList> pos_list =
     PositionList::from_encoded(std::move(encoded), static_cast<SizeType>(codes.size()));
   return std::make_unique<Column>(DataType{DataType::INT32},

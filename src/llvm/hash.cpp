@@ -122,19 +122,15 @@ llvm::Function* emit_string_key_hash_helper(llvm::Module& module)
   auto* i64_ty = llvm::Type::getInt64Ty(context);
   auto* ptr_ty = llvm::PointerType::get(context, /*AddrSpace=*/0);
 
-  auto* func_ty = llvm::FunctionType::get(i32_ty, {ptr_ty, i32_ty, i32_ty, i32_ty, i32_ty}, false);
+  auto* func_ty = llvm::FunctionType::get(i32_ty, {i64_ty, ptr_ty, i32_ty}, false);
   auto* func    = llvm::Function::Create(
     func_ty, llvm::Function::InternalLinkage, "dbc_string_key_hash", &module);
-  auto it       = func->arg_begin();
-  auto* columns = &*it++;
-  columns->setName("columns");
-  auto* data_slot = &*it++;
-  data_slot->setName("data_slot");
-  auto* varlen_slot = &*it++;
-  varlen_slot->setName("varlen_slot");
-  auto* row = &*it++;
-  row->setName("row");
-  auto* seed = &*it++;
+  auto args_it = func->arg_begin();
+  auto* word   = &*args_it++;
+  word->setName("string_word");
+  auto* varlen_slot_ptr = &*args_it++;
+  varlen_slot_ptr->setName("varlen_slot_ptr");
+  auto* seed = &*args_it++;
   seed->setName("seed");
 
   auto* entry     = llvm::BasicBlock::Create(context, "entry", func);
@@ -146,7 +142,6 @@ llvm::Function* emit_string_key_hash_helper(llvm::Module& module)
   auto* merge     = llvm::BasicBlock::Create(context, "merge", func);
 
   llvm::IRBuilder<> builder{entry};
-  auto* word     = emit_load_string_word(builder, columns, data_slot, row, i64_ty, ptr_ty);
   auto* len      = builder.CreateAnd(word, llvm::ConstantInt::get(i64_ty, 0xFFFFu), "len");
   auto* is_short = builder.CreateICmpULE(len, llvm::ConstantInt::get(i64_ty, 6), "is_short");
   builder.CreateCondBr(is_short, short_bb, long_bb);
@@ -157,7 +152,7 @@ llvm::Function* emit_string_key_hash_helper(llvm::Module& module)
   builder.CreateBr(merge);
 
   builder.SetInsertPoint(long_bb);
-  auto* varlen    = emit_load_string_varlen(builder, columns, varlen_slot, ptr_ty);
+  auto* varlen   = builder.CreateLoad(ptr_ty, varlen_slot_ptr, "varlen");
   auto* base      = builder.CreateInBoundsGEP(i8_ty, varlen, builder.CreateLShr(word, 16), "base");
   auto* num_words = builder.CreateTrunc(
     builder.CreateLShr(builder.CreateAdd(len, llvm::ConstantInt::get(i64_ty, 3)), 2),

@@ -389,7 +389,8 @@ TEST(AggregationNodeTest, ConstructsWithPredicateAndAggregates)
   std::vector<dbcompiler::AggregationNode::Aggregate> aggregates{
     {col_for_sum, dbcompiler::AggregationNode::AggregateFunction::SUM}};
 
-  dbcompiler::AggregationNode node{input, predicate, aggregates};
+  dbcompiler::AggregationNode node{
+    input, predicate, aggregates, {}, dbcompiler::AggregationNode::Tuning{}};
 
   EXPECT_EQ(&node.input(), input.get());
   ASSERT_NE(node.predicate(), nullptr);
@@ -399,7 +400,6 @@ TEST(AggregationNodeTest, ConstructsWithPredicateAndAggregates)
   EXPECT_EQ(node.aggregates()[0].function_, dbcompiler::AggregationNode::AggregateFunction::SUM);
   EXPECT_EQ(node.aggregates()[0].expression_.get(), col_for_sum.get());
 
-  // key_expressions defaults to empty in the non-grouping case.
   EXPECT_TRUE(node.key_expressions().empty());
 }
 
@@ -412,7 +412,11 @@ TEST(AggregationNodeTest, AllowsNullPredicateForUnfilteredAggregate)
 
   // Filterless construction: predicate() returns nullptr. Lowering callers pass that through to
   // emit_reduce to produce aggregate bitcode without filter bitcode.
-  dbcompiler::AggregationNode node{make_plan_input(), /*predicate=*/nullptr, aggregates};
+  dbcompiler::AggregationNode node{make_plan_input(),
+                                   /*predicate=*/nullptr,
+                                   aggregates,
+                                   {},
+                                   dbcompiler::AggregationNode::Tuning{}};
   EXPECT_EQ(node.predicate(), nullptr);
   EXPECT_EQ(node.aggregates().size(), 1u);
 }
@@ -430,8 +434,11 @@ TEST(AggregationNodeTest, CarriesKeyExpressions)
     1u, dbcompiler::DataType{dbcompiler::DataType::INT32});
   std::vector<std::shared_ptr<dbcompiler::Expression const>> keys{key};
 
-  dbcompiler::AggregationNode node{
-    make_plan_input(), /*predicate=*/nullptr, aggregates, /*key_expressions=*/keys};
+  dbcompiler::AggregationNode node{make_plan_input(),
+                                   /*predicate=*/nullptr,
+                                   aggregates,
+                                   /*key_expressions=*/keys,
+                                   dbcompiler::AggregationNode::Tuning{}};
   ASSERT_EQ(node.key_expressions().size(), 1u);
   EXPECT_EQ(node.key_expressions()[0], key);
 }

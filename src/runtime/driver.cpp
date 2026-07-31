@@ -15,10 +15,12 @@
 #include <dbcompiler/catalog.hpp>
 #include <dbcompiler/error.hpp>
 #include <dbcompiler/llvm/groupby.hpp>
+#include <dbcompiler/llvm/reduce.hpp>
 #include <dbcompiler/ltoir_module.hpp>
 #include <dbcompiler/operator/base.hpp>
 #include <dbcompiler/operator/global_groupby.hpp>
 #include <dbcompiler/operator/local_groupby.hpp>
+#include <dbcompiler/operator/reduce.hpp>
 #include <dbcompiler/operator/table_scan.hpp>
 #include <dbcompiler/plan/aggregate.hpp>
 #include <dbcompiler/plan/column_descriptor.hpp>
@@ -154,15 +156,9 @@ class TableScanBlueprint : public OperatorBlueprint {
   std::vector<SizeType> projection_;
 };
 
-/**
- * @brief Aggregates one chunk of rows at a time into partial results.
- *
- * When the query filters rows, the test is built into this stage rather than run as a separate
- * pass, so unwanted rows are discarded while the data is already being read.
- */
 class LocalGroupbyBlueprint : public OperatorBlueprint {
  public:
-  LocalGroupbyBlueprint(LocalGroupbyBitcode bitcode, bool use_preagg)
+  LocalGroupbyBlueprint(LocalGroupbyBitcode bitcode, bool use_preagg, bool use_dict_preagg)
     : state_size_{bitcode.state_size},
       key_input_column_indices_{std::move(bitcode.key_input_column_indices)},
       key_column_types_{std::move(bitcode.key_column_types)},
@@ -175,14 +171,16 @@ class LocalGroupbyBlueprint : public OperatorBlueprint {
                                                           std::move(bitcode.update_source),
                                                           std::move(bitcode.extract_source),
                                                           std::move(bitcode.filter_source),
-                                                          use_preagg);
+                                                          use_preagg,
+                                                          use_dict_preagg);
     } else {
       code_ = std::make_unique<LocalGroupbyCodeContainer>(std::move(bitcode.hasher_source),
                                                           std::move(bitcode.comparator_source),
                                                           std::move(bitcode.init_source),
                                                           std::move(bitcode.update_source),
                                                           std::move(bitcode.extract_source),
-                                                          use_preagg);
+                                                          use_preagg,
+                                                          use_dict_preagg);
     }
   }
 
@@ -206,11 +204,6 @@ class LocalGroupbyBlueprint : public OperatorBlueprint {
   std::vector<DataType> partial_column_types_;
 };
 
-/**
- * @brief Combines the per-chunk partial results into the query's final groups.
- *
- * Being where the answer is assembled, this is also the operator a query takes its result from.
- */
 class GlobalGroupbyBlueprint : public OperatorBlueprint {
  public:
   explicit GlobalGroupbyBlueprint(GlobalGroupbyBitcode bitcode)
@@ -241,6 +234,33 @@ class GlobalGroupbyBlueprint : public OperatorBlueprint {
   std::vector<DataType> key_column_types_;
   std::vector<DataType> final_column_types_;
   std::unique_ptr<GlobalGroupbyCodeContainer> code_;
+};
+
+class ReduceBlueprint : public OperatorBlueprint {
+ public:
+  explicit ReduceBlueprint(ReduceBitcode bitcode)
+    : state_size_{bitcode.state_size}, output_column_types_{std::move(bitcode.output_column_types)}
+  {
+    if (bitcode.filter_source.bitcode.empty()) {
+      code_ = std::make_unique<ReduceCodeContainer>(std::move(bitcode.aggregate_source));
+    } else {
+      code_ = std::make_unique<ReduceCodeContainer>(std::move(bitcode.aggregate_source),
+                                                    std::move(bitcode.filter_source));
+    }
+  }
+
+  [[nodiscard]] CodeContainer* code_container() override { return code_.get(); }
+
+  [[nodiscard]] std::unique_ptr<Operator> make_operator(RunContext const& context) const override
+  {
+    return std::make_unique<ReduceOperator>(
+      code_.get(), state_size_, output_column_types_, context.stream, context.mr);
+  }
+
+ private:
+  SizeType state_size_;
+  std::vector<DataType> output_column_types_;
+  std::unique_ptr<ReduceCodeContainer> code_;
 };
 
 /**
@@ -310,18 +330,107 @@ class PlanLowering {
   }
 
   /**
-   * @brief Carries out an aggregation in two stages.
+   * @brief Rejects tuning this driver cannot honour.
    *
-   * Grouping happens in two passes because the data arrives in chunks: the first pass aggregates
-   * each chunk on its own, and the second combines those partial results into the final groups.
-   * Both read rows the same pipeline is already producing, so both join that pipeline.
+   * Checked while lowering so an unsupported combination surfaces against the plan the caller
+   * wrote, rather than as a missing kernel or a wrong answer once the query runs.
+   */
+  static void validate_groupby_tuning(AggregationNode const& aggregation,
+                                      AggregationNode::Tuning const& tuning)
+  {
+    if (tuning.strategy == AggregationNode::GroupbyStrategy::global_only) {
+      DBCOMPILER_EXPECTS(aggregation.predicate() == nullptr,
+                         "compile_plan cannot fuse a predicate into a global_only groupby yet: "
+                         "the precompiled global accumulate kernel has no filter hook",
+                         NotImplementedError);
+    }
+    if (tuning.use_dict_preagg) {
+      DBCOMPILER_EXPECTS(
+        tuning.strategy == AggregationNode::GroupbyStrategy::local_preagg_then_global,
+        "use_dict_preagg requires the local_preagg_then_global strategy, because a chunk the dict "
+        "fast path cannot handle falls back to the generic preaggregation kernels");
+      // Turning the dict path on over a plain key reads that key's values as dictionary codes and
+      // quietly returns wrong groups, so it is offered only for keys the driver can show are
+      // dictionary-encoded. `resolve_projection` lowers every scan column as plain, so today no
+      // plan reaching here can clear that bar.
+      throw NotImplementedError{
+        "use_dict_preagg needs dictionary-encoded group-by key columns, but compile_plan lowers "
+        "every scan column as plain (see resolve_projection)"};
+    }
+  }
+
+  // Lower the aggregation node into a local groupby followed by a global groupby.
+  // `use_preagg` decides whether the local phase links the shared-memory preaggregation fast path.
+  [[nodiscard]] std::vector<DataType> lower_two_phase_groupby(
+    AggregationNode const& aggregation,
+    std::vector<DataType> const& input_column_types,
+    AggregationNode::Tuning const& tuning)
+  {
+    LocalGroupbyBitcode local_bitcode = emit_local_groupby(aggregation.predicate(),
+                                                           aggregation.key_expressions(),
+                                                           aggregation.aggregates(),
+                                                           plain_descriptors(input_column_types),
+                                                           {},
+                                                           {});
+    // The global phase consumes the local phase's output, so it groups on that table's key
+    // positions rather than on the input columns the aggregation was written against.
+    // describe_local_output remaps the keys to the local output's leading columns. In
+    // merge_partials mode, emit_global_groupby adapts its update layout to combine the trailing
+    // partial columns.
+    LocalOutputInterface const local_output =
+      describe_local_output(local_bitcode.key_column_types, local_bitcode.partial_column_types);
+    GlobalGroupbyBitcode global_bitcode =
+      emit_global_groupby(local_output.keys,
+                          aggregation.aggregates(),
+                          local_output.columns,
+                          {},
+                          GlobalGroupbyInputMode::merge_partials);
+
+    std::vector<DataType> output_column_types = global_bitcode.key_column_types;
+    output_column_types.insert(output_column_types.end(),
+                               global_bitcode.final_column_types.begin(),
+                               global_bitcode.final_column_types.end());
+
+    bool const use_preagg =
+      tuning.strategy == AggregationNode::GroupbyStrategy::local_preagg_then_global;
+    append(std::make_unique<LocalGroupbyBlueprint>(
+      std::move(local_bitcode), use_preagg, tuning.use_dict_preagg));
+    append(std::make_unique<GlobalGroupbyBlueprint>(std::move(global_bitcode)));
+    return output_column_types;
+  }
+
+  // Lower the aggregation node into a single global groupby operator.
+  [[nodiscard]] std::vector<DataType> lower_global_only_groupby(
+    AggregationNode const& aggregation, std::vector<DataType> const& input_column_types)
+  {
+    GlobalGroupbyBitcode bitcode = emit_global_groupby(aggregation.key_expressions(),
+                                                       aggregation.aggregates(),
+                                                       plain_descriptors(input_column_types),
+                                                       {},
+                                                       GlobalGroupbyInputMode::fold_rows);
+    std::vector<DataType> output_column_types = bitcode.key_column_types;
+    output_column_types.insert(output_column_types.end(),
+                               bitcode.final_column_types.begin(),
+                               bitcode.final_column_types.end());
+    append(std::make_unique<GlobalGroupbyBlueprint>(std::move(bitcode)));
+    return output_column_types;
+  }
+
+  /**
+   * @brief Carries out an aggregation (groupby or reduce).
+   *
+   * Without keys there are no groups to build, so a single reduce operator folds every chunk into
+   * one state and emits the one-row answer; the node's tuning has nothing to say about that shape
+   * and is ignored.
+   *
+   * With keys, the node's `GroupbyStrategy` picks how the work is split. Both two-phase strategies
+   * group each chunk on its own and then merge the partials, differing only in whether the local
+   * phase preaggregates; `global_only` drops the local phase entirely. They differ in cost, not in
+   * the answer they produce.
    */
   [[nodiscard]] std::vector<DataType> lower_aggregation(AggregationNode const& aggregation)
   {
-    DBCOMPILER_EXPECTS(!aggregation.key_expressions().empty(),
-                       "compile_plan cannot lower an aggregation without group-by keys yet",
-                       NotImplementedError);
-    // An aggregation with no aggregates lays out a zero-byte state, which the groupby operators
+    // An aggregation with no aggregates lays out a zero-byte state, which the aggregate operators
     // reject once they are constructed. Rejecting it here keeps the failure at the plan the caller
     // wrote instead of surfacing as an operator invariant at execution time.
     DBCOMPILER_EXPECTS(!aggregation.aggregates().empty(),
@@ -331,30 +440,22 @@ class PlanLowering {
     std::vector<DataType> const input_column_types = lower(aggregation.input());
     validate_column_refs(aggregation, input_column_types);
 
-    LocalGroupbyBitcode local_bitcode = emit_local_groupby(aggregation.predicate(),
-                                                           aggregation.key_expressions(),
-                                                           aggregation.aggregates(),
-                                                           plain_descriptors(input_column_types),
-                                                           {},
-                                                           {});
-    // The global phase consumes the local phase's output: its keys followed by its partials.
-    std::vector<DataType> local_output_types = local_bitcode.key_column_types;
-    local_output_types.insert(local_output_types.end(),
-                              local_bitcode.partial_column_types.begin(),
-                              local_bitcode.partial_column_types.end());
-    GlobalGroupbyBitcode global_bitcode = emit_global_groupby(aggregation.key_expressions(),
-                                                              aggregation.aggregates(),
-                                                              plain_descriptors(local_output_types),
-                                                              {});
+    if (aggregation.key_expressions().empty()) {
+      // Plain access for every input column: no columns are staged into shared memory yet (physical
+      // tuning such as TMA preload is a follow-up).
+      ReduceBitcode bitcode =
+        emit_reduce(aggregation.predicate(), aggregation.aggregates(), input_column_types);
+      std::vector<DataType> output_column_types = bitcode.output_column_types;
+      append(std::make_unique<ReduceBlueprint>(std::move(bitcode)));
+      return output_column_types;
+    }
 
-    std::vector<DataType> output_column_types = global_bitcode.key_column_types;
-    output_column_types.insert(output_column_types.end(),
-                               global_bitcode.final_column_types.begin(),
-                               global_bitcode.final_column_types.end());
-
-    append(std::make_unique<LocalGroupbyBlueprint>(std::move(local_bitcode), /*use_preagg=*/true));
-    append(std::make_unique<GlobalGroupbyBlueprint>(std::move(global_bitcode)));
-    return output_column_types;
+    AggregationNode::Tuning const& tuning = aggregation.tuning();
+    validate_groupby_tuning(aggregation, tuning);
+    if (tuning.strategy == AggregationNode::GroupbyStrategy::global_only) {
+      return lower_global_only_groupby(aggregation, input_column_types);
+    }
+    return lower_two_phase_groupby(aggregation, input_column_types, tuning);
   }
 
   Catalog const& catalog_;
@@ -372,7 +473,7 @@ std::unique_ptr<Table> CompiledQuery::execute(Catalog const& catalog,
                                               rmm::device_async_resource_ref mr,
                                               ExecuteOptions const& options) const
 {
-  RunContext const context{&catalog, options.chunk_size};
+  RunContext const context{&catalog, options.chunk_size, stream, mr};
 
   // Operators are kept until the whole run ends, because results computed by one pipeline can
   // point at data another pipeline still owns. Releasing them earlier means knowing exactly who

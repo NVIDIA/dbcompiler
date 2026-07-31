@@ -236,11 +236,12 @@ QueryFactory = Callable[[QueryBuilder], Query]
 
 def _registered_query_factories() -> dict[int, QueryFactory]:
     if __package__:
-        from . import tpch_q1
+        from . import tpch_q1, tpch_q6
     else:
         import tpch_q1
+        import tpch_q6
 
-    return {1: tpch_q1.build_query}
+    return {1: tpch_q1.build_query, 6: tpch_q6.build_query}
 
 
 def _positive_int(text: str) -> int:

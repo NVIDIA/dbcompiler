@@ -28,8 +28,9 @@ class Expression;
  * types of the aggregate state. Feeds directly into ReduceCodeContainer's NVVM ctors.
  *
  * The filter source is empty when emit_reduce is called without a predicate. The state size and
- * output column types are reported alongside the bitcode so the caller does not need to mirror the
- * emitter's SUM-output rule (INT32 -> INT64, DECIMAL64(s) -> DECIMAL64(s)).
+ * output column types are reported alongside the bitcode so the caller does not need to mirror
+ * the emitter's output-type rules (SUM(INT32/INT64) -> INT64,
+ * SUM/AVG(DECIMAL64(s)) -> DECIMAL64(s), COUNT -> INT64).
  */
 struct ReduceBitcode {
   NvvmSource aggregate_source;

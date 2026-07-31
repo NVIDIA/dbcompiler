@@ -176,9 +176,6 @@ class ReduceOperator : public Operator, public ResultSink {
    * @param[in] preload_columns     Input-column indices to stage into shared memory via TMA.
    * @param[in] tile_rows           Number of rows in each processing tile. Must be a positive
    *                                multiple of 128.
-   * @param[in] block_size          Thread-block size (dense prefers 128, compressed 256). Must be a
-   *                                power of two, a multiple of 32, and
-   *                                `<= tile_rows`.
    */
   ReduceOperator(ReduceCodeContainer const* code,
                  SizeType agg_state_size,
@@ -186,8 +183,7 @@ class ReduceOperator : public Operator, public ResultSink {
                  rmm::cuda_stream_view stream,
                  rmm::device_async_resource_ref mr,
                  std::vector<SizeType> preload_columns = {},
-                 SizeType tile_rows                    = reduce_default_tile_rows,
-                 SizeType block_size                   = 256);
+                 SizeType tile_rows                    = reduce_default_tile_rows);
 
   /**
    * @brief Folds the input table into the operator's global aggregate state.
@@ -242,7 +238,6 @@ class ReduceOperator : public Operator, public ResultSink {
   rmm::device_buffer global_state_;        ///< agg_state_size_ bytes
   std::vector<SizeType> preload_columns_;  ///< Columns to TMA-stage; empty => plain accumulate.
   SizeType tile_rows_;                     ///< Per-query processing tile size in rows.
-  SizeType block_size_;                    ///< Per-query preload-kernel thread-block size.
   bool finalized_{false};                  ///< Set by finalize(); blocks further execute().
   std::unique_ptr<Table> result_;  ///< Populated by finalize(); moved out by release_result().
 };

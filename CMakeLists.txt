@@ -183,6 +183,7 @@ add_library(dbcompiler
   src/operator/sort/sort.cpp
   src/operator/sort/sort_helper.cu
   src/operator/table_scan/table_scan.cpp
+  src/llvm/aggregate_common.cpp
   src/llvm/aggregate_layout.cpp
   src/llvm/column_access.cpp
   src/llvm/expression_compiler.cpp

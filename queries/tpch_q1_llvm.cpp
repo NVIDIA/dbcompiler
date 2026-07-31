@@ -227,7 +227,8 @@ int main(int argc, char** argv)
   auto const predicate  = build_q1_predicate();
   auto const keys       = build_q1_keys();
   auto const aggregates = build_q1_aggregates();
-  dbcompiler::AggregationNode agg_node{input, predicate, aggregates, keys};
+  dbcompiler::AggregationNode agg_node{
+    input, predicate, aggregates, keys, dbcompiler::AggregationNode::Tuning{}};
 
   // The projected lineitem schema listed above. Slot assignment follows from it -- the two STRING
   // columns each own a varlen slot -- so it must match the table the operators are handed.
@@ -250,15 +251,16 @@ int main(int argc, char** argv)
                                                       lineitem_columns,
                                                       {},
                                                       {});
-  // The global phase reads the local output: the key columns followed by the partials.
-  std::vector<dbcompiler::DataType> local_output_types = local_bitcode.key_column_types;
-  local_output_types.insert(local_output_types.end(),
-                            local_bitcode.partial_column_types.begin(),
-                            local_bitcode.partial_column_types.end());
-  std::vector<dbcompiler::ColumnDescriptor> const local_output_columns =
-    make_plain_descriptors(local_output_types);
-  auto global_bitcode = dbcompiler::emit_global_groupby(
-    agg_node.key_expressions(), agg_node.aggregates(), local_output_columns, {});
+  // The global phase reads the local output: the key columns followed by the partials, with the
+  // keys addressing their positions in that table rather than their original lineitem columns.
+  dbcompiler::LocalOutputInterface const local_output = dbcompiler::describe_local_output(
+    local_bitcode.key_column_types, local_bitcode.partial_column_types);
+  auto global_bitcode =
+    dbcompiler::emit_global_groupby(local_output.keys,
+                                    agg_node.aggregates(),
+                                    local_output.columns,
+                                    {},
+                                    dbcompiler::GlobalGroupbyInputMode::merge_partials);
 
   dbcompiler::LocalGroupbyCodeContainer local_code{std::move(local_bitcode.hasher_source),
                                                    std::move(local_bitcode.comparator_source),

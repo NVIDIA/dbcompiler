@@ -19,6 +19,7 @@ from dbcompiler._dbcompiler import (
     AggregateFunction,
     BinaryOperator,
     DataType,
+    GroupbyStrategy,
     UnaryOperator,
 )
 from dbcompiler._types import (
@@ -61,6 +62,7 @@ __all__ = [
     "CompiledQuery",
     "DataType",
     "Expression",
+    "GroupbyStrategy",
     "OutputColumn",
     "PlanNode",
     "Session",

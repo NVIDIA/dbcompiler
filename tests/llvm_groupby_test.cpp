@@ -14,8 +14,8 @@
 // (emit_local_groupby) -> libNVVM -> nvJitLink -> the TMA-staged accumulate kernel. They cover the
 // column-access modes that matter for emitted groupby code: dense non-preloaded (global_idx),
 // dense preloaded (shared tile at local_idx, across a tile boundary), and FOR-bitpacked preloaded
-// (staged + decoded). All group by an INT32 key and SUM an INT32 value; the local output is
-// (key INT32, sum-partial INT64).
+// (staged + decoded). It also covers position-list-backed STRING keys whose StringView words must
+// be gathered after resolving their row indices.
 
 #include "test_utils.hpp"
 
@@ -37,13 +37,18 @@
 #include <cstdint>
 #include <map>
 #include <memory>
+#include <string>
 #include <vector>
 
 namespace {
 
 using dbcompiler::test::make_for_bitpack_int32_column;
 using dbcompiler::test::make_int32_column;
+using dbcompiler::test::make_int64_column;
+using dbcompiler::test::make_pos_list;
+using dbcompiler::test::make_string_column;
 using dbcompiler::test::read_column;
+using dbcompiler::test::read_strings;
 
 class LlvmGroupbyTest : public dbcompiler::test::TestWithRmm {
  protected:
@@ -59,14 +64,14 @@ class LlvmGroupbyTest : public dbcompiler::test::TestWithRmm {
     bool use_preagg = false)
   {
     using namespace dbcompiler;
-    auto key_expr = std::make_shared<ColumnRefExpression>(0u, DataType{DataType::INT32});
-    auto agg_expr = std::make_shared<ColumnRefExpression>(1u, DataType{DataType::INT32});
+    std::vector<ColumnDescriptor> const input_columns = input->column_descriptors();
+    auto key_expr = std::make_shared<ColumnRefExpression>(0u, input_columns[0].type);
+    auto agg_expr = std::make_shared<ColumnRefExpression>(1u, input_columns[1].type);
     std::vector<std::shared_ptr<Expression const>> keys{key_expr};
     std::vector<AggregationNode::Aggregate> aggregates{
       {agg_expr, AggregationNode::AggregateFunction::SUM}};
 
-    std::vector<ColumnDescriptor> const input_columns = input->column_descriptors();
-    auto bitcode                                      = emit_local_groupby(
+    auto bitcode = emit_local_groupby(
       nullptr, keys, aggregates, input_columns, mapping_preload_columns, aggregate_preload_columns);
     LocalGroupbyCodeContainer code{std::move(bitcode.hasher_source),
                                    std::move(bitcode.comparator_source),
@@ -99,6 +104,54 @@ class LlvmGroupbyTest : public dbcompiler::test::TestWithRmm {
     return result;
   }
 
+  // Runs the same local SUM groupby with a STRING key. The output must contain one row per logical
+  // string key; rejecting duplicate output keys prevents the host-side map from hiding a comparator
+  // bug that materializes several groups with the same extracted key.
+  std::map<std::string, int64_t> run_local_string_sum_groupby(
+    std::unique_ptr<dbcompiler::Table> input,
+    std::vector<dbcompiler::SizeType> mapping_preload_columns)
+  {
+    using namespace dbcompiler;
+    std::vector<ColumnDescriptor> const input_columns = input->column_descriptors();
+    auto key_expr = std::make_shared<ColumnRefExpression>(0u, input_columns[0].type);
+    auto agg_expr = std::make_shared<ColumnRefExpression>(1u, input_columns[1].type);
+    std::vector<std::shared_ptr<Expression const>> keys{key_expr};
+    std::vector<AggregationNode::Aggregate> aggregates{
+      {agg_expr, AggregationNode::AggregateFunction::SUM}};
+
+    auto bitcode =
+      emit_local_groupby(nullptr, keys, aggregates, input_columns, mapping_preload_columns, {});
+    LocalGroupbyCodeContainer code{std::move(bitcode.hasher_source),
+                                   std::move(bitcode.comparator_source),
+                                   std::move(bitcode.init_source),
+                                   std::move(bitcode.update_source),
+                                   std::move(bitcode.extract_source)};
+    code.compile();
+    LocalGroupbyOperator op(&code,
+                            bitcode.state_size,
+                            bitcode.key_input_column_indices,
+                            bitcode.key_column_types,
+                            bitcode.partial_column_types,
+                            mapping_preload_columns,
+                            /*aggregate_preload_columns=*/{},
+                            /*tile_rows=*/128);
+
+    std::unique_ptr<Table> output;
+    op.execute(std::move(input), output, stream(), mr());
+
+    SizeType const num_rows = output->num_rows();
+    std::vector<std::string> const keys_host =
+      read_strings(output->column(0), num_rows, stream(), mr());
+    std::vector<int64_t> const sums_host =
+      read_column<int64_t>(output->column(1), num_rows, stream());
+    std::map<std::string, int64_t> result;
+    for (SizeType row_idx = 0; row_idx < num_rows; ++row_idx) {
+      bool const inserted = result.emplace(keys_host[row_idx], sums_host[row_idx]).second;
+      EXPECT_TRUE(inserted) << "duplicate group for key " << keys_host[row_idx];
+    }
+    return result;
+  }
+
   // Runs SUM(col1) GROUP BY col0 as a local -> global chain: each chunk is locally grouped into a
   // partial table, all partials feed one GlobalGroupbyOperator, and finalize() merges them. The
   // global phase stages `global_preload` columns of the (dense) local output. Returns key -> sum.
@@ -127,11 +180,15 @@ class LlvmGroupbyTest : public dbcompiler::test::TestWithRmm {
                                   local_bitcode.key_column_types,
                                   local_bitcode.partial_column_types);
 
-    // The global input is the local output: 1 key ++ 1 partial (SUM(INT32) widens to INT64).
-    std::vector<ColumnDescriptor> const partial_columns{
-      ColumnDescriptor{.type = DataType{DataType::INT32}},
-      ColumnDescriptor{.type = DataType{DataType::INT64}}};
-    auto global_bitcode = emit_global_groupby(keys, aggregates, partial_columns, global_preload);
+    // The global input is the local output: 1 key ++ 1 partial (SUM(INT32) widens to INT64), with
+    // the key addressing its position there rather than its input column.
+    LocalOutputInterface const local_output =
+      describe_local_output(local_bitcode.key_column_types, local_bitcode.partial_column_types);
+    auto global_bitcode = emit_global_groupby(local_output.keys,
+                                              aggregates,
+                                              local_output.columns,
+                                              global_preload,
+                                              GlobalGroupbyInputMode::merge_partials);
     GlobalGroupbyCodeContainer global_code{std::move(global_bitcode.hasher_source),
                                            std::move(global_bitcode.comparator_source),
                                            std::move(global_bitcode.init_source),
@@ -165,6 +222,75 @@ class LlvmGroupbyTest : public dbcompiler::test::TestWithRmm {
     return result;
   }
 
+  // Runs SUM(col1) GROUP BY col0 with no local phase at all: raw chunks are handed straight to one
+  // GlobalGroupbyOperator, which merges them in finalize(). Unlike the chain above, the emitted
+  // fragments address the raw input's own columns and fold raw measures rather than partials. The
+  // accumulate stages `global_preload` columns of the raw input. Returns key -> sum.
+  std::map<int32_t, int64_t> run_global_only_sum(
+    std::vector<std::unique_ptr<dbcompiler::Table>> chunks,
+    std::vector<dbcompiler::SizeType> global_preload)
+  {
+    using namespace dbcompiler;
+    auto key_expr = std::make_shared<ColumnRefExpression>(0u, DataType{DataType::INT32});
+    auto agg_expr = std::make_shared<ColumnRefExpression>(1u, DataType{DataType::INT32});
+    std::vector<std::shared_ptr<Expression const>> keys{key_expr};
+    std::vector<AggregationNode::Aggregate> aggregates{
+      {agg_expr, AggregationNode::AggregateFunction::SUM}};
+
+    // No local phase in front, so the columns the global phase reads are the input's own.
+    std::vector<ColumnDescriptor> const input_columns = chunks.front()->column_descriptors();
+    auto bitcode                                      = emit_global_groupby(
+      keys, aggregates, input_columns, global_preload, GlobalGroupbyInputMode::fold_rows);
+    GlobalGroupbyCodeContainer code{std::move(bitcode.hasher_source),
+                                    std::move(bitcode.comparator_source),
+                                    std::move(bitcode.init_source),
+                                    std::move(bitcode.update_source),
+                                    std::move(bitcode.extract_source)};
+    code.compile();
+    GlobalGroupbyOperator op(&code,
+                             bitcode.state_size,
+                             bitcode.key_input_column_indices,
+                             bitcode.key_column_types,
+                             bitcode.final_column_types,
+                             global_preload,
+                             /*tile_rows=*/128);
+
+    for (auto& chunk : chunks) {
+      std::unique_ptr<Table> ignored;
+      op.execute(std::move(chunk), ignored, stream(), mr());
+    }
+    op.finalize(stream(), mr());
+    auto result_table = op.release_result();
+
+    SizeType const num_rows = result_table->num_rows();
+    auto const keys_host    = read_column<int32_t>(result_table->column(0), num_rows, stream());
+    auto const sums_host    = read_column<int64_t>(result_table->column(1), num_rows, stream());
+    std::map<int32_t, int64_t> result;
+    for (SizeType row_idx = 0; row_idx < num_rows; ++row_idx) {
+      bool const inserted = result.emplace(keys_host[row_idx], sums_host[row_idx]).second;
+      EXPECT_TRUE(inserted) << "duplicate group for key " << keys_host[row_idx];
+    }
+    return result;
+  }
+
+  // Builds `num_chunks` chunks of `num_rows` rows each over `num_groups` keys, so every key recurs
+  // in every chunk, and returns them with the key -> sum reference they imply.
+  std::pair<std::vector<std::unique_ptr<dbcompiler::Table>>, std::map<int32_t, int64_t>>
+  make_recurring_key_chunks(dbcompiler::SizeType num_rows, int32_t num_groups, int num_chunks)
+  {
+    std::vector<std::unique_ptr<dbcompiler::Table>> chunks;
+    std::map<int32_t, int64_t> expected;
+    for (int chunk_idx = 0; chunk_idx < num_chunks; ++chunk_idx) {
+      auto const [keys, values] = make_key_value_data(num_rows, num_groups, 1000 * (chunk_idx + 1));
+      for (std::size_t row = 0; row < keys.size(); ++row) {
+        expected[keys[row]] += values[row];
+      }
+      chunks.push_back(make_table(
+        make_int32_column(keys, stream()), make_int32_column(values, stream()), num_rows));
+    }
+    return {std::move(chunks), expected};
+  }
+
   // Builds the (key, value) input table and the expected key -> sum reference for a run of
   // `num_rows` rows: key = row % num_groups, value = value_base + row.
   static std::pair<std::vector<int32_t>, std::vector<int32_t>> make_key_value_data(
@@ -179,8 +305,9 @@ class LlvmGroupbyTest : public dbcompiler::test::TestWithRmm {
     return {keys, values};
   }
 
+  template <typename Value>
   static std::map<int32_t, int64_t> reference_sums(std::vector<int32_t> const& keys,
-                                                   std::vector<int32_t> const& values)
+                                                   std::vector<Value> const& values)
   {
     std::map<int32_t, int64_t> expected;
     for (std::size_t row_idx = 0; row_idx < keys.size(); ++row_idx) {
@@ -207,6 +334,17 @@ TEST_F(LlvmGroupbyTest, DenseNoPreload)
   auto const [keys, values]               = make_key_value_data(num_rows, /*num_groups=*/7, 1000);
   auto input =
     make_table(make_int32_column(keys, stream()), make_int32_column(values, stream()), num_rows);
+
+  auto const result = run_local_sum_groupby(std::move(input), /*mapping=*/{}, /*aggregate=*/{});
+  EXPECT_EQ(result, reference_sums(keys, values));
+}
+
+TEST_F(LlvmGroupbyTest, DenseInt64Value)
+{
+  std::vector<int32_t> const keys{1, 2, 1, 2};
+  std::vector<int64_t> const values{int64_t{1} << 40, int64_t{1} << 39, int64_t{3}, int64_t{5}};
+  auto input =
+    make_table(make_int32_column(keys, stream()), make_int64_column(values, stream()), keys.size());
 
   auto const result = run_local_sum_groupby(std::move(input), /*mapping=*/{}, /*aggregate=*/{});
   EXPECT_EQ(result, reference_sums(keys, values));
@@ -252,6 +390,48 @@ TEST_F(LlvmGroupbyTest, ForBitpackValueGlobal)
 
   auto const result = run_local_sum_groupby(std::move(input), /*mapping=*/{}, /*aggregate=*/{});
   EXPECT_EQ(result, reference_sums(keys, values));
+}
+
+// A STRING column with a position list addresses logical rows through dictionary indices. Hash,
+// equality, and extract must all resolve the same StringView word. The staged run additionally
+// checks that the incoming row reads its position-list index at local_idx while the stored
+// representative reads its index from global memory.
+TEST_F(LlvmGroupbyTest, PositionListStringKey)
+{
+  using namespace dbcompiler;
+  constexpr SizeType num_rows = 2 * 128 + 19;
+  std::vector<std::string> dictionary(num_rows);
+  dictionary[0] = "";
+  dictionary[1] = "cat";
+  dictionary[2] = "seventh-long-key";
+  dictionary[3] = "another-long-key-with-more-bytes";
+  for (SizeType row_idx = 4; row_idx < num_rows; ++row_idx) {
+    dictionary[row_idx] = "unused-physical-string-" + std::to_string(row_idx);
+  }
+
+  std::vector<SizeType> codes(num_rows);
+  std::vector<int32_t> values(num_rows);
+  std::map<std::string, int64_t> expected;
+  for (SizeType row_idx = 0; row_idx < num_rows; ++row_idx) {
+    codes[row_idx]  = (row_idx * 3 + 1) % 4;
+    values[row_idx] = 1000 + static_cast<int32_t>(row_idx);
+    expected[dictionary[codes[row_idx]]] += values[row_idx];
+  }
+
+  for (bool const preload_position_list : {false, true}) {
+    SCOPED_TRACE(preload_position_list);
+    std::unique_ptr<Column> key_column = make_string_column(dictionary, stream(), mr());
+    key_column->reindex(make_pos_list(codes, stream(), mr()));
+    std::unique_ptr<Table> input = make_table(std::move(key_column),
+                                              make_int32_column(values, stream()),
+                                              static_cast<SizeType>(codes.size()));
+    std::vector<SizeType> mapping_preload_columns;
+    if (preload_position_list) { mapping_preload_columns.push_back(0u); }
+
+    std::map<std::string, int64_t> const result =
+      run_local_string_sum_groupby(std::move(input), mapping_preload_columns);
+    EXPECT_EQ(result, expected);
+  }
 }
 
 // Preaggregation fast path (use_preagg=true) at low cardinality, so the block-local shared hash map
@@ -356,6 +536,46 @@ TEST_F(LlvmGroupbyTest, LocalThenGlobalChainPreloaded)
 
   auto const result = run_local_then_global_sum(std::move(chunks), /*global_preload=*/{0u, 1u});
   EXPECT_EQ(result, expected);
+}
+
+// Global-only over 3 chunks that each contain every key. With no local phase the global accumulate
+// folds raw measures and resolves a key's representative row from whichever chunk inserted it, so
+// this covers the raw-input fragments end to end. Dense, no staging.
+TEST_F(LlvmGroupbyTest, GlobalOnlyChainDense)
+{
+  auto [chunks, expected] =
+    make_recurring_key_chunks(/*num_rows=*/2 * 128 + 19, /*num_groups=*/11, /*num_chunks=*/3);
+
+  auto const result = run_global_only_sum(std::move(chunks), /*global_preload=*/{});
+  EXPECT_EQ(result, expected);
+}
+
+// Same, but staging both raw columns into the shared tile. 200 groups over 3 128-row tiles per
+// chunk keeps local_idx != global_idx, so the staged reads have to resolve against the tile rather
+// than the chunk.
+TEST_F(LlvmGroupbyTest, GlobalOnlyChainPreloaded)
+{
+  auto [chunks, expected] =
+    make_recurring_key_chunks(/*num_rows=*/3 * 128, /*num_groups=*/200, /*num_chunks=*/3);
+
+  auto const result = run_global_only_sum(std::move(chunks), /*global_preload=*/{0u, 1u});
+  EXPECT_EQ(result, expected);
+}
+
+// Global-only and local -> global are two physical plans for one logical aggregation, so over the
+// same chunks they must produce the same groups.
+TEST_F(LlvmGroupbyTest, GlobalOnlyMatchesLocalThenGlobal)
+{
+  constexpr dbcompiler::SizeType num_rows = 2 * 128 + 19;
+  constexpr int32_t num_groups            = 11;
+  auto [raw_chunks, expected] = make_recurring_key_chunks(num_rows, num_groups, /*num_chunks=*/3);
+  auto [chained_chunks, ignored_expected] =
+    make_recurring_key_chunks(num_rows, num_groups, /*num_chunks=*/3);
+
+  auto const global_only = run_global_only_sum(std::move(raw_chunks), /*global_preload=*/{});
+  auto const chained = run_local_then_global_sum(std::move(chained_chunks), /*global_preload=*/{});
+  EXPECT_EQ(global_only, chained);
+  EXPECT_EQ(global_only, expected);
 }
 
 }  // namespace

@@ -151,11 +151,6 @@ double to_ms(std::chrono::steady_clock::duration duration)
 // positive multiple of 128; tune independently from the compressed q6 variant.
 constexpr dbcompiler::SizeType tile_rows = 1024;
 
-// Thread-block size for the preload kernel. The dense path reads most columns straight from global
-// memory and is fastest with the narrower 128-thread block the pre-compression kernel used; the
-// compressed q6 variant keeps the wider default (256). Per-query, so it does not affect that path.
-constexpr dbcompiler::SizeType block_size = 128;
-
 }  // namespace
 
 int main(int argc, char** argv)
@@ -225,8 +220,7 @@ int main(int argc, char** argv)
                                       stream,
                                       mr,
                                       /*preload_columns=*/{3u},
-                                      tile_rows,
-                                      block_size);
+                                      tile_rows);
     dbcompiler::Operator* pipeline_ops[] = {scan.get(), &reduce};
     dbcompiler::queries::execute_pipeline(pipeline_ops, cmd_arguments->num_threads, stream, mr);
     result = reduce.release_result();

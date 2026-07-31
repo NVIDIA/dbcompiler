@@ -100,8 +100,20 @@ CUfunction ReduceCodeContainer::init_kernel() const { return init_kernel_; }
 CUfunction ReduceCodeContainer::accumulate_kernel() const { return accumulate_kernel_; }
 CUfunction ReduceCodeContainer::extract_kernel() const { return extract_kernel_; }
 
+namespace {
+
+constexpr SizeType reduce_block_size = 128;
+
 static_assert(reduce_default_tile_rows % 128 == 0,
               "reduce_default_tile_rows must be a multiple of 128 for 16B TMA alignment");
+// Power-of-two for the tree reduction; every tile fills the block since tile_rows is a multiple
+// of 128.
+static_assert(reduce_block_size >= 32 && reduce_block_size % 32 == 0 &&
+                (reduce_block_size & (reduce_block_size - 1)) == 0 && reduce_block_size <= 128,
+              "reduce_block_size must be a power of two, a multiple of 32, and <= the tile_rows "
+              "granularity of 128");
+
+}  // namespace
 
 ReduceOperator::ReduceOperator(ReduceCodeContainer const* code,
                                SizeType agg_state_size,
@@ -109,15 +121,13 @@ ReduceOperator::ReduceOperator(ReduceCodeContainer const* code,
                                rmm::cuda_stream_view stream,
                                rmm::device_async_resource_ref mr,
                                std::vector<SizeType> preload_columns,
-                               SizeType tile_rows,
-                               SizeType block_size)
+                               SizeType tile_rows)
   : code_{code},
     agg_state_size_{agg_state_size},
     output_column_types_{std::move(output_column_types)},
     global_state_{static_cast<std::size_t>(agg_state_size_), stream, mr},
     preload_columns_{std::move(preload_columns)},
-    tile_rows_{tile_rows},
-    block_size_{block_size}
+    tile_rows_{tile_rows}
 {
   DBCOMPILER_EXPECTS(agg_state_size_ > 0, "ReduceOperator: agg_state_size must be positive");
   // Each thread owns a private shared agg slot, so cap per-thread state to keep that region small.
@@ -127,14 +137,6 @@ ReduceOperator::ReduceOperator(ReduceCodeContainer const* code,
     "(reduce_internal::max_private_state_bytes)");
   DBCOMPILER_EXPECTS(tile_rows_ > 0 && tile_rows_ % 128 == 0,
                      "ReduceOperator: tile_rows must be a positive multiple of 128");
-  // Power-of-two for the tree reduction.
-  DBCOMPILER_EXPECTS(
-    block_size_ >= 32 && block_size_ % 32 == 0 && (block_size_ & (block_size_ - 1)) == 0,
-    "ReduceOperator: block_size must be a power of two and a multiple of 32");
-  // Tile >= block so no thread idles (each block folds one tile, grid-striding over its rows).
-  DBCOMPILER_EXPECTS(tile_rows_ >= block_size_,
-                     "ReduceOperator: tile_rows must be >= block_size so each tile fills "
-                     "the block");
 
   // Initialize the global aggregate state via the JIT-linked aggregate_init fragment.
   auto state_ptr = global_state_.data();
@@ -173,7 +175,7 @@ void ReduceOperator::launch(std::unique_ptr<Table> input,
   // buffers.
   std::size_t const tile_buffer_bytes = layout.tile_buffer_bytes;
   std::size_t const smem_bytes =
-    align_up(static_cast<std::size_t>(block_size_) * agg_state_size_, std::size_t{16}) +
+    align_up(static_cast<std::size_t>(reduce_block_size) * agg_state_size_, std::size_t{16}) +
     tile_buffer_bytes;
 
   // The accumulate kernel's dynamic shared-memory opt-in is set once at construction; here we only
@@ -203,7 +205,7 @@ void ReduceOperator::launch(std::unique_ptr<Table> input,
                                    grid_size,
                                    1,
                                    1,
-                                   static_cast<unsigned int>(block_size_),
+                                   static_cast<unsigned int>(reduce_block_size),
                                    1,
                                    1,
                                    static_cast<unsigned int>(smem_bytes),

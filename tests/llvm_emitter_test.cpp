@@ -21,6 +21,7 @@
 #include <gtest/gtest.h>
 #include <llvm/ADT/StringRef.h>
 #include <llvm/Bitcode/BitcodeReader.h>
+#include <llvm/IR/BasicBlock.h>
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/Function.h>
 #include <llvm/IR/InstrTypes.h>
@@ -52,6 +53,23 @@ std::unique_ptr<llvm::Module> parse_bitcode(std::vector<char> const& bitcode,
   return llvm::cantFail(llvm::parseBitcodeFile(buffer, context));
 }
 
+llvm::BasicBlock const* find_block(llvm::Function const& function, llvm::StringRef block_name)
+{
+  for (llvm::BasicBlock const& block : function) {
+    if (block.getName() == block_name) { return &block; }
+  }
+  return nullptr;
+}
+
+std::size_t count_load_instructions(llvm::BasicBlock const& block)
+{
+  std::size_t load_count = 0;
+  for (llvm::Instruction const& instruction : block) {
+    if (llvm::isa<llvm::LoadInst>(instruction)) { ++load_count; }
+  }
+  return load_count;
+}
+
 /// All-dense (global, uncompressed, no position list) routing covering any column index the test
 /// predicates reference. Fixed-width and non-nullable, so each column costs exactly one slot and a
 /// column's index is also its slot -- what the predicates below assume when they name a column.
@@ -70,6 +88,30 @@ std::vector<dbcompiler::AccessPlan> nullable_access_info()
   std::vector<dbcompiler::DataType> const column_types(
     8, dbcompiler::DataType{dbcompiler::DataType::INT64, /*nullable=*/true});
   return dbcompiler::make_access_plans_from_index_sets(column_types, {}, {}, {});
+}
+
+/// Exercises DualIndexAccess's varlen-plan validation in a minimal function. Tests that expect an
+/// exception never serialize the unfinished module.
+void emit_varlen_slot_access_for_test(dbcompiler::ColumnRefExpression const& column_ref,
+                                      std::vector<dbcompiler::AccessPlan> const& access_info)
+{
+  llvm::LLVMContext context;
+  llvm::Module module{"varlen_access_test", context};
+  auto* void_ty = llvm::Type::getVoidTy(context);
+  auto* func_ty = llvm::FunctionType::get(void_ty, /*isVarArg=*/false);
+  auto* func =
+    llvm::Function::Create(func_ty, llvm::Function::ExternalLinkage, "varlen_access_test", module);
+  auto* entry = llvm::BasicBlock::Create(context, "entry", func);
+  llvm::IRBuilder<> builder{entry};
+
+  auto* ptr_ty   = llvm::PointerType::get(context, /*AddrSpace=*/0);
+  auto* i32_ty   = llvm::Type::getInt32Ty(context);
+  auto* null_ptr = llvm::ConstantPointerNull::get(ptr_ty);
+  auto* zero     = llvm::ConstantInt::get(i32_ty, 0);
+  dbcompiler::DualIndexAccess access{null_ptr, null_ptr, zero, zero, access_info};
+  llvm::Value* varlen_slot_ptr = access.emit_column_varlen_slot_ptr(builder, column_ref);
+  static_cast<void>(varlen_slot_ptr);
+  builder.CreateRetVoid();
 }
 
 /// Emits the predicate IR for `root` and returns it as text.
@@ -208,8 +250,11 @@ TEST(LlvmEmitterTest, GroupbyGlobalAssemblyMetadata)
 {
   using namespace dbcompiler;
   // The global input is the local output: 2 keys ++ 4 partials.
-  auto const result =
-    emit_global_groupby(extract_keys(), extract_aggregates(), extract_partial_columns(), {});
+  auto const result = emit_global_groupby(extract_keys(),
+                                          extract_aggregates(),
+                                          extract_partial_columns(),
+                                          {},
+                                          GlobalGroupbyInputMode::merge_partials);
 
   EXPECT_FALSE(result.hasher_source.bitcode.empty());
   EXPECT_FALSE(result.comparator_source.bitcode.empty());
@@ -234,8 +279,11 @@ TEST(LlvmEmitterTest, GroupbyInitBitcodeIdenticalAcrossPhases)
   using namespace dbcompiler;
   auto const local = emit_local_groupby(
     nullptr, extract_keys(), extract_aggregates(), extract_input_columns(), {}, {});
-  auto const global =
-    emit_global_groupby(extract_keys(), extract_aggregates(), extract_partial_columns(), {});
+  auto const global = emit_global_groupby(extract_keys(),
+                                          extract_aggregates(),
+                                          extract_partial_columns(),
+                                          {},
+                                          GlobalGroupbyInputMode::merge_partials);
   EXPECT_EQ(local.init_source.bitcode, global.init_source.bitcode);
   // Emission is also deterministic run to run.
   auto const local_again = emit_local_groupby(
@@ -244,11 +292,12 @@ TEST(LlvmEmitterTest, GroupbyInitBitcodeIdenticalAcrossPhases)
   EXPECT_EQ(local.update_source.bitcode, local_again.update_source.bitcode);
 }
 
-// Global phase reads the local output (keys ++ partials), so keys map to positions 0..num_keys-1,
-// NOT their original scan columns. With non-contiguous keys {col 8, col 3}, local metadata keeps
-// the originals while global remaps to {0, 1}, and global row_equal reads columns 0/1 (byte
-// offsets 0/4), never 8/3.
-TEST(LlvmEmitterTest, GroupbyGlobalRemapsKeysToLocalOutputPositions)
+// The local output puts keys at positions 0..num_keys-1, so the phase reading it must group on
+// those positions rather than on the scan columns the query grouped on. describe_local_output is
+// what carries that rewrite: with non-contiguous keys {col 8, col 3}, local metadata keeps the
+// originals while the local-output interface addresses columns 0 and 1, and a global phase built
+// from it reads columns 0/1 (byte offsets 0/4), never 8/3.
+TEST(LlvmEmitterTest, LocalOutputInterfaceRewritesKeysToOutputPositions)
 {
   using namespace dbcompiler;
   std::vector<std::shared_ptr<Expression const>> keys{
@@ -262,14 +311,75 @@ TEST(LlvmEmitterTest, GroupbyGlobalRemapsKeysToLocalOutputPositions)
   auto const local = emit_local_groupby(nullptr, keys, aggregates, scan_columns, {}, {});
   EXPECT_EQ(local.key_input_column_indices, (std::vector<SizeType>{8u, 3u}));
 
-  // Global reads the local output (2 keys ++ 2 partials), so keys are remapped to positions 0,1.
-  std::vector<ColumnDescriptor> const partial_columns{
-    ColumnDescriptor{.type = DataType{DataType::INT32}},
-    ColumnDescriptor{.type = DataType{DataType::INT32}},
-    ColumnDescriptor{.type = DataType{DataType::DECIMAL64, /*scale=*/2}},
-    ColumnDescriptor{.type = DataType{DataType::INT64}}};
-  auto const global = emit_global_groupby(keys, aggregates, partial_columns, {});
+  // The local output is 2 keys ++ 2 partials, and its keys address positions 0 and 1.
+  LocalOutputInterface const local_output =
+    describe_local_output(local.key_column_types, local.partial_column_types);
+  ASSERT_EQ(local_output.columns.size(), 4u);
+  ASSERT_EQ(local_output.keys.size(), 2u);
+  EXPECT_EQ(local_output.columns[0].type.type_id(), DataType::INT32);
+  EXPECT_EQ(local_output.columns[1].type.type_id(), DataType::INT32);
+
+  // Feeding those to the global phase reproduces the position-based key mapping.
+  auto const global = emit_global_groupby(local_output.keys,
+                                          aggregates,
+                                          local_output.columns,
+                                          {},
+                                          GlobalGroupbyInputMode::merge_partials);
   EXPECT_EQ(global.key_input_column_indices, (std::vector<SizeType>{0u, 1u}));
+}
+
+TEST(LlvmEmitterTest, StringVarlenAccessRejectsMissingSlot)
+{
+  using namespace dbcompiler;
+  ColumnRefExpression const string_column{0u, DataType{DataType::STRING}};
+  EXPECT_THROW(emit_varlen_slot_access_for_test(string_column, {AccessPlan{}}), LogicError);
+}
+
+TEST(LlvmEmitterTest, StringVarlenAccessRejectsMissingColumnPlan)
+{
+  using namespace dbcompiler;
+  ColumnRefExpression const string_column{0u, DataType{DataType::STRING}};
+  EXPECT_THROW(emit_varlen_slot_access_for_test(string_column, {}), LogicError);
+}
+
+TEST(LlvmEmitterTest, StringHelpersLoadVarlenSlotsOnlyOnLongPath)
+{
+  using namespace dbcompiler;
+  LocalGroupbyBitcode const bitcode = emit_local_groupby(
+    nullptr, extract_keys(), extract_aggregates(), extract_input_columns(), {}, {});
+
+  llvm::LLVMContext hasher_context;
+  std::unique_ptr<llvm::Module> hasher_module =
+    parse_bitcode(bitcode.hasher_source.bitcode, hasher_context);
+  llvm::Function const* hash_helper = hasher_module->getFunction("dbc_string_key_hash");
+  ASSERT_NE(hash_helper, nullptr);
+  llvm::BasicBlock const* hash_entry = find_block(*hash_helper, "entry");
+  llvm::BasicBlock const* hash_short = find_block(*hash_helper, "short");
+  llvm::BasicBlock const* hash_long  = find_block(*hash_helper, "long");
+  ASSERT_NE(hash_entry, nullptr);
+  ASSERT_NE(hash_short, nullptr);
+  ASSERT_NE(hash_long, nullptr);
+  EXPECT_EQ(count_load_instructions(*hash_entry), 0u);
+  EXPECT_EQ(count_load_instructions(*hash_short), 0u);
+  EXPECT_EQ(count_load_instructions(*hash_long), 1u);
+
+  llvm::LLVMContext comparator_context;
+  std::unique_ptr<llvm::Module> comparator_module =
+    parse_bitcode(bitcode.comparator_source.bitcode, comparator_context);
+  llvm::Function const* equal_helper = comparator_module->getFunction("dbc_string_column_equal");
+  ASSERT_NE(equal_helper, nullptr);
+  llvm::BasicBlock const* equal_entry  = find_block(*equal_helper, "entry");
+  llvm::BasicBlock const* equal_len_ok = find_block(*equal_helper, "len.ok");
+  llvm::BasicBlock const* equal_short  = find_block(*equal_helper, "short");
+  llvm::BasicBlock const* equal_long   = find_block(*equal_helper, "long");
+  ASSERT_NE(equal_entry, nullptr);
+  ASSERT_NE(equal_len_ok, nullptr);
+  ASSERT_NE(equal_short, nullptr);
+  ASSERT_NE(equal_long, nullptr);
+  EXPECT_EQ(count_load_instructions(*equal_entry), 0u);
+  EXPECT_EQ(count_load_instructions(*equal_len_ok), 0u);
+  EXPECT_EQ(count_load_instructions(*equal_short), 0u);
+  EXPECT_EQ(count_load_instructions(*equal_long), 2u);
 }
 
 // ===== Module-level shape (target triple, signature) =====

@@ -197,7 +197,12 @@ def _validate_immediate_input(
 
 
 class AggregationNode(PlanNode):
-    """Aggregation over an input plan node, with optional group-by keys and fused predicate."""
+    """Aggregation over an input plan node, with optional group-by keys and fused predicate.
+
+    ``strategy`` and ``use_dict_preagg`` choose how a grouped aggregation is carried out. They
+    affect only cost, never the result. A keyless aggregation lowers to a single reduce and
+    ignores both.
+    """
 
     __slots__ = ()
 
@@ -207,6 +212,8 @@ class AggregationNode(PlanNode):
         aggregates: Iterable[Aggregate],
         keys: Iterable[Expression] = (),
         predicate: Expression | None = None,
+        strategy: _core.GroupbyStrategy = _core.GroupbyStrategy.LOCAL_PREAGG_THEN_GLOBAL,
+        use_dict_preagg: bool = False,
     ):
         aggregate_list = list(aggregates)
         key_list = list(keys)
@@ -229,6 +236,8 @@ class AggregationNode(PlanNode):
                 predicate._core if predicate is not None else None,
                 [aggregate._core for aggregate in aggregate_list],
                 [key._core for key in key_list],
+                strategy,
+                use_dict_preagg,
             ),
             [OutputColumn(key.name, key.data_type) for key in key_list]
             + [

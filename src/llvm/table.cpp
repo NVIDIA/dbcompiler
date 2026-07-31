@@ -18,28 +18,6 @@
 
 namespace dbcompiler {
 
-llvm::Value* emit_load_string_word(llvm::IRBuilder<>& builder,
-                                   llvm::Value* columns,
-                                   llvm::Value* data_slot,
-                                   llvm::Value* row,
-                                   llvm::Type* i64_ty,
-                                   llvm::Type* ptr_ty)
-{
-  auto* slot_ptr = builder.CreateInBoundsGEP(ptr_ty, columns, data_slot, "str_col_slot");
-  auto* data_ptr = builder.CreateLoad(ptr_ty, slot_ptr, "str_col_data");
-  auto* elem_ptr = builder.CreateInBoundsGEP(i64_ty, data_ptr, row, "str_word_ptr");
-  return builder.CreateLoad(i64_ty, elem_ptr, "str_word");
-}
-
-llvm::Value* emit_load_string_varlen(llvm::IRBuilder<>& builder,
-                                     llvm::Value* columns,
-                                     llvm::Value* varlen_slot,
-                                     llvm::Type* ptr_ty)
-{
-  auto* slot_ptr = builder.CreateInBoundsGEP(ptr_ty, columns, varlen_slot, "str_varlen_col_slot");
-  return builder.CreateLoad(ptr_ty, slot_ptr, "str_varlen");
-}
-
 llvm::Value* emit_short_string_mask(llvm::IRBuilder<>& builder,
                                     llvm::LLVMContext& context,
                                     llvm::Value* length_i64)

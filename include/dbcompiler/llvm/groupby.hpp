@@ -54,9 +54,10 @@ struct LocalGroupbyBitcode {
 };
 
 /**
- * @brief Assembled GLOBAL-phase groupby code + metadata. Same shape as the local variant but the
- * `aggregate_update` merges partials, `aggregate_extract` writes finals, and there is no filter.
- * `final_column_types` are the final output's aggregate columns (one per output aggregate).
+ * @brief Assembled GLOBAL-phase groupby code + metadata. Same shape as the local variant but
+ * `aggregate_extract` writes finals and there is no filter. `aggregate_update` either merges local
+ * partials or folds raw input rows, depending on the `GlobalGroupbyInputMode` this was emitted
+ * with. `final_column_types` are the final output's aggregate columns (one per output aggregate).
  */
 struct GlobalGroupbyBitcode {
   NvvmSource hasher_source;      ///< Defines `row_hash`.
@@ -91,12 +92,54 @@ struct GlobalGroupbyBitcode {
   std::vector<SizeType> const& aggregate_preload_columns);
 
 /**
- * @brief Assembles the global groupby bitcode and metadata from the keys and aggregates.
+ * @brief Output interface for a local groupby, used by the subsequent global phase.
+ *
+ * A local phase writes its group keys first and partial accumulators afterward as unencoded columns
+ * without position lists. The descriptors and rewritten key expressions are returned together
+ * because the global phase must address key positions in the local-output table, not reuse their
+ * original input-column indices.
+ */
+struct LocalOutputInterface {
+  std::vector<ColumnDescriptor> columns;  ///< Key columns followed by partial columns.
+  /// One bare column reference per key, addressing that key's position in `columns`.
+  std::vector<std::shared_ptr<Expression const>> keys;
+};
+
+/**
+ * @brief Describes the table a local groupby writes, given the column types it reports.
+ */
+[[nodiscard]] LocalOutputInterface describe_local_output(
+  std::vector<DataType> const& key_column_types, std::vector<DataType> const& partial_column_types);
+
+/**
+ * @brief Selects how a global groupby interprets its input rows.
+ *
+ * A global groupby can either combine partial accumulators produced by a local groupby or evaluate
+ * the aggregate inputs of raw rows directly. Both modes produce final aggregate values.
+ */
+enum class GlobalGroupbyInputMode {
+  /// Combine partial accumulators from rows produced by a local groupby.
+  merge_partials,
+  /// Fold aggregate inputs from raw rows directly into the global state.
+  fold_rows,
+};
+
+/**
+ * @brief Emits device fragments and execution metadata for a global groupby.
+ *
+ * Each key must be a bare reference to a non-nullable column in `input_columns`. With
+ * `merge_partials`, the input must contain the keys followed by the partial accumulator columns;
+ * `describe_local_output()` produces the corresponding descriptors and rewritten keys. With
+ * `fold_rows`, the keys and aggregate input expressions address the raw input columns directly.
+ *
+ * `preload_columns` is compiled into the emitted fragments and must match the preload set used by
+ * the global groupby operator.
  */
 [[nodiscard]] GlobalGroupbyBitcode emit_global_groupby(
   std::vector<std::shared_ptr<Expression const>> const& keys,
   std::vector<AggregationNode::Aggregate> const& aggregates,
   std::vector<ColumnDescriptor> const& input_columns,
-  std::vector<SizeType> const& preload_columns);
+  std::vector<SizeType> const& preload_columns,
+  GlobalGroupbyInputMode input_mode);
 
 }  // namespace dbcompiler

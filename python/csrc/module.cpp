@@ -348,6 +348,12 @@ NB_MODULE(_dbcompiler, m)
     .value("MIN", dbcompiler::AggregationNode::AggregateFunction::MIN)
     .value("MAX", dbcompiler::AggregationNode::AggregateFunction::MAX);
 
+  nb::enum_<dbcompiler::AggregationNode::GroupbyStrategy>(m, "GroupbyStrategy")
+    .value("LOCAL_PREAGG_THEN_GLOBAL",
+           dbcompiler::AggregationNode::GroupbyStrategy::local_preagg_then_global)
+    .value("LOCAL_THEN_GLOBAL", dbcompiler::AggregationNode::GroupbyStrategy::local_then_global)
+    .value("GLOBAL_ONLY", dbcompiler::AggregationNode::GroupbyStrategy::global_only);
+
   nb::class_<PyAggregate>(m, "Aggregate")
     .def(
       "__init__",
@@ -372,7 +378,9 @@ NB_MODULE(_dbcompiler, m)
     [](PyPlanNode const& input,
        std::optional<PyExpression> const& predicate,
        std::vector<PyAggregate> const& aggregates,
-       std::vector<PyExpression> const& keys) {
+       std::vector<PyExpression> const& keys,
+       dbcompiler::AggregationNode::GroupbyStrategy strategy,
+       bool use_dict_preagg) {
       std::vector<dbcompiler::AggregationNode::Aggregate> core_aggregates;
       core_aggregates.reserve(aggregates.size());
       for (PyAggregate const& aggregate : aggregates) {
@@ -383,16 +391,20 @@ NB_MODULE(_dbcompiler, m)
       for (PyExpression const& key : keys) {
         core_keys.push_back(key.expression);
       }
+      dbcompiler::AggregationNode::Tuning const tuning{strategy, use_dict_preagg};
       return PyPlanNode{
         std::make_shared<dbcompiler::AggregationNode>(input.node,
                                                       predicate ? predicate->expression : nullptr,
                                                       std::move(core_aggregates),
-                                                      std::move(core_keys))};
+                                                      std::move(core_keys),
+                                                      tuning)};
     },
     "input"_a,
     "predicate"_a.none(),
     "aggregates"_a,
-    "keys"_a);
+    "keys"_a,
+    "strategy"_a        = dbcompiler::AggregationNode::GroupbyStrategy::local_preagg_then_global,
+    "use_dict_preagg"_a = false);
 
   // ----------------------------------------------------------------------------- Session / query
   nb::class_<Session>(m, "Session")

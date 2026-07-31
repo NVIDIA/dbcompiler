@@ -64,6 +64,16 @@ class DualIndexAccess {
   [[nodiscard]] llvm::Value* emit_column_data(llvm::IRBuilder<>& builder,
                                               ColumnRefExpression const& column_ref_expr) const;
 
+  /// Emits IR addressing a STRING column's varlen slot without loading the pointer stored there.
+  /// String helpers can pass this address through their short-string path and load the varlen base
+  /// only when a long string needs it. The StringView word itself still goes through
+  /// `emit_column_data()` so position-list routing and staging are respected.
+  ///
+  /// @throw LogicError if the reference is not STRING, has no access plan, or its plan has no
+  ///        varlen slot.
+  [[nodiscard]] llvm::Value* emit_column_varlen_slot_ptr(
+    llvm::IRBuilder<>& builder, ColumnRefExpression const& column_ref_expr) const;
+
   /// Emits IR with type i1 of whether the current row is valid (not null) for column
   /// `column_ref_expr`. A column the access plan gave no validity slot -- which is exactly a
   /// column whose table type is not nullable -- has no mask to test and folds to the constant

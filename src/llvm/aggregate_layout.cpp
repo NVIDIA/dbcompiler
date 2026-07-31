@@ -60,14 +60,16 @@ bool expressions_equivalent(Expression const& lhs, Expression const& rhs)
   return false;
 }
 
-// SUM output-type rule (matches the reduce emitter): INT32 widens to INT64; DECIMAL64(s) keeps
-// its scale. Other input types are not supported.
+// SUM output-type rule (matches the reduce emitter): INT32 widens to INT64, INT64 remains INT64,
+// and DECIMAL64(s) keeps its scale. Other input types are not supported.
 DataType sum_output_type(DataType const input)
 {
   switch (input.type_id()) {
     case DataType::INT32: return DataType{DataType::INT64};
+    case DataType::INT64: return DataType{DataType::INT64};
     case DataType::DECIMAL64: return DataType{DataType::DECIMAL64, input.scale()};
-    default: throw NotImplementedError{"SUM aggregate supports INT32 or DECIMAL64 input only"};
+    default:
+      throw NotImplementedError{"SUM aggregate supports INT32, INT64, or DECIMAL64 input only"};
   }
 }
 

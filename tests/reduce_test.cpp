@@ -341,6 +341,36 @@ TEST_F(ReduceTest, SumInt32NvvmUnfiltered)
   EXPECT_EQ(read_int64_scalar(result->column(0), stream()), expected);
 }
 
+TEST_F(ReduceTest, SumInt64NvvmUnfiltered)
+{
+  auto col_for_agg = std::make_shared<dbcompiler::ColumnRefExpression>(
+    0u, dbcompiler::DataType{dbcompiler::DataType::INT64});
+  std::vector<dbcompiler::AggregationNode::Aggregate> const aggregates{
+    {col_for_agg, dbcompiler::AggregationNode::AggregateFunction::SUM}};
+
+  auto bitcode = dbcompiler::emit_reduce(nullptr, aggregates, {col_for_agg->type()});
+  ASSERT_EQ(bitcode.output_column_types.size(), 1u);
+  EXPECT_EQ(bitcode.output_column_types[0], dbcompiler::DataType{dbcompiler::DataType::INT64});
+
+  dbcompiler::ReduceCodeContainer code{std::move(bitcode.aggregate_source)};
+  code.compile();
+  dbcompiler::ReduceOperator reduce(
+    &code, bitcode.state_size, bitcode.output_column_types, stream(), mr());
+
+  std::vector<int64_t> const input_data{int64_t{1} << 40, -(int64_t{1} << 39), int64_t{7}};
+  std::unique_ptr<dbcompiler::Table> dummy_output;
+  reduce.execute(
+    dbcompiler::test::single_col_table(dbcompiler::test::make_int64_column(input_data, stream())),
+    dummy_output,
+    stream(),
+    mr());
+  reduce.finalize(stream(), mr());
+  auto result = reduce.release_result();
+
+  int64_t const expected = std::accumulate(input_data.begin(), input_data.end(), int64_t{0});
+  EXPECT_EQ(read_int64_scalar(result->column(0), stream()), expected);
+}
+
 /// SUM over a FOR-bitpacked INT32 column with no preload. Exercises the DualIndexAccess global
 /// decode branch: the emitted aggregate_update reads packed words from buffer_ptr at global_idx and
 /// reconstructs `min + delta`. A decode bug (wrong word stitch, mask, or min) changes the sum.
@@ -756,6 +786,105 @@ TEST_F(ReduceTest, SumDecimal64WithPredicateNvvm)
   // read_int64_scalar reads 8 bytes; DECIMAL64 storage is int64 so we get the raw value.
   constexpr int64_t expected_raw = 1200;
   EXPECT_EQ(read_int64_scalar(result->column(0), stream()), expected_raw);
+}
+
+/// Multi-aggregate emitted path: SUM(col), AVG(col), and COUNT(*) over a filtered DECIMAL64
+/// column. The layout builder deduplicates the three aggregates onto two partial slots (SUM and
+/// AVG share the sum-of-col partial; AVG and COUNT share the count partial), so a wrong layout,
+/// update, merge, or output-to-partial mapping changes at least one of the three outputs.
+TEST_F(ReduceTest, MultiAggregateNvvm)
+{
+  constexpr int32_t scale = 2;
+  auto const dec_type     = dbcompiler::DataType(dbcompiler::DataType::DECIMAL64, scale);
+
+  // Predicate AST: col0 > 2.50 (raw 250 at scale 2).
+  auto col_for_pred = std::make_shared<dbcompiler::ColumnRefExpression>(0u, dec_type);
+  auto threshold    = std::make_shared<dbcompiler::LiteralExpression>(
+    dbcompiler::LiteralExpression::decimal64(/*raw=*/250, scale));
+  dbcompiler::BinaryExpression predicate{
+    dbcompiler::BinaryOperator::GREATER, col_for_pred, threshold};
+
+  // Distinct ColumnRefExpression objects naming the same column, so the SUM/AVG partial sharing
+  // relies on expression equivalence rather than pointer identity.
+  auto col_for_sum = std::make_shared<dbcompiler::ColumnRefExpression>(0u, dec_type);
+  auto col_for_avg = std::make_shared<dbcompiler::ColumnRefExpression>(0u, dec_type);
+  std::vector<dbcompiler::AggregationNode::Aggregate> const aggregates{
+    {col_for_sum, dbcompiler::AggregationNode::AggregateFunction::SUM},
+    {col_for_avg, dbcompiler::AggregationNode::AggregateFunction::AVG},
+    {nullptr, dbcompiler::AggregationNode::AggregateFunction::COUNT}};
+
+  auto bitcode = dbcompiler::emit_reduce(&predicate, aggregates, {dec_type});
+  EXPECT_EQ(bitcode.state_size, 16);  // one shared sum partial + one shared count partial
+  ASSERT_EQ(bitcode.output_column_types.size(), 3u);
+  EXPECT_EQ(bitcode.output_column_types[0], dec_type);
+  EXPECT_EQ(bitcode.output_column_types[1], dec_type);
+  EXPECT_EQ(bitcode.output_column_types[2], dbcompiler::DataType{dbcompiler::DataType::INT64});
+
+  dbcompiler::ReduceCodeContainer code{std::move(bitcode.aggregate_source),
+                                       std::move(bitcode.filter_source)};
+  code.compile();
+  dbcompiler::ReduceOperator reduce(
+    &code, bitcode.state_size, bitcode.output_column_types, stream(), mr());
+
+  // Rows 1.00 .. 5.00; the predicate keeps 3.00, 4.00, 5.00. Expected SUM raw 1200, AVG raw 400,
+  // COUNT 3.
+  std::vector<int64_t> const input_raw = {100, 200, 300, 400, 500};
+  std::unique_ptr<dbcompiler::Table> dummy_output;
+  reduce.execute(dbcompiler::test::single_col_table(
+                   dbcompiler::test::make_decimal64_column(input_raw, scale, stream())),
+                 dummy_output,
+                 stream(),
+                 mr());
+  reduce.finalize(stream(), mr());
+  auto result = reduce.release_result();
+  ASSERT_EQ(result->num_columns(), 3);
+
+  EXPECT_EQ(read_int64_scalar(result->column(0), stream()), int64_t{1200});
+  EXPECT_EQ(read_int64_scalar(result->column(1), stream()), int64_t{400});
+  EXPECT_EQ(read_int64_scalar(result->column(2), stream()), int64_t{3});
+}
+
+/// A filter that matches no rows must extract every aggregate's zero state. In particular AVG's
+/// extract divides by a guarded divisor, so the zero count yields 0 rather than the undefined
+/// behavior of an integer division by zero.
+TEST_F(ReduceTest, MultiAggregateZeroMatchingRowsNvvm)
+{
+  constexpr int32_t scale = 2;
+  auto const dec_type     = dbcompiler::DataType(dbcompiler::DataType::DECIMAL64, scale);
+
+  // Predicate AST: col0 > 100.00 (raw 10000), above every input row.
+  auto col_for_pred = std::make_shared<dbcompiler::ColumnRefExpression>(0u, dec_type);
+  auto threshold    = std::make_shared<dbcompiler::LiteralExpression>(
+    dbcompiler::LiteralExpression::decimal64(/*raw=*/10000, scale));
+  dbcompiler::BinaryExpression predicate{
+    dbcompiler::BinaryOperator::GREATER, col_for_pred, threshold};
+
+  auto col_for_agg = std::make_shared<dbcompiler::ColumnRefExpression>(0u, dec_type);
+  std::vector<dbcompiler::AggregationNode::Aggregate> const aggregates{
+    {col_for_agg, dbcompiler::AggregationNode::AggregateFunction::SUM},
+    {col_for_agg, dbcompiler::AggregationNode::AggregateFunction::AVG},
+    {nullptr, dbcompiler::AggregationNode::AggregateFunction::COUNT}};
+
+  auto bitcode = dbcompiler::emit_reduce(&predicate, aggregates, {dec_type});
+  dbcompiler::ReduceCodeContainer code{std::move(bitcode.aggregate_source),
+                                       std::move(bitcode.filter_source)};
+  code.compile();
+  dbcompiler::ReduceOperator reduce(
+    &code, bitcode.state_size, bitcode.output_column_types, stream(), mr());
+
+  std::vector<int64_t> const input_raw = {100, 200, 300, 400, 500};
+  std::unique_ptr<dbcompiler::Table> dummy_output;
+  reduce.execute(dbcompiler::test::single_col_table(
+                   dbcompiler::test::make_decimal64_column(input_raw, scale, stream())),
+                 dummy_output,
+                 stream(),
+                 mr());
+  reduce.finalize(stream(), mr());
+  auto result = reduce.release_result();
+
+  EXPECT_EQ(read_int64_scalar(result->column(0), stream()), int64_t{0});
+  EXPECT_EQ(read_int64_scalar(result->column(1), stream()), int64_t{0});
+  EXPECT_EQ(read_int64_scalar(result->column(2), stream()), int64_t{0});
 }
 
 TEST_F(ReduceTest, SumInt32MultiChunk)

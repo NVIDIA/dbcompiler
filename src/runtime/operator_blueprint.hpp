@@ -16,6 +16,9 @@
 #include <dbcompiler/table/table.hpp>
 #include <dbcompiler/types.hpp>
 
+#include <rmm/cuda_stream_view.hpp>
+#include <rmm/resource_ref.hpp>
+
 #include <memory>
 #include <vector>
 
@@ -35,6 +38,11 @@ struct RunContext {
   Catalog const* catalog;
   /// Maximum rows per scan chunk; see `TableScanOperator`.
   SizeType chunk_size;
+  /// Stream for construction-time device work, such as initializing an operator's global state.
+  /// execute() receives its stream separately from the pipeline driver.
+  rmm::cuda_stream_view stream;
+  /// Memory resource for device allocations the operator makes at construction.
+  rmm::device_async_resource_ref mr;
 };
 
 /**

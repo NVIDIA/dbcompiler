@@ -72,6 +72,19 @@ TEST(AggregateLayoutTest, SingleSumOnePartial)
   expect_decimal(layout.outputs[0].output_type, 2);
 }
 
+TEST(AggregateLayoutTest, SumInt64RetainsInt64OutputAndPartial)
+{
+  auto const input  = std::make_shared<ColumnRefExpression>(2u, DataType{DataType::INT64});
+  auto const layout = dbcompiler::build_aggregate_layout({sum(input)});
+
+  ASSERT_EQ(layout.outputs.size(), 1u);
+  EXPECT_EQ(layout.outputs[0].output_type, DataType{DataType::INT64});
+
+  std::vector<DataType> const partial_types = dbcompiler::partial_column_types(layout);
+  ASSERT_EQ(partial_types.size(), 1u);
+  EXPECT_EQ(partial_types[0], DataType{DataType::INT64});
+}
+
 // SUM(x) and AVG(x) on the same column share the sum partial; AVG adds one count partial.
 TEST(AggregateLayoutTest, SumAndAvgOnSameColumnShareSumPartial)
 {

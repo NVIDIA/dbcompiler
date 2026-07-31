@@ -174,7 +174,8 @@ int main(int argc, char** argv)
   auto revenue_expr = build_q6_revenue_expression();
   std::vector<dbcompiler::AggregationNode::Aggregate> aggregates{
     {revenue_expr, dbcompiler::AggregationNode::AggregateFunction::SUM}};
-  dbcompiler::AggregationNode agg_node{input, predicate, aggregates};
+  dbcompiler::AggregationNode agg_node{
+    input, predicate, aggregates, {}, dbcompiler::AggregationNode::Tuning{}};
 
   // 3. Lower the node to libNVVM bitcode (aggregate + filter) via the LLVM emitter.
   // state_size and output_column_types come back from the emitter so the host does not
@@ -204,14 +205,8 @@ int main(int argc, char** argv)
       // 4. Build the scan / reduce pipeline. ReduceOperator consumes the state size and
       // output column types reported by the emitter.
       dbcompiler::TableScanOperator scan(&catalog, "lineitem", {0u, 1u, 2u, 3u});
-      dbcompiler::ReduceOperator reduce(&code,
-                                        bitcode.state_size,
-                                        bitcode.output_column_types,
-                                        stream,
-                                        mr,
-                                        preload_columns,
-                                        dbcompiler::reduce_default_tile_rows,
-                                        /*block_size=*/128);
+      dbcompiler::ReduceOperator reduce(
+        &code, bitcode.state_size, bitcode.output_column_types, stream, mr, preload_columns);
       dbcompiler::Operator* pipeline_ops[] = {&scan, &reduce};
       dbcompiler::execute_single_thread(pipeline_ops, stream, mr);
       result = reduce.release_result();

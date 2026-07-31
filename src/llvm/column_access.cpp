@@ -300,6 +300,30 @@ llvm::Value* DualIndexAccess::emit_column_data(llvm::IRBuilder<>& builder,
   }
 }
 
+llvm::Value* DualIndexAccess::emit_column_varlen_slot_ptr(
+  llvm::IRBuilder<>& builder, ColumnRefExpression const& column_ref_expr) const
+{
+  DBCOMPILER_EXPECTS(column_ref_expr.type().type_id() == DataType::STRING,
+                     "DualIndexAccess: varlen base requested for a non-STRING column");
+
+  AccessPlan const& plan = column_plan(column_ref_expr.column_idx());
+  // Never turn `no_slot` into an i32 GEP index: its 0xFFFFFFFF bit pattern would address
+  // buffer_ptr[-1].
+  DBCOMPILER_EXPECTS(plan.varlen_slot != no_slot,
+                     "DualIndexAccess: STRING column has no varlen slot");
+
+  auto& context   = builder.getContext();
+  auto* i32_ty    = llvm::Type::getInt32Ty(context);
+  auto* layout_ty = column_layout_struct_type(context);
+  auto* zero      = llvm::ConstantInt::get(i32_ty, 0);
+  auto* slot      = llvm::ConstantInt::get(i32_ty, plan.varlen_slot);
+
+  // varlen_slot_ptr = &cols->buffer_ptr[plan.varlen_slot]
+  // 0: struct object, 0: .buffer_ptr, slot: [plan.varlen_slot].
+  return builder.CreateInBoundsGEP(
+    layout_ty, cols_, {zero, zero, slot}, "str_varlen_slot_ptr");
+}
+
 llvm::Value* DualIndexAccess::emit_column_validity(llvm::IRBuilder<>& builder,
                                                    ColumnRefExpression const& column_ref_expr) const
 {

@@ -150,10 +150,10 @@ extern "C" __device__ void aggregate_extract(void const* state,
 double to_ms(std::chrono::steady_clock::duration duration)
 { return std::chrono::duration_cast<std::chrono::microseconds>(duration).count() / 1e3; }
 
-// Shared-memory tile size for the preload path. Must be a positive multiple of 128. With
-// whole-column FOR and packed-byte-sized staging, a tile x preload-count sweep on SF100 found
-// staging the three filter columns at tile_rows = 4096 fastest (~1.5 ms).
-constexpr dbcompiler::SizeType tile_rows = 4096;
+// Shared-memory tile size for the preload path. Must be a positive multiple of 128. Smaller tiles
+// have higher per-tile staging overhead but larger ones have higher shared-memory pressure for
+// occupancy.
+constexpr dbcompiler::SizeType tile_rows = 2048;
 
 }  // namespace
 

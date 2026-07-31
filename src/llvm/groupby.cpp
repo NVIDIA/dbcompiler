@@ -10,6 +10,7 @@
  * its affiliates is strictly prohibited.
  */
 
+#include "aggregate_common.hpp"
 #include "hash.hpp"
 #include "module.hpp"
 #include "row_comparator.hpp"
@@ -19,7 +20,6 @@
 #include <dbcompiler/error.hpp>
 #include <dbcompiler/llvm/aggregate_layout.hpp>
 #include <dbcompiler/llvm/column_access.hpp>
-#include <dbcompiler/llvm/expression_compiler.hpp>
 #include <dbcompiler/llvm/filter.hpp>
 #include <dbcompiler/llvm/groupby.hpp>
 #include <dbcompiler/plan/aggregate.hpp>
@@ -47,38 +47,6 @@ namespace {
 
 // ===== Groupby aggregate emission (shared-partial state) =====
 
-// Returns a pointer to the idx-th i64 partial slot in the state byte buffer.
-llvm::Value* groupby_partial_slot_ptr(llvm::IRBuilder<>& builder,
-                                      llvm::Value* state,
-                                      llvm::Type* i64_ty,
-                                      SizeType idx)
-{ return builder.CreateConstInBoundsGEP1_32(i64_ty, state, idx, "partial_slot"); }
-
-// Atomically adds an i64 value into a state slot with device-scope monotonic ordering, matching
-// the single-slot reduction model used by the reduce emitter above.
-void groupby_atomic_add_i64(llvm::IRBuilder<>& builder,
-                            llvm::LLVMContext& context,
-                            llvm::Value* slot_ptr,
-                            llvm::Value* value_i64)
-{
-  auto const device_scope = context.getOrInsertSyncScopeID("device");
-  builder.CreateAtomicRMW(llvm::AtomicRMWInst::Add,
-                          slot_ptr,
-                          value_i64,
-                          llvm::MaybeAlign(8),
-                          llvm::AtomicOrdering::Monotonic,
-                          device_scope);
-}
-
-void expect_supported_groupby_sum_partial(PartialAccumulator const& partial)
-{
-  DBCOMPILER_EXPECTS(partial.input != nullptr, "SUM partial requires an input expression");
-  DataType::TypeId const type_id = partial.input->type().type_id();
-  DBCOMPILER_EXPECTS(type_id == DataType::INT32 || type_id == DataType::DECIMAL64,
-                     "groupby SUM partial supports INT32 or DECIMAL64 input only",
-                     NotImplementedError);
-}
-
 // Returns a copy of `access_plans` with the preload routing cleared, for fragments that read rows
 // from global memory only (stored representatives and extract inputs are never staged).
 std::vector<AccessPlan> strip_preload(std::vector<AccessPlan> access_plans)
@@ -89,34 +57,15 @@ std::vector<AccessPlan> strip_preload(std::vector<AccessPlan> access_plans)
   return access_plans;
 }
 
-// Emits `void aggregate_init(ptr state)` that zeroes every i64 partial slot.
-void emit_groupby_aggregate_init(llvm::Module& module, AggregateLayout const& layout)
-{
-  auto& context = module.getContext();
-  auto* void_ty = llvm::Type::getVoidTy(context);
-  auto* ptr_ty  = llvm::PointerType::get(context, /*AddrSpace=*/0);
-  auto* i64_ty  = llvm::Type::getInt64Ty(context);
-
-  auto* func_ty = llvm::FunctionType::get(void_ty, {ptr_ty}, /*isVarArg=*/false);
-  auto* func =
-    llvm::Function::Create(func_ty, llvm::Function::ExternalLinkage, "aggregate_init", &module);
-  auto* state = &*func->arg_begin();
-  state->setName("state");
-
-  auto* entry = llvm::BasicBlock::Create(context, "entry", func);
-  llvm::IRBuilder<> builder{entry};
-  auto* zero = llvm::ConstantInt::get(i64_ty, 0);
-  for (SizeType idx = 0; idx < static_cast<SizeType>(layout.partials.size()); ++idx) {
-    builder.CreateStore(zero, groupby_partial_slot_ptr(builder, state, i64_ty, idx));
-  }
-  builder.CreateRetVoid();
-}
-
-// Emits the local groupby's `void aggregate_update(ptr state, ptr cols, ptr shared_base,
-// i32 local_idx, i32 global_idx)` that folds one raw input row into the partial aggregate state.
-void emit_groupby_aggregate_update_local(llvm::Module& module,
-                                         AggregateLayout const& layout,
-                                         std::vector<AccessPlan> const& access_info)
+// Emits `void aggregate_update(ptr state, ptr cols, ptr shared_base, i32 local_idx,
+// i32 global_idx)`, folding one input row into the partial aggregate state.
+//
+// Local updates and `fold_rows` global updates pass the original aggregate layout.
+// `merge_partials` global updates pass a layout rewritten to read partial columns, allowing all
+// three paths to share this loop.
+void emit_groupby_aggregate_update(llvm::Module& module,
+                                   AggregateLayout const& layout,
+                                   std::vector<AccessPlan> const& access_info)
 {
   auto& context = module.getContext();
   auto* void_ty = llvm::Type::getVoidTy(context);
@@ -144,26 +93,19 @@ void emit_groupby_aggregate_update_local(llvm::Module& module,
   llvm::IRBuilder<> builder{entry};
   auto* one = llvm::ConstantInt::get(i64_ty, 1);
 
+  DualIndexAccess const access{cols, shared_base, local_idx, global_idx, access_info};
   for (SizeType idx = 0; idx < static_cast<SizeType>(layout.partials.size()); ++idx) {
     PartialAccumulator const& partial = layout.partials[idx];
-    auto* slot                        = groupby_partial_slot_ptr(builder, state, i64_ty, idx);
+    auto* slot                        = aggregate_partial_slot_ptr(builder, state, idx);
     switch (partial.kind) {
       case PartialAccumulator::Kind::count:
         DBCOMPILER_EXPECTS(partial.input == nullptr, "COUNT partial must not have input");
-        groupby_atomic_add_i64(builder, context, slot, one);
+        aggregate_atomic_add_i64(builder, context, slot, one);
         continue;
-      case PartialAccumulator::Kind::sum: {
-        expect_supported_groupby_sum_partial(partial);
-        DualIndexAccess access{cols, shared_base, local_idx, global_idx, access_info};
-        ExpressionCompiler compiler{builder, access};
-        auto* value = compiler.compile(*partial.input);
-        llvm::Value* value_i64 =
-          (partial.input->type().type_id() == DataType::INT32)
-            ? static_cast<llvm::Value*>(builder.CreateSExt(value, i64_ty, "value_i64"))
-            : value;
-        groupby_atomic_add_i64(builder, context, slot, value_i64);
+      case PartialAccumulator::Kind::sum:
+        aggregate_atomic_add_i64(
+          builder, context, slot, emit_sum_partial_value(builder, access, partial, i64_ty));
         continue;
-      }
       case PartialAccumulator::Kind::min:
         throw NotImplementedError{"groupby MIN partial is not implemented"};
       case PartialAccumulator::Kind::max:
@@ -173,59 +115,30 @@ void emit_groupby_aggregate_update_local(llvm::Module& module,
   builder.CreateRetVoid();
 }
 
-// Emits the global groupby's `void aggregate_update(ptr state, ptr cols, ptr shared_base,
-// i32 local_idx, i32 global_idx)` that aggregates one input row into the state.
-void emit_groupby_aggregate_update_global(llvm::Module& module,
-                                          AggregateLayout const& layout,
-                                          SizeType num_key_columns,
-                                          std::vector<AccessPlan> const& access_info)
+// Rewrites a layout so that folding a row merges partial results from local groupby, used by the
+// global groupby phase.
+//
+// A local phase writes partial `slot` to column `num_key_columns + slot` of its output, so each
+// accumulator keeps its combining operation but reads that column instead of the original input
+// expression. A `count` becomes a `sum`, because merging adds the stored count rather than 1;
+// `min`/`max` keep their kind, because merging a minimum is still a minimum.
+//
+// Only `partials` is meaningful in the `AggregateLayout` result: the returned layout drives
+// `aggregate_update` alone, while the extract and the reported output types stay on the original
+// layout.
+AggregateLayout merge_partials_layout(AggregateLayout const& layout, SizeType num_key_columns)
 {
-  auto& context = module.getContext();
-  auto* void_ty = llvm::Type::getVoidTy(context);
-  auto* ptr_ty  = llvm::PointerType::get(context, /*AddrSpace=*/0);
-  auto* i32_ty  = llvm::Type::getInt32Ty(context);
-  auto* i64_ty  = llvm::Type::getInt64Ty(context);
-
-  auto* func_ty =
-    llvm::FunctionType::get(void_ty, {ptr_ty, ptr_ty, ptr_ty, i32_ty, i32_ty}, /*isVarArg=*/false);
-  auto* func =
-    llvm::Function::Create(func_ty, llvm::Function::ExternalLinkage, "aggregate_update", &module);
-  auto args_it = func->arg_begin();
-  auto* state  = &*args_it++;
-  state->setName("state");
-  auto* cols = &*args_it++;
-  cols->setName("cols");
-  auto* shared_base = &*args_it++;
-  shared_base->setName("shared_base");
-  auto* local_idx = &*args_it++;
-  local_idx->setName("local_idx");
-  auto* global_idx = &*args_it++;
-  global_idx->setName("global_idx");
-
-  auto* entry = llvm::BasicBlock::Create(context, "entry", func);
-  llvm::IRBuilder<> builder{entry};
-
-  DualIndexAccess access{cols, shared_base, local_idx, global_idx, access_info};
-  for (SizeType slot = 0; slot < static_cast<SizeType>(layout.partials.size()); ++slot) {
-    PartialAccumulator const& partial = layout.partials[slot];
-    switch (partial.kind) {
-      case PartialAccumulator::Kind::count:
-        DBCOMPILER_EXPECTS(partial.input == nullptr, "COUNT partial must not have input");
-        break;
-      case PartialAccumulator::Kind::sum: expect_supported_groupby_sum_partial(partial); break;
-      case PartialAccumulator::Kind::min:
-        throw NotImplementedError{"groupby MIN partial is not implemented"};
-      case PartialAccumulator::Kind::max:
-        throw NotImplementedError{"groupby MAX partial is not implemented"};
+  std::vector<DataType> const partial_types = partial_column_types(layout);
+  AggregateLayout merged                    = layout;
+  for (SizeType slot = 0; slot < static_cast<SizeType>(merged.partials.size()); ++slot) {
+    PartialAccumulator& partial = merged.partials[slot];
+    if (partial.kind == PartialAccumulator::Kind::count) {
+      partial.kind = PartialAccumulator::Kind::sum;
     }
-    // FIXME: This is assuming the global groupby's input is the local groupby's output, which is
-    // not always the case. It assumes each input column is a dense i64 partial.
-    ColumnRefExpression const partial_column{num_key_columns + slot, DataType{DataType::INT64}};
-    auto* value = access.emit_column_data(builder, partial_column);
-    groupby_atomic_add_i64(
-      builder, context, groupby_partial_slot_ptr(builder, state, i64_ty, slot), value);
+    partial.input =
+      std::make_shared<ColumnRefExpression>(num_key_columns + slot, partial_types[slot]);
   }
-  builder.CreateRetVoid();
+  return merged;
 }
 
 // ===== Groupby key emission (row_equal / row_hash) =====
@@ -337,20 +250,16 @@ void emit_groupby_row_equal(llvm::Module& module,
     llvm::Value* key_equal = nullptr;
     if (key.type.type_id() == DataType::STRING) {
       if (equal_helper == nullptr) { equal_helper = emit_string_column_equal(module); }
-      // Both sides read the same column of the same schema, so they share its slots.
-      AccessPlan const& plan = access_info[key.column_idx];
-      auto* data_slot        = llvm::ConstantInt::get(i32_ty, plan.data_slot);
-      auto* varlen_slot      = llvm::ConstantInt::get(i32_ty, plan.varlen_slot);
-      key_equal              = builder.CreateCall(equal_helper,
-                                                  {lhs_cols,
-                                                   data_slot,
-                                                   varlen_slot,
-                                                   lhs_global_idx,
-                                                   rhs_cols,
-                                                   data_slot,
-                                                   varlen_slot,
-                                                   rhs_global_idx},
-                                                  "str_key_equal");
+      ColumnRefExpression const key_column{key.column_idx, key.type};
+      auto* lhs_word = lhs_access.emit_column_data(builder, key_column);
+      auto* rhs_word = rhs_access.emit_column_data(builder, key_column);
+      // The layouts share one schema and slot assignment even when rhs_cols belongs to another
+      // chunk. Each access therefore resolves the same key plan against its own ColumnLayout.
+      auto* lhs_varlen_slot_ptr = lhs_access.emit_column_varlen_slot_ptr(builder, key_column);
+      auto* rhs_varlen_slot_ptr = rhs_access.emit_column_varlen_slot_ptr(builder, key_column);
+      key_equal = builder.CreateCall(equal_helper,
+                                     {lhs_word, lhs_varlen_slot_ptr, rhs_word, rhs_varlen_slot_ptr},
+                                     "str_key_equal");
     } else {
       ColumnRefExpression const key_column{key.column_idx, key.type};
       auto* lhs_value = lhs_access.emit_column_data(builder, key_column);
@@ -395,11 +304,10 @@ void emit_groupby_row_hash(llvm::Module& module,
   for (KeyColumn const& key : keys) {
     if (key.type.type_id() == DataType::STRING) {
       if (hash_helper == nullptr) { hash_helper = emit_string_key_hash_helper(module); }
-      AccessPlan const& plan = access_info[key.column_idx];
-      auto* data_slot        = llvm::ConstantInt::get(i32_ty, plan.data_slot);
-      auto* varlen_slot      = llvm::ConstantInt::get(i32_ty, plan.varlen_slot);
-      hash                   = builder.CreateCall(
-        hash_helper, {cols, data_slot, varlen_slot, global_idx, hash}, "str_key_hash");
+      ColumnRefExpression const key_column{key.column_idx, key.type};
+      auto* string_word     = access.emit_column_data(builder, key_column);
+      auto* varlen_slot_ptr = access.emit_column_varlen_slot_ptr(builder, key_column);
+      hash = builder.CreateCall(hash_helper, {string_word, varlen_slot_ptr, hash}, "str_key_hash");
     } else {
       ColumnRefExpression const key_column{key.column_idx, key.type};
       auto* value = access.emit_column_data(builder, key_column);
@@ -552,7 +460,7 @@ void emit_groupby_local_extract(llvm::Module& module,
   SizeType const num_keys = static_cast<SizeType>(keys.size());
   for (SizeType slot = 0; slot < static_cast<SizeType>(layout.partials.size()); ++slot) {
     auto* value =
-      builder.CreateLoad(i64_ty, groupby_partial_slot_ptr(builder, state, i64_ty, slot), "partial");
+      builder.CreateLoad(i64_ty, aggregate_partial_slot_ptr(builder, state, slot), "partial");
     emit_store_to_output_slot(builder,
                               output_columns,
                               output_row,
@@ -605,31 +513,7 @@ void emit_groupby_global_extract(llvm::Module& module,
 
   SizeType const num_keys = static_cast<SizeType>(keys.size());
   for (SizeType out = 0; out < static_cast<SizeType>(layout.outputs.size()); ++out) {
-    AggregateOutput const& output = layout.outputs[out];
-    auto const load_slot          = [&](SizeType partial_idx) {
-      return builder.CreateLoad(
-        i64_ty, groupby_partial_slot_ptr(builder, state, i64_ty, partial_idx), "slot");
-    };
-    llvm::Value* value = nullptr;
-    switch (output.function) {
-      case AggregationNode::AggregateFunction::SUM:
-        value = load_slot(output.value_partial_idx);
-        break;
-      case AggregationNode::AggregateFunction::COUNT:
-        value = load_slot(output.count_partial_idx);
-        break;
-      case AggregationNode::AggregateFunction::AVG:
-        // sum / count via sdiv: truncated toward zero (== floor for the non-negative Q1 case;
-        // differs from mathematical floor for negative sums). count >= 1 for any materialized
-        // group, so no divide-by-zero.
-        value = builder.CreateSDiv(
-          load_slot(output.value_partial_idx), load_slot(output.count_partial_idx), "avg");
-        break;
-      case AggregationNode::AggregateFunction::MIN:
-        throw NotImplementedError{"groupby MIN extract is not implemented"};
-      case AggregationNode::AggregateFunction::MAX:
-        throw NotImplementedError{"groupby MAX extract is not implemented"};
-    }
+    auto* value = emit_aggregate_output_value(builder, state, i64_ty, layout.outputs[out]);
     emit_store_to_output_slot(builder,
                               output_columns,
                               output_row,
@@ -643,20 +527,6 @@ void emit_groupby_global_extract(llvm::Module& module,
 }  // namespace
 
 namespace {
-
-// Remaps keys to their positions in the local-output table (keys ++ partials), keeping the type.
-// The global phase reads the local output, where key i lives at column i regardless of which input
-// column it originally came from -- so global row_hash / row_equal / extract must use these
-// positions, not the original scan column indices.
-std::vector<KeyColumn> remap_keys_to_local_output(std::vector<KeyColumn> const& input_keys)
-{
-  std::vector<KeyColumn> output_keys;
-  output_keys.reserve(input_keys.size());
-  for (SizeType position = 0; position < static_cast<SizeType>(input_keys.size()); ++position) {
-    output_keys.push_back(KeyColumn{position, input_keys[position].type});
-  }
-  return output_keys;
-}
 
 // Fills the key-column metadata (input column index and type for each output key) shared by both
 // phases' bitcode structs.
@@ -686,6 +556,26 @@ NvvmSource emit_symbol_module(char const* symbol_name, EmitFn&& emit_fn)
 
 }  // namespace
 
+LocalOutputInterface describe_local_output(std::vector<DataType> const& key_column_types,
+                                           std::vector<DataType> const& partial_column_types)
+{
+  LocalOutputInterface result;
+  result.columns.reserve(key_column_types.size() + partial_column_types.size());
+  result.keys.reserve(key_column_types.size());
+  // The local extract writes the keys first, so key `position` is both the column it occupies in
+  // the output table and the index it must reference.
+  for (SizeType position = 0; position < static_cast<SizeType>(key_column_types.size());
+       ++position) {
+    result.columns.push_back(ColumnDescriptor{key_column_types[position]});
+    result.keys.push_back(
+      std::make_shared<ColumnRefExpression>(position, key_column_types[position]));
+  }
+  for (DataType const partial_type : partial_column_types) {
+    result.columns.push_back(ColumnDescriptor{partial_type});
+  }
+  return result;
+}
+
 LocalGroupbyBitcode emit_local_groupby(Expression const* predicate,
                                        std::vector<std::shared_ptr<Expression const>> const& keys,
                                        std::vector<AggregationNode::Aggregate> const& aggregates,
@@ -708,9 +598,9 @@ LocalGroupbyBitcode emit_local_groupby(Expression const* predicate,
     emit_groupby_row_equal(module, key_columns, mapping_access_info);
   });
   result.init_source       = emit_symbol_module(
-    "aggregate_init", [&](llvm::Module& module) { emit_groupby_aggregate_init(module, layout); });
+    "aggregate_init", [&](llvm::Module& module) { emit_aggregate_init(module, layout); });
   result.update_source  = emit_symbol_module("aggregate_update", [&](llvm::Module& module) {
-    emit_groupby_aggregate_update_local(module, layout, aggregate_access_info);
+    emit_groupby_aggregate_update(module, layout, aggregate_access_info);
   });
   result.extract_source = emit_symbol_module("aggregate_extract", [&](llvm::Module& module) {
     emit_groupby_local_extract(module, key_columns, layout, mapping_access_info);
@@ -729,14 +619,18 @@ LocalGroupbyBitcode emit_local_groupby(Expression const* predicate,
 GlobalGroupbyBitcode emit_global_groupby(std::vector<std::shared_ptr<Expression const>> const& keys,
                                          std::vector<AggregationNode::Aggregate> const& aggregates,
                                          std::vector<ColumnDescriptor> const& input_columns,
-                                         std::vector<SizeType> const& preload_columns)
+                                         std::vector<SizeType> const& preload_columns,
+                                         GlobalGroupbyInputMode input_mode)
 {
   std::vector<AccessPlan> const access_info = make_access_plans(input_columns, preload_columns);
-  // The operator consumes the local output, so the key mapping is the local-output positions
-  // 0..num_keys-1, not the original scan columns.
-  std::vector<KeyColumn> const key_columns =
-    remap_keys_to_local_output(key_columns_from_expressions(keys));
-  AggregateLayout const layout = build_aggregate_layout(aggregates);
+  std::vector<KeyColumn> const key_columns  = key_columns_from_expressions(keys);
+  AggregateLayout const layout              = build_aggregate_layout(aggregates);
+  // Merging partial results and folding input rows use the same update loop. They differ in the
+  // value and combining operation represented by each partial, so adapt the layout for merging.
+  AggregateLayout const update_layout =
+    input_mode == GlobalGroupbyInputMode::merge_partials
+      ? merge_partials_layout(layout, static_cast<SizeType>(key_columns.size()))
+      : layout;
 
   GlobalGroupbyBitcode result;
   result.hasher_source     = emit_symbol_module("row_hash", [&](llvm::Module& module) {
@@ -746,10 +640,9 @@ GlobalGroupbyBitcode emit_global_groupby(std::vector<std::shared_ptr<Expression 
     emit_groupby_row_equal(module, key_columns, access_info);
   });
   result.init_source       = emit_symbol_module(
-    "aggregate_init", [&](llvm::Module& module) { emit_groupby_aggregate_init(module, layout); });
+    "aggregate_init", [&](llvm::Module& module) { emit_aggregate_init(module, layout); });
   result.update_source  = emit_symbol_module("aggregate_update", [&](llvm::Module& module) {
-    emit_groupby_aggregate_update_global(
-      module, layout, static_cast<SizeType>(key_columns.size()), access_info);
+    emit_groupby_aggregate_update(module, update_layout, access_info);
   });
   result.extract_source = emit_symbol_module("aggregate_extract", [&](llvm::Module& module) {
     emit_groupby_global_extract(module, key_columns, layout, access_info);

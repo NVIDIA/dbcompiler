@@ -44,11 +44,13 @@ namespace dbcompiler {
 /**
  * @brief Defines or returns the internal string-key hash helper.
  *
- * The helper has signature `uint32_t dbc_string_key_hash(ptr columns, i32 data_slot,
- * i32 varlen_slot, i32 row, i32 seed)`.
- * Short strings hash their masked 8-byte StringView word as a u64; long strings fold
- * ceil(len / 4) zero-padded 32-bit words through the xxHash32 small-input round, then mix in the
- * length and avalanche.
+ * The helper has signature
+ * `uint32_t dbc_string_key_hash(i64 string_word, ptr varlen_slot_ptr, i32 seed)`. The caller
+ * resolves the StringView word and varlen slot address through the column access plan before
+ * calling the helper. Short strings hash their masked word as a u64 without loading the varlen
+ * slot; long strings load it and fold ceil(len / 4) zero-padded 32-bit words through the xxHash32
+ * small-input round, then mix in the length and avalanche. Mixing in the length is important as it
+ * distinguishes strings whose zero-padded words could otherwise match.
  *
  * @param[in,out] module Module that owns the helper function.
  *

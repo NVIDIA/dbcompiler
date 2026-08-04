@@ -745,6 +745,42 @@ TEST_F(ParquetLoaderTest, DeltaBitpackAppliesWhereverTheCatalogAsksForIt)
                  [](dbcompiler::Column const* column, SizeType) {
                    EXPECT_EQ(column->data_spec().serialize(), "rle(plain,delta_bitpack)");
                  });
+
+  load_and_check(
+    {"a",
+     DataType{DataType::INT64},
+     dbcompiler::rle_spec(dbcompiler::linear_spec(), dbcompiler::delta_bitpack_spec())},
+    [](dbcompiler::Column const* column, SizeType) {
+      EXPECT_EQ(column->data_spec().serialize(), "rle(linear,delta_bitpack)");
+    });
+}
+
+// An RLE tree's run values get one codec node, so a schema that stacks another codec tree under
+// them is refused rather than half-applied.
+TEST_F(ParquetLoaderTest, CascadingUnderRleRunValuesIsRejected)
+{
+  std::vector<int64_t> input_values(128);
+  for (std::size_t row_idx = 0; row_idx < input_values.size(); ++row_idx) {
+    input_values[row_idx] = static_cast<int64_t>(row_idx / 8);
+  }
+  std::string const path = make_path("rle_run_values_cascade.parquet");
+  write_single_column_parquet(path,
+                              "col",
+                              cudf::data_type{cudf::type_id::INT64},
+                              input_values,
+                              /*row_group_size_rows=*/128,
+                              stream());
+
+  dbcompiler::Catalog catalog;
+  catalog.register_table(
+    "t",
+    {{"a",
+      DataType{DataType::INT64},
+      dbcompiler::rle_spec(dbcompiler::rle_spec(dbcompiler::plain_spec(), dbcompiler::plain_spec()),
+                           dbcompiler::delta_bitpack_spec())}});
+  EXPECT_THROW(dbcompiler::load_parquet_to_catalog(
+                 catalog, "t", {path}, {"col"}, /*soft_row_limit=*/10'000, stream(), mr(), mr()),
+               dbcompiler::NotImplementedError);
 }
 
 }  // namespace

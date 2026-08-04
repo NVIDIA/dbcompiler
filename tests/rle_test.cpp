@@ -14,6 +14,7 @@
 
 #include <dbcompiler/compression/codec_spec.hpp>
 #include <dbcompiler/compression/rle.hpp>
+#include <dbcompiler/compression/for_bitpack.hpp>
 #include <dbcompiler/error.hpp>
 #include <dbcompiler/table/column.hpp>
 #include <dbcompiler/table/pos_list.hpp>
@@ -53,12 +54,12 @@ std::vector<T> read_back(void const* device_data, std::size_t count, rmm::cuda_s
   return host;
 }
 
-/// Encodes `values` as RLE, then packs the run boundaries when `delta_run_ends` asks for it, which
-/// is the two-step the loader performs to reach `rle(plain,delta_bitpack)`.
+/// Encodes `values` as RLE and optionally packs either child stream.
 EncodedSequence encode(std::vector<int64_t> const& values,
                        rmm::cuda_stream_view stream,
                        rmm::device_async_resource_ref mr,
-                       bool delta_run_ends = false)
+                       bool delta_run_ends        = false,
+                       bool packed_run_values = false)
 {
   std::unique_ptr<rmm::device_buffer> device_values =
     dbcompiler::test::copy_host_to_device(values, stream);
@@ -68,9 +69,18 @@ EncodedSequence encode(std::vector<int64_t> const& values,
                                     static_cast<SizeType>(values.size()),
                                     stream,
                                     mr);
+  SizeType const num_runs = encoded.slot(dbcompiler::rle_node_offset).metadata.rle.num_runs;
+  if (packed_run_values) {
+    encoded.replace_subtree(
+      dbcompiler::rle_run_values_offset,
+      dbcompiler::encode_for_bitpack(
+        static_cast<int64_t const*>(encoded.slot(dbcompiler::rle_run_values_offset).buffer.data()),
+        num_runs,
+        stream,
+        mr));
+  }
   if (delta_run_ends) {
-    SizeType const num_boundaries =
-      encoded.slot(dbcompiler::rle_node_offset).metadata.rle.num_runs + 1;
+    SizeType const num_boundaries = num_runs + 1;
     encoded.replace_subtree(
       dbcompiler::rle_run_ends_offset,
       dbcompiler::encode_delta_bitpack<SizeType>(
@@ -225,14 +235,19 @@ TEST_F(RleTest, DeltaBitpackedBoundariesRestoreToThePlainOnes)
     (std::vector<SizeType>{0, 5, 8, 12, 20}));
 }
 
-TEST_F(RleTest, AColumnWithDeltaBitpackedBoundariesMaterializesLikeAnyOther)
+TEST_F(RleTest, AColumnWithPackedRleStreamsMaterializesLikeAnyOther)
 {
-  // The Q21 path: the boundaries stay packed until the first thing that needs a run, which for a
-  // reindexed column is the binary search inside the peel.
+  // The Q21 path: both child streams stay packed until the first thing that needs a run, which for
+  // a reindexed column is the binary search inside the peel. Whichever codec each child carries,
+  // the rows that come out are the same.
   std::vector<int64_t> const values = {7, 7, 7, 7, 7, 9, 9, 9, 4, 4, 4, 4, 9, 9, 9, 9, 9, 9, 9, 9};
   auto column = std::make_unique<Column>(DataType{DataType::INT64},
                                          static_cast<SizeType>(values.size()),
-                                         encode(values, stream(), mr(), /*delta_run_ends=*/true));
+                                         encode(values,
+                                                stream(),
+                                                mr(),
+                                                /*delta_run_ends=*/true,
+                                                /*packed_run_values=*/true));
 
   std::vector<SizeType> const rows = {0, 4, 5, 7, 8, 11, 12, 19};
   std::unique_ptr<rmm::device_buffer> device_rows =

@@ -28,6 +28,7 @@
 #include <memory>
 #include <mutex>
 #include <utility>
+#include <variant>
 #include <vector>
 
 namespace dbcompiler {
@@ -43,23 +44,41 @@ std::vector<NvrtcSource> rle_probe_sources(NvrtcSource hash, NvrtcSource residua
   return sources;
 }
 
+// The probe kernel's entry point for one run-values encoding; all of them share one object.
+char const* rle_probe_kernel_name(CodecKind run_values_codec)
+{
+  switch (run_values_codec) {
+    case CodecKind::plain: return "rle_semi_join_probe_kernel";
+    default:
+      throw NotImplementedError{
+        "RleSemiJoinBuildLeftProbeCodeContainer: no probe kernel reads this run-values encoding"};
+  }
+}
+
 }  // namespace
 
-RleSemiJoinBuildLeftProbeCodeContainer::RleSemiJoinBuildLeftProbeCodeContainer(NvrtcSource hash,
-                                                                               NvrtcSource residual)
+RleSemiJoinBuildLeftProbeCodeContainer::RleSemiJoinBuildLeftProbeCodeContainer(
+  NvrtcSource hash, NvrtcSource residual, CodecKind run_values_codec)
+  : run_values_codec_{run_values_codec}
 {
   add_link_unit(rle_probe_sources(std::move(hash), std::move(residual)),
                 {},
                 {KernelObject{RLE_SEMI_JOIN_PROBE_LTOIR_PATH,
                               RLE_SEMI_JOIN_PROBE_RELOC_PATH,
-                              "rle_semi_join_probe_kernel"}},
+                              "rle_semi_join_probe_kernel",
+                              {rle_probe_kernel_name(run_values_codec)}}},
                 [this](LTOIRModule const& module) { resolve_kernels(module); });
 }
 
 void RleSemiJoinBuildLeftProbeCodeContainer::resolve_kernels(LTOIRModule const& module)
-{ probe_kernel_ = module.get_function("rle_semi_join_probe_kernel"); }
+{ probe_kernel_ = module.get_function(rle_probe_kernel_name(run_values_codec_)); }
 
-CUfunction RleSemiJoinBuildLeftProbeCodeContainer::probe_kernel() const { return probe_kernel_; }
+CUfunction RleSemiJoinBuildLeftProbeCodeContainer::probe_kernel(CodecKind run_values_codec) const
+{
+  DBCOMPILER_EXPECTS(run_values_codec == run_values_codec_,
+                     "RleSemiJoinBuildLeftProbeCodeContainer: no kernel linked for this encoding");
+  return probe_kernel_;
+}
 
 RleSemiJoinBuildLeftProbeOperator::RleSemiJoinBuildLeftProbeOperator(
   RleSemiJoinBuildLeftProbeCodeContainer const* code, JoinBuildMultiChunkOperator const* build)
@@ -112,17 +131,9 @@ OperatorState RleSemiJoinBuildLeftProbeOperator::execute(std::unique_ptr<Table> 
     // read here to size the grid (one warp per `rle_runs_per_warp` runs with no grid-stride loop,
     // so the grid must cover them all) and also reaches the kernel through the ColumnLayout below.
     Column const* const probe_column = input->column(0);
-    // The kernel indexes the boundaries by run, so delta-bitpacked ones are restored before the
-    // layout below is built from the slots. Only that child changes; the column stays RLE. This
-    // also rejects a column that is not RLE at all, whose zeroed metadata would otherwise read as
-    // a run count of zero and quietly mark nothing.
     input->column(0)->decode_rle_run_ends(stream, mr);
-    // The kernel reads the two streams as dense arrays at fixed slot offsets, so it needs this
-    // exact shape: anything else it would read straight through as though it were not encoded.
-    DBCOMPILER_EXPECTS(probe_column->data_spec().serialize() == "rle(plain,plain)",
-                       "RleSemiJoinBuildLeftProbeOperator: the probe key must be a run-length "
-                       "encoded column whose own streams are unencoded",
-                       NotImplementedError);
+    CodecKind const run_values_codec =
+      std::get<RleSpec>(probe_column->data_spec().node()).run_values->kind();
     unsigned int const num_runs = probe_column->data_metadata().rle.num_runs;
 
     if (num_runs > 0) {
@@ -147,7 +158,7 @@ OperatorState RleSemiJoinBuildLeftProbeOperator::execute(std::unique_ptr<Table> 
                                            &mask_ptrs,
                                            &bloom_ptr,
                                            &bloom_num_words_arg};
-      DBCOMPILER_CU_TRY(cuLaunchKernel(code_->probe_kernel(),
+      DBCOMPILER_CU_TRY(cuLaunchKernel(code_->probe_kernel(run_values_codec),
                                        grid_size,
                                        1,
                                        1,

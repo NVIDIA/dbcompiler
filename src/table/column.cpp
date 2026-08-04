@@ -94,18 +94,34 @@ void check_buffer_invariants(DataType type,
                        "an RLE node carries a run count, not a payload of its own");
     DBCOMPILER_EXPECTS(num_rows == 0 || !data.slot(rle_run_ends_offset).buffer.empty(),
                        "an RLE column with rows must have run boundaries");
-    if (num_rows > 0 &&
-        data.spec().node_at(rle_run_ends_offset).kind() == CodecKind::delta_bitpack) {
-      // One boundary per run plus the row-count sentinel, all of them SizeType. The run count lives
-      // in the interior node, so it is what says how much of this payload has to be there.
+
+    RleSpec const& node = std::get<RleSpec>(data.spec().node());
+    DBCOMPILER_EXPECTS(node.run_values->num_nodes() == 1,
+                       "an RLE column's run values must be a single codec node",
+                       NotImplementedError);
+    if (num_rows > 0) {
+      SizeType const num_runs       = data.slot(rle_node_offset).metadata.rle.num_runs;
+      EncodedSlot const& run_values = data.slot(rle_run_values_offset);
+      if (node.run_values->is_plain()) {
+        DBCOMPILER_EXPECTS(
+          run_values.buffer.size() >= static_cast<std::size_t>(num_runs) * elem_size,
+          "an RLE column's run-values buffer is smaller than the run count needs");
+      } 
+
+      SizeType const num_boundaries = num_runs + 1;
       EncodedSlot const& run_ends   = data.slot(rle_run_ends_offset);
-      SizeType const num_boundaries = data.slot(rle_node_offset).metadata.rle.num_runs + 1;
-      unsigned int const bit_width  = run_ends.metadata.delta_bitpack.bit_width;
-      DBCOMPILER_EXPECTS(bit_width <= 8 * sizeof(SizeType),
-                         "DELTA_BITPACK run-boundary bit_width must fit a SizeType");
-      DBCOMPILER_EXPECTS(
-        run_ends.buffer.size() >= delta_bitpack_payload_bytes(num_boundaries, bit_width),
-        "DELTA_BITPACK run-boundary payload is smaller than the run count needs");
+      if (node.run_ends->is_plain()) {
+        DBCOMPILER_EXPECTS(
+          run_ends.buffer.size() >= static_cast<std::size_t>(num_boundaries) * sizeof(SizeType),
+          "an RLE column's run-boundary buffer is smaller than the run count needs");
+      } else if (node.run_ends->kind() == CodecKind::delta_bitpack) {
+        unsigned int const bit_width = run_ends.metadata.delta_bitpack.bit_width;
+        DBCOMPILER_EXPECTS(bit_width <= 8 * sizeof(SizeType),
+                           "DELTA_BITPACK run-boundary bit_width must fit a SizeType");
+        DBCOMPILER_EXPECTS(
+          run_ends.buffer.size() >= delta_bitpack_payload_bytes(num_boundaries, bit_width),
+          "DELTA_BITPACK run-boundary payload is smaller than the run count needs");
+      }
     }
     return;
   }

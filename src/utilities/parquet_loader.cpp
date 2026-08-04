@@ -295,21 +295,30 @@ std::unique_ptr<Table> compress_partition(std::unique_ptr<Table> partition,
                          "load_parquet_to_catalog: RLE supports only INT64 columns",
                          NotImplementedError);
       RleSpec const& requested = std::get<RleSpec>(column_schema.value_spec->node());
-      DBCOMPILER_EXPECTS(requested.run_values->is_plain(),
-                         "load_parquet_to_catalog: encoding an RLE column's run values is not "
-                         "supported",
-                         NotImplementedError);
-      // The RLE encoder produces both streams dense. A schema that asks for packed boundaries gets
-      // that codec run over them afterwards, replacing the dense stream with what it produced.
+      // RLE emits both streams plain; apply the requested child codecs separately.
       EncodedSequence encoded =
         encode_rle<int64_t>(static_cast<int64_t const*>(column->data()), num_rows, stream, mr);
+      SizeType const num_runs = encoded.slot(rle_node_offset).metadata.rle.num_runs;
+      if (!requested.run_values->is_plain()) {
+        DBCOMPILER_EXPECTS(requested.run_values->kind() == CodecKind::for_bitpack,
+                           "load_parquet_to_catalog: cannot encode RLE run values as " +
+                             requested.run_values->serialize(),
+                           NotImplementedError);
+        encoded.replace_subtree(
+          rle_run_values_offset,
+          encode_for_bitpack(
+            static_cast<int64_t const*>(encoded.slot(rle_run_values_offset).buffer.data()),
+            num_runs,
+            stream,
+            mr));
+      }
       if (!requested.run_ends->is_plain()) {
         DBCOMPILER_EXPECTS(requested.run_ends->kind() == CodecKind::delta_bitpack,
                            "load_parquet_to_catalog: cannot encode RLE run boundaries as " +
                              requested.run_ends->serialize(),
                            NotImplementedError);
         // One boundary per run plus the row-count sentinel; the run count is the interior node's.
-        SizeType const num_boundaries = encoded.slot(rle_node_offset).metadata.rle.num_runs + 1;
+        SizeType const num_boundaries = num_runs + 1;
         encoded.replace_subtree(
           rle_run_ends_offset,
           encode_delta_bitpack<SizeType>(

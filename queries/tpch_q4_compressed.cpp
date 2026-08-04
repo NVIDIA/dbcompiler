@@ -309,7 +309,8 @@ int main(int argc, char** argv)
     dbcompiler::JoinBuildSide::left);
   dbcompiler::RleSemiJoinBuildLeftProbeCodeContainer rle_probe_code(
     dbcompiler::NvrtcSource{rle_probe_hash_src, "rle_probe_hash.cu"},
-    make_rle_probe_residual_source());
+    make_rle_probe_residual_source(),
+    dbcompiler::CodecKind::plain);
   dbcompiler::LocalGroupbyCodeContainer local_code(
     make_hasher_source(groupby_key_descriptors()),
     make_comparator_source(groupby_key_descriptors()),

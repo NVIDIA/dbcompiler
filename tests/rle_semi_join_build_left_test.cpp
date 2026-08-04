@@ -13,6 +13,7 @@
 #include "join_test_utils.hpp"
 
 #include <dbcompiler/compression/rle.hpp>
+#include <dbcompiler/compression/for_bitpack.hpp>
 #include <dbcompiler/operator/join_build.hpp>
 #include <dbcompiler/operator/rle_semi_join.hpp>
 #include <dbcompiler/table/column.hpp>
@@ -114,7 +115,8 @@ std::unique_ptr<Table> make_rle_probe_chunk(std::vector<int64_t> const& keys,
                                             std::vector<int64_t> const& thresholds,
                                             rmm::cuda_stream_view stream,
                                             rmm::device_async_resource_ref mr,
-                                            bool delta_run_ends = false)
+                                            bool delta_run_ends        = false,
+                                            bool packed_run_values = false)
 {
   EXPECT_EQ(keys.size(), thresholds.size());
   std::unique_ptr<rmm::device_buffer> device_keys =
@@ -124,9 +126,19 @@ std::unique_ptr<Table> make_rle_probe_chunk(std::vector<int64_t> const& keys,
                                     static_cast<SizeType>(keys.size()),
                                     stream,
                                     mr);
+  SizeType const num_runs = encoded_keys.slot(dbcompiler::rle_node_offset).metadata.rle.num_runs;
+  if (packed_run_values) {
+    encoded_keys.replace_subtree(
+      dbcompiler::rle_run_values_offset,
+      dbcompiler::encode_for_bitpack(
+        static_cast<int64_t const*>(
+          encoded_keys.slot(dbcompiler::rle_run_values_offset).buffer.data()),
+        num_runs,
+        stream,
+        mr));
+  }
   if (delta_run_ends) {
-    SizeType const num_boundaries =
-      encoded_keys.slot(dbcompiler::rle_node_offset).metadata.rle.num_runs + 1;
+    SizeType const num_boundaries = num_runs + 1;
     encoded_keys.replace_subtree(
       dbcompiler::rle_run_ends_offset,
       dbcompiler::encode_delta_bitpack<SizeType>(
@@ -214,7 +226,8 @@ TEST_F(RleSemiJoinBuildLeftTest, ResidualUsesCompressionMetadataForMatchedBuildC
 
   RleSemiJoinBuildLeftProbeCodeContainer probe_code(
     NvrtcSource{rle_probe_hash_source, "rle_probe_hash.cu"},
-    NvrtcSource{compressed_build_residual_source, "rle_probe_residual.cu"});
+    NvrtcSource{compressed_build_residual_source, "rle_probe_residual.cu"},
+    dbcompiler::CodecKind::plain);
   probe_code.compile();
   RleSemiJoinBuildLeftProbeOperator probe(&probe_code, &build);
 
@@ -232,11 +245,8 @@ TEST_F(RleSemiJoinBuildLeftTest, ResidualUsesCompressionMetadataForMatchedBuildC
   EXPECT_EQ(drain_matched_ids(emit, stream(), mr()), (std::vector<int32_t>{10, 20, 30}));
 }
 
-TEST_F(RleSemiJoinBuildLeftTest, DeltaBitpackedRunEndsProbeTheSameAsPlainOnes)
+TEST_F(RleSemiJoinBuildLeftTest, PackedRunValuesAndRunEndsProbeTheSameAsPlainOnes)
 {
-  // The probe kernel indexes the boundaries by run and knows nothing about codecs, so the operator
-  // restores a delta-bitpacked boundary stream before building the layout it launches with. Same
-  // scenario as above, one encoding lower, and the same rows have to come out.
   JoinBuildCodeContainer build_code(NvrtcSource{build_hasher_source, "row_hash_left.cu"},
                                     JoinBuildSide::left);
   build_code.compile();
@@ -256,14 +266,19 @@ TEST_F(RleSemiJoinBuildLeftTest, DeltaBitpackedRunEndsProbeTheSameAsPlainOnes)
 
   RleSemiJoinBuildLeftProbeCodeContainer probe_code(
     NvrtcSource{rle_probe_hash_source, "rle_probe_hash.cu"},
-    NvrtcSource{compressed_build_residual_source, "rle_probe_residual.cu"});
+    NvrtcSource{compressed_build_residual_source, "rle_probe_residual.cu"},
+    dbcompiler::CodecKind::for_bitpack);
   probe_code.compile();
   RleSemiJoinBuildLeftProbeOperator probe(&probe_code, &build);
 
   auto const [probe_keys, probe_thresholds] = make_probe_scenario();
-  std::unique_ptr<Table> probe_input =
-    make_rle_probe_chunk(probe_keys, probe_thresholds, stream(), mr(), /*delta_run_ends=*/true);
-  ASSERT_EQ(probe_input->column(0)->data_spec().serialize(), "rle(plain,delta_bitpack)");
+  std::unique_ptr<Table> probe_input        = make_rle_probe_chunk(probe_keys,
+                                                                   probe_thresholds,
+                                                                   stream(),
+                                                                   mr(),
+                                                                   /*delta_run_ends=*/true,
+                                                                   /*packed_run_values=*/true);
+  ASSERT_EQ(probe_input->column(0)->data_spec().serialize(), "rle(for_bitpack,delta_bitpack)");
 
   std::unique_ptr<Table> probe_output;
   EXPECT_EQ(probe.execute(std::move(probe_input), probe_output, stream(), mr()),

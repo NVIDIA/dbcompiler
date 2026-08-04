@@ -171,16 +171,6 @@ void Column::decode_rle_to_pos_list(rmm::cuda_stream_view stream, rmm::device_as
   // first. This is the column's first use of them, and afterwards it is an ordinary RLE tree.
   decode_rle_run_ends(stream, mr);
 
-  // Both streams are read below as the dense arrays they are for this shape: the boundaries as
-  // SizeType, and the peeled run values as whatever the position list later gathers. An encoding on
-  // either would be read straight through as though it were not there -- packed bytes
-  // binary-searched as boundaries -- and a cascade under run values would move the boundaries to a
-  // pre-order offset this does not look at. Check the whole shape rather than one part of it.
-  DBCOMPILER_EXPECTS(data_.spec().serialize() == "rle(plain,plain)",
-                     "Column::decode_rle_to_pos_list: decoding an RLE tree whose own streams are "
-                     "encoded is not supported",
-                     NotImplementedError);
-
   unsigned int const num_runs = data_.slot(rle_node_offset).metadata.rle.num_runs;
 
   // Map each logical row to its run index; this is the new position list into the run values.
@@ -192,10 +182,8 @@ void Column::decode_rle_to_pos_list(rmm::cuda_stream_view stream, rmm::device_as
     stream,
     mr));
 
-  // Peel the run values out to stand as the whole value stream: their buffer is moved, not copied,
-  // so this costs nothing, and the interior node and run boundaries drop away with the rest of the
-  // sequence. The gather above still reads those boundaries on `stream`, so order their release
-  // after it first.
+  // Peel the run values out without copying them, preserving their codec for the later gather. The
+  // gather above still reads the boundaries on `stream`, so order their release after it first.
   data_.set_stream(stream);
   data_ = data_.release_subtree(rle_run_values_offset);
 

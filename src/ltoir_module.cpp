@@ -444,6 +444,19 @@ std::vector<LTOIRFragment> compile_sources_to_ltoir(std::vector<NvrtcSource> con
   return ltoir_fragments;
 }
 
+// The `-kernels-used` option for each entry point the kernel objects declared, as owned strings
+// because the link only takes pointers into them.
+std::vector<std::string> used_kernel_options(std::vector<KernelObject> const& kernel_objects)
+{
+  std::vector<std::string> options;
+  for (KernelObject const& obj : kernel_objects) {
+    for (std::string const& kernel_name : obj.used_kernels) {
+      options.push_back("-kernels-used=" + kernel_name);
+    }
+  }
+  return options;
+}
+
 }  // namespace
 
 LTOIRModule::LTOIRModule(std::vector<NvrtcSource> const& nvrtc_sources,
@@ -480,6 +493,11 @@ LTOIRModule::LTOIRModule(std::vector<LTOIRFragment> const& ltoir_fragments,
   } else {
     jitlink_opts = {"-lto", arch.nvrtc.c_str(), "-nvvm-version=nvvm-latest"};
   }
+  std::vector<std::string> const used_kernel_opts = used_kernel_options(kernel_objects);
+  for (std::string const& opt : used_kernel_opts) {
+    jitlink_opts.push_back(opt.c_str());
+  }
+
   nvJitLinkHandle handle;
   DBCOMPILER_NVJITLINK_TRY(
     nvJitLinkCreate(&handle, static_cast<uint32_t>(jitlink_opts.size()), jitlink_opts.data()));

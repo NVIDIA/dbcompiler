@@ -90,10 +90,12 @@ constexpr dbcompiler::SizeType chunk_size = 200'000'000;
 // through their column descriptors.
 using dbcompiler::ColumnDescriptor;
 using dbcompiler::DataType;
+using dbcompiler::delta_bitpack_spec;
 using dbcompiler::for_bitpack_spec;
 using dbcompiler::FragmentBuilder;
 using dbcompiler::FragmentKind;
 using dbcompiler::FragmentSide;
+using dbcompiler::rle_spec;
 using dbcompiler::SizeType;
 using dbcompiler::queries::make_int64_join_hasher_src;
 
@@ -106,7 +108,7 @@ using dbcompiler::queries::make_int64_join_hasher_src;
 // MaterializeOperator resolves it. Those lists are plain uint32 index buffers, so
 // `pos_list_compression` is `NONE` throughout. A fresh table scan and a resolved (materialized)
 // column are dense, and its data buffer carries whatever codec `register_and_load_tpch` was given
-// for that column in main -- only l_suppkey and l_partkey are FOR-bitpacked.
+// for that column in main -- l_suppkey and l_partkey are FOR-bitpacked, l_orderkey is RLE.
 // -----------------------------------------------------------------------------------------------
 
 /// The part scan feeding the p_name filter: p_partkey(0), p_name(1). The scan is dense and
@@ -139,13 +141,13 @@ std::vector<ColumnDescriptor> join1_output_descriptors()
 
 /// join3's probe input: the lineitem scan, l_suppkey(0), l_partkey(1), l_orderkey(2),
 /// l_extendedprice(3), l_discount(4), l_quantity(5), all dense. The loader FOR-bitpacks the two
-/// compound key columns and leaves the rest uncompressed, matching the `Compression` list passed
-/// to `register_and_load_tpch` in main.
+/// compound key columns, RLE-encodes l_orderkey and leaves the rest uncompressed.
 std::vector<ColumnDescriptor> lineitem_scan_descriptors()
 {
   return {ColumnDescriptor{.type = DataType{DataType::INT64}, .value_spec = for_bitpack_spec()},
           ColumnDescriptor{.type = DataType{DataType::INT64}, .value_spec = for_bitpack_spec()},
-          ColumnDescriptor{.type = DataType{DataType::INT64}},
+          ColumnDescriptor{.type       = DataType{DataType::INT64},
+                           .value_spec = rle_spec(for_bitpack_spec(), delta_bitpack_spec())},
           ColumnDescriptor{.type = DataType{DataType::DECIMAL64, /*scale=*/2}},
           ColumnDescriptor{.type = DataType{DataType::DECIMAL64, /*scale=*/2}},
           ColumnDescriptor{.type = DataType{DataType::DECIMAL64, /*scale=*/2}}};
@@ -555,11 +557,10 @@ int main(int argc, char** argv)
     "lineitem",
     {"l_suppkey", "l_partkey", "l_orderkey", "l_extendedprice", "l_discount", "l_quantity"},
     {dbcompiler::queries::tpch_table_path(dataset, "lineitem.parquet")},
-    // l_suppkey and l_partkey (the join3 compound probe key) are FOR-bitpacked and TMA-preloaded;
-    // the other lineitem columns stay uncompressed.
+    // The join3 compound key is FOR-bitpacked; l_orderkey is RLE; the payload stays plain.
     {ColumnEncoding{.value_spec = for_bitpack_spec()},
      ColumnEncoding{.value_spec = for_bitpack_spec()},
-     ColumnEncoding{},
+     ColumnEncoding{.value_spec = rle_spec(for_bitpack_spec(), delta_bitpack_spec())},
      ColumnEncoding{},
      ColumnEncoding{},
      ColumnEncoding{}},
@@ -804,6 +805,7 @@ int main(int argc, char** argv)
         // After project: l_orderkey(0), l_extendedprice(1), l_discount(2), l_quantity(3),
         // ps_supplycost(4), s_nationkey(5). The dead compound key l_suppkey/l_partkey is dropped.
         ProjectOperator project({2u, 3u, 4u, 5u, 6u, 7u});
+        // Gather-decode l_orderkey before build_join3 hashes it.
         MaterializeOperator materialize(/*preload_columns=*/{}, /*resolve_columns=*/{0u});
         Operator* pipeline[] = {&scan, &join3, &project, &materialize, &build_join3};
         dbcompiler::execute_single_thread(pipeline, stream, mr);

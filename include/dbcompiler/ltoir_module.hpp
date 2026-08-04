@@ -60,9 +60,10 @@ struct NvvmSource {
  * @brief Precompiled representations of a kernel for the runtime linker.
  */
 struct KernelObject {
-  std::filesystem::path ltoir_path;  ///< LTO IR object used by the default pipeline
-  std::filesystem::path reloc_path;  ///< Relocatable-SASS object used by the no-LTO pipeline
-  std::string name;                  ///< Name passed to nvJitLink (e.g. "filter_kernel")
+  std::filesystem::path ltoir_path;       ///< LTO IR object used by the default pipeline
+  std::filesystem::path reloc_path;       ///< Relocatable-SASS object used by the no-LTO pipeline
+  std::string name;                       ///< Name passed to nvJitLink (e.g. "filter_kernel")
+  std::vector<std::string> used_kernels;  ///< Entry points to keep; empty keeps every kernel
 
   /**
    * @brief Returns the object path for the process-wide JIT mode.

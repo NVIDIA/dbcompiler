@@ -38,7 +38,16 @@ namespace {
 constexpr int warp_size        = rle_warp_size;
 constexpr int items_per_thread = rle_items_per_thread;
 
-}  // namespace
+template <CodecKind codec>
+__device__ long long read_run_value(ColumnLayout const& cols,
+                                    void const* base,
+                                    unsigned int run_idx)
+{
+  static_assert(codec == CodecKind::plain);
+  if constexpr (codec == CodecKind::plain) {
+    return static_cast<long long const*>(base)[run_idx];
+  } 
+}
 
 // Run-oriented build-left semi-join probe over an int64 RLE probe key. Each warp covers
 // `rle_runs_per_warp` consecutive runs (one per lane per item); each run's row span comes straight
@@ -50,13 +59,14 @@ constexpr int items_per_thread = rle_items_per_thread;
 // build row (EXISTS). The whole slot chain is walked (no early break on a key match) so duplicate
 // build keys are all marked, matching the row-oriented build-left probe kernel. The key hash and
 // residual are injected JIT seams, so the kernel is query-agnostic.
-extern "C" __global__ void rle_semi_join_probe_kernel(__grid_constant__ const ColumnLayout cols,
-                                                      hash_map::Slot const* slots,
-                                                      SizeType capacity,
-                                                      ColumnLayout const* build_chunk_layouts,
-                                                      uint8_t* const* chunk_mask_ptrs,
-                                                      uint32_t const* bloom_filter,
-                                                      SizeType bloom_num_words)
+template <CodecKind run_values_codec>
+__device__ void rle_semi_join_probe(ColumnLayout const& cols,
+                                    hash_map::Slot const* slots,
+                                    SizeType capacity,
+                                    ColumnLayout const* build_chunk_layouts,
+                                    uint8_t* const* chunk_mask_ptrs,
+                                    uint32_t const* bloom_filter,
+                                    SizeType bloom_num_words)
 {
   int const lane          = threadIdx.x % warp_size;
   int const warp_in_block = threadIdx.x / warp_size;
@@ -66,9 +76,8 @@ extern "C" __global__ void rle_semi_join_probe_kernel(__grid_constant__ const Co
   // column's value first, so its tree occupies slots 0..2 for every table shape: the interior node,
   // then run values, then run boundaries, in the spec's pre-order. Nothing before it can claim a
   // slot, which is why these indices are safe to spell out rather than pass in.
-  unsigned int const num_runs = cols.comp_metadata[rle_node_offset].rle.num_runs;
-  auto const* const run_values_base =
-    static_cast<long long const*>(cols.buffer_ptr[rle_run_values_offset]);
+  unsigned int const num_runs       = cols.comp_metadata[rle_node_offset].rle.num_runs;
+  void const* const run_values_base = cols.buffer_ptr[rle_run_values_offset];
   auto const* const run_ends_base =
     static_cast<SizeType const*>(cols.buffer_ptr[rle_run_ends_offset]);
 
@@ -87,7 +96,7 @@ extern "C" __global__ void rle_semi_join_probe_kernel(__grid_constant__ const Co
     unsigned int const run_idx =
       tile_first_run + static_cast<unsigned int>(item) * warp_size + lane;
     bool const valid = run_idx < num_runs;
-    run_value[item]  = valid ? run_values_base[run_idx] : 0;
+    run_value[item]  = valid ? read_run_value<run_values_codec>(cols, run_values_base, run_idx) : 0;
     run_start[item]  = valid ? run_ends_base[run_idx] : 0;
     run_end[item]    = valid ? run_ends_base[run_idx + 1] : 0;
   }
@@ -129,6 +138,20 @@ extern "C" __global__ void rle_semi_join_probe_kernel(__grid_constant__ const Co
       slot_idx = (slot_idx + 1) % capacity;
     }
   }
+}
+
+}  // namespace
+
+extern "C" __global__ void rle_semi_join_probe_kernel(__grid_constant__ const ColumnLayout cols,
+                                                      hash_map::Slot const* slots,
+                                                      SizeType capacity,
+                                                      ColumnLayout const* build_chunk_layouts,
+                                                      uint8_t* const* chunk_mask_ptrs,
+                                                      uint32_t const* bloom_filter,
+                                                      SizeType bloom_num_words)
+{
+  rle_semi_join_probe<CodecKind::plain>(
+    cols, slots, capacity, build_chunk_layouts, chunk_mask_ptrs, bloom_filter, bloom_num_words);
 }
 
 }  // namespace dbcompiler

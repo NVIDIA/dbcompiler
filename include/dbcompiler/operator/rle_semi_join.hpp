@@ -12,6 +12,7 @@
 
 #pragma once
 
+#include <dbcompiler/compression/codec_spec.hpp>
 #include <dbcompiler/ltoir_module.hpp>
 #include <dbcompiler/operator/base.hpp>
 #include <dbcompiler/operator/join_build.hpp>
@@ -58,23 +59,37 @@ namespace dbcompiler {
  *   * `rle_probe_hash`     hashes one int64 run/key value; must agree with the build-side hasher.
  *   * `rle_probe_residual` the non-key match condition for one (build row, probe row) pair; returns
  *                          true for a pure semi join with no extra condition.
+ *
+ * The probe kernel is precompiled once per run-values encoding it can read, and the container links
+ * the one that `run_values_codec` names.
  */
 class RleSemiJoinBuildLeftProbeCodeContainer : public CodeContainer {
  public:
   /**
    * @brief Captures the probe fragments to compile and link with the run-oriented probe kernel.
    *
-   * @param[in] hash     Source defining `rle_probe_hash(long long)`.
-   * @param[in] residual Source defining `rle_probe_residual(build_cols, build_row, probe_cols,
-   *                     probe_row)`.
+   * Throws `NotImplementedError` if no probe kernel reads run values encoded as
+   * `run_values_codec`.
+   *
+   * @param[in] hash             Source defining `rle_probe_hash(long long)`.
+   * @param[in] residual         Source defining `rle_probe_residual(build_cols, build_row,
+   *                             probe_cols, probe_row)`.
+   * @param[in] run_values_codec Encoding of the probe key's run values.
    */
-  RleSemiJoinBuildLeftProbeCodeContainer(NvrtcSource hash, NvrtcSource residual);
+  RleSemiJoinBuildLeftProbeCodeContainer(NvrtcSource hash,
+                                         NvrtcSource residual,
+                                         CodecKind run_values_codec);
 
-  [[nodiscard]] CUfunction probe_kernel() const;
+  /**
+   * @brief The linked probe kernel. Throws `LogicError` unless `run_values_codec` is the encoding
+   * this container was constructed for.
+   */
+  [[nodiscard]] CUfunction probe_kernel(CodecKind run_values_codec) const;
 
  private:
   void resolve_kernels(LTOIRModule const& module);
 
+  CodecKind run_values_codec_;
   CUfunction probe_kernel_{};
 };
 

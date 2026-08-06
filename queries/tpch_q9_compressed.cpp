@@ -88,6 +88,7 @@ constexpr dbcompiler::SizeType chunk_size = 200'000'000;
 // probe fragment states whether its input is dense (a fresh scan) or late-materialized (a join
 // output carrying a position list): the raw-string hashers through a flag, the built fragments
 // through their column descriptors.
+using dbcompiler::CodecSpec;
 using dbcompiler::ColumnDescriptor;
 using dbcompiler::DataType;
 using dbcompiler::delta_bitpack_spec;
@@ -95,8 +96,11 @@ using dbcompiler::for_bitpack_spec;
 using dbcompiler::FragmentBuilder;
 using dbcompiler::FragmentKind;
 using dbcompiler::FragmentSide;
+using dbcompiler::plain_spec;
 using dbcompiler::rle_spec;
 using dbcompiler::SizeType;
+using dbcompiler::queries::ColumnEncoding;
+using dbcompiler::queries::ColumnEncodingPolicy;
 using dbcompiler::queries::make_int64_join_hasher_src;
 
 // -----------------------------------------------------------------------------------------------
@@ -139,15 +143,13 @@ std::vector<ColumnDescriptor> join1_output_descriptors()
     ColumnDescriptor{.type = DataType{DataType::DECIMAL64, /*scale=*/2}, .has_pos_list = true}};
 }
 
-/// join3's probe input: the lineitem scan, l_suppkey(0), l_partkey(1), l_orderkey(2),
-/// l_extendedprice(3), l_discount(4), l_quantity(5), all dense. The loader FOR-bitpacks the two
-/// compound key columns, RLE-encodes l_orderkey and leaves the rest uncompressed.
-std::vector<ColumnDescriptor> lineitem_scan_descriptors()
+/// join3's dense lineitem input. Its descriptors use the same RLE spec selected for ingestion.
+std::vector<ColumnDescriptor> lineitem_scan_descriptors(
+  std::shared_ptr<CodecSpec const> const& orderkey_spec)
 {
   return {ColumnDescriptor{.type = DataType{DataType::INT64}, .value_spec = for_bitpack_spec()},
           ColumnDescriptor{.type = DataType{DataType::INT64}, .value_spec = for_bitpack_spec()},
-          ColumnDescriptor{.type       = DataType{DataType::INT64},
-                           .value_spec = rle_spec(for_bitpack_spec(), delta_bitpack_spec())},
+          ColumnDescriptor{.type = DataType{DataType::INT64}, .value_spec = orderkey_spec},
           ColumnDescriptor{.type = DataType{DataType::DECIMAL64, /*scale=*/2}},
           ColumnDescriptor{.type = DataType{DataType::DECIMAL64, /*scale=*/2}},
           ColumnDescriptor{.type = DataType{DataType::DECIMAL64, /*scale=*/2}}};
@@ -516,8 +518,14 @@ int main(int argc, char** argv)
 
   // All identifier columns use INT64 so every join key hashes as one width.
   auto const& dataset = cmd_arguments->dataset_path;
-  using dbcompiler::for_bitpack_spec;
-  using dbcompiler::queries::ColumnEncoding;
+
+  // Keep the loader and generated descriptors on the same resolved encoding.
+  ColumnEncoding const orderkey_encoding = dbcompiler::queries::resolve_column_encoding(
+    ColumnEncodingPolicy{
+      .device = ColumnEncoding{.value_spec = rle_spec(for_bitpack_spec(), plain_spec())},
+      .host = ColumnEncoding{.value_spec = rle_spec(for_bitpack_spec(), delta_bitpack_spec())}},
+    cmd_arguments->input_location);
+
   dbcompiler::Catalog catalog;
   dbcompiler::queries::register_and_load_tpch(
     &catalog,
@@ -560,7 +568,7 @@ int main(int argc, char** argv)
     // The join3 compound key is FOR-bitpacked; l_orderkey is RLE; the payload stays plain.
     {ColumnEncoding{.value_spec = for_bitpack_spec()},
      ColumnEncoding{.value_spec = for_bitpack_spec()},
-     ColumnEncoding{.value_spec = rle_spec(for_bitpack_spec(), delta_bitpack_spec())},
+     orderkey_encoding,
      ColumnEncoding{},
      ColumnEncoding{},
      ColumnEncoding{}},
@@ -644,11 +652,11 @@ int main(int argc, char** argv)
                           /*s_suppkey=*/0u));
   dbcompiler::DistinctKeyInnerJoinProbeCodeContainer join3_code(
     make_int64_compound_hasher_src("row_hash_left",
-                                   lineitem_scan_descriptors(),
+                                   lineitem_scan_descriptors(orderkey_encoding.value_spec),
                                    join3_preload_columns,
                                    /*l_suppkey=*/0u,
                                    /*l_partkey=*/1u),
-    make_compound_eq_predicate_src(lineitem_scan_descriptors(),
+    make_compound_eq_predicate_src(lineitem_scan_descriptors(orderkey_encoding.value_spec),
                                    join3_preload_columns,
                                    build_join2_descriptors(),
                                    /*l_suppkey=*/0u,

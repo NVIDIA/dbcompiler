@@ -43,6 +43,20 @@ struct ColumnEncoding {
   std::shared_ptr<CodecSpec const> pos_list_spec = plain_spec();
 };
 
+/// Device/default encoding with an optional host-resident override.
+struct ColumnEncodingPolicy {
+  ColumnEncoding device;
+  /// Unset means to use `device`.
+  std::optional<ColumnEncoding> host = std::nullopt;
+};
+
+/**
+ * @brief Resolves a policy before registration. Only host input selects the override; device and
+ * eager-loaded file input use the device encoding.
+ */
+[[nodiscard]] ColumnEncoding resolve_column_encoding(ColumnEncodingPolicy const& policy,
+                                                     InputLocation input_location);
+
 /**
  * @brief Registers a TPC-H table on `catalog` with the dbcompiler types prescribed by the TPC-H
  * spec, then loads the listed parquet files into it.

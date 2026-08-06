@@ -178,6 +178,13 @@ std::vector<CatalogColumnSchema> build_catalog_schema(std::string const& table_n
 
 }  // namespace
 
+ColumnEncoding resolve_column_encoding(ColumnEncodingPolicy const& policy,
+                                       InputLocation input_location)
+{
+  if (input_location == InputLocation::host && policy.host.has_value()) { return *policy.host; }
+  return policy.device;
+}
+
 void register_and_load_tpch(Catalog* catalog,
                             std::string const& table_name,
                             std::vector<std::string> const& column_names,

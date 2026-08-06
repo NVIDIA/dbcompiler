@@ -34,7 +34,7 @@ A `CodecSpec` contains only information that changes generated code: the codec a
 - `delta_bitpack`: whole-sequence adjacent-delta bit packing.
 - `rle`: an interior node with a `run_values` child and a `run_ends` child.
 
-RLE children are named because their roles are different. `run_values` holds one value per run, while `run_ends` holds the boundaries used to find a row's run. Modeling them as independent sequences allows the tree to represent shapes such as `rle(for_bitpack,plain)`; ingest produces `rle(plain,plain)` and `rle(plain,delta_bitpack)`, and generic access supports neither.
+RLE children are named because their roles are different. `run_values` holds one value per run, while `run_ends` holds the boundaries used to find a row's run. Modeling them as independent sequences allows the tree to represent shapes such as `rle(for_bitpack,plain)`; the executable shapes are listed in [Current implementation boundaries](#current-implementation-boundaries), and generic access supports none of them.
 
 Specs are immutable and shared. Data-dependent facts such as a reference value, bit width, or run count do not belong in the spec, so columns with the same codec shape can use the same generated kernel. `CodecSpec::serialize()` provides a canonical name for the shape, such as `rle(plain,plain)`.
 
@@ -104,6 +104,8 @@ The dictionary values are currently plain. The codes may be plain, FOR-bitpacked
 
 The streaming file-backed scan currently emits dense columns and rejects encoded catalog schemas. Encoded RLE and FOR payloads are therefore runtime in-memory representations rather than formats read from or written to those files.
 
+Query assembly may select an encoding based on input residency. The compressed TPC-H queries keep device-resident RLE run ends plain and delta-bitpack host-resident run ends, which are restored to device memory before search. This policy is resolved to one `ColumnEncoding` before table registration, so the catalog, loader, and code generation remain residency-agnostic.
+
 At execution time, a `ColumnDescriptor` carries the information code generation needs: data type, value spec, position-list presence, and position-list spec. A table can derive descriptors from the sequences its columns actually hold. Query assembly also supplies descriptors to generated fragments; the broader plan layer does not yet derive every operator's descriptors automatically.
 
 ## Compact kernel layout
@@ -143,7 +145,7 @@ If a filter later selects rows from the RLE column, its position list names rows
 
 The data model is more general than the combinations currently executed:
 
-- Value specs can represent nested codec trees, but ingest currently produces only plain leaves, the FOR leaf, `delta_bitpack`, `rle(plain,plain)`, `rle(plain,delta_bitpack)` and `rle(linear,delta_bitpack)`.
+- Value specs can represent nested codec trees, but ingest currently produces only plain leaves, the FOR leaf, `delta_bitpack`, `rle(plain,plain)`, `rle(plain,delta_bitpack)`, `rle(linear,plain)` and `rle(linear,delta_bitpack)`.
 - Dictionary encoding is supported outside the value tree as plain distinct values plus a plain, FOR-bitpacked or delta-bitpacked position list of codes.
 - Position lists are encoded sequences but are restricted to one node; plain, FOR-bitpacked and delta-bitpacked indices are supported.
 - Varlen heaps and validity masks are plain buffers.

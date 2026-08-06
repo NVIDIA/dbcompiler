@@ -95,6 +95,7 @@ namespace {
 
 constexpr dbcompiler::SizeType chunk_size = 200'000'000;
 
+using dbcompiler::CodecSpec;
 using dbcompiler::ColumnDescriptor;
 using dbcompiler::DataType;
 using dbcompiler::delta_bitpack_spec;
@@ -102,7 +103,10 @@ using dbcompiler::for_bitpack_spec;
 using dbcompiler::FragmentBuilder;
 using dbcompiler::FragmentKind;
 using dbcompiler::FragmentSide;
+using dbcompiler::plain_spec;
 using dbcompiler::rle_spec;
+using dbcompiler::queries::ColumnEncoding;
+using dbcompiler::queries::ColumnEncodingPolicy;
 
 // ---------------------------------------------------------------------------------------------
 // Column descriptors, one set per table shape a built fragment reads. nation, supplier, and orders
@@ -154,14 +158,11 @@ std::string const hash_left_col0_src = make_int64_join_hasher_src(
   "row_hash_left", {ColumnDescriptor{.type = DataType{DataType::INT64}}}, 0u);
 // The lineitem-supplier probe TMA-stages the FOR-bitpacked l_suppkey column and hashes the decoded
 // value from the shared tile.
-/// The lineitem scan. `l_orderkey` (col 0) stays whole-column RLE all the way through the
-/// run-oriented probes, which consume it run by run in the kernel rather than through a fragment;
-/// no fragment here reads it, so its encoding is stated truthfully and simply never resolved. Its
-/// run boundaries are delta-bitpacked, which each consumer undoes on first use.
-std::vector<ColumnDescriptor> lineitem_descriptors()
+/// The run-oriented probes consume RLE `l_orderkey`; fragments read the remaining columns.
+std::vector<ColumnDescriptor> lineitem_descriptors(
+  std::shared_ptr<CodecSpec const> const& orderkey_spec)
 {
-  return {ColumnDescriptor{.type       = DataType{DataType::INT64},
-                           .value_spec = rle_spec(for_bitpack_spec(), delta_bitpack_spec())},
+  return {ColumnDescriptor{.type = DataType{DataType::INT64}, .value_spec = orderkey_spec},
           ColumnDescriptor{.type = DataType{DataType::INT64}, .value_spec = for_bitpack_spec()},
           ColumnDescriptor{.type = DataType{DataType::DATE}, .value_spec = for_bitpack_spec()},
           ColumnDescriptor{.type = DataType{DataType::DATE}, .value_spec = for_bitpack_spec()}};
@@ -179,11 +180,13 @@ std::vector<ColumnDescriptor> l1_candidate_descriptors()
 /// The lineitem-supplier probe TMA-stages the three FOR-bitpacked columns it reads.
 std::vector<dbcompiler::SizeType> const lineitem_supplier_preload_columns = {1u, 2u, 3u};
 
-dbcompiler::NvrtcSource make_lineitem_suppkey_hasher_source()
+dbcompiler::NvrtcSource make_lineitem_suppkey_hasher_source(
+  std::shared_ptr<CodecSpec const> const& orderkey_spec)
 {
   return FragmentBuilder{FragmentKind::row_hash}
     .set_entry_name("row_hash_left")
-    .set_columns(FragmentSide::primary, lineitem_descriptors(), lineitem_supplier_preload_columns)
+    .set_columns(
+      FragmentSide::primary, lineitem_descriptors(orderkey_spec), lineitem_supplier_preload_columns)
     .add_include("<dbcompiler/nvrtc/row_hasher.cuh>")
     .bind("key", 1)
     .set_body("  return xxhash32(static_cast<unsigned long long>(key), 0u);")
@@ -237,11 +240,13 @@ dbcompiler::NvrtcSource make_supplier_nation_predicate_source()
 // with the l1 predicate l_receiptdate (left col 3) > l_commitdate (left col 2) fused in. The three
 // referenced lineitem columns are FOR-bitpacked and TMA-staged; l_orderkey (col 0) stays RLE
 // encoded through this join and is decoded later by the materialize step.
-dbcompiler::NvrtcSource make_lineitem_supplier_predicate_source()
+dbcompiler::NvrtcSource make_lineitem_supplier_predicate_source(
+  std::shared_ptr<CodecSpec const> const& orderkey_spec)
 {
   FragmentBuilder builder{FragmentKind::join_row_predicate};
   builder
-    .set_columns(FragmentSide::primary, lineitem_descriptors(), lineitem_supplier_preload_columns)
+    .set_columns(
+      FragmentSide::primary, lineitem_descriptors(orderkey_spec), lineitem_supplier_preload_columns)
     .set_columns(FragmentSide::secondary, supplier_descriptors())
     .bind("l_suppkey", 1, FragmentSide::primary)
     .bind("s_suppkey", 0, FragmentSide::secondary);
@@ -298,11 +303,12 @@ extern "C" __device__ unsigned int rle_probe_hash(long long run_value) {
 )";
 
 // EXISTS residual: candidate.l_suppkey (build col 1) != l2.l_suppkey (probe col 1).
-dbcompiler::NvrtcSource make_exists_rle_residual_source()
+dbcompiler::NvrtcSource make_exists_rle_residual_source(
+  std::shared_ptr<CodecSpec const> const& orderkey_spec)
 {
   return FragmentBuilder{FragmentKind::rle_probe_residual}
     .set_columns(FragmentSide::primary, l1_candidate_descriptors())
-    .set_columns(FragmentSide::secondary, lineitem_descriptors())
+    .set_columns(FragmentSide::secondary, lineitem_descriptors(orderkey_spec))
     .bind("l1_suppkey", 1, FragmentSide::primary)
     .bind("l2_suppkey", 1, FragmentSide::secondary)
     .set_body("  return l1_suppkey != l2_suppkey;")
@@ -312,11 +318,12 @@ dbcompiler::NvrtcSource make_exists_rle_residual_source()
 // NOT EXISTS residual: candidate.l_suppkey (build col 1) != l3.l_suppkey (probe col 1)
 // and l3.l_receiptdate (probe col 3) > l3.l_commitdate (probe col 2). The key hash is the shared
 // orderkey_rle_hash_src above.
-dbcompiler::NvrtcSource make_not_exists_rle_residual_source()
+dbcompiler::NvrtcSource make_not_exists_rle_residual_source(
+  std::shared_ptr<CodecSpec const> const& orderkey_spec)
 {
   FragmentBuilder builder{FragmentKind::rle_probe_residual};
   builder.set_columns(FragmentSide::primary, l1_candidate_descriptors())
-    .set_columns(FragmentSide::secondary, lineitem_descriptors())
+    .set_columns(FragmentSide::secondary, lineitem_descriptors(orderkey_spec))
     .bind("l1_suppkey", 1, FragmentSide::primary)
     .bind("l3_suppkey", 1, FragmentSide::secondary);
   // The date comparison runs only for run members that survived the supplier inequality.
@@ -442,11 +449,15 @@ int main(int argc, char** argv)
   rmm::device_async_resource_ref storage_mr = memory_resources.storage;
 
   using dbcompiler::DataType;
-  using dbcompiler::delta_bitpack_spec;
   using dbcompiler::for_bitpack_spec;
   using dbcompiler::NvrtcSource;
-  using dbcompiler::rle_spec;
-  using dbcompiler::queries::ColumnEncoding;
+
+  // Keep the loader and generated descriptors on the same resolved encoding.
+  ColumnEncoding const orderkey_encoding = dbcompiler::queries::resolve_column_encoding(
+    ColumnEncodingPolicy{
+      .device = ColumnEncoding{.value_spec = rle_spec(for_bitpack_spec(), plain_spec())},
+      .host = ColumnEncoding{.value_spec = rle_spec(for_bitpack_spec(), delta_bitpack_spec())}},
+    cmd_arguments->input_location);
 
   // All identifier columns use INT64.
   auto const& dataset = cmd_arguments->dataset_path;
@@ -489,7 +500,7 @@ int main(int argc, char** argv)
     "lineitem",
     {"l_orderkey", "l_suppkey", "l_commitdate", "l_receiptdate"},
     {dbcompiler::queries::tpch_table_path(dataset, "lineitem.parquet")},
-    {ColumnEncoding{.value_spec = rle_spec(for_bitpack_spec(), delta_bitpack_spec())},
+    {orderkey_encoding,
      ColumnEncoding{.value_spec = for_bitpack_spec()},
      ColumnEncoding{.value_spec = for_bitpack_spec()},
      ColumnEncoding{.value_spec = for_bitpack_spec()}},
@@ -516,11 +527,12 @@ int main(int argc, char** argv)
   dbcompiler::DistinctKeyInnerJoinProbeCodeContainer supplier_nation_probe_code(
     NvrtcSource{hash_left_col2_src, "row_hash_left.cu"}, make_supplier_nation_predicate_source());
   dbcompiler::DistinctKeyInnerJoinProbeCodeContainer lineitem_supplier_probe_code(
-    make_lineitem_suppkey_hasher_source(), make_lineitem_supplier_predicate_source());
+    make_lineitem_suppkey_hasher_source(orderkey_encoding.value_spec),
+    make_lineitem_supplier_predicate_source(orderkey_encoding.value_spec));
   // EXISTS now probes the RLE-encoded l_orderkey run by run.
   dbcompiler::RleSemiJoinBuildLeftProbeCodeContainer exists_probe_code(
     NvrtcSource{orderkey_rle_hash_src, "rle_probe_hash.cu"},
-    make_exists_rle_residual_source(),
+    make_exists_rle_residual_source(orderkey_encoding.value_spec),
     dbcompiler::CodecKind::for_bitpack);
   dbcompiler::SemiJoinBuildLeftProbeCodeContainer orders_semi_probe_code(
     NvrtcSource{hash_right_col0_src, "row_hash_right.cu"},
@@ -528,7 +540,7 @@ int main(int argc, char** argv)
   // NOT EXISTS also probes the RLE-encoded l_orderkey run by run, sharing the self-join run hash.
   dbcompiler::RleAntiJoinBuildLeftProbeCodeContainer not_exists_probe_code(
     NvrtcSource{orderkey_rle_hash_src, "rle_probe_hash.cu"},
-    make_not_exists_rle_residual_source(),
+    make_not_exists_rle_residual_source(orderkey_encoding.value_spec),
     dbcompiler::CodecKind::for_bitpack);
 
   dbcompiler::LocalGroupbyCodeContainer local_code(

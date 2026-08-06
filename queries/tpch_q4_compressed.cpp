@@ -44,6 +44,7 @@
 #include <cstdint>
 #include <format>
 #include <iostream>
+#include <memory>
 #include <string>
 #include <utility>
 #include <vector>
@@ -62,14 +63,18 @@ constexpr int orderdate_hi = 8674;
 // o_orderkey, lets the probe reject the large majority of lineitem rows whose orderkey is not among
 // the qualifying orders before touching the hash table.
 
+using dbcompiler::CodecSpec;
 using dbcompiler::ColumnDescriptor;
 using dbcompiler::DataType;
+using dbcompiler::delta_bitpack_spec;
 using dbcompiler::for_bitpack_spec;
 using dbcompiler::FragmentBuilder;
 using dbcompiler::FragmentKind;
 using dbcompiler::FragmentSide;
 using dbcompiler::plain_spec;
 using dbcompiler::rle_spec;
+using dbcompiler::queries::ColumnEncoding;
+using dbcompiler::queries::ColumnEncodingPolicy;
 
 std::vector<ColumnDescriptor> orders_descriptors()
 {
@@ -123,23 +128,22 @@ extern "C" __device__ unsigned int rle_probe_hash(long long run_value) {
 }
 )";
 
-/// The probed lineitem scan. `l_orderkey` (col 0) is whole-column RLE and is consumed run by run
-/// by the probe kernel itself, never by this fragment, so its encoding is described truthfully and
-/// simply never resolved.
-std::vector<ColumnDescriptor> lineitem_probe_descriptors()
+/// The probe kernel consumes RLE `l_orderkey`; the fragment reads only the date columns.
+std::vector<ColumnDescriptor> lineitem_probe_descriptors(
+  std::shared_ptr<CodecSpec const> const& orderkey_spec)
 {
-  return {ColumnDescriptor{.type       = DataType{DataType::INT64},
-                           .value_spec = rle_spec(plain_spec(), plain_spec())},
+  return {ColumnDescriptor{.type = DataType{DataType::INT64}, .value_spec = orderkey_spec},
           ColumnDescriptor{.type = DataType{DataType::DATE}},
           ColumnDescriptor{.type = DataType{DataType::DATE}}};
 }
 
 // The residual runs per candidate run-member: l_commitdate (probe col 1) < l_receiptdate (col 2).
 // Nothing is read from the build side.
-dbcompiler::NvrtcSource make_rle_probe_residual_source()
+dbcompiler::NvrtcSource make_rle_probe_residual_source(
+  std::shared_ptr<CodecSpec const> const& orderkey_spec)
 {
   return FragmentBuilder{FragmentKind::rle_probe_residual}
-    .set_columns(FragmentSide::secondary, lineitem_probe_descriptors())
+    .set_columns(FragmentSide::secondary, lineitem_probe_descriptors(orderkey_spec))
     .bind("commitdate", 1, FragmentSide::secondary)
     .bind("receiptdate", 2, FragmentSide::secondary)
     .set_body("  return commitdate < receiptdate;")
@@ -257,10 +261,13 @@ int main(int argc, char** argv)
   rmm::device_async_resource_ref storage_mr = memory_resources.storage;
 
   using dbcompiler::DataType;
-  using dbcompiler::for_bitpack_spec;
-  using dbcompiler::plain_spec;
-  using dbcompiler::rle_spec;
-  using dbcompiler::queries::ColumnEncoding;
+
+  // Keep the loader and generated descriptors on the same resolved encoding.
+  ColumnEncoding const orderkey_encoding = dbcompiler::queries::resolve_column_encoding(
+    ColumnEncodingPolicy{
+      .device = ColumnEncoding{.value_spec = rle_spec(plain_spec(), plain_spec())},
+      .host   = ColumnEncoding{.value_spec = rle_spec(plain_spec(), delta_bitpack_spec())}},
+    cmd_arguments->input_location);
 
   // o_orderkey and l_orderkey must share a width so their hashes agree; use INT64 (scale-safe).
   dbcompiler::Catalog catalog;
@@ -286,9 +293,7 @@ int main(int argc, char** argv)
     "lineitem",
     {"l_orderkey", "l_commitdate", "l_receiptdate"},
     {dbcompiler::queries::tpch_table_path(cmd_arguments->dataset_path, "lineitem.parquet")},
-    {ColumnEncoding{.value_spec = rle_spec(plain_spec(), plain_spec())},
-     ColumnEncoding{},
-     ColumnEncoding{}},
+    {orderkey_encoding, ColumnEncoding{}, ColumnEncoding{}},
     /*soft_row_limit=*/chunk_size,
     /*identifier_type=*/DataType::INT64,
     stream,
@@ -309,7 +314,7 @@ int main(int argc, char** argv)
     dbcompiler::JoinBuildSide::left);
   dbcompiler::RleSemiJoinBuildLeftProbeCodeContainer rle_probe_code(
     dbcompiler::NvrtcSource{rle_probe_hash_src, "rle_probe_hash.cu"},
-    make_rle_probe_residual_source(),
+    make_rle_probe_residual_source(orderkey_encoding.value_spec),
     dbcompiler::CodecKind::plain);
   dbcompiler::LocalGroupbyCodeContainer local_code(
     make_hasher_source(groupby_key_descriptors()),

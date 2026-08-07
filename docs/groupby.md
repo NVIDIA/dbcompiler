@@ -7,9 +7,9 @@ Both operators are driven by stub fragments supplied by the caller. The fragment
 ```cpp
 extern "C" __device__ uint32_t row_hash(ColumnLayout const* cols, void const* shared_base,
                                         SizeType local_idx, SizeType global_idx);
-extern "C" __device__ bool row_equal(ColumnLayout const* lhs_cols, void const* shared_base,
-                                     SizeType lhs_local_idx, SizeType lhs_global_idx,
-                                     ColumnLayout const* rhs_cols, SizeType rhs_global_idx);
+extern "C" __device__ uint32_t row_equal(ColumnLayout const* lhs_cols, void const* shared_base,
+                                         SizeType lhs_local_idx, SizeType lhs_global_idx,
+                                         ColumnLayout const* rhs_cols, SizeType rhs_global_idx);
 extern "C" __device__ void aggregate_init(void* state);
 extern "C" __device__ void aggregate_update(void* state, ColumnLayout const* cols,
                                             void const* shared_base, SizeType local_idx,
@@ -19,6 +19,8 @@ extern "C" __device__ void aggregate_extract(ColumnLayout const* input_cols,
                                              void** output_columns, SizeType output_row_idx,
                                              uint16_t chunk_idx);
 ```
+
+`row_equal` returns zero for unequal keys and nonzero for equal keys. Its 32-bit result is an external JIT-fragment ABI requirement; generated LLVM comparison and short-circuit values remain `i1` inside the fragment.
 
 The output schema is `key_column_types ++ output_agg_column_types`. The fragments decide which input values form the key, and `aggregate_extract` materializes those key values into the first output columns.
 

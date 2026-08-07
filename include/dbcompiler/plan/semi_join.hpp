@@ -1,0 +1,54 @@
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights
+ * reserved. SPDX-License-Identifier: LicenseRef-NvidiaProprietary
+ *
+ * NVIDIA CORPORATION, its affiliates and licensors retain all intellectual
+ * property and proprietary rights in and to this material, related
+ * documentation and any modifications thereto. Any use, reproduction,
+ * disclosure or distribution of this material and related documentation
+ * without an express license agreement from NVIDIA CORPORATION or
+ * its affiliates is strictly prohibited.
+ */
+
+#pragma once
+
+#include <dbcompiler/plan/join.hpp>
+
+#include <memory>
+#include <utility>
+#include <vector>
+
+namespace dbcompiler {
+
+/**
+ * @brief Keeps each left row that has at least one matching right row.
+ *
+ * The output schema is exactly the left input schema. A match requires equality of every paired
+ * key expression and, when present, a true residual predicate.
+ * The build strategy changes physical execution only and does not change observable results.
+ */
+class SemiJoinNode : public EqualityJoinNode {
+ public:
+  SemiJoinNode(std::shared_ptr<PlanNode const> left,
+               std::shared_ptr<PlanNode const> right,
+               std::vector<std::shared_ptr<Expression const>> left_keys,
+               std::vector<std::shared_ptr<Expression const>> right_keys,
+               std::shared_ptr<Expression const> residual_predicate = nullptr,
+               JoinBuildStrategy build_strategy                     = JoinBuildStrategy::build_left)
+    : EqualityJoinNode{"SemiJoinNode",
+                       std::move(left),
+                       std::move(right),
+                       std::move(left_keys),
+                       std::move(right_keys),
+                       std::move(residual_predicate)},
+      build_strategy_{build_strategy}
+  {
+  }
+
+  [[nodiscard]] JoinBuildStrategy build_strategy() const { return build_strategy_; }
+
+ private:
+  JoinBuildStrategy build_strategy_;
+};
+
+}  // namespace dbcompiler

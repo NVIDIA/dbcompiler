@@ -176,6 +176,7 @@ add_library(dbcompiler
   src/operator/join_common/routing_shim.cpp
   src/operator/local_groupby/local_groupby.cpp
   src/operator/materialize/materialize.cpp
+  src/operator/materialize/reusable_materialize.cpp
   src/operator/project/project.cpp
   src/operator/rle_semi_join/rle_semi_join.cpp
   src/operator/semi_join/semi_join.cpp
@@ -183,6 +184,7 @@ add_library(dbcompiler
   src/operator/sort/sort.cpp
   src/operator/sort/sort_helper.cu
   src/operator/table_scan/table_scan.cpp
+  src/plan/aggregate.cpp
   src/llvm/aggregate_common.cpp
   src/llvm/aggregate_layout.cpp
   src/llvm/column_access.cpp
@@ -190,6 +192,7 @@ add_library(dbcompiler
   src/llvm/filter.cpp
   src/llvm/groupby.cpp
   src/llvm/hash.cpp
+  src/llvm/join.cpp
   src/llvm/module.cpp
   src/llvm/reduce.cpp
   src/llvm/row_comparator.cpp
@@ -203,10 +206,13 @@ add_library(dbcompiler
   src/runtime/driver.cpp
   src/runtime/execute.cpp
   src/runtime/fragment_cache.cpp
+  src/runtime/concrete_operator_blueprints.cpp
+  src/runtime/plan_lowering.cpp
   src/runtime/thp_host_memory_resource.cpp
   src/table/null_mask.cu
   src/table/buffer.cpp
   src/table/column.cpp
+  src/table/column_materialization.cu
   src/table/cudf_conversion.cpp
   src/table/pos_list.cu
   src/table/string_conversion.cu

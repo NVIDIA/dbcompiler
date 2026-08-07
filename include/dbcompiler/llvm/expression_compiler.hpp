@@ -22,6 +22,8 @@
 #include <llvm/IR/IRBuilder.h>
 #include <llvm/IR/Value.h>
 
+#include <string>
+
 namespace dbcompiler {
 
 /**
@@ -31,12 +33,6 @@ namespace dbcompiler {
  * constructor. Column and validity loads are delegated to an injected DualIndexAccess which
  * supports the `(cols, shared_base, local_idx, global_idx)` ABI, so the AST walk stays independent
  * of the column-addressing details.
- *
- * Current limitations:
- *  - ColumnRefExpression data loads must be non-nullable and have INT32, INT64, DATE, or DECIMAL64
- * type.
- *  - IS NULL / IS NOT NULL is only supported on bare ColumnRefExpression children, and only on
- * plain (non-position-list) columns.
  *
  * Stateful within a single AST walk -- one instance per emission:
  * @code
@@ -55,20 +51,49 @@ class ExpressionCompiler : public ExpressionVisitor {
   ExpressionCompiler(llvm::IRBuilder<>& builder, DualIndexAccess const& access);
 
   /**
+   * @brief Constructs a compiler for a join residual that may read either logical input.
+   *
+   * Explicitly scoped column references route to `left_access` or `right_access`. Unscoped column
+   * references are rejected because a join residual has no unambiguous default input.
+   */
+  ExpressionCompiler(llvm::IRBuilder<>& builder,
+                     DualIndexAccess const& left_access,
+                     DualIndexAccess const& right_access);
+
+  /**
    * @brief Walks `expr` and emits the corresponding IR. Returns the SSA value of the expression's
    * result.
    */
   [[nodiscard]] llvm::Value* compile(Expression const& expr);
 
  private:
+  struct StringOperand {
+    llvm::Value* word                = nullptr;
+    llvm::Value* varlen_slot_ptr     = nullptr;
+    std::string const* literal_value = nullptr;
+  };
+
   void visit(LiteralExpression const& node) override;
   void visit(ColumnRefExpression const& node) override;
   void visit(BinaryExpression const& node) override;
+  void visit(CastExpression const& node) override;
+  void visit(IfThenElseExpression const& node) override;
   void visit(UnaryExpression const& node) override;
 
+  [[nodiscard]] DualIndexAccess const& resolve_access(ColumnRefExpression const& node) const;
+  [[nodiscard]] StringOperand compile_string_operand(Expression const& expression);
+  [[nodiscard]] llvm::Value* emit_string_equal(BinaryExpression const& node);
+  [[nodiscard]] llvm::Value* emit_string_column_literal_equal(StringOperand const& column,
+                                                              std::string const& literal);
+  [[nodiscard]] llvm::Value* emit_string_contains(BinaryExpression const& node);
+  [[nodiscard]] llvm::Value* emit_string_starts_with(BinaryExpression const& node);
+  [[nodiscard]] llvm::Value* emit_string_ends_with(BinaryExpression const& node);
+
   llvm::IRBuilder<>& builder_;
-  DualIndexAccess const& access_;
-  llvm::Value* result_ = nullptr;
+  DualIndexAccess const* default_access_ = nullptr;
+  DualIndexAccess const* left_access_    = nullptr;
+  DualIndexAccess const* right_access_   = nullptr;
+  llvm::Value* result_                   = nullptr;
 };
 
 }  // namespace dbcompiler

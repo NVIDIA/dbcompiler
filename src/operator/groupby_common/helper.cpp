@@ -37,6 +37,12 @@ void validate_key_input_column_indices(std::vector<SizeType> const& key_input_co
 {
   for (SizeType key_col_idx = 0; key_col_idx < key_input_column_indices.size(); ++key_col_idx) {
     SizeType const input_col_idx = key_input_column_indices[key_col_idx];
+    if (input_col_idx == no_key_input_column) {
+      if (key_column_types[key_col_idx].type_id() == DataType::STRING) {
+        throw_key_mapping_error(operator_name, "a STRING key must have a backing input column");
+      }
+      continue;
+    }
     if (input_col_idx >= input.num_columns()) {
       throw_key_mapping_error(operator_name, "key input column index out of range");
     }

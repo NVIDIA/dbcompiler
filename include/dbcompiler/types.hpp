@@ -23,6 +23,12 @@ namespace dbcompiler {
  */
 using SizeType = uint32_t;
 
+/// @brief Sentinel for a derived group-by key that has no backing input column.
+/// For example, GROUP BY YEAR(order_date). The indices are not needed to evaluate derived
+/// fixed-width keys; generated LLVM extracts those values directly. That is why such keys use the
+/// sentinel.
+constexpr SizeType no_key_input_column = UINT32_MAX;
+
 /**
  * @brief Describes a column's element type and whether it is nullable.
  */

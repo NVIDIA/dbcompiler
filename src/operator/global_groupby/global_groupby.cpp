@@ -366,16 +366,16 @@ void GlobalGroupbyOperator::finalize(rmm::cuda_stream_view stream,
 
   // For STRING keys, aggregate_extract cannot emit a finalized StringView: a group's
   // representative row may come from any stored chunk, each chunk has its own varlen buffer, and
-  // the merged output buffer does not exist yet. It writes a compact (chunk,row) reference
-  // into the output view; gather_varlen resolves those refs through the key-input mapping and
-  // materializes one self-contained output varlen buffer.
+  // the merged output buffer does not exist yet. It writes a compact (chunk, physical data row)
+  // reference into the output view; gather_varlen resolves those refs through the key-input mapping
+  // and materializes one self-contained output varlen buffer.
   std::vector<std::unique_ptr<rmm::device_buffer>> varlen_buffers(num_key_columns());
   for (SizeType col_idx = 0; col_idx < num_key_columns(); ++col_idx) {
     if (key_column_types_[col_idx].type_id() != DataType::STRING) { continue; }
     SizeType const source_col_idx = key_input_column_indices_[col_idx];
-    // aggregate_extract writes `(chunk_idx | row_idx << 16)` refs into output key column
-    // `col_idx`. The mapping tells gather_varlen which chunk holds the actual StringView and
-    // varlen bytes, and the slot assignment tells it where in that chunk they live.
+    // aggregate_extract writes `(chunk_idx | physical_row_idx << 16)` refs into output key column
+    // `col_idx`. The mapping tells gather_varlen which chunk holds the actual StringView and varlen
+    // bytes, and the slot assignment tells it where in that chunk they live.
     ColumnSlots const& source_slots = chunk_slots.columns[source_col_idx];
     varlen_buffers[col_idx] = groupby::gather_varlen(chunk_layouts_device->data(),
                                                      source_slots.data,

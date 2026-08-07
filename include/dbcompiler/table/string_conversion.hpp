@@ -56,6 +56,29 @@ struct OffsetCharsBuffers {
 };
 
 /**
+ * @brief Compacts the long-string bytes referenced by materialized StringView words.
+ *
+ * Copies only out-of-line bytes reachable from `string_views` into a fresh buffer and rewrites
+ * their offsets in place. Inline strings remain unchanged. This turns views that borrow a source
+ * varlen buffer into a self-contained data/varlen pair without copying unreachable source bytes.
+ *
+ * @param[in,out] string_views Device array of `num_rows` StringView words.
+ * @param[in] num_rows Number of StringView words.
+ * @param[in] source_varlen Varlen buffer referenced by long strings, or nullptr when none exists.
+ * @param[in] validity Optional byte-per-row validity mask. Null rows are zeroed and copy no bytes.
+ * @param[in] stream CUDA stream used for kernels and allocations.
+ * @param[in] mr Device memory resource for the result and scratch storage.
+ * @return Owning compacted varlen buffer, or nullptr when no long-string bytes are referenced.
+ */
+[[nodiscard]] std::unique_ptr<rmm::device_buffer> compact_string_varlen(
+  void* string_views,
+  SizeType num_rows,
+  void const* source_varlen,
+  void const* validity,
+  rmm::cuda_stream_view stream,
+  rmm::device_async_resource_ref mr);
+
+/**
  * @brief Converts dbcompiler StringViews on GPU to an offset/chars representation.
  *
  * Reads StringView words (8 bytes per row) and the associated varlen buffer, then produces an

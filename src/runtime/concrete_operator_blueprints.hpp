@@ -1,0 +1,339 @@
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights
+ * reserved. SPDX-License-Identifier: LicenseRef-NvidiaProprietary
+ *
+ * NVIDIA CORPORATION, its affiliates and licensors retain all intellectual
+ * property and proprietary rights in and to this material, related
+ * documentation and any modifications thereto. Any use, reproduction,
+ * disclosure or distribution of this material and related documentation
+ * without an express license agreement from NVIDIA CORPORATION or
+ * its affiliates is strictly prohibited.
+ */
+
+#pragma once
+
+#include "operator_blueprint.hpp"
+
+#include <dbcompiler/llvm/groupby.hpp>
+#include <dbcompiler/llvm/reduce.hpp>
+#include <dbcompiler/ltoir_module.hpp>
+#include <dbcompiler/operator/anti_join.hpp>
+#include <dbcompiler/operator/filter.hpp>
+#include <dbcompiler/operator/global_groupby.hpp>
+#include <dbcompiler/operator/inner_join.hpp>
+#include <dbcompiler/operator/join_build.hpp>
+#include <dbcompiler/operator/local_groupby.hpp>
+#include <dbcompiler/operator/materialize.hpp>
+#include <dbcompiler/operator/project.hpp>
+#include <dbcompiler/operator/reduce.hpp>
+#include <dbcompiler/operator/result_emitter.hpp>
+#include <dbcompiler/operator/reusable_materialize.hpp>
+#include <dbcompiler/operator/semi_join.hpp>
+#include <dbcompiler/operator/sort.hpp>
+#include <dbcompiler/operator/table_scan.hpp>
+#include <dbcompiler/plan/join.hpp>
+
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace dbcompiler {
+
+/**
+ * @brief Reads a table's columns and feeds them into the pipeline.
+ *
+ * Alone among the operators here it needs no generated code, because reading stored columns is the
+ * same work whatever the query asks of them afterwards.
+ */
+class TableScanBlueprint : public OperatorBlueprint {
+ public:
+  TableScanBlueprint(std::string table_name, std::vector<SizeType> projection);
+
+  [[nodiscard]] std::unique_ptr<Operator> make_operator(RunContext const& context) const override;
+
+ private:
+  std::string table_name_;
+  std::vector<SizeType> projection_;
+};
+
+/**
+ * @brief Starts a continuation pipeline from a completed result sink.
+ *
+ * Transfer mode moves a table out of the input endpoint; its storage dependencies name any earlier
+ * endpoints whose buffers that table still references. Borrow mode emits views owned by the input
+ * endpoint itself. In both modes, the source keeps every required endpoint alive until the
+ * continuation pipeline completes.
+ */
+class ResultEmitterBlueprint : public OperatorBlueprint {
+ public:
+  ResultEmitterBlueprint(PipelineId input_pipeline_id,
+                         ResultEmission emission,
+                         std::vector<PipelineId> input_storage_dependencies);
+
+  [[nodiscard]] std::unique_ptr<Operator> make_operator(RunContext const& context) const override;
+  [[nodiscard]] std::vector<PipelineId> execution_dependencies() const override;
+
+ private:
+  PipelineId input_pipeline_id_;
+  ResultEmission emission_;
+  std::vector<PipelineId> input_storage_dependencies_;
+};
+
+/**
+ * @brief Builds a sink that preserves reusable materialized chunks for one execution.
+ */
+class ReusableMaterializeBlueprint : public OperatorBlueprint {
+ public:
+  ReusableMaterializeBlueprint(SizeType num_columns,
+                               std::vector<SizeType> string_columns,
+                               std::vector<PipelineId> input_storage_dependencies);
+
+  [[nodiscard]] bool is_pipeline_sink() const override;
+  [[nodiscard]] bool is_borrowable_result_sink() const override;
+  [[nodiscard]] std::vector<PipelineId> execution_dependencies() const override;
+  [[nodiscard]] std::unique_ptr<Operator> make_operator(RunContext const& context) const override;
+
+ private:
+  SizeType num_columns_;
+  std::vector<SizeType> string_columns_;
+  std::vector<PipelineId> input_storage_dependencies_;
+};
+
+class FilterBlueprint : public OperatorBlueprint {
+ public:
+  FilterBlueprint(NvvmSource predicate_source, std::vector<PipelineId> input_storage_dependencies);
+
+  [[nodiscard]] CodeContainer* code_container() override;
+  [[nodiscard]] std::vector<PipelineId> execution_dependencies() const override;
+  [[nodiscard]] std::unique_ptr<Operator> make_operator(RunContext const& context) const override;
+
+ private:
+  std::unique_ptr<FilterCodeContainer> code_;
+  std::vector<PipelineId> input_storage_dependencies_;
+};
+
+class MaterializeBlueprint : public OperatorBlueprint {
+ public:
+  MaterializeBlueprint(std::vector<SizeType> resolve_columns,
+                       std::vector<PipelineId> input_storage_dependencies);
+
+  [[nodiscard]] std::unique_ptr<Operator> make_operator(RunContext const& context) const override;
+  [[nodiscard]] std::vector<PipelineId> execution_dependencies() const override;
+
+ private:
+  std::vector<SizeType> resolve_columns_;
+  std::vector<PipelineId> input_storage_dependencies_;
+};
+
+class ProjectBlueprint : public OperatorBlueprint {
+ public:
+  explicit ProjectBlueprint(std::vector<SizeType> column_indices);
+
+  [[nodiscard]] std::unique_ptr<Operator> make_operator(RunContext const& context) const override;
+
+ private:
+  std::vector<SizeType> column_indices_;
+};
+
+class JoinBuildBlueprint : public OperatorBlueprint {
+ public:
+  enum class Layout { multi_chunk, concatenate };
+
+  JoinBuildBlueprint(NvvmSource hasher_source,
+                     JoinBuildSide build_side,
+                     Layout layout,
+                     std::vector<SizeType> output_column_indices,
+                     std::vector<DataType> output_column_types,
+                     std::vector<PipelineId> input_storage_dependencies);
+
+  [[nodiscard]] CodeContainer* code_container() override;
+  [[nodiscard]] bool is_pipeline_sink() const override;
+  [[nodiscard]] std::vector<PipelineId> execution_dependencies() const override;
+  [[nodiscard]] std::unique_ptr<Operator> make_operator(RunContext const& context) const override;
+
+ private:
+  Layout layout_;
+  std::vector<SizeType> output_column_indices_;
+  std::vector<DataType> output_column_types_;
+  std::vector<PipelineId> input_storage_dependencies_;
+  std::unique_ptr<JoinBuildCodeContainer> code_;
+};
+
+class SemiJoinBuildRightProbeBlueprint : public OperatorBlueprint {
+ public:
+  SemiJoinBuildRightProbeBlueprint(NvvmSource left_hasher_source,
+                                   NvvmSource predicate_source,
+                                   PipelineId build_pipeline_id,
+                                   std::vector<PipelineId> input_storage_dependencies);
+
+  [[nodiscard]] CodeContainer* code_container() override;
+  [[nodiscard]] std::vector<PipelineId> execution_dependencies() const override;
+  [[nodiscard]] std::unique_ptr<Operator> make_operator(RunContext const& context) const override;
+
+ private:
+  PipelineId build_pipeline_id_;
+  std::vector<PipelineId> input_storage_dependencies_;
+  std::unique_ptr<SemiJoinBuildRightProbeCodeContainer> code_;
+};
+
+class AntiJoinBuildRightProbeBlueprint : public OperatorBlueprint {
+ public:
+  AntiJoinBuildRightProbeBlueprint(NvvmSource left_hasher_source,
+                                   NvvmSource predicate_source,
+                                   PipelineId build_pipeline_id,
+                                   std::vector<PipelineId> input_storage_dependencies);
+
+  [[nodiscard]] CodeContainer* code_container() override;
+  [[nodiscard]] std::vector<PipelineId> execution_dependencies() const override;
+  [[nodiscard]] std::unique_ptr<Operator> make_operator(RunContext const& context) const override;
+
+ private:
+  PipelineId build_pipeline_id_;
+  std::vector<PipelineId> input_storage_dependencies_;
+  std::unique_ptr<AntiJoinBuildRightProbeCodeContainer> code_;
+};
+
+class SemiJoinBuildLeftProbeBlueprint : public OperatorBlueprint {
+ public:
+  SemiJoinBuildLeftProbeBlueprint(NvvmSource right_hasher_source,
+                                  NvvmSource predicate_source,
+                                  PipelineId build_pipeline_id,
+                                  std::vector<PipelineId> input_storage_dependencies);
+
+  [[nodiscard]] CodeContainer* code_container() override;
+  [[nodiscard]] bool is_pipeline_sink() const override;
+  [[nodiscard]] std::vector<PipelineId> execution_dependencies() const override;
+  [[nodiscard]] std::unique_ptr<Operator> make_operator(RunContext const& context) const override;
+
+ private:
+  PipelineId build_pipeline_id_;
+  std::vector<PipelineId> input_storage_dependencies_;
+  std::unique_ptr<SemiJoinBuildLeftProbeCodeContainer> code_;
+};
+
+class SemiJoinBuildLeftEmitBlueprint : public OperatorBlueprint {
+ public:
+  SemiJoinBuildLeftEmitBlueprint(PipelineId build_pipeline_id, PipelineId probe_pipeline_id);
+
+  [[nodiscard]] std::unique_ptr<Operator> make_operator(RunContext const& context) const override;
+  [[nodiscard]] std::vector<PipelineId> execution_dependencies() const override;
+
+ private:
+  PipelineId build_pipeline_id_;
+  PipelineId probe_pipeline_id_;
+};
+
+class AntiJoinBuildLeftEmitBlueprint : public OperatorBlueprint {
+ public:
+  AntiJoinBuildLeftEmitBlueprint(PipelineId build_pipeline_id, PipelineId probe_pipeline_id);
+
+  [[nodiscard]] std::unique_ptr<Operator> make_operator(RunContext const& context) const override;
+  [[nodiscard]] std::vector<PipelineId> execution_dependencies() const override;
+
+ private:
+  PipelineId build_pipeline_id_;
+  PipelineId probe_pipeline_id_;
+};
+
+class InnerJoinProbeBlueprint : public OperatorBlueprint {
+ public:
+  InnerJoinProbeBlueprint(NvvmSource left_hasher_source,
+                          NvvmSource predicate_source,
+                          PipelineId build_pipeline_id,
+                          InnerJoinStrategy strategy,
+                          std::vector<SizeType> tma_preload_columns,
+                          std::vector<PipelineId> input_storage_dependencies);
+
+  [[nodiscard]] CodeContainer* code_container() override;
+  [[nodiscard]] std::vector<PipelineId> execution_dependencies() const override;
+  [[nodiscard]] std::unique_ptr<Operator> make_operator(RunContext const& context) const override;
+
+ private:
+  PipelineId build_pipeline_id_;
+  InnerJoinStrategy strategy_;
+  std::vector<SizeType> tma_preload_columns_;
+  std::vector<PipelineId> input_storage_dependencies_;
+  std::unique_ptr<DistinctKeyInnerJoinProbeCodeContainer> distinct_code_;
+  std::unique_ptr<GenericInnerJoinProbeCodeContainer> generic_code_;
+};
+
+class LocalGroupbyBlueprint : public OperatorBlueprint {
+ public:
+  LocalGroupbyBlueprint(LocalGroupbyBitcode bitcode,
+                        bool use_preagg,
+                        bool use_dict_preagg,
+                        std::vector<PipelineId> input_storage_dependencies);
+
+  [[nodiscard]] CodeContainer* code_container() override;
+  [[nodiscard]] std::vector<PipelineId> execution_dependencies() const override;
+  [[nodiscard]] std::unique_ptr<Operator> make_operator(RunContext const& context) const override;
+
+ private:
+  std::unique_ptr<LocalGroupbyCodeContainer> code_;
+  SizeType state_size_;
+  std::vector<SizeType> key_input_column_indices_;
+  std::vector<DataType> key_column_types_;
+  std::vector<DataType> partial_column_types_;
+  std::vector<PipelineId> input_storage_dependencies_;
+};
+
+class GlobalGroupbyBlueprint : public OperatorBlueprint {
+ public:
+  GlobalGroupbyBlueprint(GlobalGroupbyBitcode bitcode,
+                         std::vector<PipelineId> input_storage_dependencies);
+
+  [[nodiscard]] CodeContainer* code_container() override;
+  [[nodiscard]] bool is_pipeline_sink() const override;
+  [[nodiscard]] bool is_result_sink() const override;
+  [[nodiscard]] std::vector<PipelineId> execution_dependencies() const override;
+  [[nodiscard]] std::unique_ptr<Operator> make_operator(RunContext const& context) const override;
+
+ private:
+  SizeType state_size_;
+  std::vector<SizeType> key_input_column_indices_;
+  std::vector<DataType> key_column_types_;
+  std::vector<DataType> final_column_types_;
+  std::vector<PipelineId> input_storage_dependencies_;
+  std::unique_ptr<GlobalGroupbyCodeContainer> code_;
+};
+
+class ReduceBlueprint : public OperatorBlueprint {
+ public:
+  ReduceBlueprint(ReduceBitcode bitcode, std::vector<PipelineId> input_storage_dependencies);
+
+  [[nodiscard]] CodeContainer* code_container() override;
+  [[nodiscard]] bool is_pipeline_sink() const override;
+  [[nodiscard]] bool is_result_sink() const override;
+  [[nodiscard]] std::vector<PipelineId> execution_dependencies() const override;
+  [[nodiscard]] std::unique_ptr<Operator> make_operator(RunContext const& context) const override;
+
+ private:
+  SizeType state_size_;
+  std::vector<DataType> output_column_types_;
+  std::vector<PipelineId> input_storage_dependencies_;
+  std::unique_ptr<ReduceCodeContainer> code_;
+};
+
+/**
+ * @brief Builds a fresh precompiled global sort sink for each execution.
+ */
+class PrecompiledGlobalSortBlueprint : public OperatorBlueprint {
+ public:
+  PrecompiledGlobalSortBlueprint(std::vector<SortKey> keys,
+                                 std::vector<SizeType> single_chunk_resolve_columns,
+                                 std::vector<SizeType> single_chunk_gather_varlen_columns,
+                                 std::vector<PipelineId> input_storage_dependencies);
+
+  [[nodiscard]] bool is_pipeline_sink() const override;
+  [[nodiscard]] bool is_result_sink() const override;
+  [[nodiscard]] std::vector<PipelineId> execution_dependencies() const override;
+  [[nodiscard]] std::unique_ptr<Operator> make_operator(RunContext const& context) const override;
+
+ private:
+  std::vector<SortKey> keys_;
+  std::vector<SizeType> single_chunk_resolve_columns_;
+  std::vector<SizeType> single_chunk_gather_varlen_columns_;
+  std::vector<PipelineId> input_storage_dependencies_;
+};
+
+}  // namespace dbcompiler

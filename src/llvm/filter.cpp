@@ -41,13 +41,12 @@ void generate_filter_predicate(llvm::Module& module,
                      "filter predicate root expression must have BOOL type");
 
   auto& context = module.getContext();
-  auto* int1_ty = llvm::Type::getInt1Ty(context);
   auto* ptr_ty  = llvm::PointerType::get(context, /*AddrSpace=*/0);
   auto* i32_ty  = llvm::Type::getInt32Ty(context);
 
-  // Dual-index ABI: (cols, shared_base, local_idx, global_idx) -> i1.
+  // Conditions remain i1 inside the fragment, but the cross-producer ABI returns i32.
   auto* func_ty =
-    llvm::FunctionType::get(int1_ty, {ptr_ty, ptr_ty, i32_ty, i32_ty}, /*isVarArg=*/false);
+    llvm::FunctionType::get(i32_ty, {ptr_ty, ptr_ty, i32_ty, i32_ty}, /*isVarArg=*/false);
   auto* func =
     llvm::Function::Create(func_ty, llvm::Function::ExternalLinkage, "filter_predicate", &module);
 
@@ -66,7 +65,7 @@ void generate_filter_predicate(llvm::Module& module,
   DualIndexAccess access{cols, shared_base, local_idx, global_idx, access_info};
   ExpressionCompiler compiler{builder, access};
   auto* result = compiler.compile(root);
-  builder.CreateRet(result);
+  builder.CreateRet(builder.CreateZExt(result, i32_ty, "predicate_result"));
 }
 
 std::unique_ptr<llvm::Module> emit_dual_index_filter_module(

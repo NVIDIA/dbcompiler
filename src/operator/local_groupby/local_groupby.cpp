@@ -20,6 +20,7 @@
 #include <dbcompiler/primitive/hash_map.hpp>
 #include <dbcompiler/table/buffer.hpp>
 #include <dbcompiler/table/column.hpp>
+#include <dbcompiler/table/string_conversion.hpp>
 #include <dbcompiler/table/table.hpp>
 #include <dbcompiler/utilities/device.hpp>
 #include <dbcompiler/utilities/helper.hpp>
@@ -483,11 +484,12 @@ OperatorState LocalGroupbyOperator::execute(std::unique_ptr<Table> input,
         // those long-string offsets still point into the mapped input column's varlen buffer.
         // Compacting rewrites the offsets and copies only the referenced bytes.
         auto compacted_varlen =
-          groupby::compact_varlen(output_contents.data.slot(0).buffer.mutable_data(),
-                                  output_cardinality,
-                                  input_column->varlen(),
-                                  stream.value(),
-                                  mr);
+          compact_string_varlen(output_contents.data.slot(0).buffer.mutable_data(),
+                                output_cardinality,
+                                input_column->varlen(),
+                                /*validity=*/nullptr,
+                                stream,
+                                mr);
         output_contents.varlen = compacted_varlen ? Buffer{std::move(compacted_varlen)} : Buffer{};
       } else if (input_column->owns_varlen()) {
         // When most rows survive, moving the whole source varlen buffer is cheaper than compacting.
@@ -547,7 +549,14 @@ OperatorState LocalGroupbyOperator::execute(std::unique_ptr<Table> input,
     bool do_dict_opt           = false;
     CUfunction agg_kernel      = nullptr;
     SizeType max_agg_locations = 0;
-    if (code_->preagg_dict_aggregate_kernel() != nullptr &&
+    // The dictionary path does not evaluate key expressions to determine groups. It reads each
+    // key’s dictionary code directly from the backing column’s position-list slot. So a key must
+    // have a backing column, and derived keys are not supported.
+    bool const all_keys_have_backing_columns = std::none_of(
+      key_input_column_indices_.begin(), key_input_column_indices_.end(), [](SizeType column_idx) {
+        return column_idx == no_key_input_column;
+      });
+    if (code_->preagg_dict_aggregate_kernel() != nullptr && all_keys_have_backing_columns &&
         num_key_columns() <= dict_preagg_max_key_columns) {
       // The kernel reads each key's dictionary codes from its position-list slot, so resolve the
       // slots here through the same assignment the layout was built from.

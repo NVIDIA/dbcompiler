@@ -69,8 +69,10 @@ using dbcompiler::test::make_for_bitpack_int32_column;
 using dbcompiler::test::make_int32_column;
 using dbcompiler::test::make_int32_column_with_validity;
 using dbcompiler::test::make_int64_column;
+using dbcompiler::test::make_pos_list;
 using dbcompiler::test::make_string_column;
 using dbcompiler::test::make_table;
+using dbcompiler::test::read_strings;
 
 class SortTest : public dbcompiler::test::TestWithRmm {
  protected:
@@ -359,6 +361,71 @@ TEST_F(SortTest, PrecompiledGlobalSort)
   EXPECT_EQ(result->num_rows(), 3u);
   auto const pos_list = get_pos_list(result->column(0), stream());
   EXPECT_EQ(pos_list, (std::vector<dbcompiler::SizeType>{1, 2, 0}));
+}
+
+TEST_F(SortTest, PrecompiledGlobalSortGathersVarlenOnlyForSingleChunk)
+{
+  std::unique_ptr<dbcompiler::Column> source = make_string_column(
+    {"zebra-long-value", "apple-long-value", "unselected-long-value"}, stream(), mr());
+  std::unique_ptr<dbcompiler::Column> selected = source->view();
+  selected->reindex(make_pos_list({0u, 1u}, stream(), mr()));
+  std::size_t const source_varlen_size = selected->varlen_size();
+
+  dbcompiler::PrecompiledGlobalSortOperator global_sort(
+    {{0, /*ascending=*/true, /*nulls_first=*/false}},
+    /*single_chunk_resolve_columns=*/{0u},
+    /*single_chunk_gather_varlen_columns=*/{0u});
+  std::vector<std::unique_ptr<dbcompiler::Column>> columns;
+  columns.push_back(std::move(selected));
+  std::unique_ptr<dbcompiler::Table> output;
+  global_sort.execute(make_table(std::move(columns)), output, stream(), mr());
+  global_sort.finalize(stream(), mr());
+  std::unique_ptr<dbcompiler::Table> result = global_sort.release_result();
+
+  ASSERT_NE(result, nullptr);
+  EXPECT_TRUE(result->column(0)->owns_varlen());
+  EXPECT_LT(result->column(0)->varlen_size(), source_varlen_size);
+  source.reset();
+  result->column(0)->materialize(stream(), mr());
+  EXPECT_EQ(read_strings(result->column(0), 2u, stream(), mr()),
+            (std::vector<std::string>{"apple-long-value", "zebra-long-value"}));
+}
+
+TEST_F(SortTest, PrecompiledGlobalSortDoesNotRegatherMultiChunkVarlen)
+{
+  std::unique_ptr<dbcompiler::Column> first_source =
+    make_string_column({"zebra-long-value", "first-unselected-long-value"}, stream(), mr());
+  std::unique_ptr<dbcompiler::Column> second_source =
+    make_string_column({"apple-long-value", "second-unselected-long-value"}, stream(), mr());
+  std::unique_ptr<dbcompiler::Column> first_selected  = first_source->view();
+  std::unique_ptr<dbcompiler::Column> second_selected = second_source->view();
+  first_selected->reindex(make_pos_list({0u}, stream(), mr()));
+  second_selected->reindex(make_pos_list({0u}, stream(), mr()));
+  std::size_t const concatenated_varlen_size =
+    first_selected->varlen_size() + second_selected->varlen_size();
+
+  dbcompiler::PrecompiledGlobalSortOperator global_sort(
+    {{0, /*ascending=*/true, /*nulls_first=*/false}},
+    /*single_chunk_resolve_columns=*/{0u},
+    /*single_chunk_gather_varlen_columns=*/{0u});
+  std::vector<std::unique_ptr<dbcompiler::Column>> first_columns;
+  first_columns.push_back(std::move(first_selected));
+  std::vector<std::unique_ptr<dbcompiler::Column>> second_columns;
+  second_columns.push_back(std::move(second_selected));
+  std::unique_ptr<dbcompiler::Table> output;
+  global_sort.execute(make_table(std::move(first_columns)), output, stream(), mr());
+  global_sort.execute(make_table(std::move(second_columns)), output, stream(), mr());
+  global_sort.finalize(stream(), mr());
+  std::unique_ptr<dbcompiler::Table> result = global_sort.release_result();
+
+  ASSERT_NE(result, nullptr);
+  EXPECT_TRUE(result->column(0)->owns_varlen());
+  EXPECT_EQ(result->column(0)->varlen_size(), concatenated_varlen_size);
+  first_source.reset();
+  second_source.reset();
+  result->column(0)->materialize(stream(), mr());
+  EXPECT_EQ(read_strings(result->column(0), 2u, stream(), mr()),
+            (std::vector<std::string>{"apple-long-value", "zebra-long-value"}));
 }
 
 /// A global sort that never received a chunk finalizes to a null result.

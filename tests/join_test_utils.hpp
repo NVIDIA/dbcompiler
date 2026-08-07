@@ -173,7 +173,8 @@ inline NvrtcSource int32_equality_predicate(bool probe_has_pos_list = false)
   SlotMap const probe = int32_table_slots(/*num_columns=*/2, probe_has_pos_list);
   SlotMap const build = int32_table_slots(/*num_columns=*/2);
   return NvrtcSource{join_preamble + std::format(R"(
-extern "C" __device__ bool row_predicate(ColumnLayout const* left_cols, void const* left_shared,
+extern "C" __device__ unsigned int row_predicate(ColumnLayout const* left_cols,
+                                         void const* left_shared,
                                          unsigned int left_local_idx, unsigned int left_global_idx,
                                          ColumnLayout const* right_cols,
                                          unsigned int right_row_idx) {{
@@ -196,7 +197,8 @@ inline NvrtcSource int32_residual_predicate()
   SlotMap const probe = int32_table_slots(/*num_columns=*/2);
   SlotMap const build = int32_table_slots(/*num_columns=*/2);
   return NvrtcSource{join_preamble + std::format(R"(
-extern "C" __device__ bool row_predicate(ColumnLayout const* left_cols, void const* left_shared,
+extern "C" __device__ unsigned int row_predicate(ColumnLayout const* left_cols,
+                                         void const* left_shared,
                                          unsigned int left_local_idx, unsigned int left_global_idx,
                                          ColumnLayout const* right_cols,
                                          unsigned int right_row_idx) {{
@@ -258,7 +260,8 @@ inline NvrtcSource string_equality_predicate()
   SlotMap const probe = string_id_table_slots();
   SlotMap const build = string_id_table_slots();
   return NvrtcSource{join_preamble + std::format(R"(
-extern "C" __device__ bool row_predicate(ColumnLayout const* left_cols, void const* left_shared,
+extern "C" __device__ unsigned int row_predicate(ColumnLayout const* left_cols,
+                                         void const* left_shared,
                                          unsigned int left_local_idx, unsigned int left_global_idx,
                                          ColumnLayout const* right_cols,
                                          unsigned int right_row_idx) {{
@@ -299,7 +302,8 @@ inline NvrtcSource int32_equality_predicate_for_bitpack()
   SlotMap const probe = int32_table_slots(/*num_columns=*/2);
   SlotMap const build = int32_table_slots(/*num_columns=*/2);
   return NvrtcSource{bitpack_join_preamble + std::format(R"(
-extern "C" __device__ bool row_predicate(ColumnLayout const* left_cols, void const* left_shared,
+extern "C" __device__ unsigned int row_predicate(ColumnLayout const* left_cols,
+                                         void const* left_shared,
                                          unsigned int left_local_idx, unsigned int left_global_idx,
                                          ColumnLayout const* right_cols,
                                          unsigned int right_row_idx) {{
@@ -354,7 +358,8 @@ inline NvrtcSource composite_equality_predicate()
   SlotMap const probe = int32_table_slots(/*num_columns=*/2);
   SlotMap const build = int32_table_slots(/*num_columns=*/1);
   return NvrtcSource{join_preamble + std::format(R"(
-extern "C" __device__ bool row_predicate(ColumnLayout const* left_cols, void const* left_shared,
+extern "C" __device__ unsigned int row_predicate(ColumnLayout const* left_cols,
+                                         void const* left_shared,
                                          unsigned int left_local_idx, unsigned int left_global_idx,
                                          ColumnLayout const* right_cols,
                                          unsigned int right_row_idx) {{
@@ -412,7 +417,8 @@ inline NvrtcSource multi_column_equality_predicate()
   SlotMap const probe = int32_table_slots(/*num_columns=*/2);
   SlotMap const build = int32_table_slots(/*num_columns=*/2);
   return NvrtcSource{join_preamble + std::format(R"(
-extern "C" __device__ bool row_predicate(ColumnLayout const* left_cols, void const* left_shared,
+extern "C" __device__ unsigned int row_predicate(ColumnLayout const* left_cols,
+                                         void const* left_shared,
                                          unsigned int left_local_idx, unsigned int left_global_idx,
                                          ColumnLayout const* right_cols,
                                          unsigned int right_row_idx) {{

@@ -185,8 +185,19 @@ OperatorState SortOperator::execute(std::unique_ptr<Table> input,
   return OperatorState::finished;
 }
 
-GlobalSortOperator::GlobalSortOperator(SortCodeContainer const* code) : code_{code}
-{ DBCOMPILER_EXPECTS(code_ != nullptr, "GlobalSortOperator: code must not be null"); }
+GlobalSortOperator::GlobalSortOperator(SortCodeContainer const* code,
+                                       std::vector<SizeType> single_chunk_resolve_columns,
+                                       std::vector<SizeType> single_chunk_gather_varlen_columns)
+  : code_{code}
+{
+  DBCOMPILER_EXPECTS(code_ != nullptr, "GlobalSortOperator: code must not be null");
+  if (!single_chunk_resolve_columns.empty() || !single_chunk_gather_varlen_columns.empty()) {
+    single_chunk_materializer_ =
+      std::make_unique<MaterializeOperator>(std::vector<PreloadSpec>{},
+                                            std::move(single_chunk_resolve_columns),
+                                            std::move(single_chunk_gather_varlen_columns));
+  }
+}
 
 OperatorState GlobalSortOperator::execute(std::unique_ptr<Table> input,
                                           std::unique_ptr<Table>& output,
@@ -225,7 +236,13 @@ void GlobalSortOperator::finalize(rmm::cuda_stream_view stream, rmm::device_asyn
 
   // Concatenate every buffered chunk into one contiguous table, then sort it by constructing a
   // SortOperator over the shared code container.
+  bool const single_chunk             = buffered.size() == 1;
   std::unique_ptr<Table> concatenated = concatenate(std::move(buffered), stream, mr);
+  if (single_chunk && single_chunk_materializer_ != nullptr) {
+    std::unique_ptr<Table> materialized;
+    single_chunk_materializer_->execute(std::move(concatenated), materialized, stream, mr);
+    concatenated = std::move(materialized);
+  }
   SortOperator sort_op(code_);
   sort_op.execute(std::move(concatenated), result_, stream, mr);
 

@@ -51,9 +51,14 @@ class SemiJoinBuildRightProbeCodeContainer : public CodeContainer {
    * @brief Captures the probe fragments to compile and link with the build-right probe kernel.
    *
    * @param[in] left_hasher Source defining `row_hash_left` (the probe side).
-   * @param[in] predicate   Source defining `row_predicate(left, right)`.
+   * @param[in] predicate   Source defining 32-bit `row_predicate(left, right)` (zero or nonzero).
    */
   SemiJoinBuildRightProbeCodeContainer(NvrtcSource left_hasher, NvrtcSource predicate);
+
+  /**
+   * @brief Captures LLVM bitcode probe fragments and links them with the build-right kernel.
+   */
+  SemiJoinBuildRightProbeCodeContainer(NvvmSource left_hasher, NvvmSource predicate);
 
   [[nodiscard]] CUfunction probe_kernel() const;
 
@@ -104,9 +109,14 @@ class SemiJoinBuildLeftProbeCodeContainer : public CodeContainer {
    * @brief Captures the probe fragments to compile and link with the build-left probe kernel.
    *
    * @param[in] right_hasher Source defining `row_hash_right` (the probe side).
-   * @param[in] predicate    Source defining `row_predicate(left, right)`.
+   * @param[in] predicate    Source defining 32-bit `row_predicate(left, right)` (zero or nonzero).
    */
   SemiJoinBuildLeftProbeCodeContainer(NvrtcSource right_hasher, NvrtcSource predicate);
+
+  /**
+   * @brief Captures LLVM bitcode probe fragments and links them with the build-left kernel.
+   */
+  SemiJoinBuildLeftProbeCodeContainer(NvvmSource right_hasher, NvvmSource predicate);
 
   [[nodiscard]] CUfunction probe_kernel() const;
 

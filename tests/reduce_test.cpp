@@ -283,7 +283,7 @@ TEST_F(ReduceTest, SumInt32WithPredicateNvrtc)
 
 using namespace dbcompiler;
 
-extern "C" __device__ bool filter_predicate(ColumnLayout const* cols,
+extern "C" __device__ unsigned int filter_predicate(ColumnLayout const* cols,
                                             void const* shared_base,
                                             unsigned int local_idx,
                                             unsigned int global_idx) {
@@ -885,6 +885,45 @@ TEST_F(ReduceTest, MultiAggregateZeroMatchingRowsNvvm)
   EXPECT_EQ(read_int64_scalar(result->column(0), stream()), int64_t{0});
   EXPECT_EQ(read_int64_scalar(result->column(1), stream()), int64_t{0});
   EXPECT_EQ(read_int64_scalar(result->column(2), stream()), int64_t{0});
+}
+
+TEST_F(ReduceTest, DecimalExtremaNvvmAcrossChunks)
+{
+  constexpr int32_t scale = 4;
+  dbcompiler::DataType const decimal_type{dbcompiler::DataType::DECIMAL64, scale};
+  auto revenue = std::make_shared<dbcompiler::ColumnRefExpression>(0u, decimal_type);
+  std::vector<dbcompiler::AggregationNode::Aggregate> const aggregates{
+    {revenue, dbcompiler::AggregationNode::AggregateFunction::MIN},
+    {revenue, dbcompiler::AggregationNode::AggregateFunction::MAX}};
+
+  dbcompiler::ReduceBitcode bitcode = dbcompiler::emit_reduce(nullptr, aggregates, {decimal_type});
+  ASSERT_EQ(bitcode.output_column_types.size(), 2u);
+  EXPECT_EQ(bitcode.output_column_types[0], decimal_type);
+  EXPECT_EQ(bitcode.output_column_types[1], decimal_type);
+
+  dbcompiler::ReduceCodeContainer code{std::move(bitcode.aggregate_source)};
+  code.compile();
+  dbcompiler::ReduceOperator reduce(
+    &code, bitcode.state_size, bitcode.output_column_types, stream(), mr());
+
+  std::vector<std::vector<int64_t>> const chunks{{-9000, -3000}, {-12000, -7000}, {-420, -4200}};
+  std::unique_ptr<dbcompiler::Table> unused_output;
+  for (std::vector<int64_t> const& chunk : chunks) {
+    reduce.execute(dbcompiler::test::single_col_table(
+                     dbcompiler::test::make_decimal64_column(chunk, scale, stream())),
+                   unused_output,
+                   stream(),
+                   mr());
+  }
+  reduce.finalize(stream(), mr());
+  std::unique_ptr<dbcompiler::Table> result = reduce.release_result();
+
+  ASSERT_NE(result, nullptr);
+  ASSERT_EQ(result->num_rows(), 1u);
+  EXPECT_EQ(result->column(0)->type(), decimal_type);
+  EXPECT_EQ(result->column(1)->type(), decimal_type);
+  EXPECT_EQ(read_int64_scalar(result->column(0), stream()), int64_t{-12000});
+  EXPECT_EQ(read_int64_scalar(result->column(1), stream()), int64_t{-420});
 }
 
 TEST_F(ReduceTest, SumInt32MultiChunk)

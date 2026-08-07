@@ -14,7 +14,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Sequence
 
-from dbcompiler import _dbcompiler as _core
+import dbcompiler._native
 from dbcompiler.plan import PlanNode
 
 _default_chunk_size = 200_000_000
@@ -108,7 +108,7 @@ class Session:
     __slots__ = ("_core",)
 
     def __init__(self, pool_percent_of_free_memory: int = 50):
-        self._core = _core.Session(pool_percent_of_free_memory)
+        self._core = dbcompiler._native.Session(pool_percent_of_free_memory)
 
     def register_table(self, table_name: str, schema: Iterable[tuple[str, object]]) -> None:
         """Declares a table. ``schema`` is an iterable of (column_name, DataType) pairs."""
@@ -135,4 +135,4 @@ class Session:
 
     def compile(self, plan: PlanNode) -> CompiledQuery:
         """Lowers ``plan`` to JIT-compiled GPU code (see ``compile_plan`` in the C++ driver)."""
-        return CompiledQuery(self, _core.compile_plan(self._core, plan._core))
+        return CompiledQuery(self, dbcompiler._native.compile_plan(self._core, plan._native))

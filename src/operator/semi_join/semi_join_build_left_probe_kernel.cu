@@ -25,13 +25,13 @@ extern "C" __device__ uint32_t row_hash_probe(ColumnLayout const* cols,
                                               SizeType local_idx,
                                               SizeType global_idx);
 // Key equality AND any residual predicate, in logical (left, right) order. A row is included in the
-// output if and only if this function returns true.
-extern "C" __device__ bool row_predicate(ColumnLayout const* left_cols,
-                                         void const* left_shared,
-                                         SizeType left_local_idx,
-                                         SizeType left_global_idx,
-                                         ColumnLayout const* right_cols,
-                                         SizeType right_row_idx);
+// output if and only if this function returns nonzero.
+extern "C" __device__ uint32_t row_predicate(ColumnLayout const* left_cols,
+                                             void const* left_shared,
+                                             SizeType left_local_idx,
+                                             SizeType left_global_idx,
+                                             ColumnLayout const* right_cols,
+                                             SizeType right_row_idx);
 
 /**
  * @brief Probe one right chunk for left semi join with the hash table built on the left table.

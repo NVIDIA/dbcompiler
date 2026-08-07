@@ -30,10 +30,12 @@ namespace dbcompiler::groupby {
 /**
  * @brief Validates that the mapped key input column indices are in range and type-compatible.
  *
- * Throws `LogicError` (prefixed with `operator_name`) when an index is out of range for `input`,
- * or when a mapped input column's type does not match the corresponding output key column type.
+ * `no_key_input_column` is accepted for a derived fixed-width key. Throws `LogicError` (prefixed
+ * with `operator_name`) when an ordinary index is out of range for `input`, when its mapped input
+ * column's type does not match the corresponding output key column type, or when a STRING key has
+ * no backing input column.
  *
- * @param key_input_column_indices  Index into `input` for each grouping-key column.
+ * @param key_input_column_indices  Backing input column or `no_key_input_column` for each key.
  * @param key_column_types          Expected output types of the grouping-key columns.
  * @param input                     Input table the indices refer to.
  * @param operator_name             Operator name used to prefix thrown error messages.

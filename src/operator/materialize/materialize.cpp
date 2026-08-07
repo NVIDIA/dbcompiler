@@ -15,17 +15,26 @@
 #include <dbcompiler/table/column.hpp>
 #include <dbcompiler/table/table.hpp>
 
+#include <algorithm>
 #include <utility>
 
 namespace dbcompiler {
 
 MaterializeOperator::MaterializeOperator(std::vector<PreloadSpec> preload_columns,
-                                         std::vector<SizeType> resolve_columns)
-  : preload_columns_{std::move(preload_columns)}, resolve_columns_{std::move(resolve_columns)}
+                                         std::vector<SizeType> resolve_columns,
+                                         std::vector<SizeType> gather_varlen_columns)
+  : preload_columns_{std::move(preload_columns)},
+    resolve_columns_{std::move(resolve_columns)},
+    gather_varlen_columns_{std::move(gather_varlen_columns)}
 {
   for (PreloadSpec const& spec : preload_columns_) {
     DBCOMPILER_EXPECTS(spec.buffers != 0,
                        "MaterializeOperator: preload spec must select at least one buffer");
+  }
+  for (SizeType const column_idx : gather_varlen_columns_) {
+    DBCOMPILER_EXPECTS(std::find(resolve_columns_.begin(), resolve_columns_.end(), column_idx) !=
+                         resolve_columns_.end(),
+                       "MaterializeOperator: gather-varlen column must also be a resolve column");
   }
 }
 
@@ -50,6 +59,15 @@ OperatorState MaterializeOperator::execute(std::unique_ptr<Table> input,
     DBCOMPILER_EXPECTS(column_idx < num_columns,
                        "MaterializeOperator: resolve column index out of range for input chunk");
     input->column(column_idx)->materialize(stream, mr);
+  }
+
+  // Varlen gather is deliberately separate from ordinary resolution: only explicitly configured
+  // STRING columns cross an ownership boundary here.
+  for (SizeType const column_idx : gather_varlen_columns_) {
+    DBCOMPILER_EXPECTS(column_idx < num_columns,
+                       "MaterializeOperator: gather-varlen column index out of range for input "
+                       "chunk");
+    input->column(column_idx)->gather_varlen(stream, mr);
   }
 
   output = std::move(input);

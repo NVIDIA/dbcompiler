@@ -14,12 +14,14 @@
 #include "hash.hpp"
 #include "module.hpp"
 #include "row_comparator.hpp"
+#include "short_circuit.hpp"
 #include "types.hpp"
 
 #include <dbcompiler/codegen/slot_map.hpp>
 #include <dbcompiler/error.hpp>
 #include <dbcompiler/llvm/aggregate_layout.hpp>
 #include <dbcompiler/llvm/column_access.hpp>
+#include <dbcompiler/llvm/expression_compiler.hpp>
 #include <dbcompiler/llvm/filter.hpp>
 #include <dbcompiler/llvm/groupby.hpp>
 #include <dbcompiler/plan/aggregate.hpp>
@@ -107,9 +109,13 @@ void emit_groupby_aggregate_update(llvm::Module& module,
           builder, context, slot, emit_sum_partial_value(builder, access, partial, i64_ty));
         continue;
       case PartialAccumulator::Kind::min:
-        throw NotImplementedError{"groupby MIN partial is not implemented"};
+        aggregate_atomic_min_i64(
+          builder, context, slot, emit_extremum_partial_value(builder, access, partial));
+        continue;
       case PartialAccumulator::Kind::max:
-        throw NotImplementedError{"groupby MAX partial is not implemented"};
+        aggregate_atomic_max_i64(
+          builder, context, slot, emit_extremum_partial_value(builder, access, partial));
+        continue;
     }
   }
   builder.CreateRetVoid();
@@ -143,77 +149,63 @@ AggregateLayout merge_partials_layout(AggregateLayout const& layout, SizeType nu
 
 // ===== Groupby key emission (row_equal / row_hash) =====
 
-// A grouping key resolved to a concrete input column and its declared type.
-struct KeyColumn {
-  SizeType column_idx;
+// A grouping expression, its output type, and the source column needed for runtime STRING
+// ownership handling. Derived fixed-width keys need no source-column mapping.
+struct GroupbyKey {
+  std::shared_ptr<Expression const> expression;
   DataType type;
+  SizeType input_column_idx;
 };
 
-// Extracts (is_column_ref, column_idx, type) from a key expression without RTTI. v1 only supports
-// bare ColumnRefExpression keys; derived key expressions are rejected by the caller.
-class KeyColumnProbe : public ExpressionVisitor {
- public:
-  void visit(LiteralExpression const&) override {}
-  void visit(ColumnRefExpression const& node) override
-  {
-    is_column_ref_ = true;
-    column_idx_    = node.column_idx();
-    type_          = node.type();
-  }
-  void visit(BinaryExpression const&) override {}
-  void visit(UnaryExpression const&) override {}
-
-  [[nodiscard]] bool is_column_ref() const { return is_column_ref_; }
-  [[nodiscard]] SizeType column_idx() const { return column_idx_; }
-  [[nodiscard]] DataType type() const { return type_; }
-
- private:
-  bool is_column_ref_  = false;
-  SizeType column_idx_ = 0;
-  DataType type_{DataType::INT32};
-};
-
-// Resolves key expressions to (column, type) pairs. v1 requires each key to be a bare
-// ColumnRefExpression.
-std::vector<KeyColumn> key_columns_from_expressions(
+// Validates grouping keys and records the backing input column when one exists. STRING expression
+// evaluation needs both a StringView word and its varlen slot, and the runtime later needs that
+// same input column to make extracted strings self-contained, so derived STRING keys remain
+// unsupported. Numeric and DATE keys are evaluated directly by ExpressionCompiler.
+std::vector<GroupbyKey> groupby_keys_from_expressions(
   std::vector<std::shared_ptr<Expression const>> const& keys)
 {
-  std::vector<KeyColumn> columns;
-  columns.reserve(keys.size());
-  for (auto const& key : keys) {
+  DBCOMPILER_EXPECTS(!keys.empty(), "groupby requires at least one key");
+  std::vector<GroupbyKey> result;
+  result.reserve(keys.size());
+  for (std::shared_ptr<Expression const> const& key : keys) {
     DBCOMPILER_EXPECTS(key != nullptr, "groupby key expression must not be null");
-    KeyColumnProbe probe;
-    key->accept(probe);
-    DBCOMPILER_EXPECTS(probe.is_column_ref(),
-                       "groupby key must be a bare column reference (v1)",
-                       NotImplementedError);
-    // Reject nullable keys: row_hash/row_equal read the data slot (fixed-width) or StringView word
-    // (string) directly, so a NULL row's sentinel would collide with a valid value. Null-aware
-    // grouping is a separate feature.
-    DBCOMPILER_EXPECTS(!probe.type().nullable(),
+    DataType const type = key->type();
+    DBCOMPILER_EXPECTS(!type.nullable(),
                        "nullable groupby key is not supported (its NULL sentinel would collide "
                        "with valid key values)",
                        NotImplementedError);
-    columns.push_back(KeyColumn{probe.column_idx(), probe.type()});
+    DBCOMPILER_EXPECTS(type.type_id() == DataType::INT32 || type.type_id() == DataType::INT64 ||
+                         type.type_id() == DataType::DATE ||
+                         type.type_id() == DataType::DECIMAL64 ||
+                         type.type_id() == DataType::STRING,
+                       "groupby key expression type is not supported",
+                       NotImplementedError);
+
+    ColumnRefExpression const* column = dynamic_cast<ColumnRefExpression const*>(key.get());
+    if (type.type_id() == DataType::STRING) {
+      DBCOMPILER_EXPECTS(
+        column != nullptr, "derived STRING groupby keys are not supported", NotImplementedError);
+    }
+    result.push_back(
+      GroupbyKey{key, type, column == nullptr ? no_key_input_column : column->column_idx()});
   }
-  return columns;
+  return result;
 }
 
-// Emits `bool row_equal(ptr lhs_cols, ptr shared_base, i32 lhs_local_idx, i32 lhs_global_idx, ptr
-// rhs_cols, i32 rhs_global_idx)`. The lhs is the incoming row, read through the dual-index access.
-// The rhs is the stored representative, which is never preloaded, so it is read global-only from
-// its own ColumnLayout at rhs_global_idx.
+// Emits `uint32_t row_equal(ptr lhs_cols, ptr shared_base, i32 lhs_local_idx, i32 lhs_global_idx,
+// ptr rhs_cols, i32 rhs_global_idx)`. The lhs is the incoming row, read through the dual-index
+// access. The rhs is the stored representative, which is never preloaded, so it is read global-only
+// from its own ColumnLayout at rhs_global_idx.
 void emit_groupby_row_equal(llvm::Module& module,
-                            std::vector<KeyColumn> const& keys,
+                            std::vector<GroupbyKey> const& keys,
                             std::vector<AccessPlan> const& access_info)
 {
   auto& context = module.getContext();
-  auto* i1_ty   = llvm::Type::getInt1Ty(context);
   auto* i32_ty  = llvm::Type::getInt32Ty(context);
   auto* ptr_ty  = llvm::PointerType::get(context, /*AddrSpace=*/0);
 
   auto* func_ty = llvm::FunctionType::get(
-    i1_ty, {ptr_ty, ptr_ty, i32_ty, i32_ty, ptr_ty, i32_ty}, /*isVarArg=*/false);
+    i32_ty, {ptr_ty, ptr_ty, i32_ty, i32_ty, ptr_ty, i32_ty}, /*isVarArg=*/false);
   auto* func =
     llvm::Function::Create(func_ty, llvm::Function::ExternalLinkage, "row_equal", &module);
   auto args_it   = func->arg_begin();
@@ -244,37 +236,54 @@ void emit_groupby_row_equal(llvm::Module& module,
                              rhs_global_idx,
                              strip_preload(access_info)};
 
+  // The no_match_block is needed only for multi-key short-circuiting. If an early key mismatches,
+  // control jumps there and returns 0; otherwise evaluation continues to the next key. For the
+  // final key—including the only key—emit_short_circuit_and_terms() returns its Boolean value
+  // directly.
+  llvm::BasicBlock* no_match_block =
+    keys.size() > 1 ? llvm::BasicBlock::Create(context, "groupby_no_match", func) : nullptr;
   llvm::Function* equal_helper = nullptr;
-  llvm::Value* result          = llvm::ConstantInt::getTrue(context);
-  for (KeyColumn const& key : keys) {
-    llvm::Value* key_equal = nullptr;
-    if (key.type.type_id() == DataType::STRING) {
-      if (equal_helper == nullptr) { equal_helper = emit_string_column_equal(module); }
-      ColumnRefExpression const key_column{key.column_idx, key.type};
-      auto* lhs_word = lhs_access.emit_column_data(builder, key_column);
-      auto* rhs_word = rhs_access.emit_column_data(builder, key_column);
-      // The layouts share one schema and slot assignment even when rhs_cols belongs to another
-      // chunk. Each access therefore resolves the same key plan against its own ColumnLayout.
-      auto* lhs_varlen_slot_ptr = lhs_access.emit_column_varlen_slot_ptr(builder, key_column);
-      auto* rhs_varlen_slot_ptr = rhs_access.emit_column_varlen_slot_ptr(builder, key_column);
-      key_equal = builder.CreateCall(equal_helper,
-                                     {lhs_word, lhs_varlen_slot_ptr, rhs_word, rhs_varlen_slot_ptr},
-                                     "str_key_equal");
-    } else {
-      ColumnRefExpression const key_column{key.column_idx, key.type};
-      auto* lhs_value = lhs_access.emit_column_data(builder, key_column);
-      auto* rhs_value = rhs_access.emit_column_data(builder, key_column);
-      key_equal       = builder.CreateICmpEQ(lhs_value, rhs_value, "key_equal");
-    }
-    result = builder.CreateAnd(result, key_equal, "row_equal_acc");
+  llvm::Value* keys_equal      = emit_short_circuit_and_terms(
+    builder,
+    keys.size(),
+    no_match_block,
+    "groupby_next_key",
+    [&](std::size_t key_idx) -> llvm::Value* {
+      GroupbyKey const& key = keys[key_idx];
+      if (key.type.type_id() == DataType::STRING) {
+        if (equal_helper == nullptr) { equal_helper = emit_string_column_equal(module); }
+        ColumnRefExpression const key_column{key.input_column_idx, key.type};
+        llvm::Value* lhs_word = lhs_access.emit_column_data(builder, key_column);
+        llvm::Value* rhs_word = rhs_access.emit_column_data(builder, key_column);
+        // The layouts share one schema and slot assignment even when rhs_cols belongs to another
+        // chunk. Each access therefore resolves the same key plan against its own ColumnLayout.
+        llvm::Value* lhs_varlen_slot_ptr =
+          lhs_access.emit_column_varlen_slot_ptr(builder, key_column);
+        llvm::Value* rhs_varlen_slot_ptr =
+          rhs_access.emit_column_varlen_slot_ptr(builder, key_column);
+        return builder.CreateCall(equal_helper,
+                                  {lhs_word, lhs_varlen_slot_ptr, rhs_word, rhs_varlen_slot_ptr},
+                                  "str_key_equal");
+      }
+
+      ExpressionCompiler lhs_compiler{builder, lhs_access};
+      ExpressionCompiler rhs_compiler{builder, rhs_access};
+      llvm::Value* lhs_value = lhs_compiler.compile(*key.expression);
+      llvm::Value* rhs_value = rhs_compiler.compile(*key.expression);
+      return builder.CreateICmpEQ(lhs_value, rhs_value, "key_equal");
+    });
+  builder.CreateRet(builder.CreateZExt(keys_equal, i32_ty, "comparison_result"));
+
+  if (no_match_block != nullptr) {
+    builder.SetInsertPoint(no_match_block);
+    builder.CreateRet(llvm::ConstantInt::get(i32_ty, 0));
   }
-  builder.CreateRet(result);
 }
 
 // Emits `uint32_t row_hash(ptr cols, ptr shared_base, i32 local_idx, i32 global_idx)` over the
 // incoming row.
 void emit_groupby_row_hash(llvm::Module& module,
-                           std::vector<KeyColumn> const& keys,
+                           std::vector<GroupbyKey> const& keys,
                            std::vector<AccessPlan> const& access_info)
 {
   auto& context = module.getContext();
@@ -301,17 +310,17 @@ void emit_groupby_row_hash(llvm::Module& module,
   DualIndexAccess access{cols, shared_base, local_idx, global_idx, access_info};
   llvm::Function* hash_helper = nullptr;
   llvm::Value* hash           = llvm::ConstantInt::get(i32_ty, 0);
-  for (KeyColumn const& key : keys) {
+  for (GroupbyKey const& key : keys) {
     if (key.type.type_id() == DataType::STRING) {
       if (hash_helper == nullptr) { hash_helper = emit_string_key_hash_helper(module); }
-      ColumnRefExpression const key_column{key.column_idx, key.type};
+      ColumnRefExpression const key_column{key.input_column_idx, key.type};
       auto* string_word     = access.emit_column_data(builder, key_column);
       auto* varlen_slot_ptr = access.emit_column_varlen_slot_ptr(builder, key_column);
       hash = builder.CreateCall(hash_helper, {string_word, varlen_slot_ptr, hash}, "str_key_hash");
     } else {
-      ColumnRefExpression const key_column{key.column_idx, key.type};
-      auto* value = access.emit_column_data(builder, key_column);
-      hash        = emit_xxhash32_value(builder, context, value, hash);
+      ExpressionCompiler compiler{builder, access};
+      llvm::Value* value = compiler.compile(*key.expression);
+      hash               = emit_xxhash32_value(builder, context, value, hash);
     }
   }
   builder.CreateRet(hash);
@@ -321,12 +330,12 @@ void emit_groupby_row_hash(llvm::Module& module,
 
 // The output table's slot assignment. Extract writes one row of `keys ++ values`: each key keeps
 // the type it had on the input, and each value uses its declared partial or final output type.
-SlotMap make_output_slot_map(std::vector<KeyColumn> const& keys,
+SlotMap make_output_slot_map(std::vector<GroupbyKey> const& keys,
                              std::vector<DataType> const& value_types)
 {
   std::vector<ColumnDescriptor> descriptors;
   descriptors.reserve(keys.size() + value_types.size());
-  for (KeyColumn const& key : keys) {
+  for (GroupbyKey const& key : keys) {
     descriptors.push_back(ColumnDescriptor{.type = key.type});
   }
   for (DataType const type : value_types) {
@@ -353,14 +362,14 @@ void emit_store_to_output_slot(llvm::IRBuilder<>& builder,
   builder.CreateStore(value, elem_ptr);
 }
 
-// Writes the key columns of one output row. Output column i (0..num_keys) receives key i, copied
-// from the representative row's input column `keys[i].column_idx`, read global-only from the
-// `input_cols` ColumnLayout at `input_global_idx`. For STRING keys, `global_phase` selects whether
-// to copy the StringView word verbatim (for local groupby) or to write a (chunk_idx | row_idx<<16)
-// reference (for global groupby). Fixed-width keys are copied verbatim in both phases.
+// Writes the key columns of one output row. Each fixed-width key expression is evaluated against
+// the representative input row. For a STRING key, `global_phase` selects whether to copy its
+// StringView word verbatim (local groupby) or write a (chunk_idx | physical_row_idx<<16) reference
+// (global groupby); runtime varlen handling resolves that reference through the backing-column
+// mapping.
 void emit_extract_key_columns(llvm::IRBuilder<>& builder,
                               llvm::LLVMContext& context,
-                              std::vector<KeyColumn> const& keys,
+                              std::vector<GroupbyKey> const& keys,
                               llvm::Value* input_cols,
                               llvm::Value* input_global_idx,
                               llvm::Value* output_columns,
@@ -378,24 +387,27 @@ void emit_extract_key_columns(llvm::IRBuilder<>& builder,
   DualIndexAccess input_access{
     input_cols, null_shared_base, input_global_idx, input_global_idx, strip_preload(access_info)};
   for (SizeType out_col = 0; out_col < static_cast<SizeType>(keys.size()); ++out_col) {
-    KeyColumn const& key = keys[out_col];
+    GroupbyKey const& key = keys[out_col];
     if (key.type.type_id() == DataType::STRING && global_phase) {
-      // ref = (chunk_idx | input_global_idx << 16)
-      auto* ref =
+      ColumnRefExpression const key_column{key.input_column_idx, key.type};
+      llvm::Value* key_physical_row_idx =
+        input_access.emit_column_physical_row_index(builder, key_column);
+      // ref = (chunk_idx | key_physical_row_idx << 16)
+      llvm::Value* ref =
         builder.CreateOr(builder.CreateZExt(chunk_idx, i64_ty),
-                         builder.CreateShl(builder.CreateZExt(input_global_idx, i64_ty), 16),
+                         builder.CreateShl(builder.CreateZExt(key_physical_row_idx, i64_ty), 16),
                          "key_ref");
       emit_store_to_output_slot(
         builder, output_columns, output_row, output_slots.columns[out_col].data, ref, i64_ty);
       continue;
     }
-    // Otherwise copy the key value verbatim: the i64 StringView word for STRING keys (in local
-    // groupby), or the decoded fixed-width value for fixed-width keys.
-    auto* elem_ty = fixed_width_llvm_type(context, key.type);
-    ColumnRefExpression const key_column{key.column_idx, key.type};
-    auto* value = input_access.emit_column_data(builder, key_column);
+    // A local STRING key is necessarily a bare column reference. Fixed-width keys may be derived,
+    // so evaluate the original expression against the representative row.
+    llvm::Type* elem_type = fixed_width_llvm_type(context, key.type);
+    ExpressionCompiler compiler{builder, input_access};
+    llvm::Value* value = compiler.compile(*key.expression);
     emit_store_to_output_slot(
-      builder, output_columns, output_row, output_slots.columns[out_col].data, value, elem_ty);
+      builder, output_columns, output_row, output_slots.columns[out_col].data, value, elem_type);
   }
 }
 
@@ -426,7 +438,7 @@ llvm::Function* create_aggregate_extract(llvm::Module& module, llvm::IRBuilder<>
 // Local extract: writes the keys (copied from the representative row) followed by every partial
 // slot, in layout order.
 void emit_groupby_local_extract(llvm::Module& module,
-                                std::vector<KeyColumn> const& keys,
+                                std::vector<GroupbyKey> const& keys,
                                 AggregateLayout const& layout,
                                 std::vector<AccessPlan> const& access_info)
 {
@@ -471,11 +483,11 @@ void emit_groupby_local_extract(llvm::Module& module,
   builder.CreateRetVoid();
 }
 
-// Global extract: writes the keys (string keys as (chunk,row) references) followed by every output
-// aggregate's final value -- SUM/COUNT read their partial slot directly, AVG is sum/count truncated
-// toward zero (== floor for non-negative operands).
+// Global extract: writes the keys (string keys as (chunk, physical data row) references) followed
+// by every output aggregate's final value -- SUM/COUNT read their partial slot directly, AVG is
+// sum/count truncated toward zero (== floor for non-negative operands).
 void emit_groupby_global_extract(llvm::Module& module,
-                                 std::vector<KeyColumn> const& keys,
+                                 std::vector<GroupbyKey> const& keys,
                                  AggregateLayout const& layout,
                                  std::vector<AccessPlan> const& access_info)
 {
@@ -530,14 +542,14 @@ namespace {
 
 // Fills the key-column metadata (input column index and type for each output key) shared by both
 // phases' bitcode structs.
-void fill_key_metadata(std::vector<KeyColumn> const& key_columns,
+void fill_key_metadata(std::vector<GroupbyKey> const& keys,
                        std::vector<SizeType>& key_input_column_indices,
                        std::vector<DataType>& key_column_types)
 {
-  key_input_column_indices.reserve(key_columns.size());
-  key_column_types.reserve(key_columns.size());
-  for (KeyColumn const& key : key_columns) {
-    key_input_column_indices.push_back(key.column_idx);
+  key_input_column_indices.reserve(keys.size());
+  key_column_types.reserve(keys.size());
+  for (GroupbyKey const& key : keys) {
+    key_input_column_indices.push_back(key.input_column_idx);
     key_column_types.push_back(key.type);
   }
 }
@@ -587,15 +599,15 @@ LocalGroupbyBitcode emit_local_groupby(Expression const* predicate,
     make_access_plans(input_columns, mapping_preload_columns);
   std::vector<AccessPlan> const aggregate_access_info =
     make_access_plans(input_columns, aggregate_preload_columns);
-  std::vector<KeyColumn> const key_columns = key_columns_from_expressions(keys);
-  AggregateLayout const layout             = build_aggregate_layout(aggregates);
+  std::vector<GroupbyKey> const groupby_keys = groupby_keys_from_expressions(keys);
+  AggregateLayout const layout               = build_aggregate_layout(aggregates);
 
   LocalGroupbyBitcode result;
   result.hasher_source     = emit_symbol_module("row_hash", [&](llvm::Module& module) {
-    emit_groupby_row_hash(module, key_columns, mapping_access_info);
+    emit_groupby_row_hash(module, groupby_keys, mapping_access_info);
   });
   result.comparator_source = emit_symbol_module("row_equal", [&](llvm::Module& module) {
-    emit_groupby_row_equal(module, key_columns, mapping_access_info);
+    emit_groupby_row_equal(module, groupby_keys, mapping_access_info);
   });
   result.init_source       = emit_symbol_module(
     "aggregate_init", [&](llvm::Module& module) { emit_aggregate_init(module, layout); });
@@ -603,7 +615,7 @@ LocalGroupbyBitcode emit_local_groupby(Expression const* predicate,
     emit_groupby_aggregate_update(module, layout, aggregate_access_info);
   });
   result.extract_source = emit_symbol_module("aggregate_extract", [&](llvm::Module& module) {
-    emit_groupby_local_extract(module, key_columns, layout, mapping_access_info);
+    emit_groupby_local_extract(module, groupby_keys, layout, mapping_access_info);
   });
   result.has_filter     = predicate != nullptr;
   if (result.has_filter) {
@@ -612,7 +624,7 @@ LocalGroupbyBitcode emit_local_groupby(Expression const* predicate,
   }
   result.state_size           = layout.state_size_bytes;
   result.partial_column_types = partial_column_types(layout);
-  fill_key_metadata(key_columns, result.key_input_column_indices, result.key_column_types);
+  fill_key_metadata(groupby_keys, result.key_input_column_indices, result.key_column_types);
   return result;
 }
 
@@ -622,22 +634,22 @@ GlobalGroupbyBitcode emit_global_groupby(std::vector<std::shared_ptr<Expression 
                                          std::vector<SizeType> const& preload_columns,
                                          GlobalGroupbyInputMode input_mode)
 {
-  std::vector<AccessPlan> const access_info = make_access_plans(input_columns, preload_columns);
-  std::vector<KeyColumn> const key_columns  = key_columns_from_expressions(keys);
-  AggregateLayout const layout              = build_aggregate_layout(aggregates);
-  // Merging partial results and folding input rows use the same update loop. They differ in the
-  // value and combining operation represented by each partial, so adapt the layout for merging.
+  std::vector<AccessPlan> const access_info  = make_access_plans(input_columns, preload_columns);
+  std::vector<GroupbyKey> const groupby_keys = groupby_keys_from_expressions(keys);
+  AggregateLayout const layout               = build_aggregate_layout(aggregates);
+  // Merging and folding are the same accumulate loop; they differ only in what each slot reads, so
+  // the choice is made by rewriting the layout rather than by a second emitter.
   AggregateLayout const update_layout =
     input_mode == GlobalGroupbyInputMode::merge_partials
-      ? merge_partials_layout(layout, static_cast<SizeType>(key_columns.size()))
+      ? merge_partials_layout(layout, static_cast<SizeType>(groupby_keys.size()))
       : layout;
 
   GlobalGroupbyBitcode result;
   result.hasher_source     = emit_symbol_module("row_hash", [&](llvm::Module& module) {
-    emit_groupby_row_hash(module, key_columns, access_info);
+    emit_groupby_row_hash(module, groupby_keys, access_info);
   });
   result.comparator_source = emit_symbol_module("row_equal", [&](llvm::Module& module) {
-    emit_groupby_row_equal(module, key_columns, access_info);
+    emit_groupby_row_equal(module, groupby_keys, access_info);
   });
   result.init_source       = emit_symbol_module(
     "aggregate_init", [&](llvm::Module& module) { emit_aggregate_init(module, layout); });
@@ -645,14 +657,14 @@ GlobalGroupbyBitcode emit_global_groupby(std::vector<std::shared_ptr<Expression 
     emit_groupby_aggregate_update(module, update_layout, access_info);
   });
   result.extract_source = emit_symbol_module("aggregate_extract", [&](llvm::Module& module) {
-    emit_groupby_global_extract(module, key_columns, layout, access_info);
+    emit_groupby_global_extract(module, groupby_keys, layout, access_info);
   });
   result.state_size     = layout.state_size_bytes;
   result.final_column_types.reserve(layout.outputs.size());
   for (AggregateOutput const& output : layout.outputs) {
     result.final_column_types.push_back(output.output_type);
   }
-  fill_key_metadata(key_columns, result.key_input_column_indices, result.key_column_types);
+  fill_key_metadata(groupby_keys, result.key_input_column_indices, result.key_column_types);
   return result;
 }
 

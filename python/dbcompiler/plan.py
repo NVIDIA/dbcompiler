@@ -16,8 +16,16 @@ from collections import Counter
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 
-from dbcompiler import _dbcompiler as _core
-from dbcompiler.expression import Expression, _validate_alias
+import dbcompiler._native
+from dbcompiler.expression import (
+    Expression,
+    _NativeExpressionBuilder,
+    _column_ref,
+    _validate_alias,
+)
+
+JoinBuildStrategy = dbcompiler._native.JoinBuildStrategy
+InnerJoinStrategy = dbcompiler._native.InnerJoinStrategy
 
 
 @dataclass(frozen=True)
@@ -29,12 +37,12 @@ class OutputColumn:
 
 
 class PlanNode:
-    """Base wrapper around a bound plan node and its Python-visible output schema."""
+    """Base wrapper around a native plan node and its Python-visible output schema."""
 
-    __slots__ = ("_core", "_output_columns")
+    __slots__ = ("_native", "_output_columns")
 
-    def __init__(self, core, output_columns: Iterable[OutputColumn]):
-        self._core = core
+    def __init__(self, native, output_columns: Iterable[OutputColumn]):
+        self._native = native
         self._output_columns = tuple(output_columns)
 
     @property
@@ -101,10 +109,11 @@ class PlanNode:
         """Return a typed positional reference owned by this plan node."""
         column_idx = self.column_index(identifier)
         output_column = self.output_columns[column_idx]
-        return Expression(
-            _core.column_ref(column_idx, output_column.data_type),
+        return _column_ref(
+            self,
+            column_idx,
+            output_column.data_type,
             name=output_column.name,
-            source_nodes=frozenset({self}),
         )
 
 
@@ -118,7 +127,7 @@ class TableScanNode(PlanNode):
         column_names = [column_name for column_name, _data_type in projected_schema]
         self.table_name = table_name
         super().__init__(
-            _core.table_scan_node(table_name, column_names),
+            dbcompiler._native.table_scan_node(table_name, column_names),
             [
                 OutputColumn(column_name, data_type)
                 for column_name, data_type in projected_schema
@@ -129,7 +138,7 @@ class TableScanNode(PlanNode):
 class Aggregate:
     """One aggregate descriptor with an optional output alias."""
 
-    __slots__ = ("_core", "_data_type", "_expression", "_function", "_name", "_source_nodes")
+    __slots__ = ("_data_type", "_expression", "_function", "_name")
 
     def __init__(
         self,
@@ -142,13 +151,9 @@ class Aggregate:
         self._function = function
         self._expression = expression
         self._name = name
-        self._source_nodes = (
-            expression._source_nodes if expression is not None else frozenset()
+        self._data_type = dbcompiler._native.aggregate_output_type(
+            function, expression.data_type if expression is not None else None
         )
-        self._core = _core.Aggregate(
-            expression._core if expression is not None else None, function
-        )
-        self._data_type = self._core.data_type
 
     @property
     def data_type(self):
@@ -164,35 +169,281 @@ class Aggregate:
 
 
 def sum(expression: Expression) -> Aggregate:  # noqa: A001 - mirrors SQL SUM
-    return Aggregate(_core.AggregateFunction.SUM, expression)
+    return Aggregate(dbcompiler._native.AggregateFunction.SUM, expression)
 
 
 def avg(expression: Expression) -> Aggregate:
-    return Aggregate(_core.AggregateFunction.AVG, expression)
+    return Aggregate(dbcompiler._native.AggregateFunction.AVG, expression)
 
 
 def min(expression: Expression) -> Aggregate:  # noqa: A001 - mirrors SQL MIN
-    return Aggregate(_core.AggregateFunction.MIN, expression)
+    return Aggregate(dbcompiler._native.AggregateFunction.MIN, expression)
 
 
 def max(expression: Expression) -> Aggregate:  # noqa: A001 - mirrors SQL MAX
-    return Aggregate(_core.AggregateFunction.MAX, expression)
+    return Aggregate(dbcompiler._native.AggregateFunction.MAX, expression)
 
 
 def count() -> Aggregate:
     """COUNT(*): counts rows in the group."""
-    return Aggregate(_core.AggregateFunction.COUNT)
+    return Aggregate(dbcompiler._native.AggregateFunction.COUNT)
 
 
-def _validate_immediate_input(
-    source_nodes: frozenset[object],
-    input_node: PlanNode,
-    description: str,
-) -> None:
-    if any(source_node is not input_node for source_node in source_nodes):
+class FilterNode(PlanNode):
+    """Row filter that preserves its input schema and order."""
+
+    __slots__ = ()
+
+    def __init__(
+        self,
+        input: PlanNode,  # noqa: A002 - mirrors the C++ parameter name
+        predicate: Expression,
+    ):
+        expression_builder = _NativeExpressionBuilder(
+            {input: dbcompiler._native.ExpressionInputSide.UNSCOPED}
+        )
+        native_predicate = expression_builder.build(predicate, "filter predicate")
+        super().__init__(
+            dbcompiler._native.filter_node(input._native, native_predicate),
+            input.output_columns,
+        )
+
+
+class MaterializeNode(PlanNode):
+    """Resolve selected columns while preserving rows, order, values, and schema.
+
+    Materialization is a physical tuning hint. It can make repeated downstream access cheaper by
+    replacing position-list-backed or encoded values with dense columns, at the cost of copying
+    those values at this point in the plan.
+    """
+
+    __slots__ = ()
+
+    def __init__(
+        self,
+        input: PlanNode,  # noqa: A002 - mirrors the C++ parameter name
+        columns: Iterable[str | int],
+    ):
+        column_indices = [input.column_index(column) for column in columns]
+        if not column_indices:
+            raise ValueError("MaterializeNode must select at least one column")
+        if len(set(column_indices)) != len(column_indices):
+            raise ValueError("MaterializeNode columns must be unique")
+        super().__init__(
+            dbcompiler._native.materialize_node(input._native, column_indices),
+            input.output_columns,
+        )
+
+
+class ReusableMaterializeNode(PlanNode):
+    """Evaluate and materialize one input once for reuse by multiple consumers.
+
+    Reusing this exact node object in a plan creates independent borrowing pipelines over one
+    per-execution result. It preserves the input's chunks, rows, order, values, and schema; it is
+    not a cache across executions.
+    """
+
+    __slots__ = ()
+
+    def __init__(self, input: PlanNode):  # noqa: A002 - mirrors the C++ parameter name
+        super().__init__(
+            dbcompiler._native.reusable_materialize_node(input._native),
+            input.output_columns,
+        )
+
+
+class ProjectNode(PlanNode):
+    """Select and optionally reorder columns without changing the rows.
+
+    Lowering may push a project into a join so unused build outputs are never produced.
+    """
+
+    __slots__ = ()
+
+    def __init__(
+        self,
+        input: PlanNode,  # noqa: A002 - mirrors the C++ parameter name
+        columns: Iterable[str | int],
+    ):
+        column_indices = [input.column_index(column) for column in columns]
+        if not column_indices:
+            raise ValueError("ProjectNode must select at least one column")
+        if len(set(column_indices)) != len(column_indices):
+            raise ValueError("ProjectNode columns must be unique")
+        super().__init__(
+            dbcompiler._native.project_node(input._native, column_indices),
+            [input.output_columns[column_idx] for column_idx in column_indices],
+        )
+
+
+def _build_join_expressions(
+    node_name: str,
+    left: PlanNode,
+    right: PlanNode,
+    left_keys: Iterable[Expression],
+    right_keys: Iterable[Expression],
+    residual_predicate: Expression | None,
+) -> tuple[list[object], list[object], object | None]:
+    description = node_name.removesuffix("Node").replace("Join", "-join").lower()
+    if left is right:
         raise ValueError(
-            f"{description} references a column that does not belong to the aggregation's "
-            "immediate input"
+            f"{description} left and right inputs must be different PlanNode objects; "
+            "create separate input nodes for a self-join"
+        )
+    left_key_list = list(left_keys)
+    right_key_list = list(right_keys)
+    if not left_key_list:
+        raise ValueError(f"{node_name} must have at least one key")
+    if len(left_key_list) != len(right_key_list):
+        raise ValueError(f"{node_name} left and right key counts must match")
+
+    left_builder = _NativeExpressionBuilder(
+        {left: dbcompiler._native.ExpressionInputSide.UNSCOPED}
+    )
+    right_builder = _NativeExpressionBuilder(
+        {right: dbcompiler._native.ExpressionInputSide.UNSCOPED}
+    )
+    native_left_keys = [
+        left_builder.build(key, f"{description} left key at position {key_idx}")
+        for key_idx, key in enumerate(left_key_list)
+    ]
+    native_right_keys = [
+        right_builder.build(key, f"{description} right key at position {key_idx}")
+        for key_idx, key in enumerate(right_key_list)
+    ]
+
+    native_predicate = None
+    if residual_predicate is not None:
+        residual_builder = _NativeExpressionBuilder(
+            {
+                left: dbcompiler._native.ExpressionInputSide.LEFT,
+                right: dbcompiler._native.ExpressionInputSide.RIGHT,
+            }
+        )
+        native_predicate = residual_builder.build(
+            residual_predicate, f"{description} residual predicate"
+        )
+    return native_left_keys, native_right_keys, native_predicate
+
+
+class SemiJoinNode(PlanNode):
+    """Keep left rows with an equality-key match on the right.
+
+    The output schema is the left schema. ``residual_predicate`` may reference columns from both
+    immediate inputs. The current physical implementation supports either build side.
+    ``build_strategy`` is a physical tuning choice and does not change the result.
+    """
+
+    __slots__ = ()
+
+    def __init__(
+        self,
+        left: PlanNode,
+        right: PlanNode,
+        left_keys: Iterable[Expression],
+        right_keys: Iterable[Expression],
+        residual_predicate: Expression | None = None,
+        build_strategy: JoinBuildStrategy = JoinBuildStrategy.BUILD_LEFT,
+    ):
+        native_left_keys, native_right_keys, native_predicate = _build_join_expressions(
+            "SemiJoinNode",
+            left,
+            right,
+            left_keys,
+            right_keys,
+            residual_predicate,
+        )
+
+        super().__init__(
+            dbcompiler._native.semi_join_node(
+                left._native,
+                right._native,
+                native_left_keys,
+                native_right_keys,
+                native_predicate,
+                build_strategy,
+            ),
+            left.output_columns,
+        )
+
+
+class AntiJoinNode(PlanNode):
+    """Keep left rows with no equality-key match on the right.
+
+    The output schema is the left schema. ``residual_predicate`` may compare both immediate inputs.
+    ``build_strategy`` selects between direct build-right probing and build-left match marking
+    followed by unmatched-row emission.
+    """
+
+    __slots__ = ()
+
+    def __init__(
+        self,
+        left: PlanNode,
+        right: PlanNode,
+        left_keys: Iterable[Expression],
+        right_keys: Iterable[Expression],
+        residual_predicate: Expression | None = None,
+        build_strategy: JoinBuildStrategy = JoinBuildStrategy.BUILD_RIGHT,
+    ):
+        native_left_keys, native_right_keys, native_predicate = _build_join_expressions(
+            "AntiJoinNode",
+            left,
+            right,
+            left_keys,
+            right_keys,
+            residual_predicate,
+        )
+        super().__init__(
+            dbcompiler._native.anti_join_node(
+                left._native,
+                right._native,
+                native_left_keys,
+                native_right_keys,
+                native_predicate,
+                build_strategy,
+            ),
+            left.output_columns,
+        )
+
+
+class InnerJoinNode(PlanNode):
+    """Emit matching row pairs with left columns followed by right columns.
+
+    ``GENERIC`` preserves every duplicate match. ``DISTINCT_RIGHT_KEYS`` is an optimization that
+    the caller may select only when the right equality keys are unique. ``residual_predicate`` may
+    compare both immediate inputs.
+    """
+
+    __slots__ = ()
+
+    def __init__(
+        self,
+        left: PlanNode,
+        right: PlanNode,
+        left_keys: Iterable[Expression],
+        right_keys: Iterable[Expression],
+        residual_predicate: Expression | None = None,
+        strategy: InnerJoinStrategy = InnerJoinStrategy.GENERIC,
+    ):
+        native_left_keys, native_right_keys, native_predicate = _build_join_expressions(
+            "InnerJoinNode",
+            left,
+            right,
+            left_keys,
+            right_keys,
+            residual_predicate,
+        )
+        super().__init__(
+            dbcompiler._native.inner_join_node(
+                left._native,
+                right._native,
+                native_left_keys,
+                native_right_keys,
+                native_predicate,
+                strategy,
+            ),
+            left.output_columns + right.output_columns,
         )
 
 
@@ -212,30 +463,42 @@ class AggregationNode(PlanNode):
         aggregates: Iterable[Aggregate],
         keys: Iterable[Expression] = (),
         predicate: Expression | None = None,
-        strategy: _core.GroupbyStrategy = _core.GroupbyStrategy.LOCAL_PREAGG_THEN_GLOBAL,
+        strategy: dbcompiler._native.GroupbyStrategy = (
+            dbcompiler._native.GroupbyStrategy.LOCAL_PREAGG_THEN_GLOBAL
+        ),
         use_dict_preagg: bool = False,
     ):
         aggregate_list = list(aggregates)
         key_list = list(keys)
+        expression_builder = _NativeExpressionBuilder(
+            {input: dbcompiler._native.ExpressionInputSide.UNSCOPED}
+        )
+
+        native_predicate = None
         if predicate is not None:
-            _validate_immediate_input(predicate._source_nodes, input, "aggregation predicate")
-        for key_idx, key in enumerate(key_list):
-            _validate_immediate_input(
-                key._source_nodes, input, f"aggregation key at position {key_idx}"
-            )
+            native_predicate = expression_builder.build(predicate, "aggregation predicate")
+        native_keys = [
+            expression_builder.build(key, f"aggregation key at position {key_idx}")
+            for key_idx, key in enumerate(key_list)
+        ]
+        native_aggregates = []
         for aggregate_idx, aggregate in enumerate(aggregate_list):
-            _validate_immediate_input(
-                aggregate._source_nodes,
-                input,
-                f"aggregate at position {aggregate_idx}",
+            native_expression = None
+            if aggregate._expression is not None:
+                native_expression = expression_builder.build(
+                    aggregate._expression,
+                    f"aggregate at position {aggregate_idx}",
+                )
+            native_aggregates.append(
+                dbcompiler._native.Aggregate(native_expression, aggregate._function)
             )
 
         super().__init__(
-            _core.aggregation_node(
-                input._core,
-                predicate._core if predicate is not None else None,
-                [aggregate._core for aggregate in aggregate_list],
-                [key._core for key in key_list],
+            dbcompiler._native.aggregation_node(
+                input._native,
+                native_predicate,
+                native_aggregates,
+                native_keys,
                 strategy,
                 use_dict_preagg,
             ),
@@ -244,4 +507,51 @@ class AggregationNode(PlanNode):
                 OutputColumn(aggregate.name, aggregate.data_type)
                 for aggregate in aggregate_list
             ],
+        )
+
+
+@dataclass(frozen=True)
+class SortKey:
+    """One input column and its ordering within a lexicographic sort."""
+
+    column: str | int
+    ascending: bool = True
+    nulls_first: bool = False
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.ascending, bool):
+            raise TypeError("sort-key ascending must be a bool")
+        if not isinstance(self.nulls_first, bool):
+            raise TypeError("sort-key nulls_first must be a bool")
+
+
+class SortNode(PlanNode):
+    """Global ordering over all rows produced by an input plan node.
+
+    A bare column name or index is shorthand for an ascending key with nulls last. Use
+    :class:`SortKey` to request descending order or nulls first.
+    """
+
+    __slots__ = ()
+
+    def __init__(
+        self,
+        input: PlanNode,  # noqa: A002 - mirrors the C++ parameter name
+        keys: Iterable[SortKey | str | int],
+    ):
+        normalized_keys = [
+            key if isinstance(key, SortKey) else SortKey(key) for key in keys
+        ]
+        if not normalized_keys:
+            raise ValueError("SortNode must have at least one sort key")
+
+        native_keys = []
+        for key in normalized_keys:
+            column_idx = input.column_index(key.column)
+            native_keys.append(
+                dbcompiler._native._SortKey(column_idx, key.ascending, key.nulls_first)
+            )
+
+        super().__init__(
+            dbcompiler._native.sort_node(input._native, native_keys), input.output_columns
         )

@@ -36,7 +36,7 @@ namespace dbcompiler {
  * @code
  * extern "C" __device__ uint32_t row_hash(
  *     ColumnLayout const* cols, void const* shared_base, SizeType local_idx, SizeType global_idx);
- * extern "C" __device__ bool row_equal(
+ * extern "C" __device__ uint32_t row_equal(
  *     ColumnLayout const* lhs_cols, void const* shared_base, SizeType lhs_local_idx,
  *     SizeType lhs_global_idx, ColumnLayout const* rhs_cols, SizeType rhs_global_idx);
  * extern "C" __device__ void aggregate_init(void* state);
@@ -54,7 +54,7 @@ namespace dbcompiler {
  *
  * The filtered constructor additionally links a source defining
  * `filter_predicate(cols, shared_base, local_idx, global_idx)`. Only rows for which the predicate
- * returns true participate in the groupby. Constructors with `use_preagg=true` also link the two
+ * returns nonzero participate in the groupby. Constructors with `use_preagg=true` also link the two
  * shared-memory preaggregation kernels used by LocalGroupbyOperator's low-cardinality fast path.
  * `use_dict_preagg=true` additionally links the dict-key preaggregation aggregate kernel in its
  * own link unit. It requires `use_preagg=true` because execute() falls back to the generic
@@ -74,7 +74,7 @@ class LocalGroupbyCodeContainer : public CodeContainer {
    * @brief Captures unfiltered local-groupby fragments to compile via NVRTC.
    *
    * @param[in] hasher_source     NVRTC source defining `row_hash`.
-   * @param[in] comparator_source NVRTC source defining `row_equal`.
+   * @param[in] comparator_source NVRTC source defining 32-bit `row_equal`.
    * @param[in] init_source       NVRTC source defining `aggregate_init`.
    * @param[in] update_source     NVRTC source defining `aggregate_update`.
    * @param[in] extract_source    NVRTC source defining `aggregate_extract`.
@@ -94,16 +94,16 @@ class LocalGroupbyCodeContainer : public CodeContainer {
    * @brief Captures filtered local-groupby fragments to compile via NVRTC.
    *
    * The filter source must define
-   * `bool filter_predicate(ColumnLayout const* cols, void const* shared_base,
+   * `uint32_t filter_predicate(ColumnLayout const* cols, void const* shared_base,
    * unsigned int local_idx, unsigned int global_idx)`, matching FilterOperator's predicate
    * contract.
    *
    * @param[in] hasher_source     NVRTC source defining `row_hash`.
-   * @param[in] comparator_source NVRTC source defining `row_equal`.
+   * @param[in] comparator_source NVRTC source defining 32-bit `row_equal`.
    * @param[in] init_source       NVRTC source defining `aggregate_init`.
    * @param[in] update_source     NVRTC source defining `aggregate_update`.
    * @param[in] extract_source    NVRTC source defining `aggregate_extract`.
-   * @param[in] filter_source     NVRTC source defining `filter_predicate`.
+   * @param[in] filter_source     NVRTC source defining 32-bit `filter_predicate`.
    * @param[in] use_preagg        Whether to link the local preaggregation kernels.
    * @param[in] use_dict_preagg   Whether to also link the dict-key preaggregation aggregate
    *                              kernel. Requires `use_preagg`.
@@ -124,7 +124,7 @@ class LocalGroupbyCodeContainer : public CodeContainer {
    * this layout.
    *
    * @param[in] hasher_source     Bitcode defining `row_hash`.
-   * @param[in] comparator_source Bitcode defining `row_equal`.
+   * @param[in] comparator_source Bitcode defining 32-bit `row_equal`.
    * @param[in] init_source       Bitcode defining `aggregate_init`.
    * @param[in] update_source     Bitcode defining `aggregate_update`.
    * @param[in] extract_source    Bitcode defining `aggregate_extract`.
@@ -147,11 +147,11 @@ class LocalGroupbyCodeContainer : public CodeContainer {
    * predicate applied before aggregation.
    *
    * @param[in] hasher_source     Bitcode defining `row_hash`.
-   * @param[in] comparator_source Bitcode defining `row_equal`.
+   * @param[in] comparator_source Bitcode defining 32-bit `row_equal`.
    * @param[in] init_source       Bitcode defining `aggregate_init`.
    * @param[in] update_source     Bitcode defining `aggregate_update`.
    * @param[in] extract_source    Bitcode defining `aggregate_extract`.
-   * @param[in] filter_source     Bitcode defining `filter_predicate`.
+   * @param[in] filter_source     Bitcode defining 32-bit `filter_predicate`.
    * @param[in] use_preagg        Whether to link the local preaggregation kernels.
    * @param[in] use_dict_preagg   Whether to also link the dict-key preaggregation aggregate
    *                              kernel. Requires `use_preagg`.
@@ -227,11 +227,10 @@ class LocalGroupbyCodeContainer : public CodeContainer {
  * Each execute() call builds a fresh hash table over one input chunk and returns a partial
  * grouped output table whose schema is `key_column_types ++ output_agg_column_types`.
  *
- * `key_input_column_indices[i]` identifies the input column that backs output key column `i`.
- * The mapped input column's DataType must match `key_column_types[i]` when execute() is called.
- * The mapping is required even for fixed-width keys so the API has a single contract; it is
- * essential for STRING keys because post-extract varlen fixup must copy or retain bytes from the
- * correct source column.
+ * `key_input_column_indices[i]` identifies the input column that backs output key column `i`, or
+ * is `no_key_input_column` for a derived fixed-width key. An ordinary mapped input column's
+ * DataType must match `key_column_types[i]` when execute() is called. STRING keys always require a
+ * mapped source because post-extract varlen fixup must copy or retain bytes from it.
  *
  * finalize() is inherited as a no-op. A single instance is safe to share across worker threads
  * because all mutable buffers are local to execute().
@@ -249,7 +248,8 @@ class LocalGroupbyOperator : public Operator {
    *
    * @param[in] code                      Compiled fragments and kernels; must outlive this object.
    * @param[in] agg_state_size            Size in bytes of the opaque aggregate state per group.
-   * @param[in] key_input_column_indices  Input column index for each output key column.
+   * @param[in] key_input_column_indices  Backing input column or `no_key_input_column` for each
+   *                                      output key.
    * @param[in] key_column_types          Schema of the output key columns.
    * @param[in] output_agg_column_types   Schema of the aggregate output columns.
    * @param[in] mapping_preload_columns   Input columns to stage for the mapping phase (keys and

@@ -41,9 +41,3 @@ target_link_libraries(tpch_q9 PRIVATE query_common)
 
 add_executable(tpch_q9_compressed tpch_q9_compressed.cpp)
 target_link_libraries(tpch_q9_compressed PRIVATE query_common)
-
-add_executable(tpch_q6_llvm tpch_q6_llvm.cpp)
-target_link_libraries(tpch_q6_llvm PRIVATE query_common)
-
-add_executable(tpch_q1_llvm tpch_q1_llvm.cpp)
-target_link_libraries(tpch_q1_llvm PRIVATE query_common)

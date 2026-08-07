@@ -24,8 +24,8 @@
 #include <dbcompiler/operator/join_build.hpp>
 #include <dbcompiler/operator/local_groupby.hpp>
 #include <dbcompiler/operator/materialize.hpp>
+#include <dbcompiler/operator/result_emitter.hpp>
 #include <dbcompiler/operator/rle_semi_join.hpp>
-#include <dbcompiler/operator/single_emitter.hpp>
 #include <dbcompiler/operator/sort.hpp>
 #include <dbcompiler/operator/table_scan.hpp>
 #include <dbcompiler/plan/column_descriptor.hpp>
@@ -386,7 +386,7 @@ int main(int argc, char** argv)
       }
 
       // ORDER BY o_orderpriority.
-      dbcompiler::SingleEmitter emit_groupby(&global_groupby);
+      dbcompiler::ResultEmitter emit_groupby(&global_groupby, dbcompiler::ResultEmission::transfer);
       dbcompiler::PrecompiledGlobalSortOperator global_sort({{.column_idx = 0}});
       dbcompiler::Operator* sort_pipeline[] = {&emit_groupby, &global_sort};
       dbcompiler::execute_single_thread(sort_pipeline, stream, mr);

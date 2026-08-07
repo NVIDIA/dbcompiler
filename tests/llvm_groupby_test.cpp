@@ -273,6 +273,71 @@ class LlvmGroupbyTest : public dbcompiler::test::TestWithRmm {
     return result;
   }
 
+  // Runs SUM over one or more leading STRING key columns with no local phase. A vector is used as
+  // the map key so the same helper covers independently routed compound keys.
+  std::map<std::vector<std::string>, int64_t> run_global_only_string_sum_groupby(
+    std::vector<std::unique_ptr<dbcompiler::Table>> chunks,
+    dbcompiler::SizeType num_key_columns,
+    std::vector<dbcompiler::SizeType> global_preload)
+  {
+    using namespace dbcompiler;
+    std::vector<ColumnDescriptor> const input_columns = chunks.front()->column_descriptors();
+    std::vector<std::shared_ptr<Expression const>> keys;
+    keys.reserve(num_key_columns);
+    for (SizeType key_column_idx = 0; key_column_idx < num_key_columns; ++key_column_idx) {
+      keys.push_back(
+        std::make_shared<ColumnRefExpression>(key_column_idx, input_columns[key_column_idx].type));
+    }
+    std::shared_ptr<Expression const> aggregate_expression =
+      std::make_shared<ColumnRefExpression>(num_key_columns, input_columns[num_key_columns].type);
+    std::vector<AggregationNode::Aggregate> aggregates{
+      {aggregate_expression, AggregationNode::AggregateFunction::SUM}};
+
+    GlobalGroupbyBitcode bitcode = emit_global_groupby(
+      keys, aggregates, input_columns, global_preload, GlobalGroupbyInputMode::fold_rows);
+    GlobalGroupbyCodeContainer code{std::move(bitcode.hasher_source),
+                                    std::move(bitcode.comparator_source),
+                                    std::move(bitcode.init_source),
+                                    std::move(bitcode.update_source),
+                                    std::move(bitcode.extract_source)};
+    code.compile();
+    GlobalGroupbyOperator op(&code,
+                             bitcode.state_size,
+                             bitcode.key_input_column_indices,
+                             bitcode.key_column_types,
+                             bitcode.final_column_types,
+                             global_preload,
+                             /*tile_rows=*/128);
+
+    for (std::unique_ptr<Table>& chunk : chunks) {
+      std::unique_ptr<Table> ignored;
+      op.execute(std::move(chunk), ignored, stream(), mr());
+    }
+    op.finalize(stream(), mr());
+    std::unique_ptr<Table> result_table = op.release_result();
+
+    SizeType const num_rows = result_table->num_rows();
+    std::vector<std::vector<std::string>> output_keys(num_key_columns);
+    for (SizeType key_column_idx = 0; key_column_idx < num_key_columns; ++key_column_idx) {
+      output_keys[key_column_idx] =
+        read_strings(result_table->column(key_column_idx), num_rows, stream(), mr());
+    }
+    std::vector<int64_t> const sums =
+      read_column<int64_t>(result_table->column(num_key_columns), num_rows, stream());
+
+    std::map<std::vector<std::string>, int64_t> result;
+    for (SizeType row_idx = 0; row_idx < num_rows; ++row_idx) {
+      std::vector<std::string> key;
+      key.reserve(num_key_columns);
+      for (SizeType key_column_idx = 0; key_column_idx < num_key_columns; ++key_column_idx) {
+        key.push_back(output_keys[key_column_idx][row_idx]);
+      }
+      bool const inserted = result.emplace(std::move(key), sums[row_idx]).second;
+      EXPECT_TRUE(inserted) << "duplicate compound STRING group";
+    }
+    return result;
+  }
+
   // Builds `num_chunks` chunks of `num_rows` rows each over `num_groups` keys, so every key recurs
   // in every chunk, and returns them with the key -> sum reference they imply.
   std::pair<std::vector<std::unique_ptr<dbcompiler::Table>>, std::map<int32_t, int64_t>>
@@ -432,6 +497,114 @@ TEST_F(LlvmGroupbyTest, PositionListStringKey)
       run_local_string_sum_groupby(std::move(input), mapping_preload_columns);
     EXPECT_EQ(result, expected);
   }
+}
+
+// Global extraction stores a compact source reference rather than the StringView itself. That
+// reference must carry the position-list result, not the representative's logical input row.
+TEST_F(LlvmGroupbyTest, GlobalOnlyPositionListStringKey)
+{
+  using namespace dbcompiler;
+  constexpr SizeType num_rows = 128 + 19;
+
+  for (bool const compress_position_list : {false, true}) {
+    for (bool const preload_position_list : {false, true}) {
+      SCOPED_TRACE(compress_position_list);
+      SCOPED_TRACE(preload_position_list);
+      std::vector<std::unique_ptr<Table>> chunks;
+      std::map<std::vector<std::string>, int64_t> expected;
+      for (int chunk_idx = 0; chunk_idx < 2; ++chunk_idx) {
+        std::vector<std::string> dictionary(num_rows);
+        dictionary[0] = chunk_idx == 0 ? "cat" : "another-long-key-with-more-bytes";
+        dictionary[1] = chunk_idx == 0 ? "seventh-long-key" : "";
+        dictionary[2] = chunk_idx == 0 ? "" : "cat";
+        dictionary[3] = chunk_idx == 0 ? "another-long-key-with-more-bytes" : "seventh-long-key";
+        for (SizeType physical_row_idx = 4; physical_row_idx < num_rows; ++physical_row_idx) {
+          dictionary[physical_row_idx] =
+            "unused-physical-string-" + std::to_string(physical_row_idx);
+        }
+
+        std::vector<SizeType> positions(num_rows);
+        std::vector<int32_t> values(num_rows);
+        for (SizeType logical_row_idx = 0; logical_row_idx < num_rows; ++logical_row_idx) {
+          positions[logical_row_idx] = (logical_row_idx * 3 + chunk_idx + 1) % 4;
+          values[logical_row_idx] = 1000 * (chunk_idx + 1) + static_cast<int32_t>(logical_row_idx);
+          expected[{dictionary[positions[logical_row_idx]]}] += values[logical_row_idx];
+        }
+
+        std::unique_ptr<Column> key_column = make_string_column(dictionary, stream(), mr());
+        if (compress_position_list) {
+          std::vector<int32_t> const positions_i32(positions.begin(), positions.end());
+          std::unique_ptr<rmm::device_buffer> device_positions =
+            dbcompiler::test::copy_host_to_device(positions_i32, stream());
+          EncodedSequence encoded_positions = encode_for_bitpack<int32_t>(
+            static_cast<int32_t const*>(device_positions->data()), num_rows, stream(), mr());
+          key_column->reindex(PositionList::from_encoded(std::move(encoded_positions), num_rows));
+        } else {
+          key_column->reindex(make_pos_list(positions, stream(), mr()));
+        }
+        chunks.push_back(make_table(std::move(key_column),
+                                    make_int32_column(values, stream()),
+                                    static_cast<SizeType>(positions.size())));
+      }
+
+      std::vector<SizeType> global_preload;
+      if (preload_position_list) { global_preload.push_back(0u); }
+      std::map<std::vector<std::string>, int64_t> const result =
+        run_global_only_string_sum_groupby(std::move(chunks), 1u, global_preload);
+      EXPECT_EQ(result, expected);
+    }
+  }
+}
+
+// Each STRING key owns its own position list. Extraction must resolve a physical row independently
+// for each key rather than reusing one key's representative mapping for the whole input row.
+TEST_F(LlvmGroupbyTest, GlobalOnlyPositionListStringKeysResolveIndependently)
+{
+  using namespace dbcompiler;
+  std::vector<std::string> const first_dictionary{"unused-first", "A", "alpha-long-string", "B"};
+  std::vector<std::string> const second_dictionary{"x", "second-long-key", "unused-second", "y"};
+  std::vector<SizeType> const first_positions{2u, 1u, 2u, 3u, 1u, 3u, 2u, 1u};
+  std::vector<SizeType> const second_positions{0u, 1u, 3u, 0u, 3u, 1u, 0u, 1u};
+  std::vector<int32_t> const values{11, 12, 13, 14, 15, 16, 17, 18};
+
+  std::map<std::vector<std::string>, int64_t> expected;
+  for (SizeType logical_row_idx = 0; logical_row_idx < values.size(); ++logical_row_idx) {
+    expected[{first_dictionary[first_positions[logical_row_idx]],
+              second_dictionary[second_positions[logical_row_idx]]}] += values[logical_row_idx];
+  }
+
+  std::unique_ptr<Column> first_key = make_string_column(first_dictionary, stream(), mr());
+  first_key->reindex(make_pos_list(first_positions, stream(), mr()));
+  std::unique_ptr<Column> second_key = make_string_column(second_dictionary, stream(), mr());
+  second_key->reindex(make_pos_list(second_positions, stream(), mr()));
+  std::vector<std::unique_ptr<Column>> columns;
+  columns.push_back(std::move(first_key));
+  columns.push_back(std::move(second_key));
+  columns.push_back(make_int32_column(values, stream()));
+  std::vector<std::unique_ptr<Table>> chunks;
+  chunks.push_back(
+    std::make_unique<Table>(static_cast<SizeType>(values.size()), std::move(columns)));
+
+  std::map<std::vector<std::string>, int64_t> const result =
+    run_global_only_string_sum_groupby(std::move(chunks), 2u, {});
+  EXPECT_EQ(result, expected);
+}
+
+TEST_F(LlvmGroupbyTest, GlobalOnlyStringKeyRejectsCompressedData)
+{
+  using namespace dbcompiler;
+  std::vector<ColumnDescriptor> const input_columns{
+    ColumnDescriptor{.type = DataType{DataType::STRING}, .value_spec = for_bitpack_spec()},
+    ColumnDescriptor{.type = DataType{DataType::INT32}}};
+  std::vector<std::shared_ptr<Expression const>> const keys{
+    std::make_shared<ColumnRefExpression>(0u, DataType{DataType::STRING})};
+  std::vector<AggregationNode::Aggregate> const aggregates{
+    {std::make_shared<ColumnRefExpression>(1u, DataType{DataType::INT32}),
+     AggregationNode::AggregateFunction::SUM}};
+
+  EXPECT_THROW((void)emit_global_groupby(
+                 keys, aggregates, input_columns, {}, GlobalGroupbyInputMode::fold_rows),
+               NotImplementedError);
 }
 
 // Preaggregation fast path (use_preagg=true) at low cardinality, so the block-local shared hash map

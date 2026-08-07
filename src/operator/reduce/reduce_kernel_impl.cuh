@@ -45,10 +45,10 @@ extern "C" __device__ void aggregate_update(ColumnLayout const* cols,
                                             SizeType global_idx,
                                             void* aggregate);
 #if DBCOMPILER_REDUCE_WITH_FILTER
-extern "C" __device__ bool filter_predicate(ColumnLayout const* cols,
-                                            void const* shared_base,
-                                            SizeType local_idx,
-                                            SizeType global_idx);
+extern "C" __device__ uint32_t filter_predicate(ColumnLayout const* cols,
+                                                void const* shared_base,
+                                                SizeType local_idx,
+                                                SizeType global_idx);
 #endif
 
 /// Initializes the device-resident global aggregate state. Called once at operator construction.

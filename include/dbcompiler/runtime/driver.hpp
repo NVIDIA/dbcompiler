@@ -68,7 +68,9 @@ class CompiledQuery {
    * outlive the data it was compiled for and run again over reloaded or swapped tables.
    *
    * The result never points into the query's internal state, so it stays valid once the call
-   * returns and outlives the query itself. It may still reference catalog storage.
+   * returns and outlives the query itself. It may still reference catalog storage. Internal
+   * pipeline results are reclaimed at deterministic completion boundaries once their execution
+   * and data-provenance dependencies are gone.
    *
    * The stream is not synchronized here, so a caller timing the query must do that itself.
    *
@@ -97,14 +99,11 @@ class CompiledQuery {
 /**
  * @brief Compiles a plan into a query that can be executed repeatedly.
  *
- * Compiling generates GPU code for the plan, which costs enough that it is worth doing once and
- * reusing. Nothing about the compiled query depends on the data, so a plan can be compiled before
- * its tables are loaded, and only the registered schema is consulted here. Column names are
- * resolved and every column reference is type-checked while compiling, so a malformed plan is
- * rejected up front instead of producing wrong answers on the device.
- *
- * The set of plan nodes the driver can compile grows over time; today it covers a table scan and a
- * grouped aggregation. A plan using anything else is rejected rather than quietly mishandled.
+ * Compiling generates GPU code for the plan. Nothing about the compiled query depends on the data,
+ * so a plan can be compiled before its tables are loaded, and only the registered schema is
+ * consulted here. Column names are resolved and every column reference is type-checked while
+ * compiling, so a malformed plan is rejected up front instead of producing wrong answers during
+ * execution.
  *
  * Requires an initialized CUDA context on the calling thread.
  *

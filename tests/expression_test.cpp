@@ -20,29 +20,61 @@
 
 namespace {
 
-/// Test visitor that counts visits per node type and recursively walks BinaryExpression children.
+/// Test visitor that counts visits per node type and recursively walks expression children.
 /// Validates that `accept` dispatches to the correct overload for each concrete node type.
-class CountingVisitor : public dbcompiler::ExpressionVisitor {
+class CountingVisitor : public dbcompiler::RecursiveExpressionVisitor {
  public:
-  int literal_count    = 0;
-  int column_ref_count = 0;
-  int binary_op_count  = 0;
-  int unary_op_count   = 0;
+  using dbcompiler::RecursiveExpressionVisitor::visit;
+
+  int literal_count     = 0;
+  int column_ref_count  = 0;
+  int binary_op_count   = 0;
+  int cast_count        = 0;
+  int conditional_count = 0;
+  int unary_op_count    = 0;
 
   void visit(dbcompiler::LiteralExpression const&) override { ++literal_count; }
   void visit(dbcompiler::ColumnRefExpression const&) override { ++column_ref_count; }
   void visit(dbcompiler::BinaryExpression const& node) override
   {
     ++binary_op_count;
-    node.left().accept(*this);
-    node.right().accept(*this);
+    dbcompiler::RecursiveExpressionVisitor::visit(node);
+  }
+  void visit(dbcompiler::CastExpression const& node) override
+  {
+    ++cast_count;
+    dbcompiler::RecursiveExpressionVisitor::visit(node);
+  }
+  void visit(dbcompiler::IfThenElseExpression const& node) override
+  {
+    ++conditional_count;
+    dbcompiler::RecursiveExpressionVisitor::visit(node);
   }
   void visit(dbcompiler::UnaryExpression const& node) override
   {
     ++unary_op_count;
-    node.child().accept(*this);
+    dbcompiler::RecursiveExpressionVisitor::visit(node);
   }
 };
+
+TEST(ExpressionTest, CompositeExpressionsRejectNullChildren)
+{
+  using namespace dbcompiler;
+  std::shared_ptr<Expression const> const null_child;
+  std::shared_ptr<Expression const> const one = std::make_shared<LiteralExpression>(1);
+  std::shared_ptr<Expression const> const two = std::make_shared<LiteralExpression>(2);
+  std::shared_ptr<Expression const> const condition =
+    std::make_shared<BinaryExpression>(BinaryOperator::LESS, one, two);
+
+  EXPECT_THROW((void)BinaryExpression(BinaryOperator::ADD, null_child, one), LogicError);
+  EXPECT_THROW((void)BinaryExpression(BinaryOperator::ADD, one, null_child), LogicError);
+  EXPECT_THROW((void)CastExpression(null_child, DataType{DataType::DECIMAL64, /*scale=*/2}),
+               LogicError);
+  EXPECT_THROW((void)IfThenElseExpression(null_child, one, two), LogicError);
+  EXPECT_THROW((void)IfThenElseExpression(condition, null_child, two), LogicError);
+  EXPECT_THROW((void)IfThenElseExpression(condition, one, null_child), LogicError);
+  EXPECT_THROW((void)UnaryExpression(UnaryOperator::IS_NULL, null_child), LogicError);
+}
 
 TEST(ExpressionTest, LiteralAccessorsAndType)
 {
@@ -83,6 +115,13 @@ TEST(ExpressionTest, Decimal64LiteralCarriesScaleOnType)
   EXPECT_NE(other.type(), lit.type());
 }
 
+TEST(ExpressionTest, StringLiteralCarriesBytesAndType)
+{
+  dbcompiler::LiteralExpression literal = dbcompiler::LiteralExpression::string("SAUDI ARABIA");
+  EXPECT_EQ(literal.string_value(), "SAUDI ARABIA");
+  EXPECT_EQ(literal.type(), dbcompiler::DataType{dbcompiler::DataType::STRING});
+}
+
 TEST(ExpressionTest, LiteralAccessorsThrowOnWrongType)
 {
   // The accessors are [[nodiscard]], so wrap each call in a maybe_unused-capture block to
@@ -117,6 +156,98 @@ TEST(ExpressionTest, ColumnRefAccessorsAndType)
   dbcompiler::ColumnRefExpression col{3u, dbcompiler::DataType{dbcompiler::DataType::INT64}};
   EXPECT_EQ(col.column_idx(), 3u);
   EXPECT_EQ(col.type(), dbcompiler::DataType{dbcompiler::DataType::INT64});
+  EXPECT_EQ(col.input_side(), dbcompiler::ExpressionInputSide::unscoped);
+
+  dbcompiler::ColumnRefExpression left_col{
+    3u, dbcompiler::DataType{dbcompiler::DataType::INT64}, dbcompiler::ExpressionInputSide::left};
+  EXPECT_EQ(left_col.input_side(), dbcompiler::ExpressionInputSide::left);
+}
+
+TEST(ExpressionTest, StringEqualityAndLiteralSearchAreBoolean)
+{
+  auto column = std::make_shared<dbcompiler::ColumnRefExpression>(
+    0u, dbcompiler::DataType{dbcompiler::DataType::STRING});
+  auto nation = std::make_shared<dbcompiler::LiteralExpression>(
+    dbcompiler::LiteralExpression::string("SAUDI ARABIA"));
+  dbcompiler::BinaryExpression equal{dbcompiler::BinaryOperator::EQUAL, column, nation};
+  EXPECT_EQ(equal.type(), dbcompiler::DataType{dbcompiler::DataType::BOOL});
+
+  auto pattern =
+    std::make_shared<dbcompiler::LiteralExpression>(dbcompiler::LiteralExpression::string("green"));
+  dbcompiler::BinaryExpression contains{dbcompiler::BinaryOperator::CONTAINS, column, pattern};
+  EXPECT_EQ(contains.type(), dbcompiler::DataType{dbcompiler::DataType::BOOL});
+  dbcompiler::BinaryExpression starts_with{
+    dbcompiler::BinaryOperator::STARTS_WITH, column, pattern};
+  EXPECT_EQ(starts_with.type(), dbcompiler::DataType{dbcompiler::DataType::BOOL});
+  dbcompiler::BinaryExpression ends_with{dbcompiler::BinaryOperator::ENDS_WITH, column, pattern};
+  EXPECT_EQ(ends_with.type(), dbcompiler::DataType{dbcompiler::DataType::BOOL});
+
+  EXPECT_THROW(dbcompiler::BinaryExpression(dbcompiler::BinaryOperator::LESS, column, nation),
+               dbcompiler::NotImplementedError);
+  EXPECT_THROW(dbcompiler::BinaryExpression(dbcompiler::BinaryOperator::CONTAINS, column, column),
+               dbcompiler::NotImplementedError);
+  EXPECT_THROW(
+    dbcompiler::BinaryExpression(dbcompiler::BinaryOperator::STARTS_WITH, column, column),
+    dbcompiler::NotImplementedError);
+  EXPECT_THROW(dbcompiler::BinaryExpression(dbcompiler::BinaryOperator::ENDS_WITH, column, column),
+               dbcompiler::NotImplementedError);
+}
+
+TEST(ExpressionTest, CastExpressionConvertsAndRescalesToDecimal64)
+{
+  auto integer = std::make_shared<dbcompiler::ColumnRefExpression>(
+    0u, dbcompiler::DataType{dbcompiler::DataType::INT32});
+  dbcompiler::CastExpression integer_cast{
+    integer, dbcompiler::DataType{dbcompiler::DataType::DECIMAL64, /*scale=*/2}};
+  EXPECT_EQ(integer_cast.type(),
+            dbcompiler::DataType(dbcompiler::DataType::DECIMAL64, /*scale=*/2));
+  EXPECT_EQ(&integer_cast.child(), integer.get());
+
+  auto decimal = std::make_shared<dbcompiler::ColumnRefExpression>(
+    1u, dbcompiler::DataType{dbcompiler::DataType::DECIMAL64, /*scale=*/4});
+  dbcompiler::CastExpression decimal_rescale{
+    decimal, dbcompiler::DataType{dbcompiler::DataType::DECIMAL64, /*scale=*/2}};
+  EXPECT_EQ(decimal_rescale.type(),
+            dbcompiler::DataType(dbcompiler::DataType::DECIMAL64, /*scale=*/2));
+}
+
+TEST(ExpressionTest, CastExpressionRejectsUnsupportedOrExcessiveConversions)
+{
+  auto integer = std::make_shared<dbcompiler::ColumnRefExpression>(
+    0u, dbcompiler::DataType{dbcompiler::DataType::INT32});
+  EXPECT_THROW(
+    dbcompiler::CastExpression(integer, dbcompiler::DataType{dbcompiler::DataType::INT64}),
+    dbcompiler::NotImplementedError);
+  EXPECT_THROW(dbcompiler::CastExpression(
+                 integer, dbcompiler::DataType{dbcompiler::DataType::DECIMAL64, /*scale=*/19}),
+               dbcompiler::LogicError);
+
+  auto string = std::make_shared<dbcompiler::ColumnRefExpression>(
+    0u, dbcompiler::DataType{dbcompiler::DataType::STRING});
+  EXPECT_THROW(dbcompiler::CastExpression(
+                 string, dbcompiler::DataType{dbcompiler::DataType::DECIMAL64, /*scale=*/2}),
+               dbcompiler::NotImplementedError);
+
+  auto nullable_integer = std::make_shared<dbcompiler::ColumnRefExpression>(
+    0u, dbcompiler::DataType{dbcompiler::DataType::INT32, /*nullable=*/true});
+  EXPECT_THROW(
+    dbcompiler::CastExpression(nullable_integer,
+                               dbcompiler::DataType{dbcompiler::DataType::DECIMAL64, /*scale=*/2}),
+    dbcompiler::NotImplementedError);
+}
+
+TEST(ExpressionTest, VisitorRecursesThroughCastExpression)
+{
+  auto integer = std::make_shared<dbcompiler::ColumnRefExpression>(
+    0u, dbcompiler::DataType{dbcompiler::DataType::INT32});
+  dbcompiler::CastExpression cast{
+    integer, dbcompiler::DataType{dbcompiler::DataType::DECIMAL64, /*scale=*/2}};
+
+  CountingVisitor visitor;
+  cast.accept(visitor);
+
+  EXPECT_EQ(visitor.cast_count, 1);
+  EXPECT_EQ(visitor.column_ref_count, 1);
 }
 
 TEST(ExpressionTest, BinaryExpressionAccessorsAndChildren)
@@ -304,6 +435,75 @@ TEST(ExpressionTest, BinaryExpressionDecimal64MixedWithOtherTypeRejected)
                dbcompiler::LogicError);
 }
 
+TEST(ExpressionTest, IfThenElseRequiresBooleanConditionAndMatchingFixedWidthResults)
+{
+  auto left  = std::make_shared<dbcompiler::LiteralExpression>(1);
+  auto right = std::make_shared<dbcompiler::LiteralExpression>(2);
+  auto condition =
+    std::make_shared<dbcompiler::BinaryExpression>(dbcompiler::BinaryOperator::LESS, left, right);
+  dbcompiler::IfThenElseExpression conditional{condition, left, right};
+
+  EXPECT_EQ(conditional.type(), dbcompiler::DataType{dbcompiler::DataType::INT32});
+  EXPECT_EQ(&conditional.condition(), condition.get());
+  EXPECT_EQ(&conditional.then_expression(), left.get());
+  EXPECT_EQ(&conditional.else_expression(), right.get());
+
+  EXPECT_THROW(dbcompiler::IfThenElseExpression(left, left, right), dbcompiler::LogicError);
+
+  auto int64_result =
+    std::make_shared<dbcompiler::LiteralExpression>(dbcompiler::LiteralExpression::int64(2));
+  EXPECT_THROW(dbcompiler::IfThenElseExpression(condition, left, int64_result),
+               dbcompiler::LogicError);
+
+  auto decimal_scale_two = std::make_shared<dbcompiler::LiteralExpression>(
+    dbcompiler::LiteralExpression::decimal64(100, 2));
+  auto decimal_scale_four = std::make_shared<dbcompiler::LiteralExpression>(
+    dbcompiler::LiteralExpression::decimal64(10000, 4));
+  EXPECT_THROW(dbcompiler::IfThenElseExpression(condition, decimal_scale_two, decimal_scale_four),
+               dbcompiler::LogicError);
+}
+
+TEST(ExpressionTest, IfThenElseRejectsNullableAndStringResults)
+{
+  auto left  = std::make_shared<dbcompiler::LiteralExpression>(1);
+  auto right = std::make_shared<dbcompiler::LiteralExpression>(2);
+  auto condition =
+    std::make_shared<dbcompiler::BinaryExpression>(dbcompiler::BinaryOperator::LESS, left, right);
+
+  auto nullable_left = std::make_shared<dbcompiler::ColumnRefExpression>(
+    0u, dbcompiler::DataType{dbcompiler::DataType::INT32, /*nullable=*/true});
+  auto nullable_right = std::make_shared<dbcompiler::ColumnRefExpression>(
+    1u, dbcompiler::DataType{dbcompiler::DataType::INT32, /*nullable=*/true});
+  EXPECT_THROW(dbcompiler::IfThenElseExpression(condition, nullable_left, nullable_right),
+               dbcompiler::NotImplementedError);
+
+  auto string_left =
+    std::make_shared<dbcompiler::LiteralExpression>(dbcompiler::LiteralExpression::string("MAIL"));
+  auto string_right =
+    std::make_shared<dbcompiler::LiteralExpression>(dbcompiler::LiteralExpression::string("SHIP"));
+  EXPECT_THROW(dbcompiler::IfThenElseExpression(condition, string_left, string_right),
+               dbcompiler::NotImplementedError);
+}
+
+TEST(ExpressionTest, VisitorRecursesThroughIfThenElse)
+{
+  auto value = std::make_shared<dbcompiler::ColumnRefExpression>(
+    0u, dbcompiler::DataType{dbcompiler::DataType::INT32});
+  auto zero      = std::make_shared<dbcompiler::LiteralExpression>(0);
+  auto condition = std::make_shared<dbcompiler::BinaryExpression>(
+    dbcompiler::BinaryOperator::GREATER, value, zero);
+  auto one = std::make_shared<dbcompiler::LiteralExpression>(1);
+  dbcompiler::IfThenElseExpression conditional{condition, one, zero};
+
+  CountingVisitor visitor;
+  conditional.accept(visitor);
+
+  EXPECT_EQ(visitor.conditional_count, 1);
+  EXPECT_EQ(visitor.binary_op_count, 1);
+  EXPECT_EQ(visitor.column_ref_count, 1);
+  EXPECT_EQ(visitor.literal_count, 3);
+}
+
 TEST(ExpressionTest, UnaryExpressionAccessorsAndType)
 {
   auto col0 = std::make_shared<dbcompiler::ColumnRefExpression>(
@@ -314,6 +514,25 @@ TEST(ExpressionTest, UnaryExpressionAccessorsAndType)
   auto const* child = dynamic_cast<dbcompiler::ColumnRefExpression const*>(&is_null.child());
   ASSERT_NE(child, nullptr);
   EXPECT_EQ(child->column_idx(), 0u);
+}
+
+TEST(ExpressionTest, YearAcceptsNonNullableDateAndReturnsInt64)
+{
+  auto date = std::make_shared<dbcompiler::ColumnRefExpression>(
+    1u, dbcompiler::DataType{dbcompiler::DataType::DATE});
+  dbcompiler::UnaryExpression year{dbcompiler::UnaryOperator::YEAR, date};
+  EXPECT_EQ(year.op(), dbcompiler::UnaryOperator::YEAR);
+  EXPECT_EQ(year.type(), dbcompiler::DataType{dbcompiler::DataType::INT64});
+
+  auto integer = std::make_shared<dbcompiler::ColumnRefExpression>(
+    0u, dbcompiler::DataType{dbcompiler::DataType::INT32});
+  EXPECT_THROW(dbcompiler::UnaryExpression(dbcompiler::UnaryOperator::YEAR, integer),
+               dbcompiler::LogicError);
+
+  auto nullable_date = std::make_shared<dbcompiler::ColumnRefExpression>(
+    0u, dbcompiler::DataType{dbcompiler::DataType::DATE, /*nullable=*/true});
+  EXPECT_THROW(dbcompiler::UnaryExpression(dbcompiler::UnaryOperator::YEAR, nullable_date),
+               dbcompiler::NotImplementedError);
 }
 
 TEST(ExpressionTest, VisitorDispatchesToUnaryExpressionInCompoundPredicate)
@@ -441,6 +660,28 @@ TEST(AggregationNodeTest, CarriesKeyExpressions)
                                    dbcompiler::AggregationNode::Tuning{}};
   ASSERT_EQ(node.key_expressions().size(), 1u);
   EXPECT_EQ(node.key_expressions()[0], key);
+}
+
+TEST(ExpressionTest, PublicResultTypeFunctionsMatchConstructorRules)
+{
+  using namespace dbcompiler;
+
+  DataType const int32_type{DataType::INT32};
+  DataType const int64_type{DataType::INT64};
+  DataType const bool_type{DataType::BOOL};
+  DataType const string_type{DataType::STRING};
+  DataType const decimal_type{DataType::DECIMAL64, /*scale=*/2};
+
+  EXPECT_EQ(BinaryExpression::result_type(BinaryOperator::ADD, int32_type, int32_type), int32_type);
+  EXPECT_EQ(BinaryExpression::result_type(BinaryOperator::CONTAINS, string_type, string_type),
+            bool_type);
+  EXPECT_THROW((void)BinaryExpression::result_type(BinaryOperator::ADD, int32_type, int64_type),
+               LogicError);
+
+  EXPECT_EQ(CastExpression::result_type(int32_type, decimal_type), decimal_type);
+  EXPECT_EQ(IfThenElseExpression::result_type(bool_type, int64_type, int64_type), int64_type);
+  EXPECT_EQ(UnaryExpression::result_type(UnaryOperator::YEAR, DataType{DataType::DATE}),
+            int64_type);
 }
 
 // DECIMAL64 DIV result scale is lhs_scale - rhs_scale (raw integer division, truncating).

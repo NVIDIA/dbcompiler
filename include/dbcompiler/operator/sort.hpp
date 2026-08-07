@@ -15,6 +15,8 @@
 #include <dbcompiler/ltoir_module.hpp>
 #include <dbcompiler/nvrtc/table.hpp>
 #include <dbcompiler/operator/base.hpp>
+#include <dbcompiler/operator/materialize.hpp>
+#include <dbcompiler/operator/result_sink.hpp>
 #include <dbcompiler/table/table.hpp>
 #include <dbcompiler/types.hpp>
 
@@ -113,8 +115,10 @@ class SortOperator : public Operator {
  *
  * Buffers every non-null input chunk passed to execute(), then in finalize() concatenates the
  * buffered chunks into one contiguous table and sorts it by constructing a SortOperator over the
- * same SortCodeContainer and invoking SortOperator::execute(). The sorted result is exposed through
- * release_result(). Callers must ensure no execute() call is in flight when finalize() starts.
+ * same SortCodeContainer and invoking SortOperator::execute(). An optional materializer runs only
+ * when concatenate takes its single-input zero-copy path; multiple inputs already produce owning
+ * buffers. The sorted result is exposed through release_result(). Callers must ensure no execute()
+ * call is in flight when finalize() starts.
  */
 class GlobalSortOperator : public Operator, public ResultSink {
  public:
@@ -122,8 +126,14 @@ class GlobalSortOperator : public Operator, public ResultSink {
    * @brief Constructs a global sort sink.
    *
    * @param[in] code The compiled sort code container (must outlive this object).
+   * @param[in] single_chunk_resolve_columns Columns to resolve when concatenate takes its
+   *                                          single-input zero-copy path.
+   * @param[in] single_chunk_gather_varlen_columns STRING subset of the resolve columns whose
+   *                                                borrowed storage must become self-contained.
    */
-  explicit GlobalSortOperator(SortCodeContainer const* code);
+  explicit GlobalSortOperator(SortCodeContainer const* code,
+                              std::vector<SizeType> single_chunk_resolve_columns       = {},
+                              std::vector<SizeType> single_chunk_gather_varlen_columns = {});
 
   /**
    * @brief Buffers one input chunk for sorting during finalize().
@@ -145,7 +155,8 @@ class GlobalSortOperator : public Operator, public ResultSink {
   /**
    * @brief Concatenates all buffered chunks and sorts them into the final result.
    *
-   * Single-use: further execute()/finalize() calls throw.
+   * Single-use: further execute()/finalize() calls throw. The configured single-chunk
+   * materialization, if any, runs after concatenate and before sorting.
    *
    * @param[in] stream CUDA stream on which concatenation and the sort kernel are launched.
    * @param[in] mr     Device memory resource used for temporary and result allocations.
@@ -166,6 +177,7 @@ class GlobalSortOperator : public Operator, public ResultSink {
   std::vector<std::unique_ptr<Table>> chunks_;
   bool finalized_{false};
   std::unique_ptr<Table> result_;
+  std::unique_ptr<MaterializeOperator> single_chunk_materializer_;
 };
 
 /**
@@ -231,8 +243,10 @@ class PrecompiledSortOperator : public Operator {
  *
  * The precompiled counterpart of GlobalSortOperator: buffers every non-null input chunk passed to
  * execute(), then in finalize() concatenates the buffered chunks into one contiguous table and
- * sorts it with a PrecompiledSortOperator. The sorted result is exposed through release_result().
- * Callers must ensure no execute() call is in flight when finalize() starts.
+ * sorts it with a PrecompiledSortOperator. An optional materializer runs only when concatenate
+ * takes its single-input zero-copy path; multiple inputs already produce owning buffers. The
+ * sorted result is exposed through release_result(). Callers must ensure no execute() call is in
+ * flight when finalize() starts.
  */
 class PrecompiledGlobalSortOperator : public Operator, public ResultSink {
  public:
@@ -240,8 +254,15 @@ class PrecompiledGlobalSortOperator : public Operator, public ResultSink {
    * @brief Constructs a precompiled global sort sink.
    *
    * @param[in] keys Sort keys ordered from most to least significant. Must be non-empty.
+   * @param[in] single_chunk_resolve_columns Columns to resolve when concatenate takes its
+   *                                          single-input zero-copy path.
+   * @param[in] single_chunk_gather_varlen_columns STRING subset of the resolve columns whose
+   *                                                borrowed storage must become self-contained.
    */
-  explicit PrecompiledGlobalSortOperator(std::vector<SortKey> keys);
+  explicit PrecompiledGlobalSortOperator(
+    std::vector<SortKey> keys,
+    std::vector<SizeType> single_chunk_resolve_columns       = {},
+    std::vector<SizeType> single_chunk_gather_varlen_columns = {});
 
   /**
    * @brief Buffers one input chunk for sorting during finalize().
@@ -263,7 +284,8 @@ class PrecompiledGlobalSortOperator : public Operator, public ResultSink {
   /**
    * @brief Concatenates all buffered chunks and sorts them into the final result.
    *
-   * Single-use: further execute()/finalize() calls throw.
+   * Single-use: further execute()/finalize() calls throw. The configured single-chunk
+   * materialization, if any, runs after concatenate and before sorting.
    *
    * @param[in] stream CUDA stream on which concatenation and the sort are launched.
    * @param[in] mr     Device memory resource used for temporary and result allocations.
@@ -284,6 +306,7 @@ class PrecompiledGlobalSortOperator : public Operator, public ResultSink {
   std::vector<std::unique_ptr<Table>> chunks_;
   bool finalized_{false};
   std::unique_ptr<Table> result_;
+  std::unique_ptr<MaterializeOperator> single_chunk_materializer_;
 };
 
 }  // namespace dbcompiler

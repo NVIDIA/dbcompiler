@@ -47,7 +47,7 @@ order by
 #include <dbcompiler/operator/global_groupby.hpp>
 #include <dbcompiler/operator/local_groupby.hpp>
 #include <dbcompiler/operator/materialize.hpp>
-#include <dbcompiler/operator/single_emitter.hpp>
+#include <dbcompiler/operator/result_emitter.hpp>
 #include <dbcompiler/operator/sort.hpp>
 #include <dbcompiler/operator/table_scan.hpp>
 #include <dbcompiler/plan/column_descriptor.hpp>
@@ -483,7 +483,7 @@ int main(int argc, char** argv)
       &scan, &preload_keys_and_quantity_dictionary, &local_groupby, &global_groupby};
     dbcompiler::execute_single_thread(pipeline_ops, stream, mr);
 
-    dbcompiler::SingleEmitter emit_groupby(&global_groupby);
+    dbcompiler::ResultEmitter emit_groupby(&global_groupby, dbcompiler::ResultEmission::transfer);
     // ORDER BY l_returnflag, l_linestatus.
     dbcompiler::PrecompiledGlobalSortOperator global_sort({{.column_idx = 0}, {.column_idx = 1}});
     dbcompiler::Operator* sort_pipeline[] = {&emit_groupby, &global_sort};

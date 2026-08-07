@@ -2,7 +2,7 @@
 """Run the supported dbcompiler TPC-H queries, verify them, and write a Markdown report.
 
 Discovers every built query executable in ``<build-dir>/queries`` (``tpch_q<N>`` with an
-optional variant suffix such as ``_llvm`` or ``_for_bitpack``), runs each one against a
+optional variant suffix such as ``_compressed`` or ``_for_bitpack``), runs each one against a
 dataset directory, and compares the parquet it produces against the matching reference in
 the reference directory (the parquet files produced by ``gen_tpch_reference.py``).
 
@@ -34,7 +34,8 @@ import polars as pl
 
 
 # Matches any query binary that starts with ``tpch_q<N>``, with an optional variant suffix
-# such as ``_llvm`` or ``_for_bitpack`` (e.g. ``tpch_q6``, ``tpch_q1_llvm``, ``tpch_q6_for_bitpack``).
+# such as ``_compressed`` or ``_for_bitpack`` (e.g. ``tpch_q6``, ``tpch_q1_compressed``,
+# ``tpch_q6_for_bitpack``).
 # Captures the TPC-H query number so the reference file ``q<NN>.parquet`` can be found; all
 # variants of a query share the same reference.
 query_binary_re = re.compile(r"^tpch_q(\d+)(_\w+)?$")
@@ -102,7 +103,7 @@ def discover_query_binaries(build_dir: Path) -> list[tuple[Path, int, str]]:
         if match is None:
             continue
         found.append((entry, int(match.group(1)), match.group(2) or ""))
-    # Group by query number, default variant before the _llvm variant.
+    # Group by query number, with the default variant before suffixed variants.
     found.sort(key=lambda item: (item[1], item[2]))
     return found
 

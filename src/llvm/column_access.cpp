@@ -300,6 +300,21 @@ llvm::Value* DualIndexAccess::emit_column_data(llvm::IRBuilder<>& builder,
   }
 }
 
+llvm::Value* DualIndexAccess::emit_column_physical_row_index(
+  llvm::IRBuilder<>& builder, ColumnRefExpression const& column_ref_expr) const
+{
+  AccessPlan const& plan = column_plan(column_ref_expr.column_idx());
+  if (plan.route == AccessRoute::gather_pos_list) {
+    llvm::Type* i32_ty = llvm::Type::getInt32Ty(builder.getContext());
+    return emit_slot_value(builder, plan.row_slot, i32_ty);
+  }
+
+  DBCOMPILER_EXPECTS(plan.row_slot.codec == CodecKind::plain,
+                     "DualIndexAccess: physical row requested for a compressed data buffer",
+                     NotImplementedError);
+  return global_idx_;
+}
+
 llvm::Value* DualIndexAccess::emit_column_varlen_slot_ptr(
   llvm::IRBuilder<>& builder, ColumnRefExpression const& column_ref_expr) const
 {
@@ -320,8 +335,7 @@ llvm::Value* DualIndexAccess::emit_column_varlen_slot_ptr(
 
   // varlen_slot_ptr = &cols->buffer_ptr[plan.varlen_slot]
   // 0: struct object, 0: .buffer_ptr, slot: [plan.varlen_slot].
-  return builder.CreateInBoundsGEP(
-    layout_ty, cols_, {zero, zero, slot}, "str_varlen_slot_ptr");
+  return builder.CreateInBoundsGEP(layout_ty, cols_, {zero, zero, slot}, "str_varlen_slot_ptr");
 }
 
 llvm::Value* DualIndexAccess::emit_column_validity(llvm::IRBuilder<>& builder,

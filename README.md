@@ -88,7 +88,7 @@ The install is editable: edits to the Python sources take effect immediately, an
 Python query plans live in `queries/` next to their C++ siblings. The shared TPC-H runner loads the required table projections, compiles and times the selected plan, and verifies it against the reference output:
 
 ```bash
-python queries/tpch.py 1 <dataset_dir> <reference_dir>
+python queries/tpch.py <1|2|3|4|5|6|7|9|10|12|15|19|20|21> <dataset_dir> <reference_dir>
 ```
 
 ## Documentation

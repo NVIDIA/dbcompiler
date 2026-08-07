@@ -20,11 +20,14 @@
 #include <rmm/resource_ref.hpp>
 
 #include <memory>
+#include <span>
 #include <vector>
 
 namespace dbcompiler {
 
 class Catalog;
+
+using PipelineId = SizeType;
 
 /**
  * @brief Everything an operator needs from the run it is being built for.
@@ -38,6 +41,15 @@ struct RunContext {
   Catalog const* catalog;
   /// Maximum rows per scan chunk; see `TableScanOperator`.
   SizeType chunk_size;
+  /**
+   * @brief Sink operators of pipelines that have already run, in pipeline order.
+   *
+   * A later pipeline may refer to a typed endpoint such as a join build or probe, while a generic
+   * continuation source narrows its endpoint to `ResultSink`. Releasable entries are set to null
+   * during the run. A blueprint that consults an earlier endpoint must declare the corresponding
+   * execution dependency so the endpoint remains alive while the constructed operator uses it.
+   */
+  std::span<Operator* const> pipeline_endpoints;
   /// Stream for construction-time device work, such as initializing an operator's global state.
   /// execute() receives its stream separately from the pipeline driver.
   rmm::cuda_stream_view stream;
@@ -71,6 +83,46 @@ class OperatorBlueprint {
   [[nodiscard]] virtual CodeContainer* code_container() { return nullptr; }
 
   /**
+   * @brief Whether an operator built from this blueprint must end its pipeline.
+   *
+   * A pipeline sink consumes the complete upstream stream and must be the pipeline's final
+   * operator. After execution, the runtime retains the sink as the pipeline endpoint so later
+   * pipelines can access its table result or operator-specific state.
+   */
+  [[nodiscard]] virtual bool is_pipeline_sink() const { return false; }
+
+  /**
+   * @brief Whether the completed sink supports transferring ownership of a table result.
+   *
+   * A result sink must also be a pipeline sink and implement `ResultSink`. Lowering may consume its
+   * result to start a continuation pipeline, and the final pipeline must end with one so query
+   * execution can return its result.
+   */
+  [[nodiscard]] virtual bool is_result_sink() const { return false; }
+
+  /**
+   * @brief Whether the completed sink supports borrowing table views without consuming its result.
+   *
+   * A borrowable result sink must also be a pipeline sink and implement `BorrowableResultSink`.
+   * Lowering uses it as the source of reusable continuation pipelines. The sink must remain alive
+   * until every pipeline consuming one of its views has finished.
+   */
+  [[nodiscard]] virtual bool is_borrowable_result_sink() const { return false; }
+
+  /**
+   * @brief Lists earlier pipelines whose endpoints or storage this operator may access.
+   *
+   * Include every earlier endpoint used while constructing, executing, or finalizing the operator,
+   * as well as every earlier endpoint that owns input buffers the operator reads. Lowering supplies
+   * input-storage owners from per-column provenance. The physical pipeline builder validates that
+   * each ID refers to a completed earlier pipeline and keeps the dependency until the containing
+   * pipeline finishes.
+   *
+   * @return Pipeline IDs required through completion of the containing pipeline.
+   */
+  [[nodiscard]] virtual std::vector<PipelineId> execution_dependencies() const { return {}; }
+
+  /**
    * @brief Builds a fresh operator for one run.
    *
    * @param[in] context Inputs specific to this run; must outlive the returned operator.
@@ -87,6 +139,19 @@ class OperatorBlueprint {
  */
 struct Pipeline {
   std::vector<std::unique_ptr<OperatorBlueprint>> operators;
+  /**
+   * @brief Earlier pipelines whose endpoint or storage may be accessed before this one completes.
+   *
+   * The physical builder stores the deduplicated union of the operators'
+   * `execution_dependencies()` declarations here.
+   */
+  std::vector<PipelineId> execution_dependencies;
+  /**
+   * @brief Earlier pipelines owning storage retained by this pipeline's completed endpoint.
+   *
+   * These dependencies remain after pipeline completion and end when the endpoint is destroyed.
+   */
+  std::vector<PipelineId> retained_provenance_dependencies;
 };
 
 }  // namespace dbcompiler

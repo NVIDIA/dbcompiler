@@ -78,27 +78,23 @@ class Operator {
   virtual void finalize(rmm::cuda_stream_view /* stream */, rmm::device_async_resource_ref /* mr */)
   {
   }
-};
-
-/**
- * @brief Implemented by operators that collect a result for the caller.
- *
- * Most operators hand their rows downstream and keep nothing. A few instead gather an answer that
- * someone outside the pipeline wants, and hold it until asked. Stating that difference in the type
- * system lets a caller take the result from an operator it knows nothing else about, and keeps the
- * operators with nothing to hand back from advertising a result they cannot produce.
- */
-class ResultSink {
- public:
-  virtual ~ResultSink() = default;
 
   /**
-   * @brief Hands the collected result to the caller.
+   * @brief Releases resources needed only while dependent pipelines execute.
    *
-   * Callable once the operator's pipeline has finished, and only once: the result is moved out
-   * rather than copied.
+   * The runtime may call this at most once after `finalize()` and after every pipeline that uses
+   * this endpoint as an execution dependency has finished. The endpoint itself remains alive
+   * because a table still borrows its storage or because it holds a result that has not yet been
+   * extracted.
+   *
+   * For example, `JoinBuildOperator` releases its hash-table slots and Bloom filter after all
+   * probes finish, while preserving the build rows referenced by join output tables.
+   *
+   * A subclass must preserve every buffer reachable from previously produced tables and every
+   * result still available through `ResultSink` or `BorrowableResultSink`. The default
+   * implementation releases nothing.
    */
-  [[nodiscard]] virtual std::unique_ptr<Table> release_result() = 0;
+  virtual void release_execution_state() {}
 };
 
 class CodeContainer;

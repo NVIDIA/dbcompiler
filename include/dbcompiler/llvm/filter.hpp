@@ -25,7 +25,7 @@ class Expression;
  * @brief Emits the dual-index filter_predicate module for `root` and serializes it to LLVM bitcode
  * bytes ready to feed into libNVVM.
  *
- * Dual-index ABI: `(cols, shared_base, local_idx, global_idx) -> i1`.
+ * Dual-index ABI: `(cols, shared_base, local_idx, global_idx) -> i32`, returning zero or one.
  *
  * This is the entry point for callers that lower an Expression AST and hand the resulting bitcode
  * to FilterCodeContainer (or the fused reduce/groupby containers) as an NvvmSource.

@@ -49,6 +49,11 @@ class DistinctKeyInnerJoinProbeCodeContainer : public CodeContainer {
    */
   DistinctKeyInnerJoinProbeCodeContainer(NvrtcSource left_hasher, NvrtcSource predicate);
 
+  /**
+   * @brief Captures LLVM bitcode probe fragments and links them with the distinct-key kernel.
+   */
+  DistinctKeyInnerJoinProbeCodeContainer(NvvmSource left_hasher, NvvmSource predicate);
+
   [[nodiscard]] CUfunction probe_kernel() const;
 
   /**
@@ -125,6 +130,11 @@ class GenericInnerJoinProbeCodeContainer : public CodeContainer {
    * @param[in] predicate   Source defining `row_predicate(left, right)`.
    */
   GenericInnerJoinProbeCodeContainer(NvrtcSource left_hasher, NvrtcSource predicate);
+
+  /**
+   * @brief Captures LLVM bitcode probe fragments and links them with the generic-inner kernels.
+   */
+  GenericInnerJoinProbeCodeContainer(NvvmSource left_hasher, NvvmSource predicate);
 
   [[nodiscard]] CUfunction count_kernel() const;
   [[nodiscard]] CUfunction emit_kernel() const;

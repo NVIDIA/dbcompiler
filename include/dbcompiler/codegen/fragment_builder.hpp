@@ -31,13 +31,13 @@ namespace dbcompiler {
  * base is in scope (so the side can read staged tiles), and which row index applies.
  */
 enum class FragmentKind {
-  filter_predicate,           ///< `bool (cols, shared_base, local_idx, global_idx)`
+  filter_predicate,           ///< `unsigned int (cols, shared_base, local_idx, global_idx)`
   row_hash,                   ///< `unsigned int (cols, shared_base, local_idx, global_idx)`
-  row_equal,                  ///< `bool (lhs_cols, shared_base, lhs_*, rhs_cols, rhs_global_idx)`
+  row_equal,                  ///< `unsigned int (lhs_cols, shared_base, lhs_*, rhs_cols, rhs_idx)`
   groupby_aggregate_update,   ///< `void (state, cols, shared_base, local_idx, global_idx)`
   reduce_aggregate_update,    ///< `void (cols, shared_base, local_idx, global_idx, aggregate)`
   groupby_aggregate_extract,  ///< `void (input_cols, input_global_idx, state, output_columns, ...)`
-  join_row_predicate,         ///< `bool (left_cols, left_shared, left_*, right_cols, right_row)`
+  join_row_predicate,         ///< `unsigned int (left_cols, left_shared, left_*, right_cols, ...)`
   rle_probe_residual,         ///< `bool (build_cols, build_row, probe_cols, probe_row)`
 };
 

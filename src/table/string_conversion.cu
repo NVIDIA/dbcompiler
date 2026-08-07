@@ -16,6 +16,7 @@
 #include <dbcompiler/utilities/helper.hpp>
 
 #include <rmm/device_buffer.hpp>
+#include <rmm/device_scalar.hpp>
 #include <rmm/device_uvector.hpp>
 
 #include <cub/block/block_reduce.cuh>
@@ -29,6 +30,84 @@ namespace {
 
 constexpr int block_size    = 128;
 constexpr int max_grid_size = 10000;
+
+__global__ void compact_varlen_plan_kernel(unsigned long long* string_views,
+                                           SizeType num_rows,
+                                           uint8_t const* validity,
+                                           unsigned long long* block_offsets,
+                                           unsigned long long* total_output_size)
+{
+  using BlockReduce = cub::BlockReduce<unsigned long long, block_size>;
+  __shared__ typename BlockReduce::TempStorage reduce_storage;
+
+  unsigned long long thread_total = 0;
+  for (SizeType row_idx = blockIdx.x * blockDim.x + threadIdx.x; row_idx < num_rows;
+       row_idx += gridDim.x * blockDim.x) {
+    if (validity != nullptr && validity[row_idx] == 0) {
+      string_views[row_idx] = 0;
+      continue;
+    }
+    unsigned long long const word = string_views[row_idx];
+    unsigned short const length   = string_length(word);
+    if (length > short_string_inline_max_len) { thread_total += align_varlen_size(length); }
+  }
+
+  unsigned long long const block_total = BlockReduce(reduce_storage).Sum(thread_total);
+  if (threadIdx.x == 0) {
+    unsigned long long const previous_total = atomicAdd(total_output_size, block_total);
+    block_offsets[blockIdx.x]               = previous_total;
+  }
+}
+
+__global__ void compact_varlen_scatter_kernel(unsigned long long* string_views,
+                                              SizeType num_rows,
+                                              char const* source_varlen,
+                                              char* output_varlen,
+                                              unsigned long long const* block_offsets)
+{
+  using BlockScan = cub::BlockScan<unsigned long long, block_size>;
+  __shared__ typename BlockScan::TempStorage scan_storage;
+  __shared__ unsigned long long block_write_offset;
+
+  if (threadIdx.x == 0) { block_write_offset = block_offsets[blockIdx.x]; }
+  __syncthreads();
+
+  for (SizeType base_row_idx = blockIdx.x * blockDim.x; base_row_idx < num_rows;
+       base_row_idx += gridDim.x * blockDim.x) {
+    SizeType const row_idx = base_row_idx + threadIdx.x;
+
+    unsigned long long contribution = 0;
+    unsigned long long word         = 0;
+    unsigned short length           = 0;
+    if (row_idx < num_rows) {
+      word   = string_views[row_idx];
+      length = string_length(word);
+      if (length > short_string_inline_max_len) { contribution = align_varlen_size(length); }
+    }
+
+    unsigned long long thread_prefix;
+    unsigned long long block_aggregate;
+    BlockScan(scan_storage).ExclusiveSum(contribution, thread_prefix, block_aggregate);
+
+    if (contribution > 0) {
+      unsigned long long const new_offset = block_write_offset + thread_prefix;
+      unsigned long long const old_offset = string_offset(word);
+      auto const* source_words = reinterpret_cast<unsigned int const*>(source_varlen + old_offset);
+      auto* destination_words  = reinterpret_cast<unsigned int*>(output_varlen + new_offset);
+      unsigned int const num_words = static_cast<unsigned int>(contribution) / 4;
+      for (unsigned int word_idx = 0; word_idx < num_words; ++word_idx) {
+        destination_words[word_idx] = source_words[word_idx];
+      }
+      string_views[row_idx] = make_string_view(length, new_offset);
+    }
+
+    // BlockScan has no trailing barrier. Finish every read of the current tile's base before
+    // thread 0 advances it for the next tile.
+    __syncthreads();
+    if (threadIdx.x == 0) { block_write_offset += block_aggregate; }
+    __syncthreads();
+  }
+}
 
 // offsets_plan_kernel and offsets_scatter_kernel are launched with the same grid and iterate
 // rows with the same block-strided tile mapping, so the per-block varlen totals recorded by the
@@ -183,6 +262,41 @@ __global__ void views_to_chars_scatter_kernel(unsigned long long const* views,
 }
 
 }  // namespace
+
+std::unique_ptr<rmm::device_buffer> compact_string_varlen(void* string_views,
+                                                          SizeType num_rows,
+                                                          void const* source_varlen,
+                                                          void const* validity,
+                                                          rmm::cuda_stream_view stream,
+                                                          rmm::device_async_resource_ref mr)
+{
+  if (num_rows == 0 || source_varlen == nullptr) { return nullptr; }
+  SizeType const grid_size = std::min(divide_round_up(num_rows, static_cast<SizeType>(block_size)),
+                                      static_cast<SizeType>(max_grid_size));
+
+  rmm::device_uvector<unsigned long long> block_offsets(grid_size, stream, mr);
+  rmm::device_scalar<unsigned long long> total_output_size(0, stream, mr);
+
+  compact_varlen_plan_kernel<<<grid_size, block_size, 0, stream.value()>>>(
+    static_cast<unsigned long long*>(string_views),
+    num_rows,
+    static_cast<uint8_t const*>(validity),
+    block_offsets.data(),
+    total_output_size.data());
+
+  std::size_t const compacted_size = static_cast<std::size_t>(total_output_size.value(stream));
+  if (compacted_size == 0) { return nullptr; }
+
+  auto output_varlen = std::make_unique<rmm::device_buffer>(compacted_size, stream, mr);
+  compact_varlen_scatter_kernel<<<grid_size, block_size, 0, stream.value()>>>(
+    static_cast<unsigned long long*>(string_views),
+    num_rows,
+    static_cast<char const*>(source_varlen),
+    static_cast<char*>(output_varlen->data()),
+    block_offsets.data());
+
+  return output_varlen;
+}
 
 // offsets + chars -> dbcompiler StringViews.
 // High-level algorithm (two GPU passes plus a small scan):

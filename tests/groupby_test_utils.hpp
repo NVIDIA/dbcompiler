@@ -87,7 +87,7 @@ inline std::string int32_comparator_source(unsigned int key_slot)
 
 using namespace dbcompiler;
 
-extern "C" __device__ bool row_equal(ColumnLayout const* lhs_cols,
+extern "C" __device__ unsigned int row_equal(ColumnLayout const* lhs_cols,
                                      void const* shared_base,
                                      unsigned int lhs_local_idx,
                                      unsigned int lhs_global_idx,
@@ -193,7 +193,7 @@ inline std::string even_key_filter_source(unsigned int key_slot)
 
 using namespace dbcompiler;
 
-extern "C" __device__ bool filter_predicate(ColumnLayout const* cols,
+extern "C" __device__ unsigned int filter_predicate(ColumnLayout const* cols,
                                             void const* shared_base,
                                             unsigned int local_idx,
                                             unsigned int global_idx) {{
@@ -233,7 +233,7 @@ inline std::string string_key_comparator_source(unsigned int key_slot, unsigned 
 
 using namespace dbcompiler;
 
-extern "C" __device__ bool row_equal(ColumnLayout const* lhs_cols,
+extern "C" __device__ unsigned int row_equal(ColumnLayout const* lhs_cols,
                                      void const* shared_base,
                                      unsigned int lhs_local_idx,
                                      unsigned int lhs_global_idx,

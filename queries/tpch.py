@@ -21,6 +21,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import datetime
 import math
 import numbers
 import pathlib
@@ -33,6 +34,8 @@ from decimal import Decimal
 import dbcompiler as dbc
 
 default_soft_row_limit = 200_000_000
+reference_relative_tolerance = Decimal("0.01")
+reference_absolute_tolerance = Decimal("0.01")
 
 
 def _table_column_types(identifier: dbc.DataType) -> dict[str, dict[str, dbc.DataType]]:
@@ -170,19 +173,15 @@ class QueryInput:
 
 @dataclass(frozen=True)
 class Query:
-    """A DBCompiler plan and the observable result metadata needed by the shared runner."""
+    """An execution-ready DBCompiler plan and result metadata for the shared runner."""
 
     plan: dbc.PlanNode
     inputs: tuple[QueryInput, ...]
-    order_by: tuple[int, ...]
+    limit: int | None
 
     @property
     def output_columns(self) -> tuple[str, ...]:
         return self.plan.result_column_names
-
-    @property
-    def order_by_columns(self) -> tuple[str, ...]:
-        return tuple(self.output_columns[column_idx] for column_idx in self.order_by)
 
 
 class QueryBuilder:
@@ -203,32 +202,45 @@ class QueryBuilder:
         if not projected_columns:
             raise ValueError(f"TPC-H scan of {table_name!r} must project at least one column")
 
+        projected_schema = tuple(schema(table_name, projected_columns, identifier_type))
         existing_input = self._inputs.get(table_name)
         if existing_input is None:
-            projected_schema = tuple(
-                schema(table_name, projected_columns, identifier_type)
-            )
             self._session.register_table(table_name, projected_schema)
             existing_input = QueryInput(table_name, projected_schema)
             self._inputs[table_name] = existing_input
-        elif existing_input.column_names != projected_columns:
-            raise NotImplementedError(
-                f"TPC-H query scans table {table_name!r} with multiple projections; "
-                "use one shared projection until catalog aliases are supported"
-            )
+        else:
+            registered_columns = dict(existing_input.schema)
+            unavailable_columns = [
+                column_name
+                for column_name, data_type in projected_schema
+                if registered_columns.get(column_name) != data_type
+            ]
+            if unavailable_columns:
+                raise NotImplementedError(
+                    f"TPC-H query adds columns or changes types in a later scan of "
+                    f"{table_name!r}: {unavailable_columns}; declare the widest projection first"
+                )
 
-        return dbc.TableScanNode(table_name, existing_input.schema)
+        return dbc.TableScanNode(table_name, projected_schema)
 
     def query(
         self,
         plan: dbc.PlanNode,
-        order_by: Sequence[str | int] = (),
+        *,
+        limit: int | None = None,
     ) -> Query:
-        """Finish a query definition with optional result ordering."""
+        """Package a completed plan and an optional post-execution row limit.
+
+        The plan must already contain any required ordering. The limit remains runner metadata
+        until DBCompiler provides a plan node that can apply it during execution.
+        """
         if not plan.output_columns:
             raise ValueError("TPC-H query must produce at least one output column")
-        ordering = tuple(plan.column_index(identifier) for identifier in order_by)
-        return Query(plan, tuple(self._inputs.values()), ordering)
+        if limit is not None and (isinstance(limit, bool) or not isinstance(limit, int)):
+            raise TypeError("TPC-H query limit must be a positive integer or None")
+        if limit is not None and limit < 1:
+            raise ValueError("TPC-H query limit must be a positive integer or None")
+        return Query(plan, tuple(self._inputs.values()), limit)
 
 
 QueryFactory = Callable[[QueryBuilder], Query]
@@ -236,25 +248,60 @@ QueryFactory = Callable[[QueryBuilder], Query]
 
 def _registered_query_factories() -> dict[int, QueryFactory]:
     if __package__:
-        from . import tpch_q1, tpch_q6
+        from . import (
+            tpch_q1,
+            tpch_q2,
+            tpch_q3,
+            tpch_q4,
+            tpch_q5,
+            tpch_q6,
+            tpch_q7,
+            tpch_q9,
+            tpch_q10,
+            tpch_q12,
+            tpch_q15,
+            tpch_q19,
+            tpch_q20,
+            tpch_q21,
+        )
     else:
         import tpch_q1
+        import tpch_q2
+        import tpch_q3
+        import tpch_q4
+        import tpch_q5
         import tpch_q6
+        import tpch_q7
+        import tpch_q9
+        import tpch_q10
+        import tpch_q12
+        import tpch_q15
+        import tpch_q19
+        import tpch_q20
+        import tpch_q21
 
-    return {1: tpch_q1.build_query, 6: tpch_q6.build_query}
+    return {
+        1: tpch_q1.build_query,
+        2: tpch_q2.build_query,
+        3: tpch_q3.build_query,
+        4: tpch_q4.build_query,
+        5: tpch_q5.build_query,
+        6: tpch_q6.build_query,
+        7: tpch_q7.build_query,
+        9: tpch_q9.build_query,
+        10: tpch_q10.build_query,
+        12: tpch_q12.build_query,
+        15: tpch_q15.build_query,
+        19: tpch_q19.build_query,
+        20: tpch_q20.build_query,
+        21: tpch_q21.build_query,
+    }
 
 
 def _positive_int(text: str) -> int:
     value = int(text)
     if value < 1:
         raise argparse.ArgumentTypeError("must be at least 1")
-    return value
-
-
-def _nonnegative_float(text: str) -> float:
-    value = float(text)
-    if not math.isfinite(value) or value < 0:
-        raise argparse.ArgumentTypeError("must be a finite nonnegative number")
     return value
 
 
@@ -284,18 +331,6 @@ def parse_cmd_arguments(argv: Sequence[str] | None = None) -> argparse.Namespace
         default=5,
         help="Number of timed executions (default: 5)",
     )
-    parser.add_argument(
-        "--rtol",
-        type=_nonnegative_float,
-        default=1e-2,
-        help="Relative numeric comparison tolerance (default: 1e-2)",
-    )
-    parser.add_argument(
-        "--atol",
-        type=_nonnegative_float,
-        default=1e-2,
-        help="Absolute numeric comparison tolerance (default: 1e-2)",
-    )
     return parser.parse_args(argv)
 
 
@@ -314,22 +349,32 @@ def _to_decimal(value: object) -> Decimal | None:
     return None
 
 
-def _cells_match(got: object, expected: object, rtol: Decimal, atol: Decimal) -> bool:
+def _cells_match(got: object, expected: object) -> bool:
+    if isinstance(got, datetime.datetime) and isinstance(expected, datetime.datetime):
+        return got == expected
+    if isinstance(got, datetime.date) and isinstance(expected, datetime.date):
+        got_date = got.date() if isinstance(got, datetime.datetime) else got
+        expected_date = expected.date() if isinstance(expected, datetime.datetime) else expected
+        return got_date == expected_date
+
     got_number = _to_decimal(got)
     expected_number = _to_decimal(expected)
     if got_number is not None and expected_number is not None:
-        return abs(got_number - expected_number) <= atol + rtol * abs(expected_number)
+        return abs(got_number - expected_number) <= (
+            reference_absolute_tolerance
+            + reference_relative_tolerance * abs(expected_number)
+        )
     if isinstance(got, numbers.Real) and isinstance(expected, numbers.Real):
         if math.isnan(float(got)) and math.isnan(float(expected)):
             return True
     return bool(got == expected)
 
 
-def compare_to_reference(df, reference_path: pathlib.Path, rtol: float, atol: float) -> int:
+def compare_to_reference(df, reference_path: pathlib.Path) -> int:
     """Order-sensitively compare a result against a reference and return mismatch count.
 
-    Numeric cells match within ``atol + rtol * abs(expected)``. Other cells must match exactly.
-    The first ten cell mismatches are printed. Column names are reported but values are compared
+    Numeric cells match within ``0.01 + 0.01 * abs(expected)``. Other cells must match exactly. The
+    first ten cell mismatches are printed. Column names are reported but values are compared
     positionally, matching ``scripts/run_queries.py``.
     """
     import pyarrow.parquet as pq
@@ -344,8 +389,6 @@ def compare_to_reference(df, reference_path: pathlib.Path, rtol: float, atol: fl
         print(f"row count mismatch: got {len(df)}, expected {len(reference)}")
         return abs(len(df) - len(reference)) + 1
 
-    relative_tolerance = Decimal(str(rtol))
-    absolute_tolerance = Decimal(str(atol))
     max_listed_mismatches = 10
     num_mismatches = 0
     for column_idx, column_name in enumerate(reference.columns):
@@ -354,7 +397,7 @@ def compare_to_reference(df, reference_path: pathlib.Path, rtol: float, atol: fl
         for row_idx, (got, expected) in enumerate(
             zip(got_column, expected_column, strict=True)
         ):
-            if not _cells_match(got, expected, relative_tolerance, absolute_tolerance):
+            if not _cells_match(got, expected):
                 num_mismatches += 1
                 if num_mismatches <= max_listed_mismatches:
                     print(
@@ -383,8 +426,6 @@ def run_query(
     dataset_dir: pathlib.Path,
     reference_dir: pathlib.Path,
     num_runs: int = 5,
-    rtol: float = 1e-2,
-    atol: float = 1e-2,
     soft_row_limit: int = default_soft_row_limit,
 ) -> int:
     """Build, run, and verify one registered query; return a process-style status code."""
@@ -423,11 +464,11 @@ def run_query(
     if result is None:
         raise RuntimeError("query execution produced no result")
     dataframe = result.to_cudf(query.output_columns)
-    if query.order_by:
-        dataframe = dataframe.sort_values(list(query.order_by_columns))
+    if query.limit is not None:
+        dataframe = dataframe.head(query.limit)
     dataframe = dataframe.to_pandas()
 
-    num_mismatches = compare_to_reference(dataframe, reference_path, rtol, atol)
+    num_mismatches = compare_to_reference(dataframe, reference_path)
     if num_mismatches:
         print(f"verification FAILED: {num_mismatches} cell(s) differ beyond tolerance")
         return 1
@@ -442,8 +483,6 @@ def main(argv: Sequence[str] | None = None) -> int:
         dataset_dir=args.dataset_dir,
         reference_dir=args.reference_dir,
         num_runs=args.num_runs,
-        rtol=args.rtol,
-        atol=args.atol,
     )
 
 

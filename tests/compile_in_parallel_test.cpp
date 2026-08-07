@@ -40,7 +40,7 @@ dbcompiler::NvrtcSource make_predicate(std::string const& body)
   std::string source =
     "#include <dbcompiler/compression/for_bitpack_device.cuh>\n"
     "using namespace dbcompiler;\n"
-    "extern \"C\" __device__ bool filter_predicate(\n"
+    "extern \"C\" __device__ unsigned int filter_predicate(\n"
     "    ColumnLayout const* cols, void const* shared_base,\n"
     "    unsigned int local_idx, unsigned int global_idx) {\n"
     "  " +

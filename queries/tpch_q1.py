@@ -59,4 +59,5 @@ def build_query(builder: tpch.QueryBuilder) -> tpch.Query:
             dbc.count().alias("count_order"),
         ],
     )
-    return builder.query(plan, order_by=["l_returnflag", "l_linestatus"])
+    plan = dbc.SortNode(plan, ["l_returnflag", "l_linestatus"])
+    return builder.query(plan)

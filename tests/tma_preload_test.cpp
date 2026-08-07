@@ -168,7 +168,7 @@ extern "C" __device__ void aggregate_update(ColumnLayout const* cols,
 
 using namespace dbcompiler;
 
-extern "C" __device__ bool filter_predicate(ColumnLayout const* cols,
+extern "C" __device__ unsigned int filter_predicate(ColumnLayout const* cols,
                                             void const* shared_base,
                                             unsigned int local_idx,
                                             unsigned int global_idx) {

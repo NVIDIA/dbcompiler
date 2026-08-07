@@ -14,6 +14,7 @@
 
 #include <dbcompiler/ltoir_module.hpp>
 #include <dbcompiler/operator/base.hpp>
+#include <dbcompiler/operator/result_sink.hpp>
 #include <dbcompiler/table/table.hpp>
 #include <dbcompiler/types.hpp>
 
@@ -112,11 +113,11 @@ class GlobalGroupbyCodeContainer : public CodeContainer {
  * release_result(). execute() is thread-safe; callers must ensure no execute() call is in
  * flight when finalize() starts.
  *
- * `key_input_column_indices[i]` identifies the input column that backs output key column `i`.
- * The mapped input column's DataType must match `key_column_types[i]` for every chunk passed to
- * execute(). The mapping is required even for fixed-width keys so the API has a single contract;
- * it is essential for STRING keys because final varlen gather resolves extracted string
- * references against the stored source chunks.
+ * `key_input_column_indices[i]` identifies the input column that backs output key column `i`, or
+ * is `no_key_input_column` for a derived fixed-width key. An ordinary mapped input column's
+ * DataType must match `key_column_types[i]` for every chunk passed to execute(). STRING keys always
+ * require a mapped source because final varlen gather resolves extracted string references against
+ * the stored source chunks.
  */
 class GlobalGroupbyOperator : public Operator, public ResultSink {
  public:
@@ -125,7 +126,8 @@ class GlobalGroupbyOperator : public Operator, public ResultSink {
    *
    * @param[in] code                     Compiled fragments and kernels; must outlive this object.
    * @param[in] agg_state_size           Size in bytes of the opaque aggregate state per group.
-   * @param[in] key_input_column_indices Input column index for each output key column.
+   * @param[in] key_input_column_indices Backing input column or `no_key_input_column` for each
+   *                                     output key.
    * @param[in] key_column_types         Schema of the output key columns.
    * @param[in] output_agg_column_types  Schema of the aggregate output columns.
    * @param[in] preload_columns          Input column indices to stage into the shared-memory TMA

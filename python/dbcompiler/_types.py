@@ -10,7 +10,7 @@
 
 """Factory helpers for :class:`dbcompiler.DataType` schema entries."""
 
-from dbcompiler._dbcompiler import DataType, make_data_type
+from dbcompiler._native import DataType, make_data_type
 
 TypeId = DataType.TypeId
 

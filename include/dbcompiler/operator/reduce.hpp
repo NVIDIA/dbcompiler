@@ -14,6 +14,7 @@
 
 #include <dbcompiler/ltoir_module.hpp>
 #include <dbcompiler/operator/base.hpp>
+#include <dbcompiler/operator/result_sink.hpp>
 #include <dbcompiler/table/table.hpp>
 #include <dbcompiler/types.hpp>
 
@@ -66,9 +67,10 @@ constexpr SizeType reduce_default_tile_rows = 1024;
  *
  * Filtered constructor overloads link a filtered accumulate kernel that calls
  * `filter_predicate(cols, shared_base, local_idx, global_idx)` per row and only invokes
- * `aggregate_update` when it returns true (filter+aggregate fusion). Overloads without an explicit
- * filter source link a filter-free accumulate kernel, so unfiltered callers do not need to provide
- * or compile a match-all predicate.
+ * `aggregate_update` when it returns nonzero (filter+aggregate fusion). The predicate's external
+ * result type is `uint32_t`. Overloads without an explicit filter source link a filter-free
+ * accumulate kernel, so unfiltered callers do not need to provide or compile a match-all
+ * predicate.
  */
 class ReduceCodeContainer : public CodeContainer {
  public:
@@ -107,7 +109,7 @@ class ReduceCodeContainer : public CodeContainer {
    * @param[in] update_source  NVRTC source defining `aggregate_update`.
    * @param[in] merge_source   NVRTC source defining `aggregate_merge`.
    * @param[in] extract_source NVRTC source defining `aggregate_extract`.
-   * @param[in] filter_source  NVRTC source defining `filter_predicate`.
+   * @param[in] filter_source  NVRTC source defining 32-bit `filter_predicate`.
    */
   ReduceCodeContainer(NvrtcSource init_source,
                       NvrtcSource update_source,
@@ -125,7 +127,7 @@ class ReduceCodeContainer : public CodeContainer {
    *
    * @param[in] agg_source     LLVM bitcode defining `aggregate_init`, `aggregate_update`,
    *                           `aggregate_merge`, and `aggregate_extract`.
-   * @param[in] filter_source  LLVM bitcode defining `filter_predicate`.
+   * @param[in] filter_source  LLVM bitcode defining 32-bit `filter_predicate`.
    */
   ReduceCodeContainer(NvvmSource agg_source, NvvmSource filter_source);
 

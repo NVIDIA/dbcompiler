@@ -14,6 +14,7 @@
 #include <dbcompiler/compression/rle.hpp>
 #include <dbcompiler/error.hpp>
 #include <dbcompiler/table/column.hpp>
+#include <dbcompiler/table/string_conversion.hpp>
 #include <dbcompiler/utilities/helper.hpp>
 
 #include <rmm/device_buffer.hpp>
@@ -238,6 +239,40 @@ void Column::decode_rle_run_ends(rmm::cuda_stream_view stream, rmm::device_async
   data_.replace_subtree(rle_run_ends_offset, std::move(boundaries));
 }
 
+void Column::decode_rle_to_pos_list(rmm::cuda_stream_view stream, rmm::device_async_resource_ref mr)
+{
+  DBCOMPILER_EXPECTS(data_.spec().kind() == CodecKind::rle,
+                     "Column::decode_rle_to_pos_list: column is not RLE-encoded");
+  DBCOMPILER_EXPECTS(pos_list_ != nullptr,
+                     "Column::decode_rle_to_pos_list: requires a position list");
+  DBCOMPILER_EXPECTS(type_.type_id() == DataType::INT64,
+                     "Column::decode_rle_to_pos_list: RLE decode supports only INT64 columns",
+                     NotImplementedError);
+  // The binary search below lands on an arbitrary boundary, so delta-bitpacked ones are restored
+  // first. This is the column's first use of them, and afterwards it is an ordinary RLE tree.
+  decode_rle_run_ends(stream, mr);
+
+  unsigned int const num_runs = data_.slot(rle_node_offset).metadata.rle.num_runs;
+
+  // Map each logical row to its run index; this is the new position list into the run values.
+  auto run_index_pos_list = PositionList::from_device_uvector(gather_rle_run_indices(
+    static_cast<SizeType const*>(data_.slot(rle_run_ends_offset).buffer.data()),
+    num_runs,
+    pos_list_->indices(),
+    num_rows_,
+    stream,
+    mr));
+
+  // Peel the run values out without copying them, preserving their codec for the later gather. The
+  // gather above still reads the boundaries on `stream`, so order their release after it first.
+  data_.set_stream(stream);
+  data_ = data_.release_subtree(rle_run_values_offset);
+
+  // The gather above still reads the old indices too; order their release after it as well.
+  pos_list_->set_stream(stream);
+  pos_list_ = std::move(run_index_pos_list);
+}
+
 void Column::reindex(std::shared_ptr<PositionList> pos_list)
 {
   DBCOMPILER_EXPECTS(pos_list != nullptr, "reindex: pos_list must not be null");
@@ -246,6 +281,34 @@ void Column::reindex(std::shared_ptr<PositionList> pos_list)
     "reindex: pos_list size exceeds SizeType range");
   num_rows_ = static_cast<SizeType>(pos_list->size());
   pos_list_ = std::move(pos_list);
+}
+
+void Column::gather_varlen(rmm::cuda_stream_view stream, rmm::device_async_resource_ref mr)
+{
+  DBCOMPILER_EXPECTS(type_.type_id() == DataType::STRING,
+                     "Column::gather_varlen requires a STRING column");
+  DBCOMPILER_EXPECTS(pos_list_ == nullptr,
+                     "Column::gather_varlen requires directly indexed StringView data");
+  DBCOMPILER_EXPECTS(data_.spec().is_plain(),
+                     "Column::gather_varlen requires plain StringView data",
+                     NotImplementedError);
+
+  // Offsets are rewritten in place, so borrowed StringView words first become mutable. Copying a
+  // borrowed validity mask at the same ownership boundary makes the complete STRING column
+  // independent, not only its data/varlen pair.
+  if (!owns_data()) {
+    data_.set_stream(stream);
+    data_ = data_.copy(stream, mr);
+  }
+  if (!validity_.empty() && !validity_.owns()) {
+    validity_.set_stream(stream);
+    validity_ = validity_.copy(stream, mr);
+  }
+
+  if (varlen_.owns()) { return; }
+  std::unique_ptr<rmm::device_buffer> gathered_varlen = compact_string_varlen(
+    data_.slot(0).buffer.mutable_data(), num_rows_, varlen(), validity(), stream, mr);
+  varlen_ = gathered_varlen != nullptr ? Buffer{std::move(gathered_varlen)} : Buffer{};
 }
 
 void Column::relocate(rmm::cuda_stream_view stream,

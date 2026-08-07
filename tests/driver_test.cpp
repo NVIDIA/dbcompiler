@@ -21,6 +21,12 @@
 #include <dbcompiler/error.hpp>
 #include <dbcompiler/plan/aggregate.hpp>
 #include <dbcompiler/plan/expression.hpp>
+#include <dbcompiler/plan/filter.hpp>
+#include <dbcompiler/plan/materialize.hpp>
+#include <dbcompiler/plan/project.hpp>
+#include <dbcompiler/plan/reusable_materialize.hpp>
+#include <dbcompiler/plan/semi_join.hpp>
+#include <dbcompiler/plan/sort.hpp>
 #include <dbcompiler/plan/table_scan.hpp>
 #include <dbcompiler/runtime/driver.hpp>
 #include <dbcompiler/table/table.hpp>
@@ -31,6 +37,7 @@
 #include <gtest/gtest.h>
 
 #include <cstdint>
+#include <limits>
 #include <map>
 #include <memory>
 #include <utility>
@@ -39,8 +46,12 @@
 namespace {
 
 using namespace dbcompiler;
+using dbcompiler::test::make_decimal64_column;
 using dbcompiler::test::make_int32_column;
+using dbcompiler::test::make_int64_column;
+using dbcompiler::test::make_string_column;
 using dbcompiler::test::read_column;
+using dbcompiler::test::read_strings;
 
 class DriverTest : public dbcompiler::test::TestWithRmm {
  protected:
@@ -121,6 +132,30 @@ class DriverTest : public dbcompiler::test::TestWithRmm {
     }
     return groups;
   }
+
+  template <typename T>
+  std::vector<T> read_logical_column(Table const& result, SizeType column_idx)
+  {
+    Column const* column = result.column(column_idx);
+    std::vector<T> data  = read_column<T>(column, result.num_rows(), stream());
+    std::shared_ptr<PositionList> const& pos_list = column->pos_list();
+    if (pos_list == nullptr) { return data; }
+
+    std::vector<SizeType> positions(pos_list->size());
+    DBCOMPILER_CUDA_TRY(cudaMemcpyAsync(positions.data(),
+                                        pos_list->indices(),
+                                        positions.size() * sizeof(SizeType),
+                                        cudaMemcpyDeviceToHost,
+                                        stream().value()));
+    stream().synchronize();
+
+    std::vector<T> logical_values;
+    logical_values.reserve(positions.size());
+    for (SizeType const position : positions) {
+      logical_values.push_back(data[position]);
+    }
+    return logical_values;
+  }
 };
 
 TEST_F(DriverTest, CompilesAndExecutesFilteredGroupedAggregate)
@@ -164,6 +199,46 @@ TEST_F(DriverTest, CompilesAndExecutesFilteredGroupedAggregate)
   }
 }
 
+TEST_F(DriverTest, MaterializesSelectedFilteredColumns)
+{
+  std::vector<std::vector<int32_t>> const stores{{0, 1, 2, 3, 1}};
+  std::vector<std::vector<int32_t>> const amounts{{10, 20, 30, 40, 50}};
+  Catalog catalog = make_sales_catalog(stores, amounts);
+
+  std::shared_ptr<TableScanNode> scan =
+    std::make_shared<TableScanNode>("sales", std::vector<std::string>{"store", "amount"});
+  std::shared_ptr<ColumnRefExpression> scan_store =
+    std::make_shared<ColumnRefExpression>(0u, DataType{DataType::INT32});
+  std::shared_ptr<Expression const> predicate = std::make_shared<BinaryExpression>(
+    BinaryOperator::LESS, scan_store, std::make_shared<LiteralExpression>(3));
+  std::shared_ptr<FilterNode> filtered = std::make_shared<FilterNode>(scan, predicate);
+  std::shared_ptr<MaterializeNode> materialized =
+    std::make_shared<MaterializeNode>(filtered, std::vector<SizeType>{0, 1});
+  std::shared_ptr<ColumnRefExpression> store =
+    std::make_shared<ColumnRefExpression>(0u, DataType{DataType::INT32});
+  std::shared_ptr<ColumnRefExpression> amount =
+    std::make_shared<ColumnRefExpression>(1u, DataType{DataType::INT32});
+  AggregationNode plan{materialized,
+                       /*predicate=*/nullptr,
+                       {{amount, AggregationNode::AggregateFunction::SUM}},
+                       {store},
+                       AggregationNode::Tuning{}};
+
+  CompiledQuery query           = compile_plan(plan, catalog);
+  std::unique_ptr<Table> result = query.execute(catalog, stream(), mr());
+  stream().synchronize();
+  ASSERT_NE(result, nullptr);
+
+  std::vector<int32_t> keys = read_column<int32_t>(result->column(0), result->num_rows(), stream());
+  std::vector<int64_t> sums = read_column<int64_t>(result->column(1), result->num_rows(), stream());
+  std::map<int32_t, int64_t> groups;
+  for (SizeType row_idx = 0; row_idx < result->num_rows(); ++row_idx) {
+    groups[keys[row_idx]] = sums[row_idx];
+  }
+  std::map<int32_t, int64_t> const expected{{0, 10}, {1, 70}, {2, 30}};
+  EXPECT_EQ(groups, expected);
+}
+
 TEST_F(DriverTest, UnfilteredAggregateCompiles)
 {
   std::vector<std::vector<int32_t>> const stores{{0, 1, 0, 1, 2}};
@@ -191,6 +266,235 @@ TEST_F(DriverTest, UnfilteredAggregateCompiles)
   }
   std::map<int32_t, int64_t> const expected{{0, 40}, {1, 60}, {2, 50}};
   EXPECT_EQ(groups, expected);
+}
+
+TEST_F(DriverTest, GroupsByYearDerivedFromDateAcrossChunks)
+{
+  Catalog catalog;
+  catalog.register_table(
+    "events", {{"event_date", DataType{DataType::DATE}}, {"amount", DataType{DataType::INT32}}});
+  auto append_partition = [&](std::vector<int32_t> const& dates,
+                              std::vector<int32_t> const& amounts) {
+    std::unique_ptr<rmm::device_buffer> date_buffer =
+      dbcompiler::test::copy_host_to_device(dates, stream());
+    std::vector<std::unique_ptr<Column>> columns;
+    columns.push_back(std::make_unique<Column>(DataType{DataType::DATE},
+                                               static_cast<SizeType>(dates.size()),
+                                               Buffer{std::move(date_buffer)}));
+    columns.push_back(make_int32_column(amounts, stream()));
+    catalog.append_partition("events", dbcompiler::test::make_table(std::move(columns)));
+  };
+  append_partition({-1, 0, 364, 365}, {1, 2, 3, 4});
+  append_partition({-365, 729, 730, 10957}, {5, 6, 7, 8});
+
+  std::shared_ptr<TableScanNode> scan =
+    std::make_shared<TableScanNode>("events", std::vector<std::string>{"event_date", "amount"});
+  std::shared_ptr<ColumnRefExpression> date =
+    std::make_shared<ColumnRefExpression>(0u, DataType{DataType::DATE});
+  std::shared_ptr<UnaryExpression> year =
+    std::make_shared<UnaryExpression>(UnaryOperator::YEAR, date);
+  std::shared_ptr<ColumnRefExpression> amount =
+    std::make_shared<ColumnRefExpression>(1u, DataType{DataType::INT32});
+  AggregationNode plan{scan,
+                       /*predicate=*/nullptr,
+                       {{amount, AggregationNode::AggregateFunction::SUM}},
+                       {year},
+                       AggregationNode::Tuning{}};
+
+  CompiledQuery query = compile_plan(plan, catalog);
+  ExecuteOptions options;
+  options.chunk_size            = 2;
+  std::unique_ptr<Table> result = query.execute(catalog, stream(), mr(), options);
+  stream().synchronize();
+  ASSERT_NE(result, nullptr);
+
+  std::vector<int64_t> years =
+    read_column<int64_t>(result->column(0), result->num_rows(), stream());
+  std::vector<int64_t> sums = read_column<int64_t>(result->column(1), result->num_rows(), stream());
+  std::map<int64_t, int64_t> groups;
+  for (SizeType row_idx = 0; row_idx < result->num_rows(); ++row_idx) {
+    groups[years[row_idx]] = sums[row_idx];
+  }
+  std::map<int64_t, int64_t> const expected{{1969, 6}, {1970, 5}, {1971, 10}, {1972, 7}, {2000, 8}};
+  EXPECT_EQ(groups, expected);
+}
+
+// SELECT store, SUM(amount), COUNT(*) FROM sales GROUP BY store ORDER BY SUM(amount) DESC, store.
+// The aggregation finishes the scan pipeline, so the sort has to run as a second pipeline fed by
+// a transfer-mode ResultEmitter. Execute twice to ensure each run wires fresh sink instances.
+TEST_F(DriverTest, SortsAggregateResultInAContinuationPipeline)
+{
+  std::vector<std::vector<int32_t>> const stores{{2, 0, 1, 2}, {1, 0, 2}};
+  std::vector<std::vector<int32_t>> const amounts{{10, 40, 20, 5}, {30, 2, 1}};
+  Catalog catalog = make_sales_catalog(stores, amounts);
+
+  std::shared_ptr<TableScanNode> scan =
+    std::make_shared<TableScanNode>("sales", std::vector<std::string>{"store", "amount"});
+  std::shared_ptr<ColumnRefExpression> store =
+    std::make_shared<ColumnRefExpression>(0u, DataType{DataType::INT32});
+  std::shared_ptr<ColumnRefExpression> amount =
+    std::make_shared<ColumnRefExpression>(1u, DataType{DataType::INT32});
+  std::shared_ptr<AggregationNode> aggregation = std::make_shared<AggregationNode>(
+    scan,
+    /*predicate=*/nullptr,
+    std::vector<AggregationNode::Aggregate>{{amount, AggregationNode::AggregateFunction::SUM},
+                                            {nullptr, AggregationNode::AggregateFunction::COUNT}},
+    std::vector<std::shared_ptr<Expression const>>{store},
+    AggregationNode::Tuning{});
+  SortNode const plan{
+    aggregation, {{.column_idx = 1, .ascending = false}, {.column_idx = 0, .ascending = true}}};
+
+  CompiledQuery query = compile_plan(plan, catalog);
+  for (SizeType const chunk_size : {SizeType{2}, SizeType{1024}}) {
+    ExecuteOptions options;
+    options.chunk_size            = chunk_size;
+    std::unique_ptr<Table> result = query.execute(catalog, stream(), mr(), options);
+    stream().synchronize();
+
+    ASSERT_NE(result, nullptr);
+    ASSERT_EQ(result->num_rows(), 3u);
+    EXPECT_EQ(read_logical_column<int32_t>(*result, 0), (std::vector<int32_t>{1, 0, 2}));
+    EXPECT_EQ(read_logical_column<int64_t>(*result, 1), (std::vector<int64_t>{50, 42, 16}));
+    EXPECT_EQ(read_logical_column<int64_t>(*result, 2), (std::vector<int64_t>{2, 2, 3}));
+  }
+}
+
+// Q4-shaped four-pipeline plan:
+//   orders filter -> build-left join sink
+//   lineitem scan -> semi-join probe sink
+//   matched-order emit -> local/global groupby sink
+//   grouped result emit -> sort sink
+TEST_F(DriverTest, ExecutesBuildLeftSemiJoinThroughPhysicalPipelines)
+{
+  Catalog catalog;
+  catalog.register_table("orders",
+                         {{"o_orderkey", DataType{DataType::INT64}},
+                          {"o_orderdate", DataType{DataType::DATE}},
+                          {"o_orderpriority", DataType{DataType::STRING}}});
+  catalog.register_table("lineitem",
+                         {{"l_orderkey", DataType{DataType::INT64}},
+                          {"l_commitdate", DataType{DataType::DATE}},
+                          {"l_receiptdate", DataType{DataType::DATE}}});
+
+  auto make_date_column = [&](std::vector<int32_t> const& dates) {
+    std::unique_ptr<rmm::device_buffer> buffer =
+      dbcompiler::test::copy_host_to_device(dates, stream());
+    stream().synchronize();
+    return std::make_unique<Column>(
+      DataType{DataType::DATE}, static_cast<SizeType>(dates.size()), Buffer{std::move(buffer)});
+  };
+  {
+    std::vector<std::unique_ptr<Column>> columns;
+    columns.push_back(make_int64_column({1, 2, 3}, stream()));
+    columns.push_back(make_date_column({8582, 8583, 8673}));
+    columns.push_back(make_string_column({"1-URGENT", "2-HIGH", "1-URGENT"}, stream(), mr()));
+    catalog.append_partition("orders", dbcompiler::test::make_table(std::move(columns)));
+  }
+  {
+    std::vector<std::unique_ptr<Column>> columns;
+    columns.push_back(make_int64_column({4, 5, 6}, stream()));
+    columns.push_back(make_date_column({8674, 8500, 8600}));
+    columns.push_back(make_string_column({"3-MEDIUM", "2-HIGH", "2-HIGH"}, stream(), mr()));
+    catalog.append_partition("orders", dbcompiler::test::make_table(std::move(columns)));
+  }
+  {
+    std::vector<std::unique_ptr<Column>> columns;
+    columns.push_back(make_int64_column({1, 1, 2, 3}, stream()));
+    columns.push_back(make_date_column({10, 30, 50, 70}));
+    columns.push_back(make_date_column({20, 20, 40, 80}));
+    catalog.append_partition("lineitem", dbcompiler::test::make_table(std::move(columns)));
+  }
+  {
+    std::vector<std::unique_ptr<Column>> columns;
+    columns.push_back(make_int64_column({3, 6, 999}, stream()));
+    columns.push_back(make_date_column({90, 100, 1}));
+    columns.push_back(make_date_column({80, 101, 2}));
+    catalog.append_partition("lineitem", dbcompiler::test::make_table(std::move(columns)));
+  }
+
+  std::shared_ptr<TableScanNode> orders_scan = std::make_shared<TableScanNode>(
+    "orders", std::vector<std::string>{"o_orderkey", "o_orderdate", "o_orderpriority"});
+  std::shared_ptr<ColumnRefExpression> order_date =
+    std::make_shared<ColumnRefExpression>(1, DataType{DataType::DATE});
+  std::shared_ptr<Expression const> order_filter = std::make_shared<BinaryExpression>(
+    BinaryOperator::LOGICAL_AND,
+    std::make_shared<BinaryExpression>(
+      BinaryOperator::GREATER_EQUAL,
+      order_date,
+      std::make_shared<LiteralExpression>(LiteralExpression::date(8582))),
+    std::make_shared<BinaryExpression>(
+      BinaryOperator::LESS,
+      order_date,
+      std::make_shared<LiteralExpression>(LiteralExpression::date(8674))));
+  std::shared_ptr<FilterNode> filtered_orders =
+    std::make_shared<FilterNode>(orders_scan, order_filter);
+
+  std::shared_ptr<TableScanNode> lineitem_scan = std::make_shared<TableScanNode>(
+    "lineitem", std::vector<std::string>{"l_orderkey", "l_commitdate", "l_receiptdate"});
+  std::shared_ptr<ColumnRefExpression> order_key =
+    std::make_shared<ColumnRefExpression>(0, DataType{DataType::INT64});
+  std::shared_ptr<ColumnRefExpression> lineitem_order_key =
+    std::make_shared<ColumnRefExpression>(0, DataType{DataType::INT64});
+  std::shared_ptr<ColumnRefExpression> commit_date =
+    std::make_shared<ColumnRefExpression>(1, DataType{DataType::DATE}, ExpressionInputSide::right);
+  std::shared_ptr<ColumnRefExpression> receipt_date =
+    std::make_shared<ColumnRefExpression>(2, DataType{DataType::DATE}, ExpressionInputSide::right);
+  std::shared_ptr<Expression const> lineitem_filter =
+    std::make_shared<BinaryExpression>(BinaryOperator::LESS, commit_date, receipt_date);
+  std::shared_ptr<SemiJoinNode> semi_join = std::make_shared<SemiJoinNode>(
+    filtered_orders,
+    lineitem_scan,
+    std::vector<std::shared_ptr<Expression const>>{order_key},
+    std::vector<std::shared_ptr<Expression const>>{lineitem_order_key},
+    lineitem_filter);
+
+  std::shared_ptr<ColumnRefExpression> priority =
+    std::make_shared<ColumnRefExpression>(2, DataType{DataType::STRING});
+  std::shared_ptr<AggregationNode> aggregation = std::make_shared<AggregationNode>(
+    semi_join,
+    /*predicate=*/nullptr,
+    std::vector<AggregationNode::Aggregate>{{nullptr, AggregationNode::AggregateFunction::COUNT}},
+    std::vector<std::shared_ptr<Expression const>>{priority},
+    AggregationNode::Tuning{});
+  SortNode plan{aggregation, {{.column_idx = 0}}};
+
+  CompiledQuery query = compile_plan(plan, catalog);
+  for (SizeType const chunk_size : {SizeType{2}, SizeType{32}}) {
+    ExecuteOptions options;
+    options.chunk_size            = chunk_size;
+    std::unique_ptr<Table> result = query.execute(catalog, stream(), mr(), options);
+    stream().synchronize();
+    ASSERT_NE(result, nullptr);
+    ASSERT_EQ(result->num_rows(), 2);
+    result->column(0)->materialize(stream(), mr());
+    result->column(1)->materialize(stream(), mr());
+    EXPECT_EQ(read_strings(result->column(0), 2, stream(), mr()),
+              (std::vector<std::string>{"1-URGENT", "2-HIGH"}));
+    EXPECT_EQ(read_column<int64_t>(result->column(1), 2, stream()), (std::vector<int64_t>{2, 1}));
+  }
+
+  // Sorting a semi-join result directly exercises the escaping-result rule. The sort's
+  // single-chunk fast path may preserve its input storage, so lowering must configure finalize to
+  // resolve every build-owned column before returning it. The table must remain valid after all
+  // join pipeline residues have been destroyed.
+  SortNode direct_result_plan{semi_join, {{.column_idx = 0}}};
+  CompiledQuery direct_result_query = compile_plan(direct_result_plan, catalog);
+  ExecuteOptions direct_options;
+  direct_options.chunk_size = 32;
+  std::unique_ptr<Table> direct_result =
+    direct_result_query.execute(catalog, stream(), mr(), direct_options);
+  stream().synchronize();
+  ASSERT_NE(direct_result, nullptr);
+  ASSERT_EQ(direct_result->num_rows(), 3);
+  for (SizeType column_idx = 0; column_idx < direct_result->num_columns(); ++column_idx) {
+    direct_result->column(column_idx)->materialize(stream(), mr());
+  }
+  EXPECT_EQ(read_column<int64_t>(direct_result->column(0), 3, stream()),
+            (std::vector<int64_t>{1, 3, 6}));
+  EXPECT_EQ(read_column<int32_t>(direct_result->column(1), 3, stream()),
+            (std::vector<int32_t>{8582, 8673, 8600}));
+  EXPECT_EQ(read_strings(direct_result->column(2), 3, stream(), mr()),
+            (std::vector<std::string>{"1-URGENT", "1-URGENT", "2-HIGH"}));
 }
 
 // SELECT SUM(amount), COUNT(*) FROM sales WHERE store < 3 (no GROUP BY): the keyless shape
@@ -309,6 +613,122 @@ TEST_F(DriverTest, GroupbyStrategiesProduceTheSameGroups)
   }
 }
 
+TEST_F(DriverTest, DecimalMinGroupbyStrategiesProduceTheSameGroups)
+{
+  DataType const decimal_type{DataType::DECIMAL64, /*scale=*/2};
+  std::vector<std::vector<int32_t>> const part_keys{{1, 2, 3, 1}, {2, 1, 2, 3}};
+  std::vector<std::vector<int64_t>> const supply_costs{
+    {500, -20, std::numeric_limits<int64_t>::max(), 120},
+    {-100, 330, 40, std::numeric_limits<int64_t>::max()}};
+  std::map<int32_t, int64_t> const expected{
+    {1, 120}, {2, -100}, {3, std::numeric_limits<int64_t>::max()}};
+
+  Catalog catalog;
+  catalog.register_table("costs",
+                         {{"partkey", DataType{DataType::INT32}}, {"supplycost", decimal_type}});
+  for (std::size_t partition_idx = 0; partition_idx < part_keys.size(); ++partition_idx) {
+    std::vector<std::unique_ptr<Column>> columns;
+    columns.push_back(make_int32_column(part_keys[partition_idx], stream()));
+    columns.push_back(make_decimal64_column(supply_costs[partition_idx], 2, stream()));
+    catalog.append_partition("costs", dbcompiler::test::make_table(std::move(columns)));
+  }
+
+  for (AggregationNode::GroupbyStrategy const strategy :
+       {AggregationNode::GroupbyStrategy::local_preagg_then_global,
+        AggregationNode::GroupbyStrategy::local_then_global,
+        AggregationNode::GroupbyStrategy::global_only}) {
+    auto scan =
+      std::make_shared<TableScanNode>("costs", std::vector<std::string>{"partkey", "supplycost"});
+    auto part_key    = std::make_shared<ColumnRefExpression>(0u, DataType{DataType::INT32});
+    auto supply_cost = std::make_shared<ColumnRefExpression>(1u, decimal_type);
+    AggregationNode::Tuning tuning;
+    tuning.strategy = strategy;
+    AggregationNode const plan{scan,
+                               /*predicate=*/nullptr,
+                               {{supply_cost, AggregationNode::AggregateFunction::MIN}},
+                               {part_key},
+                               tuning};
+
+    CompiledQuery query = compile_plan(plan, catalog);
+    ExecuteOptions options;
+    options.chunk_size            = 2;
+    std::unique_ptr<Table> result = query.execute(catalog, stream(), mr(), options);
+    stream().synchronize();
+    ASSERT_NE(result, nullptr);
+    ASSERT_EQ(result->num_columns(), 2u);
+    EXPECT_EQ(result->column(1)->type(), decimal_type);
+
+    std::vector<int32_t> const result_keys =
+      read_column<int32_t>(result->column(0), result->num_rows(), stream());
+    std::vector<int64_t> const result_mins =
+      read_column<int64_t>(result->column(1), result->num_rows(), stream());
+    std::map<int32_t, int64_t> actual;
+    for (SizeType row_idx = 0; row_idx < result->num_rows(); ++row_idx) {
+      bool const inserted = actual.emplace(result_keys[row_idx], result_mins[row_idx]).second;
+      EXPECT_TRUE(inserted) << "duplicate group for key " << result_keys[row_idx];
+    }
+    EXPECT_EQ(actual, expected) << "strategy " << static_cast<int>(strategy);
+  }
+}
+
+TEST_F(DriverTest, DecimalMaxGroupbyStrategiesProduceTheSameGroups)
+{
+  DataType const decimal_type{DataType::DECIMAL64, /*scale=*/4};
+  std::vector<std::vector<int32_t>> const supplier_keys{{1, 2, 3, 1}, {2, 1, 2, 3}};
+  std::vector<std::vector<int64_t>> const revenues{
+    {-500, -20, std::numeric_limits<int64_t>::min(), -120},
+    {-100, -330, -40, std::numeric_limits<int64_t>::min()}};
+  std::map<int32_t, int64_t> const expected{
+    {1, -120}, {2, -20}, {3, std::numeric_limits<int64_t>::min()}};
+
+  Catalog catalog;
+  catalog.register_table("revenues",
+                         {{"supplier_key", DataType{DataType::INT32}}, {"revenue", decimal_type}});
+  for (std::size_t partition_idx = 0; partition_idx < supplier_keys.size(); ++partition_idx) {
+    std::vector<std::unique_ptr<Column>> columns;
+    columns.push_back(make_int32_column(supplier_keys[partition_idx], stream()));
+    columns.push_back(make_decimal64_column(revenues[partition_idx], 4, stream()));
+    catalog.append_partition("revenues", dbcompiler::test::make_table(std::move(columns)));
+  }
+
+  for (AggregationNode::GroupbyStrategy const strategy :
+       {AggregationNode::GroupbyStrategy::local_preagg_then_global,
+        AggregationNode::GroupbyStrategy::local_then_global,
+        AggregationNode::GroupbyStrategy::global_only}) {
+    auto scan = std::make_shared<TableScanNode>(
+      "revenues", std::vector<std::string>{"supplier_key", "revenue"});
+    auto supplier_key = std::make_shared<ColumnRefExpression>(0u, DataType{DataType::INT32});
+    auto revenue      = std::make_shared<ColumnRefExpression>(1u, decimal_type);
+    AggregationNode::Tuning tuning;
+    tuning.strategy = strategy;
+    AggregationNode const plan{scan,
+                               /*predicate=*/nullptr,
+                               {{revenue, AggregationNode::AggregateFunction::MAX}},
+                               {supplier_key},
+                               tuning};
+
+    CompiledQuery query = compile_plan(plan, catalog);
+    ExecuteOptions options;
+    options.chunk_size            = 2;
+    std::unique_ptr<Table> result = query.execute(catalog, stream(), mr(), options);
+    stream().synchronize();
+    ASSERT_NE(result, nullptr);
+    ASSERT_EQ(result->num_columns(), 2u);
+    EXPECT_EQ(result->column(1)->type(), decimal_type);
+
+    std::vector<int32_t> const result_keys =
+      read_column<int32_t>(result->column(0), result->num_rows(), stream());
+    std::vector<int64_t> const result_maxima =
+      read_column<int64_t>(result->column(1), result->num_rows(), stream());
+    std::map<int32_t, int64_t> actual;
+    for (SizeType row_idx = 0; row_idx < result->num_rows(); ++row_idx) {
+      bool const inserted = actual.emplace(result_keys[row_idx], result_maxima[row_idx]).second;
+      EXPECT_TRUE(inserted) << "duplicate group for key " << result_keys[row_idx];
+    }
+    EXPECT_EQ(actual, expected) << "strategy " << static_cast<int>(strategy);
+  }
+}
+
 TEST_F(DriverTest, RejectsUnsupportedGroupbyTuning)
 {
   Catalog catalog = make_sales_catalog({{0}}, {{1}});
@@ -409,6 +829,21 @@ TEST_F(DriverTest, RejectsInvalidColumnsAgainstCatalog)
                                  keys,
                                  AggregationNode::Tuning{}};
   EXPECT_THROW((void)compile_plan(bad_type, catalog), LogicError);
+
+  // Sort keys address the immediate input schema just like column-reference expressions do.
+  SortNode const bad_sort_key{
+    std::make_shared<AggregationNode>(scan, nullptr, aggregates, keys, AggregationNode::Tuning{}),
+    {{.column_idx = 2}}};
+  EXPECT_THROW((void)compile_plan(bad_sort_key, catalog), LogicError);
+
+  std::shared_ptr<MaterializeNode> bad_materialize_column =
+    std::make_shared<MaterializeNode>(scan, std::vector<SizeType>{2});
+  AggregationNode const materialized_bad_index{
+    bad_materialize_column, nullptr, aggregates, keys, AggregationNode::Tuning{}};
+  EXPECT_THROW((void)compile_plan(materialized_bad_index, catalog), LogicError);
+
+  ProjectNode const bad_project_column{scan, {2}};
+  EXPECT_THROW((void)compile_plan(bad_project_column, catalog), LogicError);
 }
 
 TEST_F(DriverTest, TableScanNodeValidatesLocally)
@@ -416,6 +851,35 @@ TEST_F(DriverTest, TableScanNodeValidatesLocally)
   EXPECT_THROW(TableScanNode("", {"store"}), LogicError);
   EXPECT_THROW(TableScanNode("sales", {}), LogicError);
   EXPECT_THROW(TableScanNode("sales", {"store", "store"}), LogicError);
+}
+
+TEST_F(DriverTest, SortNodeValidatesLocally)
+{
+  std::shared_ptr<TableScanNode> scan =
+    std::make_shared<TableScanNode>("sales", std::vector<std::string>{"store"});
+  EXPECT_THROW(SortNode(nullptr, {{.column_idx = 0}}), LogicError);
+  EXPECT_THROW(SortNode(scan, {}), LogicError);
+}
+
+TEST_F(DriverTest, MaterializeNodeValidatesLocally)
+{
+  std::shared_ptr<TableScanNode> scan =
+    std::make_shared<TableScanNode>("sales", std::vector<std::string>{"store", "amount"});
+  EXPECT_THROW(MaterializeNode(nullptr, {0}), LogicError);
+  EXPECT_THROW(MaterializeNode(scan, {}), LogicError);
+  EXPECT_THROW(MaterializeNode(scan, {0, 0}), LogicError);
+}
+
+TEST_F(DriverTest, ReusableMaterializeNodeValidatesLocally)
+{ EXPECT_THROW(ReusableMaterializeNode(nullptr), LogicError); }
+
+TEST_F(DriverTest, ProjectNodeValidatesLocally)
+{
+  std::shared_ptr<TableScanNode> scan =
+    std::make_shared<TableScanNode>("sales", std::vector<std::string>{"store", "amount"});
+  EXPECT_THROW(ProjectNode(nullptr, {0}), LogicError);
+  EXPECT_THROW(ProjectNode(scan, {}), LogicError);
+  EXPECT_THROW(ProjectNode(scan, {0, 0}), LogicError);
 }
 
 }  // namespace

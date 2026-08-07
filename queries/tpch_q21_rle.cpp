@@ -64,10 +64,10 @@ needed. The build, orders semi-join, groupby, and sort stages are unchanged.
 #include <dbcompiler/operator/join_build.hpp>
 #include <dbcompiler/operator/local_groupby.hpp>
 #include <dbcompiler/operator/materialize.hpp>
+#include <dbcompiler/operator/result_emitter.hpp>
 #include <dbcompiler/operator/rle_anti_join.hpp>
 #include <dbcompiler/operator/rle_semi_join.hpp>
 #include <dbcompiler/operator/semi_join.hpp>
-#include <dbcompiler/operator/single_emitter.hpp>
 #include <dbcompiler/operator/sort.hpp>
 #include <dbcompiler/operator/table_scan.hpp>
 #include <dbcompiler/plan/column_descriptor.hpp>
@@ -272,7 +272,8 @@ std::string const orders_f_equal_predicate_src = R"(
 
 using namespace dbcompiler;
 
-extern "C" __device__ bool row_predicate(ColumnLayout const* left_cols, void const* left_shared,
+extern "C" __device__ unsigned int row_predicate(ColumnLayout const* left_cols,
+                                         void const* left_shared,
                                          unsigned int left_local_idx, unsigned int left_global_idx,
                                          ColumnLayout const* right_cols,
                                          unsigned int right_row_idx) {
@@ -590,7 +591,8 @@ int main(int argc, char** argv)
       using dbcompiler::RleSemiJoinBuildLeftProbeOperator;
       using dbcompiler::SemiJoinBuildLeftEmitOperator;
       using dbcompiler::SemiJoinBuildLeftProbeOperator;
-      using dbcompiler::SingleEmitter;
+      using dbcompiler::ResultEmission;
+      using dbcompiler::ResultEmitter;
       using dbcompiler::TableScanOperator;
 
       JoinBuildConcatenateOperator build_nation(
@@ -705,7 +707,7 @@ int main(int argc, char** argv)
       }
 
       // ORDER BY numwait DESC, s_name ASC.
-      SingleEmitter emit_groupby(&global_groupby);
+      ResultEmitter emit_groupby(&global_groupby, ResultEmission::transfer);
       dbcompiler::PrecompiledGlobalSortOperator global_sort(
         {{.column_idx = 1, .ascending = false}, {.column_idx = 0}});
       Operator* sort_pipeline[] = {&emit_groupby, &global_sort};

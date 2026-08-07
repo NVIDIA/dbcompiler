@@ -19,6 +19,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <vector>
 
 namespace {
@@ -174,20 +175,91 @@ TEST(AggregateLayoutTest, Q1CollapsesToSixPartials)
   expect_decimal(layout.outputs[6].output_type, 2);                     // avg(discount)
 }
 
-TEST(AggregateLayoutTest, MinAndMaxAreNotImplementedYet)
+TEST(AggregateLayoutTest, DecimalMinPreservesTypeAndSharesEquivalentPartial)
 {
-  EXPECT_THROW(
-    {
-      [[maybe_unused]] auto const layout =
-        dbcompiler::build_aggregate_layout({min(decimal_column(2, 2))});
-    },
-    dbcompiler::NotImplementedError);
-  EXPECT_THROW(
-    {
-      [[maybe_unused]] auto const layout =
-        dbcompiler::build_aggregate_layout({max(decimal_column(2, 2))});
-    },
-    dbcompiler::NotImplementedError);
+  auto const layout =
+    dbcompiler::build_aggregate_layout({min(decimal_column(2, 2)), min(decimal_column(2, 2))});
+
+  ASSERT_EQ(layout.partials.size(), 1u);
+  EXPECT_EQ(layout.partials[0].kind, PartialAccumulator::Kind::min);
+  EXPECT_EQ(layout.state_size_bytes, static_cast<SizeType>(sizeof(int64_t)));
+  ASSERT_EQ(layout.outputs.size(), 2u);
+  EXPECT_EQ(layout.outputs[0].function, Fn::MIN);
+  EXPECT_EQ(layout.outputs[0].value_partial_idx, 0u);
+  EXPECT_EQ(layout.outputs[1].value_partial_idx, 0u);
+  expect_decimal(layout.outputs[0].output_type, 2);
+
+  std::vector<DataType> const partial_types = dbcompiler::partial_column_types(layout);
+  ASSERT_EQ(partial_types.size(), 1u);
+  expect_decimal(partial_types[0], 2);
+}
+
+TEST(AggregateLayoutTest, DecimalMinRejectsNullableInput)
+{
+  auto const nullable = std::make_shared<ColumnRefExpression>(
+    0u, DataType{DataType::DECIMAL64, /*scale=*/2, /*nullable=*/true});
+  EXPECT_THROW((void)dbcompiler::build_aggregate_layout({min(nullable)}),
+               dbcompiler::NotImplementedError);
+}
+
+TEST(AggregateLayoutTest, DecimalMaxPreservesTypeAndSharesEquivalentPartial)
+{
+  auto const layout =
+    dbcompiler::build_aggregate_layout({max(decimal_column(3, 4)), max(decimal_column(3, 4))});
+
+  ASSERT_EQ(layout.partials.size(), 1u);
+  EXPECT_EQ(layout.partials[0].kind, PartialAccumulator::Kind::max);
+  EXPECT_EQ(layout.state_size_bytes, static_cast<SizeType>(sizeof(int64_t)));
+  ASSERT_EQ(layout.outputs.size(), 2u);
+  EXPECT_EQ(layout.outputs[0].function, Fn::MAX);
+  EXPECT_EQ(layout.outputs[0].value_partial_idx, 0u);
+  EXPECT_EQ(layout.outputs[1].value_partial_idx, 0u);
+  expect_decimal(layout.outputs[0].output_type, 4);
+
+  std::vector<DataType> const partial_types = dbcompiler::partial_column_types(layout);
+  ASSERT_EQ(partial_types.size(), 1u);
+  expect_decimal(partial_types[0], 4);
+}
+
+TEST(AggregateLayoutTest, DecimalMaxRejectsNullableInput)
+{
+  auto const nullable = std::make_shared<ColumnRefExpression>(
+    0u, DataType{DataType::DECIMAL64, /*scale=*/4, /*nullable=*/true});
+  EXPECT_THROW((void)dbcompiler::build_aggregate_layout({max(nullable)}),
+               dbcompiler::NotImplementedError);
+}
+
+TEST(AggregateLayoutTest, MinAndMaxRejectUnsupportedType)
+{
+  auto const int64_column = std::make_shared<ColumnRefExpression>(0u, DataType{DataType::INT64});
+  EXPECT_THROW((void)dbcompiler::build_aggregate_layout({min(int64_column)}),
+               dbcompiler::NotImplementedError);
+  EXPECT_THROW((void)dbcompiler::build_aggregate_layout({max(int64_column)}),
+               dbcompiler::NotImplementedError);
+}
+
+TEST(AggregateOutputTypeTest, ReturnsTheEngineAggregateTypes)
+{
+  EXPECT_EQ(dbcompiler::aggregate_output_type(Fn::SUM, DataType{DataType::INT32}),
+            DataType{DataType::INT64});
+  EXPECT_EQ(dbcompiler::aggregate_output_type(Fn::COUNT, std::nullopt), DataType{DataType::INT64});
+  expect_decimal(
+    dbcompiler::aggregate_output_type(Fn::AVG, DataType{DataType::DECIMAL64, /*scale=*/4}), 4);
+  expect_decimal(
+    dbcompiler::aggregate_output_type(Fn::MIN, DataType{DataType::DECIMAL64, /*scale=*/2}), 2);
+  expect_decimal(
+    dbcompiler::aggregate_output_type(Fn::MAX, DataType{DataType::DECIMAL64, /*scale=*/6}), 6);
+}
+
+TEST(AggregateOutputTypeTest, RejectsMissingUnexpectedAndNullableInputs)
+{
+  EXPECT_THROW((void)dbcompiler::aggregate_output_type(Fn::SUM, std::nullopt),
+               dbcompiler::LogicError);
+  EXPECT_THROW((void)dbcompiler::aggregate_output_type(Fn::COUNT, DataType{DataType::INT32}),
+               dbcompiler::NotImplementedError);
+  EXPECT_THROW((void)dbcompiler::aggregate_output_type(
+                 Fn::AVG, DataType{DataType::DECIMAL64, /*scale=*/2, /*nullable=*/true}),
+               dbcompiler::NotImplementedError);
 }
 
 }  // namespace

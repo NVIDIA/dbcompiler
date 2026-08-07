@@ -16,6 +16,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 
 namespace dbcompiler {
 
@@ -23,16 +24,15 @@ namespace {
 
 // Extracts (is_column_ref, column_idx) without relying on RTTI, using the expression visitor
 // the rest of the plan module already uses.
-class ColumnRefProbe : public ExpressionVisitor {
+class ColumnRefProbe : public NoOpExpressionVisitor {
  public:
-  void visit(LiteralExpression const&) override {}
+  using NoOpExpressionVisitor::visit;
+
   void visit(ColumnRefExpression const& node) override
   {
     is_column_ref_ = true;
     column_idx_    = node.column_idx();
   }
-  void visit(BinaryExpression const&) override {}
-  void visit(UnaryExpression const&) override {}
 
   [[nodiscard]] bool is_column_ref() const { return is_column_ref_; }
   [[nodiscard]] SizeType column_idx() const { return column_idx_; }
@@ -58,30 +58,6 @@ bool expressions_equivalent(Expression const& lhs, Expression const& rhs)
     return lhs_probe.column_idx() == rhs_probe.column_idx();
   }
   return false;
-}
-
-// SUM output-type rule (matches the reduce emitter): INT32 widens to INT64, INT64 remains INT64,
-// and DECIMAL64(s) keeps its scale. Other input types are not supported.
-DataType sum_output_type(DataType const input)
-{
-  switch (input.type_id()) {
-    case DataType::INT32: return DataType{DataType::INT64};
-    case DataType::INT64: return DataType{DataType::INT64};
-    case DataType::DECIMAL64: return DataType{DataType::DECIMAL64, input.scale()};
-    default:
-      throw NotImplementedError{"SUM aggregate supports INT32, INT64, or DECIMAL64 input only"};
-  }
-}
-
-// AVG(e) = sum(e) / count, truncated toward zero (== floor for non-negative operands). For
-// DECIMAL64(s) the i64 sum keeps scale s and the integer division by the scale-0 count yields a
-// scale-s result. Non-decimal AVG is not needed by Q1.
-DataType avg_output_type(DataType const input)
-{
-  switch (input.type_id()) {
-    case DataType::DECIMAL64: return DataType{DataType::DECIMAL64, input.scale()};
-    default: throw NotImplementedError{"AVG aggregate supports DECIMAL64 input only"};
-  }
 }
 
 }  // namespace
@@ -116,49 +92,37 @@ AggregateLayout build_aggregate_layout(std::vector<AggregationNode::Aggregate> c
   constexpr SizeType unused_partial = AggregateOutput::unused_partial;
 
   for (AggregationNode::Aggregate const& agg : aggregates) {
+    std::optional<DataType> const input_type =
+      agg.expression_ == nullptr ? std::nullopt : std::optional<DataType>{agg.expression_->type()};
+    DataType const output_type = aggregate_output_type(agg.function_, input_type);
     switch (agg.function_) {
       case Fn::SUM: {
-        DBCOMPILER_EXPECTS(agg.expression_ != nullptr,
-                           "SUM aggregate requires an input expression");
-        DBCOMPILER_EXPECTS(!agg.expression_->type().nullable(),
-                           "nullable SUM input is not supported (NULL rows would be summed as "
-                           "their sentinel value)",
-                           NotImplementedError);
         SizeType const sum_idx = get_or_add_value(PartialAccumulator::Kind::sum, agg.expression_);
-        layout.outputs.push_back(AggregateOutput{
-          Fn::SUM, sum_idx, unused_partial, sum_output_type(agg.expression_->type())});
+        layout.outputs.push_back(AggregateOutput{Fn::SUM, sum_idx, unused_partial, output_type});
         break;
       }
       case Fn::COUNT: {
-        // Only COUNT(*) is supported; a COUNT(expr) would silently behave as COUNT(*) because the
-        // single shared count partial ignores the expression, so reject it loudly.
-        DBCOMPILER_EXPECTS(agg.expression_ == nullptr,
-                           "COUNT(expr) is not implemented; only COUNT(*) (null expression) is "
-                           "supported",
-                           NotImplementedError);
         SizeType const count_idx = get_or_add_count();
         layout.outputs.push_back(
-          AggregateOutput{Fn::COUNT, unused_partial, count_idx, DataType{DataType::INT64}});
+          AggregateOutput{Fn::COUNT, unused_partial, count_idx, output_type});
         break;
       }
       case Fn::AVG: {
-        DBCOMPILER_EXPECTS(agg.expression_ != nullptr,
-                           "AVG aggregate requires an input expression");
-        // AVG shares the single count partial with COUNT(*) and the other AVGs, which is only
-        // SQL-correct when the input has no NULLs (otherwise the denominator would be the count
-        // of non-null values, diverging per column).
-        DBCOMPILER_EXPECTS(!agg.expression_->type().nullable(),
-                           "nullable AVG input is not supported (its count would diverge from "
-                           "COUNT(*))",
-                           NotImplementedError);
         SizeType const sum_idx   = get_or_add_value(PartialAccumulator::Kind::sum, agg.expression_);
         SizeType const count_idx = get_or_add_count();
-        layout.outputs.push_back(
-          AggregateOutput{Fn::AVG, sum_idx, count_idx, avg_output_type(agg.expression_->type())});
+        layout.outputs.push_back(AggregateOutput{Fn::AVG, sum_idx, count_idx, output_type});
         break;
       }
-      case Fn::MIN: throw NotImplementedError{"MIN aggregate is not implemented"};
-      case Fn::MAX: throw NotImplementedError{"MAX aggregate is not implemented"};
+      case Fn::MIN: {
+        SizeType const min_idx = get_or_add_value(PartialAccumulator::Kind::min, agg.expression_);
+        layout.outputs.push_back(AggregateOutput{Fn::MIN, min_idx, unused_partial, output_type});
+        break;
+      }
+      case Fn::MAX: {
+        SizeType const max_idx = get_or_add_value(PartialAccumulator::Kind::max, agg.expression_);
+        layout.outputs.push_back(AggregateOutput{Fn::MAX, max_idx, unused_partial, output_type});
+        break;
+      }
     }
   }
 
@@ -168,18 +132,24 @@ AggregateLayout build_aggregate_layout(std::vector<AggregationNode::Aggregate> c
 
 std::vector<DataType> partial_column_types(AggregateLayout const& layout)
 {
+  using Fn = AggregationNode::AggregateFunction;
+
   std::vector<DataType> types;
   types.reserve(layout.partials.size());
   for (PartialAccumulator const& partial : layout.partials) {
     switch (partial.kind) {
-      case PartialAccumulator::Kind::count: types.push_back(DataType{DataType::INT64}); break;
+      case PartialAccumulator::Kind::count:
+        types.push_back(aggregate_output_type(Fn::COUNT, std::nullopt));
+        break;
       case PartialAccumulator::Kind::sum:
-        types.push_back(sum_output_type(partial.input->type()));
+        types.push_back(aggregate_output_type(Fn::SUM, partial.input->type()));
         break;
       case PartialAccumulator::Kind::min:
-        throw NotImplementedError{"MIN partial column type is not implemented"};
+        types.push_back(aggregate_output_type(Fn::MIN, partial.input->type()));
+        break;
       case PartialAccumulator::Kind::max:
-        throw NotImplementedError{"MAX partial column type is not implemented"};
+        types.push_back(aggregate_output_type(Fn::MAX, partial.input->type()));
+        break;
     }
   }
   return types;

@@ -21,15 +21,16 @@
 #include <cuda/ptx>
 
 #include <cstddef>
+#include <cstdint>
 #include <utility>
 
 namespace dbcompiler {
 
 /// Predicate to be linked at device link time.
-extern "C" __device__ bool filter_predicate(ColumnLayout const* cols,
-                                            void const* shared_base,
-                                            SizeType local_idx,
-                                            SizeType global_idx);
+extern "C" __device__ uint32_t filter_predicate(ColumnLayout const* cols,
+                                                void const* shared_base,
+                                                SizeType local_idx,
+                                                SizeType global_idx);
 
 constexpr unsigned warp_full_mask = 0xFFFFFFFFu;
 

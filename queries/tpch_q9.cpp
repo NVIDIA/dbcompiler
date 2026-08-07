@@ -54,7 +54,7 @@ order by
 #include <dbcompiler/operator/local_groupby.hpp>
 #include <dbcompiler/operator/materialize.hpp>
 #include <dbcompiler/operator/project.hpp>
-#include <dbcompiler/operator/single_emitter.hpp>
+#include <dbcompiler/operator/result_emitter.hpp>
 #include <dbcompiler/operator/sort.hpp>
 #include <dbcompiler/operator/table_scan.hpp>
 #include <dbcompiler/plan/column_descriptor.hpp>
@@ -679,7 +679,8 @@ int main(int argc, char** argv)
     using dbcompiler::MaterializeOperator;
     using dbcompiler::Operator;
     using dbcompiler::ProjectOperator;
-    using dbcompiler::SingleEmitter;
+    using dbcompiler::ResultEmission;
+    using dbcompiler::ResultEmitter;
     using dbcompiler::TableScanOperator;
 
     std::unique_ptr<JoinBuildConcatenateOperator> build_nation(new JoinBuildConcatenateOperator(
@@ -797,7 +798,7 @@ int main(int argc, char** argv)
 
     // ORDER BY nation ASC, o_year DESC.
     // After emit_groupby: nation(0), o_year(1), sum_profit(2).
-    SingleEmitter emit_groupby(&global_groupby);
+    ResultEmitter emit_groupby(&global_groupby, ResultEmission::transfer);
     // After global_sort: nation(0), o_year(1), sum_profit(2).
     dbcompiler::PrecompiledGlobalSortOperator global_sort(
       {{.column_idx = 0}, {.column_idx = 1, .ascending = false}});

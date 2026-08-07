@@ -64,6 +64,18 @@ class DualIndexAccess {
   [[nodiscard]] llvm::Value* emit_column_data(llvm::IRBuilder<>& builder,
                                               ColumnRefExpression const& column_ref_expr) const;
 
+  /**
+   * @brief Emits the i32 row index that addresses the column's plain data buffer.
+   *
+   * A direct plain column uses the current global row. A position-list-backed column loads and
+   * decodes the current position-list entry.
+   *
+   * @throw NotImplementedError if a direct column's data buffer is compressed, because a row in its
+   *        encoded stream does not address a plain data element.
+   */
+  [[nodiscard]] llvm::Value* emit_column_physical_row_index(
+    llvm::IRBuilder<>& builder, ColumnRefExpression const& column_ref_expr) const;
+
   /// Emits IR addressing a STRING column's varlen slot without loading the pointer stored there.
   /// String helpers can pass this address through their short-string path and load the varlen base
   /// only when a long string needs it. The StringView word itself still goes through

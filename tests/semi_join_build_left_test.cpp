@@ -12,6 +12,7 @@
 
 #include "join_test_utils.hpp"
 
+#include <dbcompiler/error.hpp>
 #include <dbcompiler/operator/join_build.hpp>
 #include <dbcompiler/operator/semi_join.hpp>
 #include <dbcompiler/table/column.hpp>
@@ -317,6 +318,44 @@ TEST_F(SemiJoinBuildLeftTest, EmitSourceSequence)
   OperatorState const terminal_state = emit.execute(nullptr, terminal, stream(), mr());
   EXPECT_EQ(terminal, nullptr);
   EXPECT_EQ(terminal_state, OperatorState::finished);
+}
+
+// Lookup-state release must not invalidate the buffered rows and output metadata used by build-left
+// emission. It must also make accidental reuse of the released hash table fail explicitly.
+TEST_F(SemiJoinBuildLeftTest, EmitStillWorksAfterExecutionStateRelease)
+{
+  JoinBuildCodeContainer build_code(join::int32_left_hasher(), JoinBuildSide::left);
+  build_code.compile();
+  JoinBuildMultiChunkOperator build(&build_code, {1}, int32_type());
+  std::unique_ptr<Table> ignored;
+  build.execute(
+    join::make_int32_table({{1, 2, 3, 4}, {10, 20, 30, 40}}, stream()), ignored, stream(), mr());
+  build.finalize(stream(), mr());
+
+  SemiJoinBuildLeftProbeCodeContainer probe_code(join::int32_right_hasher(),
+                                                 join::int32_equality_predicate());
+  probe_code.compile();
+  SemiJoinBuildLeftProbeOperator probe(&probe_code, &build);
+  std::unique_ptr<Table> probe_output;
+  probe.execute(join::make_int32_table({{2, 4, 6}}, stream()), probe_output, stream(), mr());
+
+  build.release_execution_state();
+  EXPECT_THROW((void)build.slots(), dbcompiler::LogicError);
+
+  SemiJoinBuildLeftEmitOperator emit(&build, &probe);
+  std::vector<int32_t> survivors;
+  while (true) {
+    std::unique_ptr<Table> output;
+    OperatorState const state = emit.execute(nullptr, output, stream(), mr());
+    if (output != nullptr) {
+      std::vector<int32_t> const values =
+        join::gather_pos_list_column<int32_t>(output->column(0), stream());
+      survivors.insert(survivors.end(), values.begin(), values.end());
+    }
+    if (state == OperatorState::finished) { break; }
+  }
+  std::sort(survivors.begin(), survivors.end());
+  EXPECT_EQ(survivors, (std::vector<int32_t>{20, 40}));
 }
 
 // ---- Bloom filter coverage ----

@@ -286,7 +286,9 @@ class Column {
    * Gathers the fixed-width data buffer (and the validity mask, when present) through the position
    * list so that logical row `i` indexes element `i` directly, then drops the position list. A
    * string column's variable-length buffer is carried through unchanged: the gathered StringView
-   * words still hold valid offsets into it, so no varlen copy or rebase is needed.
+   * words still hold valid offsets into it, so resolving a STRING does not make the column
+   * independent of borrowed varlen storage. Use `gather_varlen` when that ownership boundary is
+   * required.
    *
    * A whole-column RLE-encoded column (which is not row-indexable) is first turned into an ordinary
    * run-values column indexed by a run-index position list via `decode_rle_to_pos_list`, then
@@ -303,6 +305,25 @@ class Column {
    * @param[in] mr     Device memory resource used to allocate the materialized buffers.
    */
   void materialize(rmm::cuda_stream_view stream, rmm::device_async_resource_ref mr);
+
+  /**
+   * @brief Makes a directly indexed STRING column independent of borrowed storage.
+   *
+   * Copies borrowed fixed-width StringView and validity buffers when needed, compacts only the
+   * referenced long-string bytes into an owning varlen buffer, and rewrites their offsets in
+   * place. Inline strings remain unchanged and null rows copy no varlen bytes. Already-owning
+   * buffers are preserved where no rewrite is required.
+   *
+   * The column must have plain, directly indexed StringView data. Call `materialize` first when it
+   * has a position list.
+   *
+   * @throw LogicError if the column is not STRING or still has a position list.
+   * @throw NotImplementedError if the StringView data is encoded.
+   *
+   * @param[in] stream CUDA stream used for copies, kernels, and allocations.
+   * @param[in] mr Device memory resource used for owning replacement buffers.
+   */
+  void gather_varlen(rmm::cuda_stream_view stream, rmm::device_async_resource_ref mr);
 
   /**
    * @brief Copies the selected buffers of this column into `mr` in place, skipping buffers already

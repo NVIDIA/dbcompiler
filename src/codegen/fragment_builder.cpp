@@ -56,7 +56,7 @@ FragmentSpec const& fragment_spec(FragmentKind kind)
 
   static constexpr FragmentSpec filter_predicate{
     .entry_name  = "filter_predicate",
-    .return_type = "bool",
+    .return_type = "unsigned int",
     .parameters =
       "ColumnLayout const* cols,\n"
       "                                            void const* shared_base,\n"
@@ -78,7 +78,7 @@ FragmentSpec const& fragment_spec(FragmentKind kind)
 
   static constexpr FragmentSpec row_equal{
     .entry_name  = "row_equal",
-    .return_type = "bool",
+    .return_type = "unsigned int",
     .parameters =
       "ColumnLayout const* lhs_cols,\n"
       "                                     void const* shared_base,\n"
@@ -130,7 +130,7 @@ FragmentSpec const& fragment_spec(FragmentKind kind)
 
   static constexpr FragmentSpec join_row_predicate{
     .entry_name  = "row_predicate",
-    .return_type = "bool",
+    .return_type = "unsigned int",
     .parameters =
       "ColumnLayout const* left_cols,\n"
       "                                         void const* left_shared,\n"

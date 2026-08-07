@@ -22,7 +22,7 @@ if TYPE_CHECKING:
 
 
 def build_query(builder: tpch.QueryBuilder) -> tpch.Query:
-    """Build Q6: a keyless filtered SUM, the same logical plan as queries/tpch_q6_llvm.cpp."""
+    """Build Q6 as a keyless filtered SUM."""
     scan = builder.scan(
         "lineitem",
         ["l_quantity", "l_extendedprice", "l_discount", "l_shipdate"],

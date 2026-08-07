@@ -47,12 +47,28 @@ void aggregate_atomic_add_i64(llvm::IRBuilder<>& builder,
                               llvm::Value* value_i64);
 
 /**
+ * @brief Atomically takes the signed minimum of an i64 state slot and a value.
+ */
+void aggregate_atomic_min_i64(llvm::IRBuilder<>& builder,
+                              llvm::LLVMContext& context,
+                              llvm::Value* slot_ptr,
+                              llvm::Value* value_i64);
+
+/**
+ * @brief Atomically takes the signed maximum of an i64 state slot and a value.
+ */
+void aggregate_atomic_max_i64(llvm::IRBuilder<>& builder,
+                              llvm::LLVMContext& context,
+                              llvm::Value* slot_ptr,
+                              llvm::Value* value_i64);
+
+/**
  * @brief Checks that a SUM partial's input type is supported.
  */
 void expect_supported_sum_partial(PartialAccumulator const& partial);
 
 /**
- * @brief Emits `void aggregate_init(ptr state)` that zeroes every i64 partial slot.
+ * @brief Emits `void aggregate_init(ptr state)` using the identity value for every partial slot.
  */
 void emit_aggregate_init(llvm::Module& module, AggregateLayout const& layout);
 
@@ -63,6 +79,13 @@ void emit_aggregate_init(llvm::Module& module, AggregateLayout const& layout);
                                                   DualIndexAccess const& access,
                                                   PartialAccumulator const& partial,
                                                   llvm::Type* i64_ty);
+
+/**
+ * @brief Compiles a DECIMAL64 MIN/MAX partial's per-row input expression as i64.
+ */
+[[nodiscard]] llvm::Value* emit_extremum_partial_value(llvm::IRBuilder<>& builder,
+                                                       DualIndexAccess const& access,
+                                                       PartialAccumulator const& partial);
 
 /**
  * @brief Emits the final i64 value of one output aggregate from the state's partial slots.

@@ -41,8 +41,8 @@ namespace {
 
 /// Emits `aggregate_update` folding one input row into a thread-private state: for each partial
 /// slot, a plain read-modify-write (the reduce kernel hands every thread its own accumulator, so
-/// no atomics are needed here). A sum partial adds its input expression's per-row value; the
-/// count partial adds 1.
+/// no atomics are needed here). SUM and COUNT add their row contribution; MIN and MAX select the
+/// signed extremum against the current slot value.
 void emit_reduce_aggregate_update(llvm::Module& module,
                                   AggregateLayout const& layout,
                                   std::vector<AccessPlan> const& access_info)
@@ -77,28 +77,41 @@ void emit_reduce_aggregate_update(llvm::Module& module,
   DualIndexAccess const access{cols, shared_base, local_idx, global_idx, access_info};
   for (SizeType idx = 0; idx < static_cast<SizeType>(layout.partials.size()); ++idx) {
     PartialAccumulator const& partial = layout.partials[idx];
-    llvm::Value* delta                = nullptr;
+    llvm::Value* slot                 = aggregate_partial_slot_ptr(builder, aggregate, idx);
+    llvm::Value* current              = builder.CreateLoad(i64_ty, slot, "agg_current");
+    llvm::Value* updated              = nullptr;
     switch (partial.kind) {
-      case PartialAccumulator::Kind::count: delta = llvm::ConstantInt::get(i64_ty, 1); break;
-      case PartialAccumulator::Kind::sum:
-        delta = emit_sum_partial_value(builder, access, partial, i64_ty);
+      case PartialAccumulator::Kind::count:
+        updated =
+          builder.CreateAdd(current, llvm::ConstantInt::get(i64_ty, 1), "agg_count_updated");
         break;
-      case PartialAccumulator::Kind::min:
-        throw NotImplementedError{"reduce MIN partial is not implemented"};
-      case PartialAccumulator::Kind::max:
-        throw NotImplementedError{"reduce MAX partial is not implemented"};
+      case PartialAccumulator::Kind::sum: {
+        llvm::Value* value = emit_sum_partial_value(builder, access, partial, i64_ty);
+        updated            = builder.CreateAdd(current, value, "agg_sum_updated");
+        break;
+      }
+      case PartialAccumulator::Kind::min: {
+        llvm::Value* value      = emit_extremum_partial_value(builder, access, partial);
+        llvm::Value* is_smaller = builder.CreateICmpSLT(value, current, "agg_is_smaller");
+        updated = builder.CreateSelect(is_smaller, value, current, "agg_min_updated");
+        break;
+      }
+      case PartialAccumulator::Kind::max: {
+        llvm::Value* value     = emit_extremum_partial_value(builder, access, partial);
+        llvm::Value* is_larger = builder.CreateICmpSGT(value, current, "agg_is_larger");
+        updated                = builder.CreateSelect(is_larger, value, current, "agg_max_updated");
+        break;
+      }
     }
-    auto* slot    = aggregate_partial_slot_ptr(builder, aggregate, idx);
-    auto* current = builder.CreateLoad(i64_ty, slot, "agg_current");
-    builder.CreateStore(builder.CreateAdd(current, delta, "agg_updated"), slot);
+    builder.CreateStore(updated, slot);
   }
   builder.CreateRetVoid();
 }
 
-/// Emits `aggregate_merge`: for each partial slot, loads `src`'s value and atomically adds it
-/// into `dst` with device-scope monotonic ordering. The device scope is required because merge
-/// targets include the operator's global state, written concurrently by accumulate kernels launched
-/// on different streams.
+/// Emits `aggregate_merge`: for each partial slot, loads `src`'s value and atomically combines it
+/// into `dst` with the partial's operation. The device scope is required because merge targets
+/// include the operator's global state, written concurrently by accumulate kernels launched on
+/// different streams.
 void emit_reduce_aggregate_merge(llvm::Module& module, AggregateLayout const& layout)
 {
   auto& context = module.getContext();
@@ -120,15 +133,21 @@ void emit_reduce_aggregate_merge(llvm::Module& module, AggregateLayout const& la
   llvm::IRBuilder<> builder{entry};
 
   for (SizeType idx = 0; idx < static_cast<SizeType>(layout.partials.size()); ++idx) {
-    PartialAccumulator::Kind const kind = layout.partials[idx].kind;
-    DBCOMPILER_EXPECTS(
-      kind == PartialAccumulator::Kind::sum || kind == PartialAccumulator::Kind::count,
-      "reduce MIN/MAX partial merge is not implemented",
-      NotImplementedError);
-    auto* src_val =
+    llvm::Value* source_value =
       builder.CreateLoad(i64_ty, aggregate_partial_slot_ptr(builder, src, idx), "src_val");
-    aggregate_atomic_add_i64(
-      builder, context, aggregate_partial_slot_ptr(builder, dst, idx), src_val);
+    llvm::Value* destination_slot = aggregate_partial_slot_ptr(builder, dst, idx);
+    switch (layout.partials[idx].kind) {
+      case PartialAccumulator::Kind::sum:
+      case PartialAccumulator::Kind::count:
+        aggregate_atomic_add_i64(builder, context, destination_slot, source_value);
+        break;
+      case PartialAccumulator::Kind::min:
+        aggregate_atomic_min_i64(builder, context, destination_slot, source_value);
+        break;
+      case PartialAccumulator::Kind::max:
+        aggregate_atomic_max_i64(builder, context, destination_slot, source_value);
+        break;
+    }
   }
   builder.CreateRetVoid();
 }

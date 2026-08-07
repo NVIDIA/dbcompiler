@@ -62,6 +62,11 @@ class JoinBuildCodeContainer : public CodeContainer {
   JoinBuildCodeContainer(NvrtcSource build_hasher, JoinBuildSide build_side);
 
   /**
+   * @brief Captures an LLVM bitcode build hasher and links it with the multimap build kernel.
+   */
+  JoinBuildCodeContainer(NvvmSource build_hasher, JoinBuildSide build_side);
+
+  /**
    * @brief Returns the compiled multimap build kernel.
    */
   [[nodiscard]] CUfunction build_kernel() const;
@@ -114,12 +119,33 @@ class JoinBuildOperator : public Operator {
   void finalize(rmm::cuda_stream_view stream, rmm::device_async_resource_ref mr) final;
 
   /**
-   * @brief Device pointer to the finalized hash-table slots.
+   * @brief Releases the probe lookup structures while preserving the build rows.
+   *
+   * Call only after `finalize()` and after every probe using this build has finished. The
+   * hash-table slots and Bloom filter are freed, and their reported sizes become zero. Buffered
+   * chunks or the concatenated build table, the build-row count, and output metadata remain
+   * available because previously produced tables may still reference the build rows.
+   *
+   * After this call, `slots()` throws and the lookup accessors must not be used to launch another
+   * probe.
+   */
+  void release_execution_state() override;
+
+  /**
+   * @brief Returns the device pointer to the finalized hash-table slots.
+   *
+   * @return Pointer to the first hash-table slot, valid until lookup-state release or destruction.
+   *
+   * @throw LogicError if `finalize()` has not completed or `release_execution_state()` has already
+   *        released the slots.
    */
   [[nodiscard]] hash_map::Slot const* slots() const;
 
   /**
-   * @brief Number of slots in the hash table.
+   * @brief Returns the hash-table capacity.
+   *
+   * @return Number of slots after finalization, or zero before finalization or after releasing the
+   *         lookup state.
    */
   [[nodiscard]] SizeType capacity() const;
 
@@ -141,13 +167,20 @@ class JoinBuildOperator : public Operator {
   [[nodiscard]] std::vector<DataType> const& build_output_column_types() const;
 
   /**
-   * @brief Device pointer to the finalized Bloom filter words, or nullptr when the filter is
-   * disabled or the build is empty. Valid only after finalize().
+   * @brief Returns the finalized Bloom filter, if one remains available.
+   *
+   * @return Device pointer to the Bloom filter words, or `nullptr` when the filter is disabled, the
+   *         build has not been finalized, the build is empty, or `release_execution_state()` has
+   *         released it. A non-null pointer remains valid until lookup-state release or
+   *         destruction.
    */
   [[nodiscard]] uint32_t const* bloom_filter() const;
 
   /**
-   * @brief Number of 32-bit words in the Bloom filter. 0 when the filter is disabled or empty.
+   * @brief Returns the number of 32-bit Bloom filter words.
+   *
+   * @return Zero before finalization, when the filter is disabled, when the build is empty, or
+   * after releasing the lookup state.
    */
   [[nodiscard]] SizeType bloom_num_words() const;
 

@@ -28,7 +28,7 @@ session = dbc.Session()
 session.load_parquet("orders", paths=["orders.parquet"], schema=orders_schema)
 scan = dbc.TableScanNode("orders", orders_schema)
 
-plan = dbc.AggregationNode(
+aggregation = dbc.AggregationNode(
     input=scan,
     predicate=scan.column("price") > dbc.lit_decimal64(10_000, 2),
     keys=[scan.column("status")],
@@ -37,13 +37,14 @@ plan = dbc.AggregationNode(
         dbc.count().alias("order_count"),
     ],
 )
+plan = dbc.SortNode(aggregation, ["status"])
 
 compiled = session.compile(plan)
 result = compiled.execute()
 frame = result.to_cudf(plan.result_column_names)
 ```
 
-This surface resembles a small expression language, but its objects are descriptions rather than Python callbacks. Arithmetic, comparisons, and aggregate helpers extend the C++ expression tree, so the compiler can reason about the entire query.
+When a plan node consumes an expression, Python converts that tree to the immutable C++ representation with every column reference scoped to the plan node's immediate input, so the compiler can reason about the entire query.
 
 ## The session is the ownership boundary
 
@@ -61,19 +62,21 @@ This separation is also why a compiled query belongs to a session even though ge
 
 `node.column(name)` resolves a unique output name to a typed positional reference, while `node.column(index)` addresses any output by its zero-based position. Names are optional and may be duplicated; missing names raise `KeyError`, ambiguous names raise `ValueError`, and positions remain available in both cases.
 
-A column reference belongs to the node that created it. Each operator accepts references only from its immediate input, so an expression cannot accidentally bypass an intervening projection or aggregation even when the ancestor happens to have a column at the same position and with the same type. Unary operators accept one input scope; future binary operators will accept either of their two immediate scopes.
+A column reference belongs to the node that created it. Each operator accepts references only from its immediate input, so an expression cannot accidentally bypass an intervening filter, join, or aggregation even when the ancestor happens to have a column at the same position and with the same type. Unary operators accept one input scope. Semi, anti, and inner joins accept left keys from their left input and right keys from their right input. Their `residual_predicate` may reference either or both immediate inputs.
 
 Resolution in Python is a convenience and an early correctness check, not a trust boundary. Compilation resolves scan names against the catalog again and validates every positional reference and exact type before GPU execution.
 
 Projections are currently explicit rather than inferred from expressions. This makes data access easy to audit and avoids hiding a planner pass behind the Python API. Automatic minimal projection can be added later without changing the meaning of existing plans.
 
+`ProjectNode(input, columns)` selects or reorders output columns, using the same name-or-position syntax as `column()`. A project is logically explicit, but lowering can push one directly into a join so an unused build column is never buffered. `MaterializeNode(input, columns)` is the corresponding streaming storage-layout hint: it preserves the complete input schema and resolves only the named columns. For example, `dense_matches = dbc.MaterializeNode(matches, ["orderpriority"])` resolves that column at this boundary while leaving every other output late-materialized. `ReusableMaterializeNode(input)` is an explicit pipeline and sharing boundary: reuse that exact node object in multiple parents to evaluate its input once per execution and give each parent an independent borrowing stream over the materialized chunks.
+
 ## Expressions are typed query nodes
 
-Python operators such as `+`, `<=`, `&`, and `|` construct expression nodes. They do not evaluate data or apply Python's coercion rules. Type checking happens while expressions are constructed and is repeated where the plan is compiled, so most mistakes are reported close to the code that introduced them.
+Python operators such as `+`, `<=`, `&`, and `|` construct expression nodes. They do not evaluate data or apply Python's coercion rules. Each operation asks the C++ engine for its result type immediately, so a type mismatch is reported where the expression is written. Native expression construction is deferred until a plan node consumes the expression, when join input sides and immediate-input ownership are known; the C++ constructors repeat the same checks as a backstop.
 
-Literal helpers make storage semantics visible. A plain Python integer used in an expression becomes an `INT32` literal; `lit_int64()`, `lit_date()`, and `lit_decimal64()` select meanings that Python's `int` type cannot express on its own. In particular, a decimal literal takes a raw integer and a scale, matching DBCompiler's fixed-point representation and avoiding an implicit floating-point conversion.
+Literal helpers make storage semantics visible. A plain Python integer used in an expression becomes an `INT32` literal; `lit_int64()`, `lit_date()`, and `lit_decimal64()` select meanings that Python's `int` type cannot express on its own. In particular, a decimal literal takes a raw integer and a scale, matching DBCompiler's fixed-point representation and avoiding an implicit floating-point conversion. Python strings become typed `STRING` literals. String expressions support `==`, `!=`, and literal search methods including `part.column("p_name").contains("green")`, `.starts_with("forest")`, and `.ends_with("BRASS")`. `cast_decimal64(expression, scale)` converts non-nullable INT32 or INT64 from scale zero and rescales non-nullable DECIMAL64; downscaling truncates toward zero and scale changes are limited to 18 decimal places. `if_then_else(condition, then_value, else_value)` lazily selects one of two matching non-nullable fixed-width expressions; compound conditions and the selected branch retain short-circuit evaluation.
 
-The `sum()`, `avg()`, `min()`, `max()`, and `count()` helpers create aggregate descriptors rather than ordinary expressions. `count()` represents `COUNT(*)` and therefore has no input expression. Expressions and aggregates can be named with `.alias(name)`; an unnamed output remains addressable by its zero-based position.
+The `sum()`, `avg()`, `min()`, `max()`, and `count()` helpers create aggregate descriptors rather than ordinary expressions. `count()` represents `COUNT(*)` and therefore has no input expression. MIN and MAX currently accept non-nullable DECIMAL64 and preserve its scale. Expressions and aggregates can be named with `.alias(name)`; an unnamed output remains addressable by its zero-based position.
 
 The Python classes deliberately add syntax rather than semantics. Type promotion, null behavior, decimal scale rules, and supported operations remain C++ engine decisions. Keeping one source of truth prevents Python and C++ queries from silently disagreeing.
 
@@ -103,28 +106,10 @@ Plan nodes record optional output names alongside their types and positions. Dir
 
 The interface has three responsibilities with deliberately narrow boundaries:
 
-- The pure-Python package provides the `Session` facade, named output schemas, column resolution, expression operators, aggregate helpers, and cudf handoff.
+- The pure-Python package provides the `Session` facade, named output schemas, column resolution, a typed expression-description layer, conversion to bound expression nodes, aggregate helpers, and cudf handoff.
 - The extension binds typed plans and engine-owned objects. It contains no query-lowering policy.
 - The C++ plan driver validates, compiles, and executes plans for both Python and native callers.
 
 Keeping lowering in C++ is the central design choice. Supporting a new plan node should extend the shared driver first; Python should only expose that capability and make it pleasant to express. Otherwise, native and Python queries would acquire different optimization, validation, and failure behavior.
 
 The binding is similarly kept thin so Python ergonomics can evolve without changing engine ownership. Named output schemas and column lookup are Python concerns, while aggregate result types and every other semantic type rule remain C++ compiler decisions.
-
-## Current scope
-
-The first end-to-end target is the plan needed by TPC-H Q1: a `TableScanNode` feeding a grouped `AggregationNode`, with an optional predicate fused into the aggregation. The narrow scope is deliberate; it proves plan construction, compilation, repeated execution, GPU result ownership, and reference verification before broadening the language.
-
-Plans outside that supported shape fail with `NotImplementedError`. Problems the engine detects, such as a column missing from a table or a reference whose declared type has drifted from the catalog, surface as runtime errors carrying the original DBCompiler diagnostic. Mistakes the Python layer can catch earlier are reported in Python's own vocabulary instead: a missing column name raises `KeyError`, an ambiguous name raises `ValueError`, and using a column from a non-immediate ancestor raises `ValueError`. Unsupported work is never approximated or silently moved to Python, because doing so would make performance and semantics depend on how the query was submitted.
-
-Important current boundaries are:
-
-- Input comes from catalog tables populated from Parquet, and Python registers columns without compression.
-- Aggregations require at least one group-by key; standalone filters, reductions without keys, joins, and sorts are not plan nodes in this interface yet.
-- Expression support follows the engine's current type matrix; some otherwise valid combinations, including nullable binary operands, are not implemented.
-- A session uses one device, the default CUDA stream, and its own RMM pool.
-- Direct ingestion from cudf, Arrow, or DLPack is not yet exposed.
-
-These are capability limits, not alternate Python semantics. As the C++ plan driver learns additional nodes and data paths, the Python surface can grow while retaining the same session, plan, compile, execute, and result model.
-
-Build instructions and the runnable TPC-H example are in [the project README](../README.md#build-and-run-with-python). The current packaging path is intended for local development and editable installs rather than distribution as a self-contained wheel.

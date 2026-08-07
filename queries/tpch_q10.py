@@ -1,0 +1,138 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: LicenseRef-NvidiaProprietary
+#
+# NVIDIA CORPORATION, its affiliates and licensors retain all intellectual
+# property and proprietary rights in and to this material, related
+# documentation and any modifications thereto. Any use, reproduction,
+# disclosure or distribution of this material and related documentation
+# without an express license agreement from NVIDIA CORPORATION is prohibited.
+
+"""TPC-H Query 10 plan for the shared Python TPC-H runner."""
+
+from __future__ import annotations
+
+import datetime
+from typing import TYPE_CHECKING
+
+import dbcompiler as dbc
+
+if TYPE_CHECKING:
+    import tpch
+
+
+def build_query(builder: tpch.QueryBuilder) -> tpch.Query:
+    """Build Q10 by aggregating revenue before attaching customer dimension payload."""
+    orders_scan = builder.scan(
+        "orders", ["o_orderkey", "o_custkey", "o_orderdate"]
+    )
+    qualifying_orders = dbc.FilterNode(
+        orders_scan,
+        (
+            orders_scan.column("o_orderdate")
+            >= dbc.lit_date(datetime.date(1993, 10, 1))
+        )
+        & (
+            orders_scan.column("o_orderdate")
+            < dbc.lit_date(datetime.date(1994, 1, 1))
+        ),
+    )
+    qualifying_orders = dbc.ProjectNode(
+        qualifying_orders, ["o_orderkey", "o_custkey"]
+    )
+
+    lineitem_scan = builder.scan(
+        "lineitem",
+        ["l_orderkey", "l_returnflag", "l_extendedprice", "l_discount"],
+    )
+    returned_lineitems = dbc.FilterNode(
+        lineitem_scan,
+        lineitem_scan.column("l_returnflag") == dbc.lit_string("R"),
+    )
+    returned_lineitems = dbc.ProjectNode(
+        returned_lineitems, ["l_orderkey", "l_extendedprice", "l_discount"]
+    )
+
+    lineitem_orders_join = dbc.InnerJoinNode(
+        left=returned_lineitems,
+        right=qualifying_orders,
+        left_keys=[returned_lineitems.column("l_orderkey")],
+        right_keys=[qualifying_orders.column("o_orderkey")],
+        strategy=dbc.InnerJoinStrategy.DISTINCT_RIGHT_KEYS,
+    )
+    revenue_rows = dbc.ProjectNode(
+        lineitem_orders_join,
+        ["l_extendedprice", "l_discount", "o_custkey"],
+    )
+
+    one = dbc.lit_decimal64(100, 2)
+    revenue = revenue_rows.column("l_extendedprice") * (
+        one - revenue_rows.column("l_discount")
+    )
+    aggregated = dbc.AggregationNode(
+        input=revenue_rows,
+        keys=[revenue_rows.column("o_custkey").alias("c_custkey")],
+        aggregates=[dbc.sum(revenue).alias("revenue")],
+        strategy=dbc.GroupbyStrategy.GLOBAL_ONLY,
+    )
+
+    customer = builder.scan(
+        "customer",
+        [
+            "c_custkey",
+            "c_nationkey",
+            "c_name",
+            "c_acctbal",
+            "c_phone",
+            "c_address",
+            "c_comment",
+        ],
+    )
+    customer_join = dbc.InnerJoinNode(
+        left=aggregated,
+        right=customer,
+        left_keys=[aggregated.column("c_custkey")],
+        right_keys=[customer.column("c_custkey")],
+        strategy=dbc.InnerJoinStrategy.DISTINCT_RIGHT_KEYS,
+    )
+    # Position zero selects the aggregate-side customer key instead of the duplicate customer
+    # payload key on the right.
+    customer_revenue = dbc.ProjectNode(
+        customer_join,
+        [
+            0,
+            "revenue",
+            "c_nationkey",
+            "c_name",
+            "c_acctbal",
+            "c_phone",
+            "c_address",
+            "c_comment",
+        ],
+    )
+
+    nation = builder.scan("nation", ["n_nationkey", "n_name"])
+    nation_join = dbc.InnerJoinNode(
+        left=customer_revenue,
+        right=nation,
+        left_keys=[customer_revenue.column("c_nationkey")],
+        right_keys=[nation.column("n_nationkey")],
+        strategy=dbc.InnerJoinStrategy.DISTINCT_RIGHT_KEYS,
+    )
+    result = dbc.ProjectNode(
+        nation_join,
+        [
+            "c_custkey",
+            "c_name",
+            "revenue",
+            "c_acctbal",
+            "n_name",
+            "c_address",
+            "c_phone",
+            "c_comment",
+        ],
+    )
+    result = dbc.SortNode(
+        result,
+        [dbc.SortKey("revenue", ascending=False, nulls_first=True)],
+    )
+    return builder.query(result, limit=20)

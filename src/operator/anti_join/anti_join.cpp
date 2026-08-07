@@ -60,6 +60,22 @@ AntiJoinBuildRightProbeCodeContainer::AntiJoinBuildRightProbeCodeContainer(Nvrtc
                 [this](LTOIRModule const& module) { resolve_kernels(module); });
 }
 
+AntiJoinBuildRightProbeCodeContainer::AntiJoinBuildRightProbeCodeContainer(NvvmSource left_hasher,
+                                                                           NvvmSource predicate)
+{
+  std::vector<NvrtcSource> nvrtc_sources;
+  nvrtc_sources.push_back(join_common::make_hash_routing_shim("row_hash_probe", "row_hash_left"));
+  std::vector<NvvmSource> nvvm_sources;
+  nvvm_sources.push_back(std::move(left_hasher));
+  nvvm_sources.push_back(std::move(predicate));
+  add_link_unit(std::move(nvrtc_sources),
+                std::move(nvvm_sources),
+                {KernelObject{ANTI_JOIN_BUILD_RIGHT_PROBE_LTOIR_PATH,
+                              ANTI_JOIN_BUILD_RIGHT_PROBE_RELOC_PATH,
+                              "anti_join_build_right_probe_kernel"}},
+                [this](LTOIRModule const& module) { resolve_kernels(module); });
+}
+
 void AntiJoinBuildRightProbeCodeContainer::resolve_kernels(LTOIRModule const& module)
 { probe_kernel_ = module.get_function("anti_join_build_right_probe_kernel"); }
 
@@ -160,11 +176,16 @@ OperatorState AntiJoinBuildLeftEmitOperator::execute(std::unique_ptr<Table> inpu
   SizeType const chunk_rows = build_chunk->num_rows();
 
   uint8_t const* mask = probe_->chunk_mask(chunk_idx);
+  std::unique_ptr<rmm::device_uvector<uint8_t>> empty_probe_mask;
   if (mask == nullptr) {
     // If the probe never ran (zero right chunks), the mask was never allocated and chunk_mask() is
-    // null. For anti join that means no left row matched, so every row is emitted.
-    output = build_chunk->view(build_->build_output_column_indices());
-    return chunk_idx + 1 < num_chunks ? OperatorState::has_more_output : OperatorState::finished;
+    // null. Treat it as an all-zero mask and still construct a position list so this path has the
+    // same late-materialized output representation as every other build-left anti result.
+    empty_probe_mask = std::make_unique<rmm::device_uvector<uint8_t>>(chunk_rows, stream, mr);
+    if (chunk_rows > 0) {
+      DBCOMPILER_CUDA_TRY(cudaMemsetAsync(empty_probe_mask->data(), 0, chunk_rows, stream.value()));
+    }
+    mask = empty_probe_mask->data();
   }
 
   // Compact this chunk's mask slice into the local indices of the unmatched rows (mask == 0), then

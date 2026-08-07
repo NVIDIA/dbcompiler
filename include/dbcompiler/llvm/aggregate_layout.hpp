@@ -98,7 +98,7 @@ struct AggregateLayout {
  *
  * These are the local-phase partial output column types: a `sum` partial takes the SUM output
  * type of its input (INT32 -> INT64, INT64 -> INT64, DECIMAL64(s) -> DECIMAL64(s)); the `count`
- * partial is INT64. MIN/MAX partial column types are intentionally unimplemented for now.
+ * partial is INT64, and supported MIN/MAX partials preserve their input type.
  */
 [[nodiscard]] std::vector<DataType> partial_column_types(AggregateLayout const& layout);
 

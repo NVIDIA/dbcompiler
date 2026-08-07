@@ -10,7 +10,7 @@
  * its affiliates is strictly prohibited.
  */
 
-// nanobind extension module `dbcompiler._dbcompiler`. Thin bindings over the plan-node AST, the
+// nanobind extension module `dbcompiler._native`. Thin bindings over the plan-node AST, the
 // Catalog + parquet loader, and the plan driver; the ergonomic layer (operator overloading, name
 // resolution, cudf conversion) lives in the pure-Python `dbcompiler` package. See
 // docs/python_wrapper.md for the design.
@@ -20,10 +20,17 @@
 #include <dbcompiler/catalog.hpp>
 #include <dbcompiler/compression/compression.hpp>
 #include <dbcompiler/error.hpp>
-#include <dbcompiler/llvm/aggregate_layout.hpp>
 #include <dbcompiler/ltoir_module.hpp>
 #include <dbcompiler/plan/aggregate.hpp>
+#include <dbcompiler/plan/anti_join.hpp>
 #include <dbcompiler/plan/expression.hpp>
+#include <dbcompiler/plan/filter.hpp>
+#include <dbcompiler/plan/inner_join.hpp>
+#include <dbcompiler/plan/materialize.hpp>
+#include <dbcompiler/plan/project.hpp>
+#include <dbcompiler/plan/reusable_materialize.hpp>
+#include <dbcompiler/plan/semi_join.hpp>
+#include <dbcompiler/plan/sort.hpp>
 #include <dbcompiler/plan/table_scan.hpp>
 #include <dbcompiler/runtime/driver.hpp>
 #include <dbcompiler/table/cudf_conversion.hpp>
@@ -69,7 +76,7 @@ struct PyExpression {
   std::shared_ptr<dbcompiler::Expression const> expression;
 };
 
-/// Shared-ptr wrapper for plan nodes (TableScanNode and AggregationNode both come back as this).
+/// Shared-ptr wrapper for every plan node exposed to Python.
 struct PyPlanNode {
   std::shared_ptr<dbcompiler::PlanNode const> node;
 };
@@ -80,16 +87,24 @@ struct PyAggregate {
   dbcompiler::AggregationNode::AggregateFunction function;
 };
 
-/// Uses the engine's aggregate layout rules so Python plan schemas never duplicate result-type
-/// inference performed during lowering.
-DataType aggregate_output_type(PyAggregate const& aggregate)
+/// Uses the engine's aggregate type rules so Python plan schemas never duplicate inference.
+DataType py_aggregate_output_type(PyAggregate const& aggregate)
 {
-  std::vector<dbcompiler::AggregationNode::Aggregate> aggregates{
-    {aggregate.expression, aggregate.function}};
-  dbcompiler::AggregateLayout const layout = dbcompiler::build_aggregate_layout(aggregates);
-  DBCOMPILER_EXPECTS(layout.outputs.size() == 1,
-                     "aggregate_output_type must produce exactly one output");
-  return layout.outputs.front().output_type;
+  std::optional<DataType> const input_type =
+    aggregate.expression == nullptr ? std::nullopt
+                                    : std::optional<DataType>{aggregate.expression->type()};
+  return dbcompiler::aggregate_output_type(aggregate.function, input_type);
+}
+
+std::vector<std::shared_ptr<dbcompiler::Expression const>> unwrap_expressions(
+  std::vector<PyExpression> const& expressions)
+{
+  std::vector<std::shared_ptr<dbcompiler::Expression const>> core_expressions;
+  core_expressions.reserve(expressions.size());
+  for (PyExpression const& expression : expressions) {
+    core_expressions.push_back(expression.expression);
+  }
+  return core_expressions;
 }
 
 /**
@@ -232,7 +247,7 @@ nb::object export_arrow_device(PyTable& self,
 
 }  // namespace
 
-NB_MODULE(_dbcompiler, m)
+NB_MODULE(_native, m)
 {
   m.doc() = "DBCompiler core bindings; use the pure-Python `dbcompiler` package instead.";
 
@@ -303,11 +318,39 @@ NB_MODULE(_dbcompiler, m)
     .value("LESS", dbcompiler::BinaryOperator::LESS)
     .value("GREATER", dbcompiler::BinaryOperator::GREATER)
     .value("LESS_EQUAL", dbcompiler::BinaryOperator::LESS_EQUAL)
-    .value("GREATER_EQUAL", dbcompiler::BinaryOperator::GREATER_EQUAL);
+    .value("GREATER_EQUAL", dbcompiler::BinaryOperator::GREATER_EQUAL)
+    .value("CONTAINS", dbcompiler::BinaryOperator::CONTAINS)
+    .value("STARTS_WITH", dbcompiler::BinaryOperator::STARTS_WITH)
+    .value("ENDS_WITH", dbcompiler::BinaryOperator::ENDS_WITH);
+
+  nb::enum_<dbcompiler::ExpressionInputSide>(m, "ExpressionInputSide")
+    .value("UNSCOPED", dbcompiler::ExpressionInputSide::unscoped)
+    .value("LEFT", dbcompiler::ExpressionInputSide::left)
+    .value("RIGHT", dbcompiler::ExpressionInputSide::right);
 
   nb::enum_<dbcompiler::UnaryOperator>(m, "UnaryOperator")
     .value("IS_NULL", dbcompiler::UnaryOperator::IS_NULL)
-    .value("IS_NOT_NULL", dbcompiler::UnaryOperator::IS_NOT_NULL);
+    .value("IS_NOT_NULL", dbcompiler::UnaryOperator::IS_NOT_NULL)
+    .value("YEAR", dbcompiler::UnaryOperator::YEAR);
+
+  m.def("binary_expression_result_type",
+        &dbcompiler::BinaryExpression::result_type,
+        "op"_a,
+        "left_type"_a,
+        "right_type"_a);
+  m.def("cast_expression_result_type",
+        &dbcompiler::CastExpression::result_type,
+        "source_type"_a,
+        "target_type"_a);
+  m.def("if_then_else_expression_result_type",
+        &dbcompiler::IfThenElseExpression::result_type,
+        "condition_type"_a,
+        "then_type"_a,
+        "else_type"_a);
+  m.def("unary_expression_result_type",
+        &dbcompiler::UnaryExpression::result_type,
+        "op"_a,
+        "child_type"_a);
 
   nb::class_<PyExpression>(m, "Expression").def_prop_ro("data_type", [](PyExpression const& self) {
     return self.expression->type();
@@ -328,13 +371,34 @@ NB_MODULE(_dbcompiler, m)
     return PyExpression{std::make_shared<dbcompiler::LiteralExpression>(
       dbcompiler::LiteralExpression::decimal64(raw_value, scale))};
   });
-  m.def("column_ref", [](SizeType column_idx, DataType column_type) {
-    return PyExpression{std::make_shared<dbcompiler::ColumnRefExpression>(column_idx, column_type)};
+  m.def("literal_string", [](std::string value) {
+    return PyExpression{std::make_shared<dbcompiler::LiteralExpression>(
+      dbcompiler::LiteralExpression::string(std::move(value)))};
   });
+  m.def(
+    "column_ref",
+    [](SizeType column_idx, DataType column_type, dbcompiler::ExpressionInputSide input_side) {
+      return PyExpression{
+        std::make_shared<dbcompiler::ColumnRefExpression>(column_idx, column_type, input_side)};
+    },
+    "column_idx"_a,
+    "column_type"_a,
+    "input_side"_a = dbcompiler::ExpressionInputSide::unscoped);
   m.def("binary_expression",
         [](dbcompiler::BinaryOperator op, PyExpression const& left, PyExpression const& right) {
           return PyExpression{
             std::make_shared<dbcompiler::BinaryExpression>(op, left.expression, right.expression)};
+        });
+  m.def("cast_decimal64_expression", [](PyExpression const& child, int32_t scale) {
+    return PyExpression{std::make_shared<dbcompiler::CastExpression>(
+      child.expression, DataType{DataType::DECIMAL64, scale})};
+  });
+  m.def("if_then_else_expression",
+        [](PyExpression const& condition,
+           PyExpression const& then_expression,
+           PyExpression const& else_expression) {
+          return PyExpression{std::make_shared<dbcompiler::IfThenElseExpression>(
+            condition.expression, then_expression.expression, else_expression.expression)};
         });
   m.def("unary_expression", [](dbcompiler::UnaryOperator op, PyExpression const& child) {
     return PyExpression{std::make_shared<dbcompiler::UnaryExpression>(op, child.expression)};
@@ -348,11 +412,24 @@ NB_MODULE(_dbcompiler, m)
     .value("MIN", dbcompiler::AggregationNode::AggregateFunction::MIN)
     .value("MAX", dbcompiler::AggregationNode::AggregateFunction::MAX);
 
+  m.def("aggregate_output_type",
+        &dbcompiler::aggregate_output_type,
+        "function"_a,
+        "input_type"_a.none() = nb::none());
+
   nb::enum_<dbcompiler::AggregationNode::GroupbyStrategy>(m, "GroupbyStrategy")
     .value("LOCAL_PREAGG_THEN_GLOBAL",
            dbcompiler::AggregationNode::GroupbyStrategy::local_preagg_then_global)
     .value("LOCAL_THEN_GLOBAL", dbcompiler::AggregationNode::GroupbyStrategy::local_then_global)
     .value("GLOBAL_ONLY", dbcompiler::AggregationNode::GroupbyStrategy::global_only);
+
+  nb::enum_<dbcompiler::JoinBuildStrategy>(m, "JoinBuildStrategy")
+    .value("BUILD_LEFT", dbcompiler::JoinBuildStrategy::build_left)
+    .value("BUILD_RIGHT", dbcompiler::JoinBuildStrategy::build_right);
+
+  nb::enum_<dbcompiler::InnerJoinStrategy>(m, "InnerJoinStrategy")
+    .value("GENERIC", dbcompiler::InnerJoinStrategy::generic)
+    .value("DISTINCT_RIGHT_KEYS", dbcompiler::InnerJoinStrategy::distinct_right_keys);
 
   nb::class_<PyAggregate>(m, "Aggregate")
     .def(
@@ -364,14 +441,122 @@ NB_MODULE(_dbcompiler, m)
       },
       "expression"_a.none(),
       "function"_a)
-    .def_prop_ro("data_type", &aggregate_output_type);
+    .def_prop_ro("data_type", &py_aggregate_output_type);
 
   nb::class_<PyPlanNode>(m, "PlanNode");
+
+  nb::class_<dbcompiler::SortNode::Key>(m, "_SortKey")
+    .def(nb::init<SizeType, bool, bool>(),
+         "column_idx"_a,
+         "ascending"_a   = true,
+         "nulls_first"_a = false);
 
   m.def("table_scan_node",
         [](std::string const& table_name, std::vector<std::string> const& column_names) {
           return PyPlanNode{std::make_shared<dbcompiler::TableScanNode>(table_name, column_names)};
         });
+
+  m.def(
+    "filter_node",
+    [](PyPlanNode const& input, PyExpression const& predicate) {
+      return PyPlanNode{std::make_shared<dbcompiler::FilterNode>(input.node, predicate.expression)};
+    },
+    "input"_a,
+    "predicate"_a);
+
+  m.def(
+    "semi_join_node",
+    [](PyPlanNode const& left,
+       PyPlanNode const& right,
+       std::vector<PyExpression> const& left_keys,
+       std::vector<PyExpression> const& right_keys,
+       std::optional<PyExpression> const& residual_predicate,
+       dbcompiler::JoinBuildStrategy build_strategy) {
+      return PyPlanNode{std::make_shared<dbcompiler::SemiJoinNode>(
+        left.node,
+        right.node,
+        unwrap_expressions(left_keys),
+        unwrap_expressions(right_keys),
+        residual_predicate ? residual_predicate->expression : nullptr,
+        build_strategy)};
+    },
+    "left"_a,
+    "right"_a,
+    "left_keys"_a,
+    "right_keys"_a,
+    "residual_predicate"_a.none() = nb::none(),
+    "build_strategy"_a            = dbcompiler::JoinBuildStrategy::build_left);
+
+  m.def(
+    "anti_join_node",
+    [](PyPlanNode const& left,
+       PyPlanNode const& right,
+       std::vector<PyExpression> const& left_keys,
+       std::vector<PyExpression> const& right_keys,
+       std::optional<PyExpression> const& residual_predicate,
+       dbcompiler::JoinBuildStrategy build_strategy) {
+      return PyPlanNode{std::make_shared<dbcompiler::AntiJoinNode>(
+        left.node,
+        right.node,
+        unwrap_expressions(left_keys),
+        unwrap_expressions(right_keys),
+        residual_predicate ? residual_predicate->expression : nullptr,
+        build_strategy)};
+    },
+    "left"_a,
+    "right"_a,
+    "left_keys"_a,
+    "right_keys"_a,
+    "residual_predicate"_a.none() = nb::none(),
+    "build_strategy"_a            = dbcompiler::JoinBuildStrategy::build_right);
+
+  m.def(
+    "inner_join_node",
+    [](PyPlanNode const& left,
+       PyPlanNode const& right,
+       std::vector<PyExpression> const& left_keys,
+       std::vector<PyExpression> const& right_keys,
+       std::optional<PyExpression> const& residual_predicate,
+       dbcompiler::InnerJoinStrategy strategy) {
+      return PyPlanNode{std::make_shared<dbcompiler::InnerJoinNode>(
+        left.node,
+        right.node,
+        unwrap_expressions(left_keys),
+        unwrap_expressions(right_keys),
+        residual_predicate ? residual_predicate->expression : nullptr,
+        strategy)};
+    },
+    "left"_a,
+    "right"_a,
+    "left_keys"_a,
+    "right_keys"_a,
+    "residual_predicate"_a.none() = nb::none(),
+    "strategy"_a                  = dbcompiler::InnerJoinStrategy::generic);
+
+  m.def(
+    "materialize_node",
+    [](PyPlanNode const& input, std::vector<dbcompiler::SizeType> column_indices) {
+      return PyPlanNode{
+        std::make_shared<dbcompiler::MaterializeNode>(input.node, std::move(column_indices))};
+    },
+    "input"_a,
+    "column_indices"_a);
+
+  m.def(
+    "reusable_materialize_node",
+    [](PyPlanNode const& input) {
+      return PyPlanNode{std::make_shared<dbcompiler::ReusableMaterializeNode>(input.node)};
+    },
+    "input"_a);
+
+  m.def(
+    "project_node",
+    [](PyPlanNode const& input, std::vector<dbcompiler::SizeType> column_indices) {
+      return PyPlanNode{
+        std::make_shared<dbcompiler::ProjectNode>(input.node, std::move(column_indices))};
+    },
+    "input"_a,
+    "column_indices"_a);
 
   m.def(
     "aggregation_node",
@@ -405,6 +590,14 @@ NB_MODULE(_dbcompiler, m)
     "keys"_a,
     "strategy"_a        = dbcompiler::AggregationNode::GroupbyStrategy::local_preagg_then_global,
     "use_dict_preagg"_a = false);
+
+  m.def(
+    "sort_node",
+    [](PyPlanNode const& input, std::vector<dbcompiler::SortNode::Key> keys) {
+      return PyPlanNode{std::make_shared<dbcompiler::SortNode>(input.node, std::move(keys))};
+    },
+    "input"_a,
+    "keys"_a);
 
   // ----------------------------------------------------------------------------- Session / query
   nb::class_<Session>(m, "Session")

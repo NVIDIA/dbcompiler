@@ -27,6 +27,8 @@
 #include <llvm/IR/Type.h>
 #include <llvm/Support/AtomicOrdering.h>
 
+#include <limits>
+
 namespace dbcompiler {
 
 llvm::Value* aggregate_partial_slot_ptr(llvm::IRBuilder<>& builder,
@@ -45,6 +47,34 @@ void aggregate_atomic_add_i64(llvm::IRBuilder<>& builder,
 {
   auto const device_scope = context.getOrInsertSyncScopeID("device");
   builder.CreateAtomicRMW(llvm::AtomicRMWInst::Add,
+                          slot_ptr,
+                          value_i64,
+                          llvm::MaybeAlign(8),
+                          llvm::AtomicOrdering::Monotonic,
+                          device_scope);
+}
+
+void aggregate_atomic_min_i64(llvm::IRBuilder<>& builder,
+                              llvm::LLVMContext& context,
+                              llvm::Value* slot_ptr,
+                              llvm::Value* value_i64)
+{
+  auto const device_scope = context.getOrInsertSyncScopeID("device");
+  builder.CreateAtomicRMW(llvm::AtomicRMWInst::Min,
+                          slot_ptr,
+                          value_i64,
+                          llvm::MaybeAlign(8),
+                          llvm::AtomicOrdering::Monotonic,
+                          device_scope);
+}
+
+void aggregate_atomic_max_i64(llvm::IRBuilder<>& builder,
+                              llvm::LLVMContext& context,
+                              llvm::Value* slot_ptr,
+                              llvm::Value* value_i64)
+{
+  auto const device_scope = context.getOrInsertSyncScopeID("device");
+  builder.CreateAtomicRMW(llvm::AtomicRMWInst::Max,
                           slot_ptr,
                           value_i64,
                           llvm::MaybeAlign(8),
@@ -75,13 +105,24 @@ void emit_aggregate_init(llvm::Module& module, AggregateLayout const& layout)
   auto* state = &*func->arg_begin();
   state->setName("state");
 
-  // Zero is the identity for both partial kinds the layout can currently hold (sum and count), so
-  // one loop of plain stores initializes any supported state.
+  // SUM and COUNT start at zero. Signed extrema start at the opposite bound so the first input,
+  // including a negative raw DECIMAL64 value, replaces the identity.
   auto* entry = llvm::BasicBlock::Create(context, "entry", func);
   llvm::IRBuilder<> builder{entry};
   auto* zero = llvm::ConstantInt::get(i64_ty, 0);
   for (SizeType idx = 0; idx < static_cast<SizeType>(layout.partials.size()); ++idx) {
-    builder.CreateStore(zero, aggregate_partial_slot_ptr(builder, state, idx));
+    llvm::Value* initial_value = zero;
+    switch (layout.partials[idx].kind) {
+      case PartialAccumulator::Kind::sum:
+      case PartialAccumulator::Kind::count: break;
+      case PartialAccumulator::Kind::min:
+        initial_value = llvm::ConstantInt::getSigned(i64_ty, std::numeric_limits<int64_t>::max());
+        break;
+      case PartialAccumulator::Kind::max:
+        initial_value = llvm::ConstantInt::getSigned(i64_ty, std::numeric_limits<int64_t>::min());
+        break;
+    }
+    builder.CreateStore(initial_value, aggregate_partial_slot_ptr(builder, state, idx));
   }
   builder.CreateRetVoid();
 }
@@ -100,6 +141,21 @@ llvm::Value* emit_sum_partial_value(llvm::IRBuilder<>& builder,
   return (partial.input->type().type_id() == DataType::INT32)
            ? static_cast<llvm::Value*>(builder.CreateSExt(value, i64_ty, "value_i64"))
            : value;
+}
+
+llvm::Value* emit_extremum_partial_value(llvm::IRBuilder<>& builder,
+                                         DualIndexAccess const& access,
+                                         PartialAccumulator const& partial)
+{
+  DBCOMPILER_EXPECTS(
+    partial.kind == PartialAccumulator::Kind::min || partial.kind == PartialAccumulator::Kind::max,
+    "extremum value emission requires a MIN or MAX partial");
+  DBCOMPILER_EXPECTS(partial.input != nullptr, "MIN/MAX partial requires an input expression");
+  DBCOMPILER_EXPECTS(partial.input->type().type_id() == DataType::DECIMAL64,
+                     "MIN/MAX partial supports DECIMAL64 input only",
+                     NotImplementedError);
+  ExpressionCompiler compiler{builder, access};
+  return compiler.compile(*partial.input);
 }
 
 llvm::Value* emit_aggregate_output_value(llvm::IRBuilder<>& builder,
@@ -129,9 +185,7 @@ llvm::Value* emit_aggregate_output_value(llvm::IRBuilder<>& builder,
       return builder.CreateSDiv(sum, divisor, "avg");
     }
     case AggregationNode::AggregateFunction::MIN:
-      throw NotImplementedError{"MIN extract is not implemented"};
-    case AggregationNode::AggregateFunction::MAX:
-      throw NotImplementedError{"MAX extract is not implemented"};
+    case AggregationNode::AggregateFunction::MAX: return load_slot(output.value_partial_idx);
   }
   throw LogicError{"unreachable: unhandled aggregate function in emit_aggregate_output_value"};
 }

@@ -51,7 +51,7 @@ dbcompiler::NvrtcSource make_predicate(std::string const& body)
   std::string source =
     "#include <dbcompiler/compression/for_bitpack_device.cuh>\n"
     "using namespace dbcompiler;\n"
-    "extern \"C\" __device__ bool filter_predicate(\n"
+    "extern \"C\" __device__ unsigned int filter_predicate(\n"
     "    ColumnLayout const* cols, void const* shared_base,\n"
     "    unsigned int local_idx, unsigned int global_idx) {\n"
     "  " +
@@ -79,6 +79,7 @@ dbcompiler::NvvmSource make_ast_predicate(dbcompiler::Expression const& expr,
 inline dbcompiler::DataType const nullable_int32_type{dbcompiler::DataType::INT32,
                                                       /*nullable=*/true};
 
+using dbcompiler::test::make_decimal64_column;
 using dbcompiler::test::make_int32_column;
 using dbcompiler::test::make_int32_column_nullable_no_mask;
 using dbcompiler::test::make_int32_column_with_validity;
@@ -563,6 +564,187 @@ TEST_F(FilterTest, SimpleGreaterThanViaAst)
   for (size_t output_idx = 0; output_idx < pos_list.size(); ++output_idx) {
     EXPECT_EQ(pos_list[output_idx], 501u + output_idx);
   }
+}
+
+TEST_F(FilterTest, StringLiteralEqualityViaAst)
+{
+  using namespace dbcompiler;
+  DataType const string_type{DataType::STRING};
+  auto column_for_status = std::make_shared<ColumnRefExpression>(0u, string_type);
+  auto status_literal    = std::make_shared<LiteralExpression>(LiteralExpression::string("F"));
+  auto status_equal =
+    std::make_shared<BinaryExpression>(BinaryOperator::EQUAL, column_for_status, status_literal);
+  auto column_for_nation = std::make_shared<ColumnRefExpression>(0u, string_type);
+  auto nation_literal =
+    std::make_shared<LiteralExpression>(LiteralExpression::string("SAUDI ARABIA"));
+  auto nation_equal =
+    std::make_shared<BinaryExpression>(BinaryOperator::EQUAL, column_for_nation, nation_literal);
+  BinaryExpression predicate{BinaryOperator::LOGICAL_OR, status_equal, nation_equal};
+
+  FilterCodeContainer code{make_ast_predicate(predicate, string_type)};
+  code.compile();
+  FilterOperator filter(&code);
+  std::vector<std::unique_ptr<Column>> columns;
+  columns.push_back(make_string_column({"F", "O", "SAUDI ARABIA", "SAUDI", "X"}, stream()));
+  std::unique_ptr<Table> input =
+    std::make_unique<Table>(static_cast<SizeType>(5), std::move(columns));
+  std::unique_ptr<Table> result;
+  filter.execute(std::move(input), result, stream(), mr());
+
+  ASSERT_NE(result, nullptr);
+  EXPECT_EQ(result->num_rows(), 2);
+  std::vector<SizeType> positions = get_pos_list(result->column(0), stream());
+  std::sort(positions.begin(), positions.end());
+  EXPECT_EQ(positions, (std::vector<SizeType>{0u, 2u}));
+}
+
+TEST_F(FilterTest, StringContainsLiteralViaAst)
+{
+  using namespace dbcompiler;
+  DataType const string_type{DataType::STRING};
+  auto column  = std::make_shared<ColumnRefExpression>(0u, string_type);
+  auto pattern = std::make_shared<LiteralExpression>(LiteralExpression::string("green"));
+  BinaryExpression predicate{BinaryOperator::CONTAINS, column, pattern};
+
+  FilterCodeContainer code{make_ast_predicate(predicate, string_type)};
+  code.compile();
+  FilterOperator filter(&code);
+  std::vector<std::unique_ptr<Column>> columns;
+  columns.push_back(
+    make_string_column({"forest green part", "blue", "green", "greener", "gree"}, stream()));
+  std::unique_ptr<Table> input =
+    std::make_unique<Table>(static_cast<SizeType>(5), std::move(columns));
+  std::unique_ptr<Table> result;
+  filter.execute(std::move(input), result, stream(), mr());
+
+  ASSERT_NE(result, nullptr);
+  EXPECT_EQ(result->num_rows(), 3);
+  std::vector<SizeType> positions = get_pos_list(result->column(0), stream());
+  std::sort(positions.begin(), positions.end());
+  EXPECT_EQ(positions, (std::vector<SizeType>{0u, 2u, 3u}));
+}
+
+TEST_F(FilterTest, StringStartsWithLiteralShortAndLongInputsViaShortCircuitAst)
+{
+  using namespace dbcompiler;
+  DataType const int32_type{DataType::INT32};
+  DataType const string_type{DataType::STRING};
+  auto size         = std::make_shared<ColumnRefExpression>(0u, int32_type);
+  auto minimum_size = std::make_shared<LiteralExpression>(1);
+  auto size_matches =
+    std::make_shared<BinaryExpression>(BinaryOperator::GREATER_EQUAL, size, minimum_size);
+  auto name         = std::make_shared<ColumnRefExpression>(1u, string_type);
+  auto prefix       = std::make_shared<LiteralExpression>(LiteralExpression::string("forest"));
+  auto name_matches = std::make_shared<BinaryExpression>(BinaryOperator::STARTS_WITH, name, prefix);
+  BinaryExpression predicate{BinaryOperator::LOGICAL_AND, size_matches, name_matches};
+
+  std::vector<AccessPlan> const access_info =
+    make_access_plans_from_index_sets({int32_type, string_type}, {}, {}, {});
+  FilterCodeContainer code{
+    NvvmSource{emit_filter_bitcode(predicate, access_info), "filter_predicate.bc"}};
+  code.compile();
+  FilterOperator filter(&code);
+  std::vector<std::unique_ptr<Column>> columns;
+  columns.push_back(make_int32_column({1, 1, 1, 0, 1, 1, 1}, stream()));
+  columns.push_back(make_string_column(
+    {"forest", "forest green", "fore", "forest hidden", "forestry", "Forest", "forest"}, stream()));
+  std::unique_ptr<Table> input =
+    std::make_unique<Table>(static_cast<SizeType>(7), std::move(columns));
+  std::unique_ptr<Table> result;
+  filter.execute(std::move(input), result, stream(), mr());
+
+  ASSERT_NE(result, nullptr);
+  EXPECT_EQ(result->num_rows(), 4);
+  std::vector<SizeType> positions = get_pos_list(result->column(0), stream());
+  std::sort(positions.begin(), positions.end());
+  EXPECT_EQ(positions, (std::vector<SizeType>{0u, 1u, 4u, 6u}));
+}
+
+TEST_F(FilterTest, DecimalCastUpscalesIntegerAndDownscalesTowardZero)
+{
+  using namespace dbcompiler;
+  auto integer = std::make_shared<ColumnRefExpression>(0u, DataType{DataType::INT32});
+  auto integer_decimal =
+    std::make_shared<CastExpression>(integer, DataType{DataType::DECIMAL64, /*scale=*/2});
+  auto integer_threshold =
+    std::make_shared<LiteralExpression>(LiteralExpression::decimal64(450, /*scale=*/2));
+  BinaryExpression integer_predicate{
+    BinaryOperator::GREATER_EQUAL, integer_decimal, integer_threshold};
+  std::vector<AccessPlan> const integer_access =
+    make_access_plans_from_index_sets({DataType{DataType::INT32}}, {}, {}, {});
+  FilterCodeContainer integer_code{
+    NvvmSource{emit_filter_bitcode(integer_predicate, integer_access), "integer_cast.bc"}};
+  integer_code.compile();
+  FilterOperator integer_filter(&integer_code);
+  std::vector<std::unique_ptr<Column>> integer_columns;
+  integer_columns.push_back(make_int32_column({-5, 4, 5, 6}, stream()));
+  std::unique_ptr<Table> integer_input =
+    std::make_unique<Table>(static_cast<SizeType>(4), std::move(integer_columns));
+  std::unique_ptr<Table> integer_result;
+  integer_filter.execute(std::move(integer_input), integer_result, stream(), mr());
+
+  ASSERT_NE(integer_result, nullptr);
+  EXPECT_EQ(get_pos_list(integer_result->column(0), stream()), (std::vector<SizeType>{2u, 3u}));
+
+  auto decimal =
+    std::make_shared<ColumnRefExpression>(0u, DataType{DataType::DECIMAL64, /*scale=*/4});
+  auto rescaled =
+    std::make_shared<CastExpression>(decimal, DataType{DataType::DECIMAL64, /*scale=*/2});
+  auto negative_threshold =
+    std::make_shared<LiteralExpression>(LiteralExpression::decimal64(-450, /*scale=*/2));
+  BinaryExpression decimal_predicate{BinaryOperator::EQUAL, rescaled, negative_threshold};
+  std::vector<AccessPlan> const decimal_access =
+    make_access_plans_from_index_sets({DataType{DataType::DECIMAL64, /*scale=*/4}}, {}, {}, {});
+  FilterCodeContainer decimal_code{
+    NvvmSource{emit_filter_bitcode(decimal_predicate, decimal_access), "decimal_rescale.bc"}};
+  decimal_code.compile();
+  FilterOperator decimal_filter(&decimal_code);
+  std::vector<std::unique_ptr<Column>> decimal_columns;
+  decimal_columns.push_back(
+    make_decimal64_column({-45100, -45099, -44999, 45099}, /*scale=*/4, stream()));
+  std::unique_ptr<Table> decimal_input =
+    std::make_unique<Table>(static_cast<SizeType>(4), std::move(decimal_columns));
+  std::unique_ptr<Table> decimal_result;
+  decimal_filter.execute(std::move(decimal_input), decimal_result, stream(), mr());
+
+  ASSERT_NE(decimal_result, nullptr);
+  EXPECT_EQ(get_pos_list(decimal_result->column(0), stream()), (std::vector<SizeType>{1u}));
+}
+
+TEST_F(FilterTest, StringEndsWithLiteralShortAndLongInputsViaShortCircuitAst)
+{
+  using namespace dbcompiler;
+  DataType const int32_type{DataType::INT32};
+  DataType const string_type{DataType::STRING};
+  auto size         = std::make_shared<ColumnRefExpression>(0u, int32_type);
+  auto target_size  = std::make_shared<LiteralExpression>(15);
+  auto size_matches = std::make_shared<BinaryExpression>(BinaryOperator::EQUAL, size, target_size);
+  auto type         = std::make_shared<ColumnRefExpression>(1u, string_type);
+  auto suffix       = std::make_shared<LiteralExpression>(LiteralExpression::string("BRASS"));
+  auto type_matches = std::make_shared<BinaryExpression>(BinaryOperator::ENDS_WITH, type, suffix);
+  BinaryExpression predicate{BinaryOperator::LOGICAL_AND, size_matches, type_matches};
+
+  std::vector<AccessPlan> const access_info =
+    make_access_plans_from_index_sets({int32_type, string_type}, {}, {}, {});
+  FilterCodeContainer code{
+    NvvmSource{emit_filter_bitcode(predicate, access_info), "filter_predicate.bc"}};
+  code.compile();
+  FilterOperator filter(&code);
+  std::vector<std::unique_ptr<Column>> columns;
+  columns.push_back(make_int32_column({15, 15, 15, 15, 10, 15, 15}, stream()));
+  columns.push_back(make_string_column(
+    {"BRASS", "XBRASS", "BRAS", "POLISHED BRASS", "BURNISHED BRASS", "BURNISHED COPPER", "BRASSX"},
+    stream()));
+  std::unique_ptr<Table> input =
+    std::make_unique<Table>(static_cast<SizeType>(7), std::move(columns));
+  std::unique_ptr<Table> result;
+  filter.execute(std::move(input), result, stream(), mr());
+
+  ASSERT_NE(result, nullptr);
+  EXPECT_EQ(result->num_rows(), 3);
+  std::vector<SizeType> positions = get_pos_list(result->column(0), stream());
+  std::sort(positions.begin(), positions.end());
+  EXPECT_EQ(positions, (std::vector<SizeType>{0u, 1u, 3u}));
 }
 
 /// Differential equivalence: compiling the same predicate via the AST path

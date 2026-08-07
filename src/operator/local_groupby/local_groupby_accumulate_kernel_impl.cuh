@@ -38,12 +38,12 @@ extern "C" __device__ uint32_t row_hash(ColumnLayout const* cols,
                                         void const* shared_base,
                                         SizeType local_idx,
                                         SizeType global_idx);
-extern "C" __device__ bool row_equal(ColumnLayout const* lhs_cols,
-                                     void const* shared_base,
-                                     SizeType lhs_local_idx,
-                                     SizeType lhs_global_idx,
-                                     ColumnLayout const* rhs_cols,
-                                     SizeType rhs_global_idx);
+extern "C" __device__ uint32_t row_equal(ColumnLayout const* lhs_cols,
+                                         void const* shared_base,
+                                         SizeType lhs_local_idx,
+                                         SizeType lhs_global_idx,
+                                         ColumnLayout const* rhs_cols,
+                                         SizeType rhs_global_idx);
 extern "C" __device__ void aggregate_update(void* state,
                                             ColumnLayout const* cols,
                                             void const* shared_base,
@@ -51,10 +51,10 @@ extern "C" __device__ void aggregate_update(void* state,
                                             SizeType global_idx);
 
 #if DBCOMPILER_LOCAL_GROUPBY_WITH_FILTER
-extern "C" __device__ bool filter_predicate(ColumnLayout const* cols,
-                                            void const* shared_base,
-                                            SizeType local_idx,
-                                            SizeType global_idx);
+extern "C" __device__ uint32_t filter_predicate(ColumnLayout const* cols,
+                                                void const* shared_base,
+                                                SizeType local_idx,
+                                                SizeType global_idx);
 #endif
 
 /**

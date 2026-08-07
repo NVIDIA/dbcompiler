@@ -50,13 +50,13 @@ class FilterCodeContainer : public CodeContainer {
    *
    * @param[in] source CUDA source wrapped as an NvrtcSource. The source must define
    * @code
-   * extern "C" __device__ bool filter_predicate(
+   * extern "C" __device__ uint32_t filter_predicate(
    *     ColumnLayout const* cols, void const* shared_base,
    *     unsigned int local_idx, unsigned int global_idx);
    * @endcode
    * Buffers staged into shared memory are read from the tile at `local_idx`; the rest are read
    * from global memory at `global_idx`.
-   * Returning `true` keeps the row, and `false` filters it out.
+   * Returning nonzero keeps the row, and zero filters it out.
    */
   explicit FilterCodeContainer(NvrtcSource source);
 

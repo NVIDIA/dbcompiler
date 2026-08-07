@@ -218,12 +218,28 @@ TEST(FragmentBuilderTest, TwoSidedFragmentUsesEachSidesRowIndex)
   EXPECT_NE(source.find("static_cast<long long const*>(slot_ptr(rhs_cols, 0u))[rhs_global_idx]"),
             std::string::npos)
     << source;
+  EXPECT_NE(source.find("extern \"C\" __device__ unsigned int row_equal("), std::string::npos)
+    << source;
+}
+
+TEST(FragmentBuilderTest, JoinPredicateUsesA32BitResultABI)
+{
+  std::string const source = FragmentBuilder{FragmentKind::join_row_predicate}
+                               .set_columns(FragmentSide::primary, {int64_column()})
+                               .set_columns(FragmentSide::secondary, {int64_column()})
+                               .bind("left_key", 0, FragmentSide::primary)
+                               .bind("right_key", 0, FragmentSide::secondary)
+                               .set_body("  return left_key == right_key;")
+                               .render_source();
+  EXPECT_NE(source.find("extern \"C\" __device__ unsigned int row_predicate("), std::string::npos)
+    << source;
 }
 
 TEST(FragmentBuilderTest, EntryPointNameDefaultsToTheKindAndCanBeOverridden)
 {
   std::string const source = render_filter(int64_column(), {});
-  EXPECT_NE(source.find("extern \"C\" __device__ bool filter_predicate("), std::string::npos)
+  EXPECT_NE(source.find("extern \"C\" __device__ unsigned int filter_predicate("),
+            std::string::npos)
     << source;
 
   std::string const renamed = FragmentBuilder{FragmentKind::row_hash}

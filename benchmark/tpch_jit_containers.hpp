@@ -1311,7 +1311,8 @@ inline std::string const orders_f_equal_predicate_src = R"(
 
 using namespace dbcompiler;
 
-extern "C" __device__ bool row_predicate(ColumnLayout const* left_cols, void const* left_shared,
+extern "C" __device__ unsigned int row_predicate(ColumnLayout const* left_cols,
+                                         void const* left_shared,
                                          unsigned int left_local_idx, unsigned int left_global_idx,
                                          ColumnLayout const* right_cols,
                                          unsigned int right_row_idx) {

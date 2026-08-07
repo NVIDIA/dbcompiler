@@ -8,7 +8,7 @@
 # without an express license agreement from NVIDIA CORPORATION or
 # its affiliates is strictly prohibited.
 
-# nanobind extension module `dbcompiler._dbcompiler`, built only as part of installing the Python
+# nanobind extension module `dbcompiler._native`, built only as part of installing the Python
 # package: scikit-build-core (pyproject.toml at the repo root) drives this CMake and installs the
 # extension next to the pure-Python sources. Building it any other way would leave a second copy of
 # the extension that an import could pick up instead of the installed one.
@@ -23,8 +23,8 @@ execute_process(
   COMMAND_ERROR_IS_FATAL ANY)
 find_package(nanobind CONFIG REQUIRED)
 
-nanobind_add_module(_dbcompiler csrc/module.cpp)
-target_link_libraries(_dbcompiler PRIVATE dbcompiler)
+nanobind_add_module(_native csrc/module.cpp)
+target_link_libraries(_native PRIVATE dbcompiler)
 
 # CMake strips the build-tree RPATH at install time, so bake the conda env's lib dir and the
 # libNVVM dir into the install RPATH; the installed extension then finds libcudf/libnvvm without
@@ -32,6 +32,6 @@ target_link_libraries(_dbcompiler PRIVATE dbcompiler)
 get_filename_component(DBCOMPILER_NVVM_LIB_DIR "${NVVM_LIB}" DIRECTORY)
 get_filename_component(DBCOMPILER_PYTHON_BIN_DIR "${Python_EXECUTABLE}" DIRECTORY)
 get_filename_component(DBCOMPILER_ENV_PREFIX "${DBCOMPILER_PYTHON_BIN_DIR}" DIRECTORY)
-set_target_properties(_dbcompiler PROPERTIES
+set_target_properties(_native PROPERTIES
   INSTALL_RPATH "${DBCOMPILER_ENV_PREFIX}/lib;${DBCOMPILER_NVVM_LIB_DIR}")
-install(TARGETS _dbcompiler LIBRARY DESTINATION dbcompiler)
+install(TARGETS _native LIBRARY DESTINATION dbcompiler)

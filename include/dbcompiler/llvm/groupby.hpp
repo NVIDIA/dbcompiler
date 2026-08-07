@@ -35,7 +35,8 @@ class Expression;
  * `filter_predicate`; otherwise `filter_source` is empty.
  *
  * `state_size` is the number of aggregate-state bytes allocated per group. The key index and type
- * vectors describe the input column copied into each output key column. `partial_column_types`
+ * vectors describe each output key; a derived fixed-width key uses `no_key_input_column` because
+ * the extract fragment evaluates it rather than copying an input column. `partial_column_types`
  * describes the aggregate-state columns appended after the keys, with one entry per partial
  * accumulator.
  */
@@ -45,7 +46,7 @@ struct LocalGroupbyBitcode {
   NvvmSource init_source;        ///< Defines `aggregate_init`.
   NvvmSource update_source;      ///< Defines the local `aggregate_update`.
   NvvmSource extract_source;     ///< Defines the local `aggregate_extract`.
-  NvvmSource filter_source;      ///< Defines `filter_predicate`; empty unless has_filter.
+  NvvmSource filter_source;      ///< Defines `filter_predicate`; empty unless filtered.
   bool has_filter;
   SizeType state_size;
   std::vector<SizeType> key_input_column_indices;
@@ -61,7 +62,7 @@ struct LocalGroupbyBitcode {
  */
 struct GlobalGroupbyBitcode {
   NvvmSource hasher_source;      ///< Defines `row_hash`.
-  NvvmSource comparator_source;  ///< Defines `row_equal`.
+  NvvmSource comparator_source;  ///< Defines 32-bit `row_equal`.
   NvvmSource init_source;        ///< Defines `aggregate_init`.
   NvvmSource update_source;      ///< Defines the global `aggregate_update`.
   NvvmSource extract_source;     ///< Defines the global `aggregate_extract`.
@@ -82,6 +83,11 @@ struct GlobalGroupbyBitcode {
  * columns staged for the aggregate kernel. The non-preaggregation accumulate kernel runs both
  * fragments in one pass, so it stages the union of the two sets. The operator must be
  * constructed with the same two sets.
+ *
+ * Non-nullable fixed-width keys may be derived expressions and are evaluated for hashing,
+ * comparison, and extraction. STRING keys must remain bare column references because runtime
+ * varlen ownership handling needs a concrete source column. `keys` must not be empty; keyless
+ * aggregation is emitted by the reduce path instead.
  */
 [[nodiscard]] LocalGroupbyBitcode emit_local_groupby(
   Expression const* predicate,
@@ -127,13 +133,15 @@ enum class GlobalGroupbyInputMode {
 /**
  * @brief Emits device fragments and execution metadata for a global groupby.
  *
- * Each key must be a bare reference to a non-nullable column in `input_columns`. With
- * `merge_partials`, the input must contain the keys followed by the partial accumulator columns;
- * `describe_local_output()` produces the corresponding descriptors and rewritten keys. With
- * `fold_rows`, the keys and aggregate input expressions address the raw input columns directly.
+ * Non-nullable fixed-width keys may be derived expressions; STRING keys must remain bare column
+ * references. With `merge_partials`, the input must contain the keys followed by the partial
+ * accumulator columns; `describe_local_output()` produces the corresponding descriptors and
+ * rewritten keys. With `fold_rows`, the keys and aggregate input expressions address the raw input
+ * columns directly.
  *
  * `preload_columns` is compiled into the emitted fragments and must match the preload set used by
- * the global groupby operator.
+ * the global groupby operator. `keys` must not be empty; keyless aggregation is emitted by the
+ * reduce path instead.
  */
 [[nodiscard]] GlobalGroupbyBitcode emit_global_groupby(
   std::vector<std::shared_ptr<Expression const>> const& keys,

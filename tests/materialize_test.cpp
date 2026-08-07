@@ -15,6 +15,8 @@
 #include <dbcompiler/error.hpp>
 #include <dbcompiler/operator/base.hpp>
 #include <dbcompiler/operator/materialize.hpp>
+#include <dbcompiler/operator/result_emitter.hpp>
+#include <dbcompiler/operator/reusable_materialize.hpp>
 
 #include <rmm/cuda_stream.hpp>
 #include <rmm/device_buffer.hpp>
@@ -28,6 +30,7 @@
 
 #include <cstddef>
 #include <memory>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -39,7 +42,10 @@ using dbcompiler::test::make_dict_delta_bitpack_int32_column;
 using dbcompiler::test::make_dict_for_bitpack_int32_column;
 using dbcompiler::test::make_for_bitpack_int32_column;
 using dbcompiler::test::make_int32_column;
+using dbcompiler::test::make_string_column;
 using dbcompiler::test::read_int32_column;
+using dbcompiler::test::read_strings;
+using dbcompiler::test::read_validity;
 using dbcompiler::test::single_col_table;
 
 // Provides a second device memory resource (a distinct pool) so tests can move a column between
@@ -335,6 +341,97 @@ TEST_F(MaterializeOperatorTest, ResolveOnlyMaterializesIntoExecuteResource)
             expected);
 }
 
+TEST_F(MaterializeOperatorTest, ResolveStringLeavesVarlenBorrowedUnlessGatherIsExplicit)
+{
+  std::unique_ptr<Column> source_column =
+    make_string_column({"alpha-long-value", "beta-long-value"}, stream(), mr());
+  std::unique_ptr<Column> selected_view = source_column->view();
+  selected_view->reindex(dbcompiler::test::make_pos_list({1u}, stream(), mr()));
+
+  std::unique_ptr<Table> input = single_col_table(std::move(selected_view));
+  MaterializeOperator op(/*preload_columns=*/{}, /*resolve_columns=*/{0u});
+  std::unique_ptr<Table> output;
+  ASSERT_EQ(op.execute(std::move(input), output, stream(), pool_ref()), OperatorState::finished);
+  stream().synchronize();
+
+  EXPECT_EQ(output->column(0)->pos_list(), nullptr);
+  EXPECT_TRUE(output->column(0)->owns_data());
+  EXPECT_FALSE(output->column(0)->owns_varlen());
+  EXPECT_EQ(read_strings(output->column(0), 1u, stream(), mr()),
+            (std::vector<std::string>{"beta-long-value"}));
+}
+
+// Resolving the StringView words alone still leaves their long-string offsets pointed at borrowed
+// storage. An explicit varlen gather compacts those referenced bytes into owning storage so the
+// source column may be destroyed immediately after the operation.
+TEST_F(MaterializeOperatorTest, ExplicitVarlenGatherMakesBorrowedStringSelfContained)
+{
+  std::vector<std::string> const source_strings = {
+    "alpha-long-value", std::string(256, 'x'), "gamma-long-value"};
+  std::unique_ptr<Column> source_column = make_string_column(source_strings, stream(), mr());
+  ColumnContents source_contents        = source_column->release();
+  source_contents.type                  = DataType{DataType::STRING, /*nullable=*/true};
+  source_contents.validity =
+    Buffer{dbcompiler::test::copy_host_to_device(std::vector<uint8_t>{1u, 0u, 1u}, stream())};
+  source_column = std::make_unique<Column>(std::move(source_contents));
+  ASSERT_TRUE(source_column->owns_varlen());
+
+  std::unique_ptr<Column> selected_view = source_column->view();
+  selected_view->reindex(dbcompiler::test::make_pos_list({1u, 2u}, stream(), mr()));
+  ASSERT_FALSE(selected_view->owns_varlen());
+  std::size_t const source_varlen_size = selected_view->varlen_size();
+
+  std::unique_ptr<Table> input = single_col_table(std::move(selected_view));
+  MaterializeOperator op(/*preload_columns=*/{},
+                         /*resolve_columns=*/{0u},
+                         /*gather_varlen_columns=*/{0u});
+  std::unique_ptr<Table> output;
+  ASSERT_EQ(op.execute(std::move(input), output, stream(), pool_ref()), OperatorState::finished);
+  stream().synchronize();
+
+  Column const* const output_column = output->column(0);
+  EXPECT_EQ(output_column->pos_list(), nullptr);
+  EXPECT_TRUE(output_column->owns_data());
+  EXPECT_TRUE(output_column->owns_varlen());
+  EXPECT_LT(output_column->varlen_size(), source_varlen_size);
+  EXPECT_EQ(read_validity(output_column, 2u, stream()), (std::vector<uint8_t>{0u, 1u}));
+
+  source_column.reset();
+  EXPECT_EQ(read_strings(output_column, 2u, stream(), mr()),
+            (std::vector<std::string>{"", "gamma-long-value"}));
+}
+
+TEST_F(MaterializeOperatorTest, ExplicitVarlenGatherCopiesDenseBorrowedStringBuffers)
+{
+  std::unique_ptr<Column> source_column =
+    make_string_column({"alpha-long-value", "beta-long-value"}, stream(), mr());
+  ColumnContents source_contents = source_column->release();
+  source_contents.type           = DataType{DataType::STRING, /*nullable=*/true};
+  source_contents.validity =
+    Buffer{dbcompiler::test::copy_host_to_device(std::vector<uint8_t>{1u, 1u}, stream())};
+  source_column                      = std::make_unique<Column>(std::move(source_contents));
+  std::unique_ptr<Column> dense_view = source_column->view();
+  ASSERT_EQ(dense_view->pos_list(), nullptr);
+  ASSERT_FALSE(dense_view->owns_data());
+  ASSERT_FALSE(dense_view->owns_varlen());
+  ASSERT_EQ(dense_view->mutable_validity(), nullptr);
+
+  std::unique_ptr<Table> input = single_col_table(std::move(dense_view));
+  MaterializeOperator op(/*preload_columns=*/{},
+                         /*resolve_columns=*/{0u},
+                         /*gather_varlen_columns=*/{0u});
+  std::unique_ptr<Table> output;
+  ASSERT_EQ(op.execute(std::move(input), output, stream(), pool_ref()), OperatorState::finished);
+  stream().synchronize();
+
+  EXPECT_TRUE(output->column(0)->owns_data());
+  EXPECT_TRUE(output->column(0)->owns_varlen());
+  EXPECT_NE(output->column(0)->mutable_validity(), nullptr);
+  source_column.reset();
+  EXPECT_EQ(read_strings(output->column(0), 2u, stream(), mr()),
+            (std::vector<std::string>{"alpha-long-value", "beta-long-value"}));
+}
+
 // A sequential leaf has no read at a row, so resolve is not an optimization for it but the only way
 // its column is ever read. Both places one can sit -- the value stream and the position list --
 // come out dense, and a value stream that had nothing to resolve is resolved all the same.
@@ -374,6 +471,61 @@ TEST_F(MaterializeOperatorTest, ResolveRestoresASequentialLeafWhereverItSits)
   EXPECT_EQ(
     read_int32_column(codes_output->column(0), static_cast<SizeType>(codes.size()), stream()),
     (std::vector<int32_t>{10, 20, 20, 40, 30, 10}));
+}
+
+TEST_F(MaterializeOperatorTest, ReusableSinkSupportsIndependentMultiChunkBorrowers)
+{
+  ReusableMaterializeSinkOperator sink{/*num_columns=*/2u, /*string_columns=*/{1u}};
+
+  auto push_chunk = [&](std::vector<int32_t> values,
+                        std::vector<std::string> labels,
+                        std::vector<SizeType> positions) {
+    std::vector<std::unique_ptr<Column>> columns;
+    columns.push_back(make_int32_column(values, stream()));
+    columns.push_back(make_string_column(labels, stream(), mr()));
+    if (!positions.empty()) {
+      std::shared_ptr<PositionList> const pos_list =
+        dbcompiler::test::make_pos_list(positions, stream(), mr());
+      columns[0]->reindex(pos_list);
+      columns[1]->reindex(pos_list);
+    }
+    SizeType const num_rows      = positions.empty() ? static_cast<SizeType>(values.size())
+                                                     : static_cast<SizeType>(positions.size());
+    std::unique_ptr<Table> input = std::make_unique<Table>(num_rows, std::move(columns));
+    std::unique_ptr<Table> output;
+    EXPECT_EQ(sink.execute(std::move(input), output, stream(), mr()), OperatorState::finished);
+    EXPECT_EQ(output, nullptr);
+  };
+
+  push_chunk({10, 20, 30}, {"first-long-label", "middle", "third-long-label"}, {2u, 0u});
+  push_chunk({40}, {"fourth-long-label"}, {});
+  sink.finalize(stream(), mr());
+  stream().synchronize();
+  ASSERT_EQ(sink.num_result_chunks(), 2u);
+
+  auto verify_borrower = [&] {
+    ResultEmitter emitter{&sink, ResultEmission::borrow};
+    std::unique_ptr<Table> first;
+    EXPECT_EQ(emitter.execute(nullptr, first, stream(), mr()), OperatorState::has_more_output);
+    ASSERT_NE(first, nullptr);
+    EXPECT_EQ(read_int32_column(first->column(0), 2u, stream()), (std::vector<int32_t>{30, 10}));
+    EXPECT_EQ(read_strings(first->column(1), 2u, stream(), mr()),
+              (std::vector<std::string>{"third-long-label", "first-long-label"}));
+
+    std::unique_ptr<Table> second;
+    EXPECT_EQ(emitter.execute(nullptr, second, stream(), mr()), OperatorState::finished);
+    ASSERT_NE(second, nullptr);
+    EXPECT_EQ(read_int32_column(second->column(0), 1u, stream()), (std::vector<int32_t>{40}));
+    EXPECT_EQ(read_strings(second->column(1), 1u, stream(), mr()),
+              (std::vector<std::string>{"fourth-long-label"}));
+
+    std::unique_ptr<Table> exhausted;
+    EXPECT_EQ(emitter.execute(nullptr, exhausted, stream(), mr()), OperatorState::finished);
+    EXPECT_EQ(exhausted, nullptr);
+  };
+
+  verify_borrower();
+  verify_borrower();
 }
 
 }  // namespace

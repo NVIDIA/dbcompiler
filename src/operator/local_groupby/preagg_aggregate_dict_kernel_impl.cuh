@@ -41,10 +41,10 @@ extern "C" __device__ void aggregate_update(void* state,
                                             SizeType local_idx,
                                             SizeType global_idx);
 #if DBCOMPILER_PREAGG_WITH_FILTER
-extern "C" __device__ bool filter_predicate(ColumnLayout const* cols,
-                                            void const* shared_base,
-                                            SizeType local_idx,
-                                            SizeType global_idx);
+extern "C" __device__ uint32_t filter_predicate(ColumnLayout const* cols,
+                                                void const* shared_base,
+                                                SizeType local_idx,
+                                                SizeType global_idx);
 #endif
 extern "C" __device__ void aggregate_extract(ColumnLayout const* input_cols,
                                              SizeType input_global_idx,

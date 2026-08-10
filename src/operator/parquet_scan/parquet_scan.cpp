@@ -39,28 +39,6 @@
 namespace dbcompiler {
 namespace {
 
-nvcompType_t nvcomp_type_for_width(std::size_t element_width)
-{
-  switch (element_width) {
-    case 1: return NVCOMP_TYPE_CHAR;
-    case 2: return NVCOMP_TYPE_SHORT;
-    case 4: return NVCOMP_TYPE_INT;
-    case 8: return NVCOMP_TYPE_LONGLONG;
-    default:
-      throw LogicError{"ParquetScanOperator: no nvcomp type for element width " +
-                       std::to_string(element_width)};
-  }
-}
-
-// Decompression options matching the cascaded compress options parquet_writer uses.
-nvcompBatchedCascadedDecompressOpts_t cascaded_decompress_opts(std::size_t element_width)
-{
-  nvcompBatchedCascadedDecompressOpts_t opts = nvcompBatchedCascadedDecompressDefaultOpts;
-  opts.algorithm_flags = static_cast<std::uint32_t>(LEGACY) | static_cast<std::uint32_t>(ANS);
-  opts.type            = nvcomp_type_for_width(element_width);
-  return opts;
-}
-
 // Copies per-chunk decompression statuses to the host and fails loudly on any error. This
 // synchronizes `stream`.
 void check_nvcomp_statuses(rmm::device_uvector<nvcompStatus_t> const& statuses,
@@ -80,6 +58,63 @@ void check_nvcomp_statuses(rmm::device_uvector<nvcompStatus_t> const& statuses,
                         " decompression reported per-chunk status " +
                         std::to_string(static_cast<int>(status))};
     }
+  }
+}
+
+// Copies low-level Cascaded results to the host, checks every status, and validates the decoded
+// sizes against the page framing. This synchronizes `stream`.
+void check_cascaded_results(rmm::device_uvector<nvcompStatus_t> const& statuses,
+                            rmm::device_uvector<std::size_t> const& actual_bytes,
+                            std::vector<std::size_t> const& expected_bytes,
+                            char const* what,
+                            rmm::cuda_stream_view stream)
+{
+  DBCOMPILER_EXPECTS(
+    statuses.size() == expected_bytes.size() && actual_bytes.size() == expected_bytes.size(),
+    "ParquetScanOperator: inconsistent Cascaded result array sizes");
+
+  std::vector<nvcompStatus_t> host_statuses(statuses.size());
+  std::vector<std::size_t> host_actual_bytes(actual_bytes.size());
+  DBCOMPILER_CUDA_TRY(cudaMemcpyAsync(host_statuses.data(),
+                                      statuses.data(),
+                                      statuses.size() * sizeof(nvcompStatus_t),
+                                      cudaMemcpyDeviceToHost,
+                                      stream.value()));
+  DBCOMPILER_CUDA_TRY(cudaMemcpyAsync(host_actual_bytes.data(),
+                                      actual_bytes.data(),
+                                      actual_bytes.size() * sizeof(std::size_t),
+                                      cudaMemcpyDeviceToHost,
+                                      stream.value()));
+  stream.synchronize();
+
+  for (std::size_t chunk_idx = 0; chunk_idx < host_statuses.size(); ++chunk_idx) {
+    nvcompStatus_t const status = host_statuses[chunk_idx];
+    if (status != nvcompSuccess) {
+      throw NVCompError{std::string{"ParquetScanOperator: "} + what +
+                        " decompression failed for chunk " + std::to_string(chunk_idx) +
+                        " with status " + std::to_string(static_cast<int>(status))};
+    }
+    if (host_actual_bytes[chunk_idx] != expected_bytes[chunk_idx]) {
+      throw LogicError{
+        std::string{"ParquetScanOperator: "} + what + " chunk " + std::to_string(chunk_idx) +
+        " contains " + std::to_string(host_actual_bytes[chunk_idx]) +
+        " uncompressed bytes; expected " + std::to_string(expected_bytes[chunk_idx])};
+    }
+  }
+}
+
+// Selects the Cascaded Next preset matching a dbcompiler column's physical representation.
+nvcompBatchedCascadedCompressOpts_t cascaded_compress_opts(DataType type)
+{
+  switch (type.type_id()) {
+    case DataType::INT32:
+    case DataType::DATE: return nvcompBatchedCascadedCompressDefaultOptsInt32;
+    case DataType::INT64:
+    case DataType::DECIMAL64: return nvcompBatchedCascadedCompressDefaultOptsInt64;
+    case DataType::FLOAT32: return nvcompBatchedCascadedCompressDefaultOptsFloat32;
+    case DataType::FLOAT64: return nvcompBatchedCascadedCompressDefaultOptsFloat64;
+    default:
+      throw NotImplementedError{"ParquetScanOperator: no Cascaded Next preset for the column type"};
   }
 }
 
@@ -274,22 +309,18 @@ std::unique_ptr<Column> ParquetScanOperator::decode_column(SizeType row_group_id
   // Fixed-width values and string offsets decode directly into their final buffers (the offsets are
   // chunk-absolute int64 end offsets, so page `p` lands at entries `[row_start + 1, row_start +
   // num_values]` of the global offsets).
-  // Snappy chars decode straight from the page bodies into the packed varlen buffer: the Snappy
-  // decompressor takes byte-aligned inputs and outputs (checked below).
-  {
-    nvcompAlignmentRequirements_t cascaded_requirements{};
-    DBCOMPILER_NVCOMP_TRY(nvcompBatchedCascadedDecompressGetRequiredAlignments(
-      cascaded_decompress_opts(element_width), &cascaded_requirements));
-    // The queried requirement is not sufficient in practice: this nvcomp build reports input
-    // alignment 4 for LEGACY|ANS cascaded opts, but its internal ANS pass faults with
-    // "misaligned address" unless chunks sit at the 8-byte static requirement from the headers.
-    std::size_t const in_align = std::max<std::size_t>(
-      cascaded_requirements.input, nvcompCascadedRequiredDecompressionAlignment);
-    DBCOMPILER_EXPECTS(io::compressed_block_payload_alignment % in_align == 0,
-                       "ParquetScanOperator: this nvcomp build requires input alignment "
-                       "incompatible with the NVCOMP-parquet framing",
-                       NotImplementedError);
-  }
+  // Cascaded Next typed streams must be decompressed with the compression preset that produced
+  // them. The reader derives that preset from the Parquet/schema type below. Snappy characters
+  // decode directly into the packed variable-length buffer.
+  nvcompAlignmentRequirements_t cascaded_requirements{};
+  DBCOMPILER_NVCOMP_TRY(nvcompBatchedCascadedDecompressGetRequiredAlignments(
+    nvcompBatchedCascadedDecompressDefaultOpts, &cascaded_requirements));
+  std::size_t const in_align = std::max<std::size_t>(cascaded_requirements.input,
+                                                     nvcompCascadedRequiredDecompressionAlignment);
+  DBCOMPILER_EXPECTS(io::compressed_block_payload_alignment % in_align == 0,
+                     "ParquetScanOperator: this nvcomp build requires input alignment "
+                     "incompatible with the NVCOMP-parquet framing",
+                     NotImplementedError);
   if (is_string) {
     static_assert(nvcompSnappyRequiredDecompressionAlignment == 1);
     nvcompAlignmentRequirements_t snappy_requirements{};
@@ -300,16 +331,12 @@ std::unique_ptr<Column> ParquetScanOperator::decode_column(SizeType row_group_id
                        "the chars decode relies on byte-aligned Snappy inputs and outputs",
                        NotImplementedError);
   }
+
   // Alignment the cascaded decompressor requires of its output pointers. Every cascaded page
   // destination — a fixed-width page's slot in the dense output, or a string offset page's slot
   // in the int64 global offsets — must meet it (checked per page below).
-  auto const out_align = [&] {
-    nvcompAlignmentRequirements_t cascaded_requirements{};
-    DBCOMPILER_NVCOMP_TRY(nvcompBatchedCascadedDecompressGetRequiredAlignments(
-      cascaded_decompress_opts(element_width), &cascaded_requirements));
-    return std::max<std::size_t>(cascaded_requirements.output,
-                                 nvcompCascadedRequiredDecompressionAlignment);
-  }();
+  std::size_t const out_align = std::max<std::size_t>(cascaded_requirements.output,
+                                                      nvcompCascadedRequiredDecompressionAlignment);
 
   DecodeBatch values_batch;  // cascaded: fixed-width values, or string offsets
   DecodeBatch chars_batch;   // Snappy: string characters
@@ -405,29 +432,31 @@ std::unique_ptr<Column> ParquetScanOperator::decode_column(SizeType row_group_id
   std::unique_ptr<DeviceBatchArrays> values_arrays;
   rmm::device_buffer values_temp(0, stream, mr);
   if (values_batch.num_chunks() > 0) {
-    // The LEGACY|ANS cascaded decompressor requires the queried temp buffer; passing none makes
-    // the launch fail with nvcompErrorInvalidValue (and flags=0 would decode silently wrong).
+    nvcompBatchedCascadedCompressOpts_t const values_compress_opts =
+      is_string ? nvcompBatchedCascadedCompressDefaultOptsInt64 : cascaded_compress_opts(type);
     std::size_t temp_bytes = 0;
     DBCOMPILER_NVCOMP_TRY(
       nvcompBatchedCascadedDecompressGetTempSizeAsync(values_batch.num_chunks(),
                                                       values_batch.max_uncompressed_chunk_bytes,
-                                                      cascaded_decompress_opts(element_width),
+                                                      nvcompBatchedCascadedDecompressDefaultOpts,
                                                       &temp_bytes,
                                                       values_batch.total_uncompressed_bytes));
     values_temp   = rmm::device_buffer(temp_bytes, stream, mr);
     values_arrays = std::make_unique<DeviceBatchArrays>(values_batch, stream, mr);
     DBCOMPILER_NVCOMP_TRY(
-      nvcompBatchedCascadedDecompressAsync(values_arrays->src_ptrs->data(),
-                                           values_arrays->src_bytes->data(),
-                                           values_arrays->dst_bytes->data(),
-                                           values_actual_bytes.data(),
-                                           values_batch.num_chunks(),
-                                           values_temp.data(),
-                                           temp_bytes,
-                                           values_arrays->dst_ptrs->data(),
-                                           cascaded_decompress_opts(element_width),
-                                           values_statuses.data(),
-                                           stream.value()));
+      nvcompBatchedCascadedDecompressAsyncEx(values_arrays->src_ptrs->data(),
+                                             values_arrays->src_bytes->data(),
+                                             values_arrays->dst_bytes->data(),
+                                             values_actual_bytes.data(),
+                                             values_batch.num_chunks(),
+                                             values_temp.data(),
+                                             temp_bytes,
+                                             values_arrays->dst_ptrs->data(),
+                                             values_statuses.data(),
+                                             values_compress_opts,
+                                             nvcompBatchedCascadedDecompressDefaultOpts,
+                                             stream.value(),
+                                             nullptr));
   }
 
   rmm::device_uvector<nvcompStatus_t> chars_statuses(chars_batch.num_chunks(), stream, mr);
@@ -477,9 +506,12 @@ std::unique_ptr<Column> ParquetScanOperator::decode_column(SizeType row_group_id
   }
 
   // Fail loudly if any nvCOMP chunk reported a decode error.
-
   if (values_batch.num_chunks() > 0) {
-    check_nvcomp_statuses(values_statuses, "cascaded values block", stream);
+    check_cascaded_results(values_statuses,
+                           values_actual_bytes,
+                           values_batch.dst_bytes,
+                           "cascaded values block",
+                           stream);
   }
   if (chars_batch.num_chunks() > 0) {
     check_nvcomp_statuses(chars_statuses, "Snappy chars block", stream);

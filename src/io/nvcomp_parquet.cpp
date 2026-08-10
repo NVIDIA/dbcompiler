@@ -58,7 +58,7 @@ void validate_framing_marker(parquet_format::FileMetaData const& footer)
   if (footer.__isset.key_value_metadata) {
     for (auto const& kv : footer.key_value_metadata) {
       if (kv.key == "nvcomp.framing.version") {
-        DBCOMPILER_EXPECTS(kv.__isset.value && kv.value == "3",
+        DBCOMPILER_EXPECTS(kv.__isset.value && kv.value == "4",
                            "read_file_table_metadata: unsupported nvcomp.framing.version; "
                            "re-encode the file with the current parquet_writer");
         has_framing_marker = true;
@@ -291,6 +291,9 @@ CompressedBlockHeader parse_compressed_block_header(std::uint8_t const* bytes, s
   header.uncompressed_bytes = read_le(8, std::uint64_t{});
   header.chunk_bytes        = read_le(16, std::uint64_t{});
   header.header_bytes       = compressed_block_header_bytes(header.num_chunks);
+  DBCOMPILER_EXPECTS(
+    header.algorithm == BlockAlgorithm::cascaded || header.algorithm == BlockAlgorithm::snappy,
+    "parse_compressed_block_header: unsupported compression algorithm");
   DBCOMPILER_EXPECTS(header.payload_pad < compressed_block_payload_alignment,
                      "parse_compressed_block_header: payload pad exceeds the fixed pad region");
   DBCOMPILER_EXPECTS(size >= header.header_bytes,

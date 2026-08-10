@@ -12,7 +12,11 @@
 
 #include "concrete_operator_blueprints.hpp"
 
+#include <dbcompiler/catalog.hpp>
 #include <dbcompiler/error.hpp>
+#ifdef DBCOMPILER_ENABLE_PARQUET
+#include <dbcompiler/operator/parquet_scan.hpp>
+#endif
 
 #include <memory>
 #include <utility>
@@ -43,6 +47,18 @@ TableScanBlueprint::TableScanBlueprint(std::string table_name, std::vector<SizeT
 
 std::unique_ptr<Operator> TableScanBlueprint::make_operator(RunContext const& context) const
 {
+  if (context.catalog->is_file_backed(table_name_)) {
+#ifdef DBCOMPILER_ENABLE_PARQUET
+    DBCOMPILER_EXPECTS(context.staging_mr.has_value(),
+                       "TableScanBlueprint: file-backed tables require a pinned staging resource");
+    return std::make_unique<ParquetScanOperator>(
+      context.catalog, table_name_, projection_, *context.staging_mr);
+#else
+    throw NotImplementedError{
+      "TableScanBlueprint: this build does not include the NVCOMP-parquet streaming scan; "
+      "reconfigure with -DDBCOMPILER_ENABLE_PARQUET=ON"};
+#endif
+  }
   return std::make_unique<TableScanOperator>(
     context.catalog, table_name_, projection_, context.chunk_size);
 }

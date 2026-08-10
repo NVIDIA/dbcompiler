@@ -22,6 +22,7 @@
 #include <rmm/resource_ref.hpp>
 
 #include <memory>
+#include <mutex>
 #include <vector>
 
 namespace dbcompiler {
@@ -57,6 +58,7 @@ class ReusableMaterializeSinkOperator : public Operator, public BorrowableResult
  private:
   SizeType num_columns_;
   MaterializeOperator materializer_;
+  std::mutex chunks_mutex_;
   std::vector<std::unique_ptr<Table>> chunks_;
   bool finalized_{false};
 };

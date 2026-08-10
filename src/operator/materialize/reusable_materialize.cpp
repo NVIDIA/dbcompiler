@@ -17,6 +17,7 @@
 
 #include <algorithm>
 #include <memory>
+#include <mutex>
 #include <numeric>
 #include <utility>
 #include <vector>
@@ -46,14 +47,18 @@ OperatorState ReusableMaterializeSinkOperator::execute(std::unique_ptr<Table> in
                                                        rmm::cuda_stream_view stream,
                                                        rmm::device_async_resource_ref mr)
 {
-  DBCOMPILER_EXPECTS(!finalized_,
-                     "ReusableMaterializeSinkOperator::execute called after finalization");
   DBCOMPILER_EXPECTS(input != nullptr && input->num_columns() == num_columns_,
                      "ReusableMaterializeSinkOperator: input schema does not match its blueprint");
+  // The materializer keeps no state across calls, so it runs unlocked on the caller's stream. Only
+  // appending the finished chunk has to be serialized against the other workers.
   std::unique_ptr<Table> materialized;
   OperatorState const state = materializer_.execute(std::move(input), materialized, stream, mr);
   DBCOMPILER_EXPECTS(state == OperatorState::finished && materialized != nullptr,
                      "ReusableMaterializeSinkOperator: materializer produced no chunk");
+
+  std::lock_guard<std::mutex> lock(chunks_mutex_);
+  DBCOMPILER_EXPECTS(!finalized_,
+                     "ReusableMaterializeSinkOperator::execute called after finalization");
   chunks_.push_back(std::move(materialized));
   output = nullptr;
   return OperatorState::finished;
@@ -62,6 +67,7 @@ OperatorState ReusableMaterializeSinkOperator::execute(std::unique_ptr<Table> in
 void ReusableMaterializeSinkOperator::finalize([[maybe_unused]] rmm::cuda_stream_view stream,
                                                [[maybe_unused]] rmm::device_async_resource_ref mr)
 {
+  std::lock_guard<std::mutex> lock(chunks_mutex_);
   DBCOMPILER_EXPECTS(!finalized_,
                      "ReusableMaterializeSinkOperator::finalize called more than once");
   finalized_ = true;

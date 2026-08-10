@@ -61,23 +61,21 @@ if(DBCOMPILER_ENABLE_PARQUET)
     find_program(THRIFT_COMPILER thrift REQUIRED)
   endif()
 
-  # Google's Snappy compresses the string character blocks on the host in parquet_writer.
+  # Google's Snappy compresses string character blocks on the host in parquet_writer.
   find_package(Snappy CONFIG REQUIRED)
 
-  # Out-of-tree nvcomp build used by the NVCOMP-parquet reader and writer: its cascaded codec
-  # carries an extended `algorithm_flags` API and on-disk format that the conda-forge nvcomp
-  # release (which cudf links) cannot decode. The imported target is hand-rolled because cudf's
+  # Out-of-tree Cascaded Next nvcomp build used by the NVCOMP-parquet reader and writer. Its typed
+  # integer and floating-point presets and bitstream format are not in the conda-forge nvcomp that
+  # cudf brings in. The imported target is hand-rolled because cudf's
   # find_dependency(nvcomp) has already claimed the nvcomp:: namespace for the conda build. The
-  # shared library is linked (the static archive embeds hidden rmm symbols that clash with
-  # libcudf's imports and references glibc >= 2.32 symbols the conda sysroot cannot resolve), so
-  # the vendored lib directory is prepended to the build rpath below: both libraries carry the
-  # soname `libnvcomp.so.5`, and the executables' own NEEDED entry must resolve to the vendored
-  # build first so libcudf reuses it.
+  # vendored lib directory is prepended to the build rpath below because both libraries carry the
+  # soname `libnvcomp.so.5`: a binary's own NEEDED entry must resolve to Cascaded Next first so
+  # libcudf reuses it.
   if(NOT DBCOMPILER_NVCOMP_ROOT AND NOT DEFINED ENV{DBCOMPILER_NVCOMP_ROOT})
     message(FATAL_ERROR
       "DBCOMPILER_ENABLE_PARQUET is ON but DBCOMPILER_NVCOMP_ROOT is not set. Pass "
       "-DDBCOMPILER_NVCOMP_ROOT=/path/to/nvcomp_build (or set the environment variable) pointing "
-      "at the nvcomp dev build the NVCOMP-parquet codecs require.")
+      "at the Cascaded Next nvcomp package the NVCOMP-parquet codecs require.")
   endif()
   if(NOT DBCOMPILER_NVCOMP_ROOT)
     set(DBCOMPILER_NVCOMP_ROOT "$ENV{DBCOMPILER_NVCOMP_ROOT}")
@@ -88,9 +86,12 @@ if(DBCOMPILER_ENABLE_PARQUET)
     IMPORTED_SONAME "libnvcomp.so.5")
   # Emitted ahead of every other rpath so the vendored directory wins the libnvcomp.so.5 soname
   # lookup at load time. Prepended (not appended) because the conda toolchain already injects
-  # `-Wl,-rpath,$CONDA_PREFIX/lib` at the front of CMAKE_EXE_LINKER_FLAGS via the environment
-  # LDFLAGS, and the linker keeps -rpath entries in command order.
+  # `-Wl,-rpath,$CONDA_PREFIX/lib` through the environment LDFLAGS, and the linker keeps -rpath
+  # entries in command order. Executables use CMAKE_EXE_LINKER_FLAGS; the Python extension is a
+  # MODULE target and therefore uses CMAKE_MODULE_LINKER_FLAGS.
   set(CMAKE_EXE_LINKER_FLAGS "-Wl,-rpath,${DBCOMPILER_NVCOMP_ROOT}/lib ${CMAKE_EXE_LINKER_FLAGS}")
+  set(CMAKE_MODULE_LINKER_FLAGS
+      "-Wl,-rpath,${DBCOMPILER_NVCOMP_ROOT}/lib ${CMAKE_MODULE_LINKER_FLAGS}")
 endif()
 
 # LLVM version is pinned to match the bitcode format libNVVM accepts. Bumping LLVM here

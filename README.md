@@ -54,7 +54,7 @@ ctest --test-dir build -V -R FilterTest
 
 ## Building with NVCOMP-Parquet Support
 
-NVCOMP-Parquet support requires the development build of nvCOMP used by the NVCOMP-Parquet codecs. Set `DBCOMPILER_NVCOMP_ROOT` to the nvCOMP build directory containing `include/` and `lib/libnvcomp.so`, then configure and build from the project root:
+NVCOMP-Parquet support requires the Cascaded Next nvCOMP package used by the NVCOMP-Parquet codecs. Set `DBCOMPILER_NVCOMP_ROOT` to the package directory containing `include/` and `lib/libnvcomp.so`, then configure and build from the project root:
 
 ```bash
 cmake -S . -B build \
@@ -85,11 +85,20 @@ pip install --no-build-isolation -e .
 
 The install is editable: edits to the Python sources take effect immediately, and after changing C++ sources rerun the same command, which rebuilds only what changed.
 
+To enable NVCOMP-Parquet in the Python extension, pass the same CMake options used by the C++ build:
+
+```bash
+CMAKE_ARGS="-DDBCOMPILER_ENABLE_PARQUET=ON -DDBCOMPILER_NVCOMP_ROOT=/path/to/nvcomp_build" \
+  pip install --no-build-isolation -e .
+```
+
 Python query plans live in `queries/` next to their C++ siblings. The shared TPC-H runner loads the required table projections, compiles and times the selected plan, and verifies it against the reference output:
 
 ```bash
 python queries/tpch.py <1|2|3|4|5|6|7|9|10|12|15|19|20|21> <dataset_dir> <reference_dir>
 ```
+
+Use `--input-location file` with a converted NVCOMP-Parquet dataset to stream it during every execution. `--num-threads N` uses the specified number of workers to run pipelines; `--scan-chunk-rows N` controls in-memory scans only and has no effect on the NVComp-Parquet path.
 
 ## Documentation
 

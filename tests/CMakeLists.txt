@@ -191,6 +191,15 @@ add_executable(driver_test driver_test.cpp)
 target_link_libraries(driver_test PRIVATE dbcompiler GTest::gtest_main)
 gtest_discover_tests(driver_test WORKING_DIRECTORY ${CMAKE_RUNTIME_OUTPUT_DIRECTORY})
 
+if(DBCOMPILER_ENABLE_PARQUET)
+  add_executable(driver_parquet_test driver_parquet_test.cpp)
+  target_link_libraries(driver_parquet_test PRIVATE dbcompiler GTest::gtest_main)
+  target_compile_definitions(driver_parquet_test PRIVATE
+    DBCOMPILER_PARQUET_WRITER_PATH="$<TARGET_FILE:parquet_writer>")
+  add_dependencies(driver_parquet_test parquet_writer)
+  gtest_discover_tests(driver_parquet_test WORKING_DIRECTORY ${CMAKE_RUNTIME_OUTPUT_DIRECTORY})
+endif()
+
 add_executable(driver_join_test driver_join_test.cpp)
 target_link_libraries(driver_join_test PRIVATE dbcompiler GTest::gtest_main)
 gtest_discover_tests(driver_join_test WORKING_DIRECTORY ${CMAKE_RUNTIME_OUTPUT_DIRECTORY})

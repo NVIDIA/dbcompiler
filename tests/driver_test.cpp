@@ -181,20 +181,24 @@ TEST_F(DriverTest, CompilesAndExecutesFilteredGroupedAggregate)
   // Run the same compiled query twice without recompiling, under chunk sizes that split each
   // partition into several chunks and into one, confirming that chunking is a per-run choice and
   // does not change the result.
-  for (SizeType const chunk_size : {SizeType{512}, SizeType{4096}}) {
-    ExecuteOptions options;
-    options.chunk_size            = chunk_size;
-    std::unique_ptr<Table> result = query.execute(catalog, stream(), mr(), options);
-    stream().synchronize();
-    ASSERT_NE(result, nullptr);
-    ASSERT_EQ(result->num_columns(), 3u);
-    std::map<int32_t, GroupExpectation> const groups = read_result(*result);
-    ASSERT_EQ(groups.size(), expected.size());
-    for (auto const& [key, expectation] : expected) {
-      ASSERT_TRUE(groups.contains(key));
-      EXPECT_EQ(groups.at(key).sum, expectation.sum) << "key " << key << " chunk " << chunk_size;
-      EXPECT_EQ(groups.at(key).count, expectation.count)
-        << "key " << key << " chunk " << chunk_size;
+  for (SizeType const num_threads : {SizeType{1}, SizeType{4}}) {
+    for (SizeType const chunk_size : {SizeType{512}, SizeType{4096}}) {
+      ExecuteOptions options;
+      options.chunk_size            = chunk_size;
+      options.num_threads           = num_threads;
+      std::unique_ptr<Table> result = query.execute(catalog, stream(), mr(), options);
+      stream().synchronize();
+      ASSERT_NE(result, nullptr);
+      ASSERT_EQ(result->num_columns(), 3u);
+      std::map<int32_t, GroupExpectation> const groups = read_result(*result);
+      ASSERT_EQ(groups.size(), expected.size());
+      for (auto const& [key, expectation] : expected) {
+        ASSERT_TRUE(groups.contains(key));
+        EXPECT_EQ(groups.at(key).sum, expectation.sum)
+          << "key " << key << " chunk " << chunk_size << " threads " << num_threads;
+        EXPECT_EQ(groups.at(key).count, expectation.count)
+          << "key " << key << " chunk " << chunk_size << " threads " << num_threads;
+      }
     }
   }
 }

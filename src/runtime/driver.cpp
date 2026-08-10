@@ -46,12 +46,17 @@ class QueryExecution {
     : pipelines_{pipelines},
       catalog_{catalog},
       chunk_size_{options.chunk_size},
+      num_threads_{options.num_threads},
+      staging_mr_{options.staging_mr},
       stream_{stream},
       mr_{mr},
       slots_(pipelines.size()),
       pipeline_endpoints_(pipelines.size(), nullptr),
       lifetime_{pipelines}
-  { DBCOMPILER_EXPECTS(!pipelines_.empty(), "QueryExecution requires at least one pipeline"); }
+  {
+    DBCOMPILER_EXPECTS(!pipelines_.empty(), "QueryExecution requires at least one pipeline");
+    DBCOMPILER_EXPECTS(num_threads_ > 0, "QueryExecution requires at least one worker thread");
+  }
 
   [[nodiscard]] std::unique_ptr<Table> run()
   {
@@ -97,7 +102,8 @@ class QueryExecution {
                        "CompiledQuery: pipeline executed more than once in one run");
 
     // Creates operator instances from the pipeline's blueprints.
-    RunContext const context{&catalog_, chunk_size_, pipeline_endpoints_, stream_, mr_};
+    RunContext const context{
+      &catalog_, chunk_size_, staging_mr_, pipeline_endpoints_, stream_, mr_};
     slot.operators.reserve(pipeline.operators.size());
     std::vector<Operator*> pipeline_operators;
     pipeline_operators.reserve(pipeline.operators.size());
@@ -106,7 +112,11 @@ class QueryExecution {
       pipeline_operators.push_back(slot.operators.back().get());
     }
 
-    execute_single_thread(pipeline_operators, stream_, mr_);
+    if (num_threads_ > 1) {
+      execute_multi_thread(pipeline_operators, num_threads_, stream_, mr_);
+    } else {
+      execute_single_thread(pipeline_operators, stream_, mr_);
+    }
 
     // Only the sink may own state used after this pipeline. Destroy sources and streaming
     // operators now, before releasing the endpoint and provenance references they borrowed.
@@ -160,6 +170,8 @@ class QueryExecution {
   std::span<Pipeline const> pipelines_;
   Catalog const& catalog_;
   SizeType chunk_size_;
+  SizeType num_threads_;
+  std::optional<rmm::host_device_async_resource_ref> staging_mr_;
   rmm::cuda_stream_view stream_;
   rmm::device_async_resource_ref mr_;
   std::vector<PipelineSlot> slots_;

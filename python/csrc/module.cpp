@@ -20,6 +20,7 @@
 #include <dbcompiler/catalog.hpp>
 #include <dbcompiler/compression/compression.hpp>
 #include <dbcompiler/error.hpp>
+#include <dbcompiler/io/io_cache.hpp>
 #include <dbcompiler/ltoir_module.hpp>
 #include <dbcompiler/plan/aggregate.hpp>
 #include <dbcompiler/plan/anti_join.hpp>
@@ -44,6 +45,7 @@
 #include <rmm/cuda_device.hpp>
 #include <rmm/cuda_stream_view.hpp>
 #include <rmm/mr/cuda_memory_resource.hpp>
+#include <rmm/mr/pinned_host_memory_resource.hpp>
 #include <rmm/mr/pool_memory_resource.hpp>
 #include <rmm/resource_ref.hpp>
 
@@ -123,14 +125,16 @@ class Session {
 
   void register_table(std::string const& table_name,
                       std::vector<std::pair<std::string, DataType>> const& schema)
+  { catalog_.register_table(table_name, make_catalog_schema(schema)); }
+
+  void register_file_table(std::string const& table_name,
+                           std::vector<std::pair<std::string, DataType>> const& schema,
+                           std::vector<std::string> const& parquet_paths)
   {
-    std::vector<dbcompiler::CatalogColumnSchema> catalog_schema;
-    catalog_schema.reserve(schema.size());
-    for (auto const& [column_name, column_type] : schema) {
-      // Plain, non-dictionary columns: the only encoding the driver can lower today.
-      catalog_schema.push_back({column_name, column_type});
-    }
-    catalog_.register_table(table_name, std::move(catalog_schema));
+#ifdef DBCOMPILER_ENABLE_PARQUET
+    ensure_staging_mr();
+#endif
+    catalog_.register_file_table(table_name, make_catalog_schema(schema), parquet_paths);
   }
 
   void load_parquet(std::string const& table_name,
@@ -163,9 +167,47 @@ class Session {
 
   [[nodiscard]] rmm::device_async_resource_ref mr() { return *pool_mr_; }
 
+  // When executing a scan over a file-backed table, ParquetScanOperator uses it for pinned host
+  // staging buffers.
+  [[nodiscard]] std::optional<rmm::host_device_async_resource_ref> const& staging_mr() const
+  { return staging_mr_; }
+
  private:
+  [[nodiscard]] static std::vector<dbcompiler::CatalogColumnSchema> make_catalog_schema(
+    std::vector<std::pair<std::string, DataType>> const& schema)
+  {
+    std::vector<dbcompiler::CatalogColumnSchema> catalog_schema;
+    catalog_schema.reserve(schema.size());
+    for (auto const& [column_name, column_type] : schema) {
+      // Plain, non-dictionary columns: the only encoding the driver can lower today.
+      catalog_schema.push_back({column_name, column_type});
+    }
+    return catalog_schema;
+  }
+
+  void ensure_staging_mr()
+  {
+    if (staging_mr_.has_value()) { return; }
+    if (dbcompiler::io::IOCache* const io_cache = dbcompiler::io::io_cache()) {
+      staging_mr_.emplace(io_cache->pinned_resource());
+      return;
+    }
+
+    pinned_mr_ = std::make_unique<rmm::mr::pinned_host_memory_resource>();
+    pinned_pool_ =
+      std::make_unique<rmm::mr::pool_memory_resource<rmm::mr::pinned_host_memory_resource>>(
+        pinned_mr_.get(), dbcompiler::io::IOCacheConfig{}.initial_pool_bytes);
+    staging_mr_.emplace(*pinned_pool_);
+  }
+
   rmm::mr::cuda_memory_resource cuda_mr_;
   std::unique_ptr<rmm::mr::pool_memory_resource<rmm::mr::cuda_memory_resource>> pool_mr_;
+  // pinned_mr_ and pinned_pool_ are only used when IOCache is not available.
+  // If the global I/O cache exists, staging_mr_ references the cache’s pinned pool and both members
+  // remain null.
+  std::unique_ptr<rmm::mr::pinned_host_memory_resource> pinned_mr_;
+  std::unique_ptr<rmm::mr::pool_memory_resource<rmm::mr::pinned_host_memory_resource>> pinned_pool_;
+  std::optional<rmm::host_device_async_resource_ref> staging_mr_;
   dbcompiler::Catalog catalog_;
 };
 
@@ -603,6 +645,12 @@ NB_MODULE(_native, m)
   nb::class_<Session>(m, "Session")
     .def(nb::init<int32_t>(), "pool_percent_of_free_memory"_a = 50)
     .def("register_table", &Session::register_table, "table_name"_a, "schema"_a)
+    .def("register_file_table",
+         &Session::register_file_table,
+         "table_name"_a,
+         "schema"_a,
+         "parquet_paths"_a,
+         nb::call_guard<nb::gil_scoped_release>())
     .def("load_parquet",
          &Session::load_parquet,
          "table_name"_a,
@@ -620,16 +668,19 @@ NB_MODULE(_native, m)
   nb::class_<PyCompiledQuery>(m, "CompiledQuery")
     .def(
       "execute",
-      [](PyCompiledQuery const& self, Session& session, SizeType chunk_size) {
+      [](PyCompiledQuery const& self, Session& session, SizeType chunk_size, SizeType num_threads) {
         dbcompiler::ExecuteOptions options;
-        options.chunk_size = chunk_size;
+        options.chunk_size  = chunk_size;
+        options.num_threads = num_threads;
+        options.staging_mr  = session.staging_mr();
         std::unique_ptr<dbcompiler::Table> result =
           self.query.execute(session.catalog(), session.stream(), session.mr(), options);
         session.stream().synchronize();
         return PyTable{std::move(result)};
       },
       "session"_a,
-      "chunk_size"_a = dbcompiler::TableScanOperator::default_chunk_size,
+      "chunk_size"_a  = dbcompiler::TableScanOperator::default_chunk_size,
+      "num_threads"_a = 1,
       nb::call_guard<nb::gil_scoped_release>());
 
   m.def(

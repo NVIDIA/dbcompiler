@@ -117,11 +117,14 @@ class DriverJoinTest : public dbcompiler::test::TestWithRmm {
                       residual_predicate};
   }
 
-  std::unique_ptr<Table> execute_sorted(PlanNode const& plan, Catalog const& catalog)
+  std::unique_ptr<Table> execute_sorted(PlanNode const& plan,
+                                        Catalog const& catalog,
+                                        SizeType num_threads = 1)
   {
     CompiledQuery query = compile_plan(plan, catalog);
     ExecuteOptions options;
     options.chunk_size            = 2;
+    options.num_threads           = num_threads;
     std::unique_ptr<Table> result = query.execute(catalog, stream(), mr(), options);
     stream().synchronize();
     for (SizeType column_idx = 0; column_idx < result->num_columns(); ++column_idx) {
@@ -476,17 +479,24 @@ TEST_F(DriverJoinTest, ReusesMaterializedCandidateRowsForGroupedMinAndFinalJoin)
     std::make_shared<ProjectNode>(selected, std::vector<SizeType>{0u, 1u, 2u});
   SortNode const plan{projected, {{.column_idx = 0u}, {.column_idx = 2u}}};
 
-  std::unique_ptr<Table> result = execute_sorted(plan, catalog);
-  ASSERT_EQ(result->num_rows(), 4u);
-  ASSERT_EQ(result->num_columns(), 3u);
-  EXPECT_EQ(read_column<int32_t>(result->column(0), 4u, stream()),
-            (std::vector<int32_t>{1, 2, 3, 3}));
-  EXPECT_EQ(read_column<int64_t>(result->column(1), 4u, stream()),
-            (std::vector<int64_t>{20, 5, 8, 8}));
-  EXPECT_TRUE(result->column(2)->owns_varlen());
-  EXPECT_EQ(
-    read_strings(result->column(2), 4u, stream(), mr()),
-    (std::vector<std::string>{"p1-min-long", "p2-min-long", "p3-min-a-long", "p3-min-b-long"}));
+  // The worker threads share the one reusable-materialize sink instance, so the multi-threaded run
+  // also covers its concurrent chunk collection.
+  for (SizeType const num_threads : {SizeType{1}, SizeType{4}}) {
+    std::unique_ptr<Table> result = execute_sorted(plan, catalog, num_threads);
+    ASSERT_EQ(result->num_rows(), 4u) << "threads " << num_threads;
+    ASSERT_EQ(result->num_columns(), 3u) << "threads " << num_threads;
+    EXPECT_EQ(read_column<int32_t>(result->column(0), 4u, stream()),
+              (std::vector<int32_t>{1, 2, 3, 3}))
+      << "threads " << num_threads;
+    EXPECT_EQ(read_column<int64_t>(result->column(1), 4u, stream()),
+              (std::vector<int64_t>{20, 5, 8, 8}))
+      << "threads " << num_threads;
+    EXPECT_TRUE(result->column(2)->owns_varlen()) << "threads " << num_threads;
+    EXPECT_EQ(
+      read_strings(result->column(2), 4u, stream(), mr()),
+      (std::vector<std::string>{"p1-min-long", "p2-min-long", "p3-min-a-long", "p3-min-b-long"}))
+      << "threads " << num_threads;
+  }
 }
 
 TEST_F(DriverJoinTest, JoinNodesValidateLocally)

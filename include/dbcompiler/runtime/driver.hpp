@@ -22,6 +22,7 @@
 #include <rmm/resource_ref.hpp>
 
 #include <memory>
+#include <optional>
 #include <vector>
 
 namespace dbcompiler {
@@ -29,14 +30,18 @@ namespace dbcompiler {
 struct Pipeline;
 
 /**
- * @brief Per-run tuning knobs for `CompiledQuery::execute`.
+ * @brief Per-run resources and tuning options for `CompiledQuery::execute`.
  *
- * These are properties a particular run sees, not of the compiled code. This is helpful, for
+ * These are properties of a particular run, not of the compiled code. This is helpful, for
  * example, by running a parameter sweep without regenerating the compiled code.
  */
 struct ExecuteOptions {
   /// Maximum rows per scan chunk; see `TableScanOperator`.
   SizeType chunk_size = TableScanOperator::default_chunk_size;
+  /// Worker threads driving each pipeline.
+  SizeType num_threads = 1;
+  /// Pinned host resource used to stage file-backed data before copying it to the device.
+  std::optional<rmm::host_device_async_resource_ref> staging_mr;
 };
 
 /**
@@ -77,8 +82,8 @@ class CompiledQuery {
    * @param[in] catalog Tables the query reads; must outlive the call and the returned table.
    * @param[in] stream  CUDA stream on which all work is launched.
    * @param[in] mr      Device memory resource for temporary and result allocations; must outlive
-   *                    the returned table.
-   * @param[in] options Per-run tuning knobs.
+   *                    the returned table and be thread-safe when `options.num_threads > 1`.
+   * @param[in] options Per-run resources and tuning options.
    *
    * @return The result table.
    */

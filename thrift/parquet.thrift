@@ -642,11 +642,11 @@ enum Encoding {
 
   /** nvCOMP GPU encoding (parquet-next extension).
    *
-   * Non-standard extension written by the parquet-next writer. Fixed-width columns are encoded with
-   * the nvCOMP cascaded scheme; BYTE_ARRAY columns store their character bytes with nvCOMP ANS and
-   * their (page-relative) offset array with nvCOMP cascaded. The page payload carries a
-   * self-describing framing of the nvCOMP batched-chunk outputs, and the page CompressionCodec is
-   * UNCOMPRESSED. These pages are not readable by standard Parquet implementations.
+   * Non-standard extension written by the parquet-next writer. Fixed-width columns and BYTE_ARRAY
+   * offset blocks are encoded with Cascaded Next's typed presets; BYTE_ARRAY character blocks use
+   * Snappy. The page payload carries a self-describing framing of the compressed chunks, and the
+   * page CompressionCodec is UNCOMPRESSED. These pages are not readable by standard Parquet
+   * implementations.
    */
   NVCOMP = 10;
 }

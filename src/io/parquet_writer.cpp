@@ -15,9 +15,9 @@
 // input footer with thrift to plan the output schema, reads the data one row group at a time with
 // cuDF, and compresses it:
 //
-//   * Fixed-width columns (ints, dates, 64-bit decimals) -> nvCOMP cascaded on the GPU.
-//   * BYTE_ARRAY (UTF-8 string) columns                  -> character bytes via Snappy on the host
-//                                                           and offsets via cascaded on the GPU
+//   * Integer columns and string offsets -> matching Cascaded Next Int32/Int64 presets on the GPU.
+//   * Floating-point columns             -> matching Cascaded Next Float32/Float64 presets.
+//   * BYTE_ARRAY character data          -> Snappy on the host.
 //
 // The result is a structurally valid Parquet file: PAR1 magic, one row group per input row group,
 // one column chunk per column, one or more DATA_PAGE_V2 pages per column chunk, and a thrift
@@ -61,17 +61,14 @@
 
 #include <cuda_runtime.h>
 
-#include <fcntl.h>
 #include <nvcomp/cascaded.h>
 #include <snappy.h>
 #include <thrift/protocol/TCompactProtocol.h>
 #include <thrift/transport/TBufferTransports.h>
-#include <unistd.h>
 
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
-#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
@@ -92,7 +89,6 @@ namespace {
 using dbcompiler::align_up;
 using dbcompiler::copy_to_device;
 using dbcompiler::divide_round_up;
-using dbcompiler::LogicError;
 using dbcompiler::NotImplementedError;
 using dbcompiler::NVCompError;
 using dbcompiler::SystemError;
@@ -111,21 +107,6 @@ constexpr std::size_t default_data_page_size_bytes = std::size_t{1} << 20;  // 1
 // Upper bound on the configurable data page size.
 constexpr std::size_t max_data_page_size_bytes = std::size_t{1} << 24;
 
-// nvCOMP element type matching a data element's natural byte width. Cascaded uses this as the
-// bit-width it operates on; the staged chunk sizes are all multiples of this width.
-nvcompType_t nvcomp_type_for_width(std::size_t element_width)
-{
-  switch (element_width) {
-    case 1: return NVCOMP_TYPE_CHAR;
-    case 2: return NVCOMP_TYPE_SHORT;
-    case 4: return NVCOMP_TYPE_INT;
-    case 8: return NVCOMP_TYPE_LONGLONG;
-    default:
-      throw LogicError{"parquet_writer: no natural nvcomp type for width " +
-                       std::to_string(element_width)};
-  }
-}
-
 // Appends a little-endian scalar to a byte vector, used by the framing headers.
 template <typename ScalarType>
 void append_le(std::vector<std::uint8_t>& out, ScalarType value)
@@ -134,38 +115,6 @@ void append_le(std::vector<std::uint8_t>& out, ScalarType value)
   std::memcpy(bytes, &value, sizeof(ScalarType));
   out.insert(out.end(), bytes, bytes + sizeof(ScalarType));
 }
-
-// This nvcomp build emits stray debug lines on stdout from inside the cascaded compressor (the
-// NVCOMP_LOG_* env vars do not gate it). Redirect the process stdout file descriptor to /dev/null
-// for the duration of the nvcomp calls so the writer's own output stays clean. Errors still
-// surface: nvCOMP/CUDA failures are reported via exceptions, and stderr is left untouched.
-class StdoutSilencer {
- public:
-  StdoutSilencer()
-  {
-    std::cout.flush();
-    std::fflush(stdout);
-    saved_stdout_fd_  = ::dup(STDOUT_FILENO);
-    int const devnull = ::open("/dev/null", O_WRONLY);
-    if (devnull >= 0) {
-      ::dup2(devnull, STDOUT_FILENO);
-      ::close(devnull);
-    }
-  }
-  ~StdoutSilencer()
-  {
-    std::fflush(stdout);
-    if (saved_stdout_fd_ >= 0) {
-      ::dup2(saved_stdout_fd_, STDOUT_FILENO);
-      ::close(saved_stdout_fd_);
-    }
-  }
-  StdoutSilencer(StdoutSilencer const&)            = delete;
-  StdoutSilencer& operator=(StdoutSilencer const&) = delete;
-
- private:
-  int saved_stdout_fd_ = -1;
-};
 
 // A single compressed buffer, framed so it can be decoded standalone. `CompressedBlock`s are the
 // building blocks of a page body: a fixed-width page holds one cascaded block, a string page
@@ -223,13 +172,14 @@ CompressedBlock snappy_compress_block(std::uint8_t const* host_data, std::size_t
 }
 
 // Compresses a contiguous device buffer with the cascaded low-level batched API and returns it
-// framed as a CompressedBlock. `element_width` is the natural element width of the data (used to
-// pick the cascaded bit-width and recorded in the framing header).
+// framed as a CompressedBlock. `element_width` is the logical element width recorded in the
+// framing header; `compress_opts` selects the Cascaded Next pipeline for the column's data type.
 // FIXME: This interface is compressing a single page at a time, which is inefficient. A more
 // efficient interface would compress all pages in a column chunk at once.
 CompressedBlock cascaded_compress_block(void const* device_data,
                                         std::size_t data_bytes,
                                         std::size_t element_width,
+                                        nvcompBatchedCascadedCompressOpts_t compress_opts,
                                         rmm::cuda_stream_view stream,
                                         rmm::device_async_resource_ref mr)
 {
@@ -241,10 +191,14 @@ CompressedBlock cascaded_compress_block(void const* device_data,
   // An empty block has no chunks and an empty payload.
   if (data_bytes == 0) { return block; }
 
-  // Silence the nvcomp build's stray stdout debug output for the duration of the device work.
-  StdoutSilencer const silence;
-
   std::size_t const num_chunks = divide_round_up(data_bytes, compression_chunk_bytes);
+
+  nvcompAlignmentRequirements_t alignment{};
+  DBCOMPILER_NVCOMP_TRY(
+    nvcompBatchedCascadedCompressGetRequiredAlignments(compress_opts, &alignment));
+  std::size_t const input_alignment = std::max<std::size_t>(alignment.input, 1);
+  DBCOMPILER_EXPECTS(reinterpret_cast<std::uintptr_t>(device_data) % input_alignment == 0,
+                     "parquet_writer: Cascaded Next compression input is misaligned");
 
   // Describe each input chunk by its device pointer and byte size.
   std::vector<void const*> host_uncompressed_ptrs(num_chunks);
@@ -261,32 +215,13 @@ CompressedBlock cascaded_compress_block(void const* device_data,
   auto device_uncompressed_ptrs  = copy_to_device(host_uncompressed_ptrs, stream, mr);
   auto device_uncompressed_bytes = copy_to_device(host_uncompressed_bytes, stream, mr);
 
-  // Cascaded options matching what ParquetScanOperator decompresses with.
-  nvcompBatchedCascadedCompressOpts_t cascaded_opts{};
-  cascaded_opts.internal_chunk_bytes = 4096;
-  cascaded_opts.num_RLEs             = 0;
-  cascaded_opts.num_deltas           = 0;
-  cascaded_opts.use_bp               = 0;
-  cascaded_opts.algorithm_flags =
-    static_cast<std::uint32_t>(LEGACY) | static_cast<std::uint32_t>(ANS);
-  cascaded_opts.type = nvcomp_type_for_width(element_width);
-
   // Query alignment, maximum compressed chunk size, and temp size from the compressor.
-  nvcompAlignmentRequirements_t alignment{};
   std::size_t max_compressed_chunk_bytes = 0;
   std::size_t temp_bytes                 = 0;
-  DBCOMPILER_NVCOMP_TRY(
-    nvcompBatchedCascadedCompressGetRequiredAlignments(cascaded_opts, &alignment));
   DBCOMPILER_NVCOMP_TRY(nvcompBatchedCascadedCompressGetMaxOutputChunkSize(
-    max_uncompressed_chunk_bytes, cascaded_opts, &max_compressed_chunk_bytes));
+    max_uncompressed_chunk_bytes, compress_opts, &max_compressed_chunk_bytes));
   DBCOMPILER_NVCOMP_TRY(nvcompBatchedCascadedCompressGetTempSizeAsync(
-    num_chunks, max_uncompressed_chunk_bytes, cascaded_opts, &temp_bytes, data_bytes));
-
-  // Chunk input pointers advance in 64 KiB steps from `device_data`, so the base pointer's
-  // alignment carries to every chunk.
-  DBCOMPILER_EXPECTS(
-    reinterpret_cast<std::uintptr_t>(device_data) % std::max<std::size_t>(alignment.input, 1) == 0,
-    "parquet_writer: compression input is not aligned; stage it in a fresh device buffer");
+    num_chunks, max_uncompressed_chunk_bytes, compress_opts, &temp_bytes, data_bytes));
 
   // Size and lay out the per-chunk output buffers, honoring the required output alignment.
   std::size_t const output_stride = align_up(max_compressed_chunk_bytes, alignment.output);
@@ -298,6 +233,7 @@ CompressedBlock cascaded_compress_block(void const* device_data,
   }
   auto device_compressed_ptrs = copy_to_device(host_compressed_ptrs, stream, mr);
   rmm::device_uvector<std::size_t> device_compressed_bytes(num_chunks, stream, mr);
+  rmm::device_uvector<nvcompStatus_t> device_statuses(num_chunks, stream, mr);
   rmm::device_buffer device_temp(temp_bytes, stream, mr);
 
   DBCOMPILER_NVCOMP_TRY(nvcompBatchedCascadedCompressAsync(device_uncompressed_ptrs->data(),
@@ -308,18 +244,32 @@ CompressedBlock cascaded_compress_block(void const* device_data,
                                                            temp_bytes,
                                                            device_compressed_ptrs->data(),
                                                            device_compressed_bytes.data(),
-                                                           cascaded_opts,
-                                                           nullptr,
+                                                           compress_opts,
+                                                           device_statuses.data(),
                                                            stream.value()));
 
-  // Pull the per-chunk compressed sizes back to the host so the packed output can be sized.
+  // Pull the per-chunk statuses and compressed sizes back to the host so failures are reported and
+  // the packed output can be sized.
   std::vector<std::size_t> host_compressed_bytes(num_chunks);
+  std::vector<nvcompStatus_t> host_statuses(num_chunks);
   DBCOMPILER_CUDA_TRY(cudaMemcpyAsync(host_compressed_bytes.data(),
                                       device_compressed_bytes.data(),
                                       num_chunks * sizeof(std::size_t),
                                       cudaMemcpyDeviceToHost,
                                       stream.value()));
+  DBCOMPILER_CUDA_TRY(cudaMemcpyAsync(host_statuses.data(),
+                                      device_statuses.data(),
+                                      num_chunks * sizeof(nvcompStatus_t),
+                                      cudaMemcpyDeviceToHost,
+                                      stream.value()));
   stream.synchronize();
+  for (std::size_t chunk_idx = 0; chunk_idx < num_chunks; ++chunk_idx) {
+    if (host_statuses[chunk_idx] != nvcompSuccess) {
+      throw NVCompError{"parquet_writer: Cascaded Next compression failed for chunk " +
+                        std::to_string(chunk_idx) + " with status " +
+                        std::to_string(static_cast<int>(host_statuses[chunk_idx]))};
+    }
+  }
 
   std::size_t const total_compressed =
     std::accumulate(host_compressed_bytes.begin(), host_compressed_bytes.end(), std::size_t{0});
@@ -362,6 +312,20 @@ struct ColumnPlan {
   int precision                            = 0;  // decimal only
   int scale                                = 0;  // decimal only
 };
+
+// Selects the Cascaded Next preset matching a fixed-width Parquet physical type.
+nvcompBatchedCascadedCompressOpts_t cascaded_compress_opts(ColumnPlan const& plan)
+{
+  switch (plan.physical_type) {
+    case parquet_format::Type::INT32: return nvcompBatchedCascadedCompressDefaultOptsInt32;
+    case parquet_format::Type::INT64: return nvcompBatchedCascadedCompressDefaultOptsInt64;
+    case parquet_format::Type::FLOAT: return nvcompBatchedCascadedCompressDefaultOptsFloat32;
+    case parquet_format::Type::DOUBLE: return nvcompBatchedCascadedCompressDefaultOptsFloat64;
+    default:
+      throw NotImplementedError{
+        "parquet_writer: no Cascaded Next preset for the fixed-width column type"};
+  }
+}
 
 // Decides how to encode a column from its input SchemaElement, or throws NotImplementedError for
 // anything this writer does not handle (nested columns, booleans, INT96, decimals wider than 64
@@ -661,17 +625,12 @@ parquet_format::ColumnChunk make_column_chunk(parquet_format::Type::type physica
 // `row_start` of the dense column output and rejects the file unless that destination byte
 // offset meets the cascaded decompressor's output alignment, so page row counts must be
 // multiples of this value. Taking the max with the static header constant mirrors the scanner's
-// check (this nvcomp build under-reports its alignment requirements).
+// conservative alignment check.
 std::int64_t page_alignment_rows(std::size_t element_width)
 {
-  nvcompBatchedCascadedDecompressOpts_t decompress_opts =
-    nvcompBatchedCascadedDecompressDefaultOpts;
-  decompress_opts.algorithm_flags =
-    static_cast<std::uint32_t>(LEGACY) | static_cast<std::uint32_t>(ANS);
-  decompress_opts.type = nvcomp_type_for_width(element_width);
   nvcompAlignmentRequirements_t requirements{};
-  DBCOMPILER_NVCOMP_TRY(
-    nvcompBatchedCascadedDecompressGetRequiredAlignments(decompress_opts, &requirements));
+  DBCOMPILER_NVCOMP_TRY(nvcompBatchedCascadedDecompressGetRequiredAlignments(
+    nvcompBatchedCascadedDecompressDefaultOpts, &requirements));
   std::size_t const out_align =
     std::max<std::size_t>(requirements.output, nvcompCascadedRequiredDecompressionAlignment);
   return static_cast<std::int64_t>(out_align / std::gcd(out_align, element_width));
@@ -709,8 +668,8 @@ parquet_format::ColumnChunk write_fixed_width_column(FileWriter& writer,
     std::size_t const page_bytes = static_cast<std::size_t>(page_rows) * element_width;
     void const* page_src         = values + static_cast<std::size_t>(row_start) * element_width;
 
-    CompressedBlock const block =
-      cascaded_compress_block(page_src, page_bytes, element_width, stream, mr);
+    CompressedBlock const block = cascaded_compress_block(
+      page_src, page_bytes, element_width, cascaded_compress_opts(plan), stream, mr);
 
     PageWriteResult const page = write_page(writer, first_page_offset, page_rows, {&block});
     total_bytes += page.header_bytes + page.payload_bytes;
@@ -723,9 +682,8 @@ parquet_format::ColumnChunk write_fixed_width_column(FileWriter& writer,
 }
 
 // Encodes one BYTE_ARRAY (string) column chunk into one or more NVCOMP-encoded data pages. Each
-// page stores int64 end offsets to the character bytes compressed with cascaded, followed by the
-// character bytes compressed with Snappy. The offsets are absolute offsets to the column chunk,
-// not relative to the page.
+// page stores Cascaded Next Int64 end offsets followed by Snappy-compressed character bytes. The
+// offsets are absolute offsets to the column chunk, not relative to the page.
 parquet_format::ColumnChunk write_string_column(FileWriter& writer,
                                                 std::string const& name,
                                                 cudf::column_view const& column,
@@ -794,13 +752,16 @@ parquet_format::ColumnChunk write_string_column(FileWriter& writer,
     }
     std::size_t const offsets_bytes = absolute_offsets.size() * sizeof(std::int64_t);
 
-    auto device_offsets                 = copy_to_device(absolute_offsets, stream, mr);
-    CompressedBlock const offsets_block = cascaded_compress_block(
-      device_offsets->data(), offsets_bytes, sizeof(std::int64_t), stream, mr);
-
+    auto device_offsets = copy_to_device(absolute_offsets, stream, mr);
+    CompressedBlock const offsets_block =
+      cascaded_compress_block(device_offsets->data(),
+                              offsets_bytes,
+                              sizeof(std::int64_t),
+                              nvcompBatchedCascadedCompressDefaultOptsInt64,
+                              stream,
+                              mr);
     // Chars compress on the host: the page payload is assembled host-side anyway, and host
-    // Snappy is far cheaper than nvCOMP's batched Snappy decompressor if launched one chunk at a
-    // time.
+    // Snappy avoids a separate GPU compression launch for every string page.
     std::vector<std::uint8_t> host_chars(page_chars);
     if (page_chars > 0) {
       DBCOMPILER_CUDA_TRY(cudaMemcpyAsync(host_chars.data(),
@@ -855,8 +816,8 @@ int main(int argc, char** argv)
     std::cerr
       << "Usage: " << argv[0] << " <input_path> <output_path> [data_page_size_bytes]\n"
       << "  Re-encodes the input Parquet file into a Parquet file using the non-standard NVCOMP\n"
-      << "  encoding: nvCOMP cascaded for fixed-width columns, and Snappy characters plus\n"
-      << "  cascaded offsets for strings. Pages are stored without a page-level codec. Columns\n"
+      << "  encoding: matching Cascaded Next typed presets for fixed-width columns and string\n"
+      << "  offsets, with Snappy for string characters. Pages have no page-level codec. Columns\n"
       << "  containing nulls are rejected.\n";
     return EXIT_FAILURE;
   }
@@ -1010,7 +971,7 @@ int main(int argc, char** argv)
   footer.__set_created_by("dbcompiler nvcomp writer");
   parquet_format::KeyValue framing_version;
   framing_version.__set_key("nvcomp.framing.version");
-  framing_version.__set_value("3");
+  framing_version.__set_value("4");
   footer.__set_key_value_metadata({framing_version});
 
   std::string const footer_bytes = serialize_compact(footer);
@@ -1022,7 +983,7 @@ int main(int argc, char** argv)
   writer.close();
 
   // Report per-column and overall results. "stored" is the encoded page bodies as written
-  // (cascaded values/offsets plus Snappy chars); ratio is source / stored.
+  // (Cascaded Next values and offsets plus Snappy characters); ratio is source / stored.
   std::uint64_t total_source_bytes = 0;
   std::uint64_t total_stored_bytes = 0;
   std::uint64_t total_pages        = 0;

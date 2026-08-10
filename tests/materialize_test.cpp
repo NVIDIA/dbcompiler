@@ -28,9 +28,13 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cstddef>
+#include <cstdint>
 #include <memory>
+#include <numeric>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -526,6 +530,60 @@ TEST_F(MaterializeOperatorTest, ReusableSinkSupportsIndependentMultiChunkBorrowe
 
   verify_borrower();
   verify_borrower();
+}
+
+// The multi-threaded driver shares one sink instance across its worker threads, so concurrent
+// execute() calls must keep every chunk. Without serialized appends the chunk list loses entries or
+// corrupts its storage.
+TEST_F(MaterializeOperatorTest, ReusableSinkCollectsChunksFromConcurrentWorkers)
+{
+  constexpr SizeType num_workers       = 8u;
+  constexpr SizeType chunks_per_worker = 256u;
+  constexpr SizeType total_chunks      = num_workers * chunks_per_worker;
+
+  ReusableMaterializeSinkOperator sink{/*num_columns=*/1u, /*string_columns=*/{}};
+
+  // Each worker drives its own stream, mirroring how `execute_multi_thread` hands one pooled
+  // stream to each thread.
+  std::vector<rmm::cuda_stream> worker_streams(num_workers);
+  std::vector<std::thread> workers;
+  workers.reserve(num_workers);
+  for (SizeType worker_idx = 0; worker_idx < num_workers; ++worker_idx) {
+    workers.emplace_back([&, worker_idx] {
+      rmm::cuda_stream_view const worker_stream = worker_streams[worker_idx].view();
+      for (SizeType chunk_idx = 0; chunk_idx < chunks_per_worker; ++chunk_idx) {
+        int32_t const value = static_cast<int32_t>(worker_idx * chunks_per_worker + chunk_idx);
+        std::vector<std::unique_ptr<Column>> columns;
+        columns.push_back(make_int32_column({value}, worker_stream));
+        std::unique_ptr<Table> input = std::make_unique<Table>(1u, std::move(columns));
+        std::unique_ptr<Table> output;
+        EXPECT_EQ(sink.execute(std::move(input), output, worker_stream, mr()),
+                  OperatorState::finished);
+        EXPECT_EQ(output, nullptr);
+      }
+      worker_streams[worker_idx].synchronize();
+    });
+  }
+  for (std::thread& worker : workers) {
+    worker.join();
+  }
+
+  sink.finalize(stream(), mr());
+  stream().synchronize();
+  ASSERT_EQ(sink.num_result_chunks(), total_chunks);
+
+  // Chunks are stored in arrival order, so compare the collected values as a set.
+  std::vector<int32_t> collected;
+  collected.reserve(total_chunks);
+  for (SizeType chunk_idx = 0; chunk_idx < total_chunks; ++chunk_idx) {
+    std::unique_ptr<Table> const chunk = sink.result_chunk_view(chunk_idx);
+    ASSERT_NE(chunk, nullptr);
+    collected.push_back(read_int32_column(chunk->column(0), 1u, stream()).front());
+  }
+  std::sort(collected.begin(), collected.end());
+  std::vector<int32_t> expected(total_chunks);
+  std::iota(expected.begin(), expected.end(), 0);
+  EXPECT_EQ(collected, expected);
 }
 
 }  // namespace

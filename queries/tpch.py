@@ -34,8 +34,10 @@ from decimal import Decimal
 import dbcompiler as dbc
 
 default_soft_row_limit = 200_000_000
+default_scan_chunk_rows = 200_000_000
 reference_relative_tolerance = Decimal("0.01")
 reference_absolute_tolerance = Decimal("0.01")
+supported_input_locations = ("device", "file")
 
 
 def _table_column_types(identifier: dbc.DataType) -> dict[str, dict[str, dbc.DataType]]:
@@ -142,26 +144,9 @@ def schema(
     return [(column_name, column_types[column_name]) for column_name in column_names]
 
 
-def load_table(
-    session: dbc.Session,
-    dataset_dir: str | pathlib.Path,
-    table_name: str,
-    column_names: Sequence[str],
-    identifier_type: dbc.DataType | None = None,
-    soft_row_limit: int = default_soft_row_limit,
-) -> None:
-    """Register and load one TPC-H table projection into ``session``."""
-    session.load_parquet(
-        table_name,
-        [str(pathlib.Path(dataset_dir) / f"{table_name}.parquet")],
-        schema=schema(table_name, column_names, identifier_type),
-        soft_row_limit=soft_row_limit,
-    )
-
-
 @dataclass(frozen=True)
 class QueryInput:
-    """One projected TPC-H table required by a query."""
+    """One TPC-H table and the union of columns required by all of its scans."""
 
     table_name: str
     schema: tuple[tuple[str, dbc.DataType], ...]
@@ -185,10 +170,9 @@ class Query:
 
 
 class QueryBuilder:
-    """Build query scans against a session while recording the inputs that must be loaded."""
+    """Build query scans while recording the inputs that must be registered before compilation."""
 
-    def __init__(self, session: dbc.Session):
-        self._session = session
+    def __init__(self):
         self._inputs: dict[str, QueryInput] = {}
 
     def scan(
@@ -197,31 +181,61 @@ class QueryBuilder:
         column_names: Sequence[str],
         identifier_type: dbc.DataType | None = None,
     ) -> dbc.TableScanNode:
-        """Declare a projected TPC-H scan and register its typed output schema."""
+        """Create a projected TPC-H scan and record its input schema.
+
+        All scans of a table contribute to the schema used for registering the table in the
+        catalog. This function accumulates the union in ``QueryInput.schema``.
+
+        Args:
+            table_name: Name of the TPC-H table to scan.
+            column_names: Columns to expose, in output order.
+            identifier_type: Type for identifier columns. Defaults to ``INT64``.
+
+        Returns:
+            A table scan exposing the requested columns and their TPC-H types.
+
+        Raises:
+            ValueError: If the table is unsupported, the projection is empty, or a column does
+                not belong to the table, or scans request conflicting types for one column.
+        """
         projected_columns = tuple(column_names)
         if not projected_columns:
             raise ValueError(f"TPC-H scan of {table_name!r} must project at least one column")
 
         projected_schema = tuple(schema(table_name, projected_columns, identifier_type))
+        scan = dbc.TableScanNode(table_name, projected_schema)
         existing_input = self._inputs.get(table_name)
         if existing_input is None:
-            self._session.register_table(table_name, projected_schema)
-            existing_input = QueryInput(table_name, projected_schema)
-            self._inputs[table_name] = existing_input
+            self._inputs[table_name] = QueryInput(table_name, projected_schema)
         else:
             registered_columns = dict(existing_input.schema)
-            unavailable_columns = [
-                column_name
+            conflicting_columns = [
+                (column_name, registered_columns[column_name], data_type)
                 for column_name, data_type in projected_schema
-                if registered_columns.get(column_name) != data_type
+                if column_name in registered_columns
+                and registered_columns[column_name] != data_type
             ]
-            if unavailable_columns:
-                raise NotImplementedError(
-                    f"TPC-H query adds columns or changes types in a later scan of "
-                    f"{table_name!r}: {unavailable_columns}; declare the widest projection first"
+            if conflicting_columns:
+                conflicts = ", ".join(
+                    f"{column_name}: {registered_type!r} != {requested_type!r}"
+                    for column_name, registered_type, requested_type in conflicting_columns
+                )
+                raise ValueError(
+                    f"TPC-H query requests conflicting column types for {table_name!r}: "
+                    f"{conflicts}"
                 )
 
-        return dbc.TableScanNode(table_name, projected_schema)
+            added_columns = tuple(
+                (column_name, data_type)
+                for column_name, data_type in projected_schema
+                if column_name not in registered_columns
+            )
+            if added_columns:
+                self._inputs[table_name] = QueryInput(
+                    table_name, existing_input.schema + added_columns
+                )
+
+        return scan
 
     def query(
         self,
@@ -331,6 +345,24 @@ def parse_cmd_arguments(argv: Sequence[str] | None = None) -> argparse.Namespace
         default=5,
         help="Number of timed executions (default: 5)",
     )
+    parser.add_argument(
+        "--input-location",
+        choices=supported_input_locations,
+        default="device",
+        help="Read standard Parquet into device memory or stream NVComp-Parquet files",
+    )
+    parser.add_argument(
+        "--num-threads",
+        type=_positive_int,
+        default=1,
+        help="Worker threads driving each query pipeline (default: 1)",
+    )
+    parser.add_argument(
+        "--scan-chunk-rows",
+        type=_positive_int,
+        default=default_scan_chunk_rows,
+        help="Maximum rows per in-memory scan chunk (default: 200000000)",
+    )
     return parser.parse_args(argv)
 
 
@@ -407,18 +439,31 @@ def compare_to_reference(df, reference_path: pathlib.Path) -> int:
     return num_mismatches
 
 
-def _load_query_inputs(
+def _prepare_query_inputs(
     session: dbc.Session,
     query: Query,
     dataset_dir: pathlib.Path,
+    input_location: str,
     soft_row_limit: int,
 ) -> None:
     for query_input in query.inputs:
-        session.load_parquet(
-            query_input.table_name,
-            [str(dataset_dir / f"{query_input.table_name}.parquet")],
-            soft_row_limit=soft_row_limit,
-        )
+        parquet_path = dataset_dir / f"{query_input.table_name}.parquet"
+        if input_location == "file":
+            session.register_file_table(
+                query_input.table_name, query_input.schema, [str(parquet_path)]
+            )
+        elif input_location == "device":
+            session.load_parquet(
+                query_input.table_name,
+                [str(parquet_path)],
+                schema=query_input.schema,
+                soft_row_limit=soft_row_limit,
+            )
+        else:
+            raise ValueError(
+                f"unsupported input location {input_location!r}; "
+                f"choose one of {supported_input_locations}"
+            )
 
 
 def run_query(
@@ -426,9 +471,38 @@ def run_query(
     dataset_dir: pathlib.Path,
     reference_dir: pathlib.Path,
     num_runs: int = 5,
+    input_location: str = "device",
+    num_threads: int = 1,
+    scan_chunk_rows: int = default_scan_chunk_rows,
     soft_row_limit: int = default_soft_row_limit,
 ) -> int:
-    """Build, run, and verify one registered query; return a process-style status code."""
+    """Build, benchmark, and verify a TPC-H query.
+
+    ``soft_row_limit`` controls how Parquet row groups are packed into persistent catalog
+    partitions when loading data into device memory. ``scan_chunk_rows`` instead controls the
+    maximum rows emitted by each in-memory table scan during execution. File-backed scans ignore
+    both settings and emit one Parquet row group at a time.
+
+    Args:
+        query_number: Number of a supported TPC-H query.
+        dataset_dir: Directory containing table files named ``<table>.parquet``.
+        reference_dir: Directory containing results named ``q<NN>.parquet``.
+        num_runs: Number of timed query executions.
+        input_location: ``"device"`` to load standard Parquet into device memory, or ``"file"``
+            to stream NVComp-Parquet during execution.
+        num_threads: Number of worker threads driving each query pipeline.
+        scan_chunk_rows: Maximum rows emitted per in-memory table scan chunk.
+        soft_row_limit: Soft upper bound on rows per catalog partition during in-memory loading.
+
+    Returns:
+        Zero when the result matches the reference within tolerance; one when the reference is
+        missing or the result does not match.
+
+    Raises:
+        ValueError: If the query or input location is unsupported, or a numeric option is less
+            than one.
+        RuntimeError: If the requested executions produce no result.
+    """
     factories = _registered_query_factories()
     if query_number not in factories:
         raise ValueError(
@@ -436,6 +510,17 @@ def run_query(
         )
     if num_runs < 1:
         raise ValueError("num_runs must be at least 1")
+    if input_location not in supported_input_locations:
+        raise ValueError(
+            f"unsupported input location {input_location!r}; "
+            f"choose one of {supported_input_locations}"
+        )
+    if num_threads < 1:
+        raise ValueError("num_threads must be at least 1")
+    if scan_chunk_rows < 1:
+        raise ValueError("scan_chunk_rows must be at least 1")
+    if soft_row_limit < 1:
+        raise ValueError("soft_row_limit must be at least 1")
 
     reference_path = reference_dir / f"q{query_number:02d}.parquet"
     if not reference_path.is_file():
@@ -443,8 +528,8 @@ def run_query(
         return 1
 
     session = dbc.Session()
-    query = factories[query_number](QueryBuilder(session))
-    _load_query_inputs(session, query, dataset_dir, soft_row_limit)
+    query = factories[query_number](QueryBuilder())
+    _prepare_query_inputs(session, query, dataset_dir, input_location, soft_row_limit)
 
     jit_start = time.perf_counter()
     compiled = session.compile(query.plan)
@@ -454,7 +539,7 @@ def run_query(
     result: dbc.Table | None = None
     for _run_idx in range(num_runs):
         run_start = time.perf_counter()
-        result = compiled.execute()
+        result = compiled.execute(chunk_size=scan_chunk_rows, num_threads=num_threads)
         exec_ms.append(1e3 * (time.perf_counter() - run_start))
 
     print(f"jit_ms={jit_ms:.3f}")
@@ -483,6 +568,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         dataset_dir=args.dataset_dir,
         reference_dir=args.reference_dir,
         num_runs=args.num_runs,
+        input_location=args.input_location,
+        num_threads=args.num_threads,
+        scan_chunk_rows=args.scan_chunk_rows,
     )
 
 

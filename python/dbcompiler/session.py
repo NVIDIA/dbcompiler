@@ -86,14 +86,25 @@ class CompiledQuery:
         self._session = session
         self._core = core
 
-    def execute(self, chunk_size: int = _default_chunk_size) -> Table:
-        """Runs the compiled pipeline and returns the GPU-resident result handle.
+    def execute(self, chunk_size: int = _default_chunk_size, num_threads: int = 1) -> Table:
+        """Execute the compiled query.
 
-        Synchronizes the stream before returning, so wall-clock timing around this call measures
-        the complete device work. ``chunk_size`` caps the rows per scan chunk and may differ
-        between runs of one compiled query, since it tunes the run rather than the compiled code.
+        This method synchronizes the CUDA stream before returning. The elapsed wall-clock time
+        therefore includes all GPU work launched by the query.
+
+        Args:
+            chunk_size: Maximum number of rows in each in-memory table scan chunk. For file-backed
+                tables, ``chunk_size`` is ignored, as ``ParquetScanOperator`` emits one complete
+                Parquet row group per chunk and the row-group size determines granularity.
+            num_threads: Number of worker threads that process chunks concurrently.
+
+        Returns:
+            A handle to the GPU-resident result table.
         """
-        return Table(self._session, self._core.execute(self._session._core, chunk_size))
+        return Table(
+            self._session,
+            self._core.execute(self._session._core, chunk_size, num_threads),
+        )
 
 
 class Session:
@@ -113,6 +124,23 @@ class Session:
     def register_table(self, table_name: str, schema: Iterable[tuple[str, object]]) -> None:
         """Declares a table. ``schema`` is an iterable of (column_name, DataType) pairs."""
         self._core.register_table(table_name, list(schema))
+
+    def register_file_table(
+        self,
+        table_name: str,
+        schema: Iterable[tuple[str, object]],
+        paths: Iterable[str],
+    ) -> None:
+        """Declares a table whose data are file-backed (NVComp-Parquet).
+
+        Registration parses and validates the file metadata. Every execution streams the files
+        by row group and decompresses projected columns on the device.
+        """
+        self._core.register_file_table(
+            table_name,
+            list(schema),
+            [str(path) for path in paths],
+        )
 
     def load_parquet(
         self,

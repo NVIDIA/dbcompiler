@@ -307,7 +307,9 @@ TEST(IOCacheTest, MemoizesChunkLayout)
   std::shared_ptr<ParquetColumnChunkLayout const> second = cache.chunk_layout(chunk);
   EXPECT_EQ(first.get(), second.get());
   EXPECT_EQ(first->num_rows, 1);
+  EXPECT_FALSE(first->dictionary_page.has_value());
   ASSERT_EQ(first->pages.size(), 1);
+  EXPECT_EQ(first->pages[0].info.kind, dbcompiler::io::ParquetPageKind::data);
   EXPECT_EQ(first->pages[0].blocks.size(), 1);
 }
 #else

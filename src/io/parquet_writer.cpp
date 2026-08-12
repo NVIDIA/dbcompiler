@@ -15,17 +15,27 @@
 // input footer with thrift to plan the output schema, reads the data one row group at a time with
 // cuDF, and compresses it:
 //
-//   * Integer columns and string offsets -> matching Cascaded Next Int32/Int64 presets on the GPU.
-//   * Floating-point columns             -> matching Cascaded Next Float32/Float64 presets.
-//   * BYTE_ARRAY character data          -> Snappy on the host.
+//   * Integer columns, string offsets, and dictionary codes -> matching Cascaded Next typed presets
+//     on the GPU.
+//   * Floating-point columns                                -> matching Cascaded Next typed
+//   presets.
+//   * BYTE_ARRAY character data                             -> Snappy on the host.
 //
 // The result is a structurally valid Parquet file: PAR1 magic, one row group per input row group,
-// one column chunk per column, one or more DATA_PAGE_V2 pages per column chunk, and a thrift
-// (TCompactProtocol) FileMetaData footer generated from the vendored thrift/parquet.thrift. Every
-// page is marked with the non-standard Encoding::NVCOMP added to that thrift file. Page bodies
-// are stored verbatim (CompressionCodec::UNCOMPRESSED): no page-level codec is applied on top of
-// the encoded blocks. The per-page payload carries a self-describing framing of the compressed
-// outputs (see CompressedBlock below) that places every compressed chunk at an
+// one column chunk per column, and a thrift (TCompactProtocol) FileMetaData footer generated from
+// the vendored thrift/parquet.thrift.
+//
+// A chunk whose cardinality is below 10% starts with one DICTIONARY_PAGE and stores Cascaded UInt32
+// dictionary codes in its DATA_PAGE_V2 pages. Other chunks store encoded values directly in their
+// DATA_PAGE_V2 pages.
+//
+// Every page is marked with the non-standard Encoding::NVCOMP added to that thrift file.
+//
+// No page-level general-string compressor is applied on top of the encoded blocks
+// (CompressionCodec::UNCOMPRESSED).
+//
+// The per-page payload carries a self-describing framing of the compressed outputs (see
+// CompressedBlock below) that places every compressed chunk at an
 // io::compressed_block_payload_alignment-aligned offset relative to the column chunk's first page
 // header, so the reader decompresses chunks directly from the staged page stream without alignment
 // issues.
@@ -41,8 +51,11 @@
 
 #include "parquet_types.h"  // generated from thrift/parquet.thrift into the build directory
 
+#include <dbcompiler/compression/dictionary.hpp>
 #include <dbcompiler/error.hpp>
 #include <dbcompiler/io/nvcomp_parquet.hpp>
+#include <dbcompiler/table/cudf_conversion.hpp>
+#include <dbcompiler/table/string_conversion.hpp>
 #include <dbcompiler/utilities/helper.hpp>
 #include <dbcompiler/utilities/memory.hpp>
 
@@ -77,6 +90,7 @@
 #include <limits>
 #include <memory>
 #include <numeric>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -87,10 +101,16 @@ namespace thrift_protocol  = apache::thrift::protocol;
 namespace {
 
 using dbcompiler::align_up;
+using dbcompiler::Buffer;
+using dbcompiler::Column;
+using dbcompiler::ColumnContents;
 using dbcompiler::copy_to_device;
+using dbcompiler::DataType;
+using dbcompiler::DictionaryEncoding;
 using dbcompiler::divide_round_up;
 using dbcompiler::NotImplementedError;
 using dbcompiler::NVCompError;
+using dbcompiler::SizeType;
 using dbcompiler::SystemError;
 using dbcompiler::io::read_parquet_footer;
 using BlockAlgorithm = dbcompiler::io::BlockAlgorithm;
@@ -106,6 +126,17 @@ constexpr std::size_t default_data_page_size_bytes = std::size_t{1} << 20;  // 1
 
 // Upper bound on the configurable data page size.
 constexpr std::size_t max_data_page_size_bytes = std::size_t{1} << 24;
+
+// Dictionary encoding is selected independently for each nonempty column chunk when fewer than one
+// in ten rows is distinct. The integer comparison in `should_dictionary_encode` is exact.
+constexpr std::uint64_t dictionary_cardinality_ratio_denominator = 10;
+
+bool should_dictionary_encode(SizeType cardinality, SizeType num_rows)
+{
+  return num_rows > 0 &&
+         static_cast<std::uint64_t>(cardinality) * dictionary_cardinality_ratio_denominator <
+           static_cast<std::uint64_t>(num_rows);
+}
 
 // Appends a little-endian scalar to a byte vector, used by the framing headers.
 template <typename ScalarType>
@@ -520,15 +551,35 @@ parquet_format::PageHeader make_data_page_v2_header(std::int32_t num_values,
   return page_header;
 }
 
+// Builds a DICTIONARY_PAGE header for `num_values` distinct values. The page body uses the same
+// private NVCOMP block framing as data pages rather than Parquet's standard PLAIN dictionary body.
+parquet_format::PageHeader make_dictionary_page_header(std::int32_t num_values,
+                                                       std::int32_t payload_bytes)
+{
+  parquet_format::DictionaryPageHeader dictionary_page_header;
+  dictionary_page_header.__set_num_values(num_values);
+  dictionary_page_header.__set_encoding(parquet_format::Encoding::NVCOMP);
+  dictionary_page_header.__set_is_sorted(false);
+
+  parquet_format::PageHeader page_header;
+  page_header.__set_type(parquet_format::PageType::DICTIONARY_PAGE);
+  page_header.__set_uncompressed_page_size(payload_bytes);
+  page_header.__set_compressed_page_size(payload_bytes);
+  page_header.__set_dictionary_page_header(dictionary_page_header);
+  return page_header;
+}
+
 // Running totals reported per column at the end of the run. These stats feed the console output
 // only; they are not used to write the output Parquet file.
 struct ColumnStats {
-  std::uint64_t source_bytes = 0;  // bytes handed to the compressors (values, or offsets + chars)
-  std::uint64_t stored_bytes = 0;  // page body bytes written
-  std::uint64_t pages        = 0;  // data pages written
+  std::uint64_t source_bytes      = 0;  // dense logical input bytes (values, or offsets + chars)
+  std::uint64_t stored_bytes      = 0;  // page body bytes written
+  std::uint64_t pages             = 0;  // dictionary and data pages written
+  std::uint64_t dictionary_chunks = 0;  // chunks selected by the cardinality heuristic
+  std::uint64_t dictionary_values = 0;  // distinct values across selected chunks
 };
 
-// Outcome of writing one data page.
+// Outcome of writing one page.
 struct PageWriteResult {
   std::int64_t header_bytes  = 0;  // serialized PageHeader length
   std::int64_t payload_bytes = 0;  // page body bytes written
@@ -560,13 +611,16 @@ void append_block(std::vector<std::uint8_t>& body,
   body.insert(body.end(), alignment - payload_pad, 0);
 }
 
-// Writes one data page: the serialized DATA_PAGE_V2 header followed by the page body assembled
+enum class EncodedPageKind { dictionary, data };
+
+// Writes one dictionary or data page: its serialized header followed by the page body assembled
 // from `blocks`. `chunk_first_page_offset` is the file offset of the column chunk's first page
 // header; block payload pads are computed relative to it because the scanner stages and decodes
 // each column chunk from that offset. The page header is serialized before the body is assembled
 // (its length shifts the body, and the body size is independent of the pads).
 PageWriteResult write_page(FileWriter& writer,
                            std::int64_t chunk_first_page_offset,
+                           EncodedPageKind page_kind,
                            std::int64_t num_values,
                            std::vector<CompressedBlock const*> const& blocks)
 {
@@ -576,10 +630,14 @@ PageWriteResult write_page(FileWriter& writer,
   }
   DBCOMPILER_EXPECTS(
     body_bytes <= static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max()),
-    "parquet_writer: page payload exceeds 2 GiB; lower data_page_size_bytes");
+    "parquet_writer: page payload exceeds the signed 32-bit Parquet page-size range");
 
-  parquet_format::PageHeader const header = make_data_page_v2_header(
-    static_cast<std::int32_t>(num_values), static_cast<std::int32_t>(body_bytes));
+  parquet_format::PageHeader const header =
+    page_kind == EncodedPageKind::dictionary
+      ? make_dictionary_page_header(static_cast<std::int32_t>(num_values),
+                                    static_cast<std::int32_t>(body_bytes))
+      : make_data_page_v2_header(static_cast<std::int32_t>(num_values),
+                                 static_cast<std::int32_t>(body_bytes));
   std::string const header_bytes = serialize_compact(header);
 
   std::vector<std::uint8_t> body;
@@ -600,7 +658,8 @@ parquet_format::ColumnChunk make_column_chunk(parquet_format::Type::type physica
                                               std::string const& name,
                                               std::int64_t num_values,
                                               std::int64_t total_bytes,
-                                              std::int64_t first_page_offset)
+                                              std::int64_t data_page_offset,
+                                              std::optional<std::int64_t> dictionary_page_offset)
 {
   parquet_format::ColumnMetaData column_meta;
   column_meta.__set_type(physical_type);
@@ -612,7 +671,10 @@ parquet_format::ColumnChunk make_column_chunk(parquet_format::Type::type physica
   // page-level codec.
   column_meta.__set_total_uncompressed_size(total_bytes);
   column_meta.__set_total_compressed_size(total_bytes);
-  column_meta.__set_data_page_offset(first_page_offset);
+  column_meta.__set_data_page_offset(data_page_offset);
+  if (dictionary_page_offset.has_value()) {
+    column_meta.__set_dictionary_page_offset(*dictionary_page_offset);
+  }
 
   parquet_format::ColumnChunk column_chunk;
   column_chunk.__set_file_offset(0);  // deprecated field; writers should set 0
@@ -634,6 +696,164 @@ std::int64_t page_alignment_rows(std::size_t element_width)
   std::size_t const out_align =
     std::max<std::size_t>(requirements.output, nvcompCascadedRequiredDecompressionAlignment);
   return static_cast<std::int64_t>(out_align / std::gcd(out_align, element_width));
+}
+
+// Builds a dbcompiler view/copy of a null-free cuDF column for the non-destructive dictionary
+// encoder. Fixed-width data is borrowed directly. Strings are converted to StringViews because
+// `encode_dictionary` compares those values by content; the cuDF offsets and chars remain owned by
+// `column` so the dense writer can still use them when the candidate is rejected.
+std::unique_ptr<Column> make_dictionary_source_column(cudf::column_view const& column,
+                                                      rmm::cuda_stream_view stream,
+                                                      rmm::device_async_resource_ref mr)
+{
+  DBCOMPILER_EXPECTS(column.size() >= 0 && static_cast<std::uint64_t>(column.size()) <=
+                                             std::numeric_limits<SizeType>::max(),
+                     "parquet_writer: column row count exceeds the SizeType range");
+  SizeType const num_rows = static_cast<SizeType>(column.size());
+  DataType const type     = dbcompiler::cudf_type_to_dbcompiler(column.type(), false);
+
+  if (column.type().id() == cudf::type_id::STRING) {
+    cudf::strings_column_view const strings{column};
+    cudf::column_view const offsets = strings.offsets();
+    ColumnContents contents         = [&] {
+      if (offsets.type().id() == cudf::type_id::INT64) {
+        return dbcompiler::convert_offsets_to_string_column<std::int64_t>(
+          offsets.head<std::int64_t>() + column.offset(),
+          strings.chars_begin(stream),
+          num_rows,
+          stream,
+          mr);
+      }
+      DBCOMPILER_EXPECTS(offsets.type().id() == cudf::type_id::INT32,
+                         "parquet_writer: string offsets must be INT32 or INT64");
+      return dbcompiler::convert_offsets_to_string_column<std::int32_t>(
+        offsets.head<std::int32_t>() + column.offset(),
+        strings.chars_begin(stream),
+        num_rows,
+        stream,
+        mr);
+    }();
+    contents.type = type;
+    return std::make_unique<Column>(std::move(contents));
+  }
+
+  std::size_t const element_width = dbcompiler::fixed_element_size(type.type_id());
+  std::size_t const data_bytes    = static_cast<std::size_t>(num_rows) * element_width;
+  std::uint8_t const* values =
+    column.head<std::uint8_t>() + static_cast<std::size_t>(column.offset()) * element_width;
+  return std::make_unique<Column>(type, num_rows, Buffer{values, data_bytes, mr});
+}
+
+// Writes one dictionary-encoded column chunk. The dictionary page stores typed distinct values; a
+// string dictionary stores Cascaded Int64 end offsets followed by Snappy characters. Every data
+// page contains Cascaded UInt32 codes into that dictionary.
+parquet_format::ColumnChunk write_dictionary_column(FileWriter& writer,
+                                                    ColumnPlan const& plan,
+                                                    std::string const& name,
+                                                    DictionaryEncoding const& encoding,
+                                                    std::size_t data_page_size_bytes,
+                                                    rmm::cuda_stream_view stream,
+                                                    rmm::device_async_resource_ref mr,
+                                                    ColumnStats& stats)
+{
+  std::int64_t const num_rows = static_cast<std::int64_t>(encoding.codes.size());
+  DBCOMPILER_EXPECTS(encoding.cardinality > 0,
+                     "parquet_writer: a nonempty dictionary chunk has no dictionary values");
+
+  std::int64_t const dictionary_page_offset = writer.offset();
+  std::int64_t total_bytes                  = 0;
+
+  // Step 1: Builds and writes the single DICTIONARY_PAGE.
+  PageWriteResult dictionary_page;
+  if (plan.logical == LogicalKind::string) {
+    // String dictionaries: convert StringViews to offsets/chars, compress offsets with Cascaded and
+    // chars with Snappy.
+    dbcompiler::OffsetCharsBuffers dictionary_strings =
+      dbcompiler::convert_string_column_to_offsets<std::int64_t>(
+        static_cast<unsigned long long const*>(encoding.dictionary_values->data()),
+        static_cast<char const*>(encoding.dictionary_varlen->data()),
+        encoding.cardinality,
+        stream,
+        mr);
+    std::size_t const offsets_bytes =
+      static_cast<std::size_t>(encoding.cardinality) * sizeof(std::int64_t);
+    std::int64_t const* dictionary_offsets =
+      static_cast<std::int64_t const*>(dictionary_strings.offsets->data()) + 1;
+    CompressedBlock const offsets_block =
+      cascaded_compress_block(dictionary_offsets,
+                              offsets_bytes,
+                              sizeof(std::int64_t),
+                              nvcompBatchedCascadedCompressDefaultOptsInt64,
+                              stream,
+                              mr);
+
+    std::vector<std::uint8_t> host_chars(dictionary_strings.total_chars);
+    if (!host_chars.empty()) {
+      DBCOMPILER_CUDA_TRY(cudaMemcpyAsync(host_chars.data(),
+                                          dictionary_strings.chars->data(),
+                                          host_chars.size(),
+                                          cudaMemcpyDeviceToHost,
+                                          stream.value()));
+      stream.synchronize();
+    }
+    CompressedBlock const chars_block = snappy_compress_block(host_chars.data(), host_chars.size());
+    dictionary_page                   = write_page(writer,
+                                                   dictionary_page_offset,
+                                                   EncodedPageKind::dictionary,
+                                                   encoding.cardinality,
+                                                   {&offsets_block, &chars_block});
+  } else {
+    // Fixed-width dictionaries: compress distinct values with Cascaded.
+    std::size_t const dictionary_bytes =
+      static_cast<std::size_t>(encoding.cardinality) * plan.element_width;
+    CompressedBlock const values_block = cascaded_compress_block(encoding.dictionary_values->data(),
+                                                                 dictionary_bytes,
+                                                                 plan.element_width,
+                                                                 cascaded_compress_opts(plan),
+                                                                 stream,
+                                                                 mr);
+    dictionary_page                    = write_page(writer,
+                                                    dictionary_page_offset,
+                                                    EncodedPageKind::dictionary,
+                                                    encoding.cardinality,
+                                                    {&values_block});
+  }
+  total_bytes += dictionary_page.header_bytes + dictionary_page.payload_bytes;
+  stats.stored_bytes += static_cast<std::uint64_t>(dictionary_page.payload_bytes);
+  stats.pages += 1;
+  stats.dictionary_chunks += 1;
+  stats.dictionary_values += encoding.cardinality;
+
+  // Step 2: Writes DATA_PAGE_V2 pages containing dictionary codes.
+  std::int64_t const data_page_offset = writer.offset();
+  std::size_t constexpr code_width    = sizeof(SizeType);
+  std::int64_t const alignment_rows   = page_alignment_rows(code_width);
+  std::int64_t const requested_rows =
+    std::max<std::int64_t>(1, static_cast<std::int64_t>(data_page_size_bytes / code_width));
+  std::int64_t const rows_per_page =
+    std::max(alignment_rows, requested_rows / alignment_rows * alignment_rows);
+
+  for (std::int64_t row_start = 0; row_start < num_rows; row_start += rows_per_page) {
+    std::int64_t const row_end   = std::min(num_rows, row_start + rows_per_page);
+    std::int64_t const page_rows = row_end - row_start;
+    std::size_t const page_bytes = static_cast<std::size_t>(page_rows) * code_width;
+    SizeType const* page_codes   = encoding.codes.data() + static_cast<std::size_t>(row_start);
+    CompressedBlock const codes_block =
+      cascaded_compress_block(page_codes,
+                              page_bytes,
+                              code_width,
+                              nvcompBatchedCascadedCompressDefaultOptsUInt32,
+                              stream,
+                              mr);
+    PageWriteResult const page =
+      write_page(writer, dictionary_page_offset, EncodedPageKind::data, page_rows, {&codes_block});
+    total_bytes += page.header_bytes + page.payload_bytes;
+    stats.stored_bytes += static_cast<std::uint64_t>(page.payload_bytes);
+    stats.pages += 1;
+  }
+
+  return make_column_chunk(
+    plan.physical_type, name, num_rows, total_bytes, data_page_offset, dictionary_page_offset);
 }
 
 // Encodes one fixed-width column chunk into one or more NVCOMP-encoded data pages, writing them
@@ -671,14 +891,15 @@ parquet_format::ColumnChunk write_fixed_width_column(FileWriter& writer,
     CompressedBlock const block = cascaded_compress_block(
       page_src, page_bytes, element_width, cascaded_compress_opts(plan), stream, mr);
 
-    PageWriteResult const page = write_page(writer, first_page_offset, page_rows, {&block});
+    PageWriteResult const page =
+      write_page(writer, first_page_offset, EncodedPageKind::data, page_rows, {&block});
     total_bytes += page.header_bytes + page.payload_bytes;
-    stats.source_bytes += page_bytes;
     stats.stored_bytes += static_cast<std::uint64_t>(page.payload_bytes);
     stats.pages += 1;
   }
 
-  return make_column_chunk(plan.physical_type, name, num_rows, total_bytes, first_page_offset);
+  return make_column_chunk(
+    plan.physical_type, name, num_rows, total_bytes, first_page_offset, std::nullopt);
 }
 
 // Encodes one BYTE_ARRAY (string) column chunk into one or more NVCOMP-encoded data pages. Each
@@ -774,10 +995,9 @@ parquet_format::ColumnChunk write_string_column(FileWriter& writer,
     CompressedBlock const chars_block = snappy_compress_block(host_chars.data(), page_chars);
 
     // Page body = framed offsets block followed by framed chars block.
-    PageWriteResult const page =
-      write_page(writer, first_page_offset, page_rows, {&offsets_block, &chars_block});
+    PageWriteResult const page = write_page(
+      writer, first_page_offset, EncodedPageKind::data, page_rows, {&offsets_block, &chars_block});
     total_bytes += page.header_bytes + page.payload_bytes;
-    stats.source_bytes += offsets_bytes + page_chars;
     stats.stored_bytes += static_cast<std::uint64_t>(page.payload_bytes);
     stats.pages += 1;
 
@@ -785,7 +1005,41 @@ parquet_format::ColumnChunk write_string_column(FileWriter& writer,
   }
 
   return make_column_chunk(
-    parquet_format::Type::BYTE_ARRAY, name, num_rows, total_bytes, first_page_offset);
+    parquet_format::Type::BYTE_ARRAY, name, num_rows, total_bytes, first_page_offset, std::nullopt);
+}
+
+// Builds a dictionary candidate without consuming the dense source, applies the per-chunk 10%
+// cardinality threshold, and dispatches to the selected writer.
+parquet_format::ColumnChunk write_column(FileWriter& writer,
+                                         ColumnPlan const& plan,
+                                         std::string const& name,
+                                         cudf::column_view const& column,
+                                         std::size_t data_page_size_bytes,
+                                         rmm::cuda_stream_view stream,
+                                         rmm::device_async_resource_ref mr,
+                                         ColumnStats& stats)
+{
+  std::uint64_t const num_rows = static_cast<std::uint64_t>(column.size());
+  if (plan.logical == LogicalKind::string) {
+    cudf::strings_column_view const strings{column};
+    stats.source_bytes +=
+      num_rows * sizeof(std::int64_t) + static_cast<std::uint64_t>(strings.chars_size(stream));
+  } else {
+    stats.source_bytes += num_rows * plan.element_width;
+  }
+
+  std::unique_ptr<Column> dictionary_source = make_dictionary_source_column(column, stream, mr);
+  DictionaryEncoding dictionary = dbcompiler::encode_dictionary(*dictionary_source, stream, mr);
+  if (should_dictionary_encode(dictionary.cardinality, dictionary_source->num_rows())) {
+    return write_dictionary_column(
+      writer, plan, name, dictionary, data_page_size_bytes, stream, mr, stats);
+  }
+
+  if (plan.logical == LogicalKind::string) {
+    return write_string_column(writer, name, column, data_page_size_bytes, stream, mr, stats);
+  }
+  return write_fixed_width_column(
+    writer, plan, name, column, data_page_size_bytes, stream, mr, stats);
 }
 
 // The cuDF column type expected for a planned column, used to validate each row group read.
@@ -817,8 +1071,9 @@ int main(int argc, char** argv)
       << "Usage: " << argv[0] << " <input_path> <output_path> [data_page_size_bytes]\n"
       << "  Re-encodes the input Parquet file into a Parquet file using the non-standard NVCOMP\n"
       << "  encoding: matching Cascaded Next typed presets for fixed-width columns and string\n"
-      << "  offsets, with Snappy for string characters. Pages have no page-level codec. Columns\n"
-      << "  containing nulls are rejected.\n";
+      << "  offsets, with Snappy for string characters. A column chunk uses a dictionary page and\n"
+      << "  Cascaded UInt32 codes when its cardinality is strictly below 10% of its row count.\n"
+      << "  Pages have no page-level codec. Columns containing nulls are rejected.\n";
     return EXIT_FAILURE;
   }
 
@@ -915,7 +1170,8 @@ int main(int argc, char** argv)
 
       if (row_group_rows == 0) {
         // Empty row group column: emit a column chunk with no pages.
-        column_chunks.push_back(make_column_chunk(plan.physical_type, name, 0, 0, col_start));
+        column_chunks.push_back(
+          make_column_chunk(plan.physical_type, name, 0, 0, col_start, std::nullopt));
         continue;
       }
 
@@ -928,20 +1184,8 @@ int main(int argc, char** argv)
                          "parquet_writer: nullable columns are not supported",
                          NotImplementedError);
 
-      parquet_format::ColumnChunk column_chunk;
-      if (plan.logical == LogicalKind::string) {
-        column_chunk = write_string_column(
-          writer, name, column, data_page_size_bytes, stream.view(), mr, column_stats[col_idx]);
-      } else {
-        column_chunk = write_fixed_width_column(writer,
-                                                plan,
-                                                name,
-                                                column,
-                                                data_page_size_bytes,
-                                                stream.view(),
-                                                mr,
-                                                column_stats[col_idx]);
-      }
+      parquet_format::ColumnChunk const column_chunk = write_column(
+        writer, plan, name, column, data_page_size_bytes, stream.view(), mr, column_stats[col_idx]);
       column_chunks.push_back(column_chunk);
       row_group_bytes += column_chunk.meta_data.total_compressed_size;
     }
@@ -971,7 +1215,7 @@ int main(int argc, char** argv)
   footer.__set_created_by("dbcompiler nvcomp writer");
   parquet_format::KeyValue framing_version;
   framing_version.__set_key("nvcomp.framing.version");
-  framing_version.__set_value("4");
+  framing_version.__set_value("5");
   footer.__set_key_value_metadata({framing_version});
 
   std::string const footer_bytes = serialize_compact(footer);
@@ -998,7 +1242,8 @@ int main(int argc, char** argv)
     std::cout << "column=" << column_names[col_idx] << " type=" << plan_type_name(plans[col_idx])
               << " source=" << stats.source_bytes << " stored=" << stats.stored_bytes
               << " ratio=" << std::fixed << std::setprecision(3) << ratio
-              << " pages=" << stats.pages << "\n";
+              << " pages=" << stats.pages << " dictionary_chunks=" << stats.dictionary_chunks
+              << " dictionary_values=" << stats.dictionary_values << "\n";
   }
 
   double const total_ratio =

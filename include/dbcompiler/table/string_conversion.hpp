@@ -85,10 +85,10 @@ struct OffsetCharsBuffers {
  * array of N+1 cumulative offsets and a concatenated chars buffer. Uses a two-pass GPU approach:
  * lengths -> exclusive-scan -> scatter.
  *
- * Explicitly instantiated for OffsetType = int32_t (cuDF). We could use this for our own file
- * format in the future.
+ * Explicitly instantiated for OffsetType = int32_t and int64_t. cuDF conversion uses int32_t;
+ * NVCOMP-Parquet dictionary pages use int64_t so their character stream is not limited to 2 GiB.
  *
- * @tparam OffsetType The integer type of the output offsets array (int32_t)
+ * @tparam OffsetType The integer type of the output offsets array (int32_t or int64_t)
  *
  * @param[in] d_views   Device pointer to StringView words (N entries)
  * @param[in] d_varlen  Device pointer to the long-string varlen buffer (may be nullptr)

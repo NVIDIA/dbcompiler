@@ -435,5 +435,11 @@ template OffsetCharsBuffers convert_string_column_to_offsets<int32_t>(
   SizeType,
   rmm::cuda_stream_view,
   rmm::device_async_resource_ref);
+template OffsetCharsBuffers convert_string_column_to_offsets<int64_t>(
+  unsigned long long const*,
+  char const*,
+  SizeType,
+  rmm::cuda_stream_view,
+  rmm::device_async_resource_ref);
 
 }  // namespace dbcompiler

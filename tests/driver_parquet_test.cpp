@@ -13,6 +13,7 @@
 #include "test_utils.hpp"
 
 #include <dbcompiler/catalog.hpp>
+#include <dbcompiler/operator/parquet_scan.hpp>
 #include <dbcompiler/plan/aggregate.hpp>
 #include <dbcompiler/plan/expression.hpp>
 #include <dbcompiler/plan/table_scan.hpp>
@@ -23,6 +24,7 @@
 #include <cudf/io/parquet.hpp>
 #include <cudf/table/table.hpp>
 
+#include <rmm/device_buffer.hpp>
 #include <rmm/mr/pinned_host_memory_resource.hpp>
 #include <rmm/mr/pool_memory_resource.hpp>
 
@@ -42,6 +44,7 @@ namespace {
 
 using namespace dbcompiler;
 using dbcompiler::test::read_column;
+using dbcompiler::test::read_strings;
 
 class DriverParquetTest : public dbcompiler::test::TestWithRmm {
  protected:
@@ -92,6 +95,43 @@ void write_standard_parquet(std::string const& path,
   auto options = cudf::io::parquet_writer_options::builder(cudf::io::sink_info{path}, table.view())
                    .metadata(std::move(metadata))
                    .row_group_size_bytes(2048)
+                   .row_group_size_rows(512)
+                   .build();
+  cudf::io::write_parquet(options, stream);
+}
+
+void write_standard_string_parquet(std::string const& path,
+                                   std::vector<std::string> const& values,
+                                   rmm::cuda_stream_view stream)
+{
+  cudf::size_type const num_rows = static_cast<cudf::size_type>(values.size());
+  std::vector<int32_t> offsets(values.size() + 1, 0);
+  std::vector<char> chars;
+  for (std::size_t row_idx = 0; row_idx < values.size(); ++row_idx) {
+    chars.insert(chars.end(), values[row_idx].begin(), values[row_idx].end());
+    offsets[row_idx + 1] = static_cast<int32_t>(chars.size());
+  }
+
+  rmm::device_buffer offsets_buffer(offsets.data(), offsets.size() * sizeof(int32_t), stream);
+  rmm::device_buffer chars_buffer(chars.data(), chars.size(), stream);
+  std::unique_ptr<cudf::column> offsets_column =
+    std::make_unique<cudf::column>(cudf::data_type{cudf::type_id::INT32},
+                                   num_rows + 1,
+                                   std::move(offsets_buffer),
+                                   rmm::device_buffer{},
+                                   0);
+  std::unique_ptr<cudf::column> column = cudf::make_strings_column(
+    num_rows, std::move(offsets_column), std::move(chars_buffer), 0, rmm::device_buffer{});
+  stream.synchronize();
+
+  std::vector<std::unique_ptr<cudf::column>> columns;
+  columns.push_back(std::move(column));
+  cudf::table table{std::move(columns)};
+  cudf::io::table_input_metadata metadata{table.view()};
+  metadata.column_metadata[0].set_name("value");
+  auto options = cudf::io::parquet_writer_options::builder(cudf::io::sink_info{path}, table.view())
+                   .metadata(std::move(metadata))
+                   .row_group_size_bytes(std::size_t{1} << 20)
                    .row_group_size_rows(512)
                    .build();
   cudf::io::write_parquet(options, stream);
@@ -150,6 +190,95 @@ TEST_F(DriverParquetTest, DispatchesFileScanAtExecutionAndUsesMultipleWorkers)
     EXPECT_EQ(read_column<int64_t>(result->column(0), 1, stream()),
               (std::vector<int64_t>{expected_sum}));
   }
+}
+
+TEST_F(DriverParquetTest, UsesStrictTenPercentDictionaryThresholdAndGathersFixedWidthValues)
+{
+  std::vector<int32_t> below_threshold(100);
+  std::vector<int32_t> at_threshold(100);
+  for (std::size_t row_idx = 0; row_idx < below_threshold.size(); ++row_idx) {
+    below_threshold[row_idx] = static_cast<int32_t>(row_idx % 9);
+    at_threshold[row_idx]    = static_cast<int32_t>(row_idx % 10);
+  }
+
+  std::string const below_standard_path = path("below_threshold.parquet");
+  std::string const below_nvcomp_path   = path("below_threshold.nvcomp.parquet");
+  std::string const at_standard_path    = path("at_threshold.parquet");
+  std::string const at_nvcomp_path      = path("at_threshold.nvcomp.parquet");
+  write_standard_parquet(below_standard_path, below_threshold, stream());
+  write_standard_parquet(at_standard_path, at_threshold, stream());
+  convert_to_nvcomp_parquet(below_standard_path, below_nvcomp_path);
+  convert_to_nvcomp_parquet(at_standard_path, at_nvcomp_path);
+
+  std::vector<CatalogColumnSchema> const schema{{"value", DataType{DataType::INT32}}};
+  Catalog below_catalog;
+  below_catalog.register_file_table("values", schema, {below_nvcomp_path});
+  io::FileTableMetadata const& below_metadata = below_catalog.get_file_metadata("values");
+  ASSERT_EQ(below_metadata.row_groups.size(), 1);
+  ASSERT_EQ(below_metadata.row_groups[0].column_chunks.size(), 1);
+  EXPECT_TRUE(below_metadata.row_groups[0].column_chunks[0].has_dictionary);
+
+  Catalog at_catalog;
+  at_catalog.register_file_table("values", schema, {at_nvcomp_path});
+  io::FileTableMetadata const& at_metadata = at_catalog.get_file_metadata("values");
+  ASSERT_EQ(at_metadata.row_groups.size(), 1);
+  ASSERT_EQ(at_metadata.row_groups[0].column_chunks.size(), 1);
+  EXPECT_FALSE(at_metadata.row_groups[0].column_chunks[0].has_dictionary);
+
+  rmm::mr::pinned_host_memory_resource pinned_mr;
+  rmm::mr::pool_memory_resource<rmm::mr::pinned_host_memory_resource> staging_pool{
+    &pinned_mr, std::size_t{1} << 20};
+  ParquetScanOperator scan{&below_catalog, "values", {0}, staging_pool};
+  std::unique_ptr<Table> output;
+  EXPECT_EQ(scan.execute(nullptr, output, stream(), mr()), OperatorState::finished);
+  ASSERT_NE(output, nullptr);
+  ASSERT_EQ(output->num_rows(), below_threshold.size());
+  ASSERT_EQ(output->num_columns(), 1);
+  EXPECT_EQ(output->column(0)->pos_list(), nullptr);
+  EXPECT_EQ(read_column<int32_t>(output->column(0), output->num_rows(), stream()), below_threshold);
+}
+
+TEST_F(DriverParquetTest, DictionaryStringCharsUseSnappyAndScanReturnsGatheredValues)
+{
+  std::vector<std::string> const distinct = {
+    "", "short", "a deliberately long dictionary string value"};
+  std::vector<std::string> values(1024);
+  for (std::size_t row_idx = 0; row_idx < values.size(); ++row_idx) {
+    values[row_idx] = distinct[row_idx % distinct.size()];
+  }
+
+  std::string const standard_path = path("strings.parquet");
+  std::string const nvcomp_path   = path("strings.nvcomp.parquet");
+  write_standard_string_parquet(standard_path, values, stream());
+  convert_to_nvcomp_parquet(standard_path, nvcomp_path);
+
+  std::vector<CatalogColumnSchema> const schema{{"value", DataType{DataType::STRING}}};
+  Catalog catalog;
+  catalog.register_file_table("strings", schema, {nvcomp_path});
+  io::FileTableMetadata const& file_metadata = catalog.get_file_metadata("strings");
+  ASSERT_FALSE(file_metadata.row_groups.empty());
+  for (io::FileRowGroupMetadata const& row_group : file_metadata.row_groups) {
+    ASSERT_EQ(row_group.column_chunks.size(), 1);
+    EXPECT_TRUE(row_group.column_chunks[0].has_dictionary);
+  }
+
+  rmm::mr::pinned_host_memory_resource pinned_mr;
+  rmm::mr::pool_memory_resource<rmm::mr::pinned_host_memory_resource> staging_pool{
+    &pinned_mr, std::size_t{1} << 20};
+  ParquetScanOperator scan{&catalog, "strings", {0}, staging_pool};
+  std::vector<std::string> decoded;
+  while (true) {
+    std::unique_ptr<Table> output;
+    OperatorState const state = scan.execute(nullptr, output, stream(), mr());
+    ASSERT_NE(output, nullptr);
+    ASSERT_EQ(output->num_columns(), 1);
+    EXPECT_EQ(output->column(0)->pos_list(), nullptr);
+    std::vector<std::string> const chunk =
+      read_strings(output->column(0), output->num_rows(), stream(), mr());
+    decoded.insert(decoded.end(), chunk.begin(), chunk.end());
+    if (state == OperatorState::finished) { break; }
+  }
+  EXPECT_EQ(decoded, values);
 }
 
 }  // namespace

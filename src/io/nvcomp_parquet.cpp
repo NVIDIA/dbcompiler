@@ -58,7 +58,7 @@ void validate_framing_marker(parquet_format::FileMetaData const& footer)
   if (footer.__isset.key_value_metadata) {
     for (auto const& kv : footer.key_value_metadata) {
       if (kv.key == "nvcomp.framing.version") {
-        DBCOMPILER_EXPECTS(kv.__isset.value && kv.value == "4",
+        DBCOMPILER_EXPECTS(kv.__isset.value && kv.value == "5",
                            "read_file_table_metadata: unsupported nvcomp.framing.version; "
                            "re-encode the file with the current parquet_writer");
         has_framing_marker = true;
@@ -219,8 +219,20 @@ FileTableMetadata read_file_table_metadata(std::vector<std::string> paths,
                            "read_file_table_metadata: column chunk value count does not match "
                            "the row group row count");
 
+        bool const has_dictionary = chunk_meta.__isset.dictionary_page_offset;
+        std::int64_t const file_offset =
+          has_dictionary ? chunk_meta.dictionary_page_offset : chunk_meta.data_page_offset;
+        DBCOMPILER_EXPECTS(file_offset >= 0 && chunk_meta.data_page_offset >= file_offset &&
+                             chunk_meta.total_compressed_size >= 0,
+                           "read_file_table_metadata: invalid column chunk page offsets or size");
+        std::int64_t const dictionary_bytes = chunk_meta.data_page_offset - file_offset;
+        DBCOMPILER_EXPECTS(dictionary_bytes <= chunk_meta.total_compressed_size,
+                           "read_file_table_metadata: data page offset lies past the column chunk");
+        DBCOMPILER_EXPECTS(!has_dictionary || (dictionary_bytes > 0 &&
+                                               dictionary_bytes < chunk_meta.total_compressed_size),
+                           "read_file_table_metadata: dictionary chunk has invalid page offsets");
         row_group_meta.column_chunks.push_back(
-          FileColumnChunkMetadata{chunk_meta.data_page_offset, chunk_meta.total_compressed_size});
+          FileColumnChunkMetadata{file_offset, chunk_meta.total_compressed_size, has_dictionary});
       }
       metadata.num_rows += row_group_meta.num_rows;
       metadata.row_groups.push_back(std::move(row_group_meta));
@@ -234,39 +246,64 @@ std::vector<PageInfo> parse_page_headers(std::uint8_t const* column_chunk,
                                          std::size_t column_chunk_size)
 {
   std::vector<PageInfo> pages;
-  std::size_t pos = 0;
+  std::size_t pos      = 0;
+  bool seen_dictionary = false;
+  bool seen_data       = false;
   while (pos < column_chunk_size) {
     parquet_format::PageHeader header;
     std::uint32_t const header_bytes =
       deserialize_compact(header, column_chunk + pos, column_chunk_size - pos);
 
-    DBCOMPILER_EXPECTS(
-      header.type == parquet_format::PageType::DATA_PAGE_V2 && header.__isset.data_page_header_v2,
-      "parse_page_headers: only DATA_PAGE_V2 pages are supported",
-      NotImplementedError);
-    parquet_format::DataPageHeaderV2 const& page = header.data_page_header_v2;
-    DBCOMPILER_EXPECTS(page.encoding == parquet_format::Encoding::NVCOMP,
-                       "parse_page_headers: only NVCOMP-encoded pages are supported",
+    DBCOMPILER_EXPECTS(header.compressed_page_size >= 0 &&
+                         header.uncompressed_page_size == header.compressed_page_size,
+                       "parse_page_headers: page-level compressed pages are not supported",
                        NotImplementedError);
-    DBCOMPILER_EXPECTS(page.num_nulls == 0 && page.definition_levels_byte_length == 0 &&
-                         page.repetition_levels_byte_length == 0,
-                       "parse_page_headers: pages with nulls or repetition/definition levels are "
-                       "not supported",
-                       NotImplementedError);
-    DBCOMPILER_EXPECTS(page.num_rows == page.num_values && page.num_values >= 0,
-                       "parse_page_headers: page row count does not match its value count");
-    DBCOMPILER_EXPECTS(
-      !page.is_compressed && header.compressed_page_size == header.uncompressed_page_size,
-      "parse_page_headers: page-level compressed pages are not supported",
-      NotImplementedError);
-    DBCOMPILER_EXPECTS(header.compressed_page_size >= 0, "parse_page_headers: negative page size");
+
+    ParquetPageKind kind;
+    std::int32_t num_values = 0;
+    if (header.type == parquet_format::PageType::DICTIONARY_PAGE) {
+      DBCOMPILER_EXPECTS(!seen_dictionary && !seen_data && header.__isset.dictionary_page_header,
+                         "parse_page_headers: dictionary page must occur once before data pages");
+      parquet_format::DictionaryPageHeader const& page = header.dictionary_page_header;
+      DBCOMPILER_EXPECTS(page.encoding == parquet_format::Encoding::NVCOMP,
+                         "parse_page_headers: only NVCOMP-encoded pages are supported",
+                         NotImplementedError);
+      DBCOMPILER_EXPECTS(page.num_values >= 0,
+                         "parse_page_headers: negative dictionary value count");
+      kind            = ParquetPageKind::dictionary;
+      num_values      = page.num_values;
+      seen_dictionary = true;
+    } else if (header.type == parquet_format::PageType::DATA_PAGE_V2) {
+      DBCOMPILER_EXPECTS(header.__isset.data_page_header_v2,
+                         "parse_page_headers: DATA_PAGE_V2 has no page header");
+      parquet_format::DataPageHeaderV2 const& page = header.data_page_header_v2;
+      DBCOMPILER_EXPECTS(page.encoding == parquet_format::Encoding::NVCOMP,
+                         "parse_page_headers: only NVCOMP-encoded pages are supported",
+                         NotImplementedError);
+      DBCOMPILER_EXPECTS(
+        page.num_nulls == 0 && page.definition_levels_byte_length == 0 &&
+          page.repetition_levels_byte_length == 0,
+        "parse_page_headers: pages with nulls or repetition/definition levels are not supported",
+        NotImplementedError);
+      DBCOMPILER_EXPECTS(page.num_rows == page.num_values && page.num_values >= 0,
+                         "parse_page_headers: page row count does not match its value count");
+      DBCOMPILER_EXPECTS(!page.is_compressed,
+                         "parse_page_headers: page-level compressed pages are not supported",
+                         NotImplementedError);
+      kind       = ParquetPageKind::data;
+      num_values = page.num_values;
+      seen_data  = true;
+    } else {
+      throw NotImplementedError{
+        "parse_page_headers: only DICTIONARY_PAGE and DATA_PAGE_V2 pages are supported"};
+    }
 
     std::size_t const body_offset = pos + header_bytes;
     std::size_t const body_bytes  = static_cast<std::size_t>(header.compressed_page_size);
     DBCOMPILER_EXPECTS(body_offset + body_bytes <= column_chunk_size,
                        "parse_page_headers: page body extends past the column chunk");
 
-    pages.push_back(PageInfo{body_offset, header.compressed_page_size, page.num_values});
+    pages.push_back(PageInfo{kind, body_offset, header.compressed_page_size, num_values});
     pos = body_offset + body_bytes;
   }
   return pages;
@@ -342,7 +379,7 @@ ParquetColumnChunkLayout parse_column_chunk_layout(std::uint8_t const* column_ch
     DBCOMPILER_EXPECTS(info.num_values > 0, "parse_column_chunk_layout: page has no values");
     ParquetPageLayout page;
     page.info                    = info;
-    page.row_start               = row_start;
+    page.row_start               = info.kind == ParquetPageKind::data ? row_start : 0;
     std::size_t const body_bytes = static_cast<std::size_t>(info.page_size);
     std::size_t block_offset     = 0;
     DBCOMPILER_EXPECTS(body_bytes > 0,
@@ -362,12 +399,18 @@ ParquetColumnChunkLayout parse_column_chunk_layout(std::uint8_t const* column_ch
       page.blocks.push_back(ParquetPageCompressedBlock{std::move(header), block_offset});
       block_offset += block_bytes;
     }
-    DBCOMPILER_EXPECTS(
-      static_cast<std::uint64_t>(info.num_values) <=
-        static_cast<std::uint64_t>(std::numeric_limits<SizeType>::max() - row_start),
-      "parse_column_chunk_layout: column chunk row count exceeds the SizeType range");
-    row_start += static_cast<SizeType>(info.num_values);
-    layout.pages.push_back(std::move(page));
+    if (info.kind == ParquetPageKind::dictionary) {
+      DBCOMPILER_EXPECTS(!layout.dictionary_page.has_value(),
+                         "parse_column_chunk_layout: multiple dictionary pages");
+      layout.dictionary_page.emplace(std::move(page));
+    } else {
+      DBCOMPILER_EXPECTS(
+        static_cast<std::uint64_t>(info.num_values) <=
+          static_cast<std::uint64_t>(std::numeric_limits<SizeType>::max() - row_start),
+        "parse_column_chunk_layout: column chunk row count exceeds the SizeType range");
+      row_start += static_cast<SizeType>(info.num_values);
+      layout.pages.push_back(std::move(page));
+    }
   }
   layout.num_rows = row_start;
   return layout;

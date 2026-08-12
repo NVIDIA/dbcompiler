@@ -13,6 +13,7 @@
 #include "test_utils.hpp"
 
 #include <dbcompiler/catalog.hpp>
+#include <dbcompiler/compression/dictionary.hpp>
 #include <dbcompiler/error.hpp>
 #include <dbcompiler/runtime/thp_host_memory_resource.hpp>
 #include <dbcompiler/types.hpp>
@@ -607,6 +608,47 @@ TEST_F(ParquetLoaderTest, RelocatesForBitpackToDistinctStorageResource)
     round_tripped.insert(round_tripped.end(), decoded.begin(), decoded.end());
   }
   EXPECT_EQ(round_tripped, input_values);
+}
+
+TEST_F(ParquetLoaderTest, EncodeDictionaryReturnsIndependentBuffersWithoutModifyingSource)
+{
+  std::vector<int32_t> const input_values = {30, 10, 30, 20, 10, 30};
+  std::unique_ptr<dbcompiler::Column> source =
+    dbcompiler::test::make_int32_column(input_values, stream());
+  void const* source_data = source->data();
+
+  dbcompiler::DictionaryEncoding encoding = dbcompiler::encode_dictionary(*source, stream(), mr());
+  stream().synchronize();
+
+  EXPECT_EQ(source->data(), source_data);
+  EXPECT_EQ(source->pos_list(), nullptr);
+  EXPECT_EQ(dbcompiler::test::read_column<int32_t>(
+              source.get(), static_cast<SizeType>(input_values.size()), stream()),
+            input_values);
+  ASSERT_EQ(encoding.cardinality, 3);
+  ASSERT_EQ(encoding.codes.size(), input_values.size());
+  EXPECT_EQ(encoding.dictionary_varlen->size(), 0);
+
+  std::vector<int32_t> dictionary(encoding.cardinality);
+  std::vector<SizeType> codes(encoding.codes.size());
+  DBCOMPILER_CUDA_TRY(cudaMemcpyAsync(dictionary.data(),
+                                      encoding.dictionary_values->data(),
+                                      dictionary.size() * sizeof(int32_t),
+                                      cudaMemcpyDeviceToHost,
+                                      stream().value()));
+  DBCOMPILER_CUDA_TRY(cudaMemcpyAsync(codes.data(),
+                                      encoding.codes.data(),
+                                      codes.size() * sizeof(SizeType),
+                                      cudaMemcpyDeviceToHost,
+                                      stream().value()));
+  stream().synchronize();
+
+  std::vector<int32_t> reconstructed(input_values.size());
+  for (std::size_t row_idx = 0; row_idx < input_values.size(); ++row_idx) {
+    ASSERT_LT(codes[row_idx], encoding.cardinality);
+    reconstructed[row_idx] = dictionary[codes[row_idx]];
+  }
+  EXPECT_EQ(reconstructed, input_values);
 }
 
 TEST_F(ParquetLoaderTest, DictForBitpackEncodesAndRoundTrips)

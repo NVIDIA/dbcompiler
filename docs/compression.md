@@ -94,7 +94,7 @@ Generic generated column reads do not directly decode RLE. Run-oriented operator
 
 ### Dictionary representation
 
-Dictionary encoding is represented as a composition of column streams rather than as a codec-tree node. `build_dict()` de-duplicates the original values; the value and optional varlen buffers then hold the distinct dictionary entries, while a position list holds one dictionary code per logical row. `ColumnDescriptor::has_pos_list` records this indirection, and `pos_list_spec` describes the codes.
+Dictionary encoding is represented as a composition of column streams rather than as a codec-tree node. `encode_dictionary()` returns independently owned dictionary values, optional varlen data, one `SizeType` code per source row, and the cardinality. `build_dict()` is the consuming compatibility wrapper: it calls that encoder and replaces the input column with the dictionary buffers and a position list. `ColumnDescriptor::has_pos_list` records this indirection, and `pos_list_spec` describes the codes.
 
 The dictionary values are currently plain. The codes may be plain, FOR-bitpacked or delta-bitpacked. Generated column access resolves the first two as a gather through the position list; delta-bitpacked codes are restored before the gather rather than read by it. This makes “dictionary with bit-packed codes” the combination of a plain value stream, a position list, and a position-list spec rather than a special compression format.
 
@@ -102,7 +102,7 @@ The dictionary values are currently plain. The codes may be plain, FOR-bitpacked
 
 `CatalogColumnSchema` records the requested value spec, whether dictionary indirection is present, and the position-list spec. The eager parquet loader first builds the dictionary when requested, then encodes the value stream, and finally encodes the dictionary codes. Compression happens on the GPU after dense parquet data is loaded.
 
-The streaming file-backed scan currently emits dense columns and rejects encoded catalog schemas. Encoded RLE and FOR payloads are therefore runtime in-memory representations rather than formats read from or written to those files.
+The NVCOMP-Parquet writer considers dictionary encoding independently for each nonempty column chunk. Fixed-width dictionary values, string end offsets, and UInt32 codes use their typed Cascaded Next presets, while string characters use Snappy. The file scan decodes the dictionary and codes into an ordinary position-list-backed column, then gathers it before returning, so its observable output remains dense and code generation does not need to predict the writer's heuristic.
 
 Query assembly may select an encoding based on input residency. The compressed TPC-H queries keep device-resident RLE run ends plain and delta-bitpack host-resident run ends, which are restored to device memory before search. This policy is resolved to one `ColumnEncoding` before table registration, so the catalog, loader, and code generation remain residency-agnostic.
 

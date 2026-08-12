@@ -28,8 +28,8 @@
 #include <cuda/atomic>
 
 #include <cstdint>
+#include <limits>
 #include <memory>
-#include <type_traits>
 #include <utility>
 
 namespace dbcompiler {
@@ -158,16 +158,43 @@ __global__ void build_dict_kernel(build_dict_args_t args)
   args.new_pos_list[lin_tidx] = match_idx;
 }
 
-void build_dict(Column* col, rmm::cuda_stream_view stream, rmm::device_async_resource_ref mr)
+DictionaryEncoding encode_dictionary(Column const& column,
+                                     rmm::cuda_stream_view stream,
+                                     rmm::device_async_resource_ref mr)
 {
-  DBCOMPILER_EXPECTS(col->pos_list() == nullptr, "No late materialization supported");
-  DBCOMPILER_EXPECTS(col->validity() == nullptr, "No valid mask supported");
+  DBCOMPILER_EXPECTS(column.pos_list() == nullptr,
+                     "encode_dictionary: position lists are not supported");
+  DBCOMPILER_EXPECTS(column.validity() == nullptr,
+                     "encode_dictionary: validity masks are not supported");
+  DBCOMPILER_EXPECTS(column.data_spec().is_plain(),
+                     "encode_dictionary: the value stream must be plain");
+  DBCOMPILER_EXPECTS(column.varlen_size() <= std::numeric_limits<uint32_t>::max(),
+                     "encode_dictionary: string varlen storage exceeds the supported range",
+                     NotImplementedError);
 
-  unsigned cardinality_upper_bound = col->num_rows();
-  unsigned chars_upper_bound       = col->varlen_size();
+  SizeType const cardinality_upper_bound = column.num_rows();
+  uint32_t const chars_upper_bound       = static_cast<uint32_t>(column.varlen_size());
+  unsigned int const element_width       = fixed_element_size(column.type().type_id());
+  bool const is_string                   = column.type().type_id() == DataType::STRING;
+
+  DBCOMPILER_EXPECTS(element_width == 4 || element_width == 8,
+                     "encode_dictionary: only 4-byte and 8-byte values are supported",
+                     NotImplementedError);
+
+  if (column.num_rows() == 0) {
+    auto dictionary_values = std::make_unique<rmm::device_buffer>(0, stream, mr);
+    auto dictionary_varlen = std::make_unique<rmm::device_buffer>(0, stream, mr);
+    rmm::device_uvector<SizeType> codes(0, stream, mr);
+    return {std::move(dictionary_values), std::move(dictionary_varlen), std::move(codes), 0};
+  }
+
+  auto dictionary_values = std::make_unique<rmm::device_buffer>(
+    static_cast<std::size_t>(cardinality_upper_bound) * element_width, stream, mr);
+  auto dictionary_varlen = std::make_unique<rmm::device_buffer>(chars_upper_bound, stream, mr);
+  rmm::device_uvector<SizeType> codes(column.num_rows(), stream, mr);
 
   // Load factor 1.0, since the cardinality upper bound is already pessimistic
-  unsigned const n_slots = cardinality_upper_bound;
+  SizeType const n_slots = cardinality_upper_bound;
   rmm::device_uvector<uint32_t> hash_table(n_slots, stream, mr);
   DBCOMPILER_CU_TRY(cuMemsetD32Async(
     reinterpret_cast<CUdeviceptr>(hash_table.data()), empty_sentinel, n_slots, stream.value()));
@@ -175,57 +202,56 @@ void build_dict(Column* col, rmm::cuda_stream_view stream, rmm::device_async_res
   rmm::device_scalar<uint32_t> dict_ctr(0, stream, mr);
   rmm::device_scalar<uint32_t> dict_varlen_ctr(0, stream, mr);
 
-  unsigned el_size = fixed_element_size(col->type().type_id());
-  bool is_string   = col->type().type_id() == DataType::STRING;
-
-  auto new_dict_data =
-    std::make_unique<rmm::device_buffer>(cardinality_upper_bound * el_size, stream, mr);
-  auto new_varlen = std::make_unique<rmm::device_buffer>(chars_upper_bound, stream, mr);
-  rmm::device_uvector<uint32_t> new_pos_list(col->num_rows(), stream, mr);
-
   build_dict_args_t args = {
-    col->num_rows(),
-    col->data(),
-    static_cast<const char*>(col->varlen()),
+    column.num_rows(),
+    column.data(),
+    static_cast<char const*>(column.varlen()),
     hash_table.data(),
     n_slots,
     dict_ctr.data(),
     dict_varlen_ctr.data(),
-    new_dict_data->data(),
-    static_cast<char*>(new_varlen->data()),
-    new_pos_list.data(),
+    dictionary_values->data(),
+    static_cast<char*>(dictionary_varlen->data()),
+    codes.data(),
     cardinality_upper_bound,
     chars_upper_bound,
   };
 
-  constexpr int n_threads = 128;
-  int n_ctas              = divide_round_up(col->num_rows(), n_threads);
+  constexpr int block_size = 128;
+  int const num_blocks     = divide_round_up(column.num_rows(), block_size);
 
-  if (el_size == 4) {
-    build_dict_kernel<uint32_t, false><<<n_ctas, n_threads, 0, stream.value()>>>(args);
-  } else if (el_size == 8 && is_string) {
-    build_dict_kernel<uint64_t, true><<<n_ctas, n_threads, 0, stream.value()>>>(args);
-  } else if (el_size == 8) {
-    build_dict_kernel<uint64_t, false><<<n_ctas, n_threads, 0, stream.value()>>>(args);
+  if (element_width == 4) {
+    build_dict_kernel<uint32_t, false><<<num_blocks, block_size, 0, stream.value()>>>(args);
+  } else if (is_string) {
+    build_dict_kernel<uint64_t, true><<<num_blocks, block_size, 0, stream.value()>>>(args);
   } else {
-    DBCOMPILER_EXPECTS(false, "Currently only support common types");
+    build_dict_kernel<uint64_t, false><<<num_blocks, block_size, 0, stream.value()>>>(args);
   }
 
-  unsigned real_cardinality = dict_ctr.value(stream);
-  new_dict_data->resize(real_cardinality * el_size, stream);
-  new_dict_data->shrink_to_fit(stream);
+  SizeType const cardinality = dict_ctr.value(stream);
+  dictionary_values->resize(static_cast<std::size_t>(cardinality) * element_width, stream);
+  dictionary_values->shrink_to_fit(stream);
 
-  unsigned real_chars = dict_varlen_ctr.value(stream);
-  new_varlen->resize(real_chars, stream);
-  new_varlen->shrink_to_fit(stream);
+  uint32_t const dictionary_varlen_bytes = dict_varlen_ctr.value(stream);
+  dictionary_varlen->resize(dictionary_varlen_bytes, stream);
+  dictionary_varlen->shrink_to_fit(stream);
+
+  return {
+    std::move(dictionary_values), std::move(dictionary_varlen), std::move(codes), cardinality};
+}
+
+void build_dict(Column* col, rmm::cuda_stream_view stream, rmm::device_async_resource_ref mr)
+{
+  DBCOMPILER_EXPECTS(col != nullptr, "build_dict: column must not be null");
+  DictionaryEncoding encoding = encode_dictionary(*col, stream, mr);
 
   ColumnContents contents = col->release();
   *col                    = Column(contents.type,
                                    contents.num_rows,
-                                   Buffer{std::move(new_dict_data)},
+                                   Buffer{std::move(encoding.dictionary_values)},
                                    Buffer{},
-                                   Buffer{std::move(new_varlen)},
-                                   PositionList::from_device_uvector(std::move(new_pos_list)));
+                                   Buffer{std::move(encoding.dictionary_varlen)},
+                                   PositionList::from_device_uvector(std::move(encoding.codes)));
 }
 
 }  // namespace dbcompiler

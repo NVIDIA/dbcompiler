@@ -14,6 +14,7 @@
 #include <dbcompiler/io/io_cache.hpp>
 #include <dbcompiler/io/read.hpp>
 #include <dbcompiler/operator/parquet_scan.hpp>
+#include <dbcompiler/table/pos_list.hpp>
 #include <dbcompiler/table/string_conversion.hpp>
 #include <dbcompiler/utilities/memory.hpp>
 
@@ -39,39 +40,17 @@
 namespace dbcompiler {
 namespace {
 
-// Copies per-chunk decompression statuses to the host and fails loudly on any error. This
-// synchronizes `stream`.
-void check_nvcomp_statuses(rmm::device_uvector<nvcompStatus_t> const& statuses,
-                           char const* what,
-                           rmm::cuda_stream_view stream)
-{
-  std::vector<nvcompStatus_t> host_statuses(statuses.size());
-  DBCOMPILER_CUDA_TRY(cudaMemcpyAsync(host_statuses.data(),
-                                      statuses.data(),
-                                      statuses.size() * sizeof(nvcompStatus_t),
-                                      cudaMemcpyDeviceToHost,
-                                      stream.value()));
-  stream.synchronize();
-  for (nvcompStatus_t const status : host_statuses) {
-    if (status != nvcompSuccess) {
-      throw NVCompError{std::string{"ParquetScanOperator: "} + what +
-                        " decompression reported per-chunk status " +
-                        std::to_string(static_cast<int>(status))};
-    }
-  }
-}
-
-// Copies low-level Cascaded results to the host, checks every status, and validates the decoded
-// sizes against the page framing. This synchronizes `stream`.
-void check_cascaded_results(rmm::device_uvector<nvcompStatus_t> const& statuses,
-                            rmm::device_uvector<std::size_t> const& actual_bytes,
-                            std::vector<std::size_t> const& expected_bytes,
-                            char const* what,
-                            rmm::cuda_stream_view stream)
+// Copies low-level nvCOMP results to the host, checks every status, and validates the decoded sizes
+// against the page framing. This synchronizes `stream`.
+void check_nvcomp_results(rmm::device_uvector<nvcompStatus_t> const& statuses,
+                          rmm::device_uvector<std::size_t> const& actual_bytes,
+                          std::vector<std::size_t> const& expected_bytes,
+                          char const* what,
+                          rmm::cuda_stream_view stream)
 {
   DBCOMPILER_EXPECTS(
     statuses.size() == expected_bytes.size() && actual_bytes.size() == expected_bytes.size(),
-    "ParquetScanOperator: inconsistent Cascaded result array sizes");
+    "ParquetScanOperator: inconsistent nvCOMP result array sizes");
 
   std::vector<nvcompStatus_t> host_statuses(statuses.size());
   std::vector<std::size_t> host_actual_bytes(actual_bytes.size());
@@ -241,15 +220,14 @@ std::unique_ptr<Column> ParquetScanOperator::decode_column(SizeType row_group_id
                                                            rmm::device_async_resource_ref mr)
 {
   io::FileRowGroupMetadata const& row_group    = metadata_->row_groups[row_group_idx];
-  auto const num_rows                          = static_cast<SizeType>(row_group.num_rows);
+  SizeType const num_rows                      = static_cast<SizeType>(row_group.num_rows);
   SizeType const schema_col_idx                = projection_[projection_idx];
   io::FileColumnChunkMetadata const& col_chunk = row_group.column_chunks[schema_col_idx];
   DataType const type                          = column_types_[projection_idx];
   bool const is_string                         = type.type_id() == DataType::STRING;
-  // Element width of the page values block: the fixed value width, or int64 offsets for strings.
+  // Element width of a values block: the fixed value width, or int64 offsets for strings.
   std::size_t const element_width =
     is_string ? sizeof(std::int64_t) : fixed_element_size(type.type_id());
-  std::size_t const expected_blocks_per_page = is_string ? 2 : 1;
 
   // --- Phase 1: obtain the column chunk's bytes in pinned host memory, then copy them to the
   // device in one transfer. With the I/O cache enabled the bytes come from the cache — a hit skips
@@ -260,22 +238,20 @@ std::unique_ptr<Column> ParquetScanOperator::decode_column(SizeType row_group_id
   // thread evict the entry and reuse its pinned block for a fresh disk read, and the transient
   // buffer goes back to the staging pool. Both must therefore outlive the H2D copy, which
   // `staging_barrier` below enforces on every exit path.
-  auto const staged_bytes = static_cast<std::size_t>(col_chunk.total_compressed_size);
+  std::size_t const staged_bytes = static_cast<std::size_t>(col_chunk.total_compressed_size);
   io::CachedColumnChunkHandle cached_chunk;
   rmm::device_buffer staging_buf;
   std::uint8_t const* staging = nullptr;
   if (staged_bytes > 0) {
     if (cache_ != nullptr) {
       cached_chunk = cache_->get_chunk(
-        metadata_->paths[row_group.file_idx], col_chunk.data_page_offset, staged_bytes);
+        metadata_->paths[row_group.file_idx], col_chunk.file_offset, staged_bytes);
       staging = cached_chunk.data();
     } else {
-      staging_buf       = rmm::device_buffer(staged_bytes, stream, staging_mr_);
-      auto* staging_dst = static_cast<std::uint8_t*>(staging_buf.data());
-      io::pread_exact(file_descriptors_[row_group.file_idx],
-                      staging_dst,
-                      staged_bytes,
-                      col_chunk.data_page_offset);
+      staging_buf               = rmm::device_buffer(staged_bytes, stream, staging_mr_);
+      std::uint8_t* staging_dst = static_cast<std::uint8_t*>(staging_buf.data());
+      io::pread_exact(
+        file_descriptors_[row_group.file_idx], staging_dst, staged_bytes, col_chunk.file_offset);
       staging = staging_dst;
     }
   }
@@ -287,9 +263,11 @@ std::unique_ptr<Column> ParquetScanOperator::decode_column(SizeType row_group_id
   StagingReleaseBarrier const staging_barrier{stream};
 
   rmm::device_buffer raw_dev(staged_bytes, stream, mr);
-  DBCOMPILER_CUDA_TRY(
-    cudaMemcpyAsync(raw_dev.data(), staging, staged_bytes, cudaMemcpyHostToDevice, stream.value()));
-  auto const* raw_dev_base = static_cast<std::uint8_t const*>(raw_dev.data());
+  if (staged_bytes > 0) {
+    DBCOMPILER_CUDA_TRY(cudaMemcpyAsync(
+      raw_dev.data(), staging, staged_bytes, cudaMemcpyHostToDevice, stream.value()));
+  }
+  std::uint8_t const* raw_dev_base = static_cast<std::uint8_t const*>(raw_dev.data());
   // The framing aligns compressed chunks relative to the column chunk start, so the staged base
   // must be at least as aligned for the guarantee to carry to the chunk device pointers.
   DBCOMPILER_EXPECTS(
@@ -304,11 +282,18 @@ std::unique_ptr<Column> ParquetScanOperator::decode_column(SizeType row_group_id
                      io::parse_column_chunk_layout(staging, staged_bytes));
   DBCOMPILER_EXPECTS(layout->num_rows == num_rows,
                      "ParquetScanOperator: column chunk row count does not match its row group");
+  bool const has_dictionary = layout->dictionary_page.has_value();
+  DBCOMPILER_EXPECTS(
+    has_dictionary == col_chunk.has_dictionary,
+    "ParquetScanOperator: dictionary page presence does not match the footer metadata");
+  SizeType const physical_num_values =
+    has_dictionary ? static_cast<SizeType>(layout->dictionary_page->info.num_values) : num_rows;
 
-  // --- Phase 4: validate the blocks and assemble the batched decode work.
-  // Fixed-width values and string offsets decode directly into their final buffers (the offsets are
-  // chunk-absolute int64 end offsets, so page `p` lands at entries `[row_start + 1, row_start +
-  // num_values]` of the global offsets).
+  // --- Phase 3: validate the blocks and assemble the batched decode work.
+  // Dense chunks take their values from the data pages. Dictionary chunks take distinct values
+  // from the dictionary page and UInt32 codes from the data pages. Fixed-width values and string
+  // offsets decode directly into their physical buffers. String offsets are chunk-absolute int64
+  // end offsets, so page `p` lands at entries `[row_start + 1, row_start + num_values]`.
   // Cascaded Next typed streams must be decompressed with the compression preset that produced
   // them. The reader derives that preset from the Parquet/schema type below. Snappy characters
   // decode directly into the packed variable-length buffer.
@@ -333,22 +318,32 @@ std::unique_ptr<Column> ParquetScanOperator::decode_column(SizeType row_group_id
   }
 
   // Alignment the cascaded decompressor requires of its output pointers. Every cascaded page
-  // destination — a fixed-width page's slot in the dense output, or a string offset page's slot
-  // in the int64 global offsets — must meet it (checked per page below).
+  // destination must meet it (checked per page below).
   std::size_t const out_align = std::max<std::size_t>(cascaded_requirements.output,
                                                       nvcompCascadedRequiredDecompressionAlignment);
 
   DecodeBatch values_batch;  // cascaded: fixed-width values, or string offsets
   DecodeBatch chars_batch;   // Snappy: string characters
-  std::int64_t total_chars = 0;
+  DecodeBatch codes_batch;   // cascaded UInt32 dictionary codes
+  std::size_t total_chars = 0;
 
-  for (io::ParquetPageLayout const& page : layout->pages) {
+  std::vector<io::ParquetPageLayout const*> value_pages;
+  if (has_dictionary) {
+    value_pages.push_back(&*layout->dictionary_page);
+  } else {
+    value_pages.reserve(layout->pages.size());
+    for (io::ParquetPageLayout const& page : layout->pages) {
+      value_pages.push_back(&page);
+    }
+  }
+
+  std::size_t const expected_blocks_per_page = is_string ? 2 : 1;
+  for (io::ParquetPageLayout const* page_ptr : value_pages) {
+    io::ParquetPageLayout const& page = *page_ptr;
     DBCOMPILER_EXPECTS(
       page.blocks.size() == expected_blocks_per_page,
       "ParquetScanOperator: page compressed-block count does not match the column type");
     io::CompressedBlockHeader const& values_header = page.blocks[0].header;
-    DBCOMPILER_EXPECTS(!is_string || values_header.element_width == sizeof(std::int64_t),
-                       "ParquetScanOperator: string offsets block is not int64");
     // Strings store one chunk-absolute int64 end offset per row (the leading zero is implicit).
     std::size_t const expected_values_bytes =
       static_cast<std::size_t>(page.info.num_values) * element_width;
@@ -358,10 +353,9 @@ std::unique_ptr<Column> ParquetScanOperator::decode_column(SizeType row_group_id
                        "ParquetScanOperator: page values block does not match the column type");
     // Direct decode requires every page destination to meet the decompressor's output alignment
     // (probing confirmed 8 bytes suffice and that chunks write exactly their uncompressed size).
-    // Fixed-width pages land at element `row_start` of the dense output; string offset pages land
-    // at element `row_start + 1` of the int64 global offsets, which is always 8-byte aligned. The
-    // writer cuts fixed-width pages at aligned value counts, so this only fires on files written
-    // with a pathological page size.
+    // Fixed-width pages land at element `row_start`; string offset pages land at element
+    // `row_start + 1` because entry zero is implicit. The writer cuts fixed-width pages at aligned
+    // value counts, so this only fires on files written with a pathological page size.
     std::size_t const dst_element_idx =
       static_cast<std::size_t>(page.row_start) + (is_string ? 1 : 0);
     DBCOMPILER_EXPECTS(
@@ -376,20 +370,45 @@ std::unique_ptr<Column> ParquetScanOperator::decode_column(SizeType row_group_id
       DBCOMPILER_EXPECTS(
         chars_header.algorithm == io::BlockAlgorithm::snappy && chars_header.element_width == 1,
         "ParquetScanOperator: page chars block is not Snappy");
-      total_chars += static_cast<std::int64_t>(chars_header.uncompressed_bytes);
+      DBCOMPILER_EXPECTS(
+        chars_header.uncompressed_bytes <= std::numeric_limits<std::size_t>::max() - total_chars,
+        "ParquetScanOperator: string character data exceeds the host size range");
+      total_chars += static_cast<std::size_t>(chars_header.uncompressed_bytes);
     }
   }
 
-  // Output buffers. String offset pages decode directly into `global_offsets` entries
-  // `[1, num_rows]`; entry 0 is the implicit leading zero, written before the column is built.
+  if (has_dictionary) {
+    for (io::ParquetPageLayout const& page : layout->pages) {
+      DBCOMPILER_EXPECTS(page.blocks.size() == 1,
+                         "ParquetScanOperator: dictionary code page must contain one block");
+      io::CompressedBlockHeader const& codes_header = page.blocks[0].header;
+      std::size_t const expected_code_bytes =
+        static_cast<std::size_t>(page.info.num_values) * sizeof(SizeType);
+      DBCOMPILER_EXPECTS(codes_header.algorithm == io::BlockAlgorithm::cascaded &&
+                           codes_header.element_width == sizeof(SizeType) &&
+                           codes_header.uncompressed_bytes == expected_code_bytes,
+                         "ParquetScanOperator: dictionary code block is not UInt32");
+      DBCOMPILER_EXPECTS(
+        static_cast<std::size_t>(page.row_start) * sizeof(SizeType) % out_align == 0,
+        "ParquetScanOperator: dictionary code page start is misaligned for direct decode",
+        NotImplementedError);
+    }
+  }
+
+  // Physical output buffers hold either all dense rows or the dictionary values. String offset
+  // pages decode into `global_offsets` entries `[1, physical_num_values]`; entry zero is implicit.
   std::size_t const out_data_bytes =
-    is_string ? 0 : static_cast<std::size_t>(num_rows) * element_width;
-  auto out_data = std::make_unique<rmm::device_buffer>(out_data_bytes, stream, mr);
-  rmm::device_buffer chars_buf(is_string ? static_cast<std::size_t>(total_chars) : 0, stream, mr);
-  auto* chars_base_ptr = static_cast<std::uint8_t*>(chars_buf.data());
+    is_string ? 0 : static_cast<std::size_t>(physical_num_values) * element_width;
+  std::unique_ptr<rmm::device_buffer> out_data =
+    std::make_unique<rmm::device_buffer>(out_data_bytes, stream, mr);
+  rmm::device_buffer chars_buf(is_string ? total_chars : 0, stream, mr);
+  std::uint8_t* chars_base_ptr = static_cast<std::uint8_t*>(chars_buf.data());
   rmm::device_buffer global_offsets(
-    is_string ? (static_cast<std::size_t>(num_rows) + 1) * sizeof(std::int64_t) : 0, stream, mr);
-  auto* global_offsets_base = static_cast<std::uint8_t*>(global_offsets.data());
+    is_string ? (static_cast<std::size_t>(physical_num_values) + 1) * sizeof(std::int64_t) : 0,
+    stream,
+    mr);
+  std::uint8_t* global_offsets_base = static_cast<std::uint8_t*>(global_offsets.data());
+  rmm::device_uvector<SizeType> codes(has_dictionary ? num_rows : 0, stream, mr);
 
   // Appends one block's chunks to `batch`; decoded chunks land contiguously at `dst_base`.
   auto const add_block_chunks = [&](DecodeBatch& batch,
@@ -404,10 +423,11 @@ std::unique_ptr<Column> ParquetScanOperator::decode_column(SizeType row_group_id
     }
   };
 
-  auto* out_base         = static_cast<std::uint8_t*>(out_data->data());
-  std::int64_t char_base = 0;  // offset of the current page's chars in the packed chars buffer
-  for (io::ParquetPageLayout const& page : layout->pages) {
-    std::uint8_t const* dev_body = raw_dev_base + page.info.body_offset;
+  std::uint8_t* out_base = static_cast<std::uint8_t*>(out_data->data());
+  std::size_t char_base  = 0;  // offset of the current page's chars in the packed chars buffer
+  for (io::ParquetPageLayout const* page_ptr : value_pages) {
+    io::ParquetPageLayout const& page = *page_ptr;
+    std::uint8_t const* dev_body      = raw_dev_base + page.info.body_offset;
     if (is_string) {
       add_block_chunks(
         values_batch,
@@ -416,8 +436,10 @@ std::unique_ptr<Column> ParquetScanOperator::decode_column(SizeType row_group_id
         global_offsets_base + (static_cast<std::size_t>(page.row_start) + 1) * element_width);
 
       io::ParquetPageCompressedBlock const& chars_block = page.blocks[1];
-      add_block_chunks(chars_batch, chars_block, dev_body, chars_base_ptr + char_base);
-      char_base += static_cast<std::int64_t>(chars_block.header.uncompressed_bytes);
+      std::uint8_t* chars_page_dst =
+        chars_base_ptr == nullptr ? nullptr : chars_base_ptr + char_base;
+      add_block_chunks(chars_batch, chars_block, dev_body, chars_page_dst);
+      char_base += static_cast<std::size_t>(chars_block.header.uncompressed_bytes);
     } else {
       add_block_chunks(values_batch,
                        page.blocks[0],
@@ -425,8 +447,18 @@ std::unique_ptr<Column> ParquetScanOperator::decode_column(SizeType row_group_id
                        out_base + static_cast<std::size_t>(page.row_start) * element_width);
     }
   }
+  if (has_dictionary) {
+    std::uint8_t* codes_base = reinterpret_cast<std::uint8_t*>(codes.data());
+    for (io::ParquetPageLayout const& page : layout->pages) {
+      std::uint8_t const* dev_body = raw_dev_base + page.info.body_offset;
+      add_block_chunks(codes_batch,
+                       page.blocks[0],
+                       dev_body,
+                       codes_base + static_cast<std::size_t>(page.row_start) * sizeof(SizeType));
+    }
+  }
 
-  // --- Phase 5: run the device work: batched decompression, then string assembly.
+  // --- Phase 4: run the device work: batched decompression, then optional dictionary gather.
   rmm::device_uvector<nvcompStatus_t> values_statuses(values_batch.num_chunks(), stream, mr);
   rmm::device_uvector<std::size_t> values_actual_bytes(values_batch.num_chunks(), stream, mr);
   std::unique_ptr<DeviceBatchArrays> values_arrays;
@@ -487,35 +519,84 @@ std::unique_ptr<Column> ParquetScanOperator::decode_column(SizeType row_group_id
                                          stream.value()));
   }
 
-  std::unique_ptr<Column> column;
+  rmm::device_uvector<nvcompStatus_t> codes_statuses(codes_batch.num_chunks(), stream, mr);
+  rmm::device_uvector<std::size_t> codes_actual_bytes(codes_batch.num_chunks(), stream, mr);
+  std::unique_ptr<DeviceBatchArrays> codes_arrays;
+  rmm::device_buffer codes_temp(0, stream, mr);
+  if (codes_batch.num_chunks() > 0) {
+    std::size_t temp_bytes = 0;
+    DBCOMPILER_NVCOMP_TRY(
+      nvcompBatchedCascadedDecompressGetTempSizeAsync(codes_batch.num_chunks(),
+                                                      codes_batch.max_uncompressed_chunk_bytes,
+                                                      nvcompBatchedCascadedDecompressDefaultOpts,
+                                                      &temp_bytes,
+                                                      codes_batch.total_uncompressed_bytes));
+    codes_temp   = rmm::device_buffer(temp_bytes, stream, mr);
+    codes_arrays = std::make_unique<DeviceBatchArrays>(codes_batch, stream, mr);
+    DBCOMPILER_NVCOMP_TRY(
+      nvcompBatchedCascadedDecompressAsyncEx(codes_arrays->src_ptrs->data(),
+                                             codes_arrays->src_bytes->data(),
+                                             codes_arrays->dst_bytes->data(),
+                                             codes_actual_bytes.data(),
+                                             codes_batch.num_chunks(),
+                                             codes_temp.data(),
+                                             temp_bytes,
+                                             codes_arrays->dst_ptrs->data(),
+                                             codes_statuses.data(),
+                                             nvcompBatchedCascadedCompressDefaultOptsUInt32,
+                                             nvcompBatchedCascadedDecompressDefaultOpts,
+                                             stream.value(),
+                                             nullptr));
+  }
+
   if (is_string) {
-    // The offset pages decoded the chunk-absolute int64 end offsets into entries `[1, num_rows]`;
-    // write the implicit leading zero and build the StringView column.
+    // The offset pages decoded end offsets into entries `[1, physical_num_values]`.
     DBCOMPILER_CUDA_TRY(
       cudaMemsetAsync(global_offsets.data(), 0, sizeof(std::int64_t), stream.value()));
-    ColumnContents contents = convert_offsets_to_string_column<std::int64_t>(
-      static_cast<std::int64_t const*>(global_offsets.data()),
-      static_cast<char const*>(chars_buf.data()),
-      num_rows,
-      stream,
-      mr);
-    contents.type = type;
-    column        = std::make_unique<Column>(std::move(contents));
-  } else {
-    column = std::make_unique<Column>(type, num_rows, Buffer{std::move(out_data)});
   }
 
   // Fail loudly if any nvCOMP chunk reported a decode error.
   if (values_batch.num_chunks() > 0) {
-    check_cascaded_results(values_statuses,
-                           values_actual_bytes,
-                           values_batch.dst_bytes,
-                           "cascaded values block",
-                           stream);
+    check_nvcomp_results(values_statuses,
+                         values_actual_bytes,
+                         values_batch.dst_bytes,
+                         "cascaded values block",
+                         stream);
   }
   if (chars_batch.num_chunks() > 0) {
-    check_nvcomp_statuses(chars_statuses, "Snappy chars block", stream);
+    check_nvcomp_results(
+      chars_statuses, chars_actual_bytes, chars_batch.dst_bytes, "Snappy chars block", stream);
   }
+  if (codes_batch.num_chunks() > 0) {
+    check_nvcomp_results(codes_statuses,
+                         codes_actual_bytes,
+                         codes_batch.dst_bytes,
+                         "cascaded dictionary codes block",
+                         stream);
+  }
+
+  std::shared_ptr<PositionList> pos_list =
+    has_dictionary ? PositionList::from_device_uvector(std::move(codes)) : nullptr;
+  std::unique_ptr<Column> column;
+  if (is_string) {
+    ColumnContents contents = convert_offsets_to_string_column<std::int64_t>(
+      static_cast<std::int64_t const*>(global_offsets.data()),
+      static_cast<char const*>(chars_buf.data()),
+      physical_num_values,
+      stream,
+      mr);
+    contents.type     = type;
+    contents.num_rows = num_rows;
+    contents.pos_list = std::move(pos_list);
+    column            = std::make_unique<Column>(std::move(contents));
+  } else {
+    column = std::make_unique<Column>(
+      type, num_rows, Buffer{std::move(out_data)}, Buffer{}, Buffer{}, std::move(pos_list));
+  }
+
+  // This first version exposes the same dense scan contract for both layouts. Future execution
+  // paths can omit this gather and consume the dictionary values and codes directly.
+  if (has_dictionary) { column->materialize(stream, mr); }
 
   return column;
 }

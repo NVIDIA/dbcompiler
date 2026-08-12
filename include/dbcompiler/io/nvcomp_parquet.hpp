@@ -16,6 +16,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -30,13 +31,14 @@ namespace dbcompiler::io {
  * @brief Reader-side metadata for NVCOMP-encoded Parquet files written by parquet_writer.
  *
  * These files are structurally valid Parquet containers (PAR1 magic, thrift compact-protocol
- * FileMetaData footer, DATA_PAGE_V2 pages) whose page bodies use the non-standard
- * `Encoding::NVCOMP`: every page body is one or more self-describing `CompressedBlock`s (nvCOMP
- * Cascaded Next for fixed-width values and string offsets, Snappy for string characters), stored
- * without using page-level compression. Every stored chunk inside the CompressedBlock sits at a
- * `compressed_block_payload_alignment`-aligned offset relative to the column chunk's first page
- * header, so the reader decompresses chunks straight out of the staged page stream without an
- * input repack. Files are identified by the footer key-value entry `nvcomp.framing.version = 4`.
+ * FileMetaData footer, DICTIONARY_PAGE and DATA_PAGE_V2 pages) whose page bodies use the
+ * non-standard `Encoding::NVCOMP`: every page body is one or more self-describing
+ * `CompressedBlock`s (nvCOMP Cascaded Next for fixed-width values, string offsets, and dictionary
+ * codes; Snappy for string characters), stored without using page-level compression. Every stored
+ * chunk inside the CompressedBlock sits at a `compressed_block_payload_alignment`-aligned offset
+ * relative to the column chunk's first page header, so the reader decompresses chunks straight
+ * out of the staged page stream without an input repack. Files are identified by the footer
+ * key-value entry `nvcomp.framing.version = 5`.
  */
 
 /**
@@ -58,9 +60,10 @@ namespace dbcompiler::io {
 
 /// Location and size of one column chunk's page stream within its file.
 struct FileColumnChunkMetadata {
-  std::int64_t data_page_offset;       ///< Absolute file offset of the first page header.
+  std::int64_t file_offset;            ///< Absolute file offset of the first page header.
   std::int64_t total_compressed_size;  ///< Page headers plus stored page bodies, in bytes (equal to
                                        ///< the column chunk's size in the file).
+  bool has_dictionary;                 ///< Whether the chunk starts with a dictionary page.
 };
 
 /// One row group: its row count and the column chunks of the projected columns, in schema order.
@@ -80,7 +83,7 @@ struct FileTableMetadata {
 /**
  * @brief Reads and validates the footers of NVCOMP-encoded Parquet files for a projected schema.
  *
- * Every file must carry the `nvcomp.framing.version = 4` key-value marker and contain each
+ * Every file must carry the `nvcomp.framing.version = 5` key-value marker and contain each
  * projected column as a flat REQUIRED leaf whose physical and logical Parquet types match the
  * declared dbcompiler `DataType`: INT32 <- physical INT32, INT64 <- physical INT64, DATE <-
  * physical INT32 with a DATE annotation, DECIMAL64 <- physical INT64 with a DECIMAL annotation of
@@ -105,20 +108,25 @@ struct FileTableMetadata {
   std::vector<std::string> const& column_names,
   std::vector<DataType> const& column_types);
 
-/// One DATA_PAGE_V2 page located while walking a column chunk's page stream.
+/// Kind of page located while walking a column chunk's page stream.
+enum class ParquetPageKind { dictionary, data };
+
+/// One page located while walking a column chunk's page stream.
 struct PageInfo {
+  ParquetPageKind kind;     ///< Dictionary or data page.
   std::size_t body_offset;  ///< Byte offset of the page body within the column chunk. The absolute
-                            ///< offset would be `column_chunk.data_page_offset + page.body_offset`.
+                            ///< offset would be `column_chunk.file_offset + page.body_offset`.
   std::int32_t page_size;   ///< Page body bytes.
-  std::int32_t num_values;  ///< Rows in this page.
+  std::int32_t num_values;  ///< Dictionary entries or rows in this page.
 };
 
 /**
- * @brief Walks the serialized page stream of one column chunk and returns its data pages.
+ * @brief Walks the serialized page stream of one column chunk and returns its pages.
  *
  * `column_chunk` must span exactly the column chunk's `total_compressed_size` bytes starting at
- * its `data_page_offset`. Each page must be a DATA_PAGE_V2 with `Encoding::NVCOMP`, no nulls, no
- * definition/repetition levels, and no page-level compression.
+ * its `file_offset`. A chunk may start with one DICTIONARY_PAGE; all remaining pages must be
+ * DATA_PAGE_V2 pages. Every page uses `Encoding::NVCOMP` and no page-level compression. Data pages
+ * have no nulls or definition/repetition levels.
  *
  * @param[in] column_chunk      Host pointer to the column chunk's page stream.
  * @param[in] column_chunk_size Byte size of the page stream.
@@ -136,7 +144,7 @@ enum class BlockAlgorithm : std::uint8_t { cascaded = 0, snappy = 1 };
 
 /**
  * @brief Alignment guaranteed for every stored chunk inside the CompressedBlock, relative to the
- * column chunk's first page header (`data_page_offset`).
+ * column chunk's first page header (`file_offset`).
  *
  * The reader stages each column chunk from that file offset into a device buffer at least this
  * aligned, so the guarantee carries to the chunk device pointers and covers the cascaded
@@ -147,11 +155,11 @@ constexpr std::size_t compressed_block_payload_alignment = 8;
 
 /**
  * @brief File alignment the writer guarantees for every column chunk's start
- * (`data_page_offset`), including a pad after the last column chunk before the footer.
+ * (`file_offset`), including a pad after the last column chunk before the footer.
  *
- * Together the two guarantees mean the rounded-up extent `align_up(data_page_offset +
+ * Together the two guarantees mean the rounded-up extent `align_up(file_offset +
  * total_compressed_size)` of every chunk stays inside the file, so the direct-I/O load path of
- * the Parquet scan can read `align_up(total_compressed_size)` bytes at `data_page_offset`
+ * the Parquet scan can read `align_up(total_compressed_size)` bytes at `file_offset`
  * with no offset windowing, EOF handling, or payload copies. O_DIRECT requires the file offset,
  * transfer size, and buffer address to be aligned to the device's logical block size; 4096
  * covers both 512-byte and 4K-sector devices. The footer's `total_compressed_size` stays exact
@@ -227,10 +235,10 @@ struct ParquetPageCompressedBlock {
   std::size_t block_offset = 0;  ///< Byte offset of the block within the page body.
 };
 
-/// One data page of a parsed column chunk.
+/// One page of a parsed column chunk.
 struct ParquetPageLayout {
   PageInfo info;
-  SizeType row_start = 0;  ///< Index of the first chunk row covered by this page.
+  SizeType row_start = 0;  ///< First data-page row; zero for the dictionary page.
   std::vector<ParquetPageCompressedBlock> blocks;  ///< Blocks in page-body stream order.
 };
 
@@ -241,8 +249,9 @@ struct ParquetPageLayout {
  * can skip the thrift and framing walks.
  */
 struct ParquetColumnChunkLayout {
-  std::vector<ParquetPageLayout> pages;
-  SizeType num_rows = 0;
+  std::optional<ParquetPageLayout> dictionary_page;  ///< Present for dictionary-encoded chunks.
+  std::vector<ParquetPageLayout> pages;              ///< Data pages, in stream order.
+  SizeType num_rows = 0;                             ///< Total rows across the data pages.
 };
 
 /**

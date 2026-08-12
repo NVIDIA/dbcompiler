@@ -119,7 +119,7 @@ class IOCache {
    * being loaded block until it is ready.
    *
    * @param[in] path   Backing file. Assumed not to change for the cache's lifetime.
-   * @param[in] offset Absolute file offset of the chunk (`data_page_offset`).
+   * @param[in] offset Absolute file offset of the chunk's first page.
    * @param[in] bytes  Chunk size (`total_compressed_size`); must be nonzero and match the size
    *                   of any cached entry for the same chunk.
    *

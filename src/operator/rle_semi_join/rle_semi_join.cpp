@@ -49,6 +49,7 @@ char const* rle_probe_kernel_name(CodecKind run_values_codec)
 {
   switch (run_values_codec) {
     case CodecKind::plain: return "rle_semi_join_probe_kernel";
+    case CodecKind::linear: return "rle_semi_join_probe_linear_kernel";
     default:
       throw NotImplementedError{
         "RleSemiJoinBuildLeftProbeCodeContainer: no probe kernel reads this run-values encoding"};

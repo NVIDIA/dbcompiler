@@ -159,6 +159,7 @@ add_library(dbcompiler
   src/compression/dictionary.cu
   src/compression/encoded_sequence.cpp
   src/compression/for_bitpack.cu
+  src/compression/linear.cu
   src/compression/rle.cu
   src/io/io_cache.cpp
   src/io/read.cpp

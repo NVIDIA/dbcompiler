@@ -63,6 +63,16 @@ constexpr int orderdate_hi = 8674;
 // o_orderkey, lets the probe reject the large majority of lineitem rows whose orderkey is not among
 // the qualifying orders before touching the hash table.
 
+// orders projection:
+// col 0 o_orderkey (int64, LINEAR)
+// col 1 o_orderdate (DATE/int32, FOR-bitpacked)
+// col 2 o_orderpriority (STRING)
+//
+// lineitem projection:
+// col 0 l_orderkey (int64, RLE encoded)
+// col 1 l_commitdate (DATE/int32)
+// col 2 l_receiptdate (DATE/int32)
+
 using dbcompiler::CodecSpec;
 using dbcompiler::ColumnDescriptor;
 using dbcompiler::DataType;
@@ -71,14 +81,18 @@ using dbcompiler::for_bitpack_spec;
 using dbcompiler::FragmentBuilder;
 using dbcompiler::FragmentKind;
 using dbcompiler::FragmentSide;
+using dbcompiler::linear_spec;
 using dbcompiler::plain_spec;
 using dbcompiler::rle_spec;
 using dbcompiler::queries::ColumnEncoding;
 using dbcompiler::queries::ColumnEncodingPolicy;
 
+/// The projected orders columns as ingested: o_orderkey referenced against a line,
+/// o_orderdate whole-column FOR-bitpacked, o_orderpriority plain. None of them indirects through a
+/// position list.
 std::vector<ColumnDescriptor> orders_descriptors()
 {
-  return {ColumnDescriptor{.type = DataType{DataType::INT64}, .value_spec = for_bitpack_spec()},
+  return {ColumnDescriptor{.type = DataType{DataType::INT64}, .value_spec = linear_spec()},
           ColumnDescriptor{.type = DataType{DataType::DATE}, .value_spec = for_bitpack_spec()},
           ColumnDescriptor{.type = DataType{DataType::STRING}}};
 }
@@ -265,8 +279,8 @@ int main(int argc, char** argv)
   // Keep the loader and generated descriptors on the same resolved encoding.
   ColumnEncoding const orderkey_encoding = dbcompiler::queries::resolve_column_encoding(
     ColumnEncodingPolicy{
-      .device = ColumnEncoding{.value_spec = rle_spec(plain_spec(), plain_spec())},
-      .host   = ColumnEncoding{.value_spec = rle_spec(plain_spec(), delta_bitpack_spec())}},
+      .device = ColumnEncoding{.value_spec = rle_spec(linear_spec(), plain_spec())},
+      .host   = ColumnEncoding{.value_spec = rle_spec(linear_spec(), delta_bitpack_spec())}},
     cmd_arguments->input_location);
 
   // o_orderkey and l_orderkey must share a width so their hashes agree; use INT64 (scale-safe).
@@ -276,7 +290,7 @@ int main(int argc, char** argv)
     "orders",
     {"o_orderkey", "o_orderdate", "o_orderpriority"},
     {dbcompiler::queries::tpch_table_path(cmd_arguments->dataset_path, "orders.parquet")},
-    {ColumnEncoding{.value_spec = for_bitpack_spec()},
+    {ColumnEncoding{.value_spec = linear_spec()},
      ColumnEncoding{.value_spec = for_bitpack_spec()},
      ColumnEncoding{}},
     /*soft_row_limit=*/chunk_size,
@@ -285,9 +299,8 @@ int main(int argc, char** argv)
     mr,
     storage_mr);
 
-  // Register lineitem with l_orderkey marked RLE, then load: the parquet loader run-length-encodes
-  // the key column on the device as it ingests, so the catalog holds the RLE blob. l_commitdate and
-  // l_receiptdate stay dense (the probe kernel reads them per row for the fused predicate).
+  // Load l_orderkey as RLE with LINEAR-encoded run values. The date columns remain dense for the
+  // probe's per-row predicate.
   dbcompiler::queries::register_and_load_tpch(
     &catalog,
     "lineitem",
@@ -315,7 +328,7 @@ int main(int argc, char** argv)
   dbcompiler::RleSemiJoinBuildLeftProbeCodeContainer rle_probe_code(
     dbcompiler::NvrtcSource{rle_probe_hash_src, "rle_probe_hash.cu"},
     make_rle_probe_residual_source(orderkey_encoding.value_spec),
-    dbcompiler::CodecKind::plain);
+    dbcompiler::CodecKind::linear);
   dbcompiler::LocalGroupbyCodeContainer local_code(
     make_hasher_source(groupby_key_descriptors()),
     make_comparator_source(groupby_key_descriptors()),
@@ -336,7 +349,7 @@ int main(int argc, char** argv)
 
   std::unique_ptr<dbcompiler::Table> result;
   auto const exec_ms = dbcompiler::queries::time_runs(
-    /*num_runs=*/5, /*query_id=*/"TPC-H Q4 RLE + FOR-bitpack", [&] {
+    /*num_runs=*/5, /*query_id=*/"TPC-H Q4 compressed", [&] {
       // Pipeline 1: scan + date-filter orders, then build the semi-join hash table and Bloom filter
       // over the qualifying orders (build_output_column 2 = o_orderpriority, emitted by the emit
       // source).
@@ -344,7 +357,7 @@ int main(int argc, char** argv)
       dbcompiler::FilterOperator orders_filter(&orders_filter_code, /*preload_columns=*/{1u});
       // Resolve the date filter's position list on the join key (o_orderkey, col 0) once, so the
       // build hasher and the semi-join probe predicate read it densely instead of indirecting per
-      // access. This is the 16-byte-group decode-gather path: only the qualifying rows are decoded.
+      // access. This is the LINEAR decode-gather path: only the qualifying rows are decoded.
       dbcompiler::MaterializeOperator orders_key_materialize(/*preload_columns=*/{},
                                                              /*resolve_columns=*/{0u});
       dbcompiler::JoinBuildMultiChunkOperator build(

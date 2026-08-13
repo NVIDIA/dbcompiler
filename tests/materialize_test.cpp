@@ -46,8 +46,10 @@ using dbcompiler::test::make_dict_delta_bitpack_int32_column;
 using dbcompiler::test::make_dict_for_bitpack_int32_column;
 using dbcompiler::test::make_for_bitpack_int32_column;
 using dbcompiler::test::make_int32_column;
+using dbcompiler::test::make_linear_int64_column;
 using dbcompiler::test::make_string_column;
 using dbcompiler::test::read_int32_column;
+using dbcompiler::test::read_int64_column;
 using dbcompiler::test::read_strings;
 using dbcompiler::test::read_validity;
 using dbcompiler::test::single_col_table;
@@ -475,6 +477,25 @@ TEST_F(MaterializeOperatorTest, ResolveRestoresASequentialLeafWhereverItSits)
   EXPECT_EQ(
     read_int32_column(codes_output->column(0), static_cast<SizeType>(codes.size()), stream()),
     (std::vector<int32_t>{10, 20, 20, 40, 30, 10}));
+}
+
+// A dense LINEAR column has no position list to decode through, so resolve decodes it whole.
+TEST_F(MaterializeOperatorTest, ResolveDecodesADenseLinearValueStream)
+{
+  std::vector<int64_t> const values = {100, 101, 102, 104, 104, 108, 110, 111};
+  std::unique_ptr<Table> input = single_col_table(make_linear_int64_column(values, stream(), mr()));
+  ASSERT_EQ(input->column(0)->data_spec().kind(), CodecKind::linear);
+  ASSERT_EQ(input->column(0)->pos_list(), nullptr);
+
+  MaterializeOperator op(/*preload_columns=*/{}, /*resolve_columns=*/{0u});
+  std::unique_ptr<Table> output;
+  ASSERT_EQ(op.execute(std::move(input), output, stream(), pool_ref()), OperatorState::finished);
+  stream().synchronize();
+
+  EXPECT_TRUE(output->column(0)->data_spec().is_plain());
+  EXPECT_TRUE(output->column(0)->data_memory_resource() == pool_ref());
+  EXPECT_EQ(read_int64_column(output->column(0), static_cast<SizeType>(values.size()), stream()),
+            values);
 }
 
 TEST_F(MaterializeOperatorTest, ReusableSinkSupportsIndependentMultiChunkBorrowers)

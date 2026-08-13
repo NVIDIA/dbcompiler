@@ -13,6 +13,7 @@
 #pragma once
 
 #include <dbcompiler/compression/for_bitpack_device.cuh>
+#include <dbcompiler/compression/linear_device.cuh>
 #include <dbcompiler/types.hpp>
 #include <dbcompiler/utilities/helper.hpp>
 
@@ -116,6 +117,45 @@ void launch_gather_decode_bitpacked_data(void const* packed_data,
   SizeType const grid_size      = divide_round_up(num_rows, block_size);
   gather_decode_bitpacked_data_kernel<T><<<grid_size, block_size, 0, stream.value()>>>(
     packed_data, min_val, bit_width, indices, output, num_rows);
+}
+
+template <typename T>
+__global__ void gather_decode_linear_data_kernel(void const* __restrict__ payload,
+                                                 long long slope,
+                                                 long long intercept,
+                                                 unsigned int bit_width,
+                                                 SizeType const* __restrict__ indices,
+                                                 T* __restrict__ output,
+                                                 SizeType num_rows)
+{
+  static_assert(sizeof(T) == 4 || sizeof(T) == 8,
+                "LINEAR decode supports only 32-bit and 64-bit element types");
+  for (SizeType row_idx = blockIdx.x * blockDim.x + threadIdx.x; row_idx < num_rows;
+       row_idx += blockDim.x * gridDim.x) {
+    SizeType const index = indices[row_idx];
+    if constexpr (sizeof(T) == 8) {
+      output[row_idx] =
+        static_cast<T>(decode_linear_i64(payload, slope, intercept, bit_width, index));
+    } else {
+      output[row_idx] =
+        static_cast<T>(decode_linear_i32(payload, slope, intercept, bit_width, index));
+    }
+  }
+}
+
+template <typename T>
+void launch_gather_decode_linear_data(void const* payload,
+                                      LinearMetadata const& params,
+                                      SizeType const* indices,
+                                      T* output,
+                                      SizeType num_rows,
+                                      rmm::cuda_stream_view stream)
+{
+  if (num_rows == 0) { return; }
+  constexpr SizeType block_size = 128;
+  SizeType const grid_size      = divide_round_up(num_rows, block_size);
+  gather_decode_linear_data_kernel<T><<<grid_size, block_size, 0, stream.value()>>>(
+    payload, params.slope, params.intercept, params.bit_width, indices, output, num_rows);
 }
 
 /**

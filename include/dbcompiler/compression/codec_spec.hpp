@@ -42,6 +42,8 @@ struct ForBitpackSpec {};
  */
 struct DeltaBitpackSpec {};
 
+struct LinearSpec {};
+
 /**
  * @brief Describes a run-length-encoded sequence.
  *
@@ -59,6 +61,7 @@ enum class CodecKind {
   for_bitpack,
   rle,
   delta_bitpack,
+  linear,
 };
 
 /// @brief Identifies the access pattern supported by an encoding.
@@ -77,8 +80,8 @@ enum class AccessClass {
 class CodecSpec {
  public:
   /// A codec node and its child specs, if any.
-  using Node =
-    std::variant<PlainSpec, ForBitpackSpec, RleSpec, DeltaBitpackSpec>;
+  using Node = std::
+    variant<PlainSpec, ForBitpackSpec, RleSpec, DeltaBitpackSpec, LinearSpec>;
 
   /**
    * @brief Constructs the root of a tree, numbering it and its descendants from zero.
@@ -186,6 +189,8 @@ class CodecSpec {
 
 /// @brief Returns the shared spec for an adjacent-delta bit-packed sequence.
 [[nodiscard]] std::shared_ptr<CodecSpec const> delta_bitpack_spec();
+
+[[nodiscard]] std::shared_ptr<CodecSpec const> linear_spec();
 
 /**
  * @brief Returns the spec for a run-length-encoded sequence with the given child encodings.

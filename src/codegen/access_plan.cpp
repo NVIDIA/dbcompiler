@@ -25,7 +25,8 @@ namespace {
 /// Whether a stream's encoding is one the backends can emit a read for.
 bool is_emittable_codec(CodecSpec const& spec)
 {
-  return spec.kind() == CodecKind::plain || spec.kind() == CodecKind::for_bitpack;
+  return spec.kind() == CodecKind::plain || spec.kind() == CodecKind::for_bitpack ||
+         spec.kind() == CodecKind::linear;
 }
 
 }  // namespace

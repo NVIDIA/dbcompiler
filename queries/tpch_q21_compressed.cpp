@@ -11,7 +11,7 @@
  */
 
 /*
--- TPC-H Query 21, run with lineitem's l_orderkey run-length encoded.
+-- TPC-H Query 21, run with lineitem's l_orderkey run-length encoded over LINEAR run values.
 select
         s_name,
         count(*) as numwait
@@ -46,6 +46,13 @@ the three FOR-bitpacked columns, and carries l_orderkey as an RLE payload column
 position list. The following `MaterializeOperator` decodes just the matched l_orderkey and
 l_suppkey rows (via `Column::materialize`), so no whole-column decode or separate decode operator is
 needed. The build, orders semi-join, groupby, and sort stages are unchanged.
+
+Both order keys are referenced against a whole-column line. l_orderkey's RLE run values use LINEAR
+because it was the fastest and achieved the highest compression ratio in our comparison, and
+orders.o_orderkey uses it too: the orders semi-join scans that key densely and decodes it in its
+probe hasher and equality predicate.
+
+supplier.s_suppkey also uses LINEAR and is gather-decoded through the nation join's position list.
 */
 
 #include "helper.hpp"
@@ -103,17 +110,18 @@ using dbcompiler::for_bitpack_spec;
 using dbcompiler::FragmentBuilder;
 using dbcompiler::FragmentKind;
 using dbcompiler::FragmentSide;
+using dbcompiler::linear_spec;
 using dbcompiler::plain_spec;
 using dbcompiler::rle_spec;
 using dbcompiler::queries::ColumnEncoding;
 using dbcompiler::queries::ColumnEncodingPolicy;
 
 // ---------------------------------------------------------------------------------------------
-// Column descriptors, one set per table shape a built fragment reads. nation, supplier, and orders
-// are loaded with a NONE compression intent, so every buffer below is plain; lineitem is the only
-// encoded table, and its encodings are stated in full below even though no fragment reads the RLE
-// column -- the run-oriented probes consume it in the kernel. Every other set describes its columns
-// as dense: the columns the fragments read are either fresh scan output or were resolved by the
+// Column descriptors, one set per table shape a built fragment reads. nation is plain;
+// supplier.s_suppkey is LINEAR at scan and plain after materialization; orders.o_orderkey is
+// LINEAR; lineitem uses the encodings stated below even though no fragment reads its RLE column --
+// the run-oriented probes consume it in the kernel. Every other set describes its columns as dense:
+// the columns the fragments read are either fresh scan output or were resolved by the
 // MaterializeOperator that precedes the stage, and the remaining entries only keep the column
 // indices aligned.
 // ---------------------------------------------------------------------------------------------
@@ -126,12 +134,27 @@ std::vector<ColumnDescriptor> nation_descriptors()
           ColumnDescriptor{.type = DataType{DataType::STRING}}};
 }
 
-/// supplier as the scan projects it: (s_suppkey, s_name, s_nationkey).
-std::vector<ColumnDescriptor> supplier_descriptors()
+/// supplier scan: (LINEAR s_suppkey, s_name, s_nationkey).
+std::vector<ColumnDescriptor> supplier_scan_descriptors()
+{
+  return {ColumnDescriptor{.type = DataType{DataType::INT64}, .value_spec = linear_spec()},
+          ColumnDescriptor{.type = DataType{DataType::STRING}},
+          ColumnDescriptor{.type = DataType{DataType::INT64}}};
+}
+
+/// build_supplier input after s_suppkey is materialized: (s_suppkey, s_name, s_nationkey).
+std::vector<ColumnDescriptor> build_supplier_descriptors()
 {
   return {ColumnDescriptor{.type = DataType{DataType::INT64}},
           ColumnDescriptor{.type = DataType{DataType::STRING}},
           ColumnDescriptor{.type = DataType{DataType::INT64}}};
+}
+
+/// The orders semi-join probe input: LINEAR o_orderkey followed by plain o_orderstatus.
+std::vector<ColumnDescriptor> orders_descriptors()
+{
+  return {ColumnDescriptor{.type = DataType{DataType::INT64}, .value_spec = linear_spec()},
+          ColumnDescriptor{.type = DataType{DataType::STRING}}};
 }
 
 /// The local groupby's input: the single materialized s_name column build_l1_semi emits.
@@ -156,6 +179,9 @@ std::string const hash_right_col0_src = make_int64_join_hasher_src(
   "row_hash_right", {ColumnDescriptor{.type = DataType{DataType::INT64}}}, 0u);
 std::string const hash_left_col0_src = make_int64_join_hasher_src(
   "row_hash_left", {ColumnDescriptor{.type = DataType{DataType::INT64}}}, 0u);
+// orders.o_orderkey is LINEAR, so its semi-join probe needs a dedicated descriptor-driven hasher.
+std::string const orders_hash_right_col0_src =
+  make_int64_join_hasher_src("row_hash_right", orders_descriptors(), 0u);
 // The lineitem-supplier probe TMA-stages the FOR-bitpacked l_suppkey column and hashes the decoded
 // value from the shared tile.
 /// The run-oriented probes consume RLE `l_orderkey`; fragments read the remaining columns.
@@ -194,7 +220,7 @@ dbcompiler::NvrtcSource make_lineitem_suppkey_hasher_source(
 }
 // The supplier-nation probe reads a fresh dense supplier scan.
 std::string const hash_left_col2_src =
-  make_int64_join_hasher_src("row_hash_left", supplier_descriptors(), 2u);
+  make_int64_join_hasher_src("row_hash_left", supplier_scan_descriptors(), 2u);
 
 // ---------------------------------------------------------------------------------------------
 // Dimension filter.
@@ -228,7 +254,7 @@ dbcompiler::NvrtcSource make_nation_filter_source()
 dbcompiler::NvrtcSource make_supplier_nation_predicate_source()
 {
   return FragmentBuilder{FragmentKind::join_row_predicate}
-    .set_columns(FragmentSide::primary, supplier_descriptors())
+    .set_columns(FragmentSide::primary, supplier_scan_descriptors())
     .set_columns(FragmentSide::secondary, nation_descriptors())
     .bind("s_nationkey", 2, FragmentSide::primary)
     .bind("n_nationkey", 0, FragmentSide::secondary)
@@ -247,7 +273,7 @@ dbcompiler::NvrtcSource make_lineitem_supplier_predicate_source(
   builder
     .set_columns(
       FragmentSide::primary, lineitem_descriptors(orderkey_spec), lineitem_supplier_preload_columns)
-    .set_columns(FragmentSide::secondary, supplier_descriptors())
+    .set_columns(FragmentSide::secondary, build_supplier_descriptors())
     .bind("l_suppkey", 1, FragmentSide::primary)
     .bind("s_suppkey", 0, FragmentSide::secondary);
   // The fused date predicate runs only after the key matched, so the two dates are declared inside
@@ -265,27 +291,20 @@ dbcompiler::NvrtcSource make_lineitem_supplier_predicate_source(
 // lineitem-orders semi-join (left = l1 candidate, right = orders), with the o_orderstatus = 'F'
 // filter fused into the join condition: candidate.l_orderkey (left col 0) == o_orderkey (right col
 // 0) and o_orderstatus (right col 1) == 'F'.
-std::string const orders_f_equal_predicate_src = R"(
-#include <dbcompiler/nvrtc/row_hasher.cuh>
-#include <dbcompiler/nvrtc/string_view.cuh>
-#include <dbcompiler/nvrtc/table.cuh>
-
-using namespace dbcompiler;
-
-extern "C" __device__ unsigned int row_predicate(ColumnLayout const* left_cols,
-                                         void const* left_shared,
-                                         unsigned int left_local_idx, unsigned int left_global_idx,
-                                         ColumnLayout const* right_cols,
-                                         unsigned int right_row_idx) {
-  auto const* l_orderkey = static_cast<long long const*>(slot_ptr(left_cols, 0u));
-  auto const* o_orderkey = static_cast<long long const*>(slot_ptr(right_cols, 0u));
-  if (l_orderkey[left_global_idx] != o_orderkey[right_row_idx]) { return false; }
-  unsigned long long const status =
-    static_cast<unsigned long long const*>(slot_ptr(right_cols, 1u))[right_row_idx];
-  if (string_length(status) != 1) { return false; }
-  return string_chars(status, static_cast<char const*>(slot_ptr(right_cols, 2u)))[0] == 'F';
+dbcompiler::NvrtcSource make_orders_f_equal_predicate_source()
+{
+  return FragmentBuilder{FragmentKind::join_row_predicate}
+    .set_columns(FragmentSide::primary, l1_candidate_descriptors())
+    .set_columns(FragmentSide::secondary, orders_descriptors())
+    .bind("l_orderkey", 0, FragmentSide::primary)
+    .bind("o_orderkey", 0, FragmentSide::secondary)
+    .bind("o_orderstatus", 1, FragmentSide::secondary)
+    .set_body(
+      R"(  if (l_orderkey != o_orderkey) { return false; }
+  if (string_length(o_orderstatus) != 1) { return false; }
+  return string_chars(o_orderstatus, o_orderstatus_chars)[0] == 'F';)")
+    .render("row_predicate.cu");
 }
-)";
 
 // Run-oriented self-join probes (EXISTS and NOT EXISTS), both keyed on the RLE-encoded l_orderkey.
 // The key equality candidate.l_orderkey == probe.l_orderkey is checked by the run-oriented probe
@@ -456,8 +475,8 @@ int main(int argc, char** argv)
   // Keep the loader and generated descriptors on the same resolved encoding.
   ColumnEncoding const orderkey_encoding = dbcompiler::queries::resolve_column_encoding(
     ColumnEncodingPolicy{
-      .device = ColumnEncoding{.value_spec = rle_spec(for_bitpack_spec(), plain_spec())},
-      .host = ColumnEncoding{.value_spec = rle_spec(for_bitpack_spec(), delta_bitpack_spec())}},
+      .device = ColumnEncoding{.value_spec = rle_spec(linear_spec(), plain_spec())},
+      .host   = ColumnEncoding{.value_spec = rle_spec(linear_spec(), delta_bitpack_spec())}},
     cmd_arguments->input_location);
 
   // All identifier columns use INT64.
@@ -479,7 +498,7 @@ int main(int argc, char** argv)
     "supplier",
     {"s_suppkey", "s_name", "s_nationkey"},
     {dbcompiler::queries::tpch_table_path(dataset, "supplier.parquet")},
-    {ColumnEncoding{}, ColumnEncoding{}, ColumnEncoding{}},
+    {ColumnEncoding{.value_spec = linear_spec()}, ColumnEncoding{}, ColumnEncoding{}},
     chunk_size,
     DataType::INT64,
     stream,
@@ -490,7 +509,7 @@ int main(int argc, char** argv)
     "orders",
     {"o_orderkey", "o_orderstatus"},
     {dbcompiler::queries::tpch_table_path(dataset, "orders.parquet")},
-    {ColumnEncoding{}, ColumnEncoding{}},
+    {ColumnEncoding{.value_spec = linear_spec()}, ColumnEncoding{}},
     chunk_size,
     DataType::INT64,
     stream,
@@ -534,15 +553,15 @@ int main(int argc, char** argv)
   dbcompiler::RleSemiJoinBuildLeftProbeCodeContainer exists_probe_code(
     NvrtcSource{orderkey_rle_hash_src, "rle_probe_hash.cu"},
     make_exists_rle_residual_source(orderkey_encoding.value_spec),
-    dbcompiler::CodecKind::for_bitpack);
+    dbcompiler::CodecKind::linear);
   dbcompiler::SemiJoinBuildLeftProbeCodeContainer orders_semi_probe_code(
-    NvrtcSource{hash_right_col0_src, "row_hash_right.cu"},
-    NvrtcSource{orders_f_equal_predicate_src, "row_predicate.cu"});
+    NvrtcSource{orders_hash_right_col0_src, "row_hash_right.cu"},
+    make_orders_f_equal_predicate_source());
   // NOT EXISTS also probes the RLE-encoded l_orderkey run by run, sharing the self-join run hash.
   dbcompiler::RleAntiJoinBuildLeftProbeCodeContainer not_exists_probe_code(
     NvrtcSource{orderkey_rle_hash_src, "rle_probe_hash.cu"},
     make_not_exists_rle_residual_source(orderkey_encoding.value_spec),
-    dbcompiler::CodecKind::for_bitpack);
+    dbcompiler::CodecKind::linear);
 
   dbcompiler::LocalGroupbyCodeContainer local_code(
     make_groupby_hasher_source(s_name_descriptors()),
@@ -575,8 +594,8 @@ int main(int argc, char** argv)
   // the loop so that the untimed cuDF conversion below can read its s_name.
   std::unique_ptr<dbcompiler::JoinBuildConcatenateOperator> build_supplier_holder;
   std::unique_ptr<dbcompiler::Table> result;
-  auto const exec_ms =
-    dbcompiler::queries::time_runs(/*num_runs=*/5, /*query_id=*/"TPC-H Q21 RLE", [&] {
+  auto const exec_ms = dbcompiler::queries::time_runs(
+    /*num_runs=*/5, /*query_id=*/"TPC-H Q21 compressed", [&] {
       using dbcompiler::DistinctKeyInnerJoinProbeOperator;
       using dbcompiler::FilterOperator;
       using dbcompiler::GlobalGroupbyOperator;
@@ -720,8 +739,12 @@ int main(int argc, char** argv)
       stream.synchronize();
     });
 
-  dbcompiler::queries::write_table_to_parquet(
-    std::move(result), "tpch_q21_rle.parquet", {"s_name", "numwait"}, stream, mr, /*limit=*/100);
+  dbcompiler::queries::write_table_to_parquet(std::move(result),
+                                              "tpch_q21_compressed.parquet",
+                                              {"s_name", "numwait"},
+                                              stream,
+                                              mr,
+                                              /*limit=*/100);
   dbcompiler::queries::report_run_timings(to_ms(jit_end - jit_start), exec_ms);
 
   return 0;

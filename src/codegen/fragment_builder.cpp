@@ -221,6 +221,18 @@ std::string emit_slot_expr(SlotAccess const& slot_access,
       "{}({}, {}, {}u, {})", decoder, context.cols_param, base, slot_access.slot_idx, row);
   }
 
+  if (slot_access.codec == CodecKind::linear) {
+    // A staged read indexes the residual by the tile-local row, but LINEAR's reference is a
+    // function of the global row, so the two indices a staged decode would need diverge. Rejected
+    // rather than silently decoded against the wrong point on the line.
+    DBCOMPILER_EXPECTS(!slot_access.preloaded,
+                       "FragmentBuilder: a LINEAR slot cannot be read from a staged tile",
+                       NotImplementedError);
+    char const* decoder = is_32_bit ? "decode_linear_slot_i32" : "decode_linear_slot_i64";
+    return std::format(
+      "{}({}, {}, {}u, {})", decoder, context.cols_param, base, slot_access.slot_idx, row);
+  }
+
   throw NotImplementedError{"FragmentBuilder: unsupported slot codec"};
 }
 
@@ -469,17 +481,20 @@ std::string FragmentBuilder::render_source() const
   // `value_expression` instead of binding it.
   std::vector<std::string> includes{"<dbcompiler/nvrtc/table.cuh>"};
   bool any_bitpacked = false;
+  bool any_linear    = false;
   bool any_string    = false;
   for (SideColumns const& columns : sides_) {
     for (ColumnDescriptor const& descriptor : columns.descriptors) {
       for (CodecKind const kind :
            {descriptor.value_spec->kind(), descriptor.pos_list_spec->kind()}) {
         any_bitpacked = any_bitpacked || kind == CodecKind::for_bitpack;
+        any_linear    = any_linear || kind == CodecKind::linear;
       }
       any_string = any_string || descriptor.type.type_id() == DataType::STRING;
     }
   }
   if (any_bitpacked) { includes.emplace_back("<dbcompiler/compression/for_bitpack_device.cuh>"); }
+  if (any_linear) { includes.emplace_back("<dbcompiler/compression/linear_device.cuh>"); }
   if (any_string) { includes.emplace_back("<dbcompiler/nvrtc/string_view.cuh>"); }
   for (std::string const& header_path : includes_) {
     includes.push_back(header_path);

@@ -48,20 +48,33 @@ constexpr unsigned int shared_offset_field = 1;
 constexpr unsigned int comp_metadata_field = 2;
 constexpr unsigned int num_slots_field     = 3;
 
-// `CompressionMetadata` is a union; the mirror models its max-size layout as {i64, i32, i32}, so
-// the two FOR-bitpack fields the emitter reads must sit where that says they do.
-static_assert(sizeof(CompressionMetadata) == 16,
-              "the mirror models CompressionMetadata as a 16-byte {i64, i32, i32}");
+// `CompressionMetadata` is a union; the mirror models its max-size layout as
+// {i64, i32, i32, i64}, so the two FOR-bitpack fields the emitter reads must sit where that says
+// they do. The trailing i64 exists only because LINEAR needs a slope with nowhere to alias.
+static_assert(sizeof(CompressionMetadata) == 24,
+              "the mirror models CompressionMetadata as a 24-byte {i64, i32, i32, i64}");
 static_assert(offsetof(CompressionMetadata, packed.min_val) == 0,
-              "the mirror reads packed.min_val as {i64, i32, i32} field 0");
+              "the mirror reads packed.min_val as {i64, i32, i32, i64} field 0");
 static_assert(offsetof(CompressionMetadata, packed.bit_width) == 8,
-              "the mirror reads packed.bit_width as {i64, i32, i32} field 1");
+              "the mirror reads packed.bit_width as {i64, i32, i32, i64} field 1");
 
 static_assert(offsetof(CompressionMetadata, delta_bitpack.base_value_bits) == 0,
               "delta_bitpack.base_value_bits must cover the mirror's field 0");
 static_assert(offsetof(CompressionMetadata, delta_bitpack.bit_width) ==
                 offsetof(CompressionMetadata, packed.bit_width),
               "delta_bitpack.bit_width must alias packed.bit_width");
+
+// LINEAR is what makes the union 24 bytes rather than 16: its first three fields join the aliases
+// above so that a reader taught only the fixed-width variants still sizes the payload right and
+// still sees a flat bitstream, and only `slope` occupies the trailing i64.
+static_assert(offsetof(CompressionMetadata, linear.intercept) ==
+                offsetof(CompressionMetadata, packed.min_val),
+              "linear.intercept must cover the mirror's field 0");
+static_assert(offsetof(CompressionMetadata, linear.bit_width) ==
+                offsetof(CompressionMetadata, packed.bit_width),
+              "linear.bit_width must alias packed.bit_width");
+static_assert(offsetof(CompressionMetadata, linear.slope) == 16,
+              "the mirror reads linear.slope as {i64, i32, i32, i64} field 3");
 
 TEST(LayoutContractTest, MirrorFieldsMatchTheStructsOwnOffsets)
 {

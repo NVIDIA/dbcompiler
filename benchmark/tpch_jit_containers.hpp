@@ -15,9 +15,9 @@
 // Shared pieces for the multi-query JIT-compilation microbenchmark: timing-table printing helpers,
 // the INT64 join-key hasher source builders copied from queries/helper.cpp, and per-query
 // code-container factories mirroring the compressed query binaries (tpch_q1_compressed,
-// tpch_q4_compressed, tpch_q6_for_bitpack, tpch_q9_compressed, tpch_q21_rle). Container names are
-// prefixed with their query (e.g. "q21rle/global_groupby"). Descriptor-based fragments are built
-// through `FragmentBuilder` from the same descriptors the query files declare.
+// tpch_q4_compressed, tpch_q6_for_bitpack, tpch_q9_compressed, tpch_q21_compressed). Container
+// names are prefixed with their query (e.g. "q21c/global_groupby"). Descriptor-based fragments are
+// built through `FragmentBuilder` from the same descriptors the query files declare.
 
 #include <dbcompiler/codegen/fragment_builder.hpp>
 #include <dbcompiler/ltoir_module.hpp>
@@ -162,22 +162,6 @@ inline std::vector<ColumnDescriptor> partial_descriptors()
           ColumnDescriptor{.type = DataType{DataType::DECIMAL64, /*scale=*/2}},
           ColumnDescriptor{.type = DataType{DataType::DECIMAL64, /*scale=*/4}},
           ColumnDescriptor{.type = DataType{DataType::DECIMAL64, /*scale=*/4}},
-          ColumnDescriptor{.type = DataType{DataType::DECIMAL64, /*scale=*/2}},
-          ColumnDescriptor{.type = DataType{DataType::INT64}}};
-}
-
-/// The global groupby's output: the two string group keys followed by the eight finalized
-/// aggregates.
-inline std::vector<ColumnDescriptor> final_descriptors()
-{
-  return {ColumnDescriptor{.type = DataType{DataType::STRING}},
-          ColumnDescriptor{.type = DataType{DataType::STRING}},
-          ColumnDescriptor{.type = DataType{DataType::DECIMAL64, /*scale=*/2}},
-          ColumnDescriptor{.type = DataType{DataType::DECIMAL64, /*scale=*/2}},
-          ColumnDescriptor{.type = DataType{DataType::DECIMAL64, /*scale=*/4}},
-          ColumnDescriptor{.type = DataType{DataType::DECIMAL64, /*scale=*/4}},
-          ColumnDescriptor{.type = DataType{DataType::DECIMAL64, /*scale=*/2}},
-          ColumnDescriptor{.type = DataType{DataType::DECIMAL64, /*scale=*/2}},
           ColumnDescriptor{.type = DataType{DataType::DECIMAL64, /*scale=*/2}},
           ColumnDescriptor{.type = DataType{DataType::INT64}}};
 }
@@ -347,8 +331,18 @@ inline NvrtcSource make_local_extract_source()
 inline NvrtcSource make_global_extract_source()
 {
   FragmentBuilder builder{FragmentKind::groupby_aggregate_extract};
+  // The output is the two string group keys followed by the eight finalized aggregates.
   builder.set_columns(FragmentSide::primary, partial_descriptors())
-    .set_output_columns(final_descriptors())
+    .set_output_columns({ColumnDescriptor{.type = DataType{DataType::STRING}},
+                         ColumnDescriptor{.type = DataType{DataType::STRING}},
+                         ColumnDescriptor{.type = DataType{DataType::DECIMAL64, /*scale=*/2}},
+                         ColumnDescriptor{.type = DataType{DataType::DECIMAL64, /*scale=*/2}},
+                         ColumnDescriptor{.type = DataType{DataType::DECIMAL64, /*scale=*/4}},
+                         ColumnDescriptor{.type = DataType{DataType::DECIMAL64, /*scale=*/4}},
+                         ColumnDescriptor{.type = DataType{DataType::DECIMAL64, /*scale=*/2}},
+                         ColumnDescriptor{.type = DataType{DataType::DECIMAL64, /*scale=*/2}},
+                         ColumnDescriptor{.type = DataType{DataType::DECIMAL64, /*scale=*/2}},
+                         ColumnDescriptor{.type = DataType{DataType::INT64}}})
     .add_preamble(agg_state_decl);
   return builder
     .set_body(std::format(
@@ -411,6 +405,12 @@ inline std::vector<NamedContainer> make_q1_compressed_containers()
   return containers;
 }
 
+// ------------------------------------------------------------------------------------------
+// TPC-H Q4 compressed fragments (from queries/tpch_q4_compressed.cpp). o_orderkey is referenced
+// against a whole-column line, o_orderdate uses whole-column FOR-bitpacking, and lineitem's
+// l_orderkey is RLE over LINEAR run values, consumed run by run by the probe kernel.
+// ------------------------------------------------------------------------------------------
+
 namespace q4_compressed {
 
 using dbcompiler::ColumnDescriptor;
@@ -419,18 +419,10 @@ using dbcompiler::for_bitpack_spec;
 using dbcompiler::FragmentBuilder;
 using dbcompiler::FragmentKind;
 using dbcompiler::FragmentSide;
+using dbcompiler::linear_spec;
 using dbcompiler::NvrtcSource;
 using dbcompiler::plain_spec;
 using dbcompiler::rle_spec;
-
-/// The projected orders columns as the loader ingested them: o_orderkey uses 16-byte-group
-/// FOR-bitpacking, o_orderdate uses whole-column FOR-bitpacking, and o_orderpriority is plain.
-inline std::vector<ColumnDescriptor> orders_descriptors()
-{
-  return {ColumnDescriptor{.type = DataType{DataType::INT64}, .value_spec = for_bitpack_spec()},
-          ColumnDescriptor{.type = DataType{DataType::DATE}, .value_spec = for_bitpack_spec()},
-          ColumnDescriptor{.type = DataType{DataType::STRING}}};
-}
 
 inline std::vector<dbcompiler::SizeType> const filter_preload_columns = {1u};
 
@@ -445,20 +437,17 @@ inline std::vector<ColumnDescriptor> partial_descriptors()
           ColumnDescriptor{.type = DataType{DataType::INT64}}};
 }
 
-/// The probed lineitem scan. `l_orderkey` (col 0) is whole-column RLE and is consumed run by run by
-/// the probe kernel itself, never by this fragment.
-inline std::vector<ColumnDescriptor> lineitem_probe_descriptors()
-{
-  return {ColumnDescriptor{.type       = DataType{DataType::INT64},
-                           .value_spec = rle_spec(plain_spec(), plain_spec())},
-          ColumnDescriptor{.type = DataType{DataType::DATE}},
-          ColumnDescriptor{.type = DataType{DataType::DATE}}};
-}
-
 inline NvrtcSource make_orders_filter_source()
 {
+  // The projected orders columns as the loader ingested them: o_orderkey is LINEAR, o_orderdate
+  // uses whole-column FOR-bitpacking, and o_orderpriority is plain.
   return FragmentBuilder{FragmentKind::filter_predicate}
-    .set_columns(FragmentSide::primary, orders_descriptors(), filter_preload_columns)
+    .set_columns(
+      FragmentSide::primary,
+      {ColumnDescriptor{.type = DataType{DataType::INT64}, .value_spec = linear_spec()},
+       ColumnDescriptor{.type = DataType{DataType::DATE}, .value_spec = for_bitpack_spec()},
+       ColumnDescriptor{.type = DataType{DataType::STRING}}},
+      filter_preload_columns)
     .bind("orderdate", 1)
     .set_body("  return orderdate >= 8582 && orderdate < 8674;")
     .render("orders_filter.cu");
@@ -482,8 +471,14 @@ extern "C" __device__ unsigned int rle_probe_hash(long long run_value) {
 
 inline NvrtcSource make_rle_probe_residual_source()
 {
+  // The probed lineitem scan. `l_orderkey` (col 0) is whole-column RLE and is consumed run by run
+  // by the probe kernel itself, never by this fragment.
   return FragmentBuilder{FragmentKind::rle_probe_residual}
-    .set_columns(FragmentSide::secondary, lineitem_probe_descriptors())
+    .set_columns(FragmentSide::secondary,
+                 {ColumnDescriptor{.type       = DataType{DataType::INT64},
+                                   .value_spec = rle_spec(linear_spec(), plain_spec())},
+                  ColumnDescriptor{.type = DataType{DataType::DATE}},
+                  ColumnDescriptor{.type = DataType{DataType::DATE}}})
     .bind("commitdate", 1, FragmentSide::secondary)
     .bind("receiptdate", 2, FragmentSide::secondary)
     .set_body("  return commitdate < receiptdate;")
@@ -571,6 +566,8 @@ inline NvrtcSource make_global_extract_source()
 
 }  // namespace q4_compressed
 
+/// Constructs the Q4-compressed containers with the same sources as
+/// queries/tpch_q4_compressed.cpp.
 inline std::vector<NamedContainer> make_q4_compressed_containers()
 {
   using dbcompiler::NvrtcSource;
@@ -587,7 +584,7 @@ inline std::vector<NamedContainer> make_q4_compressed_containers()
                         std::make_unique<dbcompiler::RleSemiJoinBuildLeftProbeCodeContainer>(
                           NvrtcSource{q4c::rle_probe_hash_src, "rle_probe_hash.cu"},
                           q4c::make_rle_probe_residual_source(),
-                          dbcompiler::CodecKind::plain)});
+                          dbcompiler::CodecKind::linear)});
   containers.push_back({"q4c/local_groupby",
                         std::make_unique<dbcompiler::LocalGroupbyCodeContainer>(
                           q4c::make_hasher_source(q4c::groupby_key_descriptors()),
@@ -711,8 +708,9 @@ inline std::vector<NamedContainer> make_q6_for_bitpack_containers()
 // ------------------------------------------------------------------------------------------
 // TPC-H Q9 compressed fragments (from queries/tpch_q9_compressed.cpp). lineitem's
 // l_suppkey/l_partkey -- the join3 compound probe key -- are FOR-bitpacked and TMA-preloaded, so
-// join3's hasher and predicate decode the staged shared tile; all other fragments read
-// uncompressed data.
+// join3's hasher and predicate decode the staged shared tile; l_orderkey is RLE over LINEAR run
+// values, and orders.o_orderkey is LINEAR and decoded in place by join4's fragments. All other
+// fragments read uncompressed data.
 // ------------------------------------------------------------------------------------------
 
 namespace q9_compressed {
@@ -727,15 +725,10 @@ using dbcompiler::for_bitpack_spec;
 using dbcompiler::FragmentBuilder;
 using dbcompiler::FragmentKind;
 using dbcompiler::FragmentSide;
+using dbcompiler::linear_spec;
 using dbcompiler::NvrtcSource;
 using dbcompiler::rle_spec;
 using dbcompiler::SizeType;
-
-inline std::vector<ColumnDescriptor> part_scan_descriptors()
-{
-  return {ColumnDescriptor{.type = DataType{DataType::INT64}},
-          ColumnDescriptor{.type = DataType{DataType::STRING}}};
-}
 
 inline std::vector<ColumnDescriptor> partsupp_scan_descriptors()
 {
@@ -757,7 +750,7 @@ inline std::vector<ColumnDescriptor> lineitem_scan_descriptors()
   return {ColumnDescriptor{.type = DataType{DataType::INT64}, .value_spec = for_bitpack_spec()},
           ColumnDescriptor{.type = DataType{DataType::INT64}, .value_spec = for_bitpack_spec()},
           ColumnDescriptor{.type       = DataType{DataType::INT64},
-                           .value_spec = rle_spec(for_bitpack_spec(), delta_bitpack_spec())},
+                           .value_spec = rle_spec(linear_spec(), delta_bitpack_spec())},
           ColumnDescriptor{.type = DataType{DataType::DECIMAL64, /*scale=*/2}},
           ColumnDescriptor{.type = DataType{DataType::DECIMAL64, /*scale=*/2}},
           ColumnDescriptor{.type = DataType{DataType::DECIMAL64, /*scale=*/2}}};
@@ -776,29 +769,6 @@ inline std::vector<ColumnDescriptor> join4_output_descriptors()
           amount_column,
           amount_column,
           ColumnDescriptor{.type = DataType{DataType::INT64}, .has_pos_list = true}};
-}
-
-inline std::vector<ColumnDescriptor> build_part_descriptors()
-{ return {ColumnDescriptor{.type = DataType{DataType::INT64}}}; }
-
-inline std::vector<ColumnDescriptor> build_supplier_descriptors()
-{
-  return {ColumnDescriptor{.type = DataType{DataType::INT64}},
-          ColumnDescriptor{.type = DataType{DataType::INT64}}};
-}
-
-inline std::vector<ColumnDescriptor> build_join2_descriptors()
-{
-  return {ColumnDescriptor{.type = DataType{DataType::INT64}},
-          ColumnDescriptor{.type = DataType{DataType::INT64}},
-          ColumnDescriptor{.type = DataType{DataType::DECIMAL64, /*scale=*/2}},
-          ColumnDescriptor{.type = DataType{DataType::INT64}}};
-}
-
-inline std::vector<ColumnDescriptor> build_nation_descriptors()
-{
-  return {ColumnDescriptor{.type = DataType{DataType::INT64}},
-          ColumnDescriptor{.type = DataType{DataType::STRING}}};
 }
 
 inline std::vector<ColumnDescriptor> local_groupby_descriptors()
@@ -893,7 +863,9 @@ inline NvrtcSource make_compound_eq_predicate_source(
 inline NvrtcSource make_part_filter_source()
 {
   return FragmentBuilder{FragmentKind::filter_predicate}
-    .set_columns(FragmentSide::primary, part_scan_descriptors())
+    .set_columns(FragmentSide::primary,
+                 {ColumnDescriptor{.type = DataType{DataType::INT64}, .value_spec = linear_spec()},
+                  ColumnDescriptor{.type = DataType{DataType::STRING}}})
     .add_include("<dbcompiler/nvrtc/row_hasher.cuh>")
     .bind("name", 1)
     .set_body(R"(  unsigned short const length = string_length(name);
@@ -1069,6 +1041,8 @@ inline NvrtcSource make_global_extract_source()
 /// queries/tpch_q9_compressed.cpp.
 inline std::vector<NamedContainer> make_q9_compressed_containers()
 {
+  using dbcompiler::ColumnDescriptor;
+  using dbcompiler::DataType;
   using dbcompiler::NvrtcSource;
   namespace q9c = q9_compressed;
   std::vector<NamedContainer> containers;
@@ -1077,24 +1051,20 @@ inline std::vector<NamedContainer> make_q9_compressed_containers()
   containers.push_back(
     {"q9c/right_build",
      std::make_unique<dbcompiler::JoinBuildCodeContainer>(
-       NvrtcSource{
-         make_int64_join_hasher_src("row_hash_right",
-                                    {dbcompiler::ColumnDescriptor{
-                                      .type = dbcompiler::DataType{dbcompiler::DataType::INT64}}},
-                                    0u),
-         "row_hash_right.cu"},
+       NvrtcSource{make_int64_join_hasher_src(
+                     "row_hash_right", {ColumnDescriptor{.type = DataType{DataType::INT64}}}, 0u),
+                   "row_hash_right.cu"},
        dbcompiler::JoinBuildSide::right)});
   // Compound build-right hasher on (ps_suppkey, ps_partkey) for build_join2.
   containers.push_back(
     {"q9c/join2_build",
      std::make_unique<dbcompiler::JoinBuildCodeContainer>(
-       q9c::make_int64_compound_hasher_source(
-         "row_hash_right",
-         {dbcompiler::ColumnDescriptor{.type = dbcompiler::DataType{dbcompiler::DataType::INT64}},
-          dbcompiler::ColumnDescriptor{.type = dbcompiler::DataType{dbcompiler::DataType::INT64}}},
-         {},
-         0u,
-         1u),
+       q9c::make_int64_compound_hasher_source("row_hash_right",
+                                              {ColumnDescriptor{.type = DataType{DataType::INT64}},
+                                               ColumnDescriptor{.type = DataType{DataType::INT64}}},
+                                              {},
+                                              0u,
+                                              1u),
        dbcompiler::JoinBuildSide::right)});
   containers.push_back(
     {"q9c/part_filter",
@@ -1102,22 +1072,24 @@ inline std::vector<NamedContainer> make_q9_compressed_containers()
   // join1 probes the partsupp scan (dense); join2 probes join1's late-materialized output; join5
   // probes join4's late-materialized output. join3's fragments decode the always-preloaded
   // FOR-bitpacked keys from the staged shared tile. The fragments bake in those layouts.
-  containers.push_back({"q9c/join1_probe",
-                        std::make_unique<dbcompiler::DistinctKeyInnerJoinProbeCodeContainer>(
-                          NvrtcSource{make_int64_join_hasher_src(
-                                        "row_hash_left", q9c::partsupp_scan_descriptors(), 1u),
-                                      "row_hash_left.cu"},
-                          q9c::make_eq_predicate_source(q9c::partsupp_scan_descriptors(),
-                                                        q9c::build_part_descriptors(),
-                                                        /*ps_partkey=*/1u,
-                                                        /*p_partkey=*/0u))});
+  containers.push_back(
+    {"q9c/join1_probe",
+     std::make_unique<dbcompiler::DistinctKeyInnerJoinProbeCodeContainer>(
+       NvrtcSource{
+         make_int64_join_hasher_src("row_hash_left", q9c::partsupp_scan_descriptors(), 1u),
+         "row_hash_left.cu"},
+       q9c::make_eq_predicate_source(q9c::partsupp_scan_descriptors(),
+                                     {ColumnDescriptor{.type = DataType{DataType::INT64}}},
+                                     /*ps_partkey=*/1u,
+                                     /*p_partkey=*/0u))});
   containers.push_back(
     {"q9c/join2_probe",
      std::make_unique<dbcompiler::DistinctKeyInnerJoinProbeCodeContainer>(
        NvrtcSource{make_int64_join_hasher_src("row_hash_left", q9c::join1_output_descriptors(), 0u),
                    "row_hash_left.cu"},
        q9c::make_eq_predicate_source(q9c::join1_output_descriptors(),
-                                     q9c::build_supplier_descriptors(),
+                                     {ColumnDescriptor{.type = DataType{DataType::INT64}},
+                                      ColumnDescriptor{.type = DataType{DataType::INT64}}},
                                      /*ps_suppkey=*/0u,
                                      /*s_suppkey=*/0u))});
   containers.push_back({"q9c/join3_probe",
@@ -1127,34 +1099,37 @@ inline std::vector<NamedContainer> make_q9_compressed_containers()
                                                                  q9c::join3_preload_columns,
                                                                  /*l_suppkey=*/0u,
                                                                  /*l_partkey=*/1u),
-                          q9c::make_compound_eq_predicate_source(q9c::lineitem_scan_descriptors(),
-                                                                 q9c::join3_preload_columns,
-                                                                 q9c::build_join2_descriptors(),
-                                                                 /*l_suppkey=*/0u,
-                                                                 /*ps_suppkey=*/0u,
-                                                                 /*l_partkey=*/1u,
-                                                                 /*ps_partkey=*/1u))});
+                          q9c::make_compound_eq_predicate_source(
+                            q9c::lineitem_scan_descriptors(),
+                            q9c::join3_preload_columns,
+                            {ColumnDescriptor{.type = DataType{DataType::INT64}},
+                             ColumnDescriptor{.type = DataType{DataType::INT64}},
+                             ColumnDescriptor{.type = DataType{DataType::DECIMAL64, /*scale=*/2}},
+                             ColumnDescriptor{.type = DataType{DataType::INT64}}},
+                            /*l_suppkey=*/0u,
+                            /*ps_suppkey=*/0u,
+                            /*l_partkey=*/1u,
+                            /*ps_partkey=*/1u))});
+  ColumnDescriptor const orders_key_descriptor{.type       = DataType{DataType::INT64},
+                                               .value_spec = dbcompiler::linear_spec()};
   containers.push_back(
     {"q9c/join4_probe",
      std::make_unique<dbcompiler::GenericInnerJoinProbeCodeContainer>(
-       NvrtcSource{
-         make_int64_join_hasher_src("row_hash_left",
-                                    {dbcompiler::ColumnDescriptor{
-                                      .type = dbcompiler::DataType{dbcompiler::DataType::INT64}}},
-                                    0u),
-         "row_hash_left.cu"},
-       q9c::make_eq_predicate_source(
-         {dbcompiler::ColumnDescriptor{.type = dbcompiler::DataType{dbcompiler::DataType::INT64}}},
-         {dbcompiler::ColumnDescriptor{.type = dbcompiler::DataType{dbcompiler::DataType::INT64}}},
-         /*o_orderkey=*/0u,
-         /*l_orderkey=*/0u))});
+       NvrtcSource{make_int64_join_hasher_src("row_hash_left", {orders_key_descriptor}, 0u),
+                   "row_hash_left.cu"},
+       q9c::make_eq_predicate_source({orders_key_descriptor},
+                                     {ColumnDescriptor{.type = DataType{DataType::INT64}}},
+                                     /*o_orderkey=*/0u,
+                                     /*l_orderkey=*/0u))});
   containers.push_back(
     {"q9c/join5_probe",
      std::make_unique<dbcompiler::DistinctKeyInnerJoinProbeCodeContainer>(
        NvrtcSource{make_int64_join_hasher_src("row_hash_left", q9c::join4_output_descriptors(), 6u),
                    "row_hash_left.cu"},
        q9c::make_eq_predicate_source(q9c::join4_output_descriptors(),
-                                     q9c::build_nation_descriptors(),
+                                     // build_nation: n_nationkey, n_name.
+                                     {ColumnDescriptor{.type = DataType{DataType::INT64}},
+                                      ColumnDescriptor{.type = DataType{DataType::STRING}}},
                                      /*s_nationkey=*/6u,
                                      /*n_nationkey=*/0u))});
   containers.push_back({"q9c/local_groupby",
@@ -1175,11 +1150,12 @@ inline std::vector<NamedContainer> make_q9_compressed_containers()
 }
 
 // ------------------------------------------------------------------------------------------
-// TPC-H Q21 RLE fragments (from queries/tpch_q21_rle.cpp). lineitem's l_orderkey is RLE encoded,
-// so the EXISTS and NOT EXISTS self-join probes consume it run by run.
+// TPC-H Q21 compressed fragments (from queries/tpch_q21_compressed.cpp). lineitem's l_orderkey is
+// RLE encoded over LINEAR run values, so the EXISTS and NOT EXISTS self-join probes consume it run
+// by run.
 // ------------------------------------------------------------------------------------------
 
-namespace q21_rle {
+namespace q21_compressed {
 
 using dbcompiler::ColumnDescriptor;
 using dbcompiler::DataType;
@@ -1188,6 +1164,7 @@ using dbcompiler::for_bitpack_spec;
 using dbcompiler::FragmentBuilder;
 using dbcompiler::FragmentKind;
 using dbcompiler::FragmentSide;
+using dbcompiler::linear_spec;
 using dbcompiler::NvrtcSource;
 using dbcompiler::rle_spec;
 
@@ -1211,7 +1188,7 @@ inline std::vector<ColumnDescriptor> supplier_descriptors()
 inline std::vector<ColumnDescriptor> lineitem_descriptors()
 {
   return {ColumnDescriptor{.type       = DataType{DataType::INT64},
-                           .value_spec = rle_spec(for_bitpack_spec(), delta_bitpack_spec())},
+                           .value_spec = rle_spec(linear_spec(), delta_bitpack_spec())},
           ColumnDescriptor{.type = DataType{DataType::INT64}, .value_spec = for_bitpack_spec()},
           ColumnDescriptor{.type = DataType{DataType::DATE}, .value_spec = for_bitpack_spec()},
           ColumnDescriptor{.type = DataType{DataType::DATE}, .value_spec = for_bitpack_spec()}};
@@ -1444,61 +1421,62 @@ inline NvrtcSource make_global_groupby_extract_source()
     .render("aggregate_extract.cu");
 }
 
-}  // namespace q21_rle
+}  // namespace q21_compressed
 
-/// Constructs the Q21-RLE containers with the same sources as queries/tpch_q21_rle.cpp.
-inline std::vector<NamedContainer> make_q21_rle_containers()
+/// Constructs the Q21 compressed containers with the same sources as
+/// queries/tpch_q21_compressed.cpp.
+inline std::vector<NamedContainer> make_q21_compressed_containers()
 {
   using dbcompiler::NvrtcSource;
-  namespace q21r = q21_rle;
+  namespace q21c = q21_compressed;
   std::vector<NamedContainer> containers;
-  containers.push_back({"q21rle/right_build",
+  containers.push_back({"q21c/right_build",
                         std::make_unique<dbcompiler::JoinBuildCodeContainer>(
-                          NvrtcSource{q21r::hash_right_col0_src, "row_hash_right.cu"},
+                          NvrtcSource{q21c::hash_right_col0_src, "row_hash_right.cu"},
                           dbcompiler::JoinBuildSide::right)});
-  containers.push_back({"q21rle/l1_build",
+  containers.push_back({"q21c/l1_build",
                         std::make_unique<dbcompiler::JoinBuildCodeContainer>(
-                          NvrtcSource{q21r::hash_left_col0_src, "row_hash_left.cu"},
+                          NvrtcSource{q21c::hash_left_col0_src, "row_hash_left.cu"},
                           dbcompiler::JoinBuildSide::left)});
   containers.push_back(
-    {"q21rle/nation_filter",
-     std::make_unique<dbcompiler::FilterCodeContainer>(q21r::make_nation_filter_source())});
-  containers.push_back({"q21rle/supplier_nation_probe",
+    {"q21c/nation_filter",
+     std::make_unique<dbcompiler::FilterCodeContainer>(q21c::make_nation_filter_source())});
+  containers.push_back({"q21c/supplier_nation_probe",
                         std::make_unique<dbcompiler::DistinctKeyInnerJoinProbeCodeContainer>(
-                          NvrtcSource{q21r::hash_left_col2_src, "row_hash_left.cu"},
-                          q21r::make_supplier_nation_predicate_source())});
-  containers.push_back({"q21rle/lineitem_supplier_probe",
+                          NvrtcSource{q21c::hash_left_col2_src, "row_hash_left.cu"},
+                          q21c::make_supplier_nation_predicate_source())});
+  containers.push_back({"q21c/lineitem_supplier_probe",
                         std::make_unique<dbcompiler::DistinctKeyInnerJoinProbeCodeContainer>(
-                          q21r::make_lineitem_suppkey_hasher_source(),
-                          q21r::make_lineitem_supplier_predicate_source())});
-  containers.push_back({"q21rle/exists_probe",
+                          q21c::make_lineitem_suppkey_hasher_source(),
+                          q21c::make_lineitem_supplier_predicate_source())});
+  containers.push_back({"q21c/exists_probe",
                         std::make_unique<dbcompiler::RleSemiJoinBuildLeftProbeCodeContainer>(
-                          NvrtcSource{q21r::orderkey_rle_hash_src, "rle_probe_hash.cu"},
-                          q21r::make_exists_rle_residual_source(),
-                          dbcompiler::CodecKind::for_bitpack)});
-  containers.push_back({"q21rle/orders_semi_probe",
+                          NvrtcSource{q21c::orderkey_rle_hash_src, "rle_probe_hash.cu"},
+                          q21c::make_exists_rle_residual_source(),
+                          dbcompiler::CodecKind::linear)});
+  containers.push_back({"q21c/orders_semi_probe",
                         std::make_unique<dbcompiler::SemiJoinBuildLeftProbeCodeContainer>(
-                          NvrtcSource{q21r::hash_right_col0_src, "row_hash_right.cu"},
-                          NvrtcSource{q21r::orders_f_equal_predicate_src, "row_predicate.cu"})});
-  containers.push_back({"q21rle/not_exists_probe",
+                          NvrtcSource{q21c::hash_right_col0_src, "row_hash_right.cu"},
+                          NvrtcSource{q21c::orders_f_equal_predicate_src, "row_predicate.cu"})});
+  containers.push_back({"q21c/not_exists_probe",
                         std::make_unique<dbcompiler::RleAntiJoinBuildLeftProbeCodeContainer>(
-                          NvrtcSource{q21r::orderkey_rle_hash_src, "rle_probe_hash.cu"},
-                          q21r::make_not_exists_rle_residual_source(),
-                          dbcompiler::CodecKind::for_bitpack)});
-  containers.push_back({"q21rle/local_groupby",
+                          NvrtcSource{q21c::orderkey_rle_hash_src, "rle_probe_hash.cu"},
+                          q21c::make_not_exists_rle_residual_source(),
+                          dbcompiler::CodecKind::linear)});
+  containers.push_back({"q21c/local_groupby",
                         std::make_unique<dbcompiler::LocalGroupbyCodeContainer>(
-                          q21r::make_groupby_hasher_source(q21r::s_name_descriptors()),
-                          q21r::make_groupby_comparator_source(q21r::s_name_descriptors()),
-                          NvrtcSource{q21r::count_init_src, "aggregate_init.cu"},
-                          q21r::make_count_local_update_source(),
-                          q21r::make_local_groupby_extract_source())});
-  containers.push_back({"q21rle/global_groupby",
+                          q21c::make_groupby_hasher_source(q21c::s_name_descriptors()),
+                          q21c::make_groupby_comparator_source(q21c::s_name_descriptors()),
+                          NvrtcSource{q21c::count_init_src, "aggregate_init.cu"},
+                          q21c::make_count_local_update_source(),
+                          q21c::make_local_groupby_extract_source())});
+  containers.push_back({"q21c/global_groupby",
                         std::make_unique<dbcompiler::GlobalGroupbyCodeContainer>(
-                          q21r::make_groupby_hasher_source(q21r::partial_descriptors()),
-                          q21r::make_groupby_comparator_source(q21r::partial_descriptors()),
-                          NvrtcSource{q21r::count_init_src, "aggregate_init.cu"},
-                          q21r::make_count_global_update_source(),
-                          q21r::make_global_groupby_extract_source())});
+                          q21c::make_groupby_hasher_source(q21c::partial_descriptors()),
+                          q21c::make_groupby_comparator_source(q21c::partial_descriptors()),
+                          NvrtcSource{q21c::count_init_src, "aggregate_init.cu"},
+                          q21c::make_count_global_update_source(),
+                          q21c::make_global_groupby_extract_source())});
   return containers;
 }
 

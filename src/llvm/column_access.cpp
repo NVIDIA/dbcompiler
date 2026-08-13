@@ -35,7 +35,7 @@ llvm::StructType* column_layout_struct_type(llvm::LLVMContext& context)
   auto* i32_ty       = llvm::Type::getInt32Ty(context);
   auto* i64_ty       = llvm::Type::getInt64Ty(context);
   unsigned const len = column_layout_max_slots;
-  auto* meta_ty      = llvm::StructType::get(context, {i64_ty, i32_ty, i32_ty});
+  auto* meta_ty      = llvm::StructType::get(context, {i64_ty, i32_ty, i32_ty, i64_ty});
   return llvm::StructType::get(context,
                                {llvm::ArrayType::get(ptr_ty, len),
                                 llvm::ArrayType::get(i32_ty, len),
@@ -255,7 +255,8 @@ llvm::Value* DualIndexAccess::emit_slot_value(llvm::IRBuilder<>& builder,
         builder, base_ptr, row_idx, metadata.first, metadata.second, elem_ty);
     }
     case CodecKind::rle:
-    case CodecKind::delta_bitpack: break;
+    case CodecKind::delta_bitpack:
+    case CodecKind::linear: break;
   }
   throw NotImplementedError{"DualIndexAccess: unsupported slot codec"};
 }

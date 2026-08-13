@@ -13,6 +13,7 @@
 #include <dbcompiler/compression/delta_bitpack.hpp>
 #include <dbcompiler/compression/dictionary.hpp>
 #include <dbcompiler/compression/for_bitpack.hpp>
+#include <dbcompiler/compression/linear.hpp>
 #include <dbcompiler/compression/rle.hpp>
 #include <dbcompiler/error.hpp>
 #include <dbcompiler/table/column.hpp>
@@ -254,7 +255,7 @@ std::unique_ptr<Table> compress_partition(std::unique_ptr<Table> partition,
 
     // Then the value stream, in place, against whatever the dictionary step left there.
     CodecKind const value_kind = column_schema.value_spec->kind();
-    if (value_kind == CodecKind::for_bitpack || value_kind == CodecKind::delta_bitpack) {
+    if (value_kind == CodecKind::for_bitpack || value_kind == CodecKind::delta_bitpack || value_kind == CodecKind::linear) {
 
       Column const* column = columns[col_idx].get();
       DBCOMPILER_EXPECTS(
@@ -267,6 +268,7 @@ std::unique_ptr<Table> compress_partition(std::unique_ptr<Table> partition,
       auto const encode = [&](auto const* values) {
         switch (value_kind) {
           case CodecKind::delta_bitpack: return encode_delta_bitpack(values, num_rows, stream, mr);
+          case CodecKind::linear: return encode_linear(values, num_rows, stream, mr);
           default: return encode_for_bitpack(values, num_rows, stream, mr);
         }
       };
@@ -300,17 +302,16 @@ std::unique_ptr<Table> compress_partition(std::unique_ptr<Table> partition,
         encode_rle<int64_t>(static_cast<int64_t const*>(column->data()), num_rows, stream, mr);
       SizeType const num_runs = encoded.slot(rle_node_offset).metadata.rle.num_runs;
       if (!requested.run_values->is_plain()) {
-        DBCOMPILER_EXPECTS(requested.run_values->kind() == CodecKind::for_bitpack,
-                           "load_parquet_to_catalog: cannot encode RLE run values as " +
-                             requested.run_values->serialize(),
-                           NotImplementedError);
-        encoded.replace_subtree(
-          rle_run_values_offset,
-          encode_for_bitpack(
-            static_cast<int64_t const*>(encoded.slot(rle_run_values_offset).buffer.data()),
-            num_runs,
-            stream,
-            mr));
+        CodecKind const run_values_kind = requested.run_values->kind();
+        DBCOMPILER_EXPECTS(
+          run_values_kind == CodecKind::linear,
+          "load_parquet_to_catalog: cannot encode RLE run values as " +
+            requested.run_values->serialize(),
+          NotImplementedError);
+        auto const* const run_values =
+          static_cast<int64_t const*>(encoded.slot(rle_run_values_offset).buffer.data());
+        encoded.replace_subtree(rle_run_values_offset,
+                                encode_linear(run_values, num_runs, stream, mr));
       }
       if (!requested.run_ends->is_plain()) {
         DBCOMPILER_EXPECTS(requested.run_ends->kind() == CodecKind::delta_bitpack,

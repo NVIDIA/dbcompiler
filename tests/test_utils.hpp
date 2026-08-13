@@ -16,6 +16,7 @@
 #include <dbcompiler/compression/delta_bitpack.hpp>
 #include <dbcompiler/compression/encoded_sequence.hpp>
 #include <dbcompiler/compression/for_bitpack.hpp>
+#include <dbcompiler/compression/linear.hpp>
 #include <dbcompiler/error.hpp>
 #include <dbcompiler/table/column.hpp>
 #include <dbcompiler/table/pos_list.hpp>
@@ -144,6 +145,22 @@ inline std::unique_ptr<Column> make_delta_bitpack_int32_column(
                                   static_cast<SizeType>(host_data.size()),
                                   stream,
                                   mr));
+}
+
+/// Builds an owning INT64 Column whose data buffer is LINEAR encoded.
+inline std::unique_ptr<Column> make_linear_int64_column(std::vector<int64_t> const& host_data,
+                                                        rmm::cuda_stream_view stream,
+                                                        rmm::device_async_resource_ref mr)
+{
+  std::unique_ptr<rmm::device_buffer> d_values = copy_host_to_device(host_data, stream);
+  stream.synchronize();
+  return std::make_unique<Column>(
+    DataType{DataType::INT64},
+    static_cast<SizeType>(host_data.size()),
+    encode_linear<int64_t>(static_cast<int64_t const*>(d_values->data()),
+                           static_cast<SizeType>(host_data.size()),
+                           stream,
+                           mr));
 }
 
 /// Builds an owning DECIMAL64 Column (i64 storage) whose data buffer is FOR-bitpack encoded.
@@ -412,6 +429,11 @@ inline std::vector<int32_t> read_int32_column(Column const* column,
                                               SizeType num_rows,
                                               rmm::cuda_stream_view stream)
 { return read_column<int32_t>(column, num_rows, stream); }
+
+inline std::vector<int64_t> read_int64_column(Column const* column,
+                                              SizeType num_rows,
+                                              rmm::cuda_stream_view stream)
+{ return read_column<int64_t>(column, num_rows, stream); }
 
 inline std::vector<uint8_t> read_validity(Column const* column,
                                           SizeType num_rows,

@@ -28,6 +28,13 @@ struct FixedWidthMetadata {
   unsigned int reserved = 0;  ///< Reserved for metadata alignment. Must be zero.
 };
 
+struct LinearMetadata {
+  long long intercept           = 0;  ///< b in `b + slope * row`; the smallest residual.
+  unsigned int bit_width        = 0;  ///< Bits per packed residual; 0 for an exactly linear column.
+  unsigned int reserved = 0;  ///< Reserved for metadata alignment. Must be zero.
+  long long slope               = 0;  ///< a in `a * row + b`; 0 degenerates to whole-column FOR.
+};
+
 /**
  * @brief Metadata variant for a DELTA_BITPACK node.
  *
@@ -49,6 +56,7 @@ union CompressionMetadata {
   FixedWidthMetadata packed{};            ///< Plain / FOR-bitpacked.
   DeltaBitpackMetadata delta_bitpack;     ///< Adjacent-delta bit-packed.
   RleMetadata rle;                        ///< Run-length encoded.
+  LinearMetadata linear;                  ///< Referenced against a line; the widest variant.
 };
 
 }  // namespace dbcompiler

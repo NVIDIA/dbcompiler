@@ -11,6 +11,7 @@
  */
 
 #include <dbcompiler/compression/delta_bitpack.hpp>
+#include <dbcompiler/compression/linear.hpp>
 #include <dbcompiler/compression/rle.hpp>
 #include <dbcompiler/error.hpp>
 #include <dbcompiler/table/column.hpp>
@@ -58,7 +59,7 @@ void check_buffer_invariants(DataType type,
   // -- which is exactly what peeling an RLE node's run values produces -- they become properties of
   // individual nodes instead.
   CodecKind const data_kind = data.spec().kind();
-  if (data_kind == CodecKind::for_bitpack || data_kind == CodecKind::delta_bitpack) {
+  if (data_kind == CodecKind::for_bitpack || data_kind == CodecKind::delta_bitpack || data_kind == CodecKind::linear) {
     auto const type_id = type.type_id();
     DBCOMPILER_EXPECTS(type_id == DataType::INT32 || type_id == DataType::DATE ||
                          type_id == DataType::INT64 || type_id == DataType::DECIMAL64,
@@ -80,6 +81,14 @@ void check_buffer_invariants(DataType type,
       DBCOMPILER_EXPECTS(num_rows == 0 || data.slot(0).buffer.size() >=
                                             delta_bitpack_payload_bytes(num_rows, params.bit_width),
                          "DELTA_BITPACK payload is smaller than the rows it must cover");
+    }
+    if (data_kind == CodecKind::linear) {
+      LinearMetadata const params = data.slot(0).metadata.linear;
+      DBCOMPILER_EXPECTS(params.bit_width <= 8 * elem_size,
+                         "LINEAR bit_width must fit the element type");
+      DBCOMPILER_EXPECTS(num_rows == 0 || data.slot(0).buffer.size() >=
+                                            linear_payload_bytes(num_rows, params.bit_width),
+                         "LINEAR payload is smaller than the rows it must cover");
     }
     
     return;
@@ -107,6 +116,13 @@ void check_buffer_invariants(DataType type,
         DBCOMPILER_EXPECTS(
           run_values.buffer.size() >= static_cast<std::size_t>(num_runs) * elem_size,
           "an RLE column's run-values buffer is smaller than the run count needs");
+      } else if (node.run_values->kind() == CodecKind::linear) {
+        LinearMetadata const params = run_values.metadata.linear;
+        DBCOMPILER_EXPECTS(params.bit_width <= 8 * elem_size,
+                           "LINEAR run-values bit_width must fit the element type");
+        DBCOMPILER_EXPECTS(
+          run_values.buffer.size() >= linear_payload_bytes(num_runs, params.bit_width),
+          "LINEAR run-values payload is smaller than the run count needs");
       } 
 
       SizeType const num_boundaries = num_runs + 1;

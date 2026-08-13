@@ -37,6 +37,20 @@ group by
         nation, o_year
 order by
         nation, o_year desc
+
+This implementation compresses each lineitem join key according to how the pipeline consumes it.
+l_suppkey and l_partkey use whole-column FOR bit packing; join3 stages their packed payloads and
+decodes them from shared memory. l_orderkey uses RLE with LINEAR-encoded run values. After join3
+selects matching rows, the pipeline gather-decodes only those l_orderkey values before building the
+next hash table.
+
+orders.o_orderkey also uses LINEAR. The orders scan is dense, so join4 reads the encoded column
+directly from its generated hasher and equality predicate instead of materializing it first. The
+generic join has separate counting and emitting passes, and each pass decodes the probe key.
+
+part.p_partkey also uses LINEAR and is gather-decoded after the p_name filter. supplier.s_suppkey
+uses LINEAR too, and nothing narrows that scan, so the materialize ahead of the build decodes the
+column whole.
 */
 
 #include "helper.hpp"
@@ -96,6 +110,7 @@ using dbcompiler::for_bitpack_spec;
 using dbcompiler::FragmentBuilder;
 using dbcompiler::FragmentKind;
 using dbcompiler::FragmentSide;
+using dbcompiler::linear_spec;
 using dbcompiler::plain_spec;
 using dbcompiler::rle_spec;
 using dbcompiler::SizeType;
@@ -112,15 +127,14 @@ using dbcompiler::queries::make_int64_join_hasher_src;
 // MaterializeOperator resolves it. Those lists are plain uint32 index buffers, so
 // `pos_list_compression` is `NONE` throughout. A fresh table scan and a resolved (materialized)
 // column are dense, and its data buffer carries whatever codec `register_and_load_tpch` was given
-// for that column in main -- l_suppkey and l_partkey are FOR-bitpacked, l_orderkey is RLE.
+// for that column in main -- l_suppkey and l_partkey are FOR-bitpacked, l_orderkey is RLE, and
+// p_partkey, s_suppkey, and o_orderkey are LINEAR.
 // -----------------------------------------------------------------------------------------------
 
-/// The part scan feeding the p_name filter: p_partkey(0), p_name(1). The scan is dense and
-/// uncompressed, and the MaterializeOperator ahead of the filter only relocates p_name's buffers
-/// onto the device.
+/// The part scan feeding the p_name filter: LINEAR p_partkey(0), p_name(1).
 std::vector<ColumnDescriptor> part_scan_descriptors()
 {
-  return {ColumnDescriptor{.type = DataType{DataType::INT64}},
+  return {ColumnDescriptor{.type = DataType{DataType::INT64}, .value_spec = linear_spec()},
           ColumnDescriptor{.type = DataType{DataType::STRING}}};
 }
 
@@ -159,11 +173,14 @@ std::vector<ColumnDescriptor> lineitem_scan_descriptors(
 /// columns from the staged shared tile instead of reading global memory.
 std::vector<SizeType> const join3_preload_columns = {0u, 1u};
 
-/// join5's probe input: join4's output, o_orderkey(0) and o_orderdate(1) from the orders scan plus
-/// build_join3's payload l_extendedprice(2), l_discount(3), l_quantity(4), ps_supplycost(5),
-/// s_nationkey(6). The generic inner join late-materializes both sides, so every column carries a
-/// position list. The FOR-bitpacked key columns were projected away after join3, so nothing here
-/// is compressed.
+/// Describes join4's output as consumed by join5: o_orderkey(0), o_orderdate(1), and build_join3's
+/// payload columns l_extendedprice(2), l_discount(3), l_quantity(4), ps_supplycost(5), and
+/// s_nationkey(6). The generic join preserves the source buffers and attaches matched-row position
+/// lists instead of copying values, so every column has a position list.
+///
+/// join5 reads only s_nationkey. Although o_orderkey remains backed by a LINEAR buffer, describing
+/// that unused column as plain is safe: plain and LINEAR are both single-node codecs, so they
+/// assign the same slots to o_orderkey and every column that follows it.
 std::vector<ColumnDescriptor> join4_output_descriptors()
 {
   ColumnDescriptor const amount_column{.type         = DataType{DataType::DECIMAL64, /*scale=*/2},
@@ -177,8 +194,7 @@ std::vector<ColumnDescriptor> join4_output_descriptors()
           ColumnDescriptor{.type = DataType{DataType::INT64}, .has_pos_list = true}};
 }
 
-/// build_part's concatenated build table: the part pipeline projects p_partkey(0) alone and
-/// materializes it, so the build reads one dense INT64 column.
+/// build_part's concatenated build table: materialized p_partkey(0).
 std::vector<ColumnDescriptor> build_part_descriptors()
 { return {ColumnDescriptor{.type = DataType{DataType::INT64}}}; }
 
@@ -522,8 +538,8 @@ int main(int argc, char** argv)
   // Keep the loader and generated descriptors on the same resolved encoding.
   ColumnEncoding const orderkey_encoding = dbcompiler::queries::resolve_column_encoding(
     ColumnEncodingPolicy{
-      .device = ColumnEncoding{.value_spec = rle_spec(for_bitpack_spec(), plain_spec())},
-      .host = ColumnEncoding{.value_spec = rle_spec(for_bitpack_spec(), delta_bitpack_spec())}},
+      .device = ColumnEncoding{.value_spec = rle_spec(linear_spec(), plain_spec())},
+      .host   = ColumnEncoding{.value_spec = rle_spec(linear_spec(), delta_bitpack_spec())}},
     cmd_arguments->input_location);
 
   dbcompiler::Catalog catalog;
@@ -532,7 +548,7 @@ int main(int argc, char** argv)
     "part",
     {"p_partkey", "p_name"},
     {dbcompiler::queries::tpch_table_path(dataset, "part.parquet")},
-    {ColumnEncoding{}, ColumnEncoding{}},
+    {ColumnEncoding{.value_spec = linear_spec()}, ColumnEncoding{}},
     chunk_size,
     DataType::INT64,
     stream,
@@ -543,7 +559,7 @@ int main(int argc, char** argv)
     "supplier",
     {"s_suppkey", "s_nationkey"},
     {dbcompiler::queries::tpch_table_path(dataset, "supplier.parquet")},
-    {ColumnEncoding{}, ColumnEncoding{}},
+    {ColumnEncoding{.value_spec = linear_spec()}, ColumnEncoding{}},
     chunk_size,
     DataType::INT64,
     stream,
@@ -565,7 +581,8 @@ int main(int argc, char** argv)
     "lineitem",
     {"l_suppkey", "l_partkey", "l_orderkey", "l_extendedprice", "l_discount", "l_quantity"},
     {dbcompiler::queries::tpch_table_path(dataset, "lineitem.parquet")},
-    // The join3 compound key is FOR-bitpacked; l_orderkey is RLE; the payload stays plain.
+    // FOR-bitpack the join3 key and use RLE with LINEAR run values for l_orderkey. Payload columns
+    // remain plain.
     {ColumnEncoding{.value_spec = for_bitpack_spec()},
      ColumnEncoding{.value_spec = for_bitpack_spec()},
      orderkey_encoding,
@@ -582,7 +599,7 @@ int main(int argc, char** argv)
     "orders",
     {"o_orderkey", "o_orderdate"},
     {dbcompiler::queries::tpch_table_path(dataset, "orders.parquet")},
-    {ColumnEncoding{}, ColumnEncoding{}},
+    {ColumnEncoding{.value_spec = linear_spec()}, ColumnEncoding{}},
     chunk_size,
     DataType::INT64,
     stream,
@@ -663,11 +680,12 @@ int main(int argc, char** argv)
                                    /*ps_suppkey=*/0u,
                                    /*l_partkey=*/1u,
                                    /*ps_partkey=*/1u));
+  ColumnDescriptor const orders_key_descriptor{.type       = DataType{DataType::INT64},
+                                               .value_spec = linear_spec()};
   dbcompiler::GenericInnerJoinProbeCodeContainer join4_code(
-    NvrtcSource{make_int64_join_hasher_src(
-                  "row_hash_left", {ColumnDescriptor{.type = DataType{DataType::INT64}}}, 0u),
+    NvrtcSource{make_int64_join_hasher_src("row_hash_left", {orders_key_descriptor}, 0u),
                 "row_hash_left.cu"},
-    make_eq_predicate_src({ColumnDescriptor{.type = DataType{DataType::INT64}}},
+    make_eq_predicate_src({orders_key_descriptor},
                           {ColumnDescriptor{.type = DataType{DataType::INT64}}},
                           /*o_orderkey=*/0u,
                           /*l_orderkey=*/0u));
@@ -718,7 +736,7 @@ int main(int argc, char** argv)
     tile_rows_env != nullptr ? static_cast<dbcompiler::SizeType>(std::atoi(tile_rows_env))
                              : default_join3_tile_rows;
   auto const exec_ms = dbcompiler::queries::time_runs(
-    /*num_runs=*/5, /*query_id=*/"TPC-H Q9 (l_suppkey/l_partkey FOR-bitpack + TMA preload)", [&] {
+    /*num_runs=*/5, /*query_id=*/"TPC-H Q9 compressed", [&] {
       using dbcompiler::DistinctKeyInnerJoinProbeOperator;
       using dbcompiler::FilterOperator;
       using dbcompiler::GenericInnerJoinProbeOperator;

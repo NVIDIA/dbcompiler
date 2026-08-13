@@ -66,6 +66,7 @@ AccessClass CodecSpec::access_class() const
   switch (kind()) {
     case CodecKind::plain:
     case CodecKind::for_bitpack:
+    case CodecKind::linear: return AccessClass::random;
     case CodecKind::delta_bitpack: return AccessClass::sequential;
     case CodecKind::rle: {
       RleSpec const& rle = std::get<RleSpec>(node_);
@@ -85,6 +86,7 @@ std::string CodecSpec::serialize() const
     case CodecKind::plain: return "plain";
     case CodecKind::for_bitpack: return "for_bitpack";
     case CodecKind::delta_bitpack: return "delta_bitpack";
+    case CodecKind::linear: return "linear";
     case CodecKind::rle: {
       RleSpec const& rle = std::get<RleSpec>(node_);
       return "rle(" + rle.run_values->serialize() + "," + rle.run_ends->serialize() + ")";
@@ -162,6 +164,13 @@ std::shared_ptr<CodecSpec const> delta_bitpack_spec()
 {
   static std::shared_ptr<CodecSpec const> const spec =
     std::make_shared<CodecSpec const>(CodecSpec::Node{DeltaBitpackSpec{}});
+  return spec;
+}
+
+std::shared_ptr<CodecSpec const> linear_spec()
+{
+  static std::shared_ptr<CodecSpec const> const spec =
+    std::make_shared<CodecSpec const>(CodecSpec::Node{LinearSpec{}});
   return spec;
 }
 

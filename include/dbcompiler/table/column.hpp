@@ -299,7 +299,8 @@ class Column {
    * gather unpacks each index on the fly. Any other combination of a compressed data buffer and a
    * compressed position list throws `NotImplementedError`.
    *
-   * This is a no-op when the column has no position list.
+   * With no position list this is a no-op, except for a LINEAR column, which is decoded whole, and
+   * a non-empty RLE one, which throws `NotImplementedError`.
    *
    * @param[in] stream CUDA stream used for allocation and the gather kernels.
    * @param[in] mr     Device memory resource used to allocate the materialized buffers.

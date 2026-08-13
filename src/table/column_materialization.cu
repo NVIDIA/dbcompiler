@@ -12,6 +12,7 @@
 
 #include <dbcompiler/compression/compression.hpp>
 #include <dbcompiler/compression/delta_bitpack.hpp>
+#include <dbcompiler/compression/linear.hpp>
 #include <dbcompiler/error.hpp>
 #include <dbcompiler/primitive/gather.cuh>
 #include <dbcompiler/table/column.hpp>
@@ -47,8 +48,23 @@ void Column::materialize(rmm::cuda_stream_view stream, rmm::device_async_resourc
     data_.replace_subtree(0, std::move(values));
   }
 
-  // A column without a position list is already plain.
-  if (pos_list_ == nullptr) { return; }
+  // Without a position list a plain column is already resolved, but a LINEAR one still holds
+  // residuals, and with no rows to select it is decoded whole rather than decode-gathered below.
+  if (pos_list_ == nullptr) {
+    if (data_.spec().kind() == CodecKind::linear && num_rows_ > 0) {
+      Buffer values = decode_linear(
+        data_.slot(0).buffer.data(), data_.slot(0).metadata.linear, type_, num_rows_, stream, mr);
+      data_.set_stream(stream);
+      data_.replace_subtree(0, std::move(values));
+    }
+    // Expanding a dense RLE blob run by run is not implemented, and callers read the data buffer as
+    // plain, so refuse instead of handing one back encoded. Empty chunks read nothing.
+    DBCOMPILER_EXPECTS(num_rows_ == 0 || data_.spec().kind() != CodecKind::rle,
+                       "Column::materialize: resolving a dense RLE column without a position list "
+                       "is not supported",
+                       NotImplementedError);
+    return;
+  }
 
   // Indices that cannot be gathered through are restored before they are used as a map.
   pos_list_->decode_indices(stream, mr);
@@ -70,7 +86,7 @@ void Column::materialize(rmm::cuda_stream_view stream, rmm::device_async_resourc
   // Resolve a FOR-bitpacked blob -- whole-column or grouped -- by decode-gathering just the rows
   // the position list names.
   CodecKind const data_kind = data_.spec().kind();
-  if (data_kind == CodecKind::for_bitpack) {
+  if (data_kind == CodecKind::for_bitpack || data_kind == CodecKind::linear) {
     DBCOMPILER_EXPECTS(!compressed,
                        "Column::materialize: gathering from a FOR-bitpacked data buffer requires "
                        "a dense (uncompressed) position list",
@@ -87,7 +103,10 @@ void Column::materialize(rmm::cuda_stream_view stream, rmm::device_async_resourc
     auto data_storage =
       std::make_unique<rmm::device_buffer>(static_cast<std::size_t>(num_rows_) * width, stream, mr);
     auto decode_gather = [&](auto* output) {
-      {
+      if (data_kind == CodecKind::linear) {
+        detail::launch_gather_decode_linear_data(
+          data(), data_meta.linear, pos_list_->indices(), output, num_rows_, stream);
+      } else {
         detail::launch_gather_decode_bitpacked_data(data(),
                                                     data_meta.packed.min_val,
                                                     data_meta.packed.bit_width,

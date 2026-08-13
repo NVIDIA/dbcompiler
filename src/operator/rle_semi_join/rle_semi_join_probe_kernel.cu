@@ -10,6 +10,7 @@
  * its affiliates is strictly prohibited.
  */
 
+#include <dbcompiler/compression/linear_device.cuh>
 #include <dbcompiler/compression/rle.hpp>
 #include <dbcompiler/nvrtc/table.cuh>
 #include <dbcompiler/primitive/bloom_filter.cuh>
@@ -43,9 +44,11 @@ __device__ long long read_run_value(ColumnLayout const& cols,
                                     void const* base,
                                     unsigned int run_idx)
 {
-  static_assert(codec == CodecKind::plain);
+  static_assert(codec == CodecKind::plain || codec == CodecKind::linear);
   if constexpr (codec == CodecKind::plain) {
     return static_cast<long long const*>(base)[run_idx];
+  } else if constexpr (codec == CodecKind::linear) {
+    return decode_linear_slot_i64(&cols, base, rle_run_values_offset, run_idx);
   } 
 }
 
@@ -151,6 +154,19 @@ extern "C" __global__ void rle_semi_join_probe_kernel(__grid_constant__ const Co
                                                       SizeType bloom_num_words)
 {
   rle_semi_join_probe<CodecKind::plain>(
+    cols, slots, capacity, build_chunk_layouts, chunk_mask_ptrs, bloom_filter, bloom_num_words);
+}
+
+extern "C" __global__ void rle_semi_join_probe_linear_kernel(
+  __grid_constant__ const ColumnLayout cols,
+  hash_map::Slot const* slots,
+  SizeType capacity,
+  ColumnLayout const* build_chunk_layouts,
+  uint8_t* const* chunk_mask_ptrs,
+  uint32_t const* bloom_filter,
+  SizeType bloom_num_words)
+{
+  rle_semi_join_probe<CodecKind::linear>(
     cols, slots, capacity, build_chunk_layouts, chunk_mask_ptrs, bloom_filter, bloom_num_words);
 }
 

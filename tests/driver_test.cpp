@@ -363,6 +363,42 @@ TEST_F(DriverTest, SortsAggregateResultInAContinuationPipeline)
   }
 }
 
+TEST_F(DriverTest, ProjectsExpressionsAfterAnAggregate)
+{
+  Catalog catalog = make_sales_catalog({{0, 1, 2, 3}}, {{10, 20, 30, 40}});
+
+  std::shared_ptr<TableScanNode> scan =
+    std::make_shared<TableScanNode>("sales", std::vector<std::string>{"amount"});
+  std::shared_ptr<ColumnRefExpression> amount =
+    std::make_shared<ColumnRefExpression>(0u, DataType{DataType::INT32});
+  std::shared_ptr<AggregationNode> aggregate = std::make_shared<AggregationNode>(
+    scan,
+    /*predicate=*/nullptr,
+    std::vector<AggregationNode::Aggregate>{{amount, AggregationNode::AggregateFunction::SUM},
+                                            {nullptr, AggregationNode::AggregateFunction::COUNT}},
+    std::vector<std::shared_ptr<Expression const>>{},
+    AggregationNode::Tuning{});
+
+  DataType const int64_type{DataType::INT64};
+  auto sum       = std::make_shared<ColumnRefExpression>(0u, int64_type);
+  auto count     = std::make_shared<ColumnRefExpression>(1u, int64_type);
+  auto average   = std::make_shared<BinaryExpression>(BinaryOperator::DIV, sum, count);
+  auto projected = std::make_shared<ProjectNode>(
+    aggregate, std::vector<ProjectNode::Projection>{SizeType{0}, average, SizeType{1}});
+  SortNode const plan{projected, {{.column_idx = 0}}};
+
+  CompiledQuery query           = compile_plan(plan, catalog);
+  std::unique_ptr<Table> result = query.execute(catalog, stream(), mr());
+  stream().synchronize();
+
+  ASSERT_NE(result, nullptr);
+  ASSERT_EQ(result->num_rows(), 1u);
+  ASSERT_EQ(result->num_columns(), 3u);
+  EXPECT_EQ(read_column<int64_t>(result->column(0), 1u, stream()), (std::vector<int64_t>{100}));
+  EXPECT_EQ(read_column<int64_t>(result->column(1), 1u, stream()), (std::vector<int64_t>{25}));
+  EXPECT_EQ(read_column<int64_t>(result->column(2), 1u, stream()), (std::vector<int64_t>{4}));
+}
+
 // Q4-shaped four-pipeline plan:
 //   orders filter -> build-left join sink
 //   lineitem scan -> semi-join probe sink
@@ -884,6 +920,10 @@ TEST_F(DriverTest, ProjectNodeValidatesLocally)
   EXPECT_THROW(ProjectNode(nullptr, {0}), LogicError);
   EXPECT_THROW(ProjectNode(scan, {}), LogicError);
   EXPECT_THROW(ProjectNode(scan, {0, 0}), LogicError);
+  EXPECT_THROW(ProjectNode(scan,
+                           std::vector<ProjectNode::Projection>{
+                             SizeType{0}, std::shared_ptr<Expression const>{}, SizeType{1}}),
+               LogicError);
 }
 
 }  // namespace

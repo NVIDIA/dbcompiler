@@ -13,8 +13,11 @@
 #include "test_utils.hpp"
 
 #include <dbcompiler/error.hpp>
+#include <dbcompiler/llvm/project.hpp>
+#include <dbcompiler/ltoir_module.hpp>
 #include <dbcompiler/operator/base.hpp>
 #include <dbcompiler/operator/project.hpp>
+#include <dbcompiler/plan/expression.hpp>
 #include <dbcompiler/types.hpp>
 
 #include <gtest/gtest.h>
@@ -29,6 +32,8 @@ namespace {
 
 using dbcompiler::Column;
 using dbcompiler::OperatorState;
+using dbcompiler::ProjectCodeContainer;
+using dbcompiler::ProjectColumn;
 using dbcompiler::ProjectOperator;
 using dbcompiler::SizeType;
 using dbcompiler::Table;
@@ -116,6 +121,79 @@ TEST_F(ProjectOperatorTest, PreservesPositionList)
   EXPECT_EQ(output->column(1)->pos_list(), pos_list);
   EXPECT_EQ(read_int32_column(output->column(0), 3u, stream()),
             (std::vector<int32_t>{100, 200, 300}));
+}
+
+TEST_F(ProjectOperatorTest, InterleavesMovedAndComputedColumns)
+{
+  using namespace dbcompiler;
+
+  auto table            = make_four_column_table();
+  void const* col2_data = table->column(2)->data();
+  void const* col0_data = table->column(0)->data();
+
+  DataType const int32_type{DataType::INT32};
+  auto col0 = std::make_shared<ColumnRefExpression>(0u, int32_type);
+  auto col1 = std::make_shared<ColumnRefExpression>(1u, int32_type);
+  auto sum  = std::make_shared<BinaryExpression>(BinaryOperator::ADD, col0, col1);
+  std::vector<ColumnDescriptor> const input_columns = table->column_descriptors();
+  ProjectCodeContainer code{
+    NvvmSource{emit_project_bitcode({sum}, input_columns), "project_test.bc"}};
+  code.compile();
+
+  std::vector<ProjectColumn> const output_columns{
+    {ProjectColumn::Source::input_column, 2u},
+    {ProjectColumn::Source::computed_column, 0u},
+    {ProjectColumn::Source::input_column, 0u},
+  };
+  ProjectOperator op{&code, output_columns, {int32_type}};
+  std::unique_ptr<Table> output;
+  OperatorState const state = op.execute(std::move(table), output, stream(), mr());
+
+  EXPECT_EQ(state, OperatorState::finished);
+  ASSERT_NE(output, nullptr);
+  ASSERT_EQ(output->num_columns(), 3u);
+  EXPECT_EQ(read_int32_column(output->column(0), 5u, stream()),
+            (std::vector<int32_t>{200, 201, 202, 203, 204}));
+  EXPECT_EQ(read_int32_column(output->column(1), 5u, stream()),
+            (std::vector<int32_t>{100, 102, 104, 106, 108}));
+  EXPECT_EQ(read_int32_column(output->column(2), 5u, stream()),
+            (std::vector<int32_t>{0, 1, 2, 3, 4}));
+  EXPECT_EQ(output->column(0)->data(), col2_data);
+  EXPECT_EQ(output->column(2)->data(), col0_data);
+  EXPECT_NE(output->column(1)->data(), col0_data);
+  EXPECT_NE(output->column(1)->data(), col2_data);
+}
+
+TEST_F(ProjectOperatorTest, ComputesFromPositionListBackedInput)
+{
+  using namespace dbcompiler;
+
+  std::shared_ptr<PositionList> position_list = make_pos_list({4u, 2u, 0u}, stream(), mr());
+  std::unique_ptr<Column> indexed_column      = make_int32_column({10, 20, 30, 40, 50}, stream());
+  indexed_column->reindex(position_list);
+  std::vector<std::unique_ptr<Column>> columns;
+  columns.push_back(std::move(indexed_column));
+  std::unique_ptr<Table> table = std::make_unique<Table>(3u, std::move(columns));
+
+  DataType const int32_type{DataType::INT32};
+  auto input_value = std::make_shared<ColumnRefExpression>(0u, int32_type);
+  auto doubled_value =
+    std::make_shared<BinaryExpression>(BinaryOperator::ADD, input_value, input_value);
+  std::vector<ColumnDescriptor> const input_columns = table->column_descriptors();
+  ProjectCodeContainer code{
+    NvvmSource{emit_project_bitcode({doubled_value}, input_columns), "project_pos_list_test.bc"}};
+  code.compile();
+
+  std::vector<ProjectColumn> const output_columns{{ProjectColumn::Source::computed_column, 0u}};
+  ProjectOperator project{&code, output_columns, {int32_type}};
+  std::unique_ptr<Table> output;
+  OperatorState const state = project.execute(std::move(table), output, stream(), mr());
+
+  EXPECT_EQ(state, OperatorState::finished);
+  ASSERT_NE(output, nullptr);
+  ASSERT_EQ(output->num_columns(), 1u);
+  EXPECT_EQ(read_int32_column(output->column(0), 3u, stream()),
+            (std::vector<int32_t>{100, 60, 20}));
 }
 
 // An empty projection yields a zero-column table that still carries the input's row count.

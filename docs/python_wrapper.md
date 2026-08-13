@@ -60,8 +60,6 @@ A column reference belongs to the node that created it. Each operator accepts re
 
 Resolution in Python is a convenience and an early correctness check, not a trust boundary. Compilation resolves scan names against the catalog again and validates every positional reference and exact type before GPU execution.
 
-`ProjectNode(input, columns)` selects or reorders output columns, using the same name-or-position syntax as `column()`. A project is logically explicit, but lowering can push one directly into a join so an unused build column is never buffered.
-
 ## Expressions
 
 Python operators such as `+`, `<=`, `&`, and `|` construct expression nodes. They do not evaluate data or apply Python's coercion rules. Each operation asks the C++ engine for its result type immediately, so a type mismatch is reported where the expression is written. Native expression construction is deferred until a plan node consumes the expression, when join input sides and immediate-input ownership are known; the C++ constructors repeat the same checks as a backstop.

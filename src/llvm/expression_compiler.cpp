@@ -169,7 +169,14 @@ DualIndexAccess const& ExpressionCompiler::resolve_access(ColumnRefExpression co
 }
 
 void ExpressionCompiler::visit(ColumnRefExpression const& node)
-{ result_ = resolve_access(node).emit_column_data(builder_, node); }
+{
+  result_ = resolve_access(node).emit_column_data(builder_, node);
+  // BOOL columns use one byte in tables, while conditions use i1 inside generated fragments.
+  if (node.type().type_id() == DataType::BOOL) {
+    result_ = builder_.CreateICmpNE(
+      result_, llvm::ConstantInt::get(result_->getType(), 0), "bool_column_value");
+  }
+}
 
 ExpressionCompiler::StringOperand ExpressionCompiler::compile_string_operand(
   Expression const& expression)

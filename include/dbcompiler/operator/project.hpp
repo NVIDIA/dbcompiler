@@ -12,6 +12,7 @@
 
 #pragma once
 
+#include <dbcompiler/ltoir_module.hpp>
 #include <dbcompiler/operator/base.hpp>
 #include <dbcompiler/table/table.hpp>
 #include <dbcompiler/types.hpp>
@@ -19,40 +20,85 @@
 #include <rmm/cuda_stream_view.hpp>
 #include <rmm/resource_ref.hpp>
 
+#include <cuda.h>
+
 #include <memory>
 #include <vector>
 
 namespace dbcompiler {
 
 /**
- * @brief A streaming operator that projects a table down to a chosen set of columns.
+ * @brief Identifies where one physical project output comes from.
  *
- * `execute()` keeps the columns named by `column_indices` -- in the order given, so the projection
- * may also reorder columns -- and drops every other column. The row count is preserved unchanged.
+ * `input_column` moves an existing input column. `computed_column` moves a dense column written by
+ * the project's generated row function. The index addresses the corresponding source collection.
+ */
+struct ProjectColumn {
+  enum class Source { input_column, computed_column };
+
+  Source source;
+  // column_idx is meaningful for input_column and computed_column:
+  // - input_column: index into the input table’s columns.
+  // - computed_column: index into computed_column_types and the computed result table.
+  SizeType column_idx;
+};
+
+/**
+ * @brief Compiled expression-project code ready for execution.
+ *
+ * The supplied LLVM module defines `project_row`; this container links it with the precompiled
+ * grid-stride project kernel.
+ */
+class ProjectCodeContainer : public CodeContainer {
+ public:
+  explicit ProjectCodeContainer(NvvmSource source);
+
+  [[nodiscard]] CUfunction project_kernel() const;
+
+ private:
+  void resolve_kernels(LTOIRModule const& module);
+
+  CUfunction project_kernel_{};
+};
+
+/**
+ * @brief A streaming operator that moves selected columns and evaluates new expressions.
+ *
+ * An index-only project is allocation-free and launches no kernel. A project with computed columns
+ * evaluates all expressions in one kernel, then interleaves those owning columns with moved input
+ * columns in the configured output order.
  */
 class ProjectOperator : public Operator {
  public:
   /**
-   * @brief Constructs a project operator.
+   * @brief Constructs an index-only project.
    *
-   * @param[in] column_indices Indices of the input columns to keep, in output order. Must be
-   *                           non-overlapping (no duplicate index).
+   * @param[in] column_indices Indices of input columns to move, in output order. Must be unique.
    *
-   * @throw LogicError if `column_indices` contains a duplicate index.
+   * @throw LogicError if an input index is duplicated.
    */
   explicit ProjectOperator(std::vector<SizeType> column_indices);
 
   /**
-   * @brief Projects the input chunk onto the configured columns.
+   * @brief Constructs a generalized project.
    *
-   * @param[in]  input  The input table (consumed by the call).
-   * @param[out] output The projected table containing only the configured columns, in order.
-   * @param[in]  stream CUDA stream.
-   * @param[in]  mr     Device memory resource.
+   * @param[in] code                  Compiled row-evaluation code. Must be non-null exactly when
+   *                                  `computed_column_types` is non-empty and must outlive this
+   *                                  operator.
+   * @param[in] output_columns        Source of each result column, in output order.
+   * @param[in] computed_column_types Types of dense expression results, in computed-column order.
    *
-   * @return Always returns OperatorState::finished.
+   * @throw LogicError if mappings are duplicated, out of range, or inconsistent with `code`.
+   * @throw NotImplementedError for nullable or STRING computed columns.
+   */
+  ProjectOperator(ProjectCodeContainer const* code,
+                  std::vector<ProjectColumn> output_columns,
+                  std::vector<DataType> computed_column_types);
+
+  /**
+   * @brief Consumes one input chunk and produces its projected columns.
    *
-   * @throw LogicError if `input` is null or any configured index is out of range for the input.
+   * @throw LogicError if `input` is null or an input mapping is out of range.
    */
   OperatorState execute(std::unique_ptr<Table> input,
                         std::unique_ptr<Table>& output,
@@ -60,7 +106,9 @@ class ProjectOperator : public Operator {
                         rmm::device_async_resource_ref mr) override;
 
  private:
-  std::vector<SizeType> column_indices_;
+  ProjectCodeContainer const* code_;
+  std::vector<ProjectColumn> output_columns_;
+  std::vector<DataType> computed_column_types_;
 };
 
 }  // namespace dbcompiler

@@ -15,10 +15,12 @@
 #include "concrete_operator_blueprints.hpp"
 
 #include <dbcompiler/catalog.hpp>
+#include <dbcompiler/codegen/access_plan.hpp>
 #include <dbcompiler/error.hpp>
 #include <dbcompiler/llvm/filter.hpp>
 #include <dbcompiler/llvm/groupby.hpp>
 #include <dbcompiler/llvm/join.hpp>
+#include <dbcompiler/llvm/project.hpp>
 #include <dbcompiler/llvm/reduce.hpp>
 #include <dbcompiler/ltoir_module.hpp>
 #include <dbcompiler/plan/aggregate.hpp>
@@ -40,6 +42,7 @@
 #include <string>
 #include <unordered_map>
 #include <utility>
+#include <variant>
 #include <vector>
 
 namespace dbcompiler {
@@ -747,27 +750,86 @@ LoweredPlan LoweringContext::select_columns(LoweredPlan input,
 
 LoweredPlan LoweringContext::lower_project(ProjectNode const& project)
 {
-  std::vector<SizeType> const& column_indices = project.column_indices();
+  if (project.is_index_only()) {
+    std::vector<SizeType> column_indices;
+    column_indices.reserve(project.projections().size());
+    for (ProjectNode::Projection const& projection : project.projections()) {
+      column_indices.push_back(std::get<SizeType>(projection));
+    }
 
-  // The following join lowerings could use lower(project.input()) for correctness, but it would
-  // lower the join as though every logical output column were required, then discard columns
-  // afterward. These special cases push projection into join lowering.
-  if (InnerJoinNode const* inner_join = dynamic_cast<InnerJoinNode const*>(&project.input())) {
-    return lower_inner_join(*inner_join, &column_indices);
-  }
-  if (SemiJoinNode const* semi_join = dynamic_cast<SemiJoinNode const*>(&project.input());
-      semi_join != nullptr && semi_join->build_strategy() == JoinBuildStrategy::build_left) {
-    return lower_build_left_selection_join(*semi_join, /*anti=*/false, &column_indices);
-  }
-  if (AntiJoinNode const* anti_join = dynamic_cast<AntiJoinNode const*>(&project.input());
-      anti_join != nullptr && anti_join->build_strategy() == JoinBuildStrategy::build_left) {
-    return lower_build_left_selection_join(*anti_join, /*anti=*/true, &column_indices);
+    // These join lowerings could use lower(project.input()) for correctness, but that would lower
+    // the join as though every logical output column were required and discard columns afterward.
+    // Keep pushing index-only projects into joins; expressions need the complete logical schema.
+    if (InnerJoinNode const* inner_join = dynamic_cast<InnerJoinNode const*>(&project.input())) {
+      return lower_inner_join(*inner_join, &column_indices);
+    }
+    if (SemiJoinNode const* semi_join = dynamic_cast<SemiJoinNode const*>(&project.input());
+        semi_join != nullptr && semi_join->build_strategy() == JoinBuildStrategy::build_left) {
+      return lower_build_left_selection_join(*semi_join, /*anti=*/false, &column_indices);
+    }
+    if (AntiJoinNode const* anti_join = dynamic_cast<AntiJoinNode const*>(&project.input());
+        anti_join != nullptr && anti_join->build_strategy() == JoinBuildStrategy::build_left) {
+      return lower_build_left_selection_join(*anti_join, /*anti=*/true, &column_indices);
+    }
+
+    LoweredPlan input = ensure_open(lower(project.input()));
+    validate_projection(column_indices, input.columns.size());
+    pipeline_builder_.append(input.pipeline_id, std::make_unique<ProjectBlueprint>(column_indices));
+    return select_columns(std::move(input), column_indices);
   }
 
   LoweredPlan input = ensure_open(lower(project.input()));
-  validate_projection(column_indices, input.columns.size());
-  pipeline_builder_.append(input.pipeline_id, std::make_unique<ProjectBlueprint>(column_indices));
-  return select_columns(std::move(input), column_indices);
+  DBCOMPILER_EXPECTS(input.column_provenance.size() == input.columns.size(),
+                     "compile_plan: column provenance must parallel the physical schema");
+
+  std::vector<ProjectColumn> output_mappings;
+  std::vector<std::shared_ptr<Expression const>> expressions;
+  std::vector<DataType> computed_column_types;
+  std::vector<ColumnDescriptor> output_columns;
+  std::vector<std::vector<PipelineId>> output_provenance;
+  output_mappings.reserve(project.projections().size());
+  output_columns.reserve(project.projections().size());
+  output_provenance.reserve(project.projections().size());
+
+  for (ProjectNode::Projection const& projection : project.projections()) {
+    if (SizeType const* input_column_idx = std::get_if<SizeType>(&projection)) {
+      validate_projection({*input_column_idx}, input.columns.size());
+      output_mappings.push_back(
+        ProjectColumn{ProjectColumn::Source::input_column, *input_column_idx});
+      output_columns.push_back(input.columns[*input_column_idx]);
+      output_provenance.push_back(input.column_provenance[*input_column_idx]);
+      continue;
+    }
+
+    std::shared_ptr<Expression const> const& expression =
+      std::get<std::shared_ptr<Expression const>>(projection);
+    validate_expression(*expression, input.columns);
+    DataType const output_type = expression->type();
+    DBCOMPILER_EXPECTS(!output_type.nullable(),
+                       "compile_plan: project expressions cannot produce nullable columns",
+                       NotImplementedError);
+    DBCOMPILER_EXPECTS(
+      output_type.type_id() != DataType::STRING,
+      "compile_plan: project expressions cannot produce STRING columns; select an input index "
+      "to preserve a STRING column",
+      NotImplementedError);
+
+    SizeType const computed_column_idx = static_cast<SizeType>(expressions.size());
+    output_mappings.push_back(
+      ProjectColumn{ProjectColumn::Source::computed_column, computed_column_idx});
+    expressions.push_back(expression);
+    computed_column_types.push_back(output_type);
+    output_columns.push_back(ColumnDescriptor{output_type});
+    output_provenance.emplace_back();
+  }
+
+  std::vector<char> bitcode = emit_project_bitcode(expressions, input.columns);
+  pipeline_builder_.append(
+    input.pipeline_id,
+    std::make_unique<ProjectBlueprint>(NvvmSource{std::move(bitcode), "project.bc"},
+                                       std::move(output_mappings),
+                                       std::move(computed_column_types)));
+  return LoweredPlan{input.pipeline_id, std::move(output_columns), std::move(output_provenance)};
 }
 
 SizeType LoweringContext::key_column_index(std::shared_ptr<Expression const> const& key,

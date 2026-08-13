@@ -15,6 +15,7 @@
 #include <dbcompiler/llvm/filter.hpp>
 #include <dbcompiler/llvm/groupby.hpp>
 #include <dbcompiler/llvm/join.hpp>
+#include <dbcompiler/llvm/project.hpp>
 #include <dbcompiler/plan/aggregate.hpp>
 #include <dbcompiler/plan/column_descriptor.hpp>
 #include <dbcompiler/plan/expression.hpp>
@@ -178,6 +179,39 @@ dbcompiler::BinaryExpression make_true_predicate()
   auto left  = std::make_shared<dbcompiler::LiteralExpression>(1);
   auto right = std::make_shared<dbcompiler::LiteralExpression>(1);
   return dbcompiler::BinaryExpression{dbcompiler::BinaryOperator::EQUAL, left, right};
+}
+
+TEST(LlvmEmitterTest, ProjectStoresMultipleFixedWidthExpressions)
+{
+  using namespace dbcompiler;
+
+  DataType const int32_type{DataType::INT32};
+  auto left    = std::make_shared<ColumnRefExpression>(0u, int32_type);
+  auto right   = std::make_shared<ColumnRefExpression>(1u, int32_type);
+  auto sum     = std::make_shared<BinaryExpression>(BinaryOperator::ADD, left, right);
+  auto greater = std::make_shared<BinaryExpression>(BinaryOperator::GREATER, left, right);
+  std::vector<ColumnDescriptor> const input_columns(2, ColumnDescriptor{.type = int32_type});
+
+  llvm::LLVMContext context;
+  std::unique_ptr<llvm::Module> module =
+    parse_bitcode(emit_project_bitcode({sum, greater}, input_columns), context);
+  EXPECT_FALSE(llvm::verifyModule(*module, &llvm::errs()));
+  llvm::Function const* function = module->getFunction("project_row");
+  ASSERT_NE(function, nullptr);
+
+  std::size_t store_count   = 0;
+  bool found_bool_extension = false;
+  for (llvm::BasicBlock const& block : *function) {
+    for (llvm::Instruction const& instruction : block) {
+      if (llvm::isa<llvm::StoreInst>(instruction)) { ++store_count; }
+      if (llvm::ZExtInst const* extension = llvm::dyn_cast<llvm::ZExtInst>(&instruction)) {
+        found_bool_extension = found_bool_extension || (extension->getSrcTy()->isIntegerTy(1) &&
+                                                        extension->getDestTy()->isIntegerTy(8));
+      }
+    }
+  }
+  EXPECT_EQ(store_count, 2u);
+  EXPECT_TRUE(found_bool_extension);
 }
 
 dbcompiler::AggregationNode::Aggregate make_sum(dbcompiler::SizeType column_idx, int32_t scale)
@@ -888,10 +922,13 @@ TEST(LlvmEmitterTest, ColumnComparisonEmitsGepLoadChain)
   EXPECT_NE(text.find("icmp sgt i32"), std::string::npos);
 }
 
-TEST(LlvmEmitterTest, BoolColumnRefRootStillRejectedUntilBoolLoadsAreImplemented)
+TEST(LlvmEmitterTest, BoolColumnRefLoadsByteStorageAsCondition)
 {
   dbcompiler::ColumnRefExpression bool_col{0u, dbcompiler::DataType{dbcompiler::DataType::BOOL}};
-  EXPECT_THROW(emit_text(bool_col), dbcompiler::NotImplementedError);
+  EXPECT_TRUE(emit_and_verify(bool_col));
+  std::string const text = emit_text(bool_col);
+  EXPECT_NE(text.find("load i8"), std::string::npos);
+  EXPECT_NE(text.find("icmp ne i8"), std::string::npos);
 }
 
 // INT64 column comparison: load + literal materialize at i64 width, icmp is i64.

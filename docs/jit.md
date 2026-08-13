@@ -9,7 +9,7 @@ The sections below describe the precompiled-kernel approach in detail. See [Oper
 
 ## Ahead-of-time: kernel LTO-IR objects
 
-Each operator has one or more `.cu` kernel files that are compiled to LTO-IR object files at build time by CMake. These kernels declare `extern "C" __device__` function stubs for the runtime JIT compilation fragments and call them as needed. For example, the filter kernel declares:
+Each operator has one or more `.cu` kernel files that are compiled to LTO-IR object files at build time. These kernels declare `extern "C" __device__` function stubs for the runtime JIT compilation fragments and call them as needed. For example, the filter kernel declares:
 
 ```cuda
 extern "C" __device__ uint32_t filter_predicate(
@@ -18,11 +18,43 @@ extern "C" __device__ uint32_t filter_predicate(
 
 This dual-index ABI allows buffers staged into the shared-memory tile read at `local_idx`, everything else from global memory at `global_idx`, and `ColumnLayout` carries the per-buffer compression metadata so the fragment can decode bitpacked data in place. The kernel itself handles tile iteration, TMA staging, warp-level ballot, and atomic output compaction. It calls `filter_predicate()` per row but does not define it -- that symbol is resolved at link time. Zero means false and any nonzero value means true.
 
-LLVM-backed Boolean fragments use a 32-bit result at the external boundary even though LLVM represents their internal conditions as `i1`. libNVVM and nvcc/NVRTC lower a C++ `bool` boundary differently enough that an `i1` definition linked to an nvcc-built declaration can remain an out-of-line indirect call under LTO. Using an exact 32-bit ABI on every producer and consumer lets nvJitLink inline the fragment; LLVM emitters zero-extend only the final result.
+LLVM-backed Boolean fragments use a 32-bit result at the external boundary even though LLVM represents their internal conditions as `i1`. libNVVM and nvcc/NVRTC lower a C++ `bool` boundary differently enough that an `i1` definition linked to an nvcc-built declaration may not inline properly under LTO. Using an exact 32-bit ABI on every producer and consumer lets nvJitLink inline the fragment; LLVM emitters zero-extend only the final result.
 
-## Authoring fragments: FragmentBuilder
+## Authoring runtime fragments
 
-Fragment sources are generated, not hand-written. `FragmentBuilder` (`include/dbcompiler/codegen/fragment_builder.hpp`) emits the `extern "C"` wrapper, the includes, and one typed local per column the fragment reads; the caller supplies only the body, as verbatim CUDA over those locals. This keeps slot indices, element casts, staging, and codec decoding out of query code:
+A runtime fragment supplies the small piece of query-specific device logic that a precompiled operator kernel calls. DBCompiler can generate that logic as LLVM IR from an `Expression` tree or as CUDA source with `FragmentBuilder`. The two paths differ in how the computation is described, but they share the same description of the input columns and the same rules for reading them.
+
+### Describe columns before planning access
+
+The operator-facing input to code generation is a list of `ColumnDescriptor`s. A descriptor records a column's data type, whether rows reach it through a position list, and how its value and position-list streams are encoded. It is the stable contract between plan lowering, runtime layout construction, and either code-generation backend.
+
+Code generation turns those descriptors, together with the operator's preload choice, into `AccessPlan`s. An access plan is a derived implementation detail: it contains concrete `ColumnLayout` slot numbers, whether a read comes from shared or global memory, which codec to decode, and whether the row first gathers through a position list. Keeping this conversion inside code generation means callers do not reproduce layout arithmetic or accidentally compile a fragment for a different physical layout.
+
+Conceptually, both backends follow the same path:
+
+```text
+ColumnDescriptor list + operator preload choice
+               |
+       +-------+-------+
+       |               |
+       v               v
+  LLVM emitter    FragmentBuilder
+       |               |
+       +-------+-------+
+               |
+      shared access resolution
+               |
+               v
+ generated code with fixed routing
+```
+
+### LLVM fragments
+
+An operator-specific LLVM emitter accepts expressions and physical input descriptors, resolves column access, walks each `Expression` tree with `ExpressionCompiler`, and serializes the resulting `llvm::Module` to bitcode. The generated IR contains constant slot and routing decisions, while the linked precompiled kernel supplies the runtime buffer pointers and row indices through `ColumnLayout`. This boundary also leaves the descriptors available for checking that every column reference has a valid index and the same type as the physical input column at runtime. An `AccessPlan` alone cannot provide that check because it intentionally contains routing information rather than schema types.
+
+### NVRTC fragments
+
+`FragmentBuilder` (`include/dbcompiler/codegen/fragment_builder.hpp`) generates the `extern "C"` fragment around a small CUDA body supplied by the caller. It accepts the same descriptors plus any preload columns, then uses the shared access resolver to hide slot indices, element casts, staging, position-list gathers, and codec decoding from query code:
 
 ```cpp
 FragmentBuilder{FragmentKind::filter_predicate}
@@ -32,11 +64,9 @@ FragmentBuilder{FragmentKind::filter_predicate}
   .render("filter_predicate.cu");
 ```
 
-How a column is reached -- which `ColumnLayout` slot, from the staged tile or global memory, decoded or read directly, gathered through a position list or not -- is resolved from its `ColumnDescriptor` by `resolve_access` (`include/dbcompiler/codegen/access_plan.hpp`). That same routing core backs the LLVM backend's `DualIndexAccess`, so the IR and source-text paths cannot derive access differently for the same column. Because fragments are compiled per query after the schema is known, all of this is decided on the host and spliced in as constants.
+`bind` reads a column into a named local at the top of the fragment. When the body must control when a read occurs, such as a predicate that checks its most selective conjunct before loading another column, use `value_expression(column_idx)` at the desired point instead. Binding a STRING column also provides its variable-length byte base as `<name>_chars`.
 
-`bind` hoists a column's read into a named local at the top of the fragment. Where the body must control *when* a read happens -- a predicate whose conjuncts short-circuit most-selective-first, so later columns load only for surviving rows -- use `value_expression(column_idx)` and place the read yourself. A bound STRING column yields both its 8-byte StringView word and its varlen base as `<name>_chars`.
-
-Fragments that read no input columns (`aggregate_init`, `aggregate_merge`) and writes to a fragment's output columns (which go through the interleaved `void**` array, not `ColumnLayout`) stay plain source.
+Fragments that read no input columns, such as `aggregate_init` and `aggregate_merge`, need no input descriptors. Output writes use their own output layout and are handled separately from input access.
 
 ## Runtime: JIT compilation and linking
 

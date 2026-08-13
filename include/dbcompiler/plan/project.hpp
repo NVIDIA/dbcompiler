@@ -12,55 +12,71 @@
 
 #pragma once
 
-#include <dbcompiler/error.hpp>
 #include <dbcompiler/plan/base.hpp>
+#include <dbcompiler/plan/expression.hpp>
 #include <dbcompiler/types.hpp>
 
-#include <algorithm>
+#include <initializer_list>
 #include <memory>
-#include <utility>
+#include <variant>
 #include <vector>
 
 namespace dbcompiler {
 
 /**
- * @brief Selects and optionally reorders columns without changing the rows.
+ * @brief Selects, reorders, and computes columns.
  *
- * A project is a logical column-selection boundary. Lowering may implement it as a zero-copy
- * streaming operator or push it into an adjacent operator that can avoid producing unused
- * columns.
+ * An index output moves the corresponding input column into the result without copying it. An
+ * expression output is evaluated for every input row into a newly allocated column. Outputs may
+ * freely interleave the two forms. Lowering may push an index-only project into an adjacent
+ * operator that can avoid producing unused columns.
  */
 class ProjectNode : public PlanNode {
  public:
+  /// One output position: either a zero-based input index or a computed expression.
+  using Projection = std::variant<SizeType, std::shared_ptr<Expression const>>;
+
   /**
-   * @brief Constructs a projection over `input`.
+   * @brief Constructs an index-only projection over `input`.
    *
    * @param[in] input          Input plan node.
    * @param[in] column_indices Zero-based input positions to keep, in output order.
    *
    * @throw LogicError if `input` is null, no columns are selected, or a position is duplicated.
    */
-  ProjectNode(std::shared_ptr<PlanNode const> input, std::vector<SizeType> column_indices)
-    : input_{std::move(input)}, column_indices_{std::move(column_indices)}
-  {
-    DBCOMPILER_EXPECTS(input_ != nullptr, "ProjectNode input must not be null");
-    DBCOMPILER_EXPECTS(!column_indices_.empty(), "ProjectNode must select at least one column");
-    for (SizeType column_idx = 0; column_idx < column_indices_.size(); ++column_idx) {
-      DBCOMPILER_EXPECTS(
-        std::find(column_indices_.begin(),
-                  column_indices_.begin() + column_idx,
-                  column_indices_[column_idx]) == column_indices_.begin() + column_idx,
-        "ProjectNode column positions must be unique");
-    }
-  }
+  ProjectNode(std::shared_ptr<PlanNode const> input, std::vector<SizeType> column_indices);
 
-  [[nodiscard]] PlanNode const& input() const { return *input_; }
+  /// Preserves the convenient `ProjectNode(input, {0, 2})` form without making it ambiguous with
+  /// the generalized vector overload.
+  ProjectNode(std::shared_ptr<PlanNode const> input,
+              std::initializer_list<SizeType> column_indices);
 
-  [[nodiscard]] std::vector<SizeType> const& column_indices() const { return column_indices_; }
+  /**
+   * @brief Constructs a generalized projection over `input`.
+   *
+   * @param[in] input       Input plan node.
+   * @param[in] projections Output positions. An integer selects and moves an input column; an
+   *                        expression computes a new column from the input row.
+   *
+   * @throw LogicError if `input` is null, no outputs are requested, an expression is null, or an
+   *        input position is selected more than once.
+   */
+  ProjectNode(std::shared_ptr<PlanNode const> input, std::vector<Projection> projections);
+
+  [[nodiscard]] PlanNode const& input() const;
+
+  [[nodiscard]] std::vector<Projection> const& projections() const;
+
+  /**
+   * @brief Returns whether every output selects an existing input column.
+   */
+  [[nodiscard]] bool is_index_only() const;
 
  private:
+  [[nodiscard]] static std::vector<Projection> to_projections(std::vector<SizeType> column_indices);
+
   std::shared_ptr<PlanNode const> input_;
-  std::vector<SizeType> column_indices_;
+  std::vector<Projection> projections_;
 };
 
 }  // namespace dbcompiler

@@ -344,6 +344,18 @@ class Column {
                 BufferMask buffers);
 
   /**
+   * @brief Retargets the stream on which this column's owning storage will be deallocated.
+   *
+   * Use this to order the column's destruction after asynchronous work still reading it, such as
+   * a kernel launched on `stream`, instead of synchronizing the host. Non-owning buffers have no
+   * storage to release and are unaffected. The position list is shared, so retargeting it also
+   * applies to every other column holding the same list.
+   *
+   * @param[in] stream CUDA stream on which the owning storage will be deallocated.
+   */
+  void set_stream(rmm::cuda_stream_view stream);
+
+  /**
    * @brief Rewrites an RLE column's position list to index its run values in place, deferring the
    *        dense gather to a later `materialize` (no values moved). RLE INT64 columns only for now.
    *

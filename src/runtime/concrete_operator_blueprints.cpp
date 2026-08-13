@@ -132,12 +132,26 @@ std::vector<PipelineId> MaterializeBlueprint::execution_dependencies() const
 { return input_storage_dependencies_; }
 
 ProjectBlueprint::ProjectBlueprint(std::vector<SizeType> column_indices)
-  : column_indices_{std::move(column_indices)}
+{
+  output_columns_.reserve(column_indices.size());
+  for (SizeType const column_idx : column_indices) {
+    output_columns_.push_back(ProjectColumn{ProjectColumn::Source::input_column, column_idx});
+  }
+}
+
+ProjectBlueprint::ProjectBlueprint(NvvmSource source,
+                                   std::vector<ProjectColumn> output_columns,
+                                   std::vector<DataType> computed_column_types)
+  : output_columns_{std::move(output_columns)},
+    computed_column_types_{std::move(computed_column_types)},
+    code_{std::make_unique<ProjectCodeContainer>(std::move(source))}
 {
 }
 
+CodeContainer* ProjectBlueprint::code_container() { return code_.get(); }
+
 std::unique_ptr<Operator> ProjectBlueprint::make_operator(RunContext const& /* context */) const
-{ return std::make_unique<ProjectOperator>(column_indices_); }
+{ return std::make_unique<ProjectOperator>(code_.get(), output_columns_, computed_column_types_); }
 
 JoinBuildBlueprint::JoinBuildBlueprint(NvvmSource hasher_source,
                                        JoinBuildSide build_side,

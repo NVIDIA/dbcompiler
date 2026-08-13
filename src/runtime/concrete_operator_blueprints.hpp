@@ -128,11 +128,17 @@ class MaterializeBlueprint : public OperatorBlueprint {
 class ProjectBlueprint : public OperatorBlueprint {
  public:
   explicit ProjectBlueprint(std::vector<SizeType> column_indices);
+  ProjectBlueprint(NvvmSource source,
+                   std::vector<ProjectColumn> output_columns,
+                   std::vector<DataType> computed_column_types);
 
+  [[nodiscard]] CodeContainer* code_container() override;
   [[nodiscard]] std::unique_ptr<Operator> make_operator(RunContext const& context) const override;
 
  private:
-  std::vector<SizeType> column_indices_;
+  std::vector<ProjectColumn> output_columns_;
+  std::vector<DataType> computed_column_types_;
+  std::unique_ptr<ProjectCodeContainer> code_;
 };
 
 class JoinBuildBlueprint : public OperatorBlueprint {

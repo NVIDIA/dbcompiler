@@ -341,6 +341,14 @@ void Column::relocate(rmm::cuda_stream_view stream,
   }
 }
 
+void Column::set_stream(rmm::cuda_stream_view stream)
+{
+  data_.set_stream(stream);
+  varlen_.set_stream(stream);
+  validity_.set_stream(stream);
+  if (pos_list_ != nullptr) { pos_list_->set_stream(stream); }
+}
+
 ColumnContents Column::release()
 {
   return {type_,

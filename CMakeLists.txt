@@ -186,6 +186,7 @@ add_library(dbcompiler
   src/operator/sort/sort_helper.cu
   src/operator/table_scan/table_scan.cpp
   src/plan/aggregate.cpp
+  src/plan/project.cpp
   src/llvm/aggregate_common.cpp
   src/llvm/aggregate_layout.cpp
   src/llvm/column_access.cpp
@@ -195,6 +196,7 @@ add_library(dbcompiler
   src/llvm/hash.cpp
   src/llvm/join.cpp
   src/llvm/module.cpp
+  src/llvm/project.cpp
   src/llvm/reduce.cpp
   src/llvm/row_comparator.cpp
   src/llvm/sort.cpp
@@ -291,6 +293,7 @@ set(DBCOMPILER_KERNEL_SOURCES
   src/operator/local_groupby/preagg_mapping_kernel.cu
   src/operator/local_groupby/preagg_dict_aggregate_kernel.cu
   src/operator/local_groupby/preagg_dict_aggregate_filtered_kernel.cu
+  src/operator/project/project_kernel.cu
   src/operator/reduce/reduce_kernel.cu
   src/operator/reduce/reduce_unfiltered_kernel.cu
   src/operator/sort/sort_kernel.cu
@@ -321,6 +324,7 @@ function(set_kernel_object_paths variable_prefix source_path)
 endfunction()
 
 set_kernel_object_paths(FILTER_KERNEL src/operator/filter/filter_kernel.cu)
+set_kernel_object_paths(PROJECT_KERNEL src/operator/project/project_kernel.cu)
 set_kernel_object_paths(REDUCE_FILTERED_KERNEL src/operator/reduce/reduce_kernel.cu)
 set_kernel_object_paths(REDUCE_UNFILTERED_KERNEL
                         src/operator/reduce/reduce_unfiltered_kernel.cu)
@@ -363,6 +367,8 @@ set_kernel_object_paths(SORT_KERNEL src/operator/sort/sort_kernel.cu)
 target_compile_definitions(dbcompiler PRIVATE
   FILTER_KERNEL_LTOIR_PATH="${FILTER_KERNEL_LTOIR_PATH}"
   FILTER_KERNEL_RELOC_PATH="${FILTER_KERNEL_RELOC_PATH}"
+  PROJECT_KERNEL_LTOIR_PATH="${PROJECT_KERNEL_LTOIR_PATH}"
+  PROJECT_KERNEL_RELOC_PATH="${PROJECT_KERNEL_RELOC_PATH}"
   REDUCE_FILTERED_KERNEL_LTOIR_PATH="${REDUCE_FILTERED_KERNEL_LTOIR_PATH}"
   REDUCE_FILTERED_KERNEL_RELOC_PATH="${REDUCE_FILTERED_KERNEL_RELOC_PATH}"
   REDUCE_UNFILTERED_KERNEL_LTOIR_PATH="${REDUCE_UNFILTERED_KERNEL_LTOIR_PATH}"

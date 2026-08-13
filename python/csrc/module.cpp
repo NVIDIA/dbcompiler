@@ -55,6 +55,7 @@
 #include <nanobind/stl/optional.h>
 #include <nanobind/stl/pair.h>
 #include <nanobind/stl/string.h>
+#include <nanobind/stl/variant.h>
 #include <nanobind/stl/vector.h>
 
 #include <cstdint>
@@ -62,6 +63,7 @@
 #include <optional>
 #include <string>
 #include <utility>
+#include <variant>
 #include <vector>
 
 namespace nb = nanobind;
@@ -593,12 +595,23 @@ NB_MODULE(_native, m)
 
   m.def(
     "project_node",
-    [](PyPlanNode const& input, std::vector<dbcompiler::SizeType> column_indices) {
+    [](PyPlanNode const& input,
+       std::vector<std::variant<dbcompiler::SizeType, PyExpression>> const& projections) {
+      std::vector<dbcompiler::ProjectNode::Projection> core_projections;
+      core_projections.reserve(projections.size());
+      for (std::variant<dbcompiler::SizeType, PyExpression> const& projection : projections) {
+        if (dbcompiler::SizeType const* column_idx =
+              std::get_if<dbcompiler::SizeType>(&projection)) {
+          core_projections.emplace_back(*column_idx);
+        } else {
+          core_projections.emplace_back(std::get<PyExpression>(projection).expression);
+        }
+      }
       return PyPlanNode{
-        std::make_shared<dbcompiler::ProjectNode>(input.node, std::move(column_indices))};
+        std::make_shared<dbcompiler::ProjectNode>(input.node, std::move(core_projections))};
     },
     "input"_a,
-    "column_indices"_a);
+    "projections"_a);
 
   m.def(
     "aggregation_node",

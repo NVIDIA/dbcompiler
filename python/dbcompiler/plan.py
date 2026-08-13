@@ -253,9 +253,12 @@ class ReusableMaterializeNode(PlanNode):
 
 
 class ProjectNode(PlanNode):
-    """Select and optionally reorder columns without changing the rows.
+    """Select, reorder, and compute columns.
 
-    Lowering may push a project into a join so unused build outputs are never produced.
+    Names and integer positions move existing input columns without copying them. Expressions are
+    evaluated into new dense columns and use their alias, if any, as the output name. The two forms
+    may be freely interleaved. Lowering may push an index-only project into a join so unused build
+    outputs are never produced.
     """
 
     __slots__ = ()
@@ -263,16 +266,38 @@ class ProjectNode(PlanNode):
     def __init__(
         self,
         input: PlanNode,  # noqa: A002 - mirrors the C++ parameter name
-        columns: Iterable[str | int],
+        columns: Iterable[str | int | Expression],
     ):
-        column_indices = [input.column_index(column) for column in columns]
-        if not column_indices:
-            raise ValueError("ProjectNode must select at least one column")
-        if len(set(column_indices)) != len(column_indices):
-            raise ValueError("ProjectNode columns must be unique")
+        requested_columns = list(columns)
+        if not requested_columns:
+            raise ValueError("ProjectNode must produce at least one column")
+
+        expression_builder = _NativeExpressionBuilder(
+            {input: dbcompiler._native.ExpressionInputSide.UNSCOPED}
+        )
+        native_projections: list[object] = []
+        output_columns: list[OutputColumn] = []
+        selected_indices: set[int] = set()
+        for output_idx, column in enumerate(requested_columns):
+            if isinstance(column, Expression):
+                native_projections.append(
+                    expression_builder.build(
+                        column, f"project expression at output position {output_idx}"
+                    )
+                )
+                output_columns.append(OutputColumn(column.name, column.data_type))
+                continue
+
+            column_idx = input.column_index(column)
+            if column_idx in selected_indices:
+                raise ValueError("ProjectNode input columns must be unique")
+            selected_indices.add(column_idx)
+            native_projections.append(column_idx)
+            output_columns.append(input.output_columns[column_idx])
+
         super().__init__(
-            dbcompiler._native.project_node(input._native, column_indices),
-            [input.output_columns[column_idx] for column_idx in column_indices],
+            dbcompiler._native.project_node(input._native, native_projections),
+            output_columns,
         )
 
 

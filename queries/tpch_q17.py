@@ -1,0 +1,89 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: LicenseRef-NvidiaProprietary
+#
+# NVIDIA CORPORATION, its affiliates and licensors retain all intellectual
+# property and proprietary rights in and to this material, related
+# documentation and any modifications thereto. Any use, reproduction,
+# disclosure or distribution of this material and related documentation
+# without an express license agreement from NVIDIA CORPORATION is prohibited.
+
+"""TPC-H Query 17 plan for the shared Python TPC-H runner."""
+
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
+import dbcompiler as dbc
+
+if TYPE_CHECKING:
+    import tpch
+
+
+def build_query(builder: tpch.QueryBuilder) -> tpch.Query:
+    """Build Q17 with the filtered lineitems shared by the aggregate and final join."""
+    part_scan = builder.scan("part", ["p_partkey", "p_brand", "p_container"])
+    qualifying_parts = dbc.FilterNode(
+        part_scan,
+        (part_scan.column("p_brand") == dbc.lit_string("Brand#23"))
+        & (part_scan.column("p_container") == dbc.lit_string("MED BOX")),
+    )
+    qualifying_parts = dbc.ProjectNode(qualifying_parts, ["p_partkey"])
+
+    lineitem_scan = builder.scan(
+        "lineitem", ["l_partkey", "l_quantity", "l_extendedprice"]
+    )
+    part_join = dbc.InnerJoinNode(
+        left=lineitem_scan,
+        right=qualifying_parts,
+        left_keys=[lineitem_scan.column("l_partkey")],
+        right_keys=[qualifying_parts.column("p_partkey")],
+        strategy=dbc.InnerJoinStrategy.DISTINCT_RIGHT_KEYS,
+    )
+    qualifying_lineitems = dbc.ProjectNode(
+        part_join, ["l_partkey", "l_quantity", "l_extendedprice"]
+    )
+    qualifying_lineitems = dbc.ReusableMaterializeNode(qualifying_lineitems)
+
+    quantity_statistics = dbc.AggregationNode(
+        input=qualifying_lineitems,
+        keys=[qualifying_lineitems.column("l_partkey").alias("l_partkey")],
+        aggregates=[
+            dbc.sum(qualifying_lineitems.column("l_quantity")).alias("sum_quantity"),
+            dbc.count().alias("quantity_count"),
+        ],
+        strategy=dbc.GroupbyStrategy.GLOBAL_ONLY,
+    )
+
+    # For every nonempty group, q < 0.2 * AVG(q) is equivalent to
+    # q * COUNT(*) * 5 < SUM(q). This avoids truncating the DECIMAL64 average before the strict
+    # comparison while keeping both sides of the comparison at scale two.
+    scaled_quantity = (
+        qualifying_lineitems.column("l_quantity")
+        * dbc.cast_decimal64(quantity_statistics.column("quantity_count"), 0)
+        * dbc.lit_decimal64(5, 0)
+    )
+    below_average_join = dbc.InnerJoinNode(
+        left=qualifying_lineitems,
+        right=quantity_statistics,
+        left_keys=[qualifying_lineitems.column("l_partkey")],
+        right_keys=[quantity_statistics.column("l_partkey")],
+        residual_predicate=(
+            scaled_quantity < quantity_statistics.column("sum_quantity")
+        ),
+        strategy=dbc.InnerJoinStrategy.DISTINCT_RIGHT_KEYS,
+    )
+    qualifying_prices = dbc.ProjectNode(below_average_join, ["l_extendedprice"])
+
+    total_price = dbc.AggregationNode(
+        input=qualifying_prices,
+        aggregates=[
+            dbc.sum(qualifying_prices.column("l_extendedprice")).alias("price_sum")
+        ],
+    )
+    average_yearly = (
+        total_price.column("price_sum") / dbc.lit_decimal64(7, 0)
+    ).alias("avg_yearly")
+    result = dbc.ProjectNode(total_price, [average_yearly])
+    # A sort is also the terminal result sink; for this scalar query it preserves the single row.
+    result = dbc.SortNode(result, ["avg_yearly"])
+    return builder.query(result)

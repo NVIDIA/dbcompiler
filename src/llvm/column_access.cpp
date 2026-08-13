@@ -268,7 +268,9 @@ llvm::Value* DualIndexAccess::emit_column_data(llvm::IRBuilder<>& builder,
                      NotImplementedError);
 
   auto& context       = builder.getContext();
-  llvm::Type* elem_ty = fixed_width_llvm_type(context, column_ref_expr.type());
+  llvm::Type* elem_ty = column_ref_expr.type().type_id() == DataType::BOOL
+                          ? llvm::Type::getInt8Ty(context)
+                          : fixed_width_llvm_type(context, column_ref_expr.type());
   auto* ptr_ty        = llvm::PointerType::get(context, /*AddrSpace=*/0);
   auto* i32_ty        = llvm::Type::getInt32Ty(context);
   auto* i64_ty        = llvm::Type::getInt64Ty(context);

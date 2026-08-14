@@ -406,4 +406,43 @@ extern "C" __device__ void aggregate_update(ColumnLayout const* cols,
   EXPECT_EQ(device_sum, expected_sum);
 }
 
+// A LINEAR column staged and decoded from the shared tile, where the residual comes from the
+// tile-local row and the line from the global row. A line evaluated at the wrong row shifts every
+// tile but the first, which the total catches.
+TEST_F(TmaPreloadTest, LinearDataPreloadDecode)
+{
+  constexpr dbcompiler::SizeType num_rows = 4 * 1024 + 7;
+  std::vector<int64_t> values(num_rows);
+  int64_t expected_sum = 0;
+  for (dbcompiler::SizeType row_idx = 0; row_idx < num_rows; ++row_idx) {
+    values[row_idx] = 5'000'000'000 + 12'345 * row_idx - static_cast<int64_t>(row_idx % 811);
+    expected_sum += values[row_idx];
+  }
+
+  std::string const update_src = R"(
+#include <dbcompiler/compression/linear_device.cuh>
+
+using namespace dbcompiler;
+
+extern "C" __device__ void aggregate_update(ColumnLayout const* cols,
+                                            void const* shared_base,
+                                            unsigned int local_idx,
+                                            unsigned int global_idx,
+                                            void* aggregate) {
+  long long const value = decode_linear_slot_i64(
+    cols, preload_slot_ptr(cols, shared_base, 0u), 0u, local_idx, global_idx);
+  atomicAdd(static_cast<unsigned long long*>(aggregate),
+            static_cast<unsigned long long>(value));
+}
+)";
+
+  std::vector<std::unique_ptr<dbcompiler::Column>> columns;
+  columns.push_back(dbcompiler::test::make_linear_int64_column(values, stream(), mr()));
+  ASSERT_GT(columns.back()->data_sequence().slot(0).metadata.linear.bit_width, 0u);
+  auto input = std::make_unique<dbcompiler::Table>(num_rows, std::move(columns));
+
+  int64_t const device_sum = run_sum_reduce(std::move(input), {0u}, update_src);
+  EXPECT_EQ(device_sum, expected_sum);
+}
+
 }  // namespace

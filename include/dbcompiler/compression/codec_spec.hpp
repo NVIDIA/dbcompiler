@@ -42,6 +42,11 @@ struct ForBitpackSpec {};
  */
 struct DeltaBitpackSpec {};
 
+/**
+ * @brief Describes a whole-column LINEAR sequence.
+ *
+ * Each row stores a bit-packed residual from `slope * row + intercept`.
+ */
 struct LinearSpec {};
 
 /**
@@ -66,7 +71,7 @@ enum class CodecKind {
 
 /// @brief Identifies the access pattern supported by an encoding.
 enum class AccessClass {
-  random,      ///< O(1), e.g. a plain or FOR-bitpacked leaf.
+  random,      ///< O(1), e.g. a plain, FOR-bitpacked, or LINEAR leaf.
   searchable,  ///< O(log n), e.g. RLE resolved by binary search over its run ends.
   sequential,  ///< Neither; the row's value cannot be reached without reading what precedes it.
 };
@@ -190,6 +195,7 @@ class CodecSpec {
 /// @brief Returns the shared spec for an adjacent-delta bit-packed sequence.
 [[nodiscard]] std::shared_ptr<CodecSpec const> delta_bitpack_spec();
 
+/// @brief Returns the shared spec for a LINEAR sequence.
 [[nodiscard]] std::shared_ptr<CodecSpec const> linear_spec();
 
 /**

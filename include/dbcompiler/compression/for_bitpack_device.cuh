@@ -12,20 +12,18 @@
 
 #pragma once
 
-// Device-side whole-column FOR + bit-packing helpers, shared verbatim by the precompiled reduce
-// kernel and the JIT (NVRTC) query fragments. Only built-in integer types are used (no `__int128`,
-// which NVRTC rejects without an extra flag) so the header stays a valid NVRTC include. The blob
-// layout mirrors `compression/for_bitpack.hpp`; keep both in sync.
+// Device-side bit-packed residual unpackers and whole-column FOR decoders, shared by precompiled
+// kernels and NVRTC fragments.
 
 #include <dbcompiler/nvrtc/table.cuh>
 
 namespace dbcompiler {
 
-/// Unpacks the raw delta at `idx` from a 32-bit-codec packed stream (LSB-first, `bit_width` bits
+/// Unpacks the residual at `idx` from a 32-bit-codec packed stream (LSB-first, `bit_width` bits
 /// per value). `packed_base` may point at shared (preload) or global (column start) memory.
-__device__ inline unsigned int for_bitpack_unpack_delta_i32(void const* packed_base,
-                                                            unsigned int bit_width,
-                                                            unsigned int idx)
+__device__ inline unsigned int unpack_bitpacked_residual_i32(void const* packed_base,
+                                                             unsigned int bit_width,
+                                                             unsigned int idx)
 {
   if (bit_width == 0) { return 0u; }
   unsigned int const* words          = static_cast<unsigned int const*>(packed_base);
@@ -39,12 +37,12 @@ __device__ inline unsigned int for_bitpack_unpack_delta_i32(void const* packed_b
   return static_cast<unsigned int>(combined >> bit_in_word) & mask;
 }
 
-/// Unpacks the raw delta at `idx` from a 64-bit-codec packed stream. A <=64-bit delta at any bit
+/// Unpacks the residual at `idx` from a 64-bit-codec packed stream. A <=64-bit residual at any bit
 /// spans at most three 32-bit words; they are stitched with 64-bit arithmetic (no `__int128`): the
 /// low two words cover all but the top `bit_in_word` bits, which come from the third word.
-__device__ inline unsigned long long for_bitpack_unpack_delta_i64(void const* packed_base,
-                                                                  unsigned int bit_width,
-                                                                  unsigned int idx)
+__device__ inline unsigned long long unpack_bitpacked_residual_i64(void const* packed_base,
+                                                                   unsigned int bit_width,
+                                                                   unsigned int idx)
 {
   if (bit_width == 0) { return 0ull; }
   unsigned int const* words          = static_cast<unsigned int const*>(packed_base);
@@ -70,7 +68,7 @@ __device__ inline int decode_for_bitpack_i32(void const* packed_base,
                                              unsigned int bit_width,
                                              unsigned int idx)
 {
-  unsigned int const delta = for_bitpack_unpack_delta_i32(packed_base, bit_width, idx);
+  unsigned int const delta = unpack_bitpacked_residual_i32(packed_base, bit_width, idx);
   return static_cast<int>(static_cast<unsigned int>(static_cast<int>(min_val)) + delta);
 }
 
@@ -80,7 +78,7 @@ __device__ inline long long decode_for_bitpack_i64(void const* packed_base,
                                                    unsigned int bit_width,
                                                    unsigned int idx)
 {
-  unsigned long long const delta = for_bitpack_unpack_delta_i64(packed_base, bit_width, idx);
+  unsigned long long const delta = unpack_bitpacked_residual_i64(packed_base, bit_width, idx);
   return static_cast<long long>(static_cast<unsigned long long>(min_val) + delta);
 }
 

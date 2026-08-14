@@ -48,7 +48,7 @@ __device__ long long read_run_value(ColumnLayout const& cols,
   if constexpr (codec == CodecKind::plain) {
     return static_cast<long long const*>(base)[run_idx];
   } else if constexpr (codec == CodecKind::linear) {
-    return decode_linear_slot_i64(&cols, base, rle_run_values_offset, run_idx);
+    return decode_linear_slot_i64(&cols, base, rle_run_values_offset, run_idx, run_idx);
   } 
 }
 

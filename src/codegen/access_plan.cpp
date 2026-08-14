@@ -86,6 +86,9 @@ AccessPlan resolve_access(ColumnDescriptor const& descriptor,
                        "resolve_access: gathering from a compressed data buffer is not supported",
                        NotImplementedError);
 
+    DBCOMPILER_EXPECTS(descriptor.pos_list_spec->kind() != CodecKind::linear,
+                       "resolve_access: LINEAR position lists are not supported",
+                       NotImplementedError);
     plan.route    = AccessRoute::gather_pos_list;
     plan.row_slot = {.slot_idx  = slots.pos_list,
                      .preloaded = preloaded,

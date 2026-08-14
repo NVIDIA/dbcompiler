@@ -71,16 +71,13 @@ std::pair<llvm::Value*, llvm::Value*> load_comp_metadata(llvm::IRBuilder<>& buil
   return {min_val, bit_width};
 }
 
-/// Emits IR decoding a FOR-bitpacked value of `elem_ty` (i32 or i64) at `idx` from `packed_base`
-/// using runtime `(min_val, bit_width)`. Mirrors decode_for_bitpack_{i32,i64} in
-/// `compression/for_bitpack_device.cuh`. A `bit_width == 0` constant column returns `min_val`
-/// without reading the (empty) packed region.
-llvm::Value* emit_for_bitpack_decode(llvm::IRBuilder<>& builder,
+/// Unpacks an unsigned bit-packed residual as i64. FOR and LINEAR decoders share this layout.
+/// A zero-width residual returns zero without reading the empty payload.
+llvm::Value* emit_bitpacked_residual(llvm::IRBuilder<>& builder,
                                      llvm::Value* packed_base,
                                      llvm::Value* idx,
-                                     llvm::Value* min_val,
                                      llvm::Value* bit_width,
-                                     llvm::Type* elem_ty)
+                                     bool is_wide)
 {
   auto& context = builder.getContext();
   auto* i32_ty  = llvm::Type::getInt32Ty(context);
@@ -88,17 +85,8 @@ llvm::Value* emit_for_bitpack_decode(llvm::IRBuilder<>& builder,
   auto* func    = builder.GetInsertBlock()->getParent();
 
   auto const i64 = [&](std::int64_t value) { return llvm::ConstantInt::get(i64_ty, value); };
-  // The FOR-bitpack codec only encodes 32-bit and 64-bit values, so only those element types
-  // decode.
-  DBCOMPILER_EXPECTS(elem_ty == i32_ty || elem_ty == i64_ty,
-                     "FOR-bitpack decode supports only 32-bit and 64-bit element types",
-                     NotImplementedError);
 
-  // Only an i64 delta can cross a third 32-bit word. So the third-word read is emitted
-  // only for the i64 path.
-  bool const is_wide = (elem_ty == i64_ty);
-
-  // bit_width == 0 means every value equals min_val and the packed region is empty.
+  // bit_width == 0 means every value equals its reference and the packed region is empty.
   // Short-circuit before any load so a zero-payload constant column is never dereferenced.
   auto* bit_width_is_zero =
     builder.CreateICmpEQ(bit_width, llvm::ConstantInt::get(i32_ty, 0), "fbp_bit_width_is_zero");
@@ -159,7 +147,7 @@ llvm::Value* emit_for_bitpack_decode(llvm::IRBuilder<>& builder,
     builder.CreateBr(merge_block);
   }
 
-  // merge_block: pick the raw delta from whichever path ran, mask to bit_width, add min_val.
+  // merge_block: pick the raw field from whichever path ran and mask it to bit_width.
   builder.SetInsertPoint(merge_block);
   auto* raw_delta = builder.CreatePHI(i64_ty, is_wide ? 3 : 2, "fbp_raw_delta");
   raw_delta->addIncoming(i64(0), entry_block);
@@ -176,11 +164,95 @@ llvm::Value* emit_for_bitpack_decode(llvm::IRBuilder<>& builder,
   auto* one_shifted = builder.CreateShl(i64(1), safe_shift, "fbp_one_shifted");
   auto* mask_small  = builder.CreateSub(one_shifted, i64(1), "fbp_mask_small");
   auto* mask        = builder.CreateSelect(bit_width_ge_64, i64(-1), mask_small, "fbp_mask");
-  // full = min_val + (raw_delta & mask)
-  auto* delta = builder.CreateAnd(raw_delta, mask, "fbp_delta");
-  auto* full  = builder.CreateAdd(min_val, delta, "fbp_full");
+  // delta = raw_delta & mask
+  return builder.CreateAnd(raw_delta, mask, "fbp_delta");
+}
+
+/// Decodes a FOR-bitpacked i32 or i64 value as `min_val + residual`.
+llvm::Value* emit_for_bitpack_decode(llvm::IRBuilder<>& builder,
+                                     llvm::Value* packed_base,
+                                     llvm::Value* idx,
+                                     llvm::Value* min_val,
+                                     llvm::Value* bit_width,
+                                     llvm::Type* elem_ty)
+{
+  auto& context = builder.getContext();
+  auto* i32_ty  = llvm::Type::getInt32Ty(context);
+  auto* i64_ty  = llvm::Type::getInt64Ty(context);
+  // The FOR-bitpack codec only encodes 32-bit and 64-bit values, so only those element types
+  // decode.
+  DBCOMPILER_EXPECTS(elem_ty == i32_ty || elem_ty == i64_ty,
+                     "FOR-bitpack decode supports only 32-bit and 64-bit element types",
+                     NotImplementedError);
+
+  // Only an i64 delta can cross a third 32-bit word.
+  bool const is_wide = (elem_ty == i64_ty);
+  llvm::Value* delta = emit_bitpacked_residual(builder, packed_base, idx, bit_width, is_wide);
+  // full = min_val + delta
+  auto* full = builder.CreateAdd(min_val, delta, "fbp_full");
   if (is_wide) { return full; }
   return builder.CreateTrunc(full, elem_ty, "fbp_value");
+}
+
+/// Runtime parameters for LINEAR.
+struct LinearParams {
+  llvm::Value* intercept;  ///< i64: b in `a * row + b`.
+  llvm::Value* bit_width;  ///< i32: bits per packed residual; 0 for an exactly linear column.
+  llvm::Value* slope;      ///< i64: a in `a * row + b`.
+};
+
+/// Loads LINEAR parameters from the LLVM `ColumnLayout` mirror.
+LinearParams load_linear_metadata(llvm::IRBuilder<>& builder, llvm::Value* cols, unsigned slot_idx)
+{
+  auto& context   = builder.getContext();
+  auto* i32_ty    = llvm::Type::getInt32Ty(context);
+  auto* i64_ty    = llvm::Type::getInt64Ty(context);
+  auto* layout_ty = column_layout_struct_type(context);
+  auto* zero      = llvm::ConstantInt::get(i32_ty, 0);
+  auto* one       = llvm::ConstantInt::get(i32_ty, 1);
+  auto* two       = llvm::ConstantInt::get(i32_ty, 2);
+  auto* three     = llvm::ConstantInt::get(i32_ty, 3);
+  auto* slot      = llvm::ConstantInt::get(i32_ty, slot_idx);
+
+  auto* intercept_ptr =
+    builder.CreateInBoundsGEP(layout_ty, cols, {zero, two, slot, zero}, "lin_intercept_ptr");
+  auto* bit_width_ptr =
+    builder.CreateInBoundsGEP(layout_ty, cols, {zero, two, slot, one}, "lin_bit_width_ptr");
+  auto* slope_ptr =
+    builder.CreateInBoundsGEP(layout_ty, cols, {zero, two, slot, three}, "lin_slope_ptr");
+  return {builder.CreateLoad(i64_ty, intercept_ptr, "lin_intercept"),
+          builder.CreateLoad(i32_ty, bit_width_ptr, "lin_bit_width"),
+          builder.CreateLoad(i64_ty, slope_ptr, "lin_slope")};
+}
+
+/// Decodes a LINEAR i32 or i64 value as `slope * row_idx + intercept + residual`.
+llvm::Value* emit_linear_decode(llvm::IRBuilder<>& builder,
+                                llvm::Value* payload_base,
+                                llvm::Value* residual_idx,
+                                llvm::Value* row_idx,
+                                LinearParams const& params,
+                                llvm::Type* elem_ty)
+{
+  auto& context = builder.getContext();
+  auto* i32_ty  = llvm::Type::getInt32Ty(context);
+  auto* i64_ty  = llvm::Type::getInt64Ty(context);
+  DBCOMPILER_EXPECTS(elem_ty == i32_ty || elem_ty == i64_ty,
+                     "LINEAR decode supports only 32-bit and 64-bit element types",
+                     NotImplementedError);
+  bool const is_wide = (elem_ty == i64_ty);
+
+  llvm::Value* residual =
+    emit_bitpacked_residual(builder, payload_base, residual_idx, params.bit_width, is_wide);
+
+  auto* idx64     = builder.CreateZExt(row_idx, i64_ty, "lin_idx64");
+  auto* scaled    = builder.CreateMul(params.slope, idx64, "lin_scaled");
+  auto* reference = builder.CreateAdd(scaled, params.intercept, "lin_reference");
+  // value = reference + residual, at the element's own width: a 32-bit column's line is evaluated
+  // in 64 bits but wraps at 32, so it is narrowed before the residual is added.
+  if (is_wide) { return builder.CreateAdd(reference, residual, "lin_value"); }
+  auto* reference32 = builder.CreateTrunc(reference, i32_ty, "lin_reference32");
+  auto* residual32  = builder.CreateTrunc(residual, i32_ty, "lin_residual32");
+  return builder.CreateAdd(reference32, residual32, "lin_value");
 }
 
 }  // namespace
@@ -254,9 +326,12 @@ llvm::Value* DualIndexAccess::emit_slot_value(llvm::IRBuilder<>& builder,
       return emit_for_bitpack_decode(
         builder, base_ptr, row_idx, metadata.first, metadata.second, elem_ty);
     }
+    case CodecKind::linear: {
+      LinearParams const params = load_linear_metadata(builder, cols_, slot_access.slot_idx);
+      return emit_linear_decode(builder, base_ptr, row_idx, global_idx_, params, elem_ty);
+    }
     case CodecKind::rle:
-    case CodecKind::delta_bitpack:
-    case CodecKind::linear: break;
+    case CodecKind::delta_bitpack: break;
   }
   throw NotImplementedError{"DualIndexAccess: unsupported slot codec"};
 }

@@ -17,53 +17,66 @@
 
 namespace dbcompiler {
 
-// Decodes one row of a LINEAR payload: unpack the residual at `idx`, then add the line's value
-// there. The payload is residuals only, so `payload_base` is where the bitstream starts and the
-// whole reference comes from `(slope, intercept)`. Unsigned arithmetic throughout, so a line that
-// runs above some of the column's values wraps back to the right answer.
+// LINEAR applies `slope * row + intercept` to the shared bit-packed residual layout. Staged
+// payloads use a tile-local residual index while the reference continues to use the global row.
+
+/// Computes the reference at `row_idx` with fixed-width wraparound.
+__device__ inline unsigned long long linear_reference(long long slope,
+                                                      long long intercept,
+                                                      unsigned int row_idx)
+{
+  return static_cast<unsigned long long>(slope) * static_cast<unsigned long long>(row_idx) +
+         static_cast<unsigned long long>(intercept);
+}
 
 __device__ inline int decode_linear_i32(void const* payload_base,
                                         long long slope,
                                         long long intercept,
                                         unsigned int bit_width,
-                                        unsigned int idx)
+                                        unsigned int residual_idx,
+                                        unsigned int row_idx)
 {
-  unsigned int const residual = for_bitpack_unpack_delta_i32(payload_base, bit_width, idx);
-  long long const reference   = slope * static_cast<long long>(idx) + intercept;
-  return static_cast<int>(static_cast<unsigned int>(static_cast<int>(reference)) + residual);
+  unsigned int const residual =
+    unpack_bitpacked_residual_i32(payload_base, bit_width, residual_idx);
+  unsigned int const reference =
+    static_cast<unsigned int>(linear_reference(slope, intercept, row_idx));
+  return static_cast<int>(reference + residual);
 }
 
 __device__ inline long long decode_linear_i64(void const* payload_base,
                                               long long slope,
                                               long long intercept,
                                               unsigned int bit_width,
-                                              unsigned int idx)
+                                              unsigned int residual_idx,
+                                              unsigned int row_idx)
 {
-  unsigned long long const residual = for_bitpack_unpack_delta_i64(payload_base, bit_width, idx);
-  unsigned long long const reference =
-    static_cast<unsigned long long>(slope) * static_cast<unsigned long long>(idx) +
-    static_cast<unsigned long long>(intercept);
-  return static_cast<long long>(reference + residual);
+  unsigned long long const residual =
+    unpack_bitpacked_residual_i64(payload_base, bit_width, residual_idx);
+  return static_cast<long long>(linear_reference(slope, intercept, row_idx) + residual);
 }
 
+/// Decodes a 32-bit LINEAR value.
 __device__ inline int decode_linear_slot_i32(ColumnLayout const* cols,
                                              void const* payload_base,
                                              unsigned int slot_idx,
-                                             unsigned int idx)
+                                             unsigned int residual_idx,
+                                             unsigned int row_idx)
 {
-  CompressionMetadata const metadata = cols->comp_metadata[slot_idx];
+  LinearMetadata const line = cols->comp_metadata[slot_idx].linear;
   return decode_linear_i32(
-    payload_base, metadata.linear.slope, metadata.linear.intercept, metadata.linear.bit_width, idx);
+    payload_base, line.slope, line.intercept, line.bit_width, residual_idx, row_idx);
 }
 
+/// Decodes a 64-bit LINEAR value.
 __device__ inline long long decode_linear_slot_i64(ColumnLayout const* cols,
                                                    void const* payload_base,
                                                    unsigned int slot_idx,
-                                                   unsigned int idx)
+                                                   unsigned int residual_idx,
+                                                   unsigned int row_idx)
 {
-  CompressionMetadata const metadata = cols->comp_metadata[slot_idx];
+  LinearMetadata const line = cols->comp_metadata[slot_idx].linear;
   return decode_linear_i64(
-    payload_base, metadata.linear.slope, metadata.linear.intercept, metadata.linear.bit_width, idx);
+    payload_base, line.slope, line.intercept, line.bit_width, residual_idx, row_idx);
 }
 
 }  // namespace dbcompiler

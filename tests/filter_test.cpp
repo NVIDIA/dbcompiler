@@ -1144,6 +1144,165 @@ TEST_F(FilterTest, BitpackedColumnPreloadedDecode)
   }
 }
 
+/// Builds the LLVM predicate `column 0 <op> literal` over a single LINEAR-encoded column.
+/// `preload_columns` must match the set the `FilterOperator` stages.
+dbcompiler::NvvmSource make_linear_ast_predicate(
+  dbcompiler::DataType column_type,
+  dbcompiler::BinaryOperator comparison,
+  dbcompiler::LiteralExpression literal,
+  std::vector<dbcompiler::SizeType> preload_columns = {})
+{
+  using namespace dbcompiler;
+  std::vector<ColumnDescriptor> const descriptors{
+    ColumnDescriptor{.type = column_type, .value_spec = linear_spec()}};
+  auto column = std::make_shared<ColumnRefExpression>(0u, column_type);
+  BinaryExpression predicate{
+    comparison, column, std::make_shared<LiteralExpression>(std::move(literal))};
+  return NvvmSource{
+    emit_filter_bitcode(predicate, make_access_plans(descriptors, std::move(preload_columns))),
+    "linear_predicate.bc"};
+}
+
+/// Row indices of `values` satisfying `predicate`, computed on the host from the values the encoder
+/// was given. Deliberately avoids `decode_linear()`, which would let a decoder bug pass unnoticed.
+template <typename T, typename Predicate>
+std::vector<dbcompiler::SizeType> expected_rows(std::vector<T> const& values, Predicate predicate)
+{
+  std::vector<dbcompiler::SizeType> rows;
+  for (std::size_t row_idx = 0; row_idx < values.size(); ++row_idx) {
+    if (predicate(values[row_idx])) { rows.push_back(static_cast<dbcompiler::SizeType>(row_idx)); }
+  }
+  return rows;
+}
+
+/// A declining column whose noise makes the encoder pick a negative slope and a residual width
+/// that is not a divisor of 32, so some residuals straddle a packed-word boundary.
+std::vector<int32_t> declining_under_noise(dbcompiler::SizeType num_rows)
+{
+  std::vector<int32_t> values(num_rows);
+  for (dbcompiler::SizeType row_idx = 0; row_idx < num_rows; ++row_idx) {
+    values[row_idx] = 1000000 - 37 * row_idx + (row_idx * 37 + 11) % 301;
+  }
+  return values;
+}
+
+/// Fails if the encoder stops producing the line `declining_under_noise` is written around, rather
+/// than letting the coverage silently thin out.
+void expect_negative_slope_with_cross_word_residuals(dbcompiler::Column const& column)
+{
+  dbcompiler::LinearMetadata const line = column.data_sequence().slot(0).metadata.linear;
+  EXPECT_LT(line.slope, 0);
+  ASSERT_GT(line.bit_width, 0u);
+  EXPECT_NE(32u % line.bit_width, 0u);
+}
+
+/// LINEAR INT32 read from global memory through generated LLVM IR.
+TEST_F(FilterTest, LinearInt32ColumnGlobalDecode)
+{
+  using namespace dbcompiler;
+  constexpr SizeType num_rows       = 5000;  // several tiles plus a ragged tail
+  constexpr int32_t threshold_value = 900000;
+
+  std::vector<int32_t> const col_data = declining_under_noise(num_rows);
+  FilterCodeContainer code{make_linear_ast_predicate(
+    DataType{DataType::INT32}, BinaryOperator::GREATER, LiteralExpression{threshold_value})};
+  code.compile();
+  print_jit_timings("LinearInt32ColumnGlobalDecode", code.jit_timings());
+  FilterOperator filter(&code);
+
+  std::vector<std::unique_ptr<Column>> columns;
+  columns.push_back(dbcompiler::test::make_linear_int32_column(col_data, stream(), mr()));
+  expect_negative_slope_with_cross_word_residuals(*columns.back());
+  auto table = std::make_unique<Table>(num_rows, std::move(columns));
+
+  std::unique_ptr<Table> result;
+  filter.execute(std::move(table), result, stream(), mr());
+
+  std::vector<SizeType> const expected =
+    expected_rows(col_data, [](int32_t value) { return value > threshold_value; });
+  ASSERT_NE(result, nullptr);
+  EXPECT_EQ(result->num_rows(), static_cast<SizeType>(expected.size()));
+  std::vector<SizeType> pos_list = get_pos_list(result->column(0), stream());
+  std::sort(pos_list.begin(), pos_list.end());
+  EXPECT_EQ(pos_list, expected);
+}
+
+/// The same column staged into shared memory, where the residual is read at the tile-local row
+/// while the line is evaluated at the global row. Reusing one index for both decodes every tile
+/// after the first against the wrong point on the line, so the surviving rows must match exactly.
+TEST_F(FilterTest, LinearInt32ColumnStagedDecode)
+{
+  using namespace dbcompiler;
+  constexpr SizeType num_rows       = 5000;
+  constexpr int32_t threshold_value = 900000;
+
+  std::vector<int32_t> const col_data = declining_under_noise(num_rows);
+  FilterCodeContainer code{make_linear_ast_predicate(DataType{DataType::INT32},
+                                                     BinaryOperator::GREATER,
+                                                     LiteralExpression{threshold_value},
+                                                     /*preload_columns=*/{0u})};
+  code.compile();
+  print_jit_timings("LinearInt32ColumnStagedDecode", code.jit_timings());
+  FilterOperator filter(&code, /*preload_columns=*/{0});
+
+  std::vector<std::unique_ptr<Column>> columns;
+  columns.push_back(dbcompiler::test::make_linear_int32_column(col_data, stream(), mr()));
+  expect_negative_slope_with_cross_word_residuals(*columns.back());
+  auto table = std::make_unique<Table>(num_rows, std::move(columns));
+
+  std::unique_ptr<Table> result;
+  filter.execute(std::move(table), result, stream(), mr());
+
+  std::vector<SizeType> const expected =
+    expected_rows(col_data, [](int32_t value) { return value > threshold_value; });
+  ASSERT_NE(result, nullptr);
+  EXPECT_EQ(result->num_rows(), static_cast<SizeType>(expected.size()));
+  std::vector<SizeType> pos_list = get_pos_list(result->column(0), stream());
+  std::sort(pos_list.begin(), pos_list.end());
+  EXPECT_EQ(pos_list, expected);
+}
+
+/// LINEAR INT64 over an exactly linear column, whose residual width is zero: the decode must
+/// return the line at full 64-bit width without touching the empty payload.
+TEST_F(FilterTest, LinearInt64ExactLineGlobalDecode)
+{
+  using namespace dbcompiler;
+  constexpr SizeType num_rows       = 3000;
+  constexpr int64_t first_value     = 4000000000000;
+  constexpr int64_t step            = -7777777;
+  constexpr int64_t threshold_value = 3990000000000;
+
+  std::vector<int64_t> col_data(num_rows);
+  for (SizeType row_idx = 0; row_idx < num_rows; ++row_idx) {
+    col_data[row_idx] = first_value + step * row_idx;
+  }
+
+  FilterCodeContainer code{make_linear_ast_predicate(
+    DataType{DataType::INT64}, BinaryOperator::LESS, LiteralExpression::int64(threshold_value))};
+  code.compile();
+  print_jit_timings("LinearInt64ExactLineGlobalDecode", code.jit_timings());
+  FilterOperator filter(&code);
+
+  std::vector<std::unique_ptr<Column>> columns;
+  columns.push_back(dbcompiler::test::make_linear_int64_column(col_data, stream(), mr()));
+  LinearMetadata const metadata = columns.back()->data_sequence().slot(0).metadata.linear;
+  ASSERT_EQ(metadata.bit_width, 0u);
+  ASSERT_EQ(metadata.slope, step);
+  auto table = std::make_unique<Table>(num_rows, std::move(columns));
+
+  std::unique_ptr<Table> result;
+  filter.execute(std::move(table), result, stream(), mr());
+
+  std::vector<SizeType> const expected =
+    expected_rows(col_data, [](int64_t value) { return value < threshold_value; });
+  ASSERT_NE(result, nullptr);
+  ASSERT_FALSE(expected.empty());
+  EXPECT_EQ(result->num_rows(), static_cast<SizeType>(expected.size()));
+  std::vector<SizeType> pos_list = get_pos_list(result->column(0), stream());
+  std::sort(pos_list.begin(), pos_list.end());
+  EXPECT_EQ(pos_list, expected);
+}
+
 /// TMA-stages a dense (uncompressed) column and reads it from the shared tile at the tile-local
 /// row, with a non-default tile size.
 TEST_F(FilterTest, PreloadedDenseColumn)

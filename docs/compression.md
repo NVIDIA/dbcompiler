@@ -31,6 +31,7 @@ A `CodecSpec` contains only information that changes generated code: the codec a
 
 - `plain`: a dense, directly indexable sequence.
 - `for_bitpack`: frame-of-reference bit packing.
+- `linear`: a per-row linear reference plus a bit-packed residual.
 - `delta_bitpack`: whole-sequence adjacent-delta bit packing.
 - `rle`: an interior node with a `run_values` child and a `run_ends` child.
 
@@ -40,7 +41,7 @@ Specs are immutable and shared. Data-dependent facts such as a reference value, 
 
 Each spec also computes an `AccessClass`:
 
-- `random` means a row can be reached in constant time. Plain and FOR-bitpacked leaves are random-access.
+- `random` means a row can be reached in constant time. Plain, FOR, and LINEAR leaves are random-access.
 - `searchable` means a row can be reached with a search. RLE is searchable when its run ends are random-access and reaching its run values is no more expensive than a search.
 - `sequential` means the preceding values must be processed before an arbitrary row can be reached.
 
@@ -71,6 +72,12 @@ FOR bit packing stores each value as an unsigned delta from the column minimum a
 The encoder supports `INT32`, `DATE`, `INT64`, and `DECIMAL64`. At ingest, a whole-column FOR-encoded value stream must be non-nullable and have no position list. Operators may later attach a dense position list, and materialization can decode and gather only the selected rows. Generated LLVM and NVRTC readers can decode a direct FOR leaf from global or staged memory.
 
 Position-list codes may independently use FOR bit packing. This is how dictionary codes are compressed without introducing a separate combined codec.
+
+### LINEAR
+
+LINEAR and FOR are separate codecs that share the same bit-packed residual layout. FOR applies one column minimum as its reference; LINEAR applies `slope * row + intercept`. The LINEAR payload stores only unsigned residuals, while `slope`, `intercept`, and `bit_width` live in slot metadata.
+
+Generated LLVM and NVRTC readers decode `linear` values from global or staged memory. For a staged slice, the residual uses the tile-local index while the reference uses the global row.
 
 ### Whole-sequence delta bit packing
 
@@ -129,7 +136,7 @@ Slot existence depends on the schema and codec shape, not on incidental runtime 
 
 `FragmentBuilder` uses the same routing core to generate typed, decode-aware CUDA reads for runtime fragments. Query code binds a column by logical column index and works with a named local; it does not hard-code layout slots, casts, preload routing, or bit-unpacking calls. LLVM's `DualIndexAccess` consumes the equivalent `AccessPlan`, so both code-generation paths agree with the layout builder.
 
-The generated access path currently supports plain, FOR-bitpacked value leaves for direct reads, plus plain values gathered through a plain or FOR-bitpacked position list. RLE is handled by run-oriented kernels or by materialization rather than by the generic reader.
+The generated access path currently supports plain, FOR-bitpacked, and LINEAR value leaves for direct reads, plus plain values gathered through a plain or FOR-bitpacked position list. A position list using `linear` codes is refused because no encoder produces one. RLE is handled by run-oriented kernels or by materialization rather than by the generic reader.
 
 A `sequential` codec has no generated read and no prospect of one, so a descriptor naming `delta_bitpack` as a whole value stream or position list is refused when the fragment's columns are declared, whether or not any binding reads that column. The refusal names the fix, which is to restore the column with a `MaterializeOperator` first and describe it as what that leaves behind. A `delta_bitpack` leaf nested inside another codec's tree is a different case and stays describable: nothing reads such a column through a fragment, and its owner restores that child before consuming it.
 
@@ -145,11 +152,11 @@ If a filter later selects rows from the RLE column, its position list names rows
 
 The data model is more general than the combinations currently executed:
 
-- Value specs can represent nested codec trees, but ingest currently produces only plain leaves, the FOR leaf, `delta_bitpack`, `rle(plain,plain)`, `rle(plain,delta_bitpack)`, `rle(linear,plain)` and `rle(linear,delta_bitpack)`.
+- Value specs can represent nested codec trees, but ingest currently produces only plain leaves, the FOR leaf, `linear`, `delta_bitpack`, and RLE whose run values are plain, or `linear` and whose run ends are plain or `delta_bitpack`.
 - Dictionary encoding is supported outside the value tree as plain distinct values plus a plain, FOR-bitpacked or delta-bitpacked position list of codes.
 - Position lists are encoded sequences but are restricted to one node; plain, FOR-bitpacked and delta-bitpacked indices are supported.
 - Varlen heaps and validity masks are plain buffers.
-- Generic generated reads support plain and FOR values, and dictionary-style gathers into plain values. Neither RLE nor `delta_bitpack` is decoded by the generic reader, and cascaded RLE children are not either.
-- RLE encoding and materialization support non-nullable `INT64` with plain or FOR-bitpacked run values, and plain or delta-bitpacked run ends. A cascade under the run values is not supported, because both children are addressed at a fixed pre-order offset.
+- Generic generated reads support plain, FOR-bitpacked, and LINEAR values, plus dictionary-style gathers into plain values. Neither RLE nor `delta_bitpack` is decoded by the generic reader.
+- RLE encoding and materialization support non-nullable `INT64` with plain, or LINEAR run values, and plain or delta-bitpacked run ends. A cascade under the run values is not supported, because both children are addressed at a fixed pre-order offset.
 - `delta_bitpack` is restored whole before use rather than read in place, and only where a consumer needs the elements. `AccessClass` and subtree operations provide the representation needed for selective decoding, but automatic decode placement is not part of the current plan layer.
 - Some query and LLVM assembly paths still construct descriptors or codec index sets explicitly. The slot map and access resolver keep their layout and routing decisions centralized once those descriptions are provided.

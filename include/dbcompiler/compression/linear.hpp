@@ -22,20 +22,14 @@
 
 namespace dbcompiler {
 
-// Whole-column linear-reference + bit-packing payload (little-endian); decode side in
-// `compression/linear_device.cuh`. Where FOR_BITPACK references every value against one constant,
-// this references row `i` against the line `slope * i + intercept` and packs the residual. A column
-// that follows a linear trend then pays only the width of its deviation from that line rather than
-// the width of its whole range, and a point decode stays O(1) because the reference is computed
-// from the row index instead of loaded.
+// Whole-column LINEAR payload (little-endian); decode side in `compression/linear_device.cuh`.
+// FOR_BITPACK uses one constant reference, while LINEAR uses `slope * i + intercept` for row `i`.
+// Both store their residuals in the same bit-packed layout.
 //
-// The blob is byte-for-byte a FOR_BITPACK payload: uint32 words of LSB-first residuals from byte 0,
-// plus a 16 B tail pad so the 64-bit unpack's 3-word read of the last value stays in bounds. The
-// line itself is not in the payload -- `(slope, intercept, bit_width)` live on the host in the
-// leaf's `EncodedSlot::metadata`. `bit_width == 0` means the column is exactly the line and the
-// packed region is empty.
+// The payload uses the same LSB-first residual layout and 16 B tail padding as FOR_BITPACK.
+// `(slope, intercept, bit_width)` live in the slot metadata; a zero width means no residual bits.
 
-/// @brief Bytes a LINEAR payload needs for `num_rows` residuals of `bit_width` bits each.
+/// @brief Bytes a LINEAR payload needs.
 [[nodiscard]] constexpr std::size_t linear_payload_bytes(SizeType num_rows, unsigned int bit_width)
 {
   unsigned long long const packed_bits = static_cast<unsigned long long>(num_rows) * bit_width;
@@ -44,7 +38,7 @@ namespace dbcompiler {
 }
 
 /**
- * @brief Encodes a device-resident fixed-width column against a whole-column line on the device.
+ * @brief Encodes a device-resident fixed-width column with LINEAR.
  *
  * The line is chosen to minimize the packed width, and the search always includes a zero slope, so
  * the result is never wider than whole-column FOR would be. A slope whose line would leave the
@@ -68,7 +62,7 @@ EncodedSequence encode_linear(T const* d_values,
                               rmm::device_async_resource_ref mr);
 
 /**
- * @brief Decodes a whole LINEAR payload into a dense device buffer.
+ * @brief Decodes a LINEAR payload into a dense device buffer.
  *
  * Every row is decoded from its own row index, so this needs no index stream. Prefer
  * `launch_gather_decode_linear_data` when a position list already selects the rows worth decoding;
@@ -97,7 +91,7 @@ template <typename T>
                                    rmm::device_async_resource_ref mr);
 
 /**
- * @brief Decodes a whole LINEAR payload using a runtime element type.
+ * @brief Decodes a LINEAR payload using a runtime element type.
  *
  * INT32 and DATE payloads decode as `int32_t`; INT64 and DECIMAL64 payloads decode as `int64_t`.
  *

@@ -147,21 +147,36 @@ inline std::unique_ptr<Column> make_delta_bitpack_int32_column(
                                   mr));
 }
 
+/// Builds an owning Column of `data_type` whose data buffer is LINEAR encoded. The encoder derives
+/// the line from `host_data`; read the result back from `data_sequence().slot(0).metadata.linear`
+/// when a test depends on the slope or residual width.
+template <typename T>
+inline std::unique_ptr<Column> make_linear_column(std::vector<T> const& host_data,
+                                                  DataType data_type,
+                                                  rmm::cuda_stream_view stream,
+                                                  rmm::device_async_resource_ref mr)
+{
+  std::unique_ptr<rmm::device_buffer> d_values = copy_host_to_device(host_data, stream);
+  stream.synchronize();
+  return std::make_unique<Column>(data_type,
+                                  static_cast<SizeType>(host_data.size()),
+                                  encode_linear<T>(static_cast<T const*>(d_values->data()),
+                                                   static_cast<SizeType>(host_data.size()),
+                                                   stream,
+                                                   mr));
+}
+
+/// Builds an owning INT32 Column whose data buffer is LINEAR encoded.
+inline std::unique_ptr<Column> make_linear_int32_column(std::vector<int32_t> const& host_data,
+                                                        rmm::cuda_stream_view stream,
+                                                        rmm::device_async_resource_ref mr)
+{ return make_linear_column(host_data, DataType{DataType::INT32}, stream, mr); }
+
 /// Builds an owning INT64 Column whose data buffer is LINEAR encoded.
 inline std::unique_ptr<Column> make_linear_int64_column(std::vector<int64_t> const& host_data,
                                                         rmm::cuda_stream_view stream,
                                                         rmm::device_async_resource_ref mr)
-{
-  std::unique_ptr<rmm::device_buffer> d_values = copy_host_to_device(host_data, stream);
-  stream.synchronize();
-  return std::make_unique<Column>(
-    DataType{DataType::INT64},
-    static_cast<SizeType>(host_data.size()),
-    encode_linear<int64_t>(static_cast<int64_t const*>(d_values->data()),
-                           static_cast<SizeType>(host_data.size()),
-                           stream,
-                           mr));
-}
+{ return make_linear_column(host_data, DataType{DataType::INT64}, stream, mr); }
 
 /// Builds an owning DECIMAL64 Column (i64 storage) whose data buffer is FOR-bitpack encoded.
 inline std::unique_ptr<Column> make_for_bitpack_decimal64_column(

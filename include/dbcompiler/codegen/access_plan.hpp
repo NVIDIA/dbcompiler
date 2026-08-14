@@ -79,27 +79,6 @@ struct AccessPlan {
 void validate_column_descriptors(std::vector<ColumnDescriptor> const& descriptors,
                                  std::vector<SizeType> const& preload_columns);
 
-/**
- * @brief Resolves how one column is read at the operator's current row.
- *
- * A position-list-backed column maps its preload and codec state onto its position-list slot: the
- * indices are what the row addresses, and the values are gathered from the data slot behind them.
- * Any other column maps that state onto its data slot.
- *
- * The caller supplies the column's slot assignment rather than an index into its table, so this
- * cannot re-derive slot arithmetic of its own: `make_slot_map` stays the only place it lives.
- *
- * @throw LogicError if the descriptor declares position-list encoding without a position list, or
- *        needs a slot the assignment did not give it.
- * @throw NotImplementedError for encodings no backend can emit yet: a compressed data buffer read
- *        through a position list, or a codec other than `FOR_BITPACK` on a buffer.
- *
- * @param[in] descriptor Description of the column.
- * @param[in] slots      The column's slot assignment, from `make_slot_map`.
- * @param[in] preloaded  Whether the operator stages this column into shared memory.
- *
- * @return The resolved access plan.
- */
 [[nodiscard]] AccessPlan resolve_access(ColumnDescriptor const& descriptor,
                                         ColumnSlots const& slots,
                                         bool preloaded);

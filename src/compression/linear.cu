@@ -129,10 +129,10 @@ __global__ void decode_kernel(T* __restrict__ values,
     unsigned int const idx = static_cast<unsigned int>(row_idx);
     if constexpr (sizeof(T) == 8) {
       values[row_idx] =
-        static_cast<T>(decode_linear_i64(payload, slope, intercept, bit_width, idx));
+        static_cast<T>(decode_linear_i64(payload, slope, intercept, bit_width, idx, idx));
     } else {
       values[row_idx] =
-        static_cast<T>(decode_linear_i32(payload, slope, intercept, bit_width, idx));
+        static_cast<T>(decode_linear_i32(payload, slope, intercept, bit_width, idx, idx));
     }
   }
 }

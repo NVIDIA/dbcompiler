@@ -38,6 +38,7 @@ struct PreloadSlice {
   unsigned num_bytes;
 };
 
+/// Sizes a preloaded slot's contiguous bitstream slice at `bit_width` bits per row.
 __device__ __forceinline__ PreloadSlice preload_slice(CompressionMetadata const& metadata,
                                                       SizeType tile_start_row,
                                                       SizeType tile_num_rows)

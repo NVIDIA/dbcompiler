@@ -135,10 +135,10 @@ __global__ void gather_decode_linear_data_kernel(void const* __restrict__ payloa
     SizeType const index = indices[row_idx];
     if constexpr (sizeof(T) == 8) {
       output[row_idx] =
-        static_cast<T>(decode_linear_i64(payload, slope, intercept, bit_width, index));
+        static_cast<T>(decode_linear_i64(payload, slope, intercept, bit_width, index, index));
     } else {
       output[row_idx] =
-        static_cast<T>(decode_linear_i32(payload, slope, intercept, bit_width, index));
+        static_cast<T>(decode_linear_i32(payload, slope, intercept, bit_width, index, index));
     }
   }
 }

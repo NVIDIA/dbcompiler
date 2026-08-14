@@ -97,8 +97,11 @@ class DualIndexAccess {
   [[nodiscard]] AccessPlan const& column_plan(SizeType column_idx) const;
 
   /// Emits IR loading the element `slot` addresses at the current row: from its shared tile slice
-  /// at `local_idx` when staged, from its global base at `global_idx` otherwise, and FOR-bitpack
-  /// decoded when the slot is bitpacked.
+  /// at `local_idx` when staged, from its global base at `global_idx` otherwise, and decoded in
+  /// place when the slot's codec is FOR-bitpacked or LINEAR.
+  ///
+  /// @throw NotImplementedError if the slot's codec has no point decode (`rle`, `delta_bitpack`),
+  ///        or if its element type is not one that codec encodes.
   [[nodiscard]] llvm::Value* emit_slot_value(llvm::IRBuilder<>& builder,
                                              SlotAccess const& slot,
                                              llvm::Type* elem_ty) const;

@@ -27,6 +27,7 @@ using dbcompiler::for_bitpack_spec;
 using dbcompiler::FragmentBuilder;
 using dbcompiler::FragmentKind;
 using dbcompiler::FragmentSide;
+using dbcompiler::linear_spec;
 using dbcompiler::plain_spec;
 using dbcompiler::rle_spec;
 
@@ -90,6 +91,22 @@ TEST(FragmentBuilderTest, PreloadedBitpackedColumnDecodesFromStagedSlice)
   EXPECT_NE(source.find("int const value = decode_for_bitpack_slot_i32("
                         "cols, preload_slot_ptr(cols, shared_base, 0u), 0u, local_idx);"),
             std::string::npos)
+    << source;
+}
+
+TEST(FragmentBuilderTest, PreloadedLinearColumnDecodesTheStagedResidualAgainstTheGlobalRow)
+{
+  ColumnDescriptor descriptor = date_column();
+  descriptor.value_spec       = linear_spec();
+  std::string const source    = render_filter(descriptor, {0});
+  // The staged slice starts at the tile's first row, so the residual sits at `local_idx` while the
+  // line is still evaluated at `global_idx`.
+  EXPECT_NE(source.find("int const value = decode_linear_slot_i32("
+                        "cols, preload_slot_ptr(cols, shared_base, 0u), 0u, "
+                        "local_idx, global_idx);"),
+            std::string::npos)
+    << source;
+  EXPECT_NE(source.find("#include <dbcompiler/compression/linear_device.cuh>"), std::string::npos)
     << source;
 }
 

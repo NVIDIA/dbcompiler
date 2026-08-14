@@ -209,9 +209,9 @@ std::string emit_slot_expr(SlotAccess const& slot_access,
     return std::format("static_cast<{} const*>({})[{}]", value_type, base, row);
   }
 
-  // Both FOR codecs encode only 32-bit and 64-bit values.
+  // FOR and LINEAR decoders support only 32-bit and 64-bit values.
   DBCOMPILER_EXPECTS(value_type == "int" || value_type == "long long",
-                     "FragmentBuilder: FOR-bitpack decode supports only 32-bit and 64-bit "
+                     "FragmentBuilder: FOR and LINEAR decode supports only 32-bit and 64-bit "
                      "element types",
                      NotImplementedError);
   bool const is_32_bit = value_type == "int";
@@ -222,15 +222,16 @@ std::string emit_slot_expr(SlotAccess const& slot_access,
   }
 
   if (slot_access.codec == CodecKind::linear) {
-    // A staged read indexes the residual by the tile-local row, but LINEAR's reference is a
-    // function of the global row, so the two indices a staged decode would need diverge. Rejected
-    // rather than silently decoded against the wrong point on the line.
-    DBCOMPILER_EXPECTS(!slot_access.preloaded,
-                       "FragmentBuilder: a LINEAR slot cannot be read from a staged tile",
-                       NotImplementedError);
     char const* decoder = is_32_bit ? "decode_linear_slot_i32" : "decode_linear_slot_i64";
-    return std::format(
-      "{}({}, {}, {}u, {})", decoder, context.cols_param, base, slot_access.slot_idx, row);
+    // `base` and `row` locate the residual in either the complete global payload or the staged
+    // slice. The line is always evaluated at the column's global row.
+    return std::format("{}({}, {}, {}u, {}, {})",
+                       decoder,
+                       context.cols_param,
+                       base,
+                       slot_access.slot_idx,
+                       row,
+                       context.global_idx);
   }
 
   throw NotImplementedError{"FragmentBuilder: unsupported slot codec"};

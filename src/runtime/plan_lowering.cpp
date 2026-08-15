@@ -15,7 +15,6 @@
 #include "concrete_operator_blueprints.hpp"
 
 #include <dbcompiler/catalog.hpp>
-#include <dbcompiler/codegen/access_plan.hpp>
 #include <dbcompiler/error.hpp>
 #include <dbcompiler/llvm/filter.hpp>
 #include <dbcompiler/llvm/groupby.hpp>
@@ -625,11 +624,10 @@ LoweredPlan LoweringContext::lower_filter(FilterNode const& filter)
 {
   LoweredPlan input = ensure_open(lower(filter.input()));
   validate_expression(filter.predicate(), input.columns);
-  std::vector<AccessPlan> const access_plans = make_access_plans(input.columns, {});
   pipeline_builder_.append(
     input.pipeline_id,
     std::make_unique<FilterBlueprint>(
-      NvvmSource{emit_filter_bitcode(filter.predicate(), access_plans), "filter_predicate.bc"},
+      NvvmSource{emit_filter_bitcode(filter.predicate(), input.columns), "filter_predicate.bc"},
       collect_provenance(input)));
   for (ColumnDescriptor& column : input.columns) {
     column.has_pos_list  = true;

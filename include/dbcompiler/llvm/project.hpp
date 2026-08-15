@@ -35,11 +35,14 @@ class Expression;
  *
  * @param[in] expressions Expressions to evaluate, in computed-column order.
  * @param[in] input_columns Physical input-column descriptors.
+ * @param[in] preload_columns Input columns whose buffers are staged in the shared memory by the
+ * project kernel.
  *
  * @return LLVM bitcode bytes ready to compile through libNVVM.
  */
 [[nodiscard]] std::vector<char> emit_project_bitcode(
   std::vector<std::shared_ptr<Expression const>> const& expressions,
-  std::vector<ColumnDescriptor> const& input_columns);
+  std::vector<ColumnDescriptor> const& input_columns,
+  std::vector<SizeType> const& preload_columns = {});
 
 }  // namespace dbcompiler

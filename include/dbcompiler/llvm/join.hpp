@@ -39,12 +39,15 @@ struct EqualityJoinBitcode {
  * present. Side-scoped references may read either input; unscoped residual references are rejected.
  * Hashers and the predicate honor the supplied column descriptors, including position lists and
  * supported encodings. `row_predicate` returns a 32-bit zero or one at the external ABI boundary.
+ * `left_preload_columns` is applied to the logical-left hasher and to logical-left reads in the
+ * predicate; it must match the probe columns staged by a build-right join operator.
  */
 [[nodiscard]] EqualityJoinBitcode emit_equality_join(
   std::vector<std::shared_ptr<Expression const>> const& left_keys,
   std::vector<std::shared_ptr<Expression const>> const& right_keys,
   Expression const* residual_predicate,
   std::vector<ColumnDescriptor> const& left_columns,
-  std::vector<ColumnDescriptor> const& right_columns);
+  std::vector<ColumnDescriptor> const& right_columns,
+  std::vector<SizeType> const& left_preload_columns = {});
 
 }  // namespace dbcompiler

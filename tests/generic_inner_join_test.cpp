@@ -67,7 +67,9 @@ std::vector<std::vector<int32_t>> run_generic_inner(
   std::vector<SizeType> gather_cols,
   rmm::cuda_stream_view stream,
   rmm::device_async_resource_ref mr,
-  bool enable_bloom_filter = false)
+  bool enable_bloom_filter                  = false,
+  std::vector<SizeType> tma_preload_columns = {},
+  SizeType tile_rows                        = dbcompiler::default_tma_preload_tile_rows)
 {
   JoinBuildCodeContainer build_code(std::move(right_hasher), JoinBuildSide::right);
   build_code.compile();
@@ -81,7 +83,8 @@ std::vector<std::vector<int32_t>> run_generic_inner(
 
   GenericInnerJoinProbeCodeContainer probe_code(std::move(left_hasher), std::move(predicate));
   probe_code.compile();
-  GenericInnerJoinProbeOperator probe(&probe_code, &build);
+  GenericInnerJoinProbeOperator probe(
+    &probe_code, &build, std::move(tma_preload_columns), tile_rows);
 
   std::vector<std::vector<int32_t>> gathered(gather_cols.size());
   for (auto& chunk : probe_chunks) {
@@ -698,6 +701,51 @@ TEST_F(GenericInnerJoinTest, MatchesDistinctKeyOnUniqueBuild)
   // And both equal the hand-computed expectation.
   EXPECT_EQ(zip_sorted(generic[0], generic[1]),
             (std::vector<Int32Pair>{{1, 400}, {2, 100}, {3, 200}, {4, 200}, {6, 300}}));
+}
+
+// Generic join has separate count and emit passes. Both must assign tiles to blocks identically,
+// and both must read staged rows with tile-local indices. A fan-out build makes each probe row
+// produce two output pairs, exercising those invariants across a partial second tile.
+TEST_F(GenericInnerJoinTest, TmaPreloadMultiTileMatchesNoPreload)
+{
+  std::vector<int32_t> build_keys;
+  std::vector<int32_t> build_values;
+  for (int32_t key = 0; key < 64; ++key) {
+    build_keys.push_back(key);
+    build_keys.push_back(key);
+    build_values.push_back(key * 10);
+    build_values.push_back(key * 10 + 1);
+  }
+
+  std::vector<int32_t> probe_keys(300);
+  std::vector<int32_t> probe_ids(300);
+  for (int32_t row_idx = 0; row_idx < 300; ++row_idx) {
+    probe_keys[row_idx] = row_idx % 64;
+    probe_ids[row_idx]  = row_idx;
+  }
+
+  auto run = [&](std::vector<SizeType> preload_columns, SizeType tile_rows) {
+    auto build = one_chunk(join::make_int32_table({build_keys, build_values}, stream()));
+    auto probe = one_chunk(join::make_int32_table({probe_keys, probe_ids}, stream()));
+    return run_generic_inner(join::int32_left_hasher(),
+                             join::int32_right_hasher(),
+                             join::int32_equality_predicate(),
+                             /*build_output_cols=*/{1},
+                             int32_type(),
+                             std::move(build),
+                             std::move(probe),
+                             /*gather_cols=*/{1, 2},
+                             stream(),
+                             mr(),
+                             /*enable_bloom_filter=*/false,
+                             std::move(preload_columns),
+                             tile_rows);
+  };
+
+  auto const no_preload = run({}, dbcompiler::default_tma_preload_tile_rows);
+  auto const preloaded  = run({0}, 256);
+  EXPECT_EQ(preloaded[0].size(), 600u);
+  EXPECT_EQ(zip_sorted(preloaded[0], preloaded[1]), zip_sorted(no_preload[0], no_preload[1]));
 }
 
 }  // namespace

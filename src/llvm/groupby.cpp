@@ -11,6 +11,7 @@
  */
 
 #include "aggregate_common.hpp"
+#include "filter_internal.hpp"
 #include "hash.hpp"
 #include "module.hpp"
 #include "row_comparator.hpp"
@@ -22,7 +23,6 @@
 #include <dbcompiler/llvm/aggregate_layout.hpp>
 #include <dbcompiler/llvm/column_access.hpp>
 #include <dbcompiler/llvm/expression_compiler.hpp>
-#include <dbcompiler/llvm/filter.hpp>
 #include <dbcompiler/llvm/groupby.hpp>
 #include <dbcompiler/plan/aggregate.hpp>
 #include <dbcompiler/plan/column_descriptor.hpp>
@@ -620,7 +620,8 @@ LocalGroupbyBitcode emit_local_groupby(Expression const* predicate,
   result.has_filter     = predicate != nullptr;
   if (result.has_filter) {
     result.filter_source =
-      NvvmSource{emit_filter_bitcode(*predicate, mapping_access_info), "filter_predicate.bc"};
+      NvvmSource{emit_filter_bitcode_from_access_plans(*predicate, mapping_access_info),
+                 "filter_predicate.bc"};
   }
   result.state_size           = layout.state_size_bytes;
   result.partial_column_types = partial_column_types(layout);

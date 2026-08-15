@@ -28,9 +28,8 @@
 
 namespace dbcompiler {
 
-/// Default tile depth (probe rows staged per TMA `cp.async.bulk`) for the distinct-key inner join
-/// probe. Must be a positive multiple of 128 and >= block_size. Callers can override it per
-/// operator.
+/// Default tile depth (probe rows staged per TMA `cp.async.bulk`) for inner join probes. Must be a
+/// positive multiple of 128 and >= block_size. Callers can override it per operator.
 inline constexpr SizeType default_tma_preload_tile_rows = 1024;
 
 /**
@@ -139,11 +138,17 @@ class GenericInnerJoinProbeCodeContainer : public CodeContainer {
   [[nodiscard]] CUfunction count_kernel() const;
   [[nodiscard]] CUfunction emit_kernel() const;
 
+  /**
+   * @brief Returns the dynamic shared-memory ceiling common to both probe passes.
+   */
+  [[nodiscard]] SizeType max_dynamic_smem_bytes() const;
+
  private:
   void resolve_kernels(LTOIRModule const& module);
 
   CUfunction count_kernel_{};
   CUfunction emit_kernel_{};
+  SizeType max_dynamic_smem_bytes_{};
 };
 
 /**
@@ -162,12 +167,18 @@ class GenericInnerJoinProbeOperator : public Operator {
   /**
    * @brief Constructs the generic inner join probe.
    *
-   * @param[in] code  Compiled probe fragments and kernels; must outlive this object.
-   * @param[in] build Finalized concatenate build operator over the right table; must outlive this
-   *                  object and any output it backs.
+   * @param[in] code                Compiled probe fragments and kernels; must outlive this object.
+   * @param[in] build               Finalized concatenate build operator over the right table; must
+   *                                outlive this object and any output it backs.
+   * @param[in] tma_preload_columns Probe (left) column indices to TMA-preload into the shared tile.
+   *                                The fragments must have been emitted with the same set.
+   * @param[in] tile_rows           Probe rows per tile. Must be a positive multiple of 128 and at
+   *                                least the kernel block size.
    */
   GenericInnerJoinProbeOperator(GenericInnerJoinProbeCodeContainer const* code,
-                                JoinBuildConcatenateOperator const* build);
+                                JoinBuildConcatenateOperator const* build,
+                                std::vector<SizeType> tma_preload_columns = {},
+                                SizeType tile_rows = default_tma_preload_tile_rows);
 
   /**
    * @brief Probes one left chunk and emits a table pairing each probe row with every matched build
@@ -181,6 +192,8 @@ class GenericInnerJoinProbeOperator : public Operator {
  private:
   GenericInnerJoinProbeCodeContainer const* code_;
   JoinBuildConcatenateOperator const* build_;
+  std::vector<SizeType> tma_preload_columns_;
+  SizeType tile_rows_;
 };
 
 }  // namespace dbcompiler

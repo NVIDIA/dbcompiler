@@ -10,6 +10,7 @@
  * its affiliates is strictly prohibited.
  */
 
+#include "filter_internal.hpp"
 #include "module.hpp"
 
 #include <dbcompiler/error.hpp>
@@ -35,7 +36,7 @@ namespace {
 
 void generate_filter_predicate(llvm::Module& module,
                                Expression const& root,
-                               std::vector<AccessPlan> const& access_info)
+                               std::vector<AccessPlan> const& access_plans)
 {
   DBCOMPILER_EXPECTS(root.type().type_id() == DataType::BOOL,
                      "filter predicate root expression must have BOOL type");
@@ -62,28 +63,29 @@ void generate_filter_predicate(llvm::Module& module,
 
   auto* entry = llvm::BasicBlock::Create(context, "entry", func);
   llvm::IRBuilder<> builder{entry};
-  DualIndexAccess access{cols, shared_base, local_idx, global_idx, access_info};
+  DualIndexAccess access{cols, shared_base, local_idx, global_idx, access_plans};
   ExpressionCompiler compiler{builder, access};
   auto* result = compiler.compile(root);
   builder.CreateRet(builder.CreateZExt(result, i32_ty, "predicate_result"));
 }
 
-std::unique_ptr<llvm::Module> emit_dual_index_filter_module(
-  Expression const& root, llvm::LLVMContext& context, std::vector<AccessPlan> const& access_info)
-{
-  auto module = create_nvvm_module("filter_predicate_module", context);
-  generate_filter_predicate(*module, root, access_info);
-  return module;
-}
-
 }  // namespace
 
-std::vector<char> emit_filter_bitcode(Expression const& root,
-                                      std::vector<AccessPlan> const& access_info)
+std::vector<char> emit_filter_bitcode_from_access_plans(Expression const& root,
+                                                        std::vector<AccessPlan> const& access_plans)
 {
   llvm::LLVMContext context;
-  auto const module = emit_dual_index_filter_module(root, context, access_info);
+  std::unique_ptr<llvm::Module> module = create_nvvm_module("filter_predicate_module", context);
+  generate_filter_predicate(*module, root, access_plans);
   return serialize_to_bitcode(*module);
+}
+
+std::vector<char> emit_filter_bitcode(Expression const& root,
+                                      std::vector<ColumnDescriptor> const& input_columns,
+                                      std::vector<SizeType> const& preload_columns)
+{
+  std::vector<AccessPlan> const access_plans = make_access_plans(input_columns, preload_columns);
+  return emit_filter_bitcode_from_access_plans(root, access_plans);
 }
 
 }  // namespace dbcompiler

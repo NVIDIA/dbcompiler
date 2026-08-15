@@ -12,8 +12,7 @@
 
 #pragma once
 
-#include <dbcompiler/llvm/column_access.hpp>
-#include <dbcompiler/types.hpp>
+#include <dbcompiler/plan/column_descriptor.hpp>
 
 #include <vector>
 
@@ -31,11 +30,15 @@ class Expression;
  * to FilterCodeContainer (or the fused reduce/groupby containers) as an NvvmSource.
  *
  * @param[in] root Root expression of the predicate AST.
- * @param[in] access_info Per-column routing descriptors.
+ * @param[in] input_columns Input-column descriptors.
+ * @param[in] preload_columns Input columns whose buffers are staged in shared memory by the filter
+ * kernel.
  *
  * @return LLVM bitcode bytes.
  */
-[[nodiscard]] std::vector<char> emit_filter_bitcode(Expression const& root,
-                                                    std::vector<AccessPlan> const& access_info);
+[[nodiscard]] std::vector<char> emit_filter_bitcode(
+  Expression const& root,
+  std::vector<ColumnDescriptor> const& input_columns,
+  std::vector<SizeType> const& preload_columns = {});
 
 }  // namespace dbcompiler

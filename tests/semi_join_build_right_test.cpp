@@ -20,6 +20,7 @@
 
 #include <algorithm>
 #include <memory>
+#include <numeric>
 #include <utility>
 #include <vector>
 
@@ -47,15 +48,18 @@ class SemiJoinBuildRightTest : public dbcompiler::test::TestWithRmm {
 // Drives a full build-right left semi join: builds the hash table over `right_chunks`, probes each
 // left chunk, and returns the sorted logical values of column `value_col` from every matched left
 // row (across all probe chunks). The build operator stays alive while output is gathered.
-std::vector<int32_t> run_semi(NvrtcSource left_hasher,
-                              NvrtcSource right_hasher,
-                              NvrtcSource predicate,
-                              std::vector<std::unique_ptr<Table>> right_chunks,
-                              std::vector<std::unique_ptr<Table>> left_chunks,
-                              SizeType value_col,
-                              rmm::cuda_stream_view stream,
-                              rmm::device_async_resource_ref mr,
-                              bool enable_bloom_filter = false)
+std::vector<int32_t> run_semi(
+  NvrtcSource left_hasher,
+  NvrtcSource right_hasher,
+  NvrtcSource predicate,
+  std::vector<std::unique_ptr<Table>> right_chunks,
+  std::vector<std::unique_ptr<Table>> left_chunks,
+  SizeType value_col,
+  rmm::cuda_stream_view stream,
+  rmm::device_async_resource_ref mr,
+  bool enable_bloom_filter                  = false,
+  std::vector<SizeType> tma_preload_columns = {},
+  SizeType tile_rows                        = dbcompiler::semi_join_default_tma_preload_tile_rows)
 {
   JoinBuildCodeContainer build_code(std::move(right_hasher), JoinBuildSide::right);
   build_code.compile();
@@ -68,7 +72,8 @@ std::vector<int32_t> run_semi(NvrtcSource left_hasher,
 
   SemiJoinBuildRightProbeCodeContainer probe_code(std::move(left_hasher), std::move(predicate));
   probe_code.compile();
-  SemiJoinBuildRightProbeOperator probe(&probe_code, &build);
+  SemiJoinBuildRightProbeOperator probe(
+    &probe_code, &build, std::move(tma_preload_columns), tile_rows);
 
   std::vector<int32_t> survivors;
   for (auto& chunk : left_chunks) {
@@ -105,6 +110,40 @@ TEST_F(SemiJoinBuildRightTest, BasicMatches)
                                   stream(),
                                   mr());
   EXPECT_EQ(survivors, (std::vector<int32_t>{20, 40, 60}));
+}
+
+TEST_F(SemiJoinBuildRightTest, TmaPreloadMultiTileMatchesNoPreload)
+{
+  std::vector<int32_t> right_keys(64);
+  std::iota(right_keys.begin(), right_keys.end(), 0);
+  std::vector<int32_t> right_values(64);
+  std::iota(right_values.begin(), right_values.end(), 1000);
+  std::vector<int32_t> left_keys(300);
+  std::vector<int32_t> left_values(300);
+  for (int32_t row_idx = 0; row_idx < 300; ++row_idx) {
+    left_keys[row_idx]   = row_idx % 100;
+    left_values[row_idx] = row_idx;
+  }
+
+  auto run = [&](std::vector<SizeType> preload_columns, SizeType tile_rows) {
+    auto right = one_chunk(join::make_int32_table({right_keys, right_values}, stream()));
+    auto left  = one_chunk(join::make_int32_table({left_keys, left_values}, stream()));
+    return run_semi(join::int32_left_hasher(),
+                    join::int32_right_hasher(),
+                    join::int32_equality_predicate(),
+                    std::move(right),
+                    std::move(left),
+                    /*value_col=*/1,
+                    stream(),
+                    mr(),
+                    /*enable_bloom_filter=*/false,
+                    std::move(preload_columns),
+                    tile_rows);
+  };
+
+  auto const no_preload = run({}, dbcompiler::semi_join_default_tma_preload_tile_rows);
+  auto const preloaded  = run({0}, 256);
+  EXPECT_EQ(preloaded, no_preload);
 }
 
 TEST_F(SemiJoinBuildRightTest, NoMatch)

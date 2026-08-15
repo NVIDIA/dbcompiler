@@ -18,6 +18,7 @@
 #include <dbcompiler/operator/inner_join.hpp>
 #include <dbcompiler/table/column.hpp>
 #include <dbcompiler/table/pos_list.hpp>
+#include <dbcompiler/utilities/device.hpp>
 #include <dbcompiler/utilities/helper.hpp>
 
 #include <rmm/device_uvector.hpp>
@@ -25,6 +26,7 @@
 #include <cuda.h>
 
 #include <algorithm>
+#include <cstddef>
 #include <memory>
 #include <utility>
 #include <vector>
@@ -75,20 +77,35 @@ GenericInnerJoinProbeCodeContainer::GenericInnerJoinProbeCodeContainer(NvvmSourc
 
 void GenericInnerJoinProbeCodeContainer::resolve_kernels(LTOIRModule const& module)
 {
-  count_kernel_ = module.get_function("generic_inner_join_count_kernel");
-  emit_kernel_  = module.get_function("generic_inner_join_emit_kernel");
+  count_kernel_            = module.get_function("generic_inner_join_count_kernel");
+  emit_kernel_             = module.get_function("generic_inner_join_emit_kernel");
+  SizeType const count_max = static_cast<SizeType>(set_max_dynamic_shared_memory(count_kernel_));
+  SizeType const emit_max  = static_cast<SizeType>(set_max_dynamic_shared_memory(emit_kernel_));
+  max_dynamic_smem_bytes_  = std::min(count_max, emit_max);
 }
 
 CUfunction GenericInnerJoinProbeCodeContainer::count_kernel() const { return count_kernel_; }
 
 CUfunction GenericInnerJoinProbeCodeContainer::emit_kernel() const { return emit_kernel_; }
 
+SizeType GenericInnerJoinProbeCodeContainer::max_dynamic_smem_bytes() const
+{ return max_dynamic_smem_bytes_; }
+
 GenericInnerJoinProbeOperator::GenericInnerJoinProbeOperator(
-  GenericInnerJoinProbeCodeContainer const* code, JoinBuildConcatenateOperator const* build)
-  : code_{code}, build_{build}
+  GenericInnerJoinProbeCodeContainer const* code,
+  JoinBuildConcatenateOperator const* build,
+  std::vector<SizeType> tma_preload_columns,
+  SizeType tile_rows)
+  : code_{code},
+    build_{build},
+    tma_preload_columns_{std::move(tma_preload_columns)},
+    tile_rows_{tile_rows}
 {
   DBCOMPILER_EXPECTS(code_ != nullptr, "GenericInnerJoinProbeOperator: code must not be null");
   DBCOMPILER_EXPECTS(build_ != nullptr, "GenericInnerJoinProbeOperator: build must not be null");
+  DBCOMPILER_EXPECTS(tile_rows_ % 128 == 0 && tile_rows_ >= join_internal::block_size,
+                     "GenericInnerJoinProbeOperator: tile_rows must be a positive multiple of 128 "
+                     "and >= block_size");
 }
 
 OperatorState GenericInnerJoinProbeOperator::execute(std::unique_ptr<Table> input,
@@ -99,9 +116,13 @@ OperatorState GenericInnerJoinProbeOperator::execute(std::unique_ptr<Table> inpu
   DBCOMPILER_EXPECTS(input != nullptr,
                      "GenericInnerJoinProbeOperator::execute: input must not be null");
 
-  SizeType const num_rows = input->num_rows();
-  ColumnLayout probe_cols =
-    input->column_layout(/*preload_columns=*/{}, /*tile_rows=*/0, stream).cols;
+  SizeType const num_rows      = input->num_rows();
+  ColumnLayoutResult layout    = input->column_layout(tma_preload_columns_, tile_rows_, stream);
+  ColumnLayout& probe_cols     = layout.cols;
+  std::size_t const smem_bytes = layout.tile_buffer_bytes;
+  DBCOMPILER_EXPECTS(smem_bytes <= static_cast<std::size_t>(code_->max_dynamic_smem_bytes()),
+                     "GenericInnerJoinProbeOperator: staged TMA tile exceeds the kernels' dynamic "
+                     "shared-memory limit; reduce tile_rows or the preloaded column set");
 
   // The output count is unbounded, so the index arrays are sized exactly after the counting pass
   // rather than presized to the probe row count.
@@ -111,7 +132,7 @@ OperatorState GenericInnerJoinProbeOperator::execute(std::unique_ptr<Table> inpu
 
   if (num_rows > 0) {
     SizeType const grid_size =
-      std::min(divide_round_up(num_rows, join_internal::block_size), join_internal::max_grid_size);
+      std::min(divide_round_up(num_rows, tile_rows_), join_internal::max_grid_size);
 
     // The offsets array carries one trailing entry beyond the per-block offsets so the scan can
     // deposit the grand total there.
@@ -119,22 +140,26 @@ OperatorState GenericInnerJoinProbeOperator::execute(std::unique_ptr<Table> inpu
     rmm::device_uvector<SizeType> block_output_offsets(grid_size + 1, stream, mr);
 
     SizeType num_rows_arg           = num_rows;
+    SizeType tile_rows_arg          = tile_rows_;
     hash_map::Slot const* slots_ptr = build_->slots();
     SizeType capacity_arg           = build_->capacity();
     ColumnLayout build_cols         = build_->build_column_layout();
     SizeType* block_counts_ptr      = block_match_counts.data();
     uint32_t const* bloom_ptr       = build_->bloom_filter();
     SizeType bloom_num_words_arg    = build_->bloom_num_words();
+    SizeType preload_enabled_arg    = tma_preload_columns_.empty() ? 0 : 1;
 
     // Pass 1: count matches per block.
     void* count_args[] = {&probe_cols,
                           &num_rows_arg,
+                          &tile_rows_arg,
                           &slots_ptr,
                           &capacity_arg,
                           &build_cols,
                           &block_counts_ptr,
                           &bloom_ptr,
-                          &bloom_num_words_arg};
+                          &bloom_num_words_arg,
+                          &preload_enabled_arg};
     DBCOMPILER_CU_TRY(cuLaunchKernel(code_->count_kernel(),
                                      grid_size,
                                      1,
@@ -142,7 +167,7 @@ OperatorState GenericInnerJoinProbeOperator::execute(std::unique_ptr<Table> inpu
                                      join_internal::block_size,
                                      1,
                                      1,
-                                     0,
+                                     static_cast<unsigned int>(smem_bytes),
                                      stream.value(),
                                      count_args,
                                      nullptr));
@@ -166,6 +191,7 @@ OperatorState GenericInnerJoinProbeOperator::execute(std::unique_ptr<Table> inpu
       SizeType* build_indices_ptr = build_indices.data();
       void* emit_args[]           = {&probe_cols,
                                      &num_rows_arg,
+                                     &tile_rows_arg,
                                      &slots_ptr,
                                      &capacity_arg,
                                      &build_cols,
@@ -173,7 +199,8 @@ OperatorState GenericInnerJoinProbeOperator::execute(std::unique_ptr<Table> inpu
                                      &probe_indices_ptr,
                                      &build_indices_ptr,
                                      &bloom_ptr,
-                                     &bloom_num_words_arg};
+                                     &bloom_num_words_arg,
+                                     &preload_enabled_arg};
       DBCOMPILER_CU_TRY(cuLaunchKernel(code_->emit_kernel(),
                                        grid_size,
                                        1,
@@ -181,7 +208,7 @@ OperatorState GenericInnerJoinProbeOperator::execute(std::unique_ptr<Table> inpu
                                        join_internal::block_size,
                                        1,
                                        1,
-                                       0,
+                                       static_cast<unsigned int>(smem_bytes),
                                        stream.value(),
                                        emit_args,
                                        nullptr));

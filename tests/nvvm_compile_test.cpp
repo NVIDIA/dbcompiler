@@ -19,6 +19,7 @@
 #include <dbcompiler/error.hpp>
 #include <dbcompiler/llvm/filter.hpp>
 #include <dbcompiler/ltoir_module.hpp>
+#include <dbcompiler/plan/column_descriptor.hpp>
 #include <dbcompiler/plan/expression.hpp>
 
 #include <cuda.h>
@@ -36,13 +37,13 @@ namespace {
 /// CUmodule. Returns the loaded module on success; throws on any pipeline failure.
 std::unique_ptr<dbcompiler::LTOIRModule> compile_via_nvvm(dbcompiler::Expression const& root)
 {
-  // All-dense routing: the test predicates reference column 0 as a plain global column.
-  std::vector<dbcompiler::AccessPlan> access_info = dbcompiler::make_access_plans_from_index_sets(
-    {dbcompiler::DataType{dbcompiler::DataType::INT32}}, {}, {}, {});
+  // The test predicates reference column 0 as a plain global column.
+  std::vector<dbcompiler::ColumnDescriptor> const input_columns{
+    dbcompiler::ColumnDescriptor{.type = dbcompiler::DataType{dbcompiler::DataType::INT32}}};
   return std::make_unique<dbcompiler::LTOIRModule>(
     std::vector<dbcompiler::NvrtcSource>{},
     std::vector<dbcompiler::NvvmSource>{
-      {dbcompiler::emit_filter_bitcode(root, access_info), "filter_predicate.bc"}},
+      {dbcompiler::emit_filter_bitcode(root, input_columns), "filter_predicate.bc"}},
     std::vector<dbcompiler::KernelObject>{
       {FILTER_KERNEL_LTOIR_PATH, FILTER_KERNEL_RELOC_PATH, "filter_kernel"}});
 }

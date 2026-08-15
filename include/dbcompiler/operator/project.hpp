@@ -27,6 +27,9 @@
 
 namespace dbcompiler {
 
+/// Default number of rows in one TMA tile for the computed-project kernel.
+inline constexpr SizeType project_default_tma_preload_tile_rows = 1024;
+
 /**
  * @brief Identifies where one physical project output comes from.
  *
@@ -55,10 +58,16 @@ class ProjectCodeContainer : public CodeContainer {
 
   [[nodiscard]] CUfunction project_kernel() const;
 
+  /**
+   * @brief Returns the kernel's dynamic shared-memory ceiling.
+   */
+  [[nodiscard]] SizeType max_dynamic_smem_bytes() const;
+
  private:
   void resolve_kernels(LTOIRModule const& module);
 
   CUfunction project_kernel_{};
+  SizeType max_dynamic_smem_bytes_{};
 };
 
 /**
@@ -87,13 +96,19 @@ class ProjectOperator : public Operator {
    *                                  operator.
    * @param[in] output_columns        Source of each result column, in output order.
    * @param[in] computed_column_types Types of dense expression results, in computed-column order.
+   * @param[in] preload_columns       Input columns to TMA-preload for expression evaluation. The
+   *                                  generated row function must use the same set.
+   * @param[in] tile_rows             Input rows staged per tile. Must be a positive multiple of
+   *                                  128 and at least the kernel block size.
    *
    * @throw LogicError if mappings are duplicated, out of range, or inconsistent with `code`.
    * @throw NotImplementedError for nullable or STRING computed columns.
    */
   ProjectOperator(ProjectCodeContainer const* code,
                   std::vector<ProjectColumn> output_columns,
-                  std::vector<DataType> computed_column_types);
+                  std::vector<DataType> computed_column_types,
+                  std::vector<SizeType> preload_columns = {},
+                  SizeType tile_rows                    = project_default_tma_preload_tile_rows);
 
   /**
    * @brief Consumes one input chunk and produces its projected columns.
@@ -109,6 +124,8 @@ class ProjectOperator : public Operator {
   ProjectCodeContainer const* code_;
   std::vector<ProjectColumn> output_columns_;
   std::vector<DataType> computed_column_types_;
+  std::vector<SizeType> preload_columns_;
+  SizeType tile_rows_{project_default_tma_preload_tile_rows};
 };
 
 }  // namespace dbcompiler

@@ -253,7 +253,8 @@ EqualityJoinBitcode emit_equality_join(
   std::vector<std::shared_ptr<Expression const>> const& right_keys,
   Expression const* residual_predicate,
   std::vector<ColumnDescriptor> const& left_columns,
-  std::vector<ColumnDescriptor> const& right_columns)
+  std::vector<ColumnDescriptor> const& right_columns,
+  std::vector<SizeType> const& left_preload_columns)
 {
   DBCOMPILER_EXPECTS(!left_keys.empty(), "equality join must have at least one key");
   DBCOMPILER_EXPECTS(left_keys.size() == right_keys.size(),
@@ -266,7 +267,8 @@ EqualityJoinBitcode emit_equality_join(
                        "equality-join paired key types must match");
   }
 
-  std::vector<AccessPlan> const left_access_plans  = make_access_plans(left_columns, {});
+  std::vector<AccessPlan> const left_access_plans =
+    make_access_plans(left_columns, left_preload_columns);
   std::vector<AccessPlan> const right_access_plans = make_access_plans(right_columns, {});
   NvvmSource left_hasher  = emit_symbol_module("row_hash_left", [&](llvm::Module& module) {
     emit_row_hash(module, "row_hash_left", resolved_left_keys, left_access_plans);

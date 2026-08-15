@@ -196,6 +196,49 @@ TEST_F(ProjectOperatorTest, ComputesFromPositionListBackedInput)
             (std::vector<int32_t>{100, 60, 20}));
 }
 
+TEST_F(ProjectOperatorTest, TmaPreloadComputedExpressionAcrossMultipleTiles)
+{
+  using namespace dbcompiler;
+
+  auto run = [&](std::vector<SizeType> preload_columns, SizeType tile_rows) {
+    std::vector<int32_t> left_values(300);
+    std::vector<int32_t> right_values(300);
+    for (int32_t row_idx = 0; row_idx < 300; ++row_idx) {
+      left_values[row_idx]  = row_idx;
+      right_values[row_idx] = 1000 - 2 * row_idx;
+    }
+    std::vector<std::unique_ptr<Column>> columns;
+    columns.push_back(make_int32_column(left_values, stream()));
+    columns.push_back(make_int32_column(right_values, stream()));
+    std::unique_ptr<Table> table = std::make_unique<Table>(300u, std::move(columns));
+
+    DataType const int32_type{DataType::INT32};
+    auto left_value  = std::make_shared<ColumnRefExpression>(0u, int32_type);
+    auto right_value = std::make_shared<ColumnRefExpression>(1u, int32_type);
+    auto sum = std::make_shared<BinaryExpression>(BinaryOperator::ADD, left_value, right_value);
+    std::vector<ColumnDescriptor> const input_columns = table->column_descriptors();
+    ProjectCodeContainer code{NvvmSource{
+      emit_project_bitcode({sum}, input_columns, preload_columns), "project_tma_test.bc"}};
+    code.compile();
+
+    std::vector<ProjectColumn> const output_columns{{ProjectColumn::Source::computed_column, 0u}};
+    ProjectOperator project{
+      &code, output_columns, {int32_type}, std::move(preload_columns), tile_rows};
+    std::unique_ptr<Table> output;
+    OperatorState const state = project.execute(std::move(table), output, stream(), mr());
+    EXPECT_EQ(state, OperatorState::finished);
+    return read_int32_column(output->column(0), output->num_rows(), stream());
+  };
+
+  auto const no_preload = run({}, dbcompiler::project_default_tma_preload_tile_rows);
+  auto const preloaded  = run({0, 1}, 256);
+  EXPECT_EQ(preloaded, no_preload);
+  ASSERT_EQ(preloaded.size(), 300u);
+  for (int32_t row_idx = 0; row_idx < 300; ++row_idx) {
+    EXPECT_EQ(preloaded[row_idx], 1000 - row_idx);
+  }
+}
+
 // An empty projection yields a zero-column table that still carries the input's row count.
 TEST_F(ProjectOperatorTest, EmptyProjectionYieldsZeroColumnTable)
 {

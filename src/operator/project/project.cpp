@@ -14,17 +14,26 @@
 #include <dbcompiler/operator/project.hpp>
 #include <dbcompiler/table/column.hpp>
 #include <dbcompiler/table/table.hpp>
+#include <dbcompiler/utilities/device.hpp>
 #include <dbcompiler/utilities/helper.hpp>
 
 #include <cuda.h>
 
 #include <algorithm>
+#include <cstddef>
 #include <memory>
 #include <unordered_set>
 #include <utility>
 #include <vector>
 
 namespace dbcompiler {
+
+namespace {
+
+constexpr SizeType project_block_size    = 128;
+constexpr SizeType project_max_grid_size = 80000;
+
+}  // namespace
 
 ProjectCodeContainer::ProjectCodeContainer(NvvmSource source)
 {
@@ -36,9 +45,14 @@ ProjectCodeContainer::ProjectCodeContainer(NvvmSource source)
 }
 
 void ProjectCodeContainer::resolve_kernels(LTOIRModule const& module)
-{ project_kernel_ = module.get_function("project_kernel"); }
+{
+  project_kernel_         = module.get_function("project_kernel");
+  max_dynamic_smem_bytes_ = static_cast<SizeType>(set_max_dynamic_shared_memory(project_kernel_));
+}
 
 CUfunction ProjectCodeContainer::project_kernel() const { return project_kernel_; }
+
+SizeType ProjectCodeContainer::max_dynamic_smem_bytes() const { return max_dynamic_smem_bytes_; }
 
 ProjectOperator::ProjectOperator(std::vector<SizeType> column_indices) : code_{nullptr}
 {
@@ -57,14 +71,24 @@ ProjectOperator::ProjectOperator(std::vector<SizeType> column_indices) : code_{n
 
 ProjectOperator::ProjectOperator(ProjectCodeContainer const* code,
                                  std::vector<ProjectColumn> output_columns,
-                                 std::vector<DataType> computed_column_types)
+                                 std::vector<DataType> computed_column_types,
+                                 std::vector<SizeType> preload_columns,
+                                 SizeType tile_rows)
   : code_{code},
     output_columns_{std::move(output_columns)},
-    computed_column_types_{std::move(computed_column_types)}
+    computed_column_types_{std::move(computed_column_types)},
+    preload_columns_{std::move(preload_columns)},
+    tile_rows_{tile_rows}
 {
   DBCOMPILER_EXPECTS((code_ != nullptr) == !computed_column_types_.empty(),
                      "ProjectOperator: generated code and computed columns must be provided "
                      "together");
+  DBCOMPILER_EXPECTS(preload_columns_.empty() || code_ != nullptr,
+                     "ProjectOperator: input columns cannot be preloaded without computed "
+                     "expressions");
+  DBCOMPILER_EXPECTS(tile_rows_ % 128 == 0 && tile_rows_ >= project_block_size,
+                     "ProjectOperator: tile_rows must be a positive multiple of 128 and >= the "
+                     "kernel block size");
 
   std::unordered_set<SizeType> seen_input_columns;
   std::vector<bool> seen_computed_columns(computed_column_types_.size(), false);
@@ -123,26 +147,34 @@ OperatorState ProjectOperator::execute(std::unique_ptr<Table> input,
     }
     computed_table = std::make_unique<Table>(num_rows, std::move(computed_columns));
 
+    ColumnLayoutResult input_layout = input->column_layout(preload_columns_, tile_rows_, stream);
+    std::size_t const smem_bytes    = input_layout.tile_buffer_bytes;
+    DBCOMPILER_EXPECTS(smem_bytes <= static_cast<std::size_t>(code_->max_dynamic_smem_bytes()),
+                       "ProjectOperator: staged TMA tile exceeds the kernel's dynamic "
+                       "shared-memory limit; reduce tile_rows or the preloaded column set");
+
     if (num_rows > 0) {
-      ColumnLayoutResult input_layout = input->column_layout({}, 0, stream);
       std::unique_ptr<rmm::device_uvector<void*>> output_layout =
         computed_table->mutable_column_layout(stream, mr);
-      constexpr int block_size    = 128;
-      constexpr int max_grid_size = 80000;
       SizeType const grid_size =
-        std::min(divide_round_up(num_rows, static_cast<SizeType>(block_size)),
-                 static_cast<SizeType>(max_grid_size));
-      SizeType num_rows_argument = num_rows;
-      void** output_columns      = output_layout->data();
-      void* arguments[]          = {&input_layout.cols, &num_rows_argument, &output_columns};
+        std::min(divide_round_up(num_rows, tile_rows_), project_max_grid_size);
+      SizeType num_rows_argument        = num_rows;
+      SizeType tile_rows_argument       = tile_rows_;
+      void** output_columns             = output_layout->data();
+      SizeType preload_enabled_argument = preload_columns_.empty() ? 0 : 1;
+      void* arguments[]                 = {&input_layout.cols,
+                                           &num_rows_argument,
+                                           &tile_rows_argument,
+                                           &output_columns,
+                                           &preload_enabled_argument};
       DBCOMPILER_CU_TRY(cuLaunchKernel(code_->project_kernel(),
                                        grid_size,
                                        1,
                                        1,
-                                       block_size,
+                                       project_block_size,
                                        1,
                                        1,
-                                       0,
+                                       static_cast<unsigned int>(smem_bytes),
                                        stream.value(),
                                        arguments,
                                        nullptr));

@@ -11,13 +11,13 @@
  */
 
 #include "aggregate_common.hpp"
+#include "filter_internal.hpp"
 #include "module.hpp"
 
 #include <dbcompiler/codegen/slot_map.hpp>
 #include <dbcompiler/error.hpp>
 #include <dbcompiler/llvm/aggregate_layout.hpp>
 #include <dbcompiler/llvm/column_access.hpp>
-#include <dbcompiler/llvm/filter.hpp>
 #include <dbcompiler/llvm/reduce.hpp>
 #include <dbcompiler/plan/aggregate.hpp>
 #include <dbcompiler/plan/column_descriptor.hpp>
@@ -237,8 +237,8 @@ ReduceBitcode emit_reduce(Expression const* predicate,
                         layout.state_size_bytes,
                         std::move(output_column_types)};
   if (predicate != nullptr) {
-    bitcode.filter_source =
-      NvvmSource{emit_filter_bitcode(*predicate, access_info), "filter_predicate.bc"};
+    bitcode.filter_source = NvvmSource{
+      emit_filter_bitcode_from_access_plans(*predicate, access_info), "filter_predicate.bc"};
   }
   return bitcode;
 }

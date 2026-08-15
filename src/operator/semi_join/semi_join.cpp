@@ -17,6 +17,7 @@
 #include <dbcompiler/error.hpp>
 #include <dbcompiler/operator/semi_join.hpp>
 #include <dbcompiler/table/pos_list.hpp>
+#include <dbcompiler/utilities/device.hpp>
 #include <dbcompiler/utilities/helper.hpp>
 #include <dbcompiler/utilities/memory.hpp>
 
@@ -27,6 +28,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -79,16 +81,31 @@ SemiJoinBuildRightProbeCodeContainer::SemiJoinBuildRightProbeCodeContainer(NvvmS
 }
 
 void SemiJoinBuildRightProbeCodeContainer::resolve_kernels(LTOIRModule const& module)
-{ probe_kernel_ = module.get_function("semi_join_build_right_probe_kernel"); }
+{
+  probe_kernel_           = module.get_function("semi_join_build_right_probe_kernel");
+  max_dynamic_smem_bytes_ = static_cast<SizeType>(set_max_dynamic_shared_memory(probe_kernel_));
+}
 
 CUfunction SemiJoinBuildRightProbeCodeContainer::probe_kernel() const { return probe_kernel_; }
 
+SizeType SemiJoinBuildRightProbeCodeContainer::max_dynamic_smem_bytes() const
+{ return max_dynamic_smem_bytes_; }
+
 SemiJoinBuildRightProbeOperator::SemiJoinBuildRightProbeOperator(
-  SemiJoinBuildRightProbeCodeContainer const* code, JoinBuildMultiChunkOperator const* build)
-  : code_{code}, build_{build}
+  SemiJoinBuildRightProbeCodeContainer const* code,
+  JoinBuildMultiChunkOperator const* build,
+  std::vector<SizeType> tma_preload_columns,
+  SizeType tile_rows)
+  : code_{code},
+    build_{build},
+    tma_preload_columns_{std::move(tma_preload_columns)},
+    tile_rows_{tile_rows}
 {
   DBCOMPILER_EXPECTS(code_ != nullptr, "SemiJoinBuildRightProbeOperator: code must not be null");
   DBCOMPILER_EXPECTS(build_ != nullptr, "SemiJoinBuildRightProbeOperator: build must not be null");
+  DBCOMPILER_EXPECTS(tile_rows_ % 128 == 0 && tile_rows_ >= join_internal::block_size,
+                     "SemiJoinBuildRightProbeOperator: tile_rows must be a positive multiple of "
+                     "128 and >= block_size");
 }
 
 OperatorState SemiJoinBuildRightProbeOperator::execute(std::unique_ptr<Table> input,
@@ -99,9 +116,13 @@ OperatorState SemiJoinBuildRightProbeOperator::execute(std::unique_ptr<Table> in
   DBCOMPILER_EXPECTS(input != nullptr,
                      "SemiJoinBuildRightProbeOperator::execute: input must not be null");
 
-  SizeType const num_rows = input->num_rows();
-  ColumnLayout probe_cols =
-    input->column_layout(/*preload_columns=*/{}, /*tile_rows=*/0, stream).cols;
+  SizeType const num_rows      = input->num_rows();
+  ColumnLayoutResult layout    = input->column_layout(tma_preload_columns_, tile_rows_, stream);
+  ColumnLayout& probe_cols     = layout.cols;
+  std::size_t const smem_bytes = layout.tile_buffer_bytes;
+  DBCOMPILER_EXPECTS(smem_bytes <= static_cast<std::size_t>(code_->max_dynamic_smem_bytes()),
+                     "SemiJoinBuildRightProbeOperator: staged TMA tile exceeds the kernel's "
+                     "dynamic shared-memory limit; reduce tile_rows or the preloaded column set");
 
   // Worst case every probe row matches, so size the output to num_rows.
   rmm::device_uvector<SizeType> output_indices(num_rows, stream, mr);
@@ -109,9 +130,10 @@ OperatorState SemiJoinBuildRightProbeOperator::execute(std::unique_ptr<Table> in
 
   if (num_rows > 0) {
     SizeType const grid_size =
-      std::min(divide_round_up(num_rows, join_internal::block_size), join_internal::max_grid_size);
+      std::min(divide_round_up(num_rows, tile_rows_), join_internal::max_grid_size);
 
     SizeType num_rows_arg                   = num_rows;
+    SizeType tile_rows_arg                  = tile_rows_;
     hash_map::Slot const* slots_ptr         = build_->slots();
     SizeType capacity_arg                   = build_->capacity();
     ColumnLayout const* build_chunk_layouts = build_->chunk_column_layouts();
@@ -119,15 +141,18 @@ OperatorState SemiJoinBuildRightProbeOperator::execute(std::unique_ptr<Table> in
     SizeType* out_count_ptr                 = output_count.data();
     uint32_t const* bloom_ptr               = build_->bloom_filter();
     SizeType bloom_num_words_arg            = build_->bloom_num_words();
+    SizeType preload_enabled_arg            = tma_preload_columns_.empty() ? 0 : 1;
     void* args[]                            = {&probe_cols,
                                                &num_rows_arg,
+                                               &tile_rows_arg,
                                                &slots_ptr,
                                                &capacity_arg,
                                                &build_chunk_layouts,
                                                &out_indices_ptr,
                                                &out_count_ptr,
                                                &bloom_ptr,
-                                               &bloom_num_words_arg};
+                                               &bloom_num_words_arg,
+                                               &preload_enabled_arg};
     DBCOMPILER_CU_TRY(cuLaunchKernel(code_->probe_kernel(),
                                      grid_size,
                                      1,
@@ -135,7 +160,7 @@ OperatorState SemiJoinBuildRightProbeOperator::execute(std::unique_ptr<Table> in
                                      join_internal::block_size,
                                      1,
                                      1,
-                                     0,
+                                     static_cast<unsigned int>(smem_bytes),
                                      stream.value(),
                                      args,
                                      nullptr));

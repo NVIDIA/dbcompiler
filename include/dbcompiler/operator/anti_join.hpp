@@ -68,10 +68,16 @@ class AntiJoinBuildRightProbeCodeContainer : public CodeContainer {
 
   [[nodiscard]] CUfunction probe_kernel() const;
 
+  /**
+   * @brief Returns the kernel's dynamic shared-memory ceiling.
+   */
+  [[nodiscard]] SizeType max_dynamic_smem_bytes() const;
+
  private:
   void resolve_kernels(LTOIRModule const& module);
 
   CUfunction probe_kernel_{};
+  SizeType max_dynamic_smem_bytes_{};
 };
 
 /**
@@ -87,11 +93,18 @@ class AntiJoinBuildRightProbeOperator : public Operator {
   /**
    * @brief Constructs the build-right anti-join probe.
    *
-   * @param[in] code  Compiled probe fragments and kernel; must outlive this object.
-   * @param[in] build Finalized multi-chunk build operator over the right table; must outlive this.
+   * @param[in] code                Compiled probe fragments and kernel; must outlive this object.
+   * @param[in] build               Finalized multi-chunk build operator over the right table; must
+   *                                outlive this object.
+   * @param[in] tma_preload_columns Probe (left) columns to TMA-preload. The fragments must have
+   *                                been emitted with the same set.
+   * @param[in] tile_rows           Probe rows per tile. Must be a positive multiple of 128 and at
+   *                                least the kernel block size.
    */
   AntiJoinBuildRightProbeOperator(AntiJoinBuildRightProbeCodeContainer const* code,
-                                  JoinBuildMultiChunkOperator const* build);
+                                  JoinBuildMultiChunkOperator const* build,
+                                  std::vector<SizeType> tma_preload_columns = {},
+                                  SizeType tile_rows = semi_join_default_tma_preload_tile_rows);
 
   /**
    * @brief Probes one left chunk. Returns finished.
@@ -104,6 +117,8 @@ class AntiJoinBuildRightProbeOperator : public Operator {
  private:
   AntiJoinBuildRightProbeCodeContainer const* code_;
   JoinBuildMultiChunkOperator const* build_;
+  std::vector<SizeType> tma_preload_columns_;
+  SizeType tile_rows_;
 };
 
 // Build-left anti join reuses the semi-join mark-mask probe unchanged: it only records which build

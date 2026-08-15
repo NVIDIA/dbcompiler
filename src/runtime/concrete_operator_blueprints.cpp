@@ -368,7 +368,8 @@ std::unique_ptr<Operator> InnerJoinProbeBlueprint::make_operator(RunContext cons
     return std::make_unique<DistinctKeyInnerJoinProbeOperator>(
       distinct_code_.get(), build, tma_preload_columns_);
   }
-  return std::make_unique<GenericInnerJoinProbeOperator>(generic_code_.get(), build);
+  return std::make_unique<GenericInnerJoinProbeOperator>(
+    generic_code_.get(), build, tma_preload_columns_);
 }
 
 LocalGroupbyBlueprint::LocalGroupbyBlueprint(LocalGroupbyBitcode bitcode,

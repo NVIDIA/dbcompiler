@@ -32,6 +32,9 @@
 
 namespace dbcompiler {
 
+/// Default number of streamed probe rows in one build-right semi-join TMA tile.
+inline constexpr SizeType semi_join_default_tma_preload_tile_rows = 1024;
+
 // Left semi join: emit each left row that has at least one match in the right table. The same
 // logical result is produced two ways, differing only in which side builds the hash map so the
 // caller can build over the smaller input:
@@ -62,10 +65,16 @@ class SemiJoinBuildRightProbeCodeContainer : public CodeContainer {
 
   [[nodiscard]] CUfunction probe_kernel() const;
 
+  /**
+   * @brief Returns the kernel's dynamic shared-memory ceiling.
+   */
+  [[nodiscard]] SizeType max_dynamic_smem_bytes() const;
+
  private:
   void resolve_kernels(LTOIRModule const& module);
 
   CUfunction probe_kernel_{};
+  SizeType max_dynamic_smem_bytes_{};
 };
 
 /**
@@ -81,11 +90,18 @@ class SemiJoinBuildRightProbeOperator : public Operator {
   /**
    * @brief Constructs the build-right semi-join probe.
    *
-   * @param[in] code  Compiled probe fragments and kernel; must outlive this object.
-   * @param[in] build Finalized multi-chunk build operator over the right table; must outlive this.
+   * @param[in] code                Compiled probe fragments and kernel; must outlive this object.
+   * @param[in] build               Finalized multi-chunk build operator over the right table; must
+   *                                outlive this object.
+   * @param[in] tma_preload_columns Probe (left) columns to TMA-preload. The fragments must have
+   *                                been emitted with the same set.
+   * @param[in] tile_rows           Probe rows per tile. Must be a positive multiple of 128 and at
+   *                                least the kernel block size.
    */
   SemiJoinBuildRightProbeOperator(SemiJoinBuildRightProbeCodeContainer const* code,
-                                  JoinBuildMultiChunkOperator const* build);
+                                  JoinBuildMultiChunkOperator const* build,
+                                  std::vector<SizeType> tma_preload_columns = {},
+                                  SizeType tile_rows = semi_join_default_tma_preload_tile_rows);
 
   /**
    * @brief Probes one left chunk. Returns finished.
@@ -98,6 +114,8 @@ class SemiJoinBuildRightProbeOperator : public Operator {
  private:
   SemiJoinBuildRightProbeCodeContainer const* code_;
   JoinBuildMultiChunkOperator const* build_;
+  std::vector<SizeType> tma_preload_columns_;
+  SizeType tile_rows_;
 };
 
 /**

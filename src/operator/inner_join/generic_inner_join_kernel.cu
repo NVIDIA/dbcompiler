@@ -11,15 +11,20 @@
  */
 
 #include "../join_common/join_config.hpp"
+#include "../tma_preload.cuh"
 
 #include <dbcompiler/nvrtc/table.hpp>
 #include <dbcompiler/primitive/bloom_filter.cuh>
 #include <dbcompiler/primitive/hash_map.hpp>
 #include <dbcompiler/types.hpp>
+#include <dbcompiler/utilities/helper.hpp>
 
 #include <cub/block/block_reduce.cuh>
+#include <cuda/barrier>
 
+#include <cstddef>
 #include <cstdint>
+#include <utility>
 
 namespace dbcompiler {
 
@@ -48,7 +53,9 @@ extern "C" __device__ uint32_t row_predicate(ColumnLayout const* left_cols,
  * array (slot chunk_idx is always 0).
  */
 __device__ __forceinline__ SizeType walk_probe_row(ColumnLayout const* probe_cols,
-                                                   SizeType row_idx,
+                                                   void const* shared_base,
+                                                   SizeType local_idx,
+                                                   SizeType global_idx,
                                                    hash_map::Slot const* slots,
                                                    SizeType capacity,
                                                    ColumnLayout const* build_cols,
@@ -58,7 +65,7 @@ __device__ __forceinline__ SizeType walk_probe_row(ColumnLayout const* probe_col
                                                    SizeType* out_probe_indices,
                                                    SizeType* out_build_indices)
 {
-  uint32_t const hash = row_hash_probe(probe_cols, nullptr, row_idx, row_idx);
+  uint32_t const hash = row_hash_probe(probe_cols, shared_base, local_idx, global_idx);
   // A negative Bloom answer means this probe key cannot be in the build, so skip the walk entirely.
   if (bloom_filter != nullptr && !bloom_filter_query(bloom_filter, bloom_num_words, hash)) {
     return 0;
@@ -73,10 +80,10 @@ __device__ __forceinline__ SizeType walk_probe_row(ColumnLayout const* probe_col
     hash_map::Slot const slot = slots[slot_idx];
     if (slot.row_idx == hash_map::empty_slot.row_idx) { break; }  // empty slot: end of the run
     if (slot.hash_value == hash16 &&
-        row_predicate(probe_cols, nullptr, row_idx, row_idx, build_cols, slot.row_idx)) {
+        row_predicate(probe_cols, shared_base, local_idx, global_idx, build_cols, slot.row_idx)) {
       if (out_probe_indices != nullptr) {
         SizeType const output_idx     = atomicAdd(block_cursor, 1u);  // shared-memory atomic
-        out_probe_indices[output_idx] = row_idx;
+        out_probe_indices[output_idx] = global_idx;
         out_build_indices[output_idx] = slot.row_idx;
       } else {
         ++match_count;
@@ -97,39 +104,69 @@ __device__ __forceinline__ SizeType walk_probe_row(ColumnLayout const* probe_col
  *
  * @param[in]  probe_cols         Column layout of the probe (left) chunk.
  * @param[in]  num_probe_rows     Number of probe rows.
+ * @param[in]  tile_rows          Rows per staged probe tile.
  * @param[in]  slots              Finalized hash table built over the concatenated right table.
  * @param[in]  capacity           Number of slots.
  * @param[in]  build_cols         Column layout of the concatenated build table.
  * @param[out] block_match_counts Array of size `gridDim.x`: total matches this block will emit.
  * @param[in]  bloom_filter       Optional build-side Bloom filter word array.
  * @param[in]  bloom_num_words    Number of 32-bit words in `bloom_filter`.
+ * @param[in]  preload_enabled    Nonzero stages probe tiles via TMA.
  */
 extern "C" __global__ void generic_inner_join_count_kernel(
   __grid_constant__ const ColumnLayout probe_cols,
   SizeType num_probe_rows,
+  SizeType tile_rows,
   hash_map::Slot const* slots,
   SizeType capacity,
   __grid_constant__ const ColumnLayout build_cols,
   SizeType* block_match_counts,
   uint32_t const* bloom_filter,
-  SizeType bloom_num_words)
+  SizeType bloom_num_words,
+  SizeType preload_enabled)
 {
+  extern __shared__ __align__(16) std::byte tile_buffer[];
+
+#pragma nv_diag_suppress static_var_with_dynamic_init
+  __shared__ cuda::barrier<cuda::thread_scope_block> bar;
   using BlockReduce = cub::BlockReduce<SizeType, join_internal::block_size>;
   __shared__ typename BlockReduce::TempStorage reduce_storage;
 
+  if (preload_enabled) {
+    if (threadIdx.x == 0) {
+      init(&bar, blockDim.x);
+      cuda::ptx::fence_proxy_async(cuda::ptx::space_shared);
+    }
+    __syncthreads();
+  }
+
   SizeType thread_match_count = 0;
-  for (SizeType row_idx = blockIdx.x * blockDim.x + threadIdx.x; row_idx < num_probe_rows;
-       row_idx += gridDim.x * blockDim.x) {
-    thread_match_count += walk_probe_row(&probe_cols,
-                                         row_idx,
-                                         slots,
-                                         capacity,
-                                         &build_cols,
-                                         bloom_filter,
-                                         bloom_num_words,
-                                         /*block_cursor=*/nullptr,
-                                         /*out_probe_indices=*/nullptr,
-                                         /*out_build_indices=*/nullptr);
+  SizeType const num_tiles    = divide_round_up(num_probe_rows, tile_rows);
+  for (SizeType tile_idx = blockIdx.x; tile_idx < num_tiles; tile_idx += gridDim.x) {
+    SizeType const tile_start_row = tile_idx * tile_rows;
+    SizeType const tile_num_rows  = min(tile_rows, num_probe_rows - tile_start_row);
+    if (preload_enabled) {
+      cuda::barrier<cuda::thread_scope_block>::arrival_token token =
+        stage_tile(bar, tile_buffer, probe_cols, tile_start_row, tile_num_rows);
+      bar.wait(std::move(token));
+    }
+
+    for (SizeType local_idx = threadIdx.x; local_idx < tile_num_rows; local_idx += blockDim.x) {
+      SizeType const global_idx = tile_start_row + local_idx;
+      thread_match_count += walk_probe_row(&probe_cols,
+                                           tile_buffer,
+                                           local_idx,
+                                           global_idx,
+                                           slots,
+                                           capacity,
+                                           &build_cols,
+                                           bloom_filter,
+                                           bloom_num_words,
+                                           /*block_cursor=*/nullptr,
+                                           /*out_probe_indices=*/nullptr,
+                                           /*out_build_indices=*/nullptr);
+    }
+    __syncthreads();
   }
 
   SizeType const block_total = BlockReduce(reduce_storage).Sum(thread_match_count);
@@ -146,6 +183,7 @@ extern "C" __global__ void generic_inner_join_count_kernel(
  *
  * @param[in]  probe_cols           Column layout of the probe (left) chunk.
  * @param[in]  num_probe_rows       Number of probe rows.
+ * @param[in]  tile_rows            Rows per staged probe tile.
  * @param[in]  slots                Finalized hash table built over the concatenated right table.
  * @param[in]  capacity             Number of slots.
  * @param[in]  build_cols           Column layout of the concatenated build table.
@@ -157,10 +195,12 @@ extern "C" __global__ void generic_inner_join_count_kernel(
  *                                  pair.
  * @param[in]  bloom_filter         Optional build-side Bloom filter word array.
  * @param[in]  bloom_num_words      Number of 32-bit words in `bloom_filter`.
+ * @param[in]  preload_enabled      Nonzero stages probe tiles via TMA.
  */
 extern "C" __global__ void generic_inner_join_emit_kernel(
   __grid_constant__ const ColumnLayout probe_cols,
   SizeType num_probe_rows,
+  SizeType tile_rows,
   hash_map::Slot const* slots,
   SizeType capacity,
   __grid_constant__ const ColumnLayout build_cols,
@@ -168,24 +208,49 @@ extern "C" __global__ void generic_inner_join_emit_kernel(
   SizeType* out_probe_indices,
   SizeType* out_build_indices,
   uint32_t const* bloom_filter,
-  SizeType bloom_num_words)
+  SizeType bloom_num_words,
+  SizeType preload_enabled)
 {
+  extern __shared__ __align__(16) std::byte tile_buffer[];
+
+#pragma nv_diag_suppress static_var_with_dynamic_init
+  __shared__ cuda::barrier<cuda::thread_scope_block> bar;
   __shared__ SizeType block_cursor;
-  if (threadIdx.x == 0) { block_cursor = block_output_offsets[blockIdx.x]; }
+  if (threadIdx.x == 0) {
+    block_cursor = block_output_offsets[blockIdx.x];
+    if (preload_enabled) {
+      init(&bar, blockDim.x);
+      cuda::ptx::fence_proxy_async(cuda::ptx::space_shared);
+    }
+  }
   __syncthreads();
 
-  for (SizeType row_idx = blockIdx.x * blockDim.x + threadIdx.x; row_idx < num_probe_rows;
-       row_idx += gridDim.x * blockDim.x) {
-    walk_probe_row(&probe_cols,
-                   row_idx,
-                   slots,
-                   capacity,
-                   &build_cols,
-                   bloom_filter,
-                   bloom_num_words,
-                   &block_cursor,
-                   out_probe_indices,
-                   out_build_indices);
+  SizeType const num_tiles = divide_round_up(num_probe_rows, tile_rows);
+  for (SizeType tile_idx = blockIdx.x; tile_idx < num_tiles; tile_idx += gridDim.x) {
+    SizeType const tile_start_row = tile_idx * tile_rows;
+    SizeType const tile_num_rows  = min(tile_rows, num_probe_rows - tile_start_row);
+    if (preload_enabled) {
+      cuda::barrier<cuda::thread_scope_block>::arrival_token token =
+        stage_tile(bar, tile_buffer, probe_cols, tile_start_row, tile_num_rows);
+      bar.wait(std::move(token));
+    }
+
+    for (SizeType local_idx = threadIdx.x; local_idx < tile_num_rows; local_idx += blockDim.x) {
+      SizeType const global_idx = tile_start_row + local_idx;
+      walk_probe_row(&probe_cols,
+                     tile_buffer,
+                     local_idx,
+                     global_idx,
+                     slots,
+                     capacity,
+                     &build_cols,
+                     bloom_filter,
+                     bloom_num_words,
+                     &block_cursor,
+                     out_probe_indices,
+                     out_build_indices);
+    }
+    __syncthreads();
   }
 }
 

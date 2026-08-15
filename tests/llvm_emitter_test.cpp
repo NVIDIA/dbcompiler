@@ -86,47 +86,40 @@ std::size_t count_boolean_and_instructions(llvm::Function const& function)
   return and_count;
 }
 
-/// All-dense (global, uncompressed, no position list) routing covering any column index the test
-/// predicates reference. Fixed-width and non-nullable, so each column costs exactly one slot and a
-/// column's index is also its slot -- what the predicates below assume when they name a column.
-std::vector<dbcompiler::AccessPlan> dense_access_info()
+/// All-dense (global, uncompressed, no position list) descriptors covering any column index the
+/// test predicates reference. Fixed-width and non-nullable, so each column costs exactly one slot
+/// and a column's index is also its slot -- what the predicates below assume when they name a
+/// column.
+std::vector<dbcompiler::ColumnDescriptor> dense_column_descriptors()
 {
-  std::vector<dbcompiler::DataType> const column_types(
-    8, dbcompiler::DataType{dbcompiler::DataType::INT64});
-  return dbcompiler::make_access_plans_from_index_sets(column_types, {}, {}, {});
+  return std::vector<dbcompiler::ColumnDescriptor>(
+    8, dbcompiler::ColumnDescriptor{.type = dbcompiler::DataType{dbcompiler::DataType::INT64}});
 }
 
-/// The same all-dense routing over nullable columns, so a column owns a validity slot next to its
-/// data slot. A predicate that reads validity has to be lowered against this routing: the slot
+/// The same all-dense descriptors over nullable columns, so a column owns a validity slot next to
+/// its data slot. A predicate that reads validity has to be lowered against this schema: the slot
 /// exists only when the table column is nullable, and without it there is no mask to test.
-std::vector<dbcompiler::AccessPlan> nullable_access_info()
+std::vector<dbcompiler::ColumnDescriptor> nullable_column_descriptors()
 {
-  std::vector<dbcompiler::DataType> const column_types(
-    8, dbcompiler::DataType{dbcompiler::DataType::INT64, /*nullable=*/true});
-  return dbcompiler::make_access_plans_from_index_sets(column_types, {}, {}, {});
+  return std::vector<dbcompiler::ColumnDescriptor>(
+    8,
+    dbcompiler::ColumnDescriptor{
+      .type = dbcompiler::DataType{dbcompiler::DataType::INT64, /*nullable=*/true}});
 }
 
-std::vector<dbcompiler::AccessPlan> string_access_info()
+std::vector<dbcompiler::ColumnDescriptor> string_column_descriptors()
 {
-  return dbcompiler::make_access_plans_from_index_sets(
-    {dbcompiler::DataType{dbcompiler::DataType::STRING}}, {}, {}, {});
+  return {dbcompiler::ColumnDescriptor{.type = dbcompiler::DataType{dbcompiler::DataType::STRING}}};
 }
 
-std::vector<dbcompiler::AccessPlan> int32_string_access_info()
+std::vector<dbcompiler::ColumnDescriptor> int32_string_column_descriptors()
 {
-  return dbcompiler::make_access_plans_from_index_sets(
-    {dbcompiler::DataType{dbcompiler::DataType::INT32},
-     dbcompiler::DataType{dbcompiler::DataType::STRING}},
-    {},
-    {},
-    {});
+  return {dbcompiler::ColumnDescriptor{.type = dbcompiler::DataType{dbcompiler::DataType::INT32}},
+          dbcompiler::ColumnDescriptor{.type = dbcompiler::DataType{dbcompiler::DataType::STRING}}};
 }
 
-std::vector<dbcompiler::AccessPlan> date_access_info()
-{
-  return dbcompiler::make_access_plans_from_index_sets(
-    {dbcompiler::DataType{dbcompiler::DataType::DATE}}, {}, {}, {});
-}
+std::vector<dbcompiler::ColumnDescriptor> date_column_descriptors()
+{ return {dbcompiler::ColumnDescriptor{.type = dbcompiler::DataType{dbcompiler::DataType::DATE}}}; }
 
 /// Exercises DualIndexAccess's varlen-plan validation in a minimal function. Tests that expect an
 /// exception never serialize the unfinished module.
@@ -153,11 +146,12 @@ void emit_varlen_slot_access_for_test(dbcompiler::ColumnRefExpression const& col
 }
 
 /// Emits the predicate IR for `root` and returns it as text.
-std::string emit_text(dbcompiler::Expression const& root,
-                      std::vector<dbcompiler::AccessPlan> const& access_info = dense_access_info())
+std::string emit_text(
+  dbcompiler::Expression const& root,
+  std::vector<dbcompiler::ColumnDescriptor> const& input_columns = dense_column_descriptors())
 {
   llvm::LLVMContext context;
-  auto module = parse_bitcode(dbcompiler::emit_filter_bitcode(root, access_info), context);
+  auto module = parse_bitcode(dbcompiler::emit_filter_bitcode(root, input_columns), context);
   std::string text;
   llvm::raw_string_ostream stream{text};
   module->print(stream, /*AAW=*/nullptr);
@@ -166,11 +160,12 @@ std::string emit_text(dbcompiler::Expression const& root,
 
 /// Emits and runs llvm::verifyModule. Returns true when the module is well-formed.
 /// LLVM's verifyModule has the unusual convention of returning true on FAILURE.
-bool emit_and_verify(dbcompiler::Expression const& root,
-                     std::vector<dbcompiler::AccessPlan> const& access_info = dense_access_info())
+bool emit_and_verify(
+  dbcompiler::Expression const& root,
+  std::vector<dbcompiler::ColumnDescriptor> const& input_columns = dense_column_descriptors())
 {
   llvm::LLVMContext context;
-  auto module = parse_bitcode(dbcompiler::emit_filter_bitcode(root, access_info), context);
+  auto module = parse_bitcode(dbcompiler::emit_filter_bitcode(root, input_columns), context);
   return !llvm::verifyModule(*module, &llvm::errs());
 }
 
@@ -456,6 +451,41 @@ TEST(LlvmEmitterTest, EqualityJoinAssemblyDefinesBothHashersAndPredicate)
   EXPECT_TRUE(predicate->getReturnType()->isIntegerTy(32));
 }
 
+TEST(LlvmEmitterTest, EqualityJoinRoutesPreloadedLeftColumnThroughSharedTile)
+{
+  using namespace dbcompiler;
+  DataType const int32_type{DataType::INT32};
+  std::vector<ColumnDescriptor> const left_columns{{.type = int32_type}};
+  std::vector<ColumnDescriptor> const right_columns{{.type = int32_type}};
+  std::vector<std::shared_ptr<Expression const>> const left_keys{
+    std::make_shared<ColumnRefExpression>(0u, int32_type)};
+  std::vector<std::shared_ptr<Expression const>> const right_keys{
+    std::make_shared<ColumnRefExpression>(0u, int32_type)};
+
+  EqualityJoinBitcode const bitcode = emit_equality_join(
+    left_keys, right_keys, nullptr, left_columns, right_columns, /*left_preload_columns=*/{0u});
+
+  llvm::LLVMContext hasher_context;
+  std::unique_ptr<llvm::Module> hasher_module =
+    parse_bitcode(bitcode.left_hasher_source.bitcode, hasher_context);
+  EXPECT_FALSE(llvm::verifyModule(*hasher_module, &llvm::errs()));
+  llvm::Function const* left_hasher = hasher_module->getFunction("row_hash_left");
+  ASSERT_NE(left_hasher, nullptr);
+  EXPECT_FALSE(left_hasher->getArg(1)->use_empty());  // shared_base
+  EXPECT_FALSE(left_hasher->getArg(2)->use_empty());  // local_idx
+  EXPECT_TRUE(left_hasher->getArg(3)->use_empty());   // global_idx
+
+  llvm::LLVMContext predicate_context;
+  std::unique_ptr<llvm::Module> predicate_module =
+    parse_bitcode(bitcode.predicate_source.bitcode, predicate_context);
+  EXPECT_FALSE(llvm::verifyModule(*predicate_module, &llvm::errs()));
+  llvm::Function const* predicate = predicate_module->getFunction("row_predicate");
+  ASSERT_NE(predicate, nullptr);
+  EXPECT_FALSE(predicate->getArg(1)->use_empty());  // left_shared
+  EXPECT_FALSE(predicate->getArg(2)->use_empty());  // left_local_idx
+  EXPECT_TRUE(predicate->getArg(3)->use_empty());   // left_global_idx
+}
+
 TEST(LlvmEmitterTest, JoinCompoundKeysShortCircuitBeforeLoadingNextKey)
 {
   using namespace dbcompiler;
@@ -635,15 +665,15 @@ TEST(LlvmEmitterTest, StringLiteralEqualitySupportsInlineAndVarlenValues)
   auto column         = std::make_shared<ColumnRefExpression>(0u, DataType{DataType::STRING});
   auto inline_literal = std::make_shared<LiteralExpression>(LiteralExpression::string("F"));
   BinaryExpression inline_equal{BinaryOperator::EQUAL, column, inline_literal};
-  EXPECT_TRUE(emit_and_verify(inline_equal, string_access_info()));
-  EXPECT_NE(emit_text(inline_equal, string_access_info()).find("string_literal_masked"),
+  EXPECT_TRUE(emit_and_verify(inline_equal, string_column_descriptors()));
+  EXPECT_NE(emit_text(inline_equal, string_column_descriptors()).find("string_literal_masked"),
             std::string::npos);
 
   auto long_literal =
     std::make_shared<LiteralExpression>(LiteralExpression::string("SAUDI ARABIA"));
   BinaryExpression long_equal{BinaryOperator::EQUAL, column, long_literal};
-  EXPECT_TRUE(emit_and_verify(long_equal, string_access_info()));
-  std::string const long_text = emit_text(long_equal, string_access_info());
+  EXPECT_TRUE(emit_and_verify(long_equal, string_column_descriptors()));
+  std::string const long_text = emit_text(long_equal, string_column_descriptors());
   EXPECT_NE(long_text.find("string_literal_compare"), std::string::npos);
   EXPECT_NE(long_text.find("string_literal_next_byte"), std::string::npos);
   EXPECT_NE(long_text.find("string_literal_merge"), std::string::npos);
@@ -657,8 +687,8 @@ TEST(LlvmEmitterTest, StringContainsLiteralEmitsVerifiedSearchLoop)
   auto pattern = std::make_shared<LiteralExpression>(LiteralExpression::string("green"));
   BinaryExpression contains{BinaryOperator::CONTAINS, column, pattern};
 
-  EXPECT_TRUE(emit_and_verify(contains, string_access_info()));
-  std::string const text = emit_text(contains, string_access_info());
+  EXPECT_TRUE(emit_and_verify(contains, string_column_descriptors()));
+  std::string const text = emit_text(contains, string_column_descriptors());
   EXPECT_NE(text.find("contains_short"), std::string::npos);
   EXPECT_NE(text.find("contains_short_next_byte"), std::string::npos);
   EXPECT_NE(text.find("contains_long"), std::string::npos);
@@ -674,8 +704,8 @@ TEST(LlvmEmitterTest, StringStartsWithLiteralEmitsVerifiedShortAndLongPaths)
   auto prefix = std::make_shared<LiteralExpression>(LiteralExpression::string("forest"));
   BinaryExpression starts_with{BinaryOperator::STARTS_WITH, column, prefix};
 
-  EXPECT_TRUE(emit_and_verify(starts_with, string_access_info()));
-  std::string const text = emit_text(starts_with, string_access_info());
+  EXPECT_TRUE(emit_and_verify(starts_with, string_column_descriptors()));
+  std::string const text = emit_text(starts_with, string_column_descriptors());
   EXPECT_NE(text.find("starts_with_short"), std::string::npos);
   EXPECT_NE(text.find("starts_with_short_next_byte"), std::string::npos);
   EXPECT_NE(text.find("starts_with_long"), std::string::npos);
@@ -694,11 +724,11 @@ TEST(LlvmEmitterTest, CastToDecimal64EmitsSignExtensionAndScaleChanges)
     std::make_shared<LiteralExpression>(LiteralExpression::decimal64(450, 2));
   BinaryExpression integer_predicate{
     BinaryOperator::GREATER, integer_as_decimal, integer_threshold};
-  std::vector<AccessPlan> const integer_access =
-    make_access_plans_from_index_sets({DataType{DataType::INT32}}, {}, {}, {});
+  std::vector<ColumnDescriptor> const integer_input_columns{
+    ColumnDescriptor{.type = DataType{DataType::INT32}}};
 
-  EXPECT_TRUE(emit_and_verify(integer_predicate, integer_access));
-  std::string const integer_text = emit_text(integer_predicate, integer_access);
+  EXPECT_TRUE(emit_and_verify(integer_predicate, integer_input_columns));
+  std::string const integer_text = emit_text(integer_predicate, integer_input_columns);
   EXPECT_NE(integer_text.find("cast_decimal_i64"), std::string::npos);
   EXPECT_NE(integer_text.find("cast_decimal_rescale_up"), std::string::npos);
 
@@ -709,11 +739,11 @@ TEST(LlvmEmitterTest, CastToDecimal64EmitsSignExtensionAndScaleChanges)
   auto decimal_threshold =
     std::make_shared<LiteralExpression>(LiteralExpression::decimal64(450, 2));
   BinaryExpression decimal_predicate{BinaryOperator::GREATER, rescaled_decimal, decimal_threshold};
-  std::vector<AccessPlan> const decimal_access =
-    make_access_plans_from_index_sets({DataType{DataType::DECIMAL64, /*scale=*/4}}, {}, {}, {});
+  std::vector<ColumnDescriptor> const decimal_input_columns{
+    ColumnDescriptor{.type = DataType{DataType::DECIMAL64, /*scale=*/4}}};
 
-  EXPECT_TRUE(emit_and_verify(decimal_predicate, decimal_access));
-  EXPECT_NE(emit_text(decimal_predicate, decimal_access).find("cast_decimal_rescale_down"),
+  EXPECT_TRUE(emit_and_verify(decimal_predicate, decimal_input_columns));
+  EXPECT_NE(emit_text(decimal_predicate, decimal_input_columns).find("cast_decimal_rescale_down"),
             std::string::npos);
 }
 
@@ -724,8 +754,8 @@ TEST(LlvmEmitterTest, StringEndsWithLiteralEmitsVerifiedShortAndLongPaths)
   auto suffix = std::make_shared<LiteralExpression>(LiteralExpression::string("BRASS"));
   BinaryExpression ends_with{BinaryOperator::ENDS_WITH, column, suffix};
 
-  EXPECT_TRUE(emit_and_verify(ends_with, string_access_info()));
-  std::string const text = emit_text(ends_with, string_access_info());
+  EXPECT_TRUE(emit_and_verify(ends_with, string_column_descriptors()));
+  std::string const text = emit_text(ends_with, string_column_descriptors());
   EXPECT_NE(text.find("ends_with_short"), std::string::npos);
   EXPECT_NE(text.find("ends_with_short_next_byte"), std::string::npos);
   EXPECT_NE(text.find("ends_with_long"), std::string::npos);
@@ -745,8 +775,8 @@ TEST(LlvmEmitterTest, LogicalAndShortCircuitsBeforeStringEndsWith)
   auto type_matches = std::make_shared<BinaryExpression>(BinaryOperator::ENDS_WITH, type, suffix);
   BinaryExpression predicate{BinaryOperator::LOGICAL_AND, size_matches, type_matches};
 
-  EXPECT_TRUE(emit_and_verify(predicate, int32_string_access_info()));
-  std::string const text            = emit_text(predicate, int32_string_access_info());
+  EXPECT_TRUE(emit_and_verify(predicate, int32_string_column_descriptors()));
+  std::string const text            = emit_text(predicate, int32_string_column_descriptors());
   std::size_t const rhs_position    = text.find("and_rhs:");
   std::size_t const suffix_position = text.find("ends_with_length", rhs_position);
   ASSERT_NE(rhs_position, std::string::npos);
@@ -768,8 +798,8 @@ TEST(LlvmEmitterTest, LogicalAndShortCircuitsBeforeStringStartsWith)
   auto name_matches = std::make_shared<BinaryExpression>(BinaryOperator::STARTS_WITH, name, prefix);
   BinaryExpression predicate{BinaryOperator::LOGICAL_AND, size_matches, name_matches};
 
-  EXPECT_TRUE(emit_and_verify(predicate, int32_string_access_info()));
-  std::string const text            = emit_text(predicate, int32_string_access_info());
+  EXPECT_TRUE(emit_and_verify(predicate, int32_string_column_descriptors()));
+  std::string const text            = emit_text(predicate, int32_string_column_descriptors());
   std::size_t const rhs_position    = text.find("and_rhs:");
   std::size_t const prefix_position = text.find("starts_with_length", rhs_position);
   ASSERT_NE(rhs_position, std::string::npos);
@@ -795,8 +825,8 @@ TEST(LlvmEmitterTest, IfThenElseUsesBranchesAndPreservesConditionShortCircuiting
   auto conditional = std::make_shared<IfThenElseExpression>(condition, one, zero);
   BinaryExpression predicate{BinaryOperator::EQUAL, conditional, one};
 
-  EXPECT_TRUE(emit_and_verify(predicate, int32_string_access_info()));
-  std::string const text                 = emit_text(predicate, int32_string_access_info());
+  EXPECT_TRUE(emit_and_verify(predicate, int32_string_column_descriptors()));
+  std::string const text                 = emit_text(predicate, int32_string_column_descriptors());
   std::size_t const rhs_position         = text.find("and_rhs:");
   std::size_t const conditional_position = text.find("if_then:");
   ASSERT_NE(rhs_position, std::string::npos);
@@ -971,8 +1001,8 @@ TEST(LlvmEmitterTest, YearExtractsAnInt64GregorianYearFromDate)
     std::make_shared<dbcompiler::LiteralExpression>(dbcompiler::LiteralExpression::int64(1994));
   dbcompiler::BinaryExpression predicate{dbcompiler::BinaryOperator::EQUAL, year, expected};
 
-  EXPECT_TRUE(emit_and_verify(predicate, date_access_info()));
-  std::string const text = emit_text(predicate, date_access_info());
+  EXPECT_TRUE(emit_and_verify(predicate, date_column_descriptors()));
+  std::string const text = emit_text(predicate, date_column_descriptors());
   EXPECT_NE(text.find("date_year"), std::string::npos);
   EXPECT_NE(text.find("icmp eq i64"), std::string::npos);
   EXPECT_NE(text.find("sdiv i64"), std::string::npos);
@@ -1180,8 +1210,8 @@ TEST(LlvmEmitterTest, ShortCircuitAndPicksUpIsNullLhsMergeBlock)
     dbcompiler::BinaryOperator::GREATER, col0_for_cmp, lit_0);
   dbcompiler::BinaryExpression root{dbcompiler::BinaryOperator::LOGICAL_AND, is_null, gt};
 
-  EXPECT_TRUE(emit_and_verify(root, nullable_access_info()));
-  auto const text = emit_text(root, nullable_access_info());
+  EXPECT_TRUE(emit_and_verify(root, nullable_column_descriptors()));
+  auto const text = emit_text(root, nullable_column_descriptors());
   EXPECT_NE(text.find("validity_merge"), std::string::npos);
   EXPECT_NE(text.find("and_merge"), std::string::npos);
 }
@@ -1223,8 +1253,8 @@ TEST(LlvmEmitterTest, IsNullEmitsBranchAndPhi)
   auto col0 = std::make_shared<dbcompiler::ColumnRefExpression>(
     0u, dbcompiler::DataType{dbcompiler::DataType::INT32});
   dbcompiler::UnaryExpression is_null{dbcompiler::UnaryOperator::IS_NULL, col0};
-  EXPECT_TRUE(emit_and_verify(is_null, nullable_access_info()));
-  auto const text = emit_text(is_null, nullable_access_info());
+  EXPECT_TRUE(emit_and_verify(is_null, nullable_column_descriptors()));
+  auto const text = emit_text(is_null, nullable_column_descriptors());
 
   EXPECT_NE(text.find("icmp ne ptr"), std::string::npos);    // has_mask check
   EXPECT_NE(text.find("br i1"), std::string::npos);          // conditional branch
@@ -1239,8 +1269,8 @@ TEST(LlvmEmitterTest, IsNotNullSkipsTheNegation)
   auto col0 = std::make_shared<dbcompiler::ColumnRefExpression>(
     0u, dbcompiler::DataType{dbcompiler::DataType::INT32});
   dbcompiler::UnaryExpression is_not_null{dbcompiler::UnaryOperator::IS_NOT_NULL, col0};
-  EXPECT_TRUE(emit_and_verify(is_not_null, nullable_access_info()));
-  auto const text = emit_text(is_not_null, nullable_access_info());
+  EXPECT_TRUE(emit_and_verify(is_not_null, nullable_column_descriptors()));
+  auto const text = emit_text(is_not_null, nullable_column_descriptors());
 
   // The branch + phi infrastructure is the same as IS NULL.
   EXPECT_NE(text.find("phi i1"), std::string::npos);
@@ -1257,8 +1287,8 @@ TEST(LlvmEmitterTest, NullTestOnNonNullableColumnFoldsToConstant)
   auto col0     = std::make_shared<dbcompiler::ColumnRefExpression>(0u, col_type);
   dbcompiler::UnaryExpression is_not_null{dbcompiler::UnaryOperator::IS_NOT_NULL, col0};
 
-  EXPECT_TRUE(emit_and_verify(is_not_null, dense_access_info()));
-  auto const not_null_text = emit_text(is_not_null, dense_access_info());
+  EXPECT_TRUE(emit_and_verify(is_not_null, dense_column_descriptors()));
+  auto const not_null_text = emit_text(is_not_null, dense_column_descriptors());
   EXPECT_EQ(not_null_text.find("validity"), std::string::npos);
   EXPECT_EQ(not_null_text.find("phi i1"), std::string::npos);
   EXPECT_NE(not_null_text.find("ret i32 1"), std::string::npos);
@@ -1266,8 +1296,8 @@ TEST(LlvmEmitterTest, NullTestOnNonNullableColumnFoldsToConstant)
   auto col0_again = std::make_shared<dbcompiler::ColumnRefExpression>(0u, col_type);
   dbcompiler::UnaryExpression is_null{dbcompiler::UnaryOperator::IS_NULL, col0_again};
 
-  EXPECT_TRUE(emit_and_verify(is_null, dense_access_info()));
-  auto const is_null_text = emit_text(is_null, dense_access_info());
+  EXPECT_TRUE(emit_and_verify(is_null, dense_column_descriptors()));
+  auto const is_null_text = emit_text(is_null, dense_column_descriptors());
   EXPECT_EQ(is_null_text.find("validity"), std::string::npos);
   EXPECT_NE(is_null_text.find("ret i32 0"), std::string::npos);
 }

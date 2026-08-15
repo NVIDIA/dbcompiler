@@ -15,6 +15,7 @@
 #include <dbcompiler/error.hpp>
 #include <dbcompiler/llvm/filter.hpp>
 #include <dbcompiler/operator/filter.hpp>
+#include <dbcompiler/plan/column_descriptor.hpp>
 #include <dbcompiler/plan/expression.hpp>
 #include <dbcompiler/table/column.hpp>
 #include <dbcompiler/table/table.hpp>
@@ -61,7 +62,7 @@ dbcompiler::NvrtcSource make_predicate(std::string const& body)
 
 /// Lowers an Expression AST to bitcode and wraps it as an NvvmSource ready to hand to
 /// FilterCodeContainer. The test predicates reference column 0 as a plain (dense, global) column,
-/// so a single all-dense routing plan suffices. `column_type` describes the *table* column, not the
+/// so a single all-dense descriptor suffices. `column_type` describes the *table* column, not the
 /// expression: a nullable one owns a validity slot and a non-nullable one does not, so a predicate
 /// reading validity has to be lowered against the nullable type or the emitter folds the test to
 /// the constant "every row is valid".
@@ -69,9 +70,9 @@ dbcompiler::NvvmSource make_ast_predicate(dbcompiler::Expression const& expr,
                                           dbcompiler::DataType column_type = dbcompiler::DataType{
                                             dbcompiler::DataType::INT32})
 {
-  std::vector<dbcompiler::AccessPlan> access_info =
-    dbcompiler::make_access_plans_from_index_sets({column_type}, {}, {}, {});
-  return dbcompiler::NvvmSource{dbcompiler::emit_filter_bitcode(expr, access_info),
+  std::vector<dbcompiler::ColumnDescriptor> const input_columns{
+    dbcompiler::ColumnDescriptor{.type = column_type}};
+  return dbcompiler::NvvmSource{dbcompiler::emit_filter_bitcode(expr, input_columns),
                                 "filter_predicate.bc"};
 }
 
@@ -638,10 +639,10 @@ TEST_F(FilterTest, StringStartsWithLiteralShortAndLongInputsViaShortCircuitAst)
   auto name_matches = std::make_shared<BinaryExpression>(BinaryOperator::STARTS_WITH, name, prefix);
   BinaryExpression predicate{BinaryOperator::LOGICAL_AND, size_matches, name_matches};
 
-  std::vector<AccessPlan> const access_info =
-    make_access_plans_from_index_sets({int32_type, string_type}, {}, {}, {});
+  std::vector<ColumnDescriptor> const input_columns{ColumnDescriptor{.type = int32_type},
+                                                    ColumnDescriptor{.type = string_type}};
   FilterCodeContainer code{
-    NvvmSource{emit_filter_bitcode(predicate, access_info), "filter_predicate.bc"}};
+    NvvmSource{emit_filter_bitcode(predicate, input_columns), "filter_predicate.bc"}};
   code.compile();
   FilterOperator filter(&code);
   std::vector<std::unique_ptr<Column>> columns;
@@ -670,10 +671,10 @@ TEST_F(FilterTest, DecimalCastUpscalesIntegerAndDownscalesTowardZero)
     std::make_shared<LiteralExpression>(LiteralExpression::decimal64(450, /*scale=*/2));
   BinaryExpression integer_predicate{
     BinaryOperator::GREATER_EQUAL, integer_decimal, integer_threshold};
-  std::vector<AccessPlan> const integer_access =
-    make_access_plans_from_index_sets({DataType{DataType::INT32}}, {}, {}, {});
+  std::vector<ColumnDescriptor> const integer_input_columns{
+    ColumnDescriptor{.type = DataType{DataType::INT32}}};
   FilterCodeContainer integer_code{
-    NvvmSource{emit_filter_bitcode(integer_predicate, integer_access), "integer_cast.bc"}};
+    NvvmSource{emit_filter_bitcode(integer_predicate, integer_input_columns), "integer_cast.bc"}};
   integer_code.compile();
   FilterOperator integer_filter(&integer_code);
   std::vector<std::unique_ptr<Column>> integer_columns;
@@ -693,10 +694,10 @@ TEST_F(FilterTest, DecimalCastUpscalesIntegerAndDownscalesTowardZero)
   auto negative_threshold =
     std::make_shared<LiteralExpression>(LiteralExpression::decimal64(-450, /*scale=*/2));
   BinaryExpression decimal_predicate{BinaryOperator::EQUAL, rescaled, negative_threshold};
-  std::vector<AccessPlan> const decimal_access =
-    make_access_plans_from_index_sets({DataType{DataType::DECIMAL64, /*scale=*/4}}, {}, {}, {});
-  FilterCodeContainer decimal_code{
-    NvvmSource{emit_filter_bitcode(decimal_predicate, decimal_access), "decimal_rescale.bc"}};
+  std::vector<ColumnDescriptor> const decimal_input_columns{
+    ColumnDescriptor{.type = DataType{DataType::DECIMAL64, /*scale=*/4}}};
+  FilterCodeContainer decimal_code{NvvmSource{
+    emit_filter_bitcode(decimal_predicate, decimal_input_columns), "decimal_rescale.bc"}};
   decimal_code.compile();
   FilterOperator decimal_filter(&decimal_code);
   std::vector<std::unique_ptr<Column>> decimal_columns;
@@ -724,10 +725,10 @@ TEST_F(FilterTest, StringEndsWithLiteralShortAndLongInputsViaShortCircuitAst)
   auto type_matches = std::make_shared<BinaryExpression>(BinaryOperator::ENDS_WITH, type, suffix);
   BinaryExpression predicate{BinaryOperator::LOGICAL_AND, size_matches, type_matches};
 
-  std::vector<AccessPlan> const access_info =
-    make_access_plans_from_index_sets({int32_type, string_type}, {}, {}, {});
+  std::vector<ColumnDescriptor> const input_columns{ColumnDescriptor{.type = int32_type},
+                                                    ColumnDescriptor{.type = string_type}};
   FilterCodeContainer code{
-    NvvmSource{emit_filter_bitcode(predicate, access_info), "filter_predicate.bc"}};
+    NvvmSource{emit_filter_bitcode(predicate, input_columns), "filter_predicate.bc"}};
   code.compile();
   FilterOperator filter(&code);
   std::vector<std::unique_ptr<Column>> columns;
@@ -1158,9 +1159,8 @@ dbcompiler::NvvmSource make_linear_ast_predicate(
   auto column = std::make_shared<ColumnRefExpression>(0u, column_type);
   BinaryExpression predicate{
     comparison, column, std::make_shared<LiteralExpression>(std::move(literal))};
-  return NvvmSource{
-    emit_filter_bitcode(predicate, make_access_plans(descriptors, std::move(preload_columns))),
-    "linear_predicate.bc"};
+  return NvvmSource{emit_filter_bitcode(predicate, descriptors, preload_columns),
+                    "linear_predicate.bc"};
 }
 
 /// Row indices of `values` satisfying `predicate`, computed on the host from the values the encoder

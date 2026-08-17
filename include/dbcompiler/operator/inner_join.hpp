@@ -61,11 +61,17 @@ class DistinctKeyInnerJoinProbeCodeContainer : public CodeContainer {
    */
   [[nodiscard]] SizeType max_dynamic_smem_bytes() const;
 
+  /**
+   * @brief Returns the set of probe (left) columns using TMA preload.
+   */
+  [[nodiscard]] std::vector<SizeType> const& preload_columns() const;
+
  private:
   void resolve_kernels(LTOIRModule const& module);
 
   CUfunction probe_kernel_{};
   SizeType max_dynamic_smem_bytes_{};
+  std::vector<SizeType> preload_columns_;
 };
 
 /**
@@ -89,14 +95,11 @@ class DistinctKeyInnerJoinProbeOperator : public Operator {
    * @param[in] code  Compiled probe fragments and kernel; must outlive this object.
    * @param[in] build Finalized concatenate build operator over the right table; must outlive this
    *                  object and any output it backs.
-   * @param[in] tma_preload_columns Probe (left) column indices to TMA-preload into the shared
-   *                                tile -- typically just the key columns the fragments read.
    * @param[in] tile_rows Probe rows staged per tile. Must be a positive multiple of 128 and >=
    *                      block_size.
    */
   DistinctKeyInnerJoinProbeOperator(DistinctKeyInnerJoinProbeCodeContainer const* code,
                                     JoinBuildConcatenateOperator const* build,
-                                    std::vector<SizeType> tma_preload_columns = {},
                                     SizeType tile_rows = default_tma_preload_tile_rows);
 
   /**
@@ -110,7 +113,6 @@ class DistinctKeyInnerJoinProbeOperator : public Operator {
  private:
   DistinctKeyInnerJoinProbeCodeContainer const* code_;
   JoinBuildConcatenateOperator const* build_;
-  std::vector<SizeType> tma_preload_columns_;
   SizeType tile_rows_;
 };
 
@@ -143,12 +145,18 @@ class GenericInnerJoinProbeCodeContainer : public CodeContainer {
    */
   [[nodiscard]] SizeType max_dynamic_smem_bytes() const;
 
+  /**
+   * @brief Returns the set of probe (left) columns using TMA preload.
+   */
+  [[nodiscard]] std::vector<SizeType> const& preload_columns() const;
+
  private:
   void resolve_kernels(LTOIRModule const& module);
 
   CUfunction count_kernel_{};
   CUfunction emit_kernel_{};
   SizeType max_dynamic_smem_bytes_{};
+  std::vector<SizeType> preload_columns_;
 };
 
 /**
@@ -167,17 +175,14 @@ class GenericInnerJoinProbeOperator : public Operator {
   /**
    * @brief Constructs the generic inner join probe.
    *
-   * @param[in] code                Compiled probe fragments and kernels; must outlive this object.
-   * @param[in] build               Finalized concatenate build operator over the right table; must
-   *                                outlive this object and any output it backs.
-   * @param[in] tma_preload_columns Probe (left) column indices to TMA-preload into the shared tile.
-   *                                The fragments must have been emitted with the same set.
-   * @param[in] tile_rows           Probe rows per tile. Must be a positive multiple of 128 and at
-   *                                least the kernel block size.
+   * @param[in] code      Compiled probe fragments and kernels; must outlive this object.
+   * @param[in] build     Finalized concatenate build operator over the right table; must outlive
+   *                      this object and any output it backs.
+   * @param[in] tile_rows Probe rows per tile. Must be a positive multiple of 128 and at least the
+   *                      kernel block size.
    */
   GenericInnerJoinProbeOperator(GenericInnerJoinProbeCodeContainer const* code,
                                 JoinBuildConcatenateOperator const* build,
-                                std::vector<SizeType> tma_preload_columns = {},
                                 SizeType tile_rows = default_tma_preload_tile_rows);
 
   /**
@@ -192,7 +197,6 @@ class GenericInnerJoinProbeOperator : public Operator {
  private:
   GenericInnerJoinProbeCodeContainer const* code_;
   JoinBuildConcatenateOperator const* build_;
-  std::vector<SizeType> tma_preload_columns_;
   SizeType tile_rows_;
 };
 

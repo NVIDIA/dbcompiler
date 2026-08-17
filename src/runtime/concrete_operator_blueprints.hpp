@@ -247,7 +247,6 @@ class InnerJoinProbeBlueprint : public OperatorBlueprint {
                           NvvmSource predicate_source,
                           PipelineId build_pipeline_id,
                           InnerJoinStrategy strategy,
-                          std::vector<SizeType> tma_preload_columns,
                           std::vector<PipelineId> input_storage_dependencies);
 
   [[nodiscard]] CodeContainer* code_container() override;
@@ -257,7 +256,6 @@ class InnerJoinProbeBlueprint : public OperatorBlueprint {
  private:
   PipelineId build_pipeline_id_;
   InnerJoinStrategy strategy_;
-  std::vector<SizeType> tma_preload_columns_;
   std::vector<PipelineId> input_storage_dependencies_;
   std::unique_ptr<DistinctKeyInnerJoinProbeCodeContainer> distinct_code_;
   std::unique_ptr<GenericInnerJoinProbeCodeContainer> generic_code_;

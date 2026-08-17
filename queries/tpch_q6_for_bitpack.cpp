@@ -207,15 +207,13 @@ int main(int argc, char** argv)
   std::unique_ptr<dbcompiler::Table> result;
   auto const exec_ms =
     dbcompiler::queries::time_runs(/*num_runs=*/5, /*query_id=*/"TPC-H Q6 FOR-bitpack", [&] {
-      // 3. Scan / reduce pipeline. Stage the three filter columns (l_shipdate, l_discount,
-      // l_quantity); l_extendedprice is read straight from its global packed blob only on a hit.
+      // 3. Scan / reduce pipeline.
       dbcompiler::TableScanOperator scan(&catalog, "lineitem", {0u, 1u, 2u, 3u});
       dbcompiler::ReduceOperator reduce(&code,
                                         sizeof(int64_t),
                                         {DataType{DataType::DECIMAL64, /*scale=*/4}},
                                         stream,
                                         mr,
-                                        /*preload_columns=*/{0u, 2u, 3u},
                                         tile_rows);
       dbcompiler::Operator* pipeline_ops[] = {&scan, &reduce};
       dbcompiler::execute_single_thread(pipeline_ops, stream, mr);

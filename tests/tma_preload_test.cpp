@@ -68,23 +68,30 @@ class TmaPreloadTest : public dbcompiler::test::TestWithRmm {
     DBCOMPILER_CUDA_TRY(cudaFree(nullptr));
   }
 
+  /// Runs a single-chunk SUM reduce built from hand-written NVRTC fragments. Each fragment's
+  /// preload set names the input columns it reads from the staged shared-memory tile; the code
+  /// container records the set and the operator stages exactly those columns.
   int64_t run_sum_reduce(std::unique_ptr<dbcompiler::Table> input,
-                         std::vector<dbcompiler::SizeType> preload_columns,
                          std::string update_source,
-                         std::optional<std::string> filter_source = std::nullopt)
+                         std::vector<dbcompiler::SizeType> update_preload_columns,
+                         std::optional<std::string> filter_source                 = std::nullopt,
+                         std::vector<dbcompiler::SizeType> filter_preload_columns = {})
   {
     std::unique_ptr<dbcompiler::ReduceCodeContainer> code;
     if (filter_source.has_value()) {
       code = std::make_unique<dbcompiler::ReduceCodeContainer>(
         dbcompiler::NvrtcSource{sum_init_source, "aggregate_init.cu"},
-        dbcompiler::NvrtcSource{std::move(update_source), "aggregate_update.cu"},
+        dbcompiler::NvrtcSource{
+          std::move(update_source), "aggregate_update.cu", std::move(update_preload_columns)},
         dbcompiler::NvrtcSource{sum_merge_source, "aggregate_merge.cu"},
         dbcompiler::NvrtcSource{sum_extract_source, "aggregate_extract.cu"},
-        dbcompiler::NvrtcSource{std::move(*filter_source), "filter_predicate.cu"});
+        dbcompiler::NvrtcSource{
+          std::move(*filter_source), "filter_predicate.cu", std::move(filter_preload_columns)});
     } else {
       code = std::make_unique<dbcompiler::ReduceCodeContainer>(
         dbcompiler::NvrtcSource{sum_init_source, "aggregate_init.cu"},
-        dbcompiler::NvrtcSource{std::move(update_source), "aggregate_update.cu"},
+        dbcompiler::NvrtcSource{
+          std::move(update_source), "aggregate_update.cu", std::move(update_preload_columns)},
         dbcompiler::NvrtcSource{sum_merge_source, "aggregate_merge.cu"},
         dbcompiler::NvrtcSource{sum_extract_source, "aggregate_extract.cu"});
     }
@@ -94,8 +101,7 @@ class TmaPreloadTest : public dbcompiler::test::TestWithRmm {
                                       sizeof(int64_t),
                                       {dbcompiler::DataType{dbcompiler::DataType::INT64}},
                                       stream(),
-                                      mr(),
-                                      std::move(preload_columns));
+                                      mr());
 
     std::unique_ptr<dbcompiler::Table> unused_output;
     reduce.execute(std::move(input), unused_output, stream(), mr());
@@ -182,7 +188,11 @@ extern "C" __device__ unsigned int filter_predicate(ColumnLayout const* cols,
   columns.push_back(make_int32_column(value_data, stream()));
   auto input = std::make_unique<dbcompiler::Table>(num_rows, std::move(columns));
 
-  int64_t const device_sum = run_sum_reduce(std::move(input), {0u}, update_src, filter_src);
+  int64_t const device_sum = run_sum_reduce(std::move(input),
+                                            update_src,
+                                            /*update_preload_columns=*/{},
+                                            filter_src,
+                                            /*filter_preload_columns=*/{0u});
 
   int64_t expected_sum = 0;
   for (dbcompiler::SizeType row_idx = 0; row_idx < num_rows; ++row_idx) {
@@ -234,7 +244,8 @@ extern "C" __device__ void aggregate_update(ColumnLayout const* cols,
     make_dict_int32_column(dict_values, codes, /*bitpack_codes=*/true, stream(), mr()));
   auto input = std::make_unique<dbcompiler::Table>(num_rows, std::move(columns));
 
-  int64_t const device_sum = run_sum_reduce(std::move(input), {0u}, update_src);
+  int64_t const device_sum =
+    run_sum_reduce(std::move(input), update_src, /*update_preload_columns=*/{0u});
 
   int64_t expected_sum = 0;
   for (dbcompiler::SizeType row_idx = 0; row_idx < num_rows; ++row_idx) {
@@ -305,7 +316,8 @@ extern "C" __device__ void aggregate_update(ColumnLayout const* cols,
             layout.cols.shared_offset[1] | dbcompiler::column_layout_alias_flag);
   EXPECT_EQ(layout.tile_buffer_bytes, 1024u * sizeof(dbcompiler::SizeType) + 16u);
 
-  int64_t const device_sum = run_sum_reduce(std::move(input), {0u, 1u}, update_src);
+  int64_t const device_sum =
+    run_sum_reduce(std::move(input), update_src, /*update_preload_columns=*/{0u, 1u});
 
   int64_t expected_sum = 0;
   for (dbcompiler::SizeType row_idx = 0; row_idx < num_rows; ++row_idx) {
@@ -402,7 +414,8 @@ extern "C" __device__ void aggregate_update(ColumnLayout const* cols,
     values, dbcompiler::DataType{dbcompiler::DataType::INT64}, stream(), mr()));
   auto input = std::make_unique<dbcompiler::Table>(num_rows, std::move(columns));
 
-  int64_t const device_sum = run_sum_reduce(std::move(input), {0u}, update_src);
+  int64_t const device_sum =
+    run_sum_reduce(std::move(input), update_src, /*update_preload_columns=*/{0u});
   EXPECT_EQ(device_sum, expected_sum);
 }
 
@@ -441,7 +454,8 @@ extern "C" __device__ void aggregate_update(ColumnLayout const* cols,
   ASSERT_GT(columns.back()->data_sequence().slot(0).metadata.linear.bit_width, 0u);
   auto input = std::make_unique<dbcompiler::Table>(num_rows, std::move(columns));
 
-  int64_t const device_sum = run_sum_reduce(std::move(input), {0u}, update_src);
+  int64_t const device_sum =
+    run_sum_reduce(std::move(input), update_src, /*update_preload_columns=*/{0u});
   EXPECT_EQ(device_sum, expected_sum);
 }
 

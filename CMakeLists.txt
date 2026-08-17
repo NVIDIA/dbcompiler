@@ -165,6 +165,7 @@ add_library(dbcompiler
   src/io/read.cpp
   src/ltoir_module.cpp
   src/operator/code_container.cpp
+  src/operator/preload_columns.cpp
   src/operator/filter/filter.cpp
   src/operator/anti_join/anti_join.cpp
   src/operator/inner_join/distinct_key_inner_join.cpp

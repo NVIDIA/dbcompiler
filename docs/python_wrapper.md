@@ -82,9 +82,9 @@ The Python classes deliberately add syntax rather than semantics. Type promotion
 
 - A benchmark can report compilation and execution separately.
 - One compiled query can run repeatedly without retaining mutable state from an earlier execution.
-- Run-specific tuning, including the scan chunk size and worker-thread count, can change between executions without recompiling.
+- Run-specific tuning such as the worker-thread count can change between executions without recompiling.
 
-The Python call synchronizes the session's stream before returning, so wall-clock timing around `execute()` includes the completed GPU work. `execute(num_threads=N)` uses the runtime's pooled worker threads and CUDA streams to pull chunks concurrently. For NVCOMP-Parquet this overlaps row-group reads, host-to-device copies, decompression, and downstream operators.
+The Python call synchronizes the session's stream before returning, so wall-clock timing around `execute()` includes the completed GPU work. `execute(num_threads=N)` uses the runtime's pooled worker threads and CUDA streams to pull morsels concurrently. For NVCOMP-Parquet this overlaps row-group reads, host-to-device copies, decompression, and downstream operators.
 
 The distinction follows a general design rule: a setting belongs to compilation when changing it could change the generated program's code, and it belongs to execution when it only changes how a particular run uses the machine.
 

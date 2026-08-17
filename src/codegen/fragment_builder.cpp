@@ -258,6 +258,8 @@ FragmentBuilder& FragmentBuilder::set_columns(FragmentSide side,
   SideContext const& context = side_context(kind_, side);
   DBCOMPILER_EXPECTS(context.cols_param != nullptr,
                      "FragmentBuilder: this fragment kind has no such input side");
+  DBCOMPILER_EXPECTS(side == FragmentSide::primary || preload_columns.empty(),
+                     "FragmentBuilder: only the primary input side can preload columns");
   DBCOMPILER_EXPECTS(preload_columns.empty() || context.shared_param != nullptr,
                      "FragmentBuilder: this input side has no shared-memory base in scope, so its "
                      "columns cannot be staged");
@@ -525,6 +527,10 @@ std::string FragmentBuilder::render_source() const
 }
 
 NvrtcSource FragmentBuilder::render(std::string program_name) const
-{ return NvrtcSource{render_source(), std::move(program_name)}; }
+{
+  // Only the primary side can have preload columns, so its set is the fragment's complete record.
+  return NvrtcSource{
+    render_source(), std::move(program_name), side_columns(FragmentSide::primary).preload_columns};
+}
 
 }  // namespace dbcompiler

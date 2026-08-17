@@ -26,7 +26,6 @@
 #include <numeric>
 #include <set>
 #include <thread>
-#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -45,7 +44,7 @@ using dbcompiler::test::read_validity;
 
 class TableScanTest : public dbcompiler::test::TestWithRmm {};
 
-TEST_F(TableScanTest, ScanSinglePartitionSingleChunk)
+TEST_F(TableScanTest, ScanSinglePartition)
 {
   constexpr SizeType num_rows = 10'000;
   dbcompiler::Catalog catalog;
@@ -65,45 +64,8 @@ TEST_F(TableScanTest, ScanSinglePartitionSingleChunk)
   EXPECT_EQ(host_data.back(), static_cast<int32_t>(num_rows - 1));
 }
 
-TEST_F(TableScanTest, ScanSinglePartitionMultiChunk)
+TEST_F(TableScanTest, ScanEmitsOneChunkPerPartition)
 {
-  constexpr SizeType num_rows   = 1'000'000;
-  constexpr SizeType chunk_size = 256 * 1024;
-  dbcompiler::Catalog catalog;
-  catalog.register_table("t", {{"a", DataType{DataType::INT32}}});
-  catalog.append_partition("t", make_int32_partition(0, num_rows, stream()));
-
-  dbcompiler::TableScanOperator scan(&catalog, "t", {0u}, chunk_size);
-
-  std::vector<int32_t> all_data;
-  all_data.reserve(num_rows);
-  dbcompiler::OperatorState state = dbcompiler::OperatorState::has_more_output;
-  int has_more_count              = 0;
-  int finished_count              = 0;
-  while (true) {
-    std::unique_ptr<Table> chunk;
-    state = scan.execute(nullptr, chunk, stream(), mr());
-    if (chunk == nullptr) { break; }
-    auto rows = read_int32_column(chunk->column(0), chunk->num_rows(), stream());
-    all_data.insert(all_data.end(), rows.begin(), rows.end());
-    if (state == dbcompiler::OperatorState::has_more_output) {
-      ++has_more_count;
-    } else {
-      ++finished_count;
-      break;
-    }
-  }
-  EXPECT_EQ(has_more_count, 3);
-  EXPECT_EQ(finished_count, 1);
-  EXPECT_EQ(all_data.size(), num_rows);
-  for (SizeType row_idx = 0; row_idx < num_rows; ++row_idx) {
-    ASSERT_EQ(all_data[row_idx], static_cast<int32_t>(row_idx));
-  }
-}
-
-TEST_F(TableScanTest, ScanMultiPartitionRespectsBoundaries)
-{
-  constexpr SizeType chunk_size = 256 * 1024;
   std::vector<SizeType> const partition_rows{500'000u, 300'000u, 700'000u};
 
   dbcompiler::Catalog catalog;
@@ -114,43 +76,31 @@ TEST_F(TableScanTest, ScanMultiPartitionRespectsBoundaries)
     value_start += rows;
   }
 
-  dbcompiler::TableScanOperator scan(&catalog, "t", {0u}, chunk_size);
+  dbcompiler::TableScanOperator scan(&catalog, "t", {0u});
 
-  // Expected chunks (partition_idx, row_start, num_rows):
-  std::vector<std::tuple<SizeType, SizeType, SizeType>> expected = {
-    {0u, 0u, 256u * 1024u},
-    {0u, 256u * 1024u, 500'000u - 256u * 1024u},
-    {1u, 0u, 256u * 1024u},
-    {1u, 256u * 1024u, 300'000u - 256u * 1024u},
-    {2u, 0u, 256u * 1024u},
-    {2u, 256u * 1024u, 256u * 1024u},
-    {2u, 512u * 1024u, 700'000u - 512u * 1024u},
-  };
-
-  SizeType global_offset_per_partition[3]{0u, 500'000u, 800'000u};
-
+  SizeType value_origin    = 0;
   std::size_t expected_idx = 0;
   while (true) {
     std::unique_ptr<Table> chunk;
     auto const state = scan.execute(nullptr, chunk, stream(), mr());
     if (chunk == nullptr) {
-      // Exhausted: must have walked through every expected chunk.
-      EXPECT_EQ(expected_idx, expected.size());
+      // Exhausted: must have walked through every partition.
+      EXPECT_EQ(expected_idx, partition_rows.size());
       EXPECT_EQ(state, dbcompiler::OperatorState::finished);
       break;
     }
-    ASSERT_LT(expected_idx, expected.size());
-    auto const [partition_idx, row_start, num_rows] = expected[expected_idx];
+    ASSERT_LT(expected_idx, partition_rows.size());
+    SizeType const num_rows = partition_rows[expected_idx];
     EXPECT_EQ(chunk->num_rows(), num_rows);
 
-    auto const host_data    = read_int32_column(chunk->column(0), num_rows, stream());
-    auto const value_origin = global_offset_per_partition[partition_idx] + row_start;
+    auto const host_data = read_int32_column(chunk->column(0), num_rows, stream());
     for (SizeType row_idx = 0; row_idx < num_rows; ++row_idx) {
       ASSERT_EQ(host_data[row_idx], static_cast<int32_t>(value_origin + row_idx));
     }
+    value_origin += num_rows;
 
     ++expected_idx;
-    if (expected_idx == expected.size()) {
+    if (expected_idx == partition_rows.size()) {
       EXPECT_EQ(state, dbcompiler::OperatorState::finished);
     } else {
       EXPECT_EQ(state, dbcompiler::OperatorState::has_more_output);
@@ -158,31 +108,11 @@ TEST_F(TableScanTest, ScanMultiPartitionRespectsBoundaries)
   }
 }
 
-TEST_F(TableScanTest, ScanPartitionSmallerThanChunkSize)
-{
-  constexpr SizeType partition_rows = 100'000;
-  constexpr SizeType chunk_size     = 256 * 1024;
-
-  dbcompiler::Catalog catalog;
-  catalog.register_table("t", {{"a", DataType{DataType::INT32}}});
-  catalog.append_partition("t", make_int32_partition(0, partition_rows, stream()));
-
-  dbcompiler::TableScanOperator scan(&catalog, "t", {0u}, chunk_size);
-
-  std::unique_ptr<Table> chunk;
-  auto const state = scan.execute(nullptr, chunk, stream(), mr());
-  EXPECT_EQ(state, dbcompiler::OperatorState::finished);
-  ASSERT_NE(chunk, nullptr);
-  EXPECT_EQ(chunk->num_rows(), partition_rows);
-}
-
 TEST_F(TableScanTest, ScanConcurrent)
 {
-  constexpr SizeType partition_rows = 250'000;
-  constexpr SizeType num_partitions = 4;
-  constexpr SizeType chunk_size     = 64 * 1024;
-  // 250'000 / 65'536 -> 4 chunks per partition * 4 partitions = 16 chunks total.
-  constexpr SizeType expected_chunks_per_partition = 4;
+  constexpr SizeType partition_rows = 65'536;
+  constexpr SizeType num_partitions = 16;
+  constexpr SizeType num_threads    = 4;
 
   dbcompiler::Catalog catalog;
   catalog.register_table("t", {{"a", DataType{DataType::INT32}}});
@@ -191,10 +121,10 @@ TEST_F(TableScanTest, ScanConcurrent)
       "t", make_int32_partition(partition_idx * partition_rows, partition_rows, stream()));
   }
 
-  dbcompiler::TableScanOperator scan(&catalog, "t", {0u}, chunk_size);
+  dbcompiler::TableScanOperator scan(&catalog, "t", {0u});
 
   std::mutex claimed_lock;
-  std::set<std::pair<SizeType, SizeType>> claimed_descriptors;
+  std::set<SizeType> claimed_partitions;
   std::atomic<SizeType> total_rows{0};
 
   auto worker = [&]() {
@@ -208,30 +138,26 @@ TEST_F(TableScanTest, ScanConcurrent)
 
       total_rows.fetch_add(chunk->num_rows(), std::memory_order_relaxed);
 
-      // Identify which partition and row_start this chunk came from by its first value.
+      // Identify which partition this chunk came from by its first value.
       auto host_data = read_int32_column(chunk->column(0), chunk->num_rows(), this->stream());
-      auto const first_value   = static_cast<SizeType>(host_data.front());
-      auto const partition_idx = first_value / partition_rows;
-      auto const row_start     = first_value - partition_idx * partition_rows;
+      auto const partition_idx = static_cast<SizeType>(host_data.front()) / partition_rows;
 
       std::lock_guard<std::mutex> guard{claimed_lock};
-      auto const inserted = claimed_descriptors.emplace(partition_idx, row_start).second;
-      EXPECT_TRUE(inserted) << "Descriptor (" << partition_idx << ", " << row_start
-                            << ") claimed twice";
+      auto const inserted = claimed_partitions.emplace(partition_idx).second;
+      EXPECT_TRUE(inserted) << "Partition " << partition_idx << " claimed twice";
     }
   };
 
   std::vector<std::thread> threads;
-  threads.reserve(num_partitions);
-  for (SizeType thread_idx = 0; thread_idx < num_partitions; ++thread_idx) {
+  threads.reserve(num_threads);
+  for (SizeType thread_idx = 0; thread_idx < num_threads; ++thread_idx) {
     threads.emplace_back(worker);
   }
   for (auto& thread : threads) {
     thread.join();
   }
 
-  EXPECT_EQ(claimed_descriptors.size(),
-            static_cast<std::size_t>(num_partitions * expected_chunks_per_partition));
+  EXPECT_EQ(claimed_partitions.size(), static_cast<std::size_t>(num_partitions));
   EXPECT_EQ(total_rows.load(), num_partitions * partition_rows);
 }
 
@@ -276,28 +202,34 @@ TEST_F(TableScanTest, ScanProjectionReordersColumns)
   EXPECT_EQ(host_third.front(), 2'000'000);
 }
 
-TEST_F(TableScanTest, ScanNullableColumnSlicesValidity)
+TEST_F(TableScanTest, ScanNullableColumnEmitsValidityPerPartition)
 {
-  constexpr SizeType num_rows   = 800;
-  constexpr SizeType chunk_size = 256;
+  constexpr SizeType partition_rows = 400;
+  constexpr SizeType num_partitions = 2;
 
-  std::vector<int32_t> data(num_rows);
+  std::vector<int32_t> data(num_partitions * partition_rows);
   std::iota(data.begin(), data.end(), 0);
-  std::vector<uint8_t> validity(num_rows, 1);
-  for (SizeType row_idx = 1; row_idx < num_rows; row_idx += 3) {
+  std::vector<uint8_t> validity(num_partitions * partition_rows, 1);
+  for (SizeType row_idx = 1; row_idx < num_partitions * partition_rows; row_idx += 3) {
     validity[row_idx] = 0;
     data[row_idx]     = dbcompiler::int32_null_sentinel;
   }
 
-  std::vector<std::unique_ptr<Column>> columns;
-  columns.push_back(make_int32_column_with_validity(data, validity, stream()));
-  auto partition = std::make_unique<Table>(num_rows, std::move(columns));
-
   dbcompiler::Catalog catalog;
   catalog.register_table("t", {{"a", DataType{DataType::INT32, /*nullable=*/true}}});
-  catalog.append_partition("t", std::move(partition));
+  for (SizeType partition_idx = 0; partition_idx < num_partitions; ++partition_idx) {
+    auto const row_begin = partition_idx * partition_rows;
+    std::vector<int32_t> const partition_data(data.begin() + row_begin,
+                                              data.begin() + row_begin + partition_rows);
+    std::vector<uint8_t> const partition_validity(validity.begin() + row_begin,
+                                                  validity.begin() + row_begin + partition_rows);
+    std::vector<std::unique_ptr<Column>> columns;
+    columns.push_back(
+      make_int32_column_with_validity(partition_data, partition_validity, stream()));
+    catalog.append_partition("t", std::make_unique<Table>(partition_rows, std::move(columns)));
+  }
 
-  dbcompiler::TableScanOperator scan(&catalog, "t", {0u}, chunk_size);
+  dbcompiler::TableScanOperator scan(&catalog, "t", {0u});
 
   SizeType cursor = 0;
   while (true) {
@@ -305,7 +237,7 @@ TEST_F(TableScanTest, ScanNullableColumnSlicesValidity)
     auto const state = scan.execute(nullptr, chunk, stream(), mr());
     if (chunk == nullptr) {
       EXPECT_EQ(state, dbcompiler::OperatorState::finished);
-      EXPECT_EQ(cursor, num_rows);
+      EXPECT_EQ(cursor, num_partitions * partition_rows);
       break;
     }
     auto const num_rows_chunk = chunk->num_rows();
@@ -360,7 +292,6 @@ TEST_F(TableScanTest, ScanConstructionRejectsBadInputs)
   EXPECT_THROW(dbcompiler::TableScanOperator(&catalog, "missing", {0u}), dbcompiler::LogicError);
   EXPECT_THROW(dbcompiler::TableScanOperator(&catalog, "t", {}), dbcompiler::LogicError);
   EXPECT_THROW(dbcompiler::TableScanOperator(&catalog, "t", {1u}), dbcompiler::LogicError);
-  EXPECT_THROW(dbcompiler::TableScanOperator(&catalog, "t", {0u}, 0u), dbcompiler::LogicError);
 }
 
 TEST_F(TableScanTest, ScanRejectsNonNullInput)

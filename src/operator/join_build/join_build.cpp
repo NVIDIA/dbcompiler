@@ -11,6 +11,7 @@
  */
 
 #include "../join_common/routing_shim.hpp"
+#include "../preload_columns.hpp"
 
 #include <dbcompiler/error.hpp>
 #include <dbcompiler/operator/join_build.hpp>
@@ -68,6 +69,7 @@ SizeType hash_table_capacity(SizeType total_build_rows)
 
 JoinBuildCodeContainer::JoinBuildCodeContainer(NvrtcSource build_hasher, JoinBuildSide build_side)
 {
+  expect_no_preload_columns("JoinBuildCodeContainer", {build_hasher});
   add_link_unit(join_build_sources(std::move(build_hasher), build_side),
                 {},
                 {KernelObject{JOIN_BUILD_LTOIR_PATH, JOIN_BUILD_RELOC_PATH, "join_build_kernel"}},
@@ -76,6 +78,7 @@ JoinBuildCodeContainer::JoinBuildCodeContainer(NvrtcSource build_hasher, JoinBui
 
 JoinBuildCodeContainer::JoinBuildCodeContainer(NvvmSource build_hasher, JoinBuildSide build_side)
 {
+  expect_no_preload_columns("JoinBuildCodeContainer", {build_hasher});
   std::vector<NvrtcSource> nvrtc_sources;
   nvrtc_sources.push_back(join_build_routing_shim(build_side));
   std::vector<NvvmSource> nvvm_sources;

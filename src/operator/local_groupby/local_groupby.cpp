@@ -12,6 +12,7 @@
 
 #include "../groupby_common/helper.hpp"
 #include "../groupby_common/varlen_gather.hpp"
+#include "../preload_columns.hpp"
 #include "dict_preagg_types.hpp"
 #include "local_groupby_config.hpp"
 
@@ -185,6 +186,9 @@ LocalGroupbyCodeContainer::LocalGroupbyCodeContainer(NvrtcSource hasher_source,
                                                      NvrtcSource extract_source,
                                                      bool use_preagg,
                                                      bool use_dict_preagg)
+  : mapping_preload_columns_{
+      common_preload_columns("LocalGroupbyCodeContainer", {hasher_source, comparator_source})},
+    aggregate_preload_columns_{update_source.preload_columns}
 {
   DBCOMPILER_EXPECTS(use_preagg || !use_dict_preagg,
                      "LocalGroupbyCodeContainer: use_dict_preagg requires use_preagg");
@@ -213,6 +217,9 @@ LocalGroupbyCodeContainer::LocalGroupbyCodeContainer(NvrtcSource hasher_source,
                                                      NvrtcSource filter_source,
                                                      bool use_preagg,
                                                      bool use_dict_preagg)
+  : mapping_preload_columns_{common_preload_columns(
+      "LocalGroupbyCodeContainer", {hasher_source, comparator_source, filter_source})},
+    aggregate_preload_columns_{update_source.preload_columns}
 {
   DBCOMPILER_EXPECTS(use_preagg || !use_dict_preagg,
                      "LocalGroupbyCodeContainer: use_dict_preagg requires use_preagg");
@@ -245,6 +252,9 @@ LocalGroupbyCodeContainer::LocalGroupbyCodeContainer(NvvmSource hasher_source,
                                                      NvvmSource extract_source,
                                                      bool use_preagg,
                                                      bool use_dict_preagg)
+  : mapping_preload_columns_{
+      common_preload_columns("LocalGroupbyCodeContainer", {hasher_source, comparator_source})},
+    aggregate_preload_columns_{update_source.preload_columns}
 {
   DBCOMPILER_EXPECTS(use_preagg || !use_dict_preagg,
                      "LocalGroupbyCodeContainer: use_dict_preagg requires use_preagg");
@@ -271,6 +281,9 @@ LocalGroupbyCodeContainer::LocalGroupbyCodeContainer(NvvmSource hasher_source,
                                                      NvvmSource filter_source,
                                                      bool use_preagg,
                                                      bool use_dict_preagg)
+  : mapping_preload_columns_{common_preload_columns(
+      "LocalGroupbyCodeContainer", {hasher_source, comparator_source, filter_source})},
+    aggregate_preload_columns_{update_source.preload_columns}
 {
   DBCOMPILER_EXPECTS(use_preagg || !use_dict_preagg,
                      "LocalGroupbyCodeContainer: use_dict_preagg requires use_preagg");
@@ -383,6 +396,12 @@ CUfunction LocalGroupbyCodeContainer::preagg_mapping_kernel() const
 CUfunction LocalGroupbyCodeContainer::preagg_aggregate_kernel() const
 { return preagg_aggregate_kernel_; }
 
+std::vector<SizeType> const& LocalGroupbyCodeContainer::mapping_preload_columns() const
+{ return mapping_preload_columns_; }
+
+std::vector<SizeType> const& LocalGroupbyCodeContainer::aggregate_preload_columns() const
+{ return aggregate_preload_columns_; }
+
 CUfunction LocalGroupbyCodeContainer::preagg_dict_aggregate_kernel() const
 { return preagg_dict_aggregate_kernel_; }
 
@@ -391,8 +410,6 @@ LocalGroupbyOperator::LocalGroupbyOperator(LocalGroupbyCodeContainer const* code
                                            std::vector<SizeType> key_input_column_indices,
                                            std::vector<DataType> key_column_types,
                                            std::vector<DataType> output_agg_column_types,
-                                           std::vector<SizeType> mapping_preload_columns,
-                                           std::vector<SizeType> aggregate_preload_columns,
                                            SizeType tile_rows,
                                            double occupancy_floor)
   : code_{code},
@@ -400,8 +417,6 @@ LocalGroupbyOperator::LocalGroupbyOperator(LocalGroupbyCodeContainer const* code
     key_input_column_indices_{std::move(key_input_column_indices)},
     key_column_types_{std::move(key_column_types)},
     output_agg_column_types_{std::move(output_agg_column_types)},
-    mapping_preload_columns_{std::move(mapping_preload_columns)},
-    aggregate_preload_columns_{std::move(aggregate_preload_columns)},
     tile_rows_{tile_rows},
     occupancy_floor_{occupancy_floor}
 {
@@ -419,11 +434,11 @@ LocalGroupbyOperator::LocalGroupbyOperator(LocalGroupbyCodeContainer const* code
                      "LocalGroupbyOperator: occupancy_floor must be in (0, 1]");
 
   // The non-preaggregation accumulate kernel runs the mapping and aggregate fragments in one pass,
-  // so it stages the union of the two per-phase preload sets.
-  union_preload_columns_ = mapping_preload_columns_;
+  // so it stages the union of the container's two per-phase preload sets.
+  union_preload_columns_ = code_->mapping_preload_columns();
   union_preload_columns_.insert(union_preload_columns_.end(),
-                                aggregate_preload_columns_.begin(),
-                                aggregate_preload_columns_.end());
+                                code_->aggregate_preload_columns().begin(),
+                                code_->aggregate_preload_columns().end());
   std::sort(union_preload_columns_.begin(), union_preload_columns_.end());
   union_preload_columns_.erase(
     std::unique(union_preload_columns_.begin(), union_preload_columns_.end()),
@@ -512,9 +527,9 @@ OperatorState LocalGroupbyOperator::execute(std::unique_ptr<Table> input,
 
   if (is_preagg_enabled()) {
     ColumnLayoutResult mapping_layout =
-      input->column_layout(mapping_preload_columns_, tile_rows_, stream);
+      input->column_layout(code_->mapping_preload_columns(), tile_rows_, stream);
     ColumnLayoutResult aggregate_layout =
-      input->column_layout(aggregate_preload_columns_, tile_rows_, stream);
+      input->column_layout(code_->aggregate_preload_columns(), tile_rows_, stream);
     // For the dict path the mapping kernel is skipped, so we preload the union of both sets to
     // ensure staged access to every column the dict aggregate kernel touches.
     ColumnLayoutResult union_layout =

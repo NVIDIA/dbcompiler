@@ -430,12 +430,8 @@ TEST_F(ReduceTest, SumInt32ForBitpackPreloadNvvm)
                                          /*bitpacked_columns=*/{0u});
   dbcompiler::ReduceCodeContainer code{std::move(bitcode.aggregate_source)};
   code.compile();
-  dbcompiler::ReduceOperator reduce(&code,
-                                    bitcode.state_size,
-                                    bitcode.output_column_types,
-                                    stream(),
-                                    mr(),
-                                    /*preload_columns=*/{0u});
+  dbcompiler::ReduceOperator reduce(
+    &code, bitcode.state_size, bitcode.output_column_types, stream(), mr());
 
   constexpr dbcompiler::SizeType num_rows = 4 * 1024 + 1;
   std::vector<int32_t> input_data(num_rows);
@@ -516,12 +512,8 @@ TEST_F(ReduceTest, SumDecimal64ForBitpackPreloadNvvm)
                                          /*bitpacked_columns=*/{0u});
   dbcompiler::ReduceCodeContainer code{std::move(bitcode.aggregate_source)};
   code.compile();
-  dbcompiler::ReduceOperator reduce(&code,
-                                    bitcode.state_size,
-                                    bitcode.output_column_types,
-                                    stream(),
-                                    mr(),
-                                    /*preload_columns=*/{0u});
+  dbcompiler::ReduceOperator reduce(
+    &code, bitcode.state_size, bitcode.output_column_types, stream(), mr());
 
   constexpr dbcompiler::SizeType num_rows = 4 * 1024 + 7;
   std::vector<int64_t> input_raw(num_rows);
@@ -621,12 +613,8 @@ TEST_F(ReduceTest, SumInt32DictForBitpackPreloadNvvm)
                                          /*pos_list_columns=*/{0u});
   dbcompiler::ReduceCodeContainer code{std::move(bitcode.aggregate_source)};
   code.compile();
-  dbcompiler::ReduceOperator reduce(&code,
-                                    bitcode.state_size,
-                                    bitcode.output_column_types,
-                                    stream(),
-                                    mr(),
-                                    /*preload_columns=*/{0u});
+  dbcompiler::ReduceOperator reduce(
+    &code, bitcode.state_size, bitcode.output_column_types, stream(), mr());
 
   constexpr dbcompiler::SizeType num_rows = 4 * 1024 + 3;
   DictSumInput const input{num_rows};
@@ -660,12 +648,8 @@ TEST_F(ReduceTest, SumInt32DictDensePreloadNvvm)
                                          /*pos_list_columns=*/{0u});
   dbcompiler::ReduceCodeContainer code{std::move(bitcode.aggregate_source)};
   code.compile();
-  dbcompiler::ReduceOperator reduce(&code,
-                                    bitcode.state_size,
-                                    bitcode.output_column_types,
-                                    stream(),
-                                    mr(),
-                                    /*preload_columns=*/{0u});
+  dbcompiler::ReduceOperator reduce(
+    &code, bitcode.state_size, bitcode.output_column_types, stream(), mr());
 
   constexpr dbcompiler::SizeType num_rows = 4 * 1024 + 3;
   DictSumInput const input{num_rows};

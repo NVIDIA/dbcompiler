@@ -28,12 +28,14 @@ A runtime fragment supplies the small piece of query-specific device logic that 
 
 The operator-facing input to code generation is a list of `ColumnDescriptor`s. A descriptor records a column's data type, whether rows reach it through a position list, and how its value and position-list streams are encoded. It is the stable contract between plan lowering, runtime layout construction, and either code-generation backend.
 
-Code generation turns those descriptors, together with the operator's preload choice, into `AccessPlan`s. An access plan is a derived implementation detail: it contains concrete `ColumnLayout` slot numbers, whether a read comes from shared or global memory, which codec to decode, and whether the row first gathers through a position list. Keeping this conversion inside code generation means callers do not reproduce layout arithmetic or accidentally compile a fragment for a different physical layout.
+Code generation turns those descriptors, together with the preload choice, into `AccessPlan`s. An access plan is a derived implementation detail: it contains concrete `ColumnLayout` slot numbers, whether a read comes from shared or global memory, which codec to decode, and whether the row first gathers through a position list. Keeping this conversion inside code generation means callers do not reproduce layout arithmetic or accidentally compile a fragment for a different physical layout.
+
+The preload choice is made exactly once. Both backends record it on the source they produce (`NvrtcSource`/`NvvmSource::preload_columns`), the code container adopts it from its sources, and the launching operator stages its container records -- so the staged tile cannot drift from the routing compiled into the fragment.
 
 Conceptually, both backends follow the same path:
 
 ```text
-ColumnDescriptor list + operator preload choice
+ColumnDescriptor list + preload choice
                |
        +-------+-------+
        |               |

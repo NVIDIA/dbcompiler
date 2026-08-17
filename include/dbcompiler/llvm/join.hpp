@@ -39,8 +39,11 @@ struct EqualityJoinBitcode {
  * present. Side-scoped references may read either input; unscoped residual references are rejected.
  * Hashers and the predicate honor the supplied column descriptors, including position lists and
  * supported encodings. `row_predicate` returns a 32-bit zero or one at the external ABI boundary.
- * `left_preload_columns` is applied to the logical-left hasher and to logical-left reads in the
- * predicate; it must match the probe columns staged by a build-right join operator.
+ *
+ * `left_preload_columns` routes the logical-left hasher and the predicate's logical-left reads
+ * through the staged shared-memory tile and is recorded on those two sources; the right hasher
+ * always reads global memory. Pass it only for build-right joins -- the build-left probe and join
+ * build kernels never stage a tile, and their containers reject sources compiled with one.
  */
 [[nodiscard]] EqualityJoinBitcode emit_equality_join(
   std::vector<std::shared_ptr<Expression const>> const& left_keys,

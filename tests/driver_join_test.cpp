@@ -123,7 +123,6 @@ class DriverJoinTest : public dbcompiler::test::TestWithRmm {
   {
     CompiledQuery query = compile_plan(plan, catalog);
     ExecuteOptions options;
-    options.chunk_size            = 2;
     options.num_threads           = num_threads;
     std::unique_ptr<Table> result = query.execute(catalog, stream(), mr(), options);
     stream().synchronize();
@@ -291,10 +290,8 @@ TEST_F(DriverJoinTest, SingleChunkJoinToSortDetachesOperatorOwnedStringVarlen)
                                     InnerJoinStrategy::distinct_right_keys);
   SortNode const plan{join, {{.column_idx = 2u}}};
 
-  CompiledQuery query = compile_plan(plan, catalog);
-  ExecuteOptions options;
-  options.chunk_size            = 32u;
-  std::unique_ptr<Table> result = query.execute(catalog, stream(), mr(), options);
+  CompiledQuery query           = compile_plan(plan, catalog);
+  std::unique_ptr<Table> result = query.execute(catalog, stream(), mr());
   stream().synchronize();
 
   ASSERT_NE(result, nullptr);

@@ -128,6 +128,15 @@ __device__ inline T read_probe_row_for_bitpack(ColumnLayout const* cols,
 }
 )";
 
+/// Returns `source` with `preload_columns` recorded as the set the fragment reads from the staged
+/// shared-memory tile. The code containers pick the staged set up from their sources, so the TMA
+/// A/B tests stamp one fragment text two ways instead of passing a set to the operator.
+inline NvrtcSource with_preload(NvrtcSource source, std::vector<SizeType> preload_columns)
+{
+  source.preload_columns = std::move(preload_columns);
+  return source;
+}
+
 // ---- INT32 single-column key (key in column 0 on both sides) ----
 //
 // These fragments address `ColumnLayout` by slot, so each factory is parameterized by the shape of
@@ -136,7 +145,8 @@ __device__ inline T read_probe_row_for_bitpack(ColumnLayout const* cols,
 // addresses and where every later column's slots land, so the dense and indirected forms are
 // different sources. Preload staging is not part of the shape -- it moves a buffer without
 // renumbering slots -- so one source serves both sides of the TMA A/B tests, which is what the
-// runtime dispatch in `read_probe_row` is for.
+// runtime dispatch in `read_probe_row` is for; only the `preload_columns` stamp differs (see
+// `with_preload`).
 
 inline NvrtcSource int32_left_hasher(bool probe_has_pos_list = false)
 {

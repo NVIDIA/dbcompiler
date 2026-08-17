@@ -554,18 +554,6 @@ void fill_key_metadata(std::vector<GroupbyKey> const& keys,
   }
 }
 
-// Use the exported symbol as a stable module identifier rather than a caller-specific name. This
-// lets equivalent fragments serialize to identical bitcode and share a FragmentCache entry; the
-// `aggregate_init` fragments emitted for the local and global phases are one example.
-template <typename EmitFn>
-NvvmSource emit_symbol_module(char const* symbol_name, EmitFn&& emit_fn)
-{
-  llvm::LLVMContext context;
-  std::unique_ptr<llvm::Module> module = create_nvvm_module(symbol_name, context);
-  emit_fn(*module);
-  return NvvmSource{serialize_to_bitcode(*module), std::string{symbol_name} + ".bc"};
-}
-
 }  // namespace
 
 LocalOutputInterface describe_local_output(std::vector<DataType> const& key_column_types,
@@ -603,25 +591,29 @@ LocalGroupbyBitcode emit_local_groupby(Expression const* predicate,
   AggregateLayout const layout               = build_aggregate_layout(aggregates);
 
   LocalGroupbyBitcode result;
-  result.hasher_source     = emit_symbol_module("row_hash", [&](llvm::Module& module) {
-    emit_groupby_row_hash(module, groupby_keys, mapping_access_info);
-  });
-  result.comparator_source = emit_symbol_module("row_equal", [&](llvm::Module& module) {
-    emit_groupby_row_equal(module, groupby_keys, mapping_access_info);
-  });
-  result.init_source       = emit_symbol_module(
-    "aggregate_init", [&](llvm::Module& module) { emit_aggregate_init(module, layout); });
-  result.update_source  = emit_symbol_module("aggregate_update", [&](llvm::Module& module) {
-    emit_groupby_aggregate_update(module, layout, aggregate_access_info);
-  });
-  result.extract_source = emit_symbol_module("aggregate_extract", [&](llvm::Module& module) {
+  result.hasher_source =
+    emit_symbol_module("row_hash", mapping_preload_columns, [&](llvm::Module& module) {
+      emit_groupby_row_hash(module, groupby_keys, mapping_access_info);
+    });
+  result.comparator_source =
+    emit_symbol_module("row_equal", mapping_preload_columns, [&](llvm::Module& module) {
+      emit_groupby_row_equal(module, groupby_keys, mapping_access_info);
+    });
+  result.init_source = emit_symbol_module(
+    "aggregate_init", {}, [&](llvm::Module& module) { emit_aggregate_init(module, layout); });
+  result.update_source =
+    emit_symbol_module("aggregate_update", aggregate_preload_columns, [&](llvm::Module& module) {
+      emit_groupby_aggregate_update(module, layout, aggregate_access_info);
+    });
+  result.extract_source = emit_symbol_module("aggregate_extract", {}, [&](llvm::Module& module) {
     emit_groupby_local_extract(module, groupby_keys, layout, mapping_access_info);
   });
   result.has_filter     = predicate != nullptr;
   if (result.has_filter) {
     result.filter_source =
       NvvmSource{emit_filter_bitcode_from_access_plans(*predicate, mapping_access_info),
-                 "filter_predicate.bc"};
+                 "filter_predicate.bc",
+                 mapping_preload_columns};
   }
   result.state_size           = layout.state_size_bytes;
   result.partial_column_types = partial_column_types(layout);
@@ -646,18 +638,20 @@ GlobalGroupbyBitcode emit_global_groupby(std::vector<std::shared_ptr<Expression 
       : layout;
 
   GlobalGroupbyBitcode result;
-  result.hasher_source     = emit_symbol_module("row_hash", [&](llvm::Module& module) {
+  result.hasher_source = emit_symbol_module("row_hash", preload_columns, [&](llvm::Module& module) {
     emit_groupby_row_hash(module, groupby_keys, access_info);
   });
-  result.comparator_source = emit_symbol_module("row_equal", [&](llvm::Module& module) {
-    emit_groupby_row_equal(module, groupby_keys, access_info);
-  });
-  result.init_source       = emit_symbol_module(
-    "aggregate_init", [&](llvm::Module& module) { emit_aggregate_init(module, layout); });
-  result.update_source  = emit_symbol_module("aggregate_update", [&](llvm::Module& module) {
-    emit_groupby_aggregate_update(module, update_layout, access_info);
-  });
-  result.extract_source = emit_symbol_module("aggregate_extract", [&](llvm::Module& module) {
+  result.comparator_source =
+    emit_symbol_module("row_equal", preload_columns, [&](llvm::Module& module) {
+      emit_groupby_row_equal(module, groupby_keys, access_info);
+    });
+  result.init_source = emit_symbol_module(
+    "aggregate_init", {}, [&](llvm::Module& module) { emit_aggregate_init(module, layout); });
+  result.update_source =
+    emit_symbol_module("aggregate_update", preload_columns, [&](llvm::Module& module) {
+      emit_groupby_aggregate_update(module, update_layout, access_info);
+    });
+  result.extract_source = emit_symbol_module("aggregate_extract", {}, [&](llvm::Module& module) {
     emit_groupby_global_extract(module, groupby_keys, layout, access_info);
   });
   result.state_size     = layout.state_size_bytes;

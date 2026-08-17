@@ -12,6 +12,7 @@
 
 #include "../groupby_common/helper.hpp"
 #include "../groupby_common/varlen_gather.hpp"
+#include "../preload_columns.hpp"
 #include "global_groupby_config.hpp"
 
 #include <dbcompiler/error.hpp>
@@ -70,6 +71,8 @@ GlobalGroupbyCodeContainer::GlobalGroupbyCodeContainer(NvrtcSource hasher_source
                                                        NvrtcSource init_source,
                                                        NvrtcSource update_source,
                                                        NvrtcSource extract_source)
+  : preload_columns_{common_preload_columns("GlobalGroupbyCodeContainer",
+                                            {hasher_source, comparator_source, update_source})}
 {
   // Each unit links one precompiled kernel object with copies of exactly the fragments its kernel
   // references.
@@ -85,6 +88,8 @@ GlobalGroupbyCodeContainer::GlobalGroupbyCodeContainer(NvvmSource hasher_source,
                                                        NvvmSource init_source,
                                                        NvvmSource update_source,
                                                        NvvmSource extract_source)
+  : preload_columns_{common_preload_columns("GlobalGroupbyCodeContainer",
+                                            {hasher_source, comparator_source, update_source})}
 {
   add_init_unit({}, {std::move(init_source)});
   add_accumulate_unit(
@@ -135,19 +140,20 @@ CUfunction GlobalGroupbyCodeContainer::accumulate_kernel() const { return accumu
 
 CUfunction GlobalGroupbyCodeContainer::extract_kernel() const { return extract_kernel_; }
 
+std::vector<SizeType> const& GlobalGroupbyCodeContainer::preload_columns() const
+{ return preload_columns_; }
+
 GlobalGroupbyOperator::GlobalGroupbyOperator(GlobalGroupbyCodeContainer const* code,
                                              SizeType agg_state_size,
                                              std::vector<SizeType> key_input_column_indices,
                                              std::vector<DataType> key_column_types,
                                              std::vector<DataType> output_agg_column_types,
-                                             std::vector<SizeType> preload_columns,
                                              SizeType tile_rows)
   : code_{code},
     agg_state_size_{agg_state_size},
     key_input_column_indices_{std::move(key_input_column_indices)},
     key_column_types_{std::move(key_column_types)},
     output_agg_column_types_{std::move(output_agg_column_types)},
-    preload_columns_{std::move(preload_columns)},
     tile_rows_{tile_rows}
 {
   DBCOMPILER_EXPECTS(code_ != nullptr, "GlobalGroupbyOperator: code must not be null");
@@ -245,15 +251,15 @@ void GlobalGroupbyOperator::finalize(rmm::cuda_stream_view stream,
   SlotMap const chunk_slots = valid_chunks[0]->slot_map();
 
   // Build one ColumnLayout per chunk. The accumulate kernel reads the current chunk's as
-  // a __grid_constant__ value (staging `preload_columns_`), resolves a representative key from
-  // `chunk_layouts[chunk_idx]` when it was inserted from another chunk, and the extract kernel
-  // reads each group's key from its chunk's layout.
+  // a __grid_constant__ value, resolves a representative key from `chunk_layouts[chunk_idx]` when
+  // it was inserted from another chunk, and the extract kernel reads each group's key from its
+  // chunk's layout.
   std::vector<ColumnLayoutResult> host_layouts(num_chunks);
   std::vector<ColumnLayout> host_layout_descriptors(num_chunks);
   std::size_t max_tile_buffer_bytes = 0;
   for (uint16_t chunk_idx = 0; chunk_idx < num_chunks; ++chunk_idx) {
     host_layouts[chunk_idx] =
-      valid_chunks[chunk_idx]->column_layout(preload_columns_, tile_rows_, stream);
+      valid_chunks[chunk_idx]->column_layout(code_->preload_columns(), tile_rows_, stream);
     host_layout_descriptors[chunk_idx] = host_layouts[chunk_idx].cols;
     max_tile_buffer_bytes =
       std::max(max_tile_buffer_bytes, host_layouts[chunk_idx].tile_buffer_bytes);

@@ -12,6 +12,8 @@
 
 #pragma once
 
+#include <dbcompiler/types.hpp>
+
 #include <cuda.h>
 
 #include <filesystem>
@@ -42,6 +44,12 @@ struct JitTimings {
 struct NvrtcSource {
   std::string source;        ///< CUDA source code
   std::string program_name;  ///< Name passed to nvrtcCreateProgram (e.g. "predicate.cu")
+
+  /// Input-column indices the fragment reads from the staged shared-memory tile.
+  /// `FragmentBuilder::render()` fills this from the primary side's preload set. A hand-written
+  /// source must fill it manually if and only if it reads staged columns; a source that reads
+  /// every column from global memory, or reads no columns at all, leaves it empty.
+  std::vector<SizeType> preload_columns;
 };
 
 /**
@@ -54,6 +62,10 @@ struct NvrtcSource {
 struct NvvmSource {
   std::vector<char> bitcode;  ///< LLVM bitcode bytes (output of llvm::WriteBitcodeToFile)
   std::string program_name;   ///< Name passed to nvvmAddModuleToProgram (e.g. "predicate.bc")
+
+  /// Input-column indices the fragment reads from the staged shared-memory tile. The LLVM emitters
+  /// fill it.
+  std::vector<SizeType> preload_columns;
 };
 
 /**

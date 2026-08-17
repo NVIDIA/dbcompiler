@@ -83,7 +83,9 @@ std::vector<ColumnDescriptor> lineitem_descriptors()
           ColumnDescriptor{.type = DataType{DataType::DATE}}};
 }
 
-/// Only `l_shipdate` (col 3) is staged into the shared tile.
+/// Only `l_shipdate` (col 3) is staged into the shared tile via TMA -- the narrowest (4 B) and
+/// most selective predicate column -- to keep the tile small; all other columns stay in global
+/// memory.
 std::vector<dbcompiler::SizeType> const preload_columns = {3u};
 
 dbcompiler::NvrtcSource make_filter_source()
@@ -175,7 +177,10 @@ int main(int argc, char** argv)
     "l_quantity", "l_extendedprice", "l_discount", "l_shipdate"};
   std::string const lineitem_path =
     dbcompiler::queries::tpch_table_path(cmd_arguments->dataset_path, "lineitem.parquet");
-  constexpr std::size_t soft_row_limit = 100'000'000;
+  // Rows per loaded partition; the in-memory scan emits one partition per chunk.
+  std::size_t const soft_row_limit = cmd_arguments->scan_chunk_rows > 0
+                                       ? static_cast<std::size_t>(cmd_arguments->scan_chunk_rows)
+                                       : std::size_t{100'000'000};
 
   dbcompiler::Catalog catalog;
   dbcompiler::queries::register_tpch_table(&catalog,
@@ -190,11 +195,6 @@ int main(int argc, char** argv)
                                            storage_mr);
   stream.synchronize();
 
-  // In-memory scan chunk size: the query default, or the --scan-chunk-rows override.
-  dbcompiler::SizeType const scan_rows = cmd_arguments->scan_chunk_rows > 0
-                                           ? cmd_arguments->scan_chunk_rows
-                                           : static_cast<dbcompiler::SizeType>(soft_row_limit);
-
   // 2. JIT compile the four aggregate fragments and the filter predicate.
   dbcompiler::initialize_jit_compiler();
   auto const jit_start = std::chrono::steady_clock::now();
@@ -208,19 +208,12 @@ int main(int argc, char** argv)
 
   std::unique_ptr<dbcompiler::Table> result;
   auto const exec_ms = dbcompiler::queries::time_runs(/*num_runs=*/5, /*query_id=*/"TPC-H Q6", [&] {
-    // 3. Build the scan / reduce pipeline. Preload only l_shipdate (col 3) via TMA -- the narrowest
-    // (4 B) and most selective predicate column -- to keep the shared tile small; all other columns
-    // stay in global memory. The scan source is either the in-memory view dispenser or the
-    // streaming NVCOMP-parquet reader, depending on --input-location.
+    // 3. Build the scan / reduce pipeline. The scan source is either the in-memory view
+    // dispenser or the streaming NVCOMP-parquet reader, depending on --input-location.
     std::unique_ptr<dbcompiler::Operator> scan = dbcompiler::queries::make_tpch_scan(
-      &catalog, "lineitem", {0u, 1u, 2u, 3u}, memory_resources.staging, scan_rows);
-    dbcompiler::ReduceOperator reduce(&code,
-                                      sizeof(int64_t),
-                                      {DataType{DataType::DECIMAL64, /*scale=*/4}},
-                                      stream,
-                                      mr,
-                                      /*preload_columns=*/{3u},
-                                      tile_rows);
+      &catalog, "lineitem", {0u, 1u, 2u, 3u}, memory_resources.staging);
+    dbcompiler::ReduceOperator reduce(
+      &code, sizeof(int64_t), {DataType{DataType::DECIMAL64, /*scale=*/4}}, stream, mr, tile_rows);
     dbcompiler::Operator* pipeline_ops[] = {scan.get(), &reduce};
     dbcompiler::queries::execute_pipeline(pipeline_ops, cmd_arguments->num_threads, stream, mr);
     result = reduce.release_result();

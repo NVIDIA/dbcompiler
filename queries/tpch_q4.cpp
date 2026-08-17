@@ -74,7 +74,8 @@ order by
 
 namespace {
 
-constexpr dbcompiler::SizeType chunk_size = 200'000'000;
+// Default rows per loaded catalog partition; the in-memory scan emits one partition per chunk.
+constexpr dbcompiler::SizeType default_load_chunk_rows = 200'000'000;
 
 // o_orderdate is stored as int32 days since the 1970-01-01 epoch:
 //   date '1993-07-01' -> 8582, date '1993-10-01' (+ 3 months) -> 8674.
@@ -290,6 +291,9 @@ int main(int argc, char** argv)
 
   using dbcompiler::DataType;
 
+  dbcompiler::SizeType const load_chunk_rows =
+    cmd_arguments->scan_chunk_rows > 0 ? cmd_arguments->scan_chunk_rows : default_load_chunk_rows;
+
   // o_orderkey and l_orderkey must share a width so their hashes agree; use INT64 (scale-safe).
   dbcompiler::Catalog catalog;
   dbcompiler::queries::register_tpch_table(
@@ -298,7 +302,7 @@ int main(int argc, char** argv)
     {"o_orderkey", "o_orderdate", "o_orderpriority"},
     {dbcompiler::queries::tpch_table_path(cmd_arguments->dataset_path, "orders.parquet")},
     cmd_arguments->input_location,
-    /*soft_row_limit=*/chunk_size,
+    /*soft_row_limit=*/load_chunk_rows,
     /*identifier_type=*/DataType::INT64,
     stream,
     mr,
@@ -309,7 +313,7 @@ int main(int argc, char** argv)
     {"l_orderkey", "l_commitdate", "l_receiptdate"},
     {dbcompiler::queries::tpch_table_path(cmd_arguments->dataset_path, "lineitem.parquet")},
     cmd_arguments->input_location,
-    /*soft_row_limit=*/chunk_size,
+    /*soft_row_limit=*/load_chunk_rows,
     /*identifier_type=*/DataType::INT64,
     stream,
     mr,
@@ -319,11 +323,6 @@ int main(int argc, char** argv)
   std::vector<DataType> const key_column_types    = {DataType{DataType::STRING}};
   std::vector<DataType> const agg_column_types    = {DataType{DataType::INT64}};
   constexpr dbcompiler::SizeType count_state_size = sizeof(int64_t);
-
-  // In-memory scan chunk size: the query default, or the --scan-chunk-rows override.
-  dbcompiler::SizeType const scan_rows = cmd_arguments->scan_chunk_rows > 0
-                                           ? cmd_arguments->scan_chunk_rows
-                                           : static_cast<dbcompiler::SizeType>(chunk_size);
 
   dbcompiler::initialize_jit_compiler();
   auto const jit_start = std::chrono::steady_clock::now();
@@ -359,7 +358,7 @@ int main(int argc, char** argv)
     // over the qualifying orders (build_output_column 2 = o_orderpriority, emitted by the emit
     // source).
     std::unique_ptr<dbcompiler::Operator> orders_scan = dbcompiler::queries::make_tpch_scan(
-      &catalog, "orders", {0u, 1u, 2u}, memory_resources.staging, scan_rows);
+      &catalog, "orders", {0u, 1u, 2u}, memory_resources.staging);
     dbcompiler::FilterOperator orders_filter(&orders_filter_code);
     // Resolve the date filter's position list on the join key (o_orderkey, col 0) once, so the
     // build hasher and the semi-join probe predicate read it densely instead of indirecting per
@@ -384,7 +383,7 @@ int main(int argc, char** argv)
     dbcompiler::SemiJoinBuildLeftProbeOperator semi_probe(&semi_join_code, &build);
     {
       std::unique_ptr<dbcompiler::Operator> lineitem_scan = dbcompiler::queries::make_tpch_scan(
-        &catalog, "lineitem", {0u, 1u, 2u}, memory_resources.staging, scan_rows);
+        &catalog, "lineitem", {0u, 1u, 2u}, memory_resources.staging);
       dbcompiler::Operator* probe_pipeline[] = {lineitem_scan.get(), &semi_probe};
       dbcompiler::queries::execute_pipeline(probe_pipeline, cmd_arguments->num_threads, stream, mr);
     }

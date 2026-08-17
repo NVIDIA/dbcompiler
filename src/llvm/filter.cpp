@@ -80,12 +80,14 @@ std::vector<char> emit_filter_bitcode_from_access_plans(Expression const& root,
   return serialize_to_bitcode(*module);
 }
 
-std::vector<char> emit_filter_bitcode(Expression const& root,
-                                      std::vector<ColumnDescriptor> const& input_columns,
-                                      std::vector<SizeType> const& preload_columns)
+NvvmSource emit_filter_bitcode(Expression const& root,
+                               std::vector<ColumnDescriptor> const& input_columns,
+                               std::vector<SizeType> const& preload_columns)
 {
   std::vector<AccessPlan> const access_plans = make_access_plans(input_columns, preload_columns);
-  return emit_filter_bitcode_from_access_plans(root, access_plans);
+  return NvvmSource{emit_filter_bitcode_from_access_plans(root, access_plans),
+                    "filter_predicate.bc",
+                    preload_columns};
 }
 
 }  // namespace dbcompiler

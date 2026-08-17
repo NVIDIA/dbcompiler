@@ -36,6 +36,7 @@ constexpr SizeType project_max_grid_size = 80000;
 }  // namespace
 
 ProjectCodeContainer::ProjectCodeContainer(NvvmSource source)
+  : preload_columns_{source.preload_columns}
 {
   add_link_unit(
     {/*nvrtc_sources=*/},
@@ -53,6 +54,9 @@ void ProjectCodeContainer::resolve_kernels(LTOIRModule const& module)
 CUfunction ProjectCodeContainer::project_kernel() const { return project_kernel_; }
 
 SizeType ProjectCodeContainer::max_dynamic_smem_bytes() const { return max_dynamic_smem_bytes_; }
+
+std::vector<SizeType> const& ProjectCodeContainer::preload_columns() const
+{ return preload_columns_; }
 
 ProjectOperator::ProjectOperator(std::vector<SizeType> column_indices) : code_{nullptr}
 {
@@ -72,20 +76,15 @@ ProjectOperator::ProjectOperator(std::vector<SizeType> column_indices) : code_{n
 ProjectOperator::ProjectOperator(ProjectCodeContainer const* code,
                                  std::vector<ProjectColumn> output_columns,
                                  std::vector<DataType> computed_column_types,
-                                 std::vector<SizeType> preload_columns,
                                  SizeType tile_rows)
   : code_{code},
     output_columns_{std::move(output_columns)},
     computed_column_types_{std::move(computed_column_types)},
-    preload_columns_{std::move(preload_columns)},
     tile_rows_{tile_rows}
 {
   DBCOMPILER_EXPECTS((code_ != nullptr) == !computed_column_types_.empty(),
                      "ProjectOperator: generated code and computed columns must be provided "
                      "together");
-  DBCOMPILER_EXPECTS(preload_columns_.empty() || code_ != nullptr,
-                     "ProjectOperator: input columns cannot be preloaded without computed "
-                     "expressions");
   DBCOMPILER_EXPECTS(tile_rows_ % 128 == 0 && tile_rows_ >= project_block_size,
                      "ProjectOperator: tile_rows must be a positive multiple of 128 and >= the "
                      "kernel block size");
@@ -147,8 +146,9 @@ OperatorState ProjectOperator::execute(std::unique_ptr<Table> input,
     }
     computed_table = std::make_unique<Table>(num_rows, std::move(computed_columns));
 
-    ColumnLayoutResult input_layout = input->column_layout(preload_columns_, tile_rows_, stream);
-    std::size_t const smem_bytes    = input_layout.tile_buffer_bytes;
+    ColumnLayoutResult input_layout =
+      input->column_layout(code_->preload_columns(), tile_rows_, stream);
+    std::size_t const smem_bytes = input_layout.tile_buffer_bytes;
     DBCOMPILER_EXPECTS(smem_bytes <= static_cast<std::size_t>(code_->max_dynamic_smem_bytes()),
                        "ProjectOperator: staged TMA tile exceeds the kernel's dynamic "
                        "shared-memory limit; reduce tile_rows or the preloaded column set");
@@ -161,7 +161,7 @@ OperatorState ProjectOperator::execute(std::unique_ptr<Table> input,
       SizeType num_rows_argument        = num_rows;
       SizeType tile_rows_argument       = tile_rows_;
       void** output_columns             = output_layout->data();
-      SizeType preload_enabled_argument = preload_columns_.empty() ? 0 : 1;
+      SizeType preload_enabled_argument = code_->preload_columns().empty() ? 0 : 1;
       void* arguments[]                 = {&input_layout.cols,
                                            &num_rows_argument,
                                            &tile_rows_argument,

@@ -10,6 +10,7 @@
  * its affiliates is strictly prohibited.
  */
 
+#include "../preload_columns.hpp"
 #include "reduce_config.hpp"
 
 #include <dbcompiler/error.hpp>
@@ -35,6 +36,8 @@ ReduceCodeContainer::ReduceCodeContainer(NvrtcSource init_source,
                                          NvrtcSource update_source,
                                          NvrtcSource merge_source,
                                          NvrtcSource extract_source)
+  : preload_columns_{common_preload_columns(
+      "ReduceCodeContainer", {init_source, update_source, merge_source, extract_source})}
 {
   add_link_unit({std::move(init_source),
                  std::move(update_source),
@@ -48,6 +51,7 @@ ReduceCodeContainer::ReduceCodeContainer(NvrtcSource init_source,
 }
 
 ReduceCodeContainer::ReduceCodeContainer(NvvmSource source)
+  : preload_columns_{source.preload_columns}
 {
   add_link_unit({},
                 {std::move(source)},
@@ -62,6 +66,9 @@ ReduceCodeContainer::ReduceCodeContainer(NvrtcSource init_source,
                                          NvrtcSource merge_source,
                                          NvrtcSource extract_source,
                                          NvrtcSource filter_source)
+  : preload_columns_{common_preload_columns(
+      "ReduceCodeContainer",
+      {init_source, update_source, merge_source, extract_source, filter_source})}
 {
   add_link_unit({std::move(init_source),
                  std::move(update_source),
@@ -76,6 +83,7 @@ ReduceCodeContainer::ReduceCodeContainer(NvrtcSource init_source,
 }
 
 ReduceCodeContainer::ReduceCodeContainer(NvvmSource agg_source, NvvmSource filter_source)
+  : preload_columns_{common_preload_columns("ReduceCodeContainer", {agg_source, filter_source})}
 {
   add_link_unit({},
                 {std::move(agg_source), std::move(filter_source)},
@@ -100,6 +108,9 @@ CUfunction ReduceCodeContainer::init_kernel() const { return init_kernel_; }
 CUfunction ReduceCodeContainer::accumulate_kernel() const { return accumulate_kernel_; }
 CUfunction ReduceCodeContainer::extract_kernel() const { return extract_kernel_; }
 
+std::vector<SizeType> const& ReduceCodeContainer::preload_columns() const
+{ return preload_columns_; }
+
 namespace {
 
 constexpr SizeType reduce_block_size = 128;
@@ -120,13 +131,11 @@ ReduceOperator::ReduceOperator(ReduceCodeContainer const* code,
                                std::vector<DataType> output_column_types,
                                rmm::cuda_stream_view stream,
                                rmm::device_async_resource_ref mr,
-                               std::vector<SizeType> preload_columns,
                                SizeType tile_rows)
   : code_{code},
     agg_state_size_{agg_state_size},
     output_column_types_{std::move(output_column_types)},
     global_state_{static_cast<std::size_t>(agg_state_size_), stream, mr},
-    preload_columns_{std::move(preload_columns)},
     tile_rows_{tile_rows}
 {
   DBCOMPILER_EXPECTS(agg_state_size_ > 0, "ReduceOperator: agg_state_size must be positive");
@@ -168,7 +177,7 @@ void ReduceOperator::launch(std::unique_ptr<Table> input,
   // Build the per-launch descriptor passed to the kernel as a __grid_constant__ parameter so it is
   // located in the constant memory. Each launch is self-describing, so concurrent streams never
   // alias it.
-  ColumnLayoutResult layout = input->column_layout(preload_columns_, tile_rows_, stream);
+  ColumnLayoutResult layout = input->column_layout(code_->preload_columns(), tile_rows_, stream);
   ColumnLayout& cols        = layout.cols;
 
   // Dynamic shared memory holds only the per-thread aggregate slots and the per-column tile

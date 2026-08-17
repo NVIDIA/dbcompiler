@@ -67,6 +67,11 @@ namespace dbcompiler {
  * is dictionary-encoded (`DICT` or `DICT_FOR_BITPACK`) before passing `use_dict_preagg=true`.
  * Enabling it for other keys makes the dict kernel misread raw key values as dictionary codes
  * and silently corrupt results whenever a chunk passes the cardinality threshold.
+ *
+ * TMA preloading is configured per phase when the fragments are emitted, and the container is
+ * the authority operators stage from. The mapping set (keys and filter inputs) is read by the
+ * `row_hash`, `row_equal`, and `filter_predicate` fragments. The aggregate set (measures) is read
+ * by `aggregate_update` alone.
  */
 class LocalGroupbyCodeContainer : public CodeContainer {
  public:
@@ -196,6 +201,23 @@ class LocalGroupbyCodeContainer : public CodeContainer {
    */
   [[nodiscard]] CUfunction preagg_dict_aggregate_kernel() const;
 
+  /**
+   * @brief Returns the input columns the mapping fragments (hash, equality, filter) read from the
+   * staged shared-memory tile.
+   *
+   * This is the set the preaggregation mapping kernel stages.
+   */
+  [[nodiscard]] std::vector<SizeType> const& mapping_preload_columns() const;
+
+  /**
+   * @brief Returns the input columns `aggregate_update` reads from the staged shared-memory tile.
+   *
+   * This is the set the preaggregation aggregate kernel stages. The non-preaggregation accumulate
+   * kernel runs both phases in one pass and stages the union of `mapping_preload_columns` and
+   * `aggregate_preload_columns`.
+   */
+  [[nodiscard]] std::vector<SizeType> const& aggregate_preload_columns() const;
+
  private:
   // Per-kernel link-unit factories. Each unit gets exactly the JIT fragments its kernel references.
   void add_init_unit(std::vector<NvrtcSource> nvrtc_sources, std::vector<NvvmSource> nvvm_sources);
@@ -219,6 +241,8 @@ class LocalGroupbyCodeContainer : public CodeContainer {
   CUfunction preagg_mapping_kernel_{};
   CUfunction preagg_aggregate_kernel_{};
   CUfunction preagg_dict_aggregate_kernel_{};
+  std::vector<SizeType> mapping_preload_columns_;
+  std::vector<SizeType> aggregate_preload_columns_;
 };
 
 /**
@@ -240,10 +264,10 @@ class LocalGroupbyOperator : public Operator {
   /**
    * @brief Constructs a stateless local groupby operator.
    *
-   * `tile_rows` determines how many rows from the selected preload columns are staged in shared
-   * memory. For the preaggregation fast path, that preload tile shares the dynamic shared-memory
-   * budget with the block-local hash table and aggregate-state storage. `occupancy_floor` controls
-   * the dynamic shared-memory budget. If the preload tile consumes that budget, preaggregation is
+   * `tile_rows` determines how many rows from the staged columns are held in shared memory. For
+   * the preaggregation fast path, that preload tile shares the dynamic shared-memory budget with
+   * the block-local hash table and aggregate-state storage. `occupancy_floor` controls the
+   * dynamic shared-memory budget. If the preload tile consumes that budget, preaggregation is
    * skipped and the operator falls back to the regular global hash-map path.
    *
    * @param[in] code                      Compiled fragments and kernels; must outlive this object.
@@ -252,12 +276,6 @@ class LocalGroupbyOperator : public Operator {
    *                                      output key.
    * @param[in] key_column_types          Schema of the output key columns.
    * @param[in] output_agg_column_types   Schema of the aggregate output columns.
-   * @param[in] mapping_preload_columns   Input columns to stage for the mapping phase (keys and
-   *                                      filter inputs). Must match the set the mapping fragments
-   *                                      were emitted with.
-   * @param[in] aggregate_preload_columns Input columns to stage for the aggregate phase (measures).
-   *                                      Must match the set aggregate_update was emitted with. The
-   *                                      non-preaggregation path stages the union of the two sets.
    * @param[in] tile_rows                 Rows per processing tile. Must be a positive multiple of
    *                                      128.
    * @param[in] occupancy_floor           Absolute SM occupancy in (0, 1] to keep reachable when
@@ -271,10 +289,8 @@ class LocalGroupbyOperator : public Operator {
                        std::vector<SizeType> key_input_column_indices,
                        std::vector<DataType> key_column_types,
                        std::vector<DataType> output_agg_column_types,
-                       std::vector<SizeType> mapping_preload_columns   = {},
-                       std::vector<SizeType> aggregate_preload_columns = {},
-                       SizeType tile_rows                              = 1024,
-                       double occupancy_floor                          = 0.50);
+                       SizeType tile_rows     = 1024,
+                       double occupancy_floor = 0.50);
 
   /**
    * @brief Groups one input table chunk and emits one partial grouped table.
@@ -304,10 +320,8 @@ class LocalGroupbyOperator : public Operator {
   std::vector<SizeType> key_input_column_indices_;
   std::vector<DataType> key_column_types_;
   std::vector<DataType> output_agg_column_types_;
-  // Columns staged for the mapping phase and the aggregate phase in preaggregation. For the
-  // non-preaggregation fallback, the union of the two sets are staged.
-  std::vector<SizeType> mapping_preload_columns_;
-  std::vector<SizeType> aggregate_preload_columns_;
+  // Union of the container's mapping and aggregate preload sets, staged by the
+  // non-preaggregation accumulate kernel, which runs both phases in one pass.
   std::vector<SizeType> union_preload_columns_;
   SizeType tile_rows_;
   double occupancy_floor_;

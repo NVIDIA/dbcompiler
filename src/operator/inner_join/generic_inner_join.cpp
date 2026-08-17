@@ -12,6 +12,7 @@
 
 #include "../join_common/join_config.hpp"
 #include "../join_common/routing_shim.hpp"
+#include "../preload_columns.hpp"
 #include "helper.hpp"
 
 #include <dbcompiler/error.hpp>
@@ -50,6 +51,8 @@ std::vector<NvrtcSource> generic_inner_probe_sources(NvrtcSource left_hasher, Nv
 
 GenericInnerJoinProbeCodeContainer::GenericInnerJoinProbeCodeContainer(NvrtcSource left_hasher,
                                                                        NvrtcSource predicate)
+  : preload_columns_{
+      common_preload_columns("GenericInnerJoinProbeCodeContainer", {left_hasher, predicate})}
 {
   add_link_unit(generic_inner_probe_sources(std::move(left_hasher), std::move(predicate)),
                 {},
@@ -61,6 +64,8 @@ GenericInnerJoinProbeCodeContainer::GenericInnerJoinProbeCodeContainer(NvrtcSour
 
 GenericInnerJoinProbeCodeContainer::GenericInnerJoinProbeCodeContainer(NvvmSource left_hasher,
                                                                        NvvmSource predicate)
+  : preload_columns_{
+      common_preload_columns("GenericInnerJoinProbeCodeContainer", {left_hasher, predicate})}
 {
   std::vector<NvrtcSource> nvrtc_sources;
   nvrtc_sources.push_back(join_common::make_hash_routing_shim("row_hash_probe", "row_hash_left"));
@@ -91,15 +96,14 @@ CUfunction GenericInnerJoinProbeCodeContainer::emit_kernel() const { return emit
 SizeType GenericInnerJoinProbeCodeContainer::max_dynamic_smem_bytes() const
 { return max_dynamic_smem_bytes_; }
 
+std::vector<SizeType> const& GenericInnerJoinProbeCodeContainer::preload_columns() const
+{ return preload_columns_; }
+
 GenericInnerJoinProbeOperator::GenericInnerJoinProbeOperator(
   GenericInnerJoinProbeCodeContainer const* code,
   JoinBuildConcatenateOperator const* build,
-  std::vector<SizeType> tma_preload_columns,
   SizeType tile_rows)
-  : code_{code},
-    build_{build},
-    tma_preload_columns_{std::move(tma_preload_columns)},
-    tile_rows_{tile_rows}
+  : code_{code}, build_{build}, tile_rows_{tile_rows}
 {
   DBCOMPILER_EXPECTS(code_ != nullptr, "GenericInnerJoinProbeOperator: code must not be null");
   DBCOMPILER_EXPECTS(build_ != nullptr, "GenericInnerJoinProbeOperator: build must not be null");
@@ -117,7 +121,7 @@ OperatorState GenericInnerJoinProbeOperator::execute(std::unique_ptr<Table> inpu
                      "GenericInnerJoinProbeOperator::execute: input must not be null");
 
   SizeType const num_rows      = input->num_rows();
-  ColumnLayoutResult layout    = input->column_layout(tma_preload_columns_, tile_rows_, stream);
+  ColumnLayoutResult layout    = input->column_layout(code_->preload_columns(), tile_rows_, stream);
   ColumnLayout& probe_cols     = layout.cols;
   std::size_t const smem_bytes = layout.tile_buffer_bytes;
   DBCOMPILER_EXPECTS(smem_bytes <= static_cast<std::size_t>(code_->max_dynamic_smem_bytes()),
@@ -147,7 +151,7 @@ OperatorState GenericInnerJoinProbeOperator::execute(std::unique_ptr<Table> inpu
     SizeType* block_counts_ptr      = block_match_counts.data();
     uint32_t const* bloom_ptr       = build_->bloom_filter();
     SizeType bloom_num_words_arg    = build_->bloom_num_words();
-    SizeType preload_enabled_arg    = tma_preload_columns_.empty() ? 0 : 1;
+    SizeType preload_enabled_arg    = code_->preload_columns().empty() ? 0 : 1;
 
     // Pass 1: count matches per block.
     void* count_args[] = {&probe_cols,

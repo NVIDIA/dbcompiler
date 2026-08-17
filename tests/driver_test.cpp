@@ -160,13 +160,13 @@ class DriverTest : public dbcompiler::test::TestWithRmm {
 
 TEST_F(DriverTest, CompilesAndExecutesFilteredGroupedAggregate)
 {
-  // Two partitions of 1000 rows, scanned below with chunk sizes that divide them differently.
-  std::vector<std::vector<int32_t>> store_partitions(2);
-  std::vector<std::vector<int32_t>> amount_partitions(2);
-  for (int32_t partition_idx = 0; partition_idx < 2; ++partition_idx) {
-    for (int32_t row_idx = 0; row_idx < 1000; ++row_idx) {
+  // Four partitions of 500 rows: several chunks per run, one per worker in the 4-thread runs.
+  std::vector<std::vector<int32_t>> store_partitions(4);
+  std::vector<std::vector<int32_t>> amount_partitions(4);
+  for (int32_t partition_idx = 0; partition_idx < 4; ++partition_idx) {
+    for (int32_t row_idx = 0; row_idx < 500; ++row_idx) {
       store_partitions[partition_idx].push_back(row_idx % 5);
-      amount_partitions[partition_idx].push_back(row_idx + 1000 * partition_idx);
+      amount_partitions[partition_idx].push_back(row_idx + 500 * partition_idx);
     }
   }
   Catalog catalog = make_sales_catalog(store_partitions, amount_partitions);
@@ -178,27 +178,22 @@ TEST_F(DriverTest, CompilesAndExecutesFilteredGroupedAggregate)
   std::map<int32_t, GroupExpectation> const expected =
     host_reference(store_partitions, amount_partitions, store_limit);
 
-  // Run the same compiled query twice without recompiling, under chunk sizes that split each
-  // partition into several chunks and into one, confirming that chunking is a per-run choice and
-  // does not change the result.
+  // Run the same compiled query repeatedly without recompiling under different worker counts,
+  // confirming that each run wires fresh state and the worker count does not change the result.
   for (SizeType const num_threads : {SizeType{1}, SizeType{4}}) {
-    for (SizeType const chunk_size : {SizeType{512}, SizeType{4096}}) {
-      ExecuteOptions options;
-      options.chunk_size            = chunk_size;
-      options.num_threads           = num_threads;
-      std::unique_ptr<Table> result = query.execute(catalog, stream(), mr(), options);
-      stream().synchronize();
-      ASSERT_NE(result, nullptr);
-      ASSERT_EQ(result->num_columns(), 3u);
-      std::map<int32_t, GroupExpectation> const groups = read_result(*result);
-      ASSERT_EQ(groups.size(), expected.size());
-      for (auto const& [key, expectation] : expected) {
-        ASSERT_TRUE(groups.contains(key));
-        EXPECT_EQ(groups.at(key).sum, expectation.sum)
-          << "key " << key << " chunk " << chunk_size << " threads " << num_threads;
-        EXPECT_EQ(groups.at(key).count, expectation.count)
-          << "key " << key << " chunk " << chunk_size << " threads " << num_threads;
-      }
+    ExecuteOptions options;
+    options.num_threads           = num_threads;
+    std::unique_ptr<Table> result = query.execute(catalog, stream(), mr(), options);
+    stream().synchronize();
+    ASSERT_NE(result, nullptr);
+    ASSERT_EQ(result->num_columns(), 3u);
+    std::map<int32_t, GroupExpectation> const groups = read_result(*result);
+    ASSERT_EQ(groups.size(), expected.size());
+    for (auto const& [key, expectation] : expected) {
+      ASSERT_TRUE(groups.contains(key));
+      EXPECT_EQ(groups.at(key).sum, expectation.sum) << "key " << key << " threads " << num_threads;
+      EXPECT_EQ(groups.at(key).count, expectation.count)
+        << "key " << key << " threads " << num_threads;
     }
   }
 }
@@ -288,8 +283,10 @@ TEST_F(DriverTest, GroupsByYearDerivedFromDateAcrossChunks)
     columns.push_back(make_int32_column(amounts, stream()));
     catalog.append_partition("events", dbcompiler::test::make_table(std::move(columns)));
   };
-  append_partition({-1, 0, 364, 365}, {1, 2, 3, 4});
-  append_partition({-365, 729, 730, 10957}, {5, 6, 7, 8});
+  append_partition({-1, 0}, {1, 2});
+  append_partition({364, 365}, {3, 4});
+  append_partition({-365, 729}, {5, 6});
+  append_partition({730, 10957}, {7, 8});
 
   std::shared_ptr<TableScanNode> scan =
     std::make_shared<TableScanNode>("events", std::vector<std::string>{"event_date", "amount"});
@@ -305,10 +302,8 @@ TEST_F(DriverTest, GroupsByYearDerivedFromDateAcrossChunks)
                        {year},
                        AggregationNode::Tuning{}};
 
-  CompiledQuery query = compile_plan(plan, catalog);
-  ExecuteOptions options;
-  options.chunk_size            = 2;
-  std::unique_ptr<Table> result = query.execute(catalog, stream(), mr(), options);
+  CompiledQuery query           = compile_plan(plan, catalog);
+  std::unique_ptr<Table> result = query.execute(catalog, stream(), mr());
   stream().synchronize();
   ASSERT_NE(result, nullptr);
 
@@ -349,10 +344,8 @@ TEST_F(DriverTest, SortsAggregateResultInAContinuationPipeline)
     aggregation, {{.column_idx = 1, .ascending = false}, {.column_idx = 0, .ascending = true}}};
 
   CompiledQuery query = compile_plan(plan, catalog);
-  for (SizeType const chunk_size : {SizeType{2}, SizeType{1024}}) {
-    ExecuteOptions options;
-    options.chunk_size            = chunk_size;
-    std::unique_ptr<Table> result = query.execute(catalog, stream(), mr(), options);
+  for (int run_idx = 0; run_idx < 2; ++run_idx) {
+    std::unique_ptr<Table> result = query.execute(catalog, stream(), mr());
     stream().synchronize();
 
     ASSERT_NE(result, nullptr);
@@ -499,10 +492,8 @@ TEST_F(DriverTest, ExecutesBuildLeftSemiJoinThroughPhysicalPipelines)
   SortNode plan{aggregation, {{.column_idx = 0}}};
 
   CompiledQuery query = compile_plan(plan, catalog);
-  for (SizeType const chunk_size : {SizeType{2}, SizeType{32}}) {
-    ExecuteOptions options;
-    options.chunk_size            = chunk_size;
-    std::unique_ptr<Table> result = query.execute(catalog, stream(), mr(), options);
+  for (int run_idx = 0; run_idx < 2; ++run_idx) {
+    std::unique_ptr<Table> result = query.execute(catalog, stream(), mr());
     stream().synchronize();
     ASSERT_NE(result, nullptr);
     ASSERT_EQ(result->num_rows(), 2);
@@ -518,11 +509,8 @@ TEST_F(DriverTest, ExecutesBuildLeftSemiJoinThroughPhysicalPipelines)
   // resolve every build-owned column before returning it. The table must remain valid after all
   // join pipeline residues have been destroyed.
   SortNode direct_result_plan{semi_join, {{.column_idx = 0}}};
-  CompiledQuery direct_result_query = compile_plan(direct_result_plan, catalog);
-  ExecuteOptions direct_options;
-  direct_options.chunk_size = 32;
-  std::unique_ptr<Table> direct_result =
-    direct_result_query.execute(catalog, stream(), mr(), direct_options);
+  CompiledQuery direct_result_query    = compile_plan(direct_result_plan, catalog);
+  std::unique_ptr<Table> direct_result = direct_result_query.execute(catalog, stream(), mr());
   stream().synchronize();
   ASSERT_NE(direct_result, nullptr);
   ASSERT_EQ(direct_result->num_rows(), 3);
@@ -577,20 +565,18 @@ TEST_F(DriverTest, CompilesAndExecutesKeylessAggregate)
     }
   }
 
-  // As in the grouped test above, run twice under chunk sizes that split each partition into
-  // several chunks and into one; each run builds a fresh reduce state.
-  for (SizeType const chunk_size : {SizeType{512}, SizeType{4096}}) {
-    ExecuteOptions options;
-    options.chunk_size            = chunk_size;
-    std::unique_ptr<Table> result = query.execute(catalog, stream(), mr(), options);
+  // As in the grouped test above, run twice; each run builds a fresh reduce state and merges the
+  // partial states from both partition chunks.
+  for (int run_idx = 0; run_idx < 2; ++run_idx) {
+    std::unique_ptr<Table> result = query.execute(catalog, stream(), mr());
     stream().synchronize();
     ASSERT_NE(result, nullptr);
     ASSERT_EQ(result->num_rows(), 1u);
     ASSERT_EQ(result->num_columns(), 2u);
     EXPECT_EQ(read_column<int64_t>(result->column(0), 1, stream())[0], expected_sum)
-      << "chunk " << chunk_size;
+      << "run " << run_idx;
     EXPECT_EQ(read_column<int64_t>(result->column(1), 1, stream())[0], expected_count)
-      << "chunk " << chunk_size;
+      << "run " << run_idx;
   }
 }
 
@@ -631,11 +617,9 @@ TEST_F(DriverTest, GroupbyStrategiesProduceTheSameGroups)
                                tuning};
 
     CompiledQuery query = compile_plan(plan, catalog);
-    // A chunk size that splits each partition several ways, so every strategy has to merge groups
-    // seen in more than one chunk.
-    ExecuteOptions options;
-    options.chunk_size            = 512;
-    std::unique_ptr<Table> result = query.execute(catalog, stream(), mr(), options);
+    // Both partitions hold every key, so every strategy has to merge groups seen in more than one
+    // chunk.
+    std::unique_ptr<Table> result = query.execute(catalog, stream(), mr());
     stream().synchronize();
     ASSERT_NE(result, nullptr);
     ASSERT_EQ(result->num_columns(), 3u);
@@ -689,10 +673,8 @@ TEST_F(DriverTest, DecimalMinGroupbyStrategiesProduceTheSameGroups)
                                {part_key},
                                tuning};
 
-    CompiledQuery query = compile_plan(plan, catalog);
-    ExecuteOptions options;
-    options.chunk_size            = 2;
-    std::unique_ptr<Table> result = query.execute(catalog, stream(), mr(), options);
+    CompiledQuery query           = compile_plan(plan, catalog);
+    std::unique_ptr<Table> result = query.execute(catalog, stream(), mr());
     stream().synchronize();
     ASSERT_NE(result, nullptr);
     ASSERT_EQ(result->num_columns(), 2u);
@@ -747,10 +729,8 @@ TEST_F(DriverTest, DecimalMaxGroupbyStrategiesProduceTheSameGroups)
                                {supplier_key},
                                tuning};
 
-    CompiledQuery query = compile_plan(plan, catalog);
-    ExecuteOptions options;
-    options.chunk_size            = 2;
-    std::unique_ptr<Table> result = query.execute(catalog, stream(), mr(), options);
+    CompiledQuery query           = compile_plan(plan, catalog);
+    std::unique_ptr<Table> result = query.execute(catalog, stream(), mr());
     stream().synchronize();
     ASSERT_NE(result, nullptr);
     ASSERT_EQ(result->num_columns(), 2u);

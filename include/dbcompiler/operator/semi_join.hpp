@@ -70,11 +70,17 @@ class SemiJoinBuildRightProbeCodeContainer : public CodeContainer {
    */
   [[nodiscard]] SizeType max_dynamic_smem_bytes() const;
 
+  /**
+   * @brief Returns the set of probe (left) columns using TMA preload.
+   */
+  [[nodiscard]] std::vector<SizeType> const& preload_columns() const;
+
  private:
   void resolve_kernels(LTOIRModule const& module);
 
   CUfunction probe_kernel_{};
   SizeType max_dynamic_smem_bytes_{};
+  std::vector<SizeType> preload_columns_;
 };
 
 /**
@@ -90,17 +96,14 @@ class SemiJoinBuildRightProbeOperator : public Operator {
   /**
    * @brief Constructs the build-right semi-join probe.
    *
-   * @param[in] code                Compiled probe fragments and kernel; must outlive this object.
-   * @param[in] build               Finalized multi-chunk build operator over the right table; must
-   *                                outlive this object.
-   * @param[in] tma_preload_columns Probe (left) columns to TMA-preload. The fragments must have
-   *                                been emitted with the same set.
-   * @param[in] tile_rows           Probe rows per tile. Must be a positive multiple of 128 and at
-   *                                least the kernel block size.
+   * @param[in] code      Compiled probe fragments and kernel; must outlive this object.
+   * @param[in] build     Finalized multi-chunk build operator over the right table; must outlive
+   *                      this object.
+   * @param[in] tile_rows Probe rows per tile. Must be a positive multiple of 128 and at least the
+   *                      kernel block size.
    */
   SemiJoinBuildRightProbeOperator(SemiJoinBuildRightProbeCodeContainer const* code,
                                   JoinBuildMultiChunkOperator const* build,
-                                  std::vector<SizeType> tma_preload_columns = {},
                                   SizeType tile_rows = semi_join_default_tma_preload_tile_rows);
 
   /**
@@ -114,12 +117,14 @@ class SemiJoinBuildRightProbeOperator : public Operator {
  private:
   SemiJoinBuildRightProbeCodeContainer const* code_;
   JoinBuildMultiChunkOperator const* build_;
-  std::vector<SizeType> tma_preload_columns_;
   SizeType tile_rows_;
 };
 
 /**
  * @brief Compiled fragments for build-left left semi join.
+ *
+ * The build-left probe kernel never stages a shared-memory tile, so the constructors reject
+ * sources compiled with preload columns.
  */
 class SemiJoinBuildLeftProbeCodeContainer : public CodeContainer {
  public:

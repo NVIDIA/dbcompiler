@@ -681,9 +681,8 @@ NB_MODULE(_native, m)
   nb::class_<PyCompiledQuery>(m, "CompiledQuery")
     .def(
       "execute",
-      [](PyCompiledQuery const& self, Session& session, SizeType chunk_size, SizeType num_threads) {
+      [](PyCompiledQuery const& self, Session& session, SizeType num_threads) {
         dbcompiler::ExecuteOptions options;
-        options.chunk_size  = chunk_size;
         options.num_threads = num_threads;
         options.staging_mr  = session.staging_mr();
         std::unique_ptr<dbcompiler::Table> result =
@@ -692,7 +691,6 @@ NB_MODULE(_native, m)
         return PyTable{std::move(result)};
       },
       "session"_a,
-      "chunk_size"_a  = dbcompiler::TableScanOperator::default_chunk_size,
       "num_threads"_a = 1,
       nb::call_guard<nb::gil_scoped_release>());
 

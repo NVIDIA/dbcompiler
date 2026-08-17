@@ -42,8 +42,7 @@ std::unique_ptr<dbcompiler::LTOIRModule> compile_via_nvvm(dbcompiler::Expression
     dbcompiler::ColumnDescriptor{.type = dbcompiler::DataType{dbcompiler::DataType::INT32}}};
   return std::make_unique<dbcompiler::LTOIRModule>(
     std::vector<dbcompiler::NvrtcSource>{},
-    std::vector<dbcompiler::NvvmSource>{
-      {dbcompiler::emit_filter_bitcode(root, input_columns), "filter_predicate.bc"}},
+    std::vector<dbcompiler::NvvmSource>{dbcompiler::emit_filter_bitcode(root, input_columns)},
     std::vector<dbcompiler::KernelObject>{
       {FILTER_KERNEL_LTOIR_PATH, FILTER_KERNEL_RELOC_PATH, "filter_kernel"}});
 }

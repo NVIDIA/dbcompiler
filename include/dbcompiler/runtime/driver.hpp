@@ -13,7 +13,6 @@
 #pragma once
 
 #include <dbcompiler/catalog.hpp>
-#include <dbcompiler/operator/table_scan.hpp>
 #include <dbcompiler/plan/base.hpp>
 #include <dbcompiler/table/table.hpp>
 #include <dbcompiler/types.hpp>
@@ -36,8 +35,6 @@ struct Pipeline;
  * example, by running a parameter sweep without regenerating the compiled code.
  */
 struct ExecuteOptions {
-  /// Maximum rows per scan chunk; see `TableScanOperator`.
-  SizeType chunk_size = TableScanOperator::default_chunk_size;
   /// Worker threads driving each pipeline.
   SizeType num_threads = 1;
   /// Pinned host resource used to stage file-backed data before copying it to the device.

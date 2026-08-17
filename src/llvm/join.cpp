@@ -101,15 +101,6 @@ std::vector<KeyColumn> resolve_keys(std::vector<std::shared_ptr<Expression const
   return resolved;
 }
 
-template <typename EmitFunction>
-NvvmSource emit_symbol_module(char const* symbol_name, EmitFunction&& emit_function)
-{
-  llvm::LLVMContext context;
-  std::unique_ptr<llvm::Module> module = create_nvvm_module(symbol_name, context);
-  emit_function(*module);
-  return NvvmSource{serialize_to_bitcode(*module), std::string{symbol_name} + ".bc"};
-}
-
 void emit_row_hash(llvm::Module& module,
                    char const* symbol_name,
                    std::vector<KeyColumn> const& keys,
@@ -270,20 +261,22 @@ EqualityJoinBitcode emit_equality_join(
   std::vector<AccessPlan> const left_access_plans =
     make_access_plans(left_columns, left_preload_columns);
   std::vector<AccessPlan> const right_access_plans = make_access_plans(right_columns, {});
-  NvvmSource left_hasher  = emit_symbol_module("row_hash_left", [&](llvm::Module& module) {
-    emit_row_hash(module, "row_hash_left", resolved_left_keys, left_access_plans);
-  });
-  NvvmSource right_hasher = emit_symbol_module("row_hash_right", [&](llvm::Module& module) {
+  NvvmSource left_hasher =
+    emit_symbol_module("row_hash_left", left_preload_columns, [&](llvm::Module& module) {
+      emit_row_hash(module, "row_hash_left", resolved_left_keys, left_access_plans);
+    });
+  NvvmSource right_hasher = emit_symbol_module("row_hash_right", {}, [&](llvm::Module& module) {
     emit_row_hash(module, "row_hash_right", resolved_right_keys, right_access_plans);
   });
-  NvvmSource predicate    = emit_symbol_module("row_predicate", [&](llvm::Module& module) {
-    emit_row_predicate(module,
-                       resolved_left_keys,
-                       resolved_right_keys,
-                       residual_predicate,
-                       left_access_plans,
-                       right_access_plans);
-  });
+  NvvmSource predicate =
+    emit_symbol_module("row_predicate", left_preload_columns, [&](llvm::Module& module) {
+      emit_row_predicate(module,
+                         resolved_left_keys,
+                         resolved_right_keys,
+                         residual_predicate,
+                         left_access_plans,
+                         right_access_plans);
+    });
   return EqualityJoinBitcode{std::move(left_hasher), std::move(right_hasher), std::move(predicate)};
 }
 

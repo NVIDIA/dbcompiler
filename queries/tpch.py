@@ -34,7 +34,6 @@ from decimal import Decimal
 import dbcompiler as dbc
 
 default_soft_row_limit = 200_000_000
-default_scan_chunk_rows = 200_000_000
 reference_relative_tolerance = Decimal("0.01")
 reference_absolute_tolerance = Decimal("0.01")
 supported_input_locations = ("device", "file")
@@ -368,9 +367,13 @@ def parse_cmd_arguments(argv: Sequence[str] | None = None) -> argparse.Namespace
     )
     parser.add_argument(
         "--scan-chunk-rows",
+        dest="soft_row_limit",
         type=_positive_int,
-        default=default_scan_chunk_rows,
-        help="Maximum rows per in-memory scan chunk (default: 200000000)",
+        default=default_soft_row_limit,
+        help=(
+            "Soft upper bound on rows per catalog partition when loading into device memory; "
+            "the in-memory scan emits one partition per chunk (default: 200000000)"
+        ),
     )
     return parser.parse_args(argv)
 
@@ -482,15 +485,13 @@ def run_query(
     num_runs: int = 5,
     input_location: str = "device",
     num_threads: int = 1,
-    scan_chunk_rows: int = default_scan_chunk_rows,
     soft_row_limit: int = default_soft_row_limit,
 ) -> int:
     """Build, benchmark, and verify a TPC-H query.
 
-    ``soft_row_limit`` controls how Parquet row groups are packed into persistent catalog
-    partitions when loading data into device memory. ``scan_chunk_rows`` instead controls the
-    maximum rows emitted by each in-memory table scan during execution. File-backed scans ignore
-    both settings and emit one Parquet row group at a time.
+    ``soft_row_limit`` controls the size of each partition in the in-memory catalog storage, which
+    also fixes the scan granularity: the in-memory table scan emits one partition per chunk.
+    File-backed scans ignore the setting and emit one Parquet row group at a time.
 
     Args:
         query_number: Number of a supported TPC-H query.
@@ -500,7 +501,6 @@ def run_query(
         input_location: ``"device"`` to load standard Parquet into device memory, or ``"file"``
             to stream NVComp-Parquet during execution.
         num_threads: Number of worker threads driving each query pipeline.
-        scan_chunk_rows: Maximum rows emitted per in-memory table scan chunk.
         soft_row_limit: Soft upper bound on rows per catalog partition during in-memory loading.
 
     Returns:
@@ -526,8 +526,6 @@ def run_query(
         )
     if num_threads < 1:
         raise ValueError("num_threads must be at least 1")
-    if scan_chunk_rows < 1:
-        raise ValueError("scan_chunk_rows must be at least 1")
     if soft_row_limit < 1:
         raise ValueError("soft_row_limit must be at least 1")
 
@@ -548,7 +546,7 @@ def run_query(
     result: dbc.Table | None = None
     for _run_idx in range(num_runs):
         run_start = time.perf_counter()
-        result = compiled.execute(chunk_size=scan_chunk_rows, num_threads=num_threads)
+        result = compiled.execute(num_threads=num_threads)
         exec_ms.append(1e3 * (time.perf_counter() - run_start))
 
     print(f"jit_ms={jit_ms:.3f}")
@@ -579,7 +577,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         num_runs=args.num_runs,
         input_location=args.input_location,
         num_threads=args.num_threads,
-        scan_chunk_rows=args.scan_chunk_rows,
+        soft_row_limit=args.soft_row_limit,
     )
 
 

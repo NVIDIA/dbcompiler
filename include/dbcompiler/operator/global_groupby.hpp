@@ -92,6 +92,15 @@ class GlobalGroupbyCodeContainer : public CodeContainer {
    */
   [[nodiscard]] CUfunction extract_kernel() const;
 
+  /**
+   * @brief Returns the input columns the compiled fragments read from the staged shared-memory
+   * tile.
+   *
+   * This is the set GlobalGroupbyOperator stages via TMA. Empty means the accumulate kernel runs
+   * without staging.
+   */
+  [[nodiscard]] std::vector<SizeType> const& preload_columns() const;
+
  private:
   // Per-kernel link-unit factories. Each unit gets exactly the JIT fragments its kernel references.
   void add_init_unit(std::vector<NvrtcSource> nvrtc_sources, std::vector<NvvmSource> nvvm_sources);
@@ -103,6 +112,7 @@ class GlobalGroupbyCodeContainer : public CodeContainer {
   CUfunction init_kernel_{};
   CUfunction accumulate_kernel_{};
   CUfunction extract_kernel_{};
+  std::vector<SizeType> preload_columns_;
 };
 
 /**
@@ -130,9 +140,6 @@ class GlobalGroupbyOperator : public Operator, public ResultSink {
    *                                     output key.
    * @param[in] key_column_types         Schema of the output key columns.
    * @param[in] output_agg_column_types  Schema of the aggregate output columns.
-   * @param[in] preload_columns          Input column indices to stage into the shared-memory TMA
-   *                                     tile for each chunk's accumulate. Must match the set the
-   *                                     fragments were emitted with.
    * @param[in] tile_rows                Rows per processing tile. Must be a positive multiple of
    *                                     128.
    */
@@ -141,8 +148,7 @@ class GlobalGroupbyOperator : public Operator, public ResultSink {
                         std::vector<SizeType> key_input_column_indices,
                         std::vector<DataType> key_column_types,
                         std::vector<DataType> output_agg_column_types,
-                        std::vector<SizeType> preload_columns = {},
-                        SizeType tile_rows                    = 1024);
+                        SizeType tile_rows = 1024);
 
   /**
    * @brief Stores one input chunk for merging during finalize().
@@ -190,7 +196,6 @@ class GlobalGroupbyOperator : public Operator, public ResultSink {
   std::vector<SizeType> key_input_column_indices_;
   std::vector<DataType> key_column_types_;
   std::vector<DataType> output_agg_column_types_;
-  std::vector<SizeType> preload_columns_;
   SizeType tile_rows_;
   std::mutex chunks_mutex_;
   std::vector<std::unique_ptr<Table>> chunks_;

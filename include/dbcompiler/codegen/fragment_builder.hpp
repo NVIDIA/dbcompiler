@@ -104,12 +104,16 @@ class FragmentBuilder {
   /**
    * @brief Sets the columns of one input side.
    *
-   * @throw LogicError if `preload_columns` is non-empty for a side whose fragment kind has no
-   *        shared-memory base in scope, or if the kind has no such side.
+   * @throw LogicError if the kind has no such side, `preload_columns` is non-empty for the
+   *        secondary side, or that side has no shared-memory base in scope.
    *
    * @param[in] side            Input side the columns belong to.
    * @param[in] descriptors     One descriptor per column, in column order.
-   * @param[in] preload_columns Indices of columns the operator stages into shared memory.
+   * @param[in] preload_columns Indices of columns the fragment reads from the staged shared-memory
+   *                            tile instead of global memory. This is the only place a preload set
+   *                            is chosen: render() records it on the returned source, and the code
+   *                            container built from that source hands it to the operators that
+   *                            stage the tile.
    */
   FragmentBuilder& set_columns(FragmentSide side,
                                std::vector<ColumnDescriptor> descriptors,
@@ -247,6 +251,9 @@ class FragmentBuilder {
 
   /**
    * @brief Renders the fragment as an NVRTC source ready to hand to a code container.
+   *
+   * The returned source carries the primary side's preload set in its `preload_columns`. Prefer
+   * this over wrapping render_source() text by hand.
    *
    * @param[in] program_name Name passed to nvrtcCreateProgram, for example `filter_predicate.cu`.
    */

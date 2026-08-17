@@ -40,8 +40,6 @@ using PipelineId = SizeType;
 struct RunContext {
   /// Catalog the run reads; must outlive the operators built from it.
   Catalog const* catalog;
-  /// Maximum rows per scan chunk; see `TableScanOperator`.
-  SizeType chunk_size;
   /// Pinned host resource for file-backed scans; empty when the run has no staging resource.
   std::optional<rmm::host_device_async_resource_ref> staging_mr;
   /**

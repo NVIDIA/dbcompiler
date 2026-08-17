@@ -12,21 +12,17 @@
 
 #include <dbcompiler/error.hpp>
 #include <dbcompiler/operator/table_scan.hpp>
-#include <dbcompiler/utilities/helper.hpp>
 
-#include <algorithm>
 #include <utility>
 
 namespace dbcompiler {
 
 TableScanOperator::TableScanOperator(Catalog const* catalog,
                                      std::string table_name,
-                                     std::vector<SizeType> projection,
-                                     SizeType chunk_size)
-  : projection_(std::move(projection)), chunk_size_(chunk_size)
+                                     std::vector<SizeType> projection)
+  : projection_(std::move(projection))
 {
   DBCOMPILER_EXPECTS(catalog != nullptr, "TableScanOperator: catalog must not be null");
-  DBCOMPILER_EXPECTS(chunk_size_ > 0, "TableScanOperator: chunk_size must be positive");
   DBCOMPILER_EXPECTS(!projection_.empty(), "TableScanOperator: projection must be non-empty");
 
   auto const& schema     = catalog->get_schema(table_name);
@@ -41,32 +37,6 @@ TableScanOperator::TableScanOperator(Catalog const* catalog,
   for (auto const& partition : source_partitions) {
     partitions_.push_back(partition.get());
   }
-
-  for (SizeType partition_idx = 0; partition_idx < partitions_.size(); ++partition_idx) {
-    SizeType const partition_rows = partitions_[partition_idx]->num_rows();
-
-    // Compressed columns can only be viewed as a whole partition (row-level slicing of a
-    // FOR_BITPACK blob is future work), so a partition that projects any compressed column is
-    // emitted as a single chunk regardless of chunk_size.
-    bool partition_has_compressed = false;
-    for (auto const col_idx : projection_) {
-      if (partitions_[partition_idx]->column(col_idx)->is_data_compressed()) {
-        partition_has_compressed = true;
-        break;
-      }
-    }
-    if (partition_has_compressed) {
-      chunks_.push_back({partition_idx, 0, partition_rows});
-      continue;
-    }
-
-    SizeType const num_chunks = divide_round_up(partition_rows, chunk_size_);
-    for (SizeType chunk_idx = 0; chunk_idx < num_chunks; ++chunk_idx) {
-      SizeType const row_start = chunk_idx * chunk_size_;
-      SizeType const num_rows  = std::min(chunk_size_, partition_rows - row_start);
-      chunks_.push_back({partition_idx, row_start, num_rows});
-    }
-  }
 }
 
 OperatorState TableScanOperator::execute(std::unique_ptr<Table> input,
@@ -77,16 +47,15 @@ OperatorState TableScanOperator::execute(std::unique_ptr<Table> input,
   DBCOMPILER_EXPECTS(input == nullptr,
                      "TableScanOperator::execute: input must be null (source operator)");
 
-  auto const chunk_idx = next_chunk_.fetch_add(1, std::memory_order_relaxed);
-  if (chunk_idx >= chunks_.size()) {
+  auto const partition_idx = next_partition_.fetch_add(1, std::memory_order_relaxed);
+  if (partition_idx >= partitions_.size()) {
     output = nullptr;
     return OperatorState::finished;
   }
 
-  auto const& descriptor = chunks_[chunk_idx];
-  output                 = partitions_[descriptor.partition_idx]->view(
-    descriptor.row_start, descriptor.row_start + descriptor.num_rows, projection_);
-  return chunk_idx + 1 < chunks_.size() ? OperatorState::has_more_output : OperatorState::finished;
+  output = partitions_[partition_idx]->view(projection_);
+  return partition_idx + 1 < partitions_.size() ? OperatorState::has_more_output
+                                                : OperatorState::finished;
 }
 
 }  // namespace dbcompiler

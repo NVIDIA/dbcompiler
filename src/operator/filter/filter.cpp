@@ -31,6 +31,7 @@
 namespace dbcompiler {
 
 FilterCodeContainer::FilterCodeContainer(NvrtcSource source)
+  : preload_columns_{source.preload_columns}
 {
   add_link_unit({std::move(source)},
                 {},
@@ -39,6 +40,7 @@ FilterCodeContainer::FilterCodeContainer(NvrtcSource source)
 }
 
 FilterCodeContainer::FilterCodeContainer(NvvmSource source)
+  : preload_columns_{source.preload_columns}
 {
   add_link_unit({},
                 {std::move(source)},
@@ -58,10 +60,11 @@ CUfunction FilterCodeContainer::filter_kernel() const { return filter_kernel_; }
 
 SizeType FilterCodeContainer::max_dynamic_smem_bytes() const { return max_dynamic_smem_bytes_; }
 
-FilterOperator::FilterOperator(FilterCodeContainer const* code,
-                               std::vector<SizeType> preload_columns,
-                               SizeType tile_rows)
-  : code_{code}, preload_columns_{std::move(preload_columns)}, tile_rows_{tile_rows}
+std::vector<SizeType> const& FilterCodeContainer::preload_columns() const
+{ return preload_columns_; }
+
+FilterOperator::FilterOperator(FilterCodeContainer const* code, SizeType tile_rows)
+  : code_{code}, tile_rows_{tile_rows}
 {
   // TMA bulk copies need 16B-aligned source offsets and 16B-sized transfers. Requiring
   // tile_rows to be a multiple of 128 makes each bitpacked tile start at a 16B boundary.
@@ -79,7 +82,7 @@ OperatorState FilterOperator::execute(std::unique_ptr<Table> input,
                                       rmm::device_async_resource_ref mr)
 {
   SizeType const num_rows   = input->num_rows();
-  ColumnLayoutResult layout = input->column_layout(preload_columns_, tile_rows_, stream);
+  ColumnLayoutResult layout = input->column_layout(code_->preload_columns(), tile_rows_, stream);
 
   // Allocate output indices (worst case = num_rows) and counter.
   rmm::device_uvector<SizeType> output_indices(num_rows, stream, mr);

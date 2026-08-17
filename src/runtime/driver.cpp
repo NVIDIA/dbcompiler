@@ -45,7 +45,6 @@ class QueryExecution {
                  rmm::device_async_resource_ref mr)
     : pipelines_{pipelines},
       catalog_{catalog},
-      chunk_size_{options.chunk_size},
       num_threads_{options.num_threads},
       staging_mr_{options.staging_mr},
       stream_{stream},
@@ -102,8 +101,7 @@ class QueryExecution {
                        "CompiledQuery: pipeline executed more than once in one run");
 
     // Creates operator instances from the pipeline's blueprints.
-    RunContext const context{
-      &catalog_, chunk_size_, staging_mr_, pipeline_endpoints_, stream_, mr_};
+    RunContext const context{&catalog_, staging_mr_, pipeline_endpoints_, stream_, mr_};
     slot.operators.reserve(pipeline.operators.size());
     std::vector<Operator*> pipeline_operators;
     pipeline_operators.reserve(pipeline.operators.size());
@@ -169,7 +167,6 @@ class QueryExecution {
 
   std::span<Pipeline const> pipelines_;
   Catalog const& catalog_;
-  SizeType chunk_size_;
   SizeType num_threads_;
   std::optional<rmm::host_device_async_resource_ref> staging_mr_;
   rmm::cuda_stream_view stream_;

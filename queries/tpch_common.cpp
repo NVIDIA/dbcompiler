@@ -252,8 +252,7 @@ std::unique_ptr<Operator> make_tpch_scan(
   Catalog const* catalog,
   std::string const& table_name,
   std::vector<SizeType> projection,
-  std::optional<rmm::host_device_async_resource_ref> const& staging,
-  SizeType soft_row_limit)
+  std::optional<rmm::host_device_async_resource_ref> const& staging)
 {
   DBCOMPILER_EXPECTS(catalog != nullptr, "make_tpch_scan: catalog must not be null");
   if (catalog->is_file_backed(table_name)) {
@@ -270,8 +269,7 @@ std::unique_ptr<Operator> make_tpch_scan(
       "reconfigure with -DDBCOMPILER_ENABLE_PARQUET=ON"};
 #endif
   } else {
-    return std::make_unique<TableScanOperator>(
-      catalog, table_name, std::move(projection), soft_row_limit);
+    return std::make_unique<TableScanOperator>(catalog, table_name, std::move(projection));
   }
 }
 

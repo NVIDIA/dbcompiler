@@ -78,11 +78,11 @@ struct GlobalGroupbyBitcode {
  *
  * Preload staging is configured per phase. `mapping_preload_columns` is baked into the
  * mapping-phase fragments (`row_hash`, `row_equal`, and the filter), so it should name the key and
- * filter columns the caller stages for the preaggregation mapping kernel.
- * `aggregate_preload_columns` is baked into `aggregate_update`, so it should name the measure
- * columns staged for the aggregate kernel. The non-preaggregation accumulate kernel runs both
- * fragments in one pass, so it stages the union of the two sets. The operator must be
- * constructed with the same two sets.
+ * filter columns to stage for the preaggregation mapping kernel. `aggregate_preload_columns` is
+ * baked into `aggregate_update`, so it should name the measure columns to stage for the aggregate
+ * kernel. Both sets are recorded on the emitted sources, so the LocalGroupbyCodeContainer built
+ * from them is the single authority the operator stages from; the non-preaggregation accumulate
+ * kernel runs both fragments in one pass and stages the union of the two sets.
  *
  * Non-nullable fixed-width keys may be derived expressions and are evaluated for hashing,
  * comparison, and extraction. STRING keys must remain bare column references because runtime
@@ -139,9 +139,9 @@ enum class GlobalGroupbyInputMode {
  * rewritten keys. With `fold_rows`, the keys and aggregate input expressions address the raw input
  * columns directly.
  *
- * `preload_columns` is compiled into the emitted fragments and must match the preload set used by
- * the global groupby operator. `keys` must not be empty; keyless aggregation is emitted by the
- * reduce path instead.
+ * `preload_columns` is compiled into the fragments and recorded on their sources, so the
+ * GlobalGroupbyCodeContainer built from them is the single authority the operator stages from.
+ * `keys` must not be empty; keyless aggregation is emitted by the reduce path instead.
  */
 [[nodiscard]] GlobalGroupbyBitcode emit_global_groupby(
   std::vector<std::shared_ptr<Expression const>> const& keys,

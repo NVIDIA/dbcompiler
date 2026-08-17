@@ -10,6 +10,8 @@
  * its affiliates is strictly prohibited.
  */
 
+#include "../preload_columns.hpp"
+
 #include <dbcompiler/compression/rle.hpp>
 #include <dbcompiler/error.hpp>
 #include <dbcompiler/operator/rle_semi_join.hpp>
@@ -62,6 +64,7 @@ RleSemiJoinBuildLeftProbeCodeContainer::RleSemiJoinBuildLeftProbeCodeContainer(
   NvrtcSource hash, NvrtcSource residual, CodecKind run_values_codec)
   : run_values_codec_{run_values_codec}
 {
+  expect_no_preload_columns("RleSemiJoinBuildLeftProbeCodeContainer", {hash, residual});
   add_link_unit(rle_probe_sources(std::move(hash), std::move(residual)),
                 {},
                 {KernelObject{RLE_SEMI_JOIN_PROBE_LTOIR_PATH,

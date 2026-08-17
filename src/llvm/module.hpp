@@ -12,13 +12,15 @@
 
 #pragma once
 
-#include <memory>
-#include <vector>
+#include <dbcompiler/ltoir_module.hpp>
 
-namespace llvm {
-class LLVMContext;
-class Module;
-}  // namespace llvm
+#include <llvm/IR/LLVMContext.h>
+#include <llvm/IR/Module.h>
+
+#include <memory>
+#include <string>
+#include <utility>
+#include <vector>
 
 namespace dbcompiler {
 
@@ -44,5 +46,34 @@ namespace dbcompiler {
  * @return LLVM bitcode buffer ready to wrap as an NvvmSource.
  */
 [[nodiscard]] std::vector<char> serialize_to_bitcode(llvm::Module const& module);
+
+/**
+ * @brief Emits and serializes one independently linkable NVVM symbol module.
+ *
+ * Callers emitting equivalent fragments should pass the same symbol name if they want the
+ * serialized bitcode to be identical and eligible for `FragmentCache` reuse. Passing different
+ * names produces different bitcode even when the emitted functions are otherwise identical.
+ *
+ * `preload_columns` is recorded in the returned source; the helper does not verify that it matches
+ * the access routes emitted by `emit_function`. Callers should pass exactly the columns the
+ * fragment reads from the staged shared-memory tile, or an empty vector if it reads none.
+ *
+ * @param[in] symbol_name Stable module identifier and exported-symbol name by convention.
+ * @param[in] preload_columns Input columns read from the staged shared-memory tile.
+ * @param[in] emit_function Callable that emits the module contents.
+ *
+ * @return Serialized LLVM bitcode and its derived libNVVM program name.
+ */
+template <typename EmitFunction>
+[[nodiscard]] NvvmSource emit_symbol_module(char const* symbol_name,
+                                            std::vector<SizeType> preload_columns,
+                                            EmitFunction&& emit_function)
+{
+  llvm::LLVMContext context;
+  std::unique_ptr<llvm::Module> module = create_nvvm_module(symbol_name, context);
+  emit_function(*module);
+  return NvvmSource{
+    serialize_to_bitcode(*module), std::string{symbol_name} + ".bc", std::move(preload_columns)};
+}
 
 }  // namespace dbcompiler

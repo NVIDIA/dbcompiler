@@ -51,7 +51,8 @@
 
 namespace {
 
-constexpr dbcompiler::SizeType chunk_size = 200'000'000;
+// Rows per loaded catalog partition; the in-memory scan emits one partition per chunk.
+constexpr dbcompiler::SizeType load_chunk_rows = 200'000'000;
 
 // o_orderdate is stored as int32 days since the 1970-01-01 epoch:
 //   date '1993-07-01' -> 8582, date '1993-10-01' (+ 3 months) -> 8674.
@@ -293,7 +294,7 @@ int main(int argc, char** argv)
     {ColumnEncoding{.value_spec = linear_spec()},
      ColumnEncoding{.value_spec = for_bitpack_spec()},
      ColumnEncoding{}},
-    /*soft_row_limit=*/chunk_size,
+    /*soft_row_limit=*/load_chunk_rows,
     /*identifier_type=*/DataType::INT64,
     stream,
     mr,
@@ -307,7 +308,7 @@ int main(int argc, char** argv)
     {"l_orderkey", "l_commitdate", "l_receiptdate"},
     {dbcompiler::queries::tpch_table_path(cmd_arguments->dataset_path, "lineitem.parquet")},
     {orderkey_encoding, ColumnEncoding{}, ColumnEncoding{}},
-    /*soft_row_limit=*/chunk_size,
+    /*soft_row_limit=*/load_chunk_rows,
     /*identifier_type=*/DataType::INT64,
     stream,
     mr,
@@ -353,8 +354,8 @@ int main(int argc, char** argv)
       // Pipeline 1: scan + date-filter orders, then build the semi-join hash table and Bloom filter
       // over the qualifying orders (build_output_column 2 = o_orderpriority, emitted by the emit
       // source).
-      dbcompiler::TableScanOperator orders_scan(&catalog, "orders", {0u, 1u, 2u}, chunk_size);
-      dbcompiler::FilterOperator orders_filter(&orders_filter_code, /*preload_columns=*/{1u});
+      dbcompiler::TableScanOperator orders_scan(&catalog, "orders", {0u, 1u, 2u});
+      dbcompiler::FilterOperator orders_filter(&orders_filter_code);
       // Resolve the date filter's position list on the join key (o_orderkey, col 0) once, so the
       // build hasher and the semi-join probe predicate read it densely instead of indirecting per
       // access. This is the LINEAR decode-gather path: only the qualifying rows are decoded.
@@ -376,7 +377,7 @@ int main(int argc, char** argv)
       // l_commitdate < l_receiptdate predicate, so no separate lineitem filter is needed.
       dbcompiler::RleSemiJoinBuildLeftProbeOperator rle_probe(&rle_probe_code, &build);
       {
-        dbcompiler::TableScanOperator lineitem_scan(&catalog, "lineitem", {0u, 1u, 2u}, chunk_size);
+        dbcompiler::TableScanOperator lineitem_scan(&catalog, "lineitem", {0u, 1u, 2u});
         dbcompiler::Operator* probe_pipeline[] = {&lineitem_scan, &rle_probe};
         dbcompiler::execute_single_thread(probe_pipeline, stream, mr);
       }

@@ -72,7 +72,8 @@ order by
 
 namespace {
 
-constexpr dbcompiler::SizeType chunk_size = 200'000'000;
+// Rows per loaded catalog partition; the in-memory scan emits one partition per chunk.
+constexpr dbcompiler::SizeType load_chunk_rows = 200'000'000;
 
 // Projected lineitem columns:
 //   col 0: l_returnflag     (STRING,            DICT_FOR_BITPACK, staged: mapping)
@@ -147,8 +148,7 @@ std::vector<ColumnDescriptor> final_descriptors()
 }
 
 /// Columns the local groupby stages for its mapping phase: the two dictionary key columns (their
-/// codes) and the filter's l_shipdate. Passed to LocalGroupbyOperator so the fragments and the
-/// operator cannot disagree.
+/// codes) and the filter's l_shipdate.
 std::vector<dbcompiler::SizeType> const mapping_preload_columns = {0u, 1u, 6u};
 
 /// Columns the local groupby stages for its aggregate phase: l_quantity's dictionary codes and the
@@ -411,7 +411,7 @@ int main(int argc, char** argv)
      ColumnEncoding{.value_spec = for_bitpack_spec()},
      ColumnEncoding{.value_spec = for_bitpack_spec()},
      ColumnEncoding{.value_spec = for_bitpack_spec()}},
-    /*soft_row_limit=*/chunk_size,
+    /*soft_row_limit=*/load_chunk_rows,
     /*identifier_type=*/DataType::INT64,
     stream,
     mr,
@@ -463,8 +463,7 @@ int main(int argc, char** argv)
   auto const exec_ms = dbcompiler::queries::time_runs(/*num_runs=*/5, /*query_id=*/"TPC-H Q1", [&] {
     // Columns: ["l_returnflag", "l_linestatus", "l_quantity", "l_extendedprice", "l_discount",
     // "l_tax", "l_shipdate"]
-    dbcompiler::TableScanOperator scan(
-      &catalog, "lineitem", {0u, 1u, 2u, 3u, 4u, 5u, 6u}, chunk_size);
+    dbcompiler::TableScanOperator scan(&catalog, "lineitem", {0u, 1u, 2u, 3u, 4u, 5u, 6u});
     dbcompiler::MaterializeOperator preload_keys_and_quantity_dictionary(
       /*preload_columns=*/{{.column_idx = 0u, .buffers = dbcompiler::all_buffers},
                            {.column_idx = 1u, .buffers = dbcompiler::all_buffers},
@@ -474,9 +473,7 @@ int main(int argc, char** argv)
                                                    sizeof(int64_t) * 6,
                                                    /*key_input_column_indices=*/{0u, 1u},
                                                    key_column_types,
-                                                   local_agg_column_types,
-                                                   mapping_preload_columns,
-                                                   aggregate_preload_columns);
+                                                   local_agg_column_types);
     dbcompiler::GlobalGroupbyOperator global_groupby(
       &global_code, sizeof(int64_t) * 6, {0u, 1u}, key_column_types, final_agg_column_types);
     dbcompiler::Operator* pipeline_ops[] = {

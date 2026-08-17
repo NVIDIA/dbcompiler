@@ -136,8 +136,7 @@ TEST_F(ProjectOperatorTest, InterleavesMovedAndComputedColumns)
   auto col1 = std::make_shared<ColumnRefExpression>(1u, int32_type);
   auto sum  = std::make_shared<BinaryExpression>(BinaryOperator::ADD, col0, col1);
   std::vector<ColumnDescriptor> const input_columns = table->column_descriptors();
-  ProjectCodeContainer code{
-    NvvmSource{emit_project_bitcode({sum}, input_columns), "project_test.bc"}};
+  ProjectCodeContainer code{emit_project_bitcode({sum}, input_columns)};
   code.compile();
 
   std::vector<ProjectColumn> const output_columns{
@@ -180,8 +179,7 @@ TEST_F(ProjectOperatorTest, ComputesFromPositionListBackedInput)
   auto doubled_value =
     std::make_shared<BinaryExpression>(BinaryOperator::ADD, input_value, input_value);
   std::vector<ColumnDescriptor> const input_columns = table->column_descriptors();
-  ProjectCodeContainer code{
-    NvvmSource{emit_project_bitcode({doubled_value}, input_columns), "project_pos_list_test.bc"}};
+  ProjectCodeContainer code{emit_project_bitcode({doubled_value}, input_columns)};
   code.compile();
 
   std::vector<ProjectColumn> const output_columns{{ProjectColumn::Source::computed_column, 0u}};
@@ -217,13 +215,11 @@ TEST_F(ProjectOperatorTest, TmaPreloadComputedExpressionAcrossMultipleTiles)
     auto right_value = std::make_shared<ColumnRefExpression>(1u, int32_type);
     auto sum = std::make_shared<BinaryExpression>(BinaryOperator::ADD, left_value, right_value);
     std::vector<ColumnDescriptor> const input_columns = table->column_descriptors();
-    ProjectCodeContainer code{NvvmSource{
-      emit_project_bitcode({sum}, input_columns, preload_columns), "project_tma_test.bc"}};
+    ProjectCodeContainer code{emit_project_bitcode({sum}, input_columns, preload_columns)};
     code.compile();
 
     std::vector<ProjectColumn> const output_columns{{ProjectColumn::Source::computed_column, 0u}};
-    ProjectOperator project{
-      &code, output_columns, {int32_type}, std::move(preload_columns), tile_rows};
+    ProjectOperator project{&code, output_columns, {int32_type}, tile_rows};
     std::unique_ptr<Table> output;
     OperatorState const state = project.execute(std::move(table), output, stream(), mr());
     EXPECT_EQ(state, OperatorState::finished);

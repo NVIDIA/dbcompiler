@@ -46,8 +46,11 @@ namespace {
 
 /// Wraps a predicate body in the dual-index `filter_predicate` signature that the filter kernel
 /// expects and returns it as an NvrtcSource ready to hand to FilterCodeContainer. The include
-/// provides the ColumnLayout accessors and the FOR-bitpack decode helpers.
-dbcompiler::NvrtcSource make_predicate(std::string const& body)
+/// provides the ColumnLayout accessors and the FOR-bitpack decode helpers. `preload_columns`
+/// records the input columns the body reads from the staged shared-memory tile, which the code
+/// container relays to every FilterOperator sharing it.
+dbcompiler::NvrtcSource make_predicate(std::string const& body,
+                                       std::vector<dbcompiler::SizeType> preload_columns = {})
 {
   std::string source =
     "#include <dbcompiler/compression/for_bitpack_device.cuh>\n"
@@ -57,7 +60,7 @@ dbcompiler::NvrtcSource make_predicate(std::string const& body)
     "    unsigned int local_idx, unsigned int global_idx) {\n"
     "  " +
     body + "\n}\n";
-  return dbcompiler::NvrtcSource{std::move(source), "predicate.cu"};
+  return dbcompiler::NvrtcSource{std::move(source), "predicate.cu", std::move(preload_columns)};
 }
 
 /// Lowers an Expression AST to bitcode and wraps it as an NvvmSource ready to hand to
@@ -72,8 +75,7 @@ dbcompiler::NvvmSource make_ast_predicate(dbcompiler::Expression const& expr,
 {
   std::vector<dbcompiler::ColumnDescriptor> const input_columns{
     dbcompiler::ColumnDescriptor{.type = column_type}};
-  return dbcompiler::NvvmSource{dbcompiler::emit_filter_bitcode(expr, input_columns),
-                                "filter_predicate.bc"};
+  return dbcompiler::emit_filter_bitcode(expr, input_columns);
 }
 
 /// The table type of a column carrying a validity mask, for `make_ast_predicate`.
@@ -641,8 +643,7 @@ TEST_F(FilterTest, StringStartsWithLiteralShortAndLongInputsViaShortCircuitAst)
 
   std::vector<ColumnDescriptor> const input_columns{ColumnDescriptor{.type = int32_type},
                                                     ColumnDescriptor{.type = string_type}};
-  FilterCodeContainer code{
-    NvvmSource{emit_filter_bitcode(predicate, input_columns), "filter_predicate.bc"}};
+  FilterCodeContainer code{emit_filter_bitcode(predicate, input_columns)};
   code.compile();
   FilterOperator filter(&code);
   std::vector<std::unique_ptr<Column>> columns;
@@ -673,8 +674,7 @@ TEST_F(FilterTest, DecimalCastUpscalesIntegerAndDownscalesTowardZero)
     BinaryOperator::GREATER_EQUAL, integer_decimal, integer_threshold};
   std::vector<ColumnDescriptor> const integer_input_columns{
     ColumnDescriptor{.type = DataType{DataType::INT32}}};
-  FilterCodeContainer integer_code{
-    NvvmSource{emit_filter_bitcode(integer_predicate, integer_input_columns), "integer_cast.bc"}};
+  FilterCodeContainer integer_code{emit_filter_bitcode(integer_predicate, integer_input_columns)};
   integer_code.compile();
   FilterOperator integer_filter(&integer_code);
   std::vector<std::unique_ptr<Column>> integer_columns;
@@ -696,8 +696,7 @@ TEST_F(FilterTest, DecimalCastUpscalesIntegerAndDownscalesTowardZero)
   BinaryExpression decimal_predicate{BinaryOperator::EQUAL, rescaled, negative_threshold};
   std::vector<ColumnDescriptor> const decimal_input_columns{
     ColumnDescriptor{.type = DataType{DataType::DECIMAL64, /*scale=*/4}}};
-  FilterCodeContainer decimal_code{NvvmSource{
-    emit_filter_bitcode(decimal_predicate, decimal_input_columns), "decimal_rescale.bc"}};
+  FilterCodeContainer decimal_code{emit_filter_bitcode(decimal_predicate, decimal_input_columns)};
   decimal_code.compile();
   FilterOperator decimal_filter(&decimal_code);
   std::vector<std::unique_ptr<Column>> decimal_columns;
@@ -727,8 +726,7 @@ TEST_F(FilterTest, StringEndsWithLiteralShortAndLongInputsViaShortCircuitAst)
 
   std::vector<ColumnDescriptor> const input_columns{ColumnDescriptor{.type = int32_type},
                                                     ColumnDescriptor{.type = string_type}};
-  FilterCodeContainer code{
-    NvvmSource{emit_filter_bitcode(predicate, input_columns), "filter_predicate.bc"}};
+  FilterCodeContainer code{emit_filter_bitcode(predicate, input_columns)};
   code.compile();
   FilterOperator filter(&code);
   std::vector<std::unique_ptr<Column>> columns;
@@ -1119,10 +1117,11 @@ TEST_F(FilterTest, BitpackedColumnPreloadedDecode)
   constexpr dbcompiler::SizeType num_rows = 5000;
   dbcompiler::FilterCodeContainer code(make_predicate(
     "return decode_for_bitpack_slot_i32(\n"
-    "           cols, preload_slot_ptr(cols, shared_base, 0u), 0u, local_idx) % 5 == 0;"));
+    "           cols, preload_slot_ptr(cols, shared_base, 0u), 0u, local_idx) % 5 == 0;",
+    /*preload_columns=*/{0u}));
   code.compile();
   print_jit_timings("BitpackedColumnPreloadedDecode", code.jit_timings());
-  dbcompiler::FilterOperator filter(&code, /*preload_columns=*/{0});
+  dbcompiler::FilterOperator filter(&code);
 
   std::vector<int32_t> col_data(num_rows);
   std::iota(col_data.begin(), col_data.end(), 100);
@@ -1146,7 +1145,8 @@ TEST_F(FilterTest, BitpackedColumnPreloadedDecode)
 }
 
 /// Builds the LLVM predicate `column 0 <op> literal` over a single LINEAR-encoded column.
-/// `preload_columns` must match the set the `FilterOperator` stages.
+/// The returned source records `preload_columns`, so the container relays the staged set to the
+/// `FilterOperator` automatically.
 dbcompiler::NvvmSource make_linear_ast_predicate(
   dbcompiler::DataType column_type,
   dbcompiler::BinaryOperator comparison,
@@ -1159,8 +1159,7 @@ dbcompiler::NvvmSource make_linear_ast_predicate(
   auto column = std::make_shared<ColumnRefExpression>(0u, column_type);
   BinaryExpression predicate{
     comparison, column, std::make_shared<LiteralExpression>(std::move(literal))};
-  return NvvmSource{emit_filter_bitcode(predicate, descriptors, preload_columns),
-                    "linear_predicate.bc"};
+  return emit_filter_bitcode(predicate, descriptors, preload_columns);
 }
 
 /// Row indices of `values` satisfying `predicate`, computed on the host from the values the encoder
@@ -1243,7 +1242,7 @@ TEST_F(FilterTest, LinearInt32ColumnStagedDecode)
                                                      /*preload_columns=*/{0u})};
   code.compile();
   print_jit_timings("LinearInt32ColumnStagedDecode", code.jit_timings());
-  FilterOperator filter(&code, /*preload_columns=*/{0});
+  FilterOperator filter(&code);
 
   std::vector<std::unique_ptr<Column>> columns;
   columns.push_back(dbcompiler::test::make_linear_int32_column(col_data, stream(), mr()));
@@ -1311,10 +1310,11 @@ TEST_F(FilterTest, PreloadedDenseColumn)
   dbcompiler::FilterCodeContainer code(
     make_predicate("auto const* col0 =\n"
                    "    static_cast<int const*>(preload_slot_ptr(cols, shared_base, 0u));\n"
-                   "  return col0[local_idx] > 500;"));
+                   "  return col0[local_idx] > 500;",
+                   /*preload_columns=*/{0u}));
   code.compile();
   print_jit_timings("PreloadedDenseColumn", code.jit_timings());
-  dbcompiler::FilterOperator filter(&code, /*preload_columns=*/{0}, /*tile_rows=*/512);
+  dbcompiler::FilterOperator filter(&code, /*tile_rows=*/512);
 
   std::vector<int32_t> col_data(num_rows);
   std::iota(col_data.begin(), col_data.end(), 0);

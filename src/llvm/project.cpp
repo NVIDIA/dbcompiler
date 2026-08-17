@@ -109,16 +109,15 @@ void generate_project_row(llvm::Module& module,
 
 }  // namespace
 
-std::vector<char> emit_project_bitcode(
-  std::vector<std::shared_ptr<Expression const>> const& expressions,
-  std::vector<ColumnDescriptor> const& input_columns,
-  std::vector<SizeType> const& preload_columns)
+NvvmSource emit_project_bitcode(std::vector<std::shared_ptr<Expression const>> const& expressions,
+                                std::vector<ColumnDescriptor> const& input_columns,
+                                std::vector<SizeType> const& preload_columns)
 {
   std::vector<AccessPlan> const access_plans = make_access_plans(input_columns, preload_columns);
   llvm::LLVMContext context;
   std::unique_ptr<llvm::Module> module = create_nvvm_module("project_row_module", context);
   generate_project_row(*module, expressions, access_plans);
-  return serialize_to_bitcode(*module);
+  return NvvmSource{serialize_to_bitcode(*module), "project_row.bc", preload_columns};
 }
 
 }  // namespace dbcompiler

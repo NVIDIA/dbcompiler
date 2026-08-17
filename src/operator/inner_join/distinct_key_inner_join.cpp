@@ -12,6 +12,7 @@
 
 #include "../join_common/join_config.hpp"
 #include "../join_common/routing_shim.hpp"
+#include "../preload_columns.hpp"
 
 #include <dbcompiler/error.hpp>
 #include <dbcompiler/nvrtc/table.hpp>
@@ -52,6 +53,8 @@ std::vector<NvrtcSource> distinct_inner_probe_sources(NvrtcSource left_hasher,
 
 DistinctKeyInnerJoinProbeCodeContainer::DistinctKeyInnerJoinProbeCodeContainer(
   NvrtcSource left_hasher, NvrtcSource predicate)
+  : preload_columns_{
+      common_preload_columns("DistinctKeyInnerJoinProbeCodeContainer", {left_hasher, predicate})}
 {
   add_link_unit(distinct_inner_probe_sources(std::move(left_hasher), std::move(predicate)),
                 {},
@@ -63,6 +66,8 @@ DistinctKeyInnerJoinProbeCodeContainer::DistinctKeyInnerJoinProbeCodeContainer(
 
 DistinctKeyInnerJoinProbeCodeContainer::DistinctKeyInnerJoinProbeCodeContainer(
   NvvmSource left_hasher, NvvmSource predicate)
+  : preload_columns_{
+      common_preload_columns("DistinctKeyInnerJoinProbeCodeContainer", {left_hasher, predicate})}
 {
   std::vector<NvrtcSource> nvrtc_sources;
   nvrtc_sources.push_back(join_common::make_hash_routing_shim("row_hash_probe", "row_hash_left"));
@@ -90,15 +95,14 @@ CUfunction DistinctKeyInnerJoinProbeCodeContainer::probe_kernel() const { return
 SizeType DistinctKeyInnerJoinProbeCodeContainer::max_dynamic_smem_bytes() const
 { return max_dynamic_smem_bytes_; }
 
+std::vector<SizeType> const& DistinctKeyInnerJoinProbeCodeContainer::preload_columns() const
+{ return preload_columns_; }
+
 DistinctKeyInnerJoinProbeOperator::DistinctKeyInnerJoinProbeOperator(
   DistinctKeyInnerJoinProbeCodeContainer const* code,
   JoinBuildConcatenateOperator const* build,
-  std::vector<SizeType> tma_preload_columns,
   SizeType tile_rows)
-  : code_{code},
-    build_{build},
-    tma_preload_columns_{std::move(tma_preload_columns)},
-    tile_rows_{tile_rows}
+  : code_{code}, build_{build}, tile_rows_{tile_rows}
 {
   DBCOMPILER_EXPECTS(code_ != nullptr, "DistinctKeyInnerJoinProbeOperator: code must not be null");
   DBCOMPILER_EXPECTS(build_ != nullptr,
@@ -122,29 +126,27 @@ OperatorState DistinctKeyInnerJoinProbeOperator::execute(std::unique_ptr<Table> 
   SizeType const num_probe_cols = input->num_columns();
   (void)input->slot_map();
 
-  // Validate the requested preload columns up front so a bad request fails loudly even on an empty
+  // Validate the container's preload columns up front so a bad set fails loudly even on an empty
   // probe chunk. A FOR-bitpacked data buffer is eligible because staging is codec-agnostic: it
   // copies the packed payload and the probe fragments decode it (`decode_for_bitpack_staged_data`).
-  std::vector<SizeType> preload_columns;
-  preload_columns.reserve(tma_preload_columns_.size());
-  for (SizeType const col_idx : tma_preload_columns_) {
+  std::vector<SizeType> const& preload_columns = code_->preload_columns();
+  for (SizeType const col_idx : preload_columns) {
     DBCOMPILER_EXPECTS(col_idx >= 0 && col_idx < num_probe_cols,
-                       "DistinctKeyInnerJoinProbeOperator: tma_preload_columns index out of range");
+                       "DistinctKeyInnerJoinProbeOperator: preload column index out of range");
     Column const* col = input->column(col_idx);
     DBCOMPILER_EXPECTS(col->type().type_id() != DataType::STRING && !col->has_validity_mask() &&
                          (col->data_spec().kind() == CodecKind::plain ||
                           col->data_spec().kind() == CodecKind::for_bitpack),
-                       "DistinctKeyInnerJoinProbeOperator: a tma_preload_columns entry is not "
-                       "eligible for TMA preload; string, nullable, and columns whose data buffer "
-                       "is compressed with a codec other than FOR-bitpack are not supported",
+                       "DistinctKeyInnerJoinProbeOperator: a preload column is not eligible for "
+                       "TMA preload; string, nullable, and columns whose data buffer is "
+                       "compressed with a codec other than FOR-bitpack are not supported",
                        NotImplementedError);
     // A position-list-backed column stages its position list; the probe fragments read it as raw
     // uint32 indices, so a compressed (e.g. FOR-bitpacked) position list is not supported.
     DBCOMPILER_EXPECTS(col->pos_list() == nullptr || !col->pos_list()->is_compressed(),
-                       "DistinctKeyInnerJoinProbeOperator: a tma_preload_columns entry has a "
-                       "compressed position list, which is not supported for TMA preload",
+                       "DistinctKeyInnerJoinProbeOperator: a preload column has a compressed "
+                       "position list, which is not supported for TMA preload",
                        NotImplementedError);
-    preload_columns.push_back(col_idx);
   }
 
   SizeType const num_rows = input->num_rows();

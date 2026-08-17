@@ -13,6 +13,7 @@
 #include "../join_common/join_config.hpp"
 #include "../join_common/mask_compaction.hpp"
 #include "../join_common/routing_shim.hpp"
+#include "../preload_columns.hpp"
 
 #include <dbcompiler/error.hpp>
 #include <dbcompiler/operator/semi_join.hpp>
@@ -55,6 +56,8 @@ std::vector<NvrtcSource> build_right_probe_sources(NvrtcSource left_hasher, Nvrt
 
 SemiJoinBuildRightProbeCodeContainer::SemiJoinBuildRightProbeCodeContainer(NvrtcSource left_hasher,
                                                                            NvrtcSource predicate)
+  : preload_columns_{
+      common_preload_columns("SemiJoinBuildRightProbeCodeContainer", {left_hasher, predicate})}
 {
   add_link_unit(build_right_probe_sources(std::move(left_hasher), std::move(predicate)),
                 {},
@@ -66,6 +69,8 @@ SemiJoinBuildRightProbeCodeContainer::SemiJoinBuildRightProbeCodeContainer(Nvrtc
 
 SemiJoinBuildRightProbeCodeContainer::SemiJoinBuildRightProbeCodeContainer(NvvmSource left_hasher,
                                                                            NvvmSource predicate)
+  : preload_columns_{
+      common_preload_columns("SemiJoinBuildRightProbeCodeContainer", {left_hasher, predicate})}
 {
   std::vector<NvrtcSource> nvrtc_sources;
   nvrtc_sources.push_back(join_common::make_hash_routing_shim("row_hash_probe", "row_hash_left"));
@@ -91,15 +96,14 @@ CUfunction SemiJoinBuildRightProbeCodeContainer::probe_kernel() const { return p
 SizeType SemiJoinBuildRightProbeCodeContainer::max_dynamic_smem_bytes() const
 { return max_dynamic_smem_bytes_; }
 
+std::vector<SizeType> const& SemiJoinBuildRightProbeCodeContainer::preload_columns() const
+{ return preload_columns_; }
+
 SemiJoinBuildRightProbeOperator::SemiJoinBuildRightProbeOperator(
   SemiJoinBuildRightProbeCodeContainer const* code,
   JoinBuildMultiChunkOperator const* build,
-  std::vector<SizeType> tma_preload_columns,
   SizeType tile_rows)
-  : code_{code},
-    build_{build},
-    tma_preload_columns_{std::move(tma_preload_columns)},
-    tile_rows_{tile_rows}
+  : code_{code}, build_{build}, tile_rows_{tile_rows}
 {
   DBCOMPILER_EXPECTS(code_ != nullptr, "SemiJoinBuildRightProbeOperator: code must not be null");
   DBCOMPILER_EXPECTS(build_ != nullptr, "SemiJoinBuildRightProbeOperator: build must not be null");
@@ -117,7 +121,7 @@ OperatorState SemiJoinBuildRightProbeOperator::execute(std::unique_ptr<Table> in
                      "SemiJoinBuildRightProbeOperator::execute: input must not be null");
 
   SizeType const num_rows      = input->num_rows();
-  ColumnLayoutResult layout    = input->column_layout(tma_preload_columns_, tile_rows_, stream);
+  ColumnLayoutResult layout    = input->column_layout(code_->preload_columns(), tile_rows_, stream);
   ColumnLayout& probe_cols     = layout.cols;
   std::size_t const smem_bytes = layout.tile_buffer_bytes;
   DBCOMPILER_EXPECTS(smem_bytes <= static_cast<std::size_t>(code_->max_dynamic_smem_bytes()),
@@ -141,7 +145,7 @@ OperatorState SemiJoinBuildRightProbeOperator::execute(std::unique_ptr<Table> in
     SizeType* out_count_ptr                 = output_count.data();
     uint32_t const* bloom_ptr               = build_->bloom_filter();
     SizeType bloom_num_words_arg            = build_->bloom_num_words();
-    SizeType preload_enabled_arg            = tma_preload_columns_.empty() ? 0 : 1;
+    SizeType preload_enabled_arg            = code_->preload_columns().empty() ? 0 : 1;
     void* args[]                            = {&probe_cols,
                                                &num_rows_arg,
                                                &tile_rows_arg,
@@ -194,6 +198,7 @@ std::vector<NvrtcSource> build_left_probe_sources(NvrtcSource right_hasher, Nvrt
 SemiJoinBuildLeftProbeCodeContainer::SemiJoinBuildLeftProbeCodeContainer(NvrtcSource right_hasher,
                                                                          NvrtcSource predicate)
 {
+  expect_no_preload_columns("SemiJoinBuildLeftProbeCodeContainer", {right_hasher, predicate});
   add_link_unit(build_left_probe_sources(std::move(right_hasher), std::move(predicate)),
                 {},
                 {KernelObject{SEMI_JOIN_BUILD_LEFT_PROBE_LTOIR_PATH,
@@ -205,6 +210,7 @@ SemiJoinBuildLeftProbeCodeContainer::SemiJoinBuildLeftProbeCodeContainer(NvrtcSo
 SemiJoinBuildLeftProbeCodeContainer::SemiJoinBuildLeftProbeCodeContainer(NvvmSource right_hasher,
                                                                          NvvmSource predicate)
 {
+  expect_no_preload_columns("SemiJoinBuildLeftProbeCodeContainer", {right_hasher, predicate});
   std::vector<NvrtcSource> nvrtc_sources;
   nvrtc_sources.push_back(join_common::make_hash_routing_shim("row_hash_probe", "row_hash_right"));
   std::vector<NvvmSource> nvvm_sources;

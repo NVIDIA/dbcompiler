@@ -53,7 +53,9 @@ class DistinctKeyInnerJoinTest : public dbcompiler::test::TestWithRmm {
 // Drives a full distinct-key inner join: builds (concatenate mode) over `build_chunks`, probes each
 // probe chunk, and returns the row-aligned logical int32 values of each requested output column
 // (across all probe chunks). Gathering happens while the build operator is alive, since the
-// output's build columns are non-owning references into its concatenated build storage.
+// output's build columns are non-owning references into its concatenated build storage. The columns
+// staged into the shared tile are whatever preload set the probe-side sources carry (see
+// `join::with_preload`).
 std::vector<std::vector<int32_t>> run_distinct_inner(
   NvrtcSource left_hasher,
   NvrtcSource right_hasher,
@@ -65,9 +67,8 @@ std::vector<std::vector<int32_t>> run_distinct_inner(
   std::vector<SizeType> gather_cols,
   rmm::cuda_stream_view stream,
   rmm::device_async_resource_ref mr,
-  bool enable_bloom_filter                  = false,
-  std::vector<SizeType> tma_preload_columns = {},
-  SizeType tile_rows                        = dbcompiler::default_tma_preload_tile_rows)
+  bool enable_bloom_filter = false,
+  SizeType tile_rows       = dbcompiler::default_tma_preload_tile_rows)
 {
   JoinBuildCodeContainer build_code(std::move(right_hasher), JoinBuildSide::right);
   build_code.compile();
@@ -81,8 +82,7 @@ std::vector<std::vector<int32_t>> run_distinct_inner(
 
   DistinctKeyInnerJoinProbeCodeContainer probe_code(std::move(left_hasher), std::move(predicate));
   probe_code.compile();
-  DistinctKeyInnerJoinProbeOperator probe(
-    &probe_code, &build, std::move(tma_preload_columns), tile_rows);
+  DistinctKeyInnerJoinProbeOperator probe(&probe_code, &build, tile_rows);
 
   std::vector<std::vector<int32_t>> gathered(gather_cols.size());
   for (auto& chunk : probe_chunks) {
@@ -148,9 +148,9 @@ TEST_F(DistinctKeyInnerJoinTest, TmaPreloadMatchesNoPreload)
   auto run = [&](std::vector<SizeType> preload, SizeType tile_rows) {
     auto build = one_chunk(join::make_int32_table({{10, 20, 30}, {100, 200, 300}}, stream()));
     auto probe = one_chunk(join::make_int32_table({{10, 20, 20, 40}, {1, 2, 3, 4}}, stream()));
-    return run_distinct_inner(join::int32_left_hasher(),
+    return run_distinct_inner(join::with_preload(join::int32_left_hasher(), preload),
                               join::int32_right_hasher(),
-                              join::int32_equality_predicate(),
+                              join::with_preload(join::int32_equality_predicate(), preload),
                               /*build_output_cols=*/{1},
                               int32_type(),
                               std::move(build),
@@ -159,7 +159,6 @@ TEST_F(DistinctKeyInnerJoinTest, TmaPreloadMatchesNoPreload)
                               stream(),
                               mr(),
                               /*enable_bloom_filter=*/false,
-                              /*tma_preload_columns=*/std::move(preload),
                               tile_rows);
   };
   auto const expected   = std::vector<Int32Pair>{{1, 100}, {2, 200}, {3, 200}};
@@ -180,19 +179,16 @@ TEST_F(DistinctKeyInnerJoinTest, TmaPreloadDenseTailTile)
     auto build = one_chunk(join::make_int32_table({{10, 20, 30}, {100, 200, 300}}, stream()));
     auto probe =
       one_chunk(join::make_int32_table({{10, 20, 20, 40, 30}, {1, 2, 3, 4, 5}}, stream()));
-    return run_distinct_inner(join::int32_left_hasher(),
+    return run_distinct_inner(join::with_preload(join::int32_left_hasher(), preload),
                               join::int32_right_hasher(),
-                              join::int32_equality_predicate(),
+                              join::with_preload(join::int32_equality_predicate(), preload),
                               /*build_output_cols=*/{1},
                               int32_type(),
                               std::move(build),
                               std::move(probe),
                               /*gather_cols=*/{1, 2},  // left.id, build.val
                               stream(),
-                              mr(),
-                              /*enable_bloom_filter=*/false,
-                              /*tma_preload_columns=*/std::move(preload),
-                              dbcompiler::default_tma_preload_tile_rows);
+                              mr());
   };
   auto const expected  = std::vector<Int32Pair>{{1, 100}, {2, 200}, {3, 200}, {5, 300}};
   auto const preloaded = run({0});  // 5 int32 rows -> 20B staged -> 16B bulk + 4B tail
@@ -218,9 +214,9 @@ TEST_F(DistinctKeyInnerJoinTest, TmaPreloadMultiTile)
   auto run = [&](std::vector<SizeType> preload, SizeType tile_rows) {
     auto build = one_chunk(join::make_int32_table({build_keys, build_vals}, stream()));
     auto probe = one_chunk(join::make_int32_table({probe_keys, probe_ids}, stream()));
-    return run_distinct_inner(join::int32_left_hasher(),
+    return run_distinct_inner(join::with_preload(join::int32_left_hasher(), preload),
                               join::int32_right_hasher(),
-                              join::int32_equality_predicate(),
+                              join::with_preload(join::int32_equality_predicate(), preload),
                               /*build_output_cols=*/{1},
                               int32_type(),
                               std::move(build),
@@ -229,7 +225,6 @@ TEST_F(DistinctKeyInnerJoinTest, TmaPreloadMultiTile)
                               stream(),
                               mr(),
                               /*enable_bloom_filter=*/false,
-                              std::move(preload),
                               tile_rows);
   };
   auto const no_preload = run({}, dbcompiler::default_tma_preload_tile_rows);
@@ -263,32 +258,33 @@ TEST_F(DistinctKeyInnerJoinTest, TmaPreloadForBitpackColumn)
       dbcompiler::test::make_for_bitpack_int32_column(probe_keys, stream(), mr()));
     probe_cols.push_back(dbcompiler::test::make_int32_column(probe_ids, stream()));
     auto probe = one_chunk(std::make_unique<Table>(400u, std::move(probe_cols)));
-    return run_distinct_inner(join::int32_left_hasher_for_bitpack(),
-                              join::int32_right_hasher(),
-                              join::int32_equality_predicate_for_bitpack(),
-                              /*build_output_cols=*/{1},
-                              int32_type(),
-                              std::move(build),
-                              std::move(probe),
-                              /*gather_cols=*/{1, 2},  // left.id, build.val
-                              stream(),
-                              mr(),
-                              /*enable_bloom_filter=*/false,
-                              std::move(preload),
-                              tile_rows);
+    return run_distinct_inner(
+      join::with_preload(join::int32_left_hasher_for_bitpack(), preload),
+      join::int32_right_hasher(),
+      join::with_preload(join::int32_equality_predicate_for_bitpack(), preload),
+      /*build_output_cols=*/{1},
+      int32_type(),
+      std::move(build),
+      std::move(probe),
+      /*gather_cols=*/{1, 2},  // left.id, build.val
+      stream(),
+      mr(),
+      /*enable_bloom_filter=*/false,
+      tile_rows);
   };
   auto const no_preload = run({}, dbcompiler::default_tma_preload_tile_rows);
   auto const preloaded  = run({0}, 256);  // 400 rows > 256 -> spans multiple staged tiles
   EXPECT_EQ(zip_sorted(preloaded[0], preloaded[1]), zip_sorted(no_preload[0], no_preload[1]));
 }
 
-// A column explicitly requested for preload but not eligible (here a string key column) fails
+// A column whose sources request preload but is not eligible (here a string key column) fails
 // loudly rather than being silently downgraded to a global read.
 TEST_F(DistinctKeyInnerJoinTest, TmaPreloadIneligibleColumnThrows)
 {
   auto build = one_chunk(join::make_string_id_table({"a_long", "b_long"}, {1, 2}, stream(), mr()));
   auto probe = one_chunk(join::make_string_id_table({"a_long"}, {10}, stream(), mr()));
-  EXPECT_THROW(run_distinct_inner(join::string_left_hasher(),
+  // col 0 is a STRING key
+  EXPECT_THROW(run_distinct_inner(join::with_preload(join::string_left_hasher(), {0}),
                                   join::string_right_hasher(),
                                   join::string_equality_predicate(),
                                   /*build_output_cols=*/{1},
@@ -297,9 +293,7 @@ TEST_F(DistinctKeyInnerJoinTest, TmaPreloadIneligibleColumnThrows)
                                   std::move(probe),
                                   /*gather_cols=*/{1},
                                   stream(),
-                                  mr(),
-                                  /*enable_bloom_filter=*/false,
-                                  /*tma_preload_columns=*/{0}),  // col 0 is a STRING key
+                                  mr()),
                dbcompiler::NotImplementedError);
 }
 
@@ -309,7 +303,8 @@ TEST_F(DistinctKeyInnerJoinTest, TmaPreloadOutOfRangeIndexThrows)
 {
   auto build = one_chunk(join::make_int32_table({{10, 20}, {100, 200}}, stream()));
   auto probe = one_chunk(join::make_int32_table({{}, {}}, stream()));  // 2 columns, 0 rows
-  EXPECT_THROW(run_distinct_inner(join::int32_left_hasher(),
+  // Preload column 5, but only 2 columns exist.
+  EXPECT_THROW(run_distinct_inner(join::with_preload(join::int32_left_hasher(), {5}),
                                   join::int32_right_hasher(),
                                   join::int32_equality_predicate(),
                                   /*build_output_cols=*/{1},
@@ -318,9 +313,7 @@ TEST_F(DistinctKeyInnerJoinTest, TmaPreloadOutOfRangeIndexThrows)
                                   std::move(probe),
                                   /*gather_cols=*/{1},
                                   stream(),
-                                  mr(),
-                                  /*enable_bloom_filter=*/false,
-                                  /*tma_preload_columns=*/{5}),  // only 2 columns exist
+                                  mr()),
                dbcompiler::LogicError);
 }
 
@@ -331,10 +324,7 @@ TEST_F(DistinctKeyInnerJoinTest, InvalidTileRowsThrows)
   JoinBuildConcatenateOperator build(&build_code, {1}, int32_type(), /*enable_bloom_filter=*/false);
   DistinctKeyInnerJoinProbeCodeContainer code(join::int32_left_hasher(),
                                               join::int32_equality_predicate());
-  EXPECT_THROW(DistinctKeyInnerJoinProbeOperator(&code,
-                                                 &build,
-                                                 /*tma_preload_columns=*/{},
-                                                 /*tile_rows=*/100),
+  EXPECT_THROW(DistinctKeyInnerJoinProbeOperator(&code, &build, /*tile_rows=*/100),
                dbcompiler::LogicError);
 }
 
@@ -559,18 +549,17 @@ TEST_F(DistinctKeyInnerJoinTest, TmaPreloadPositionListColumn)
     probe_cols.push_back(std::move(key_col));
     probe_cols.push_back(std::move(id_col));
     auto probe = std::make_unique<Table>(3u, std::move(probe_cols));
-    return run_distinct_inner(join::int32_left_hasher(/*probe_has_pos_list=*/true),
-                              join::int32_right_hasher(),
-                              join::int32_equality_predicate(/*probe_has_pos_list=*/true),
-                              /*build_output_cols=*/{1},
-                              int32_type(),
-                              std::move(build),
-                              one_chunk(std::move(probe)),
-                              /*gather_cols=*/{1, 2},
-                              stream(),
-                              mr(),
-                              /*enable_bloom_filter=*/false,
-                              std::move(preload));
+    return run_distinct_inner(
+      join::with_preload(join::int32_left_hasher(/*probe_has_pos_list=*/true), preload),
+      join::int32_right_hasher(),
+      join::with_preload(join::int32_equality_predicate(/*probe_has_pos_list=*/true), preload),
+      /*build_output_cols=*/{1},
+      int32_type(),
+      std::move(build),
+      one_chunk(std::move(probe)),
+      /*gather_cols=*/{1, 2},
+      stream(),
+      mr());
   };
   auto const no_preload = run({});
   auto const preloaded  = run({0});  // stage the pos-list-indirected key column into shared

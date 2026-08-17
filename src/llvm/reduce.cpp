@@ -232,13 +232,16 @@ ReduceBitcode emit_reduce(Expression const* predicate,
     output_column_types.push_back(output.output_type);
   }
 
-  ReduceBitcode bitcode{NvvmSource{serialize_to_bitcode(*agg_module), "aggregate.bc"},
-                        {},
-                        layout.state_size_bytes,
-                        std::move(output_column_types)};
+  ReduceBitcode bitcode{
+    NvvmSource{serialize_to_bitcode(*agg_module), "aggregate.bc", preload_columns},
+    {},
+    layout.state_size_bytes,
+    std::move(output_column_types)};
   if (predicate != nullptr) {
-    bitcode.filter_source = NvvmSource{
-      emit_filter_bitcode_from_access_plans(*predicate, access_info), "filter_predicate.bc"};
+    bitcode.filter_source =
+      NvvmSource{emit_filter_bitcode_from_access_plans(*predicate, access_info),
+                 "filter_predicate.bc",
+                 preload_columns};
   }
   return bitcode;
 }

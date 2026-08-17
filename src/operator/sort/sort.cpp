@@ -10,6 +10,7 @@
  * its affiliates is strictly prohibited.
  */
 
+#include "../preload_columns.hpp"
 #include "helper.hpp"
 #include "sort_config.hpp"
 
@@ -62,6 +63,7 @@ int n_phases(SizeType pad_n_rows)
 
 SortCodeContainer::SortCodeContainer(NvrtcSource source)
 {
+  expect_no_preload_columns("SortCodeContainer", {source});
   add_link_unit({std::move(source)},
                 {},
                 {KernelObject{SORT_KERNEL_LTOIR_PATH, SORT_KERNEL_RELOC_PATH, "sort_kernel"}},
@@ -70,6 +72,7 @@ SortCodeContainer::SortCodeContainer(NvrtcSource source)
 
 SortCodeContainer::SortCodeContainer(NvvmSource source)
 {
+  expect_no_preload_columns("SortCodeContainer", {source});
   add_link_unit({},
                 {std::move(source)},
                 {KernelObject{SORT_KERNEL_LTOIR_PATH, SORT_KERNEL_RELOC_PATH, "sort_kernel"}},

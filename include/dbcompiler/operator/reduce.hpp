@@ -146,12 +146,18 @@ class ReduceCodeContainer : public CodeContainer {
    */
   [[nodiscard]] CUfunction extract_kernel() const;
 
+  /**
+   * @brief Returns the set of input columns using TMA preload.
+   */
+  [[nodiscard]] std::vector<SizeType> const& preload_columns() const;
+
  private:
   void resolve_kernels(LTOIRModule const& module);
 
   CUfunction init_kernel_{};
   CUfunction accumulate_kernel_{};
   CUfunction extract_kernel_{};
+  std::vector<SizeType> preload_columns_;
 };
 
 /**
@@ -175,7 +181,6 @@ class ReduceOperator : public Operator, public ResultSink {
    * @param[in] output_column_types Schema of the one-row output table produced by finalize()
    * @param[in] stream              CUDA stream used to initialize the global state
    * @param[in] mr                  Device memory resource used for the aggregate-state allocation
-   * @param[in] preload_columns     Input-column indices to stage into shared memory via TMA.
    * @param[in] tile_rows           Number of rows in each processing tile. Must be a positive
    *                                multiple of 128.
    */
@@ -184,8 +189,7 @@ class ReduceOperator : public Operator, public ResultSink {
                  std::vector<DataType> output_column_types,
                  rmm::cuda_stream_view stream,
                  rmm::device_async_resource_ref mr,
-                 std::vector<SizeType> preload_columns = {},
-                 SizeType tile_rows                    = reduce_default_tile_rows);
+                 SizeType tile_rows = reduce_default_tile_rows);
 
   /**
    * @brief Folds the input table into the operator's global aggregate state.
@@ -237,11 +241,10 @@ class ReduceOperator : public Operator, public ResultSink {
   ReduceCodeContainer const* code_;
   SizeType agg_state_size_;
   std::vector<DataType> output_column_types_;
-  rmm::device_buffer global_state_;        ///< agg_state_size_ bytes
-  std::vector<SizeType> preload_columns_;  ///< Columns to TMA-stage; empty => plain accumulate.
-  SizeType tile_rows_;                     ///< Per-query processing tile size in rows.
-  bool finalized_{false};                  ///< Set by finalize(); blocks further execute().
-  std::unique_ptr<Table> result_;  ///< Populated by finalize(); moved out by release_result().
+  rmm::device_buffer global_state_;  ///< agg_state_size_ bytes
+  SizeType tile_rows_;               ///< Per-query processing tile size in rows.
+  bool finalized_{false};            ///< Set by finalize(); blocks further execute().
+  std::unique_ptr<Table> result_;    ///< Populated by finalize(); moved out by release_result().
 };
 
 }  // namespace dbcompiler

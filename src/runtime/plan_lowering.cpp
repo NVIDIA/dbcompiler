@@ -626,9 +626,8 @@ LoweredPlan LoweringContext::lower_filter(FilterNode const& filter)
   validate_expression(filter.predicate(), input.columns);
   pipeline_builder_.append(
     input.pipeline_id,
-    std::make_unique<FilterBlueprint>(
-      NvvmSource{emit_filter_bitcode(filter.predicate(), input.columns), "filter_predicate.bc"},
-      collect_provenance(input)));
+    std::make_unique<FilterBlueprint>(emit_filter_bitcode(filter.predicate(), input.columns),
+                                      collect_provenance(input)));
   for (ColumnDescriptor& column : input.columns) {
     column.has_pos_list  = true;
     column.pos_list_spec = plain_spec();
@@ -821,10 +820,9 @@ LoweredPlan LoweringContext::lower_project(ProjectNode const& project)
     output_provenance.emplace_back();
   }
 
-  std::vector<char> bitcode = emit_project_bitcode(expressions, input.columns);
   pipeline_builder_.append(
     input.pipeline_id,
-    std::make_unique<ProjectBlueprint>(NvvmSource{std::move(bitcode), "project.bc"},
+    std::make_unique<ProjectBlueprint>(emit_project_bitcode(expressions, input.columns),
                                        std::move(output_mappings),
                                        std::move(computed_column_types)));
   return LoweredPlan{input.pipeline_id, std::move(output_columns), std::move(output_provenance)};
@@ -1111,16 +1109,12 @@ LoweredPlan LoweringContext::lower_inner_join(InnerJoinNode const& inner_join,
                                          right_provenance),
     /*retained_provenance=*/right_provenance);
 
-  // Arbitrary scan chunk boundaries do not guarantee the 16-byte source alignment required by
-  // cp.async.bulk. Use the distinct kernel's no-preload path until lowering can prove alignment
-  // for every emitted chunk.
   pipeline_builder_.append(
     left.pipeline_id,
     std::make_unique<InnerJoinProbeBlueprint>(std::move(bitcode.left_hasher_source),
                                               std::move(bitcode.predicate_source),
                                               right.pipeline_id,
                                               inner_join.strategy(),
-                                              std::vector<SizeType>{},
                                               collect_provenance(left)));
 
   for (ColumnDescriptor& column : left.columns) {

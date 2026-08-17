@@ -49,8 +49,8 @@ struct ProjectColumn {
 /**
  * @brief Compiled expression-project code ready for execution.
  *
- * The supplied LLVM module defines `project_row`; this container links it with the precompiled
- * grid-stride project kernel.
+ * The supplied LLVM module defines `project_row`. This container links it with the precompiled
+ * project kernel.
  */
 class ProjectCodeContainer : public CodeContainer {
  public:
@@ -63,11 +63,17 @@ class ProjectCodeContainer : public CodeContainer {
    */
   [[nodiscard]] SizeType max_dynamic_smem_bytes() const;
 
+  /**
+   * @brief Returns the set of input columns using TMA preload.
+   */
+  [[nodiscard]] std::vector<SizeType> const& preload_columns() const;
+
  private:
   void resolve_kernels(LTOIRModule const& module);
 
   CUfunction project_kernel_{};
   SizeType max_dynamic_smem_bytes_{};
+  std::vector<SizeType> preload_columns_;
 };
 
 /**
@@ -96,8 +102,6 @@ class ProjectOperator : public Operator {
    *                                  operator.
    * @param[in] output_columns        Source of each result column, in output order.
    * @param[in] computed_column_types Types of dense expression results, in computed-column order.
-   * @param[in] preload_columns       Input columns to TMA-preload for expression evaluation. The
-   *                                  generated row function must use the same set.
    * @param[in] tile_rows             Input rows staged per tile. Must be a positive multiple of
    *                                  128 and at least the kernel block size.
    *
@@ -107,8 +111,7 @@ class ProjectOperator : public Operator {
   ProjectOperator(ProjectCodeContainer const* code,
                   std::vector<ProjectColumn> output_columns,
                   std::vector<DataType> computed_column_types,
-                  std::vector<SizeType> preload_columns = {},
-                  SizeType tile_rows                    = project_default_tma_preload_tile_rows);
+                  SizeType tile_rows = project_default_tma_preload_tile_rows);
 
   /**
    * @brief Consumes one input chunk and produces its projected columns.
@@ -124,7 +127,6 @@ class ProjectOperator : public Operator {
   ProjectCodeContainer const* code_;
   std::vector<ProjectColumn> output_columns_;
   std::vector<DataType> computed_column_types_;
-  std::vector<SizeType> preload_columns_;
   SizeType tile_rows_{project_default_tma_preload_tile_rows};
 };
 

@@ -55,7 +55,8 @@ class GenericInnerJoinTest : public dbcompiler::test::TestWithRmm {
 // over `build_chunks`, probes each probe (logical left) chunk, and returns the row-aligned logical
 // int32 values of each requested output column (across all probe chunks). Gathering happens while
 // the build operator is alive, since the output's build columns are non-owning references into its
-// concatenated build storage.
+// concatenated build storage. The columns staged into the shared tile are whatever preload set the
+// probe-side sources carry (see `join::with_preload`).
 std::vector<std::vector<int32_t>> run_generic_inner(
   NvrtcSource left_hasher,
   NvrtcSource right_hasher,
@@ -67,9 +68,8 @@ std::vector<std::vector<int32_t>> run_generic_inner(
   std::vector<SizeType> gather_cols,
   rmm::cuda_stream_view stream,
   rmm::device_async_resource_ref mr,
-  bool enable_bloom_filter                  = false,
-  std::vector<SizeType> tma_preload_columns = {},
-  SizeType tile_rows                        = dbcompiler::default_tma_preload_tile_rows)
+  bool enable_bloom_filter = false,
+  SizeType tile_rows       = dbcompiler::default_tma_preload_tile_rows)
 {
   JoinBuildCodeContainer build_code(std::move(right_hasher), JoinBuildSide::right);
   build_code.compile();
@@ -83,8 +83,7 @@ std::vector<std::vector<int32_t>> run_generic_inner(
 
   GenericInnerJoinProbeCodeContainer probe_code(std::move(left_hasher), std::move(predicate));
   probe_code.compile();
-  GenericInnerJoinProbeOperator probe(
-    &probe_code, &build, std::move(tma_preload_columns), tile_rows);
+  GenericInnerJoinProbeOperator probe(&probe_code, &build, tile_rows);
 
   std::vector<std::vector<int32_t>> gathered(gather_cols.size());
   for (auto& chunk : probe_chunks) {
@@ -727,9 +726,9 @@ TEST_F(GenericInnerJoinTest, TmaPreloadMultiTileMatchesNoPreload)
   auto run = [&](std::vector<SizeType> preload_columns, SizeType tile_rows) {
     auto build = one_chunk(join::make_int32_table({build_keys, build_values}, stream()));
     auto probe = one_chunk(join::make_int32_table({probe_keys, probe_ids}, stream()));
-    return run_generic_inner(join::int32_left_hasher(),
+    return run_generic_inner(join::with_preload(join::int32_left_hasher(), preload_columns),
                              join::int32_right_hasher(),
-                             join::int32_equality_predicate(),
+                             join::with_preload(join::int32_equality_predicate(), preload_columns),
                              /*build_output_cols=*/{1},
                              int32_type(),
                              std::move(build),
@@ -738,7 +737,6 @@ TEST_F(GenericInnerJoinTest, TmaPreloadMultiTileMatchesNoPreload)
                              stream(),
                              mr(),
                              /*enable_bloom_filter=*/false,
-                             std::move(preload_columns),
                              tile_rows);
   };
 

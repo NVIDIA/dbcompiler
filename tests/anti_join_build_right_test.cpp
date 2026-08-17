@@ -48,7 +48,8 @@ class AntiJoinBuildRightTest : public dbcompiler::test::TestWithRmm {
 // Drives a full build-right left anti join: builds the hash table over `right_chunks`, probes each
 // left chunk, and returns the sorted logical values of column `value_col` from every left row with
 // no right match (across all probe chunks). The build operator stays alive while output is
-// gathered.
+// gathered. The columns staged into the shared tile are whatever preload set the probe-side
+// sources carry (see `join::with_preload`).
 std::vector<int32_t> run_anti(
   NvrtcSource left_hasher,
   NvrtcSource right_hasher,
@@ -58,9 +59,8 @@ std::vector<int32_t> run_anti(
   SizeType value_col,
   rmm::cuda_stream_view stream,
   rmm::device_async_resource_ref mr,
-  bool enable_bloom_filter                  = false,
-  std::vector<SizeType> tma_preload_columns = {},
-  SizeType tile_rows                        = dbcompiler::semi_join_default_tma_preload_tile_rows)
+  bool enable_bloom_filter = false,
+  SizeType tile_rows       = dbcompiler::semi_join_default_tma_preload_tile_rows)
 {
   JoinBuildCodeContainer build_code(std::move(right_hasher), JoinBuildSide::right);
   build_code.compile();
@@ -73,8 +73,7 @@ std::vector<int32_t> run_anti(
 
   AntiJoinBuildRightProbeCodeContainer probe_code(std::move(left_hasher), std::move(predicate));
   probe_code.compile();
-  AntiJoinBuildRightProbeOperator probe(
-    &probe_code, &build, std::move(tma_preload_columns), tile_rows);
+  AntiJoinBuildRightProbeOperator probe(&probe_code, &build, tile_rows);
 
   std::vector<int32_t> survivors;
   for (auto& chunk : left_chunks) {
@@ -131,16 +130,15 @@ TEST_F(AntiJoinBuildRightTest, TmaPreloadMultiTileMatchesNoPreload)
   auto run = [&](std::vector<SizeType> preload_columns, SizeType tile_rows) {
     auto right = one_chunk(join::make_int32_table({right_keys, right_values}, stream()));
     auto left  = one_chunk(join::make_int32_table({left_keys, left_values}, stream()));
-    return run_anti(join::int32_left_hasher(),
+    return run_anti(join::with_preload(join::int32_left_hasher(), preload_columns),
                     join::int32_right_hasher(),
-                    join::int32_equality_predicate(),
+                    join::with_preload(join::int32_equality_predicate(), preload_columns),
                     std::move(right),
                     std::move(left),
                     /*value_col=*/1,
                     stream(),
                     mr(),
                     /*enable_bloom_filter=*/false,
-                    std::move(preload_columns),
                     tile_rows);
   };
 

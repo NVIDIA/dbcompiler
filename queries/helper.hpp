@@ -49,8 +49,9 @@ struct CmdArguments {
   InputLocation input_location = InputLocation::device;
   /// Worker threads driving the query pipelines; values above 1 select `execute_multi_thread`.
   SizeType num_threads = 1;
-  /// Soft row limit override for the in-memory scan sources; 0 keeps each query's default.
-  /// File-backed scans ignore it and always emit one partition per row group.
+  /// Override for the soft row limit per loaded catalog partition; 0 keeps each query's default.
+  /// Partitions are the in-memory scan's morsel granularity. File-backed scans ignore it and emit
+  /// one row group at a time.
   SizeType scan_chunk_rows = 0;
 };
 
@@ -86,8 +87,8 @@ struct CmdArguments {
  * the key resolves through a position list follows from its descriptor, as does its layout slot,
  * which is why the whole column list is needed and not just the key's index.
  *
- * The emitted code reads the key from global memory at the absolute row, so the operator must not
- * TMA-preload the column.
+ * The emitted code reads the key from global memory at the absolute row, so an `NvrtcSource`
+ * wrapping this text must leave its `preload_columns` empty.
  *
  * @param[in] function_name Name of the emitted `extern "C" __device__` hasher.
  * @param[in] descriptors   One descriptor per column of the probed table, in column order.

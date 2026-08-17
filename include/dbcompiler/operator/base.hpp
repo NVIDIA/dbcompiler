@@ -191,7 +191,8 @@ class LinkUnit {
  * A code container owns one or more link units and holds the compiled, ready-to-launch kernels.
  * Derived constructors assemble the units with add_link_unit(), passing each unit exactly the
  * JIT fragments its precompiled kernels reference. The unit's resolve hook stores the kernel
- * handles into the derived container.
+ * handles into the derived container. A derived container also records and is the authority for the
+ * set of columns to TMA-preload into the shared tile.
  *
  * The compilation must be run exactly once. There are two ways to compile a code container.
  * Accessors do not guard against use before compilation. `compile()` runs the compilation serially,

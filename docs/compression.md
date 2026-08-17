@@ -132,7 +132,7 @@ Slot existence depends on the schema and codec shape, not on incidental runtime 
 
 ## Generated column access
 
-`AccessPlan` is the shared routing decision for the LLVM and NVRTC backends. Given a `ColumnDescriptor`, its assigned slots, and the operator's preload choice, it records whether a read is direct or gathered through a position list, which slot supplies the row index, which codec that slot uses, and whether it is read from shared or global memory.
+`AccessPlan` is the shared routing decision for the LLVM and NVRTC backends. Given a `ColumnDescriptor`, its assigned slots, and the fragment's preload set, it records whether a read is direct or gathered through a position list, which slot supplies the row index, which codec that slot uses, and whether it is read from shared or global memory.
 
 `FragmentBuilder` uses the same routing core to generate typed, decode-aware CUDA reads for runtime fragments. Query code binds a column by logical column index and works with a named local; it does not hard-code layout slots, casts, preload routing, or bit-unpacking calls. LLVM's `DualIndexAccess` consumes the equivalent `AccessPlan`, so both code-generation paths agree with the layout builder.
 

@@ -124,16 +124,15 @@ void register_tpch_table(Catalog* catalog,
  * @brief Creates the scan source for a registered TPC-H table: a `ParquetScanOperator` when the
  * table is file-backed, a `TableScanOperator` over the loaded partitions otherwise.
  *
+ * Both scans emit one chunk per storage unit -- a catalog partition or a parquet row group -- so
+ * the scan granularity is fixed by how the table was loaded or written, not chosen here.
  * `staging` (`MemoryResources::staging`) may be empty for in-memory tables; a file-backed table
- * with an empty `staging` throws LogicError. `soft_row_limit` only applies to the in-memory scan;
- * the streaming scan always emits one partition per row group. The catalog must outlive the
- * returned operator.
+ * with an empty `staging` throws LogicError. The catalog must outlive the returned operator.
  */
 [[nodiscard]] std::unique_ptr<Operator> make_tpch_scan(
   Catalog const* catalog,
   std::string const& table_name,
   std::vector<SizeType> projection,
-  std::optional<rmm::host_device_async_resource_ref> const& staging,
-  SizeType soft_row_limit);
+  std::optional<rmm::host_device_async_resource_ref> const& staging);
 
 }  // namespace dbcompiler::queries

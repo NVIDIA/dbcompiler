@@ -59,8 +59,7 @@ std::unique_ptr<Operator> TableScanBlueprint::make_operator(RunContext const& co
       "reconfigure with -DDBCOMPILER_ENABLE_PARQUET=ON"};
 #endif
   }
-  return std::make_unique<TableScanOperator>(
-    context.catalog, table_name_, projection_, context.chunk_size);
+  return std::make_unique<TableScanOperator>(context.catalog, table_name_, projection_);
 }
 
 ResultEmitterBlueprint::ResultEmitterBlueprint(PipelineId input_pipeline_id,
@@ -331,11 +330,9 @@ InnerJoinProbeBlueprint::InnerJoinProbeBlueprint(NvvmSource left_hasher_source,
                                                  NvvmSource predicate_source,
                                                  PipelineId build_pipeline_id,
                                                  InnerJoinStrategy strategy,
-                                                 std::vector<SizeType> tma_preload_columns,
                                                  std::vector<PipelineId> input_storage_dependencies)
   : build_pipeline_id_{build_pipeline_id},
     strategy_{strategy},
-    tma_preload_columns_{std::move(tma_preload_columns)},
     input_storage_dependencies_{std::move(input_storage_dependencies)}
 {
   if (strategy_ == InnerJoinStrategy::distinct_right_keys) {
@@ -365,11 +362,9 @@ std::unique_ptr<Operator> InnerJoinProbeBlueprint::make_operator(RunContext cons
   DBCOMPILER_EXPECTS(build != nullptr,
                      "InnerJoinProbeBlueprint: build endpoint has the wrong type");
   if (strategy_ == InnerJoinStrategy::distinct_right_keys) {
-    return std::make_unique<DistinctKeyInnerJoinProbeOperator>(
-      distinct_code_.get(), build, tma_preload_columns_);
+    return std::make_unique<DistinctKeyInnerJoinProbeOperator>(distinct_code_.get(), build);
   }
-  return std::make_unique<GenericInnerJoinProbeOperator>(
-    generic_code_.get(), build, tma_preload_columns_);
+  return std::make_unique<GenericInnerJoinProbeOperator>(generic_code_.get(), build);
 }
 
 LocalGroupbyBlueprint::LocalGroupbyBlueprint(LocalGroupbyBitcode bitcode,

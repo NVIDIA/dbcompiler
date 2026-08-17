@@ -151,7 +151,8 @@ std::string emit_text(
   std::vector<dbcompiler::ColumnDescriptor> const& input_columns = dense_column_descriptors())
 {
   llvm::LLVMContext context;
-  auto module = parse_bitcode(dbcompiler::emit_filter_bitcode(root, input_columns), context);
+  auto module =
+    parse_bitcode(dbcompiler::emit_filter_bitcode(root, input_columns).bitcode, context);
   std::string text;
   llvm::raw_string_ostream stream{text};
   module->print(stream, /*AAW=*/nullptr);
@@ -165,7 +166,8 @@ bool emit_and_verify(
   std::vector<dbcompiler::ColumnDescriptor> const& input_columns = dense_column_descriptors())
 {
   llvm::LLVMContext context;
-  auto module = parse_bitcode(dbcompiler::emit_filter_bitcode(root, input_columns), context);
+  auto module =
+    parse_bitcode(dbcompiler::emit_filter_bitcode(root, input_columns).bitcode, context);
   return !llvm::verifyModule(*module, &llvm::errs());
 }
 
@@ -189,7 +191,7 @@ TEST(LlvmEmitterTest, ProjectStoresMultipleFixedWidthExpressions)
 
   llvm::LLVMContext context;
   std::unique_ptr<llvm::Module> module =
-    parse_bitcode(emit_project_bitcode({sum, greater}, input_columns), context);
+    parse_bitcode(emit_project_bitcode({sum, greater}, input_columns).bitcode, context);
   EXPECT_FALSE(llvm::verifyModule(*module, &llvm::errs()));
   llvm::Function const* function = module->getFunction("project_row");
   ASSERT_NE(function, nullptr);

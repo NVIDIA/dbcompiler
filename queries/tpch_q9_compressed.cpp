@@ -95,7 +95,8 @@ column whole.
 
 namespace {
 
-constexpr dbcompiler::SizeType chunk_size = 200'000'000;
+// Rows per loaded catalog partition; the in-memory scan emits one partition per chunk.
+constexpr dbcompiler::SizeType load_chunk_rows = 200'000'000;
 
 // All join keys are INT64. The single-column hasher source builder is shared via helper.hpp.
 // Build-side keys are materialized before every build, so build fragments read dense data; each
@@ -549,7 +550,7 @@ int main(int argc, char** argv)
     {"p_partkey", "p_name"},
     {dbcompiler::queries::tpch_table_path(dataset, "part.parquet")},
     {ColumnEncoding{.value_spec = linear_spec()}, ColumnEncoding{}},
-    chunk_size,
+    load_chunk_rows,
     DataType::INT64,
     stream,
     mr,
@@ -560,7 +561,7 @@ int main(int argc, char** argv)
     {"s_suppkey", "s_nationkey"},
     {dbcompiler::queries::tpch_table_path(dataset, "supplier.parquet")},
     {ColumnEncoding{.value_spec = linear_spec()}, ColumnEncoding{}},
-    chunk_size,
+    load_chunk_rows,
     DataType::INT64,
     stream,
     mr,
@@ -571,7 +572,7 @@ int main(int argc, char** argv)
     {"ps_suppkey", "ps_partkey", "ps_supplycost"},
     {dbcompiler::queries::tpch_table_path(dataset, "partsupp.parquet")},
     {ColumnEncoding{}, ColumnEncoding{}, ColumnEncoding{}},
-    chunk_size,
+    load_chunk_rows,
     DataType::INT64,
     stream,
     mr,
@@ -589,7 +590,7 @@ int main(int argc, char** argv)
      ColumnEncoding{},
      ColumnEncoding{},
      ColumnEncoding{}},
-    chunk_size,
+    load_chunk_rows,
     DataType::INT64,
     stream,
     mr,
@@ -600,7 +601,7 @@ int main(int argc, char** argv)
     {"o_orderkey", "o_orderdate"},
     {dbcompiler::queries::tpch_table_path(dataset, "orders.parquet")},
     {ColumnEncoding{.value_spec = linear_spec()}, ColumnEncoding{}},
-    chunk_size,
+    load_chunk_rows,
     DataType::INT64,
     stream,
     mr,
@@ -611,7 +612,7 @@ int main(int argc, char** argv)
     {"n_nationkey", "n_name"},
     {dbcompiler::queries::tpch_table_path(dataset, "nation.parquet")},
     {ColumnEncoding{}, ColumnEncoding{}},
-    chunk_size,
+    load_chunk_rows,
     DataType::INT64,
     stream,
     mr,
@@ -754,7 +755,7 @@ int main(int argc, char** argv)
         &right_build_col0_code, {1u}, {DataType{DataType::STRING}}, /*bloom=*/true));
       {
         // After scan: n_nationkey(0), n_name(1).
-        TableScanOperator scan(&catalog, "nation", {0u, 1u}, chunk_size);
+        TableScanOperator scan(&catalog, "nation", {0u, 1u});
         Operator* pipeline[] = {&scan, build_nation.get()};
         // Build a hash map keyed by n_nationkey.
         dbcompiler::execute_single_thread(pipeline, stream, mr);
@@ -763,7 +764,7 @@ int main(int argc, char** argv)
       JoinBuildConcatenateOperator build_part(&right_build_col0_code, {}, {}, /*bloom=*/true);
       {
         // After scan: p_partkey(0), p_name(1).
-        TableScanOperator scan(&catalog, "part", {0u, 1u}, chunk_size);
+        TableScanOperator scan(&catalog, "part", {0u, 1u});
         MaterializeOperator part_name_preload(
           /*preload_columns=*/{{.column_idx = 1u,
                                 .buffers    = dbcompiler::data_buffer | dbcompiler::varlen_buffer}},
@@ -783,7 +784,7 @@ int main(int argc, char** argv)
         &right_build_col0_code, {1u}, {DataType{DataType::INT64}}, /*bloom=*/true);
       {
         // After scan: s_suppkey(0), s_nationkey(1).
-        TableScanOperator scan(&catalog, "supplier", {0u, 1u}, chunk_size);
+        TableScanOperator scan(&catalog, "supplier", {0u, 1u});
         MaterializeOperator materialize(/*preload_columns=*/{}, /*resolve_columns=*/{0u, 1u});
         Operator* pipeline[] = {&scan, &materialize, &build_supplier};
         // Build a hash map keyed by s_suppkey.
@@ -797,7 +798,7 @@ int main(int argc, char** argv)
         /*bloom=*/true);
       {
         // After scan: ps_suppkey(0), ps_partkey(1), ps_supplycost(2).
-        TableScanOperator scan(&catalog, "partsupp", {0u, 1u, 2u}, chunk_size);
+        TableScanOperator scan(&catalog, "partsupp", {0u, 1u, 2u});
         // After join1: ps_suppkey(0), ps_partkey(1), ps_supplycost(2).
         DistinctKeyInnerJoinProbeOperator join1(&join1_code, &build_part);
         // After join2: ps_suppkey(0), ps_partkey(1), ps_supplycost(2), s_nationkey(3).
@@ -822,13 +823,10 @@ int main(int argc, char** argv)
       {
         // After scan: l_suppkey(0), l_partkey(1), l_orderkey(2), l_extendedprice(3),
         // l_discount(4), l_quantity(5).
-        TableScanOperator scan(&catalog, "lineitem", {0u, 1u, 2u, 3u, 4u, 5u}, chunk_size);
+        TableScanOperator scan(&catalog, "lineitem", {0u, 1u, 2u, 3u, 4u, 5u});
         // After join3: l_suppkey(0), l_partkey(1), l_orderkey(2), l_extendedprice(3),
         // l_discount(4), l_quantity(5), ps_supplycost(6), s_nationkey(7).
-        // TMA-preload the FOR-bitpacked compound probe key (l_suppkey col 0, l_partkey col 1); the
-        // join3 hasher/predicate decode them from the staged shared tile.
-        DistinctKeyInnerJoinProbeOperator join3(
-          &join3_code, &build_join2, /*tma_preload_columns=*/{0u, 1u}, join3_tile_rows);
+        DistinctKeyInnerJoinProbeOperator join3(&join3_code, &build_join2, join3_tile_rows);
         // After project: l_orderkey(0), l_extendedprice(1), l_discount(2), l_quantity(3),
         // ps_supplycost(4), s_nationkey(5). The dead compound key l_suppkey/l_partkey is dropped.
         ProjectOperator project({2u, 3u, 4u, 5u, 6u, 7u});
@@ -842,7 +840,7 @@ int main(int argc, char** argv)
         &global_code, sum_state_size, {0u, 1u}, key_column_types, agg_column_types);
       {
         // After scan: o_orderkey(0), o_orderdate(1).
-        TableScanOperator scan(&catalog, "orders", {0u, 1u}, chunk_size);
+        TableScanOperator scan(&catalog, "orders", {0u, 1u});
         // After join4: o_orderkey(0), o_orderdate(1), l_extendedprice(2), l_discount(3),
         // l_quantity(4), ps_supplycost(5), s_nationkey(6).
         GenericInnerJoinProbeOperator join4(&join4_code, &build_join3);

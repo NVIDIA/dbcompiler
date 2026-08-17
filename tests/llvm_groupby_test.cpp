@@ -86,8 +86,6 @@ class LlvmGroupbyTest : public dbcompiler::test::TestWithRmm {
                             bitcode.key_input_column_indices,
                             bitcode.key_column_types,
                             bitcode.partial_column_types,
-                            mapping_preload_columns,
-                            aggregate_preload_columns,
                             /*tile_rows=*/128);
 
     std::unique_ptr<Table> output;
@@ -132,8 +130,6 @@ class LlvmGroupbyTest : public dbcompiler::test::TestWithRmm {
                             bitcode.key_input_column_indices,
                             bitcode.key_column_types,
                             bitcode.partial_column_types,
-                            mapping_preload_columns,
-                            /*aggregate_preload_columns=*/{},
                             /*tile_rows=*/128);
 
     std::unique_ptr<Table> output;
@@ -200,7 +196,6 @@ class LlvmGroupbyTest : public dbcompiler::test::TestWithRmm {
                                     global_bitcode.key_input_column_indices,
                                     global_bitcode.key_column_types,
                                     global_bitcode.final_column_types,
-                                    global_preload,
                                     /*tile_rows=*/128);
 
     for (auto& chunk : chunks) {
@@ -252,7 +247,6 @@ class LlvmGroupbyTest : public dbcompiler::test::TestWithRmm {
                              bitcode.key_input_column_indices,
                              bitcode.key_column_types,
                              bitcode.final_column_types,
-                             global_preload,
                              /*tile_rows=*/128);
 
     for (auto& chunk : chunks) {
@@ -306,7 +300,6 @@ class LlvmGroupbyTest : public dbcompiler::test::TestWithRmm {
                              bitcode.key_input_column_indices,
                              bitcode.key_column_types,
                              bitcode.final_column_types,
-                             global_preload,
                              /*tile_rows=*/128);
 
     for (std::unique_ptr<Table>& chunk : chunks) {

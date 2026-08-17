@@ -17,7 +17,6 @@ from collections.abc import Iterable, Sequence
 import dbcompiler._native
 from dbcompiler.plan import PlanNode
 
-_default_chunk_size = 200_000_000
 _default_soft_row_limit = 200_000_000
 
 
@@ -86,16 +85,16 @@ class CompiledQuery:
         self._session = session
         self._core = core
 
-    def execute(self, chunk_size: int = _default_chunk_size, num_threads: int = 1) -> Table:
+    def execute(self, num_threads: int = 1) -> Table:
         """Execute the compiled query.
 
         This method synchronizes the CUDA stream before returning. The elapsed wall-clock time
         therefore includes all GPU work launched by the query.
 
+        The scan morsel granularity is fixed when the data is loaded: in-memory tables emit one
+        chunk per appended partition, and file-backed tables emit one chunk per Parquet row group.
+
         Args:
-            chunk_size: Maximum number of rows in each in-memory table scan chunk. For file-backed
-                tables, ``chunk_size`` is ignored, as ``ParquetScanOperator`` emits one complete
-                Parquet row group per chunk and the row-group size determines granularity.
             num_threads: Number of worker threads that process chunks concurrently.
 
         Returns:
@@ -103,7 +102,7 @@ class CompiledQuery:
         """
         return Table(
             self._session,
-            self._core.execute(self._session._core, chunk_size, num_threads),
+            self._core.execute(self._session._core, num_threads),
         )
 
 

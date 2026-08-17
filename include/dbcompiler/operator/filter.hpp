@@ -39,9 +39,8 @@ constexpr SizeType filter_default_tile_rows = 1024;
 /**
  * @brief Compiled filter predicate code ready for execution.
  *
- * Links the caller-supplied predicate with the pre-compiled filter kernel; the compiled code can
- * be shared across multiple FilterOperator instances. The two constructor overloads select
- * between the NVRTC and libNVVM compile paths via the argument type.
+ * Links the caller-supplied predicate with the pre-compiled filter kernel. The compiled code can
+ * be shared across multiple FilterOperator instances.
  */
 class FilterCodeContainer : public CodeContainer {
  public:
@@ -64,7 +63,7 @@ class FilterCodeContainer : public CodeContainer {
    * @brief Captures a predicate bitcode buffer to compile via libNVVM and link with the filter
    * kernel LTO IR.
    *
-   * @param[in] source LLVM bitcode wrapped as an NvvmSource.
+   * @param[in] source LLVM bitcode wrapped as an NvvmSource, as `emit_filter_bitcode()` returns.
    */
   explicit FilterCodeContainer(NvvmSource source);
 
@@ -79,11 +78,17 @@ class FilterCodeContainer : public CodeContainer {
    */
   [[nodiscard]] SizeType max_dynamic_smem_bytes() const;
 
+  /**
+   * @brief Returns the set of input columns using TMA preload.
+   */
+  [[nodiscard]] std::vector<SizeType> const& preload_columns() const;
+
  private:
   void resolve_kernels(LTOIRModule const& module);
 
   CUfunction filter_kernel_{};
   SizeType max_dynamic_smem_bytes_{};
+  std::vector<SizeType> preload_columns_;
 };
 
 /**
@@ -94,14 +99,12 @@ class FilterOperator : public Operator {
   /**
    * @brief Constructs a filter operator.
    *
-   * @param[in] code            The compiled filter code container (must outlive this object)
-   * @param[in] preload_columns Input-column indices to stage into shared memory via TMA.
-   * @param[in] tile_rows       Number of rows in each processing tile. Must be a positive
-   *                            multiple of 128.
+   * @param[in] code      The compiled filter code container (must outlive this object)
+   * @param[in] tile_rows Number of rows in each processing tile. Must be a positive
+   *                      multiple of 128.
    */
   explicit FilterOperator(FilterCodeContainer const* code,
-                          std::vector<SizeType> preload_columns = {},
-                          SizeType tile_rows                    = filter_default_tile_rows);
+                          SizeType tile_rows = filter_default_tile_rows);
 
   /**
    * @brief Filters the input table by evaluating the predicate per row.
@@ -122,8 +125,7 @@ class FilterOperator : public Operator {
 
  private:
   FilterCodeContainer const* code_;
-  std::vector<SizeType> preload_columns_;  ///< Columns to TMA-stage; empty => no staging.
-  SizeType tile_rows_;                     ///< Per-query processing tile size in rows.
+  SizeType tile_rows_;  ///< Number of rows in each processing tile.
 };
 
 }  // namespace dbcompiler

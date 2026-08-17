@@ -100,7 +100,8 @@ supplier.s_suppkey also uses LINEAR and is gather-decoded through the nation joi
 
 namespace {
 
-constexpr dbcompiler::SizeType chunk_size = 200'000'000;
+// Rows per loaded catalog partition; the in-memory scan emits one partition per chunk.
+constexpr dbcompiler::SizeType load_chunk_rows = 200'000'000;
 
 using dbcompiler::CodecSpec;
 using dbcompiler::ColumnDescriptor;
@@ -488,7 +489,7 @@ int main(int argc, char** argv)
     {"n_nationkey", "n_name"},
     {dbcompiler::queries::tpch_table_path(dataset, "nation.parquet")},
     {ColumnEncoding{}, ColumnEncoding{}},
-    chunk_size,
+    load_chunk_rows,
     DataType::INT64,
     stream,
     mr,
@@ -499,7 +500,7 @@ int main(int argc, char** argv)
     {"s_suppkey", "s_name", "s_nationkey"},
     {dbcompiler::queries::tpch_table_path(dataset, "supplier.parquet")},
     {ColumnEncoding{.value_spec = linear_spec()}, ColumnEncoding{}, ColumnEncoding{}},
-    chunk_size,
+    load_chunk_rows,
     DataType::INT64,
     stream,
     mr,
@@ -510,7 +511,7 @@ int main(int argc, char** argv)
     {"o_orderkey", "o_orderstatus"},
     {dbcompiler::queries::tpch_table_path(dataset, "orders.parquet")},
     {ColumnEncoding{.value_spec = linear_spec()}, ColumnEncoding{}},
-    chunk_size,
+    load_chunk_rows,
     DataType::INT64,
     stream,
     mr,
@@ -524,7 +525,7 @@ int main(int argc, char** argv)
      ColumnEncoding{.value_spec = for_bitpack_spec()},
      ColumnEncoding{.value_spec = for_bitpack_spec()},
      ColumnEncoding{.value_spec = for_bitpack_spec()}},
-    chunk_size,
+    load_chunk_rows,
     DataType::INT64,
     stream,
     mr,
@@ -639,7 +640,7 @@ int main(int argc, char** argv)
       // 1. build_nation: scan nation, filter n_name = 'SAUDI ARABIA', and hash
       //    n_nationkey. Materialize n_nationkey before the build.
       {
-        TableScanOperator scan(&catalog, "nation", {0u, 1u}, chunk_size);
+        TableScanOperator scan(&catalog, "nation", {0u, 1u});
         FilterOperator filter(&nation_filter_code);
         MaterializeOperator materialize(/*preload_columns=*/{}, /*resolve_columns=*/{0u});
         Operator* pipeline[] = {&scan, &filter, &materialize, &build_nation};
@@ -647,7 +648,7 @@ int main(int argc, char** argv)
       }
       // 2. build_supplier: scan supplier, inner join nation (s_nationkey == n_nationkey).
       {
-        TableScanOperator scan(&catalog, "supplier", {0u, 1u, 2u}, chunk_size);
+        TableScanOperator scan(&catalog, "supplier", {0u, 1u, 2u});
         DistinctKeyInnerJoinProbeOperator join(&supplier_nation_probe_code, &build_nation);
         MaterializeOperator materialize(/*preload_columns=*/{}, /*resolve_columns=*/{0u, 1u});
         Operator* pipeline[] = {&scan, &join, &materialize, build_supplier.get()};
@@ -659,10 +660,9 @@ int main(int argc, char** argv)
       //    matched-row position list; the following l1_materialize gather-decodes its matched rows
       //    (and resolves l_suppkey) into dense columns before the build.
       {
-        TableScanOperator scan(&catalog, "lineitem", {0u, 1u, 2u, 3u}, chunk_size);
+        TableScanOperator scan(&catalog, "lineitem", {0u, 1u, 2u, 3u});
         DistinctKeyInnerJoinProbeOperator supplier_join(&lineitem_supplier_probe_code,
-                                                        build_supplier.get(),
-                                                        /*tma_preload_columns=*/{1u, 2u, 3u});
+                                                        build_supplier.get());
         MaterializeOperator l1_materialize(/*preload_columns=*/{}, /*resolve_columns=*/{0u, 1u});
         Operator* pipeline[] = {&scan, &supplier_join, &l1_materialize, &build_l1_anti};
         dbcompiler::execute_single_thread(pipeline, stream, mr);
@@ -673,7 +673,7 @@ int main(int argc, char** argv)
       // l3.l_receiptdate > l3.l_commitdate). l_orderkey (col 0) is consumed run by run by the
       // probe.
       {
-        TableScanOperator scan(&catalog, "lineitem", {0u, 1u, 2u, 3u}, chunk_size);
+        TableScanOperator scan(&catalog, "lineitem", {0u, 1u, 2u, 3u});
         Operator* pipeline[] = {&scan, &not_exists_probe};
         dbcompiler::execute_single_thread(pipeline, stream, mr);
       }
@@ -688,7 +688,7 @@ int main(int argc, char** argv)
       // 5b. Semi-join with the orders table: scan orders and probe the candidate on
       //     (l1.l_orderkey == o_orderkey and o_orderstatus = 'F').
       {
-        TableScanOperator scan(&catalog, "orders", {0u, 1u}, chunk_size);
+        TableScanOperator scan(&catalog, "orders", {0u, 1u});
         Operator* pipeline[] = {&scan, &orders_semi_probe};
         dbcompiler::execute_single_thread(pipeline, stream, mr);
       }
@@ -702,7 +702,7 @@ int main(int argc, char** argv)
       // 6. EXISTS: semi-probe l1_semi with all lineitem on (l_orderkey ==, l_suppkey !=). The
       //    l_orderkey column stays RLE encoded and is consumed run by run by the probe.
       {
-        TableScanOperator scan(&catalog, "lineitem", {0u, 1u}, chunk_size);
+        TableScanOperator scan(&catalog, "lineitem", {0u, 1u});
         Operator* pipeline[] = {&scan, &exists_probe};
         dbcompiler::execute_single_thread(pipeline, stream, mr);
       }

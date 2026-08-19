@@ -213,6 +213,7 @@ TEST_F(DriverParquetTest, UsesStrictTenPercentDictionaryThresholdAndGathersFixed
   std::vector<CatalogColumnSchema> const schema{{"value", DataType{DataType::INT32}}};
   Catalog below_catalog;
   below_catalog.register_file_table("values", schema, {below_nvcomp_path});
+  EXPECT_EQ(below_catalog.num_rows("values"), below_threshold.size());
   io::FileTableMetadata const& below_metadata = below_catalog.get_file_metadata("values");
   ASSERT_EQ(below_metadata.row_groups.size(), 1);
   ASSERT_EQ(below_metadata.row_groups[0].column_chunks.size(), 1);
@@ -220,6 +221,7 @@ TEST_F(DriverParquetTest, UsesStrictTenPercentDictionaryThresholdAndGathersFixed
 
   Catalog at_catalog;
   at_catalog.register_file_table("values", schema, {at_nvcomp_path});
+  EXPECT_EQ(at_catalog.num_rows("values"), at_threshold.size());
   io::FileTableMetadata const& at_metadata = at_catalog.get_file_metadata("values");
   ASSERT_EQ(at_metadata.row_groups.size(), 1);
   ASSERT_EQ(at_metadata.row_groups[0].column_chunks.size(), 1);

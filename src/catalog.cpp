@@ -13,6 +13,7 @@
 #include <dbcompiler/catalog.hpp>
 #include <dbcompiler/error.hpp>
 
+#include <limits>
 #include <unordered_set>
 #include <utility>
 
@@ -125,6 +126,29 @@ std::vector<std::unique_ptr<Table const>> const& Catalog::get_partitions(
   DBCOMPILER_EXPECTS(!entry_it->second.file_metadata.has_value(),
                      "Catalog::get_partitions: table is file-backed and has no partitions");
   return entry_it->second.partitions;
+}
+
+std::uint64_t Catalog::num_rows(std::string const& table_name) const
+{
+  auto entry_it = tables_.find(table_name);
+  DBCOMPILER_EXPECTS(entry_it != tables_.end(), "Catalog::num_rows: table name is not registered");
+
+  Entry const& entry = entry_it->second;
+  if (entry.file_metadata.has_value()) {
+    std::int64_t const metadata_row_count = entry.file_metadata->num_rows;
+    DBCOMPILER_EXPECTS(metadata_row_count >= 0,
+                       "Catalog::num_rows: file metadata contains a negative row count");
+    return static_cast<std::uint64_t>(metadata_row_count);
+  }
+
+  std::uint64_t row_count = 0;
+  for (auto const& partition : entry.partitions) {
+    std::uint64_t const partition_row_count = partition->num_rows();
+    DBCOMPILER_EXPECTS(row_count <= std::numeric_limits<std::uint64_t>::max() - partition_row_count,
+                       "Catalog::num_rows: total row count overflows uint64_t");
+    row_count += partition_row_count;
+  }
+  return row_count;
 }
 
 bool Catalog::is_file_backed(std::string const& table_name) const

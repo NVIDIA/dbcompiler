@@ -44,6 +44,7 @@ TEST_F(CatalogTest, RegisterWithoutAppendHasEmptyPartitions)
   catalog.register_table("t", schema);
 
   EXPECT_TRUE(catalog.has_table("t"));
+  EXPECT_EQ(catalog.num_rows("t"), 0u);
   EXPECT_TRUE(catalog.get_partitions("t").empty());
 
   auto const& read_schema = catalog.get_schema("t");
@@ -60,6 +61,7 @@ TEST_F(CatalogTest, AppendSinglePartition)
   catalog.register_table("t", {{"a", DataType{DataType::INT32}}});
   catalog.append_partition("t", make_int32_partition(0, 10, stream()));
 
+  EXPECT_EQ(catalog.num_rows("t"), 10u);
   ASSERT_EQ(catalog.get_partitions("t").size(), 1u);
   EXPECT_EQ(catalog.get_partitions("t")[0]->num_rows(), 10u);
 }
@@ -72,6 +74,7 @@ TEST_F(CatalogTest, AppendMultiplePartitionsPreservesOrder)
   catalog.append_partition("t", make_int32_partition(100, 7, stream()));
   catalog.append_partition("t", make_int32_partition(1000, 3, stream()));
 
+  EXPECT_EQ(catalog.num_rows("t"), 15u);
   auto const& partitions = catalog.get_partitions("t");
   ASSERT_EQ(partitions.size(), 3u);
   EXPECT_EQ(partitions[0]->num_rows(), 5u);
@@ -193,11 +196,12 @@ TEST_F(CatalogTest, AppendZeroRowPartitionThrows)
   EXPECT_THROW(catalog.append_partition("t", std::move(empty_partition)), dbcompiler::LogicError);
 }
 
-TEST_F(CatalogTest, GetSchemaOrPartitionsForMissingThrows)
+TEST_F(CatalogTest, QueriesForMissingTableThrow)
 {
   dbcompiler::Catalog catalog;
   EXPECT_THROW((void)catalog.get_schema("missing"), dbcompiler::LogicError);
   EXPECT_THROW((void)catalog.get_partitions("missing"), dbcompiler::LogicError);
+  EXPECT_THROW((void)catalog.num_rows("missing"), dbcompiler::LogicError);
 }
 
 }  // namespace

@@ -326,6 +326,68 @@ void emit_groupby_row_hash(llvm::Module& module,
   builder.CreateRet(hash);
 }
 
+uint32_t packed_key_width(DataType type)
+{
+  switch (type.type_id()) {
+    case DataType::INT32:
+    case DataType::DATE: return 32;
+    case DataType::INT64:
+    case DataType::DECIMAL64: return 64;
+    case DataType::STRING: return 0;
+    default: return 0;
+  }
+}
+
+bool can_pack_groupby_keys(std::vector<GroupbyKey> const& keys)
+{
+  // TODO: Bit-pack narrower key domains to use the 64-bit slot more effectively.
+  uint32_t total_width = 0;
+  for (GroupbyKey const& key : keys) {
+    uint32_t const key_width = packed_key_width(key.type);
+    if (key_width == 0 || total_width + key_width > 64) { return false; }
+    total_width += key_width;
+  }
+  return true;
+}
+
+// Emits `uint64_t row_pack(ptr cols, ptr shared_base, i32 local_idx, i32 global_idx)`.
+void emit_groupby_row_pack(llvm::Module& module,
+                           std::vector<GroupbyKey> const& keys,
+                           std::vector<AccessPlan> const& access_info)
+{
+  auto& context = module.getContext();
+  auto* i32_ty  = llvm::Type::getInt32Ty(context);
+  auto* i64_ty  = llvm::Type::getInt64Ty(context);
+  auto* ptr_ty  = llvm::PointerType::get(context, /*AddrSpace=*/0);
+
+  auto* func_ty =
+    llvm::FunctionType::get(i64_ty, {ptr_ty, ptr_ty, i32_ty, i32_ty}, /*isVarArg=*/false);
+  auto* func =
+    llvm::Function::Create(func_ty, llvm::Function::ExternalLinkage, "row_pack", &module);
+  auto args_it      = func->arg_begin();
+  auto* cols        = &*args_it++;
+  auto* shared_base = &*args_it++;
+  auto* local_idx   = &*args_it++;
+  auto* global_idx  = &*args_it++;
+
+  auto* entry = llvm::BasicBlock::Create(context, "entry", func);
+  llvm::IRBuilder<> builder{entry};
+  DualIndexAccess access{cols, shared_base, local_idx, global_idx, access_info};
+  llvm::Value* packed_key = llvm::ConstantInt::get(i64_ty, 0);
+  uint32_t bit_offset     = 0;
+  for (GroupbyKey const& key : keys) {
+    ExpressionCompiler compiler{builder, access};
+    llvm::Value* value = compiler.compile(*key.expression);
+    if (value->getType() != i64_ty) { value = builder.CreateZExt(value, i64_ty, "key_bits"); }
+    if (bit_offset != 0) {
+      value = builder.CreateShl(value, llvm::ConstantInt::get(i64_ty, bit_offset), "key_shift");
+    }
+    packed_key = builder.CreateOr(packed_key, value, "packed_key");
+    bit_offset += packed_key_width(key.type);
+  }
+  builder.CreateRet(packed_key);
+}
+
 // ===== Groupby extract (materialize one output row per group) =====
 
 // The output table's slot assignment. Extract writes one row of `keys ++ values`: each key keeps
@@ -342,6 +404,57 @@ SlotMap make_output_slot_map(std::vector<GroupbyKey> const& keys,
     descriptors.push_back(ColumnDescriptor{.type = type});
   }
   return make_slot_map(descriptors);
+}
+
+void emit_store_to_output_slot(llvm::IRBuilder<>& builder,
+                               llvm::Value* output_cols,
+                               llvm::Value* output_row,
+                               unsigned int slot_idx,
+                               llvm::Value* value,
+                               llvm::Type* elem_ty);
+
+// Emits `void row_unpack(i64 packed_key, ptr output_columns, i32 output_row_idx)`.
+void emit_groupby_row_unpack(llvm::Module& module,
+                             std::vector<GroupbyKey> const& keys,
+                             AggregateLayout const& layout)
+{
+  auto& context = module.getContext();
+  auto* void_ty = llvm::Type::getVoidTy(context);
+  auto* i32_ty  = llvm::Type::getInt32Ty(context);
+  auto* i64_ty  = llvm::Type::getInt64Ty(context);
+  auto* ptr_ty  = llvm::PointerType::get(context, /*AddrSpace=*/0);
+
+  auto* func_ty = llvm::FunctionType::get(void_ty, {i64_ty, ptr_ty, i32_ty}, /*isVarArg=*/false);
+  auto* func =
+    llvm::Function::Create(func_ty, llvm::Function::ExternalLinkage, "row_unpack", &module);
+  auto args_it         = func->arg_begin();
+  auto* packed_key     = &*args_it++;
+  auto* output_columns = &*args_it++;
+  auto* output_row     = &*args_it++;
+
+  auto* entry = llvm::BasicBlock::Create(context, "entry", func);
+  llvm::IRBuilder<> builder{entry};
+  std::vector<DataType> output_types;
+  output_types.reserve(layout.outputs.size());
+  for (AggregateOutput const& output : layout.outputs) {
+    output_types.push_back(output.output_type);
+  }
+  SlotMap const output_slots = make_output_slot_map(keys, output_types);
+
+  uint32_t bit_offset = 0;
+  for (SizeType key_idx = 0; key_idx < static_cast<SizeType>(keys.size()); ++key_idx) {
+    GroupbyKey const& key = keys[key_idx];
+    llvm::Value* value    = packed_key;
+    if (bit_offset != 0) {
+      value = builder.CreateLShr(value, llvm::ConstantInt::get(i64_ty, bit_offset), "key_bits");
+    }
+    llvm::Type* const elem_type = fixed_width_llvm_type(context, key.type);
+    if (elem_type != i64_ty) { value = builder.CreateTrunc(value, elem_type, "key_value"); }
+    emit_store_to_output_slot(
+      builder, output_columns, output_row, output_slots.columns[key_idx].data, value, elem_type);
+    bit_offset += packed_key_width(key.type);
+  }
+  builder.CreateRetVoid();
 }
 
 // Stores `value` into output layout slot `slot_idx` at `output_row`.
@@ -489,7 +602,8 @@ void emit_groupby_local_extract(llvm::Module& module,
 void emit_groupby_global_extract(llvm::Module& module,
                                  std::vector<GroupbyKey> const& keys,
                                  AggregateLayout const& layout,
-                                 std::vector<AccessPlan> const& access_info)
+                                 std::vector<AccessPlan> const& access_info,
+                                 bool extract_keys)
 {
   auto& context = module.getContext();
   auto* i64_ty  = llvm::Type::getInt64Ty(context);
@@ -510,18 +624,20 @@ void emit_groupby_global_extract(llvm::Module& module,
     output_types.push_back(output.output_type);
   }
   SlotMap const output_slots = make_output_slot_map(keys, output_types);
-  emit_extract_key_columns(builder,
-                           context,
-                           keys,
-                           input_cols,
-                           input_global_idx,
-                           output_columns,
-                           output_row,
-                           chunk_idx,
-                           /*global_phase=*/true,
-                           access_info,
-                           output_slots,
-                           i64_ty);
+  if (extract_keys) {
+    emit_extract_key_columns(builder,
+                             context,
+                             keys,
+                             input_cols,
+                             input_global_idx,
+                             output_columns,
+                             output_row,
+                             chunk_idx,
+                             /*global_phase=*/true,
+                             access_info,
+                             output_slots,
+                             i64_ty);
+  }
 
   SizeType const num_keys = static_cast<SizeType>(keys.size());
   for (SizeType out = 0; out < static_cast<SizeType>(layout.outputs.size()); ++out) {
@@ -636,6 +752,7 @@ GlobalGroupbyBitcode emit_global_groupby(std::vector<std::shared_ptr<Expression 
     input_mode == GlobalGroupbyInputMode::merge_partials
       ? merge_partials_layout(layout, static_cast<SizeType>(groupby_keys.size()))
       : layout;
+  bool const use_packed_keys = can_pack_groupby_keys(groupby_keys);
 
   GlobalGroupbyBitcode result;
   result.hasher_source = emit_symbol_module("row_hash", preload_columns, [&](llvm::Module& module) {
@@ -645,6 +762,17 @@ GlobalGroupbyBitcode emit_global_groupby(std::vector<std::shared_ptr<Expression 
     emit_symbol_module("row_equal", preload_columns, [&](llvm::Module& module) {
       emit_groupby_row_equal(module, groupby_keys, access_info);
     });
+  if (use_packed_keys) {
+    result.row_pack_source =
+      emit_symbol_module("row_pack", preload_columns, [&](llvm::Module& module) {
+        emit_groupby_row_pack(module, groupby_keys, access_info);
+      });
+    result.row_unpack_source =
+      emit_symbol_module("row_unpack", preload_columns, [&](llvm::Module& module) {
+        emit_groupby_row_unpack(module, groupby_keys, layout);
+      });
+    result.has_row_pack = true;
+  }
   result.init_source = emit_symbol_module(
     "aggregate_init", {}, [&](llvm::Module& module) { emit_aggregate_init(module, layout); });
   result.update_source =
@@ -652,7 +780,7 @@ GlobalGroupbyBitcode emit_global_groupby(std::vector<std::shared_ptr<Expression 
       emit_groupby_aggregate_update(module, update_layout, access_info);
     });
   result.extract_source = emit_symbol_module("aggregate_extract", {}, [&](llvm::Module& module) {
-    emit_groupby_global_extract(module, groupby_keys, layout, access_info);
+    emit_groupby_global_extract(module, groupby_keys, layout, access_info, !use_packed_keys);
   });
   result.state_size     = layout.state_size_bytes;
   result.final_column_types.reserve(layout.outputs.size());

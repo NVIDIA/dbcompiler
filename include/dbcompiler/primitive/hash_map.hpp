@@ -35,9 +35,18 @@ namespace dbcompiler::hash_map {
  * single `cudaMemset(0xFF)`.
  */
 struct alignas(8) Slot {
-  uint16_t hash_value;
-  uint16_t chunk_idx;
-  SizeType row_idx;
+  union {
+    struct {
+      uint16_t hash_value;
+      uint16_t chunk_idx;
+      SizeType row_idx;
+    };
+    uint64_t packed_key;
+  };
+
+  constexpr Slot() {}
+  constexpr Slot(uint16_t h, uint16_t c, SizeType r) : hash_value(h), chunk_idx(c), row_idx(r) {}
+  constexpr Slot(uint64_t p) : packed_key(p) {}
 };
 
 inline constexpr Slot empty_slot{0xFFFFu, 0xFFFFu, 0xFFFFFFFFu};

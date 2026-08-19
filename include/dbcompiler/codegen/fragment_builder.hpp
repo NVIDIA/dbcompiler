@@ -33,10 +33,12 @@ namespace dbcompiler {
 enum class FragmentKind {
   filter_predicate,           ///< `unsigned int (cols, shared_base, local_idx, global_idx)`
   row_hash,                   ///< `unsigned int (cols, shared_base, local_idx, global_idx)`
+  row_pack,                   ///< `uint64_t (cols, shared_base, local_idx, global_idx)`
   row_equal,                  ///< `unsigned int (lhs_cols, shared_base, lhs_*, rhs_cols, rhs_idx)`
   groupby_aggregate_update,   ///< `void (state, cols, shared_base, local_idx, global_idx)`
   reduce_aggregate_update,    ///< `void (cols, shared_base, local_idx, global_idx, aggregate)`
   groupby_aggregate_extract,  ///< `void (input_cols, input_global_idx, state, output_columns, ...)`
+  row_unpack,                 ///< `void (packed_key, output_columns, output_row_idx)`
   join_row_predicate,         ///< `unsigned int (left_cols, left_shared, left_*, right_cols, ...)`
   rle_probe_residual,         ///< `bool (build_cols, build_row, probe_cols, probe_row)`
 };

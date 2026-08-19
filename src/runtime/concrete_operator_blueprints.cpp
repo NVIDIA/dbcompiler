@@ -415,13 +415,23 @@ GlobalGroupbyBlueprint::GlobalGroupbyBlueprint(GlobalGroupbyBitcode bitcode,
     key_input_column_indices_{std::move(bitcode.key_input_column_indices)},
     key_column_types_{std::move(bitcode.key_column_types)},
     final_column_types_{std::move(bitcode.final_column_types)},
-    input_storage_dependencies_{std::move(input_storage_dependencies)},
-    code_{std::make_unique<GlobalGroupbyCodeContainer>(std::move(bitcode.hasher_source),
-                                                       std::move(bitcode.comparator_source),
-                                                       std::move(bitcode.init_source),
-                                                       std::move(bitcode.update_source),
-                                                       std::move(bitcode.extract_source))}
+    input_storage_dependencies_{std::move(input_storage_dependencies)}
 {
+  if (bitcode.has_row_pack) {
+    code_ = std::make_unique<GlobalGroupbyCodeContainer>(std::move(bitcode.hasher_source),
+                                                         std::move(bitcode.comparator_source),
+                                                         std::move(bitcode.row_pack_source),
+                                                         std::move(bitcode.row_unpack_source),
+                                                         std::move(bitcode.init_source),
+                                                         std::move(bitcode.update_source),
+                                                         std::move(bitcode.extract_source));
+  } else {
+    code_ = std::make_unique<GlobalGroupbyCodeContainer>(std::move(bitcode.hasher_source),
+                                                         std::move(bitcode.comparator_source),
+                                                         std::move(bitcode.init_source),
+                                                         std::move(bitcode.update_source),
+                                                         std::move(bitcode.extract_source));
+  }
 }
 
 CodeContainer* GlobalGroupbyBlueprint::code_container() { return code_.get(); }

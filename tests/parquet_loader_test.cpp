@@ -175,15 +175,6 @@ std::vector<T> read_all_partition_values(dbcompiler::Catalog const& catalog,
   return all_values;
 }
 
-SizeType total_rows(dbcompiler::Catalog const& catalog, std::string const& table_name)
-{
-  SizeType sum = 0;
-  for (auto const& partition : catalog.get_partitions(table_name)) {
-    sum += partition->num_rows();
-  }
-  return sum;
-}
-
 TEST_F(ParquetLoaderTest, HappyPathSingleFile)
 {
   std::vector<int32_t> input_values(500);
@@ -204,7 +195,7 @@ TEST_F(ParquetLoaderTest, HappyPathSingleFile)
   dbcompiler::load_parquet_to_catalog(
     catalog, "t", {path}, {"col"}, /*soft_row_limit=*/150, stream(), mr(), mr());
 
-  EXPECT_EQ(total_rows(catalog, "t"), input_values.size());
+  EXPECT_EQ(catalog.num_rows("t"), input_values.size());
   auto const loaded = read_all_partition_values<int32_t>(catalog, "t", 0, stream());
   EXPECT_EQ(loaded, input_values);
 }
@@ -247,7 +238,7 @@ TEST_F(ParquetLoaderTest, HappyPathMultiFile)
                                       mr(),
                                       mr());
 
-  EXPECT_EQ(total_rows(catalog, "t"), first_values.size() + second_values.size());
+  EXPECT_EQ(catalog.num_rows("t"), first_values.size() + second_values.size());
   auto const loaded = read_all_partition_values<int32_t>(catalog, "t", 0, stream());
 
   std::vector<int32_t> expected;
@@ -279,7 +270,7 @@ TEST_F(ParquetLoaderTest, OversizedRowGroup)
   dbcompiler::load_parquet_to_catalog(
     catalog, "t", {path}, {"col"}, /*soft_row_limit=*/100, stream(), mr(), mr());
 
-  EXPECT_EQ(total_rows(catalog, "t"), input_values.size());
+  EXPECT_EQ(catalog.num_rows("t"), input_values.size());
   auto const loaded = read_all_partition_values<int32_t>(catalog, "t", 0, stream());
   EXPECT_EQ(loaded, input_values);
 }
@@ -304,7 +295,7 @@ TEST_F(ParquetLoaderTest, CastDecimalScaleRebase)
   dbcompiler::load_parquet_to_catalog(
     catalog, "t", {path}, {"col"}, /*soft_row_limit=*/100, stream(), mr(), mr());
 
-  EXPECT_EQ(total_rows(catalog, "t"), source_values.size());
+  EXPECT_EQ(catalog.num_rows("t"), source_values.size());
   auto const loaded = read_all_partition_values<int64_t>(catalog, "t", 0, stream());
   std::vector<int64_t> expected;
   expected.reserve(source_values.size());
@@ -331,7 +322,7 @@ TEST_F(ParquetLoaderTest, CastWidening)
   dbcompiler::load_parquet_to_catalog(
     catalog, "t", {path}, {"col"}, /*soft_row_limit=*/100, stream(), mr(), mr());
 
-  EXPECT_EQ(total_rows(catalog, "t"), source_values.size());
+  EXPECT_EQ(catalog.num_rows("t"), source_values.size());
   auto const loaded = read_all_partition_values<int64_t>(catalog, "t", 0, stream());
   std::vector<int64_t> expected;
   expected.reserve(source_values.size());
@@ -452,7 +443,7 @@ TEST_F(ParquetLoaderTest, NullableCatalogAcceptsRequiredParquetColumn)
   dbcompiler::load_parquet_to_catalog(
     catalog, "t", {path}, {"col"}, /*soft_row_limit=*/100, stream(), mr(), mr());
 
-  EXPECT_EQ(total_rows(catalog, "t"), values.size());
+  EXPECT_EQ(catalog.num_rows("t"), values.size());
   for (auto const& partition : catalog.get_partitions("t")) {
     auto const* column = partition->column(0);
     EXPECT_TRUE(column->type().nullable());
@@ -483,7 +474,7 @@ TEST_F(ParquetLoaderTest, NonNullableCatalogAcceptsOptionalParquetWithNoActualNu
   dbcompiler::load_parquet_to_catalog(
     catalog, "t", {path}, {"col"}, /*soft_row_limit=*/100, stream(), mr(), mr());
 
-  EXPECT_EQ(total_rows(catalog, "t"), values.size());
+  EXPECT_EQ(catalog.num_rows("t"), values.size());
   for (auto const& partition : catalog.get_partitions("t")) {
     EXPECT_FALSE(partition->column(0)->has_validity_mask());
   }
@@ -532,7 +523,7 @@ TEST_F(ParquetLoaderTest, AppendsToExistingPartitions)
   dbcompiler::load_parquet_to_catalog(
     catalog, "t", {path}, {"col"}, /*soft_row_limit=*/100, stream(), mr(), mr());
 
-  EXPECT_EQ(total_rows(catalog, "t"), existing_values.size() + new_values.size());
+  EXPECT_EQ(catalog.num_rows("t"), existing_values.size() + new_values.size());
   auto const loaded = read_all_partition_values<int32_t>(catalog, "t", 0, stream());
   std::vector<int32_t> expected;
   expected.reserve(existing_values.size() + new_values.size());
@@ -567,7 +558,7 @@ TEST_F(ParquetLoaderTest, RelocatesToDistinctStorageResource)
   dbcompiler::load_parquet_to_catalog(
     catalog, "t", {path}, {"col"}, /*soft_row_limit=*/100, stream(), mr(), storage_mr);
 
-  EXPECT_EQ(total_rows(catalog, "t"), input_values.size());
+  EXPECT_EQ(catalog.num_rows("t"), input_values.size());
   auto const loaded = read_all_partition_values<int32_t>(catalog, "t", 0, stream());
   EXPECT_EQ(loaded, input_values);
 }
@@ -678,7 +669,7 @@ TEST_F(ParquetLoaderTest, DictForBitpackEncodesAndRoundTrips)
   dbcompiler::load_parquet_to_catalog(
     catalog, "t", {path}, {"col"}, /*soft_row_limit=*/10'000, stream(), mr(), mr());
 
-  EXPECT_EQ(total_rows(catalog, "t"), input_values.size());
+  EXPECT_EQ(catalog.num_rows("t"), input_values.size());
 
   std::vector<int32_t> round_tripped;
   for (auto const& partition : catalog.get_partitions("t")) {
@@ -741,7 +732,7 @@ TEST_F(ParquetLoaderTest, DeltaBitpackAppliesWhereverTheCatalogAsksForIt)
     dbcompiler::load_parquet_to_catalog(
       catalog, "t", {path}, {"col"}, /*soft_row_limit=*/10'000, stream(), mr(), mr());
     stream().synchronize();
-    ASSERT_EQ(total_rows(catalog, "t"), input_values.size());
+    ASSERT_EQ(catalog.num_rows("t"), input_values.size());
     for (auto const& partition : catalog.get_partitions("t")) {
       check(partition->column(0), partition->num_rows());
     }

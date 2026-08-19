@@ -278,8 +278,11 @@ set(DBCOMPILER_KERNEL_SOURCES
   src/operator/anti_join/anti_join_build_right_probe_kernel.cu
   src/operator/filter/filter_kernel.cu
   src/operator/global_groupby/global_groupby_accumulate_kernel.cu
+  src/operator/global_groupby/global_groupby_accumulate_kernel_kv.cu
   src/operator/global_groupby/global_groupby_extract_kernel.cu
+  src/operator/global_groupby/global_groupby_extract_kernel_kv.cu
   src/operator/groupby_common/groupby_init_kernel.cu
+  src/operator/groupby_common/groupby_init_kernel_kv.cu
   src/operator/inner_join/distinct_key_inner_join_probe_kernel.cu
   src/operator/inner_join/generic_inner_join_kernel.cu
   src/operator/join_build/join_build_kernel.cu
@@ -330,6 +333,7 @@ set_kernel_object_paths(PROJECT_KERNEL src/operator/project/project_kernel.cu)
 set_kernel_object_paths(REDUCE_FILTERED_KERNEL src/operator/reduce/reduce_kernel.cu)
 set_kernel_object_paths(REDUCE_UNFILTERED_KERNEL
                         src/operator/reduce/reduce_unfiltered_kernel.cu)
+set_kernel_object_paths(GROUPBY_INIT_KV src/operator/groupby_common/groupby_init_kernel_kv.cu)
 set_kernel_object_paths(GROUPBY_INIT src/operator/groupby_common/groupby_init_kernel.cu)
 set_kernel_object_paths(LOCAL_GROUPBY_ACCUMULATE_FILTERED
                         src/operator/local_groupby/local_groupby_accumulate_filtered_kernel.cu)
@@ -349,8 +353,12 @@ set_kernel_object_paths(PREAGG_DICT_AGGREGATE_FILTERED
                         src/operator/local_groupby/preagg_dict_aggregate_filtered_kernel.cu)
 set_kernel_object_paths(GLOBAL_GROUPBY_ACCUMULATE
                         src/operator/global_groupby/global_groupby_accumulate_kernel.cu)
+set_kernel_object_paths(GLOBAL_GROUPBY_ACCUMULATE_KV
+                        src/operator/global_groupby/global_groupby_accumulate_kernel_kv.cu)
 set_kernel_object_paths(GLOBAL_GROUPBY_EXTRACT
                         src/operator/global_groupby/global_groupby_extract_kernel.cu)
+set_kernel_object_paths(GLOBAL_GROUPBY_EXTRACT_KV
+                        src/operator/global_groupby/global_groupby_extract_kernel_kv.cu)
 set_kernel_object_paths(JOIN_BUILD src/operator/join_build/join_build_kernel.cu)
 set_kernel_object_paths(ANTI_JOIN_BUILD_RIGHT_PROBE
                         src/operator/anti_join/anti_join_build_right_probe_kernel.cu)
@@ -377,6 +385,8 @@ target_compile_definitions(dbcompiler PRIVATE
   REDUCE_UNFILTERED_KERNEL_RELOC_PATH="${REDUCE_UNFILTERED_KERNEL_RELOC_PATH}"
   GROUPBY_INIT_LTOIR_PATH="${GROUPBY_INIT_LTOIR_PATH}"
   GROUPBY_INIT_RELOC_PATH="${GROUPBY_INIT_RELOC_PATH}"
+  GROUPBY_INIT_KV_LTOIR_PATH="${GROUPBY_INIT_KV_LTOIR_PATH}"
+  GROUPBY_INIT_KV_RELOC_PATH="${GROUPBY_INIT_KV_RELOC_PATH}"
   LOCAL_GROUPBY_ACCUMULATE_FILTERED_LTOIR_PATH="${LOCAL_GROUPBY_ACCUMULATE_FILTERED_LTOIR_PATH}"
   LOCAL_GROUPBY_ACCUMULATE_FILTERED_RELOC_PATH="${LOCAL_GROUPBY_ACCUMULATE_FILTERED_RELOC_PATH}"
   LOCAL_GROUPBY_ACCUMULATE_UNFILTERED_LTOIR_PATH="${LOCAL_GROUPBY_ACCUMULATE_UNFILTERED_LTOIR_PATH}"
@@ -397,8 +407,14 @@ target_compile_definitions(dbcompiler PRIVATE
   PREAGG_DICT_AGGREGATE_FILTERED_RELOC_PATH="${PREAGG_DICT_AGGREGATE_FILTERED_RELOC_PATH}"
   GLOBAL_GROUPBY_ACCUMULATE_LTOIR_PATH="${GLOBAL_GROUPBY_ACCUMULATE_LTOIR_PATH}"
   GLOBAL_GROUPBY_ACCUMULATE_RELOC_PATH="${GLOBAL_GROUPBY_ACCUMULATE_RELOC_PATH}"
+  GLOBAL_GROUPBY_ACCUMULATE_KV_LTOIR_PATH="${GLOBAL_GROUPBY_ACCUMULATE_KV_LTOIR_PATH}"
+  GLOBAL_GROUPBY_ACCUMULATE_KV_RELOC_PATH="${GLOBAL_GROUPBY_ACCUMULATE_KV_RELOC_PATH}"
   GLOBAL_GROUPBY_EXTRACT_LTOIR_PATH="${GLOBAL_GROUPBY_EXTRACT_LTOIR_PATH}"
   GLOBAL_GROUPBY_EXTRACT_RELOC_PATH="${GLOBAL_GROUPBY_EXTRACT_RELOC_PATH}"
+  GLOBAL_GROUPBY_EXTRACT_KV_LTOIR_PATH="${GLOBAL_GROUPBY_EXTRACT_KV_LTOIR_PATH}"
+  GLOBAL_GROUPBY_EXTRACT_KV_RELOC_PATH="${GLOBAL_GROUPBY_EXTRACT_KV_RELOC_PATH}"
+  GLOBAL_GROUPBY_INIT_LTOIR_PATH="${GLOBAL_GROUPBY_INIT_LTOIR_PATH}"
+  GLOBAL_GROUPBY_INIT_RELOC_PATH="${GLOBAL_GROUPBY_INIT_RELOC_PATH}"
   JOIN_BUILD_LTOIR_PATH="${JOIN_BUILD_LTOIR_PATH}"
   JOIN_BUILD_RELOC_PATH="${JOIN_BUILD_RELOC_PATH}"
   ANTI_JOIN_BUILD_RIGHT_PROBE_LTOIR_PATH="${ANTI_JOIN_BUILD_RIGHT_PROBE_LTOIR_PATH}"

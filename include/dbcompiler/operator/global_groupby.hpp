@@ -60,6 +60,20 @@ class GlobalGroupbyCodeContainer : public CodeContainer {
                              NvrtcSource extract_source);
 
   /**
+   * @brief Captures global-groupby fragments with a query-provided packed-key function via NVRTC.
+   *
+   * `row_pack_source` and `row_unpack_source` define the packed-key interface. Their presence
+   * selects the packed key/value global-groupby kernels.
+   */
+  GlobalGroupbyCodeContainer(NvrtcSource hasher_source,
+                             NvrtcSource comparator_source,
+                             NvrtcSource row_pack_source,
+                             NvrtcSource row_unpack_source,
+                             NvrtcSource init_source,
+                             NvrtcSource update_source,
+                             NvrtcSource extract_source);
+
+  /**
    * @brief Captures global-groupby bitcode fragments for compilation by libNVVM.
    *
    * Each source is a separate module defining one fragment symbol. `emit_global_groupby()`
@@ -73,6 +87,20 @@ class GlobalGroupbyCodeContainer : public CodeContainer {
    */
   GlobalGroupbyCodeContainer(NvvmSource hasher_source,
                              NvvmSource comparator_source,
+                             NvvmSource init_source,
+                             NvvmSource update_source,
+                             NvvmSource extract_source);
+
+  /**
+   * @brief Captures global-groupby bitcode with a query-provided packed-key function.
+   *
+   * `row_pack_source` and `row_unpack_source` define the packed-key interface. Their presence
+   * selects the packed key/value global-groupby kernels.
+   */
+  GlobalGroupbyCodeContainer(NvvmSource hasher_source,
+                             NvvmSource comparator_source,
+                             NvvmSource row_pack_source,
+                             NvvmSource row_unpack_source,
                              NvvmSource init_source,
                              NvvmSource update_source,
                              NvvmSource extract_source);
@@ -101,6 +129,12 @@ class GlobalGroupbyCodeContainer : public CodeContainer {
    */
   [[nodiscard]] std::vector<SizeType> const& preload_columns() const;
 
+  /**
+   * @brief Whether this container links key/value-together kernels, whose per-slot storage
+   * contains a packed key followed by its aggregate state.
+   */
+  [[nodiscard]] bool key_value_together() const;
+
  private:
   // Per-kernel link-unit factories. Each unit gets exactly the JIT fragments its kernel references.
   void add_init_unit(std::vector<NvrtcSource> nvrtc_sources, std::vector<NvvmSource> nvvm_sources);
@@ -113,6 +147,7 @@ class GlobalGroupbyCodeContainer : public CodeContainer {
   CUfunction accumulate_kernel_{};
   CUfunction extract_kernel_{};
   std::vector<SizeType> preload_columns_;
+  bool kv_together_;
 };
 
 /**
@@ -140,15 +175,21 @@ class GlobalGroupbyOperator : public Operator, public ResultSink {
    *                                     output key.
    * @param[in] key_column_types         Schema of the output key columns.
    * @param[in] output_agg_column_types  Schema of the aggregate output columns.
+   * @param[in] cardinality_upper_bound  Upper bound on the number of distinct groups across all
+   *                                     input chunks. Zero uses the total input row count.
    * @param[in] tile_rows                Rows per processing tile. Must be a positive multiple of
    *                                     128.
+   * @pre If nonzero, `cardinality_upper_bound` is no smaller than the number of distinct groups
+   *      across all input chunks. Violating this precondition may prevent `finalize()` from
+   *      completing.
    */
   GlobalGroupbyOperator(GlobalGroupbyCodeContainer const* code,
                         SizeType agg_state_size,
                         std::vector<SizeType> key_input_column_indices,
                         std::vector<DataType> key_column_types,
                         std::vector<DataType> output_agg_column_types,
-                        SizeType tile_rows = 1024);
+                        SizeType cardinality_upper_bound = 0,
+                        SizeType tile_rows               = 1024);
 
   /**
    * @brief Stores one input chunk for merging during finalize().
@@ -175,6 +216,8 @@ class GlobalGroupbyOperator : public Operator, public ResultSink {
    * result table, and stores that table for release_result(). Single-use: further execute() or
    * finalize() calls throw. The caller must ensure no execute() calls are in flight.
    *
+   * @throws LogicError if hash-table capacity arithmetic overflows.
+   *
    * @param[in] stream CUDA stream on which merge and extract kernels are launched.
    * @param[in] mr     Device memory resource used for temporary and result allocations.
    */
@@ -196,11 +239,13 @@ class GlobalGroupbyOperator : public Operator, public ResultSink {
   std::vector<SizeType> key_input_column_indices_;
   std::vector<DataType> key_column_types_;
   std::vector<DataType> output_agg_column_types_;
+  SizeType cardinality_upper_bound_;
   SizeType tile_rows_;
   std::mutex chunks_mutex_;
   std::vector<std::unique_ptr<Table>> chunks_;
   bool finalized_{false};
   std::unique_ptr<Table> result_;
+  bool kv_together_{false};
 };
 
 }  // namespace dbcompiler

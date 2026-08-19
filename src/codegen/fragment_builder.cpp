@@ -76,6 +76,17 @@ FragmentSpec const& fragment_spec(FragmentKind kind)
     .primary   = dual_index,
     .secondary = {}};
 
+  static constexpr FragmentSpec row_pack{
+    .entry_name  = "row_pack",
+    .return_type = "unsigned long long",
+    .parameters =
+      "ColumnLayout const* cols,\n"
+      "                                            void const* shared_base,\n"
+      "                                            unsigned int local_idx,\n"
+      "                                            unsigned int global_idx",
+    .primary   = dual_index,
+    .secondary = {}};
+
   static constexpr FragmentSpec row_equal{
     .entry_name  = "row_equal",
     .return_type = "unsigned int",
@@ -128,6 +139,17 @@ FragmentSpec const& fragment_spec(FragmentKind kind)
     .secondary = {},
     .output    = {"output_cols", "output_row_idx"}};
 
+  static constexpr FragmentSpec row_unpack{
+    .entry_name  = "row_unpack",
+    .return_type = "void",
+    .parameters =
+      "unsigned long long packed_key,\n"
+      "                                             void* const* output_cols,\n"
+      "                                             unsigned int output_row_idx",
+    .primary   = {},
+    .secondary = {},
+    .output    = {"output_cols", "output_row_idx"}};
+
   static constexpr FragmentSpec join_row_predicate{
     .entry_name  = "row_predicate",
     .return_type = "unsigned int",
@@ -155,10 +177,12 @@ FragmentSpec const& fragment_spec(FragmentKind kind)
   switch (kind) {
     case FragmentKind::filter_predicate: return filter_predicate;
     case FragmentKind::row_hash: return row_hash;
+    case FragmentKind::row_pack: return row_pack;
     case FragmentKind::row_equal: return row_equal;
     case FragmentKind::groupby_aggregate_update: return groupby_aggregate_update;
     case FragmentKind::reduce_aggregate_update: return reduce_aggregate_update;
     case FragmentKind::groupby_aggregate_extract: return groupby_aggregate_extract;
+    case FragmentKind::row_unpack: return row_unpack;
     case FragmentKind::join_row_predicate: return join_row_predicate;
     case FragmentKind::rle_probe_residual: return rle_probe_residual;
   }

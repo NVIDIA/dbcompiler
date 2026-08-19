@@ -21,6 +21,7 @@
 #include <gtest/gtest.h>
 
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <string>
 #include <vector>
@@ -98,6 +99,23 @@ TEST_F(GlobalGroupbyTest, TwoRawChunks)
   EXPECT_EQ(results[2].key, 3);
   EXPECT_EQ(results[2].sum, 40);
   EXPECT_EQ(results[2].count, 1);
+}
+
+TEST_F(GlobalGroupbyTest, RejectsCardinalityUpperBoundCapacityOverflow)
+{
+  dbcompiler::GlobalGroupbyCodeContainer code = groupby_test::make_global_raw_code();
+  code.compile();
+  dbcompiler::GlobalGroupbyOperator global(&code,
+                                           groupby_test::agg_state_size,
+                                           groupby_test::key_input_column_indices(),
+                                           groupby_test::key_types(),
+                                           groupby_test::output_agg_types(),
+                                           std::numeric_limits<dbcompiler::SizeType>::max());
+
+  std::unique_ptr<dbcompiler::Table> output;
+  global.execute(groupby_test::make_key_value_table({1}, {10}, stream()), output, stream(), mr());
+
+  EXPECT_THROW(global.finalize(stream(), mr()), dbcompiler::LogicError);
 }
 
 TEST_F(GlobalGroupbyTest, RequiresKeyInputColumnMapping)

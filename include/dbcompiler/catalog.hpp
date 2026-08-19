@@ -140,6 +140,17 @@ class Catalog {
     std::string const& table_name) const;
 
   /**
+   * @brief Returns the total number of rows in a table.
+   *
+   * The count includes every currently registered partition or every backing file. An empty
+   * registered table has zero rows.
+   *
+   * @throw LogicError if `table_name` is not registered, stored file metadata contains a negative
+   *        row count, or the total row count exceeds `uint64_t`.
+   */
+  [[nodiscard]] std::uint64_t num_rows(std::string const& table_name) const;
+
+  /**
    * @brief Returns whether the table registered under `table_name` is file-backed.
    *
    * @throw LogicError if `table_name` is not registered.

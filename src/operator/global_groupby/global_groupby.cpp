@@ -44,35 +44,14 @@
 
 namespace dbcompiler {
 
-namespace {
-
-// Precompiled kernel objects.
-KernelObject init_kernel_object()
-{ return {GROUPBY_INIT_LTOIR_PATH, GROUPBY_INIT_RELOC_PATH, "groupby_init_kernel"}; }
-
-KernelObject accumulate_kernel_object()
-{
-  return {GLOBAL_GROUPBY_ACCUMULATE_LTOIR_PATH,
-          GLOBAL_GROUPBY_ACCUMULATE_RELOC_PATH,
-          "global_groupby_accumulate_kernel"};
-}
-
-KernelObject extract_kernel_object()
-{
-  return {GLOBAL_GROUPBY_EXTRACT_LTOIR_PATH,
-          GLOBAL_GROUPBY_EXTRACT_RELOC_PATH,
-          "global_groupby_extract_kernel"};
-}
-
-}  // namespace
-
 GlobalGroupbyCodeContainer::GlobalGroupbyCodeContainer(NvrtcSource hasher_source,
                                                        NvrtcSource comparator_source,
                                                        NvrtcSource init_source,
                                                        NvrtcSource update_source,
                                                        NvrtcSource extract_source)
   : preload_columns_{common_preload_columns("GlobalGroupbyCodeContainer",
-                                            {hasher_source, comparator_source, update_source})}
+                                            {hasher_source, comparator_source, update_source})},
+    kv_together_{false}
 {
   // Each unit links one precompiled kernel object with copies of exactly the fragments its kernel
   // references.
@@ -82,6 +61,27 @@ GlobalGroupbyCodeContainer::GlobalGroupbyCodeContainer(NvrtcSource hasher_source
   add_extract_unit({std::move(extract_source)}, {});
 }
 
+GlobalGroupbyCodeContainer::GlobalGroupbyCodeContainer(NvrtcSource hasher_source,
+                                                       NvrtcSource comparator_source,
+                                                       NvrtcSource row_pack_source,
+                                                       NvrtcSource row_unpack_source,
+                                                       NvrtcSource init_source,
+                                                       NvrtcSource update_source,
+                                                       NvrtcSource extract_source)
+  : preload_columns_{common_preload_columns(
+      "GlobalGroupbyCodeContainer",
+      {hasher_source, comparator_source, update_source, row_pack_source, row_unpack_source})},
+    kv_together_{true}
+{
+  add_init_unit({std::move(init_source)}, {});
+  add_accumulate_unit({std::move(hasher_source),
+                       std::move(comparator_source),
+                       std::move(row_pack_source),
+                       std::move(update_source)},
+                      {});
+  add_extract_unit({std::move(row_unpack_source), std::move(extract_source)}, {});
+}
+
 // The NVVM constructor mirrors the NVRTC one, with single-symbol bitcode modules as fragments.
 GlobalGroupbyCodeContainer::GlobalGroupbyCodeContainer(NvvmSource hasher_source,
                                                        NvvmSource comparator_source,
@@ -89,7 +89,8 @@ GlobalGroupbyCodeContainer::GlobalGroupbyCodeContainer(NvvmSource hasher_source,
                                                        NvvmSource update_source,
                                                        NvvmSource extract_source)
   : preload_columns_{common_preload_columns("GlobalGroupbyCodeContainer",
-                                            {hasher_source, comparator_source, update_source})}
+                                            {hasher_source, comparator_source, update_source})},
+    kv_together_{false}
 {
   add_init_unit({}, {std::move(init_source)});
   add_accumulate_unit(
@@ -97,12 +98,37 @@ GlobalGroupbyCodeContainer::GlobalGroupbyCodeContainer(NvvmSource hasher_source,
   add_extract_unit({}, {std::move(extract_source)});
 }
 
+GlobalGroupbyCodeContainer::GlobalGroupbyCodeContainer(NvvmSource hasher_source,
+                                                       NvvmSource comparator_source,
+                                                       NvvmSource row_pack_source,
+                                                       NvvmSource row_unpack_source,
+                                                       NvvmSource init_source,
+                                                       NvvmSource update_source,
+                                                       NvvmSource extract_source)
+  : preload_columns_{common_preload_columns(
+      "GlobalGroupbyCodeContainer",
+      {hasher_source, comparator_source, update_source, row_pack_source, row_unpack_source})},
+    kv_together_{true}
+{
+  add_init_unit({}, {std::move(init_source)});
+  add_accumulate_unit({},
+                      {std::move(hasher_source),
+                       std::move(comparator_source),
+                       std::move(row_pack_source),
+                       std::move(update_source)});
+  add_extract_unit({}, {std::move(row_unpack_source), std::move(extract_source)});
+}
+
 void GlobalGroupbyCodeContainer::add_init_unit(std::vector<NvrtcSource> nvrtc_sources,
                                                std::vector<NvvmSource> nvvm_sources)
 {
+  KernelObject init_kernel_object =
+    kv_together_
+      ? KernelObject{GROUPBY_INIT_KV_LTOIR_PATH, GROUPBY_INIT_KV_RELOC_PATH, "groupby_init_kernel"}
+      : KernelObject{GROUPBY_INIT_LTOIR_PATH, GROUPBY_INIT_RELOC_PATH, "groupby_init_kernel"};
   add_link_unit(std::move(nvrtc_sources),
                 std::move(nvvm_sources),
-                {init_kernel_object()},
+                {init_kernel_object},
                 [this](LTOIRModule const& module) {
                   init_kernel_ = module.get_function("groupby_init_kernel");
                 });
@@ -111,9 +137,17 @@ void GlobalGroupbyCodeContainer::add_init_unit(std::vector<NvrtcSource> nvrtc_so
 void GlobalGroupbyCodeContainer::add_accumulate_unit(std::vector<NvrtcSource> nvrtc_sources,
                                                      std::vector<NvvmSource> nvvm_sources)
 {
+  KernelObject accumulate_kernel_object = kv_together_
+                                            ? KernelObject{GLOBAL_GROUPBY_ACCUMULATE_KV_LTOIR_PATH,
+                                                           GLOBAL_GROUPBY_ACCUMULATE_KV_RELOC_PATH,
+                                                           "global_groupby_accumulate_kernel"}
+                                            : KernelObject{GLOBAL_GROUPBY_ACCUMULATE_LTOIR_PATH,
+                                                           GLOBAL_GROUPBY_ACCUMULATE_RELOC_PATH,
+                                                           "global_groupby_accumulate_kernel"};
+
   add_link_unit(std::move(nvrtc_sources),
                 std::move(nvvm_sources),
-                {accumulate_kernel_object()},
+                {accumulate_kernel_object},
                 [this](LTOIRModule const& module) {
                   accumulate_kernel_ = module.get_function("global_groupby_accumulate_kernel");
                   // Opt the accumulate kernel into its max dynamic shared memory once, at
@@ -126,9 +160,17 @@ void GlobalGroupbyCodeContainer::add_accumulate_unit(std::vector<NvrtcSource> nv
 void GlobalGroupbyCodeContainer::add_extract_unit(std::vector<NvrtcSource> nvrtc_sources,
                                                   std::vector<NvvmSource> nvvm_sources)
 {
+  KernelObject extract_kernel_object = kv_together_
+                                         ? KernelObject{GLOBAL_GROUPBY_EXTRACT_KV_LTOIR_PATH,
+                                                        GLOBAL_GROUPBY_EXTRACT_KV_RELOC_PATH,
+                                                        "global_groupby_extract_kernel"}
+                                         : KernelObject{GLOBAL_GROUPBY_EXTRACT_LTOIR_PATH,
+                                                        GLOBAL_GROUPBY_EXTRACT_RELOC_PATH,
+                                                        "global_groupby_extract_kernel"};
+
   add_link_unit(std::move(nvrtc_sources),
                 std::move(nvvm_sources),
-                {extract_kernel_object()},
+                {extract_kernel_object},
                 [this](LTOIRModule const& module) {
                   extract_kernel_ = module.get_function("global_groupby_extract_kernel");
                 });
@@ -143,18 +185,23 @@ CUfunction GlobalGroupbyCodeContainer::extract_kernel() const { return extract_k
 std::vector<SizeType> const& GlobalGroupbyCodeContainer::preload_columns() const
 { return preload_columns_; }
 
+bool GlobalGroupbyCodeContainer::key_value_together() const { return kv_together_; }
+
 GlobalGroupbyOperator::GlobalGroupbyOperator(GlobalGroupbyCodeContainer const* code,
                                              SizeType agg_state_size,
                                              std::vector<SizeType> key_input_column_indices,
                                              std::vector<DataType> key_column_types,
                                              std::vector<DataType> output_agg_column_types,
+                                             SizeType cardinality_upper_bound,
                                              SizeType tile_rows)
   : code_{code},
     agg_state_size_{agg_state_size},
     key_input_column_indices_{std::move(key_input_column_indices)},
     key_column_types_{std::move(key_column_types)},
     output_agg_column_types_{std::move(output_agg_column_types)},
-    tile_rows_{tile_rows}
+    cardinality_upper_bound_{cardinality_upper_bound},
+    tile_rows_{tile_rows},
+    kv_together_{code != nullptr && code->key_value_together()}
 {
   DBCOMPILER_EXPECTS(code_ != nullptr, "GlobalGroupbyOperator: code must not be null");
   DBCOMPILER_EXPECTS(agg_state_size_ > 0, "GlobalGroupbyOperator: agg_state_size must be positive");
@@ -233,16 +280,63 @@ void GlobalGroupbyOperator::finalize(rmm::cuda_stream_view stream,
     total_rows += chunk->num_rows();
   }
 
-  // Size the open-addressed table at ~2x the total rows so the load factor stays near 50%, with
-  // one aggregate state per slot. alloc_init_hash_map memsets the slots to empty, and
-  // alloc_init_agg_states runs aggregate_init over every state.
-  constexpr SizeType max_rows_for_hash_map = (std::numeric_limits<SizeType>::max() - 1u) / 2u;
-  DBCOMPILER_EXPECTS(total_rows <= max_rows_for_hash_map,
+  // Size the open-addressed table at ~2x the selected cardinality upper bound. A zero bound uses
+  // the total row count, which guarantees a load factor no greater than 50%. Compute and align in
+  // 64 bits so an oversized user bound fails before narrowing to SizeType.
+  SizeType const cardinality_upper_bound =
+    cardinality_upper_bound_ == 0 ? total_rows : cardinality_upper_bound_;
+  constexpr std::uint64_t capacity_multiplier = 2;
+  std::uint64_t const requested_capacity =
+    static_cast<std::uint64_t>(cardinality_upper_bound) * capacity_multiplier;
+
+  constexpr std::size_t sector_bytes = 32;
+  std::size_t const slot_size =
+    sizeof(hash_map::Slot) +
+    (kv_together_ ? align_up(static_cast<std::size_t>(agg_state_size_), sizeof(hash_map::Slot))
+                  : 0u);
+  SizeType const capacity_alignment =
+    sector_bytes % slot_size == 0 ? static_cast<SizeType>(sector_bytes / slot_size) : 1u;
+  std::uint64_t const aligned_capacity =
+    align_up(requested_capacity, static_cast<std::uint64_t>(capacity_alignment));
+  std::uint64_t const max_capacity =
+    static_cast<std::uint64_t>(std::numeric_limits<SizeType>::max()) - (kv_together_ ? 1u : 0u);
+  DBCOMPILER_EXPECTS(aligned_capacity > 0 && aligned_capacity <= max_capacity,
                      "GlobalGroupbyOperator hash-map capacity exceeds SizeType");
-  SizeType const capacity = 2 * total_rows + 1;
-  auto slots              = hash_map::alloc_init_hash_map(capacity, stream, mr);
-  auto agg_states =
-    groupby::alloc_init_agg_states(code_->init_kernel(), capacity, agg_state_size_, stream, mr);
+  SizeType const capacity = static_cast<SizeType>(aligned_capacity);
+
+  std::unique_ptr<rmm::device_uvector<hash_map::Slot>> slots = nullptr;
+  if (!kv_together_) { slots = hash_map::alloc_init_hash_map(capacity, stream, mr); }
+  std::unique_ptr<rmm::device_buffer> slot_storage;
+  if (kv_together_) {
+    std::size_t const packed_slot_stride = slot_size;
+    SizeType const slot_storage_capacity = capacity + 1;
+    DBCOMPILER_EXPECTS(static_cast<std::size_t>(slot_storage_capacity) <=
+                         std::numeric_limits<std::size_t>::max() / packed_slot_stride,
+                       "GlobalGroupbyOperator packed hash-map allocation size overflows size_t");
+    slot_storage = std::make_unique<rmm::device_buffer>(
+      static_cast<std::size_t>(slot_storage_capacity) * packed_slot_stride, stream, mr);
+
+    SizeType const grid_size =
+      divide_round_up(slot_storage_capacity, global_groupby_internal::block_size);
+    void* slot_storage_ptr             = slot_storage->data();
+    SizeType slot_storage_capacity_arg = slot_storage_capacity;
+    SizeType state_size_arg            = agg_state_size_;
+    void* args[] = {&slot_storage_ptr, &slot_storage_capacity_arg, &state_size_arg};
+    DBCOMPILER_CU_TRY(cuLaunchKernel(code_->init_kernel(),
+                                     grid_size,
+                                     1,
+                                     1,
+                                     global_groupby_internal::block_size,
+                                     1,
+                                     1,
+                                     0,
+                                     stream.value(),
+                                     args,
+                                     nullptr));
+  } else {
+    slot_storage =
+      groupby::alloc_init_agg_states(code_->init_kernel(), capacity, agg_state_size_, stream, mr);
+  }
   rmm::device_scalar<SizeType> cardinality(0, stream, mr);
 
   uint16_t const num_chunks = static_cast<uint16_t>(valid_chunks.size());
@@ -287,9 +381,9 @@ void GlobalGroupbyOperator::finalize(rmm::cuda_stream_view stream,
     uint16_t chunk_idx_arg                = chunk_idx;
     SizeType num_rows_arg                 = chunk_rows;
     SizeType tile_rows_arg                = tile_rows_;
-    hash_map::Slot* slots_ptr             = slots->data();
+    hash_map::Slot* slots_ptr             = kv_together_ ? nullptr : slots->data();
     SizeType capacity_arg                 = capacity;
-    void* agg_ptr                         = agg_states->data();
+    void* slot_storage_ptr                = slot_storage->data();
     SizeType state_size_arg               = agg_state_size_;
     SizeType* cardinality_ptr             = cardinality.data();
     void* args[]                          = {&host_layout_descriptors[chunk_idx],
@@ -299,7 +393,7 @@ void GlobalGroupbyOperator::finalize(rmm::cuda_stream_view stream,
                                              &tile_rows_arg,
                                              &slots_ptr,
                                              &capacity_arg,
-                                             &agg_ptr,
+                                             &slot_storage_ptr,
                                              &state_size_arg,
                                              &cardinality_ptr};
     DBCOMPILER_CU_TRY(
@@ -333,20 +427,21 @@ void GlobalGroupbyOperator::finalize(rmm::cuda_stream_view stream,
   auto const output_cols_owner = output->mutable_column_layout(stream, mr);
   void* const* output_cols     = output_cols_owner->data();
   rmm::device_scalar<SizeType> output_count(0, stream, mr);
+  SizeType const slot_storage_capacity = kv_together_ ? capacity + 1 : capacity;
 
   {
     SizeType const grid_size =
-      std::min(divide_round_up(capacity, global_groupby_internal::block_size),
+      std::min(divide_round_up(slot_storage_capacity, global_groupby_internal::block_size),
                global_groupby_internal::max_grid_size);
-    hash_map::Slot const* slots_ptr       = slots->data();
+    hash_map::Slot const* slots_ptr       = kv_together_ ? nullptr : slots->data();
     SizeType capacity_arg                 = capacity;
-    void const* agg_ptr                   = agg_states->data();
+    void const* slot_storage_ptr          = slot_storage->data();
     SizeType state_size_arg               = agg_state_size_;
     ColumnLayout const* chunk_layouts_ptr = chunk_layouts_device->data();
     SizeType* output_count_ptr            = output_count.data();
     void* args[]                          = {&slots_ptr,
                                              &capacity_arg,
-                                             &agg_ptr,
+                                             &slot_storage_ptr,
                                              &state_size_arg,
                                              &chunk_layouts_ptr,
                                              &output_cols,

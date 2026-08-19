@@ -63,9 +63,12 @@ struct LocalGroupbyBitcode {
 struct GlobalGroupbyBitcode {
   NvvmSource hasher_source;      ///< Defines `row_hash`.
   NvvmSource comparator_source;  ///< Defines 32-bit `row_equal`.
+  NvvmSource row_pack_source;    ///< Defines `row_pack` when the query enables packed keys.
+  NvvmSource row_unpack_source;  ///< Defines `row_unpack` when the query enables packed keys.
   NvvmSource init_source;        ///< Defines `aggregate_init`.
   NvvmSource update_source;      ///< Defines the global `aggregate_update`.
   NvvmSource extract_source;     ///< Defines the global `aggregate_extract`.
+  bool has_row_pack{false};
   SizeType state_size;
   std::vector<SizeType> key_input_column_indices;
   std::vector<DataType> key_column_types;

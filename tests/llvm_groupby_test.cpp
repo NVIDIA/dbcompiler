@@ -54,6 +54,26 @@ class LlvmGroupbyTest : public dbcompiler::test::TestWithRmm {
  protected:
   void SetUp() override { DBCOMPILER_CUDA_TRY(cudaFree(nullptr)); }
 
+  static std::unique_ptr<dbcompiler::GlobalGroupbyCodeContainer> make_global_groupby_code(
+    dbcompiler::GlobalGroupbyBitcode& bitcode)
+  {
+    using namespace dbcompiler;
+    if (bitcode.has_row_pack) {
+      return std::make_unique<GlobalGroupbyCodeContainer>(std::move(bitcode.hasher_source),
+                                                          std::move(bitcode.comparator_source),
+                                                          std::move(bitcode.row_pack_source),
+                                                          std::move(bitcode.row_unpack_source),
+                                                          std::move(bitcode.init_source),
+                                                          std::move(bitcode.update_source),
+                                                          std::move(bitcode.extract_source));
+    }
+    return std::make_unique<GlobalGroupbyCodeContainer>(std::move(bitcode.hasher_source),
+                                                        std::move(bitcode.comparator_source),
+                                                        std::move(bitcode.init_source),
+                                                        std::move(bitcode.update_source),
+                                                        std::move(bitcode.extract_source));
+  }
+
   // Runs SUM(col1) GROUP BY col0 over `input` via the LLVM emitter and returns the partial output
   // as a key -> sum map. `mapping_preload_columns` (keys) and `aggregate_preload_columns`
   // (measures) are staged per phase. The non-preagg path stages the union of the two preload sets.
@@ -185,13 +205,10 @@ class LlvmGroupbyTest : public dbcompiler::test::TestWithRmm {
                                               local_output.columns,
                                               global_preload,
                                               GlobalGroupbyInputMode::merge_partials);
-    GlobalGroupbyCodeContainer global_code{std::move(global_bitcode.hasher_source),
-                                           std::move(global_bitcode.comparator_source),
-                                           std::move(global_bitcode.init_source),
-                                           std::move(global_bitcode.update_source),
-                                           std::move(global_bitcode.extract_source)};
-    global_code.compile();
-    GlobalGroupbyOperator global_op(&global_code,
+    std::unique_ptr<GlobalGroupbyCodeContainer> global_code =
+      make_global_groupby_code(global_bitcode);
+    global_code->compile();
+    GlobalGroupbyOperator global_op(global_code.get(),
                                     global_bitcode.state_size,
                                     global_bitcode.key_input_column_indices,
                                     global_bitcode.key_column_types,
@@ -236,17 +253,14 @@ class LlvmGroupbyTest : public dbcompiler::test::TestWithRmm {
     std::vector<ColumnDescriptor> const input_columns = chunks.front()->column_descriptors();
     auto bitcode                                      = emit_global_groupby(
       keys, aggregates, input_columns, global_preload, GlobalGroupbyInputMode::fold_rows);
-    GlobalGroupbyCodeContainer code{std::move(bitcode.hasher_source),
-                                    std::move(bitcode.comparator_source),
-                                    std::move(bitcode.init_source),
-                                    std::move(bitcode.update_source),
-                                    std::move(bitcode.extract_source)};
-    code.compile();
-    GlobalGroupbyOperator op(&code,
+    std::unique_ptr<GlobalGroupbyCodeContainer> code = make_global_groupby_code(bitcode);
+    code->compile();
+    GlobalGroupbyOperator op(code.get(),
                              bitcode.state_size,
                              bitcode.key_input_column_indices,
                              bitcode.key_column_types,
                              bitcode.final_column_types,
+                             /*cardinality_upper_bound=*/0,
                              /*tile_rows=*/128);
 
     for (auto& chunk : chunks) {
@@ -289,13 +303,9 @@ class LlvmGroupbyTest : public dbcompiler::test::TestWithRmm {
 
     GlobalGroupbyBitcode bitcode = emit_global_groupby(
       keys, aggregates, input_columns, global_preload, GlobalGroupbyInputMode::fold_rows);
-    GlobalGroupbyCodeContainer code{std::move(bitcode.hasher_source),
-                                    std::move(bitcode.comparator_source),
-                                    std::move(bitcode.init_source),
-                                    std::move(bitcode.update_source),
-                                    std::move(bitcode.extract_source)};
-    code.compile();
-    GlobalGroupbyOperator op(&code,
+    std::unique_ptr<GlobalGroupbyCodeContainer> code = make_global_groupby_code(bitcode);
+    code->compile();
+    GlobalGroupbyOperator op(code.get(),
                              bitcode.state_size,
                              bitcode.key_input_column_indices,
                              bitcode.key_column_types,

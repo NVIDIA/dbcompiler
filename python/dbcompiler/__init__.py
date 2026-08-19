@@ -19,6 +19,7 @@ and convert the GPU-resident result to a cudf DataFrame with :meth:`Table.to_cud
 from dbcompiler._native import (
     AggregateFunction,
     BinaryOperator,
+    ColumnEncoding,
     DataType,
     GroupbyStrategy,
     UnaryOperator,
@@ -68,7 +69,7 @@ from dbcompiler.plan import (
     min,
     sum,
 )
-from dbcompiler.session import CompiledQuery, Session, Table
+from dbcompiler.session import CompiledQuery, SchemaEntry, Session, Table
 
 __all__ = [
     "Aggregate",
@@ -76,6 +77,7 @@ __all__ = [
     "AggregationNode",
     "AntiJoinNode",
     "BinaryOperator",
+    "ColumnEncoding",
     "CompiledQuery",
     "DataType",
     "Expression",
@@ -89,6 +91,7 @@ __all__ = [
     "PlanNode",
     "ProjectNode",
     "ReusableMaterializeNode",
+    "SchemaEntry",
     "SemiJoinNode",
     "Session",
     "SortKey",

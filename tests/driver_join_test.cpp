@@ -73,16 +73,26 @@ class DriverJoinTest : public dbcompiler::test::TestWithRmm {
     return catalog;
   }
 
-  Catalog make_correlated_catalog()
+  Catalog make_correlated_catalog(bool compress_candidate_key = false)
   {
     Catalog catalog;
-    catalog.register_table(
-      "candidate",
-      {{"order_key", DataType{DataType::INT32}}, {"supplier_key", DataType{DataType::INT32}}});
+    ColumnEncoding const candidate_key_encoding =
+      compress_candidate_key ? ColumnEncoding{.value_spec = for_bitpack_spec()} : ColumnEncoding{};
+    catalog.register_table("candidate",
+                           {{"order_key", DataType{DataType::INT32}, candidate_key_encoding},
+                            {"supplier_key", DataType{DataType::INT32}}});
     catalog.register_table(
       "lineitem_alias",
       {{"order_key", DataType{DataType::INT32}}, {"supplier_key", DataType{DataType::INT32}}});
-    append_partition(catalog, "candidate", {{1, 2, 3, 4}, {10, 20, 30, 40}});
+    if (compress_candidate_key) {
+      std::vector<std::unique_ptr<Column>> columns;
+      columns.push_back(
+        dbcompiler::test::make_for_bitpack_int32_column({1, 2, 3, 4}, stream(), mr()));
+      columns.push_back(make_int32_column({10, 20, 30, 40}, stream()));
+      catalog.append_partition("candidate", dbcompiler::test::make_table(std::move(columns)));
+    } else {
+      append_partition(catalog, "candidate", {{1, 2, 3, 4}, {10, 20, 30, 40}});
+    }
     append_partition(catalog, "lineitem_alias", {{1, 2, 3}, {10, 21, 30}});
     append_partition(catalog, "lineitem_alias", {{3, 5}, {31, 50}});
     return catalog;
@@ -329,7 +339,7 @@ TEST_F(DriverJoinTest, ProjectsInnerJoinWithoutBuildingUnusedRightColumns)
 
 TEST_F(DriverJoinTest, ExecutesBuildLeftSemiJoinWithCrossInputResidual)
 {
-  Catalog catalog = make_correlated_catalog();
+  Catalog catalog = make_correlated_catalog(/*compress_candidate_key=*/true);
   auto left       = std::make_shared<TableScanNode>(
     "candidate", std::vector<std::string>{"order_key", "supplier_key"});
   auto right = std::make_shared<TableScanNode>(

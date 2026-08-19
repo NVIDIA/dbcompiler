@@ -36,7 +36,147 @@ import dbcompiler as dbc
 default_soft_row_limit = 200_000_000
 reference_relative_tolerance = Decimal("0.01")
 reference_absolute_tolerance = Decimal("0.01")
-supported_input_locations = ("device", "file")
+supported_input_locations = ("device", "host", "file")
+supported_compressions = ("plain", "compressed")
+
+
+@dataclass(frozen=True)
+class ColumnEncodingPolicy:
+    """The codec a TPC-H column is stored in, for each residency the data can have.
+
+    A column's encoding belongs to the column, not to a query: every query reading it is compiled
+    against the same layout, so the choice is made once in the schema below. What can differ is where
+    the data lives, because the trade-off does: a codec that costs a decode per read can still pay
+    for itself on the host, where the transfer dominates. ``host`` left unset means the host layout
+    is the device layout.
+    """
+
+    device: str
+    host: str | None = None
+
+    def resolve(self, residency: str) -> str:
+        if residency == "device":
+            return self.device
+        if residency == "host":
+            return self.device if self.host is None else self.host
+        raise ValueError(f"unsupported residency {residency!r}; one of ('device', 'host')")
+
+
+def _column_encoding(codec: str) -> dbc.ColumnEncoding:
+    """Build a column encoding from the notation the schema below writes codecs in.
+
+    A codec applies to the column's values and nests exactly as the engine serializes it, as in
+    ``rle(linear,plain)``. ``dict(<codec>)`` is this file's shorthand for dictionary encoding, which
+    is not a value codec: the distinct values stay dense and each row holds a code into them, so
+    ``ColumnEncoding`` spells it out beside the value tree rather than inside it.
+    """
+    if codec.startswith("dict(") and codec.endswith(")"):
+        return dbc.ColumnEncoding(has_pos_list=True, codes=codec[len("dict(") : -1])
+    return dbc.ColumnEncoding(values=codec)
+
+
+@dataclass(frozen=True)
+class TableColumn:
+    """A TPC-H column: its type, and the codec it is stored in per residency."""
+
+    data_type: dbc.DataType
+    encoding: ColumnEncodingPolicy
+
+    def resolve_encoding(self, compression: str, residency: str) -> dbc.ColumnEncoding:
+        """Return the encoding to register the column with under a compression mode."""
+        if compression == "plain":
+            return dbc.ColumnEncoding()
+        if compression == "compressed":
+            return _column_encoding(self.encoding.resolve(residency))
+        raise ValueError(
+            f"unsupported compression {compression!r}; one of {supported_compressions}"
+        )
+
+
+def _encoding_policies() -> dict[str, dict[str, str | ColumnEncodingPolicy]]:
+    """Return the codec of every TPC-H column that is not stored plain; the rest stay dense.
+
+    An entry is the codec the column's values are stored in, or a `ColumnEncodingPolicy` for a column
+    whose host and device layouts differ. What suits what: `for_bitpack` for a numeric column whose
+    values sit in a narrow range, since a read at a row unpacks it without a decode pass; `linear`
+    for a key generated in increasing order, which then stores almost nothing per row;
+    `dict(<codec>)` for a low-cardinality column, whose rows become codes into its distinct values;
+    and `rle` for a sorted key that repeats.
+
+    A column gets one layout, chosen the way the C++ compressed queries encode it. Where those
+    queries disagree because one of them was written to exercise a codec -- Q6's variant
+    bit-packs l_quantity, which Q1 dictionary-encodes -- the layout follows what the column is,
+    not what a query wants of it.
+    """
+    return {
+        "lineitem": {
+            "l_orderkey": ColumnEncodingPolicy(
+                device="rle(linear,plain)", host="rle(linear,delta_bitpack)"
+            ),
+            "l_partkey": "for_bitpack",
+            "l_suppkey": "for_bitpack",
+            "l_quantity": "dict(for_bitpack)",
+            "l_extendedprice": "for_bitpack",
+            "l_discount": "for_bitpack",
+            "l_tax": "for_bitpack",
+            "l_returnflag": "dict(for_bitpack)",
+            "l_linestatus": "dict(for_bitpack)",
+            "l_shipdate": "for_bitpack",
+            "l_commitdate": "for_bitpack",
+            "l_receiptdate": "for_bitpack",
+        },
+        "orders": {
+            "o_orderkey": "linear",
+            "o_custkey": "for_bitpack",
+            "o_totalprice": "for_bitpack",
+            "o_orderdate": "for_bitpack",
+        },
+        "customer": {
+            "c_custkey": "linear",
+            "c_nationkey": "for_bitpack",
+            "c_acctbal": "for_bitpack",
+        },
+        "part": {
+            "p_partkey": "linear",
+            "p_size": "for_bitpack",
+            "p_retailprice": "for_bitpack",
+        },
+        "partsupp": {
+            "ps_partkey": "for_bitpack",
+            "ps_suppkey": "for_bitpack",
+            "ps_availqty": "for_bitpack",
+            "ps_supplycost": "for_bitpack",
+        },
+        "supplier": {
+            "s_suppkey": "linear",
+            "s_nationkey": "for_bitpack",
+            "s_acctbal": "for_bitpack",
+        },
+        "nation": {"n_nationkey": "linear", "n_regionkey": "for_bitpack"},
+        "region": {"r_regionkey": "linear"},
+    }
+
+
+def table_columns(identifier: dbc.DataType) -> dict[str, dict[str, TableColumn]]:
+    """Return the canonical schema of every TPC-H table: per column, its type and its encoding.
+
+    This is the one place a TPC-H column's physical layout is decided. Queries project from it and
+    cannot override it, so two queries reading the same column always compile against the same
+    layout, and the catalog is always loaded with the layout they were compiled against.
+    """
+    policies = _encoding_policies()
+
+    def policy_of(table_name: str, column_name: str) -> ColumnEncodingPolicy:
+        entry = policies.get(table_name, {}).get(column_name, "plain")
+        return entry if isinstance(entry, ColumnEncodingPolicy) else ColumnEncodingPolicy(entry)
+
+    return {
+        table_name: {
+            column_name: TableColumn(data_type, policy_of(table_name, column_name))
+            for column_name, data_type in column_types.items()
+        }
+        for table_name, column_types in _table_column_types(identifier).items()
+    }
 
 
 def _table_column_types(identifier: dbc.DataType) -> dict[str, dict[str, dbc.DataType]]:
@@ -122,37 +262,48 @@ def _table_column_types(identifier: dbc.DataType) -> dict[str, dict[str, dbc.Dat
     }
 
 
-def schema(
+def resolve_columns(
     table_name: str,
     column_names: Sequence[str],
     identifier_type: dbc.DataType | None = None,
-) -> list[tuple[str, dbc.DataType]]:
-    """Return ``(column_name, DataType)`` pairs for a projection of a TPC-H table.
+) -> list[tuple[str, TableColumn]]:
+    """Return the canonical ``(column_name, TableColumn)`` pairs for a TPC-H projection.
 
     ``identifier_type`` selects the width of identifier columns and defaults to INT64, matching
     the C++ queries.
     """
     identifier = identifier_type if identifier_type is not None else dbc.int64()
-    tables = _table_column_types(identifier)
+    tables = table_columns(identifier)
     if table_name not in tables:
         raise ValueError(f"unsupported TPC-H table {table_name!r}; one of {sorted(tables)}")
-    column_types = tables[table_name]
-    missing = [column_name for column_name in column_names if column_name not in column_types]
+    table = tables[table_name]
+    missing = [column_name for column_name in column_names if column_name not in table]
     if missing:
         raise ValueError(f"columns {missing} are not part of TPC-H table {table_name!r}")
-    return [(column_name, column_types[column_name]) for column_name in column_names]
+    return [(column_name, table[column_name]) for column_name in column_names]
 
 
 @dataclass(frozen=True)
 class QueryInput:
-    """One TPC-H table and the union of columns required by all of its scans."""
+    """One TPC-H table and the union of columns required by all of its scans.
+
+    The columns keep their encoding policy rather than a resolved encoding, because which encoding
+    applies depends on how the runner is asked to hold the table.
+    """
 
     table_name: str
-    schema: tuple[tuple[str, dbc.DataType], ...]
+    columns: tuple[tuple[str, TableColumn], ...]
 
     @property
     def column_names(self) -> tuple[str, ...]:
-        return tuple(column_name for column_name, _data_type in self.schema)
+        return tuple(column_name for column_name, _column in self.columns)
+
+    def schema(self, compression: str, residency: str) -> list[tuple[str, object, object]]:
+        """Return registration entries with each column's encoding resolved for one residency."""
+        return [
+            (column_name, column.data_type, column.resolve_encoding(compression, residency))
+            for column_name, column in self.columns
+        ]
 
 
 @dataclass(frozen=True)
@@ -180,10 +331,11 @@ class QueryBuilder:
         column_names: Sequence[str],
         identifier_type: dbc.DataType | None = None,
     ) -> dbc.TableScanNode:
-        """Create a projected TPC-H scan and record its input schema.
+        """Create a projected TPC-H scan and record its input columns.
 
-        All scans of a table contribute to the schema used for registering the table in the
-        catalog. This function accumulates the union in ``QueryInput.schema``.
+        The projection names columns of the canonical schema; their types and encodings come from
+        there, so a query cannot ask for a layout of its own. All scans of a table contribute to
+        the schema used for registering it, whose union this accumulates in ``QueryInput``.
 
         Args:
             table_name: Name of the TPC-H table to scan.
@@ -194,45 +346,48 @@ class QueryBuilder:
             A table scan exposing the requested columns and their TPC-H types.
 
         Raises:
-            ValueError: If the table is unsupported, the projection is empty, or a column does
-                not belong to the table, or scans request conflicting types for one column.
+            ValueError: If the table is unsupported, the projection is empty, a column does not
+                belong to the table, or scans of one column disagree on its identifier width.
         """
-        projected_columns = tuple(column_names)
-        if not projected_columns:
+        projected_names = tuple(column_names)
+        if not projected_names:
             raise ValueError(f"TPC-H scan of {table_name!r} must project at least one column")
 
-        projected_schema = tuple(schema(table_name, projected_columns, identifier_type))
-        scan = dbc.TableScanNode(table_name, projected_schema)
+        projected_columns = tuple(resolve_columns(table_name, projected_names, identifier_type))
+        scan = dbc.TableScanNode(
+            table_name,
+            [(column_name, column.data_type) for column_name, column in projected_columns],
+        )
         existing_input = self._inputs.get(table_name)
         if existing_input is None:
-            self._inputs[table_name] = QueryInput(table_name, projected_schema)
-        else:
-            registered_columns = dict(existing_input.schema)
-            conflicting_columns = [
-                (column_name, registered_columns[column_name], data_type)
-                for column_name, data_type in projected_schema
-                if column_name in registered_columns
-                and registered_columns[column_name] != data_type
-            ]
-            if conflicting_columns:
-                conflicts = ", ".join(
-                    f"{column_name}: {registered_type!r} != {requested_type!r}"
-                    for column_name, registered_type, requested_type in conflicting_columns
-                )
-                raise ValueError(
-                    f"TPC-H query requests conflicting column types for {table_name!r}: "
-                    f"{conflicts}"
-                )
+            self._inputs[table_name] = QueryInput(table_name, projected_columns)
+            return scan
 
-            added_columns = tuple(
-                (column_name, data_type)
-                for column_name, data_type in projected_schema
-                if column_name not in registered_columns
+        registered_columns = dict(existing_input.columns)
+        conflicting_columns = [
+            (column_name, registered_columns[column_name].data_type, column.data_type)
+            for column_name, column in projected_columns
+            if column_name in registered_columns
+            and registered_columns[column_name].data_type != column.data_type
+        ]
+        if conflicting_columns:
+            conflicts = ", ".join(
+                f"{column_name}: {registered_type!r} != {requested_type!r}"
+                for column_name, registered_type, requested_type in conflicting_columns
             )
-            if added_columns:
-                self._inputs[table_name] = QueryInput(
-                    table_name, existing_input.schema + added_columns
-                )
+            raise ValueError(
+                f"TPC-H query requests conflicting column types for {table_name!r}: {conflicts}"
+            )
+
+        added_columns = tuple(
+            (column_name, column)
+            for column_name, column in projected_columns
+            if column_name not in registered_columns
+        )
+        if added_columns:
+            self._inputs[table_name] = QueryInput(
+                table_name, existing_input.columns + added_columns
+            )
 
         return scan
 
@@ -357,7 +512,13 @@ def parse_cmd_arguments(argv: Sequence[str] | None = None) -> argparse.Namespace
         "--input-location",
         choices=supported_input_locations,
         default="device",
-        help="Read standard Parquet into device memory or stream NVComp-Parquet files",
+        help="Load standard Parquet into device or host memory, or stream NVComp-Parquet files",
+    )
+    parser.add_argument(
+        "--compression",
+        choices=supported_compressions,
+        default="plain",
+        help="Register tables dense, or with the canonical schema's encoding per column",
     )
     parser.add_argument(
         "--num-threads",
@@ -456,25 +617,34 @@ def _prepare_query_inputs(
     query: Query,
     dataset_dir: pathlib.Path,
     input_location: str,
+    compression: str,
     soft_row_limit: int,
 ) -> None:
+    """Register every table scanned by the query.
+
+    Loaded tables use the encoding for their device or host residency. File-backed scans produce
+    dense columns and therefore only support a plain schema.
+    """
+    if input_location == "file" and compression == "compressed":
+        raise ValueError(
+            "compressed input requires a loaded table: the file-backed scan decompresses each "
+            "row group into dense columns, so it cannot deliver a declared encoding"
+        )
     for query_input in query.inputs:
         parquet_path = dataset_dir / f"{query_input.table_name}.parquet"
         if input_location == "file":
             session.register_file_table(
-                query_input.table_name, query_input.schema, [str(parquet_path)]
+                query_input.table_name,
+                query_input.schema(compression, residency="device"),
+                [str(parquet_path)],
             )
-        elif input_location == "device":
+        else:
             session.load_parquet(
                 query_input.table_name,
                 [str(parquet_path)],
-                schema=query_input.schema,
+                schema=query_input.schema(compression, residency=input_location),
                 soft_row_limit=soft_row_limit,
-            )
-        else:
-            raise ValueError(
-                f"unsupported input location {input_location!r}; "
-                f"choose one of {supported_input_locations}"
+                residency=input_location,
             )
 
 
@@ -484,6 +654,7 @@ def run_query(
     reference_dir: pathlib.Path,
     num_runs: int = 5,
     input_location: str = "device",
+    compression: str = "plain",
     num_threads: int = 1,
     soft_row_limit: int = default_soft_row_limit,
 ) -> int:
@@ -498,8 +669,11 @@ def run_query(
         dataset_dir: Directory containing table files named ``<table>.parquet``.
         reference_dir: Directory containing results named ``q<NN>.parquet``.
         num_runs: Number of timed query executions.
-        input_location: ``"device"`` to load standard Parquet into device memory, or ``"file"``
-            to stream NVComp-Parquet during execution.
+        input_location: ``"device"`` or ``"host"`` to load standard Parquet into that memory,
+            which also selects each column's encoding for that residency, or ``"file"`` to stream
+            NVComp-Parquet during execution.
+        compression: ``"plain"`` to register every column dense, or ``"compressed"`` to register
+            each with the encoding the canonical schema gives it.
         num_threads: Number of worker threads driving each query pipeline.
         soft_row_limit: Soft upper bound on rows per catalog partition during in-memory loading.
 
@@ -524,6 +698,10 @@ def run_query(
             f"unsupported input location {input_location!r}; "
             f"choose one of {supported_input_locations}"
         )
+    if compression not in supported_compressions:
+        raise ValueError(
+            f"unsupported compression {compression!r}; choose one of {supported_compressions}"
+        )
     if num_threads < 1:
         raise ValueError("num_threads must be at least 1")
     if soft_row_limit < 1:
@@ -536,7 +714,9 @@ def run_query(
 
     session = dbc.Session()
     query = factories[query_number](QueryBuilder())
-    _prepare_query_inputs(session, query, dataset_dir, input_location, soft_row_limit)
+    _prepare_query_inputs(
+        session, query, dataset_dir, input_location, compression, soft_row_limit
+    )
 
     jit_start = time.perf_counter()
     compiled = session.compile(query.plan)
@@ -576,6 +756,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         reference_dir=args.reference_dir,
         num_runs=args.num_runs,
         input_location=args.input_location,
+        compression=args.compression,
         num_threads=args.num_threads,
         soft_row_limit=args.soft_row_limit,
     )

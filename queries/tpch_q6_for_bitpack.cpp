@@ -169,9 +169,9 @@ int main(int argc, char** argv)
   rmm::device_async_resource_ref mr         = memory_resources.scratch;
   rmm::device_async_resource_ref storage_mr = memory_resources.storage;
 
+  using dbcompiler::ColumnEncoding;
   using dbcompiler::DataType;
   using dbcompiler::for_bitpack_spec;
-  using dbcompiler::queries::ColumnEncoding;
 
   // 1. Register lineitem with all four projected columns marked FOR_BITPACK, then load: the parquet
   // loader compresses each column on the device as it ingests, so the catalog holds packed blobs.

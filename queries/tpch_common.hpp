@@ -16,6 +16,7 @@
 
 #include <dbcompiler/catalog.hpp>
 #include <dbcompiler/compression/codec_spec.hpp>
+#include <dbcompiler/compression/column_encoding.hpp>
 #include <dbcompiler/operator/base.hpp>
 #include <dbcompiler/types.hpp>
 
@@ -29,19 +30,6 @@
 #include <vector>
 
 namespace dbcompiler::queries {
-
-/**
- * @brief One column's ingest encoding: the `CatalogColumnSchema` fields a caller chooses.
- *
- * The name and type come from the TPC-H schema, so this is the rest of it. Dictionary encoding is
- * `has_pos_list` with whatever `pos_list_spec` the codes should carry, which is why "dictionary"
- * and "dictionary with FOR-bitpacked codes" are not two different things to name.
- */
-struct ColumnEncoding {
-  std::shared_ptr<CodecSpec const> value_spec    = plain_spec();
-  bool has_pos_list                              = false;
-  std::shared_ptr<CodecSpec const> pos_list_spec = plain_spec();
-};
 
 /// Device/default encoding with an optional host-resident override.
 struct ColumnEncodingPolicy {

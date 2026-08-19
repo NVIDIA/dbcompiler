@@ -52,6 +52,24 @@ Tables have separate registration and loading concepts because compilation needs
 
 This separation is also why a compiled query belongs to a session even though generated code is data-independent: execution still needs the session's catalog and allocation policy.
 
+`load_parquet(residency=...)` stores the table in `"device"` memory by default. `"host"` uses device-accessible host memory backed by transparent huge pages; scratch allocations remain on the device.
+
+## A column's encoding is part of its schema
+
+A schema entry is `(name, DataType)` for a plain column or `(name, DataType, ColumnEncoding)` for an encoded column. `load_parquet()` creates that encoding, and compilation uses the same declaration.
+
+```python
+schema = [
+    ("l_shipdate", dbc.date(), dbc.ColumnEncoding(values="for_bitpack")),
+    ("l_quantity", dbc.decimal64(2), dbc.ColumnEncoding(has_pos_list=True, codes="for_bitpack")),
+]
+session.load_parquet("lineitem", paths=["lineitem.parquet"], schema=schema)
+```
+
+Codec strings use the C++ notation, such as `"for_bitpack"` or `"rle(linear,plain)"`, and are parsed by C++. `Session.table_schema()` returns `(name, DataType, ColumnEncoding)` entries that can be passed back to `register_table()`.
+
+`register_file_table()` currently accepts only plain schemas. Compilation rejects an encoding that its consumer cannot read; supported combinations are listed in `docs/compression.md`.
+
 ## Column References
 
 A column reference expression is specified by either `node.column(name)` or `node.column(index)`. `node.column(name)` resolves a unique output name to a positional reference, while `node.column(index)` addresses any output by its zero-based position. Names are optional and may be duplicated; missing names raise `KeyError`, ambiguous names raise `ValueError`, and positions remain available in both cases.

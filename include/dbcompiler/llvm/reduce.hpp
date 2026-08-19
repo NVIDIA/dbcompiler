@@ -14,6 +14,7 @@
 
 #include <dbcompiler/ltoir_module.hpp>
 #include <dbcompiler/plan/aggregate.hpp>
+#include <dbcompiler/plan/column_descriptor.hpp>
 #include <dbcompiler/types.hpp>
 
 #include <vector>
@@ -39,11 +40,32 @@ struct ReduceBitcode {
   std::vector<DataType> output_column_types;
 };
 
+/**
+ * @brief Emits reduce aggregate bitcode, and optionally filter bitcode, from a predicate AST and a
+ * list of aggregates.
+ *
+ * The aggregates are laid out by `build_aggregate_layout`, so the supported set matches the
+ * groupby emitters: any number of SUM(INT32, INT64, or DECIMAL64), COUNT(*), and AVG(DECIMAL64)
+ * aggregates over non-nullable input expressions, with equivalent inputs sharing one partial
+ * accumulator. MIN/MAX and nullable inputs are rejected with NotImplementedError.
+ *
+ * With no matching rows the extracted row holds each aggregate's zero state (SUM and COUNT are 0,
+ * and AVG extracts 0 rather than SQL's NULL, since the output columns are non-nullable).
+ *
+ * @param[in] predicate Optional root of the filter predicate AST. When non-null, must have BOOL
+ * type.
+ * @param[in] aggregates List of aggregates to lower.
+ * @param[in] input_columns Type and encoding of each input column, in column order. Slot assignment
+ * and the emitted reads depend on these, so they must describe the table the ReduceOperator is
+ * given.
+ * @param[in] preload_columns Indices of input columns staged into shared memory. Must match the
+ * set passed to ReduceOperator.
+ *
+ * @return Bitcode buffers, state size, and output column types.
+ */
 [[nodiscard]] ReduceBitcode emit_reduce(Expression const* predicate,
                                         std::vector<AggregationNode::Aggregate> const& aggregates,
-                                        std::vector<DataType> const& input_column_types,
-                                        std::vector<SizeType> const& preload_columns       = {},
-                                        std::vector<SizeType> const& bitpacked_columns     = {},
-                                        std::vector<SizeType> const& pos_list_columns      = {});
+                                        std::vector<ColumnDescriptor> const& input_columns,
+                                        std::vector<SizeType> const& preload_columns = {});
 
 }  // namespace dbcompiler

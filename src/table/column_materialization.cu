@@ -12,6 +12,7 @@
 
 #include <dbcompiler/compression/compression.hpp>
 #include <dbcompiler/compression/delta_bitpack.hpp>
+#include <dbcompiler/compression/for_bitpack.hpp>
 #include <dbcompiler/compression/linear.hpp>
 #include <dbcompiler/error.hpp>
 #include <dbcompiler/primitive/gather.cuh>
@@ -48,12 +49,18 @@ void Column::materialize(rmm::cuda_stream_view stream, rmm::device_async_resourc
     data_.replace_subtree(0, std::move(values));
   }
 
-  // Without a position list a plain column is already resolved, but a LINEAR one still holds
-  // residuals, and with no rows to select it is decoded whole rather than decode-gathered below.
+  // With no position list to gather through, decode the whole stream to produce a plain buffer.
   if (pos_list_ == nullptr) {
-    if (data_.spec().kind() == CodecKind::linear && num_rows_ > 0) {
-      Buffer values = decode_linear(
-        data_.slot(0).buffer.data(), data_.slot(0).metadata.linear, type_, num_rows_, stream, mr);
+    CodecKind const dense_kind = data_.spec().kind();
+    if (num_rows_ > 0 && (dense_kind == CodecKind::linear || dense_kind == CodecKind::for_bitpack)) {
+      CompressionMetadata const metadata = data_.slot(0).metadata;
+      void const* const payload          = data_.slot(0).buffer.data();
+      Buffer values{};
+      if (dense_kind == CodecKind::linear) {
+        values = decode_linear(payload, metadata.linear, type_, num_rows_, stream, mr);
+      } else if (dense_kind == CodecKind::for_bitpack) {
+        values = decode_for_bitpack(payload, metadata.packed, type_, num_rows_, stream, mr);
+      }
       data_.set_stream(stream);
       data_.replace_subtree(0, std::move(values));
     }

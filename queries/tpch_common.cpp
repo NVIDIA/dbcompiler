@@ -169,9 +169,7 @@ std::vector<CatalogColumnSchema> build_catalog_schema(std::string const& table_n
     auto const it        = table_schema.find(col_name);
     DBCOMPILER_EXPECTS(it != table_schema.end(),
                        "register_and_load_tpch: column name is not part of the TPC-H table");
-    ColumnEncoding const& encoding = encodings[col_idx];
-    catalog_schema.push_back(
-      {col_name, it->second, encoding.value_spec, encoding.has_pos_list, encoding.pos_list_spec});
+    catalog_schema.push_back({col_name, it->second, encodings[col_idx]});
   }
   return catalog_schema;
 }

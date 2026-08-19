@@ -16,6 +16,7 @@
 #include <gtest/gtest.h>
 
 #include <memory>
+#include <string_view>
 #include <variant>
 
 namespace {
@@ -25,6 +26,7 @@ using dbcompiler::CodecKind;
 using dbcompiler::CodecSpec;
 using dbcompiler::delta_bitpack_spec;
 using dbcompiler::for_bitpack_spec;
+using dbcompiler::parse_codec_spec;
 using dbcompiler::plain_spec;
 using dbcompiler::rle_spec;
 using dbcompiler::RleSpec;
@@ -122,6 +124,27 @@ TEST(CodecSpecTest, SerializationIsCanonical)
   // ...and the children are roles, not a set, so swapping them is a different shape.
   EXPECT_NE(rle_spec(for_bitpack_spec(), plain_spec())->serialize(),
             rle_spec(plain_spec(), for_bitpack_spec())->serialize());
+}
+
+TEST(CodecSpecTest, ParsingIsTheInverseOfSerializing)
+{
+  for (std::string_view const text : {"plain",
+                                      "for_bitpack",
+                                      "delta_bitpack",
+                                      "linear",
+                                      "rle(rle(linear,plain),delta_bitpack)"}) {
+    SCOPED_TRACE(text);
+    EXPECT_EQ(parse_codec_spec(text)->serialize(), text);
+  }
+}
+
+TEST(CodecSpecTest, ParsingRejectsAnythingButACanonicalSerialization)
+{
+  for (std::string_view const text :
+       {"", "plain ", "unknown", "rle(plain)", "rle(plain,)", "rle(plain,plain"}) {
+    SCOPED_TRACE(text);
+    EXPECT_THROW((void)parse_codec_spec(text), dbcompiler::LogicError);
+  }
 }
 
 TEST(CodecSpecTest, LeavesAreRandomAccess)

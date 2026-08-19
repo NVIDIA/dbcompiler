@@ -14,8 +14,10 @@
 #include <dbcompiler/error.hpp>
 
 #include <algorithm>
+#include <cstddef>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <variant>
 
@@ -50,8 +52,7 @@ std::shared_ptr<CodecSpec const> CodecSpec::rebase(std::shared_ptr<CodecSpec con
 std::shared_ptr<CodecSpec const> const& CodecSpec::owning_node_at(
   std::shared_ptr<CodecSpec const> const& spec, unsigned int preorder_offset)
 {
-  DBCOMPILER_EXPECTS(preorder_offset >= spec->preorder_offset_ &&
-                       preorder_offset < spec->preorder_offset_ + spec->num_nodes_,
+  DBCOMPILER_EXPECTS(spec->contains(preorder_offset),
                      "CodecSpec: pre-order offset is outside this subtree");
   if (preorder_offset == spec->preorder_offset_) { return spec; }
   // Only an interior node spans more than its own offset, so the range check above got us here.
@@ -97,9 +98,8 @@ std::string CodecSpec::serialize() const
 
 CodecSpec const& CodecSpec::node_at(unsigned int preorder_offset) const
 {
-  DBCOMPILER_EXPECTS(
-    preorder_offset >= preorder_offset_ && preorder_offset < preorder_offset_ + num_nodes_,
-    "CodecSpec::node_at: pre-order offset is outside this subtree");
+  DBCOMPILER_EXPECTS(contains(preorder_offset),
+                     "CodecSpec::node_at: pre-order offset is outside this subtree");
   if (preorder_offset == preorder_offset_) { return *this; }
   RleSpec const& rle = std::get<RleSpec>(node_);
   return preorder_offset < rle.run_ends->preorder_offset_ ? rle.run_values->node_at(preorder_offset)
@@ -124,8 +124,7 @@ std::shared_ptr<CodecSpec const> CodecSpec::replace_subtree(
                      "CodecSpec::replace_subtree: spec and replacement must not be null");
   DBCOMPILER_EXPECTS(replacement->preorder_offset_ == 0,
                      "CodecSpec::replace_subtree: replacement must be the root of its tree");
-  DBCOMPILER_EXPECTS(preorder_offset >= spec->preorder_offset_ &&
-                       preorder_offset < spec->preorder_offset_ + spec->num_nodes_,
+  DBCOMPILER_EXPECTS(spec->contains(preorder_offset),
                      "CodecSpec::replace_subtree: pre-order offset is outside this subtree");
   if (preorder_offset == spec->preorder_offset_) {
     return rebase(replacement, spec->preorder_offset_);
@@ -180,5 +179,80 @@ std::shared_ptr<CodecSpec const> rle_spec(std::shared_ptr<CodecSpec const> run_v
   return std::make_shared<CodecSpec const>(
     CodecSpec::Node{RleSpec{std::move(run_values), std::move(run_ends)}});
 }
+
+namespace {
+
+/**
+ * @brief Recursive-descent parser for the grammar `CodecSpec::serialize()` emits.
+ *
+ * The parser never skips characters: a codec name has to start where the previous token ended, and
+ * the input has to end where the tree does. That makes the accepted language exactly the set of
+ * canonical serializations, so text is a faithful stand-in for a spec wherever specs cross a
+ * process or language boundary.
+ */
+class CodecSpecParser {
+ public:
+  explicit CodecSpecParser(std::string_view text) : text_{text} {}
+
+  [[nodiscard]] std::shared_ptr<CodecSpec const> parse()
+  {
+    std::shared_ptr<CodecSpec const> spec = parse_spec();
+    expect(cursor_ == text_.size(), "unexpected trailing characters");
+    return spec;
+  }
+
+ private:
+  void expect(bool condition, std::string const& reason) const
+  {
+    DBCOMPILER_EXPECTS(condition,
+                       "parse_codec_spec: " + reason + " at offset " + std::to_string(cursor_) +
+                         " of '" + std::string{text_} + "'");
+  }
+
+  /// Consumes one codec name, i.e. the longest run of lowercase letters, digits and underscores.
+  [[nodiscard]] std::string_view take_name()
+  {
+    std::size_t const start = cursor_;
+    while (cursor_ < text_.size() &&
+           (text_[cursor_] == '_' || (text_[cursor_] >= '0' && text_[cursor_] <= '9') ||
+            (text_[cursor_] >= 'a' && text_[cursor_] <= 'z'))) {
+      ++cursor_;
+    }
+    expect(cursor_ > start, "expected a codec name");
+    return text_.substr(start, cursor_ - start);
+  }
+
+  void take(char expected)
+  {
+    expect(cursor_ < text_.size() && text_[cursor_] == expected,
+           std::string{"expected '"} + expected + "'");
+    ++cursor_;
+  }
+
+  [[nodiscard]] std::shared_ptr<CodecSpec const> parse_spec()
+  {
+    std::string_view const name = take_name();
+    if (name == "plain") { return plain_spec(); }
+    if (name == "for_bitpack") { return for_bitpack_spec(); }
+    if (name == "delta_bitpack") { return delta_bitpack_spec(); }
+    if (name == "linear") { return linear_spec(); }
+    expect(name == "rle", "unknown codec name '" + std::string{name} + "'");
+
+    take('(');
+    std::shared_ptr<CodecSpec const> run_values = parse_spec();
+    take(',');
+    std::shared_ptr<CodecSpec const> run_ends = parse_spec();
+    take(')');
+    return rle_spec(std::move(run_values), std::move(run_ends));
+  }
+
+  std::string_view text_;
+  std::size_t cursor_ = 0;
+};
+
+}  // namespace
+
+std::shared_ptr<CodecSpec const> parse_codec_spec(std::string_view text)
+{ return CodecSpecParser{text}.parse(); }
 
 }  // namespace dbcompiler

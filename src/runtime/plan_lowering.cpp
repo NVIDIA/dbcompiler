@@ -15,6 +15,7 @@
 #include "concrete_operator_blueprints.hpp"
 
 #include <dbcompiler/catalog.hpp>
+#include <dbcompiler/codegen/access_plan.hpp>
 #include <dbcompiler/error.hpp>
 #include <dbcompiler/llvm/filter.hpp>
 #include <dbcompiler/llvm/groupby.hpp>
@@ -38,7 +39,9 @@
 #include <algorithm>
 #include <iterator>
 #include <memory>
+#include <numeric>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <utility>
 #include <variant>
@@ -154,10 +157,10 @@ class JoinColumnRefCollector : public RecursiveExpressionVisitor {
 };
 
 /**
- * @brief Describes columns the driver has already established are plain and un-indirected.
+ * @brief Describes columns an operator writes out as plain, un-indirected buffers.
  *
- * `resolve_projection` rejects every other encoding, and the local groupby writes its output as
- * plain buffers, so a column's type is all there is left to say about it here.
+ * The groupby and reduce extracts build their output that way whatever their input looked like, so
+ * a column's type is all there is left to say about it here.
  */
 [[nodiscard]] std::vector<ColumnDescriptor> plain_descriptors(std::vector<DataType> const& types)
 {
@@ -170,19 +173,21 @@ class JoinColumnRefCollector : public RecursiveExpressionVisitor {
 }
 
 /**
- * @brief Resolves the scan's projected column names to schema indices and their registered types.
+ * @brief Resolves the scan's projected column names to schema indices and column descriptors.
  *
- * Throws LogicError for a name missing from the registered schema and NotImplementedError for a
- * column whose encoding the driver cannot lower yet (the emitters would need the encoded-column
- * metadata that the driver does not plumb through).
+ * The descriptors are the registered schema's own type and encoding, in the scan's projection
+ * order. Whether a consumer can read a shape is checked where that consumer is lowered, not here: a
+ * query may project a column no fragment could decode as long as nothing reads it.
+ *
+ * Throws LogicError for a name missing from the registered schema.
  */
 void resolve_projection(TableScanNode const& scan,
                         std::vector<CatalogColumnSchema> const& schema,
                         std::vector<SizeType>& projection,
-                        std::vector<DataType>& projected_types)
+                        std::vector<ColumnDescriptor>& projected_columns)
 {
   projection.reserve(scan.column_names().size());
-  projected_types.reserve(scan.column_names().size());
+  projected_columns.reserve(scan.column_names().size());
   for (std::string const& column_name : scan.column_names()) {
     SizeType schema_idx = 0;
     for (; schema_idx < schema.size(); ++schema_idx) {
@@ -192,12 +197,9 @@ void resolve_projection(TableScanNode const& scan,
       throw LogicError{"compile_plan: column '" + column_name + "' is not part of table '" +
                        scan.table_name() + "'"};
     }
-    CatalogColumnSchema const& column_schema = schema[schema_idx];
-    DBCOMPILER_EXPECTS(column_schema.value_spec->is_plain() && !column_schema.has_pos_list,
-                       "compile_plan does not support encoded scan columns yet",
-                       NotImplementedError);
     projection.push_back(schema_idx);
-    projected_types.push_back(schema[schema_idx].type);
+    projected_columns.push_back(
+      make_column_descriptor(schema[schema_idx].type, schema[schema_idx].encoding));
   }
 }
 
@@ -346,12 +348,123 @@ struct LoweredPlan {
   std::vector<ColumnDescriptor> columns;
   /// Per-column pipeline endpoints whose storage is referenced in place.
   std::vector<std::vector<PipelineId>> column_provenance;
+  /// Scanned name of each column, carried only so errors can name the column a query wrote. Empty
+  /// for a computed column, and empty as a whole where no name reached this point.
+  std::vector<std::string> column_names;
 };
 
 struct ReusableMaterialization {
   PipelineId sink_pipeline_id;
   std::vector<ColumnDescriptor> columns;
+  std::vector<std::string> column_names;
 };
+
+/// Identifies a column in an error message, by the name it was scanned under where one is known.
+[[nodiscard]] std::string describe_column(LoweredPlan const& plan, SizeType column_idx)
+{
+  std::string description = "column " + std::to_string(column_idx);
+  if (column_idx < plan.column_names.size() && !plan.column_names[column_idx].empty()) {
+    description += " ('" + plan.column_names[column_idx] + "')";
+  }
+  return description;
+}
+
+/// Projects tracked names alongside a column projection, tolerating a plan that has none.
+[[nodiscard]] std::vector<std::string> select_column_names(
+  std::vector<std::string> const& names, std::vector<SizeType> const& column_indices)
+{
+  if (names.empty()) { return {}; }
+  std::vector<std::string> selected;
+  selected.reserve(column_indices.size());
+  for (SizeType const column_idx : column_indices) {
+    selected.push_back(column_idx < names.size() ? names[column_idx] : std::string{});
+  }
+  return selected;
+}
+
+/*
+ * Consumer capability gates.
+ *
+ * An operator asks one of these about its input before lowering commits to code that reads it, so
+ * an unsupported encoding fails with an error naming the column and the operator, rather than
+ * during JIT compilation or not at all -- a precompiled kernel would read packed bits as elements
+ * and answer wrongly. There are three gates because the limits come from unrelated mechanisms:
+ *
+ *   - `expect_column_readable` asks whether code generation can emit a read of the column at a row.
+ *     Both sides of a join qualify: a hasher fragment addresses each side, a residual the probe
+ * side.
+ *   - `expect_dense_buffers` asks whether whole buffers can be moved or compared as dense elements,
+ *     which is what concatenation, the join build's chunk store and the precompiled sort do.
+ *   - `expect_dense_pos_list` asks whether the column's existing position list can be folded into
+ *     the one an operator emits for its selected rows.
+ *
+ * The later sets are contained in the first today, but each moves as its own mechanism gains
+ * codecs, so they stay separate rules instead of levels of one. Where lowering can decode a column
+ * instead of refusing it, it asks `is_directly_readable` and inserts a materialization.
+ */
+
+/// Rejects a column the consumer's generated code cannot read at the current row.
+void expect_column_readable(LoweredPlan const& plan, SizeType column_idx, std::string_view consumer)
+{
+  expect_directly_readable(
+    plan.columns[column_idx],
+    "compile_plan: " + std::string{consumer} + " reads " + describe_column(plan, column_idx));
+}
+
+/// Rejects every column of an input the consumer generates reads for.
+void expect_columns_readable(LoweredPlan const& plan, std::string_view consumer)
+{
+  for (SizeType column_idx = 0; column_idx < plan.columns.size(); ++column_idx) {
+    expect_column_readable(plan, column_idx, consumer);
+  }
+}
+
+/**
+ * @brief Rejects a column whose buffers a consumer moves or compares but cannot decode.
+ *
+ * A dense position list is still fine: these consumers follow one, they just cannot unpack a codec
+ * behind or within it.
+ */
+void expect_dense_buffers(LoweredPlan const& plan, SizeType column_idx, std::string_view consumer)
+{
+  ColumnDescriptor const& column = plan.columns[column_idx];
+  DBCOMPILER_EXPECTS(column.value_spec->is_plain() && column.pos_list_spec->is_plain(),
+                     "compile_plan: " + std::string{consumer} + " needs uncompressed buffers for " +
+                       describe_column(plan, column_idx) + ", which holds " +
+                       column.encoding().describe(),
+                     NotImplementedError);
+}
+
+/**
+ * @brief Rejects a column whose existing position list a consumer folds but cannot decode.
+ *
+ * An operator that selects rows emits them as a position list over its input, and
+ * `compose_table_pos_list` folds that into whatever position list each column already had. The fold
+ * reads the existing entries as dense elements, which is a narrower rule than reading the column:
+ * generated code reaches a value behind FOR-bitpacked dictionary codes through a decoder, so
+ * `expect_column_readable` alone would let such a column reach an operator that then fails while
+ * assembling its output.
+ *
+ * A column with no position list carries the plain spec and so passes trivially.
+ */
+void expect_dense_pos_list(LoweredPlan const& plan, SizeType column_idx, std::string_view consumer)
+{
+  ColumnDescriptor const& column = plan.columns[column_idx];
+  DBCOMPILER_EXPECTS(column.pos_list_spec->is_plain(),
+                     "compile_plan: " + std::string{consumer} + " composes the " +
+                       column.pos_list_spec->serialize() + " position list of " +
+                       describe_column(plan, column_idx) +
+                       ", which is not supported; materialize the column first",
+                     NotImplementedError);
+}
+
+/// Rejects every column of an input whose rows the consumer selects into a new position list.
+void expect_dense_pos_lists(LoweredPlan const& plan, std::string_view consumer)
+{
+  for (SizeType column_idx = 0; column_idx < plan.columns.size(); ++column_idx) {
+    expect_dense_pos_list(plan, column_idx, consumer);
+  }
+}
 
 [[nodiscard]] std::vector<std::vector<PipelineId>> empty_column_provenance(SizeType num_columns)
 { return std::vector<std::vector<PipelineId>>(num_columns); }
@@ -371,23 +484,58 @@ struct ReusableMaterialization {
   return dependencies;
 }
 
-void mark_materialized(LoweredPlan& plan, std::vector<SizeType> const& column_indices)
+/**
+ * @brief Updates descriptors to the shape `Column::materialize()` actually leaves behind.
+ *
+ * Successful materialization produces plain values; unsupported shapes are rejected here, naming
+ * `consumer` as the caller that wanted them.
+ */
+void mark_materialized(LoweredPlan& plan,
+                       std::vector<SizeType> const& column_indices,
+                       std::string_view consumer)
 {
   DBCOMPILER_EXPECTS(plan.column_provenance.size() == plan.columns.size(),
                      "compile_plan: column provenance must parallel the physical schema");
   for (SizeType const column_idx : column_indices) {
     ColumnDescriptor& column = plan.columns[column_idx];
-    // Column::materialize copies only when a position list is present. A dense non-owning view is
-    // still a view after this operator and must retain its provenance.
-    // Gathering fixed-width StringView words does not copy the varlen bytes they reference, so a
-    // STRING conservatively retains its whole-column provenance. Fixed-width columns become
-    // independent when their position list is gathered into owning data and validity buffers.
-    if (column.has_pos_list && column.type.type_id() != DataType::STRING) {
-      plan.column_provenance[column_idx].clear();
+    if (column.has_pos_list) {
+      DBCOMPILER_EXPECTS(
+        column.pos_list_spec->is_plain() || column.pos_list_spec->kind() == CodecKind::for_bitpack,
+        "compile_plan: " + std::string{consumer} + " cannot follow the " +
+          column.pos_list_spec->serialize() + " position list of " +
+          describe_column(plan, column_idx),
+        NotImplementedError);
+      DBCOMPILER_EXPECTS(column.pos_list_spec->is_plain() || column.value_spec->is_plain(),
+                         "compile_plan: " + std::string{consumer} + " cannot gather " +
+                           column.value_spec->serialize() +
+                           " values through the compressed position list of " +
+                           describe_column(plan, column_idx),
+                         NotImplementedError);
+      DBCOMPILER_EXPECTS(column.value_spec->is_plain() || !column.type.nullable(),
+                         "compile_plan: " + std::string{consumer} +
+                           " cannot decode-gather the nullable " + column.value_spec->serialize() +
+                           " value stream of " + describe_column(plan, column_idx),
+                         NotImplementedError);
+      // Gathering fixed-width StringView words does not copy the varlen bytes they reference, so a
+      // STRING conservatively retains its whole-column provenance. Fixed-width columns become
+      // independent when their position list is gathered into owning data and validity buffers.
+      if (column.type.type_id() != DataType::STRING) { plan.column_provenance[column_idx].clear(); }
+      column.has_pos_list  = false;
+      column.value_spec    = plain_spec();
+      column.pos_list_spec = plain_spec();
+      continue;
     }
-    column.has_pos_list  = false;
-    column.value_spec    = plain_spec();
-    column.pos_list_spec = plain_spec();
+    CodecKind const value_kind = column.value_spec->kind();
+    DBCOMPILER_EXPECTS(value_kind != CodecKind::rle,
+                       "compile_plan: " + std::string{consumer} +
+                         " cannot restore the dense RLE values of " +
+                         describe_column(plan, column_idx),
+                       NotImplementedError);
+    if (!column.value_spec->is_plain()) {
+      column.value_spec = plain_spec();
+      // The decoded values land in a fresh buffer, but a validity mask is left borrowed.
+      if (!column.type.nullable()) { plan.column_provenance[column_idx].clear(); }
+    }
   }
 }
 
@@ -509,13 +657,15 @@ class LoweringContext {
 
   // Aggregation and sort lowering.
   static void validate_groupby_tuning(AggregationNode const& aggregation,
-                                      AggregationNode::Tuning const& tuning);
+                                      AggregationNode::Tuning const& tuning,
+                                      LoweredPlan const& input);
   [[nodiscard]] LoweredPlan lower_two_phase_groupby(AggregationNode const& aggregation,
                                                     LoweredPlan input,
                                                     AggregationNode::Tuning const& tuning);
   [[nodiscard]] LoweredPlan lower_global_only_groupby(AggregationNode const& aggregation,
                                                       LoweredPlan input);
-  void materialize_all(LoweredPlan& input);
+  // Decodes the columns no fragment can read in place, leaving the rest to direct reads.
+  void materialize_unreadable(LoweredPlan& input);
   [[nodiscard]] LoweredPlan lower_aggregation(AggregationNode const& aggregation);
   [[nodiscard]] LoweredPlan lower_sort(SortNode const& sort);
 
@@ -600,13 +750,15 @@ void LoweringContext::validate_column_refs(AggregationNode const& aggregation,
 LoweredPlan LoweringContext::lower_table_scan(TableScanNode const& scan)
 {
   std::vector<SizeType> projection;
-  std::vector<DataType> projected_types;
-  resolve_projection(scan, catalog_.get_schema(scan.table_name()), projection, projected_types);
+  std::vector<ColumnDescriptor> projected_columns;
+  resolve_projection(scan, catalog_.get_schema(scan.table_name()), projection, projected_columns);
   PipelineId const pipeline_id = pipeline_builder_.start(
     std::make_unique<TableScanBlueprint>(scan.table_name(), std::move(projection)));
+  SizeType const num_columns = projected_columns.size();
   return LoweredPlan{pipeline_id,
-                     plain_descriptors(projected_types),
-                     empty_column_provenance(projected_types.size())};
+                     std::move(projected_columns),
+                     empty_column_provenance(num_columns),
+                     scan.column_names()};
 }
 
 void LoweringContext::append_materialize(LoweredPlan& input,
@@ -617,13 +769,15 @@ void LoweringContext::append_materialize(LoweredPlan& input,
   pipeline_builder_.append(
     input.pipeline_id,
     std::make_unique<MaterializeBlueprint>(resolve_columns, collect_provenance(input)));
-  mark_materialized(input, resolve_columns);
+  mark_materialized(input, resolve_columns, "materialization");
 }
 
 LoweredPlan LoweringContext::lower_filter(FilterNode const& filter)
 {
   LoweredPlan input = ensure_open(lower(filter.input()));
   validate_expression(filter.predicate(), input.columns);
+  expect_columns_readable(input, "filter");
+  expect_dense_pos_lists(input, "filter");
   pipeline_builder_.append(
     input.pipeline_id,
     std::make_unique<FilterBlueprint>(emit_filter_bitcode(filter.predicate(), input.columns),
@@ -655,7 +809,7 @@ LoweredPlan LoweringContext::replay_reusable(ReusableMaterialization const& reus
   for (std::vector<PipelineId>& column_provenance : provenance) {
     column_provenance.push_back(reusable.sink_pipeline_id);
   }
-  return LoweredPlan{pipeline_id, reusable.columns, std::move(provenance)};
+  return LoweredPlan{pipeline_id, reusable.columns, std::move(provenance), reusable.column_names};
 }
 
 LoweredPlan LoweringContext::lower_reusable_materialize(
@@ -667,39 +821,39 @@ LoweredPlan LoweringContext::lower_reusable_materialize(
   }
 
   LoweredPlan input = ensure_open(lower(reusable_node.input()));
+  std::vector<SizeType> resolve_columns(input.columns.size());
+  std::iota(resolve_columns.begin(), resolve_columns.end(), SizeType{0});
+  // Record the current owners before materialization detaches the output columns, because the
+  // gather still reads the original buffers during this pipeline.
+  std::vector<PipelineId> source_provenance = collect_provenance(input);
+  mark_materialized(input, resolve_columns, "reusable materialization");
+
   // Reusable materialization must store chunks that later pipelines can safely borrow after the
-  // input pipeline is destroyed.
-  // For fixed-width columns, resolving the position list gathers the actual values. For strings,
-  // that only gathers fixed-width StringView words; long strings still reference bytes in the
-  // original variable-length buffer. The string-column indices tell MaterializeOperator which
-  // columns need the additional `gather_varlen`.
+  // input pipeline is destroyed. Resolving a string column only gathers fixed-width StringView
+  // words; long strings still reference bytes in the original variable-length buffer. The
+  // string-column indices tell MaterializeOperator which columns need the additional
+  // `gather_varlen`.
   std::vector<SizeType> string_columns;
   for (SizeType column_idx = 0; column_idx < input.columns.size(); ++column_idx) {
-    ColumnDescriptor const& column   = input.columns[column_idx];
-    bool const is_string             = column.type.type_id() == DataType::STRING;
-    bool const decodes_dense_values  = column.value_spec->kind() == CodecKind::delta_bitpack;
-    bool const detaches_dense_column = decodes_dense_values && !column.type.nullable();
-
-    DBCOMPILER_EXPECTS(column.has_pos_list || column.value_spec->is_plain() || decodes_dense_values,
-                       "compile_plan: reusable materialization cannot resolve this dense "
-                       "encoded value stream",
+    if (input.columns[column_idx].type.type_id() == DataType::STRING) {
+      string_columns.push_back(column_idx);
+      continue;
+    }
+    DBCOMPILER_EXPECTS(input.column_provenance[column_idx].empty(),
+                       "compile_plan: reusable materialization cannot store " +
+                         describe_column(input, column_idx) +
+                         ", which still borrows the buffers of an earlier pipeline",
                        NotImplementedError);
-    DBCOMPILER_EXPECTS(input.column_provenance[column_idx].empty() || is_string ||
-                         column.has_pos_list || detaches_dense_column,
-                       "compile_plan: reusable materialization cannot detach a dense "
-                       "non-owning fixed-width column from operator state",
-                       NotImplementedError);
-    if (is_string) { string_columns.push_back(column_idx); }
   }
 
-  PipelineId const sink_pipeline_id        = input.pipeline_id;
-  std::vector<DataType> const output_types = column_types(input.columns);
+  PipelineId const sink_pipeline_id = input.pipeline_id;
   pipeline_builder_.finish(
     sink_pipeline_id,
     std::make_unique<ReusableMaterializeBlueprint>(
-      input.columns.size(), std::move(string_columns), collect_provenance(input)),
+      input.columns.size(), std::move(string_columns), std::move(source_provenance)),
     /*retained_provenance=*/{});
-  ReusableMaterialization materialization{sink_pipeline_id, plain_descriptors(output_types)};
+  ReusableMaterialization materialization{
+    sink_pipeline_id, std::move(input.columns), std::move(input.column_names)};
   auto const [materialization_it, did_insert] =
     reusable_materializations_.emplace(&reusable_node, std::move(materialization));
   DBCOMPILER_EXPECTS(did_insert,
@@ -742,7 +896,10 @@ LoweredPlan LoweringContext::select_columns(LoweredPlan input,
     output_columns.push_back(input.columns[column_idx]);
     output_provenance.push_back(input.column_provenance[column_idx]);
   }
-  return LoweredPlan{input.pipeline_id, std::move(output_columns), std::move(output_provenance)};
+  return LoweredPlan{input.pipeline_id,
+                     std::move(output_columns),
+                     std::move(output_provenance),
+                     select_column_names(input.column_names, column_indices)};
 }
 
 LoweredPlan LoweringContext::lower_project(ProjectNode const& project)
@@ -779,14 +936,18 @@ LoweredPlan LoweringContext::lower_project(ProjectNode const& project)
   DBCOMPILER_EXPECTS(input.column_provenance.size() == input.columns.size(),
                      "compile_plan: column provenance must parallel the physical schema");
 
+  expect_columns_readable(input, "project");
+
   std::vector<ProjectColumn> output_mappings;
   std::vector<std::shared_ptr<Expression const>> expressions;
   std::vector<DataType> computed_column_types;
   std::vector<ColumnDescriptor> output_columns;
   std::vector<std::vector<PipelineId>> output_provenance;
+  std::vector<std::string> output_names;
   output_mappings.reserve(project.projections().size());
   output_columns.reserve(project.projections().size());
   output_provenance.reserve(project.projections().size());
+  output_names.reserve(project.projections().size());
 
   for (ProjectNode::Projection const& projection : project.projections()) {
     if (SizeType const* input_column_idx = std::get_if<SizeType>(&projection)) {
@@ -795,6 +956,9 @@ LoweredPlan LoweringContext::lower_project(ProjectNode const& project)
         ProjectColumn{ProjectColumn::Source::input_column, *input_column_idx});
       output_columns.push_back(input.columns[*input_column_idx]);
       output_provenance.push_back(input.column_provenance[*input_column_idx]);
+      output_names.push_back(*input_column_idx < input.column_names.size()
+                               ? input.column_names[*input_column_idx]
+                               : std::string{});
       continue;
     }
 
@@ -818,6 +982,7 @@ LoweredPlan LoweringContext::lower_project(ProjectNode const& project)
     computed_column_types.push_back(output_type);
     output_columns.push_back(ColumnDescriptor{output_type});
     output_provenance.emplace_back();
+    output_names.emplace_back();
   }
 
   pipeline_builder_.append(
@@ -825,7 +990,10 @@ LoweredPlan LoweringContext::lower_project(ProjectNode const& project)
     std::make_unique<ProjectBlueprint>(emit_project_bitcode(expressions, input.columns),
                                        std::move(output_mappings),
                                        std::move(computed_column_types)));
-  return LoweredPlan{input.pipeline_id, std::move(output_columns), std::move(output_provenance)};
+  return LoweredPlan{input.pipeline_id,
+                     std::move(output_columns),
+                     std::move(output_provenance),
+                     std::move(output_names)};
 }
 
 SizeType LoweringContext::key_column_index(std::shared_ptr<Expression const> const& key,
@@ -864,20 +1032,27 @@ void LoweringContext::materialize_join_keys(
   char const* join_name,
   char const* side)
 {
+  std::vector<SizeType> key_columns;
   std::vector<SizeType> materialized_keys;
+  key_columns.reserve(keys.size());
   materialized_keys.reserve(keys.size());
   for (std::shared_ptr<Expression const> const& key : keys) {
     SizeType const column_idx        = key_column_index(key, join_name, side);
     ColumnDescriptor const& column   = input.columns[column_idx];
     bool const needs_materialization = column.has_pos_list || !column.value_spec->is_plain();
+    key_columns.push_back(column_idx);
     if (needs_materialization &&
         std::find(materialized_keys.begin(), materialized_keys.end(), column_idx) ==
           materialized_keys.end()) {
       materialized_keys.push_back(column_idx);
     }
   }
-  if (materialized_keys.empty()) { return; }
-  append_materialize(input, materialized_keys);
+  if (!materialized_keys.empty()) { append_materialize(input, materialized_keys); }
+  // Join build stores keys as dense elements, so verify that materialization produced plain data.
+  std::string const consumer = std::string{join_name} + " " + side + " build key";
+  for (SizeType const column_idx : key_columns) {
+    expect_dense_buffers(input, column_idx, consumer);
+  }
 }
 
 void LoweringContext::materialize_inner_build_columns(
@@ -907,8 +1082,11 @@ void LoweringContext::materialize_inner_build_columns(
       resolve_columns.end();
     if (needs_materialization && not_selected) { resolve_columns.push_back(column_idx); }
   }
-  if (resolve_columns.empty()) { return; }
-  append_materialize(right, resolve_columns);
+  if (!resolve_columns.empty()) { append_materialize(right, resolve_columns); }
+  // The build side concatenates its chunks, which reads every buffer it merges as dense elements.
+  for (SizeType const column_idx : accessed_columns) {
+    expect_dense_buffers(right, column_idx, "inner join build");
+  }
 }
 
 void LoweringContext::describe_all_columns(std::vector<ColumnDescriptor> const& columns,
@@ -934,6 +1112,9 @@ LoweredPlan LoweringContext::lower_build_left_selection_join(
   }
   char const* const join_name = anti ? "anti join" : "semi join";
   materialize_join_keys(left, join.left_keys(), join_name, "left");
+  expect_columns_readable(left, std::string{join_name} + " left input");
+  expect_columns_readable(right, std::string{join_name} + " right input");
+  expect_dense_pos_lists(left, std::string{join_name} + " left input");
 
   EqualityJoinBitcode bitcode = emit_equality_join(
     join.left_keys(), join.right_keys(), join.residual_predicate(), left.columns, right.columns);
@@ -990,9 +1171,16 @@ LoweredPlan LoweringContext::lower_build_left_selection_join(
     column.has_pos_list  = true;
     column.pos_list_spec = plain_spec();
   }
+  std::vector<std::string> output_names = left.column_names;
+  if (projected_column_indices != nullptr) {
+    output_names = select_column_names(left.column_names, *projected_column_indices);
+  }
   std::vector<std::vector<PipelineId>> output_provenance(output_columns.size(),
                                                          std::vector<PipelineId>{left.pipeline_id});
-  return LoweredPlan{emit_pipeline_id, std::move(output_columns), std::move(output_provenance)};
+  return LoweredPlan{emit_pipeline_id,
+                     std::move(output_columns),
+                     std::move(output_provenance),
+                     std::move(output_names)};
 }
 
 LoweredPlan LoweringContext::lower_build_right_selection_join(EqualityJoinNode const& join,
@@ -1005,6 +1193,9 @@ LoweredPlan LoweringContext::lower_build_right_selection_join(EqualityJoinNode c
   validate_join_inputs(join, left, right);
   char const* const join_name = anti ? "anti join" : "semi join";
   materialize_join_keys(right, join.right_keys(), join_name, "right");
+  expect_columns_readable(left, std::string{join_name} + " left input");
+  expect_columns_readable(right, std::string{join_name} + " right input");
+  expect_dense_pos_lists(left, std::string{join_name} + " left input");
 
   EqualityJoinBitcode bitcode = emit_equality_join(
     join.left_keys(), join.right_keys(), join.residual_predicate(), left.columns, right.columns);
@@ -1085,6 +1276,9 @@ LoweredPlan LoweringContext::lower_inner_join(InnerJoinNode const& inner_join,
   // chunks. Normalize every build column generated code or output may access so its descriptor
   // is correct for both runtime paths. Unused columns may safely retain their original layout.
   materialize_inner_build_columns(right, inner_join, right_output_indices);
+  expect_columns_readable(left, "inner join left input");
+  expect_columns_readable(right, "inner join right input");
+  expect_dense_pos_lists(left, "inner join left input");
 
   EqualityJoinBitcode bitcode = emit_equality_join(inner_join.left_keys(),
                                                    inner_join.right_keys(),
@@ -1133,8 +1327,16 @@ LoweredPlan LoweringContext::lower_inner_join(InnerJoinNode const& inner_join,
   output_provenance.insert(output_provenance.end(),
                            right_output_indices.size(),
                            std::vector<PipelineId>{right.pipeline_id});
-  LoweredPlan physical_output{
-    left.pipeline_id, std::move(physical_columns), std::move(output_provenance)};
+  std::vector<std::string> output_names = std::move(left.column_names);
+  output_names.resize(num_left_columns);
+  std::vector<std::string> const right_names =
+    select_column_names(right.column_names, right_output_indices);
+  output_names.insert(output_names.end(), right_names.begin(), right_names.end());
+  output_names.resize(physical_columns.size());
+  LoweredPlan physical_output{left.pipeline_id,
+                              std::move(physical_columns),
+                              std::move(output_provenance),
+                              std::move(output_names)};
 
   std::vector<SizeType> physical_projection;
   physical_projection.reserve(logical_projection.size());
@@ -1161,7 +1363,8 @@ LoweredPlan LoweringContext::lower_inner_join(InnerJoinNode const& inner_join,
 }
 
 void LoweringContext::validate_groupby_tuning(AggregationNode const& aggregation,
-                                              AggregationNode::Tuning const& tuning)
+                                              AggregationNode::Tuning const& tuning,
+                                              LoweredPlan const& input)
 {
   if (tuning.strategy == AggregationNode::GroupbyStrategy::global_only) {
     DBCOMPILER_EXPECTS(aggregation.predicate() == nullptr,
@@ -1169,14 +1372,25 @@ void LoweringContext::validate_groupby_tuning(AggregationNode const& aggregation
                        "the precompiled global accumulate kernel has no filter hook",
                        NotImplementedError);
   }
-  if (tuning.use_dict_preagg) {
+  if (!tuning.use_dict_preagg) { return; }
+  DBCOMPILER_EXPECTS(
+    tuning.strategy == AggregationNode::GroupbyStrategy::local_preagg_then_global,
+    "use_dict_preagg requires the local_preagg_then_global strategy, because a chunk the dict "
+    "fast path cannot handle falls back to the generic preaggregation kernels");
+  // The fast path groups on dictionary codes instead of hashing values, so each key must reach its
+  // values through a position list that the kernel can read as the group id.
+  for (std::shared_ptr<Expression const> const& key : aggregation.key_expressions()) {
+    ColumnRefExpression const* const key_column =
+      dynamic_cast<ColumnRefExpression const*>(key.get());
+    DBCOMPILER_EXPECTS(key_column != nullptr,
+                       "compile_plan: use_dict_preagg needs every group-by key to be a bare "
+                       "reference to a dictionary-encoded column",
+                       NotImplementedError);
     DBCOMPILER_EXPECTS(
-      tuning.strategy == AggregationNode::GroupbyStrategy::local_preagg_then_global,
-      "use_dict_preagg requires the local_preagg_then_global strategy, because a chunk the dict "
-      "fast path cannot handle falls back to the generic preaggregation kernels");
-    throw NotImplementedError{
-      "use_dict_preagg needs dictionary-encoded group-by key columns, but compile_plan lowers "
-      "every scan column as plain (see resolve_projection)"};
+      input.columns[key_column->column_idx()].has_pos_list,
+      "compile_plan: use_dict_preagg needs dictionary-encoded group-by keys, but " +
+        describe_column(input, key_column->column_idx()) + " has no position list",
+      NotImplementedError);
   }
 }
 
@@ -1247,15 +1461,12 @@ LoweredPlan LoweringContext::lower_global_only_groupby(AggregationNode const& ag
                      empty_column_provenance(output_types.size())};
 }
 
-void LoweringContext::materialize_all(LoweredPlan& input)
+void LoweringContext::materialize_unreadable(LoweredPlan& input)
 {
   std::vector<SizeType> resolve_columns;
   resolve_columns.reserve(input.columns.size());
   for (SizeType column_idx = 0; column_idx < input.columns.size(); ++column_idx) {
-    ColumnDescriptor const& column = input.columns[column_idx];
-    if (column.has_pos_list || !column.value_spec->is_plain()) {
-      resolve_columns.push_back(column_idx);
-    }
+    if (!is_directly_readable(input.columns[column_idx])) { resolve_columns.push_back(column_idx); }
   }
   if (resolve_columns.empty()) { return; }
   append_materialize(input, resolve_columns);
@@ -1270,10 +1481,12 @@ LoweredPlan LoweringContext::lower_aggregation(AggregationNode const& aggregatio
   validate_column_refs(aggregation, input.columns);
 
   if (aggregation.key_expressions().empty()) {
-    materialize_all(input);
-    std::vector<DataType> const input_types = column_types(input.columns);
+    // Decoding is only worth an operator pass for a shape no fragment can read at a row, which is
+    // why a dense FOR-bitpacked column reaches the emitter still packed.
+    materialize_unreadable(input);
+    expect_columns_readable(input, "reduce");
     ReduceBitcode bitcode =
-      emit_reduce(aggregation.predicate(), aggregation.aggregates(), input_types);
+      emit_reduce(aggregation.predicate(), aggregation.aggregates(), input.columns);
     std::vector<DataType> output_types = bitcode.output_column_types;
     pipeline_builder_.finish(
       input.pipeline_id,
@@ -1285,7 +1498,9 @@ LoweredPlan LoweringContext::lower_aggregation(AggregationNode const& aggregatio
   }
 
   AggregationNode::Tuning const& tuning = aggregation.tuning();
-  validate_groupby_tuning(aggregation, tuning);
+  validate_groupby_tuning(aggregation, tuning, input);
+  materialize_unreadable(input);
+  expect_columns_readable(input, "group-by");
   if (tuning.strategy == AggregationNode::GroupbyStrategy::global_only) {
     return lower_global_only_groupby(aggregation, std::move(input));
   }
@@ -1296,6 +1511,11 @@ LoweredPlan LoweringContext::lower_sort(SortNode const& sort)
 {
   LoweredPlan input                              = ensure_open(lower(sort.input()));
   std::vector<PipelineId> const input_provenance = collect_provenance(input);
+  // The precompiled sort compares key buffers as dense elements and concatenates every column of a
+  // multi-chunk input, so no column may carry a codec into it.
+  for (SizeType column_idx = 0; column_idx < input.columns.size(); ++column_idx) {
+    expect_dense_buffers(input, column_idx, "sort");
+  }
   std::vector<SortKey> keys;
   keys.reserve(sort.keys().size());
   for (SortNode::Key const& key : sort.keys()) {

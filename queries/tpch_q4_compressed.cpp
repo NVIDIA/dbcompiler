@@ -76,6 +76,7 @@ constexpr int orderdate_hi = 8674;
 
 using dbcompiler::CodecSpec;
 using dbcompiler::ColumnDescriptor;
+using dbcompiler::ColumnEncoding;
 using dbcompiler::DataType;
 using dbcompiler::delta_bitpack_spec;
 using dbcompiler::for_bitpack_spec;
@@ -85,7 +86,6 @@ using dbcompiler::FragmentSide;
 using dbcompiler::linear_spec;
 using dbcompiler::plain_spec;
 using dbcompiler::rle_spec;
-using dbcompiler::queries::ColumnEncoding;
 using dbcompiler::queries::ColumnEncodingPolicy;
 
 /// The projected orders columns as ingested: o_orderkey referenced against a line,

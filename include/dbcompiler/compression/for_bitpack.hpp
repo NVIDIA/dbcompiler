@@ -49,4 +49,55 @@ EncodedSequence encode_for_bitpack(T const* d_values,
                                    rmm::cuda_stream_view stream,
                                    rmm::device_async_resource_ref mr);
 
+/**
+ * @brief Decodes a whole-column FOR + bit-packing payload into a dense device buffer.
+ *
+ * Use `launch_gather_decode_bitpacked_data` instead when a position list selects the rows to
+ * decode. `T` must match the encoded type. Work is asynchronous, so `payload` must remain valid
+ * until the stream reaches the decode.
+ *
+ * @throw LogicError if `payload` is null, `num_rows` is zero, or `metadata.bit_width` exceeds the
+ *        width of `T`.
+ *
+ * @tparam T           Original element type; `int32_t` or `int64_t`.
+ * @param[in] payload  Device pointer to the encoded payload.
+ * @param[in] metadata Reference value and delta width recorded by the encoder.
+ * @param[in] num_rows Number of encoded values; must be positive.
+ * @param[in] stream   CUDA stream for the decode.
+ * @param[in] mr       Device memory resource for the decoded values.
+ *
+ * @return An owning buffer of `num_rows` decoded elements.
+ */
+template <typename T>
+[[nodiscard]] Buffer decode_for_bitpack(void const* payload,
+                                        FixedWidthMetadata metadata,
+                                        SizeType num_rows,
+                                        rmm::cuda_stream_view stream,
+                                        rmm::device_async_resource_ref mr);
+
+/**
+ * @brief Decodes a whole-column FOR + bit-packing payload using a runtime element type.
+ *
+ * INT32 and DATE use `int32_t`; INT64 and DECIMAL64 use `int64_t`.
+ *
+ * @throw NotImplementedError if `type` is not one the codec encodes.
+ * @throw LogicError if `payload` is null, `num_rows` is zero, or `metadata.bit_width` exceeds the
+ *        selected element width.
+ *
+ * @param[in] payload  Device pointer to the encoded payload.
+ * @param[in] metadata Reference value and delta width recorded by the encoder.
+ * @param[in] type     Runtime type of the encoded values.
+ * @param[in] num_rows Number of encoded values; must be positive.
+ * @param[in] stream   CUDA stream for the decode.
+ * @param[in] mr       Device memory resource for the decoded values.
+ *
+ * @return An owning buffer of `num_rows` decoded elements.
+ */
+[[nodiscard]] Buffer decode_for_bitpack(void const* payload,
+                                        FixedWidthMetadata metadata,
+                                        DataType type,
+                                        SizeType num_rows,
+                                        rmm::cuda_stream_view stream,
+                                        rmm::device_async_resource_ref mr);
+
 }  // namespace dbcompiler

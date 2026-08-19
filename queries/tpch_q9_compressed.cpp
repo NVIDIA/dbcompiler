@@ -105,6 +105,7 @@ constexpr dbcompiler::SizeType load_chunk_rows = 200'000'000;
 // through their column descriptors.
 using dbcompiler::CodecSpec;
 using dbcompiler::ColumnDescriptor;
+using dbcompiler::ColumnEncoding;
 using dbcompiler::DataType;
 using dbcompiler::delta_bitpack_spec;
 using dbcompiler::for_bitpack_spec;
@@ -115,7 +116,6 @@ using dbcompiler::linear_spec;
 using dbcompiler::plain_spec;
 using dbcompiler::rle_spec;
 using dbcompiler::SizeType;
-using dbcompiler::queries::ColumnEncoding;
 using dbcompiler::queries::ColumnEncodingPolicy;
 using dbcompiler::queries::make_int64_join_hasher_src;
 

@@ -11,11 +11,14 @@
  */
 
 #include <dbcompiler/codegen/access_plan.hpp>
+#include <dbcompiler/compression/column_encoding.hpp>
 #include <dbcompiler/error.hpp>
 #include <dbcompiler/nvrtc/table.hpp>
 
 #include <algorithm>
 #include <memory>
+#include <string>
+#include <string_view>
 #include <vector>
 
 namespace dbcompiler {
@@ -29,15 +32,41 @@ bool is_emittable_codec(CodecSpec const& spec)
          spec.kind() == CodecKind::linear;
 }
 
+/**
+ * @brief Names the part of a column's shape no generated read covers, empty when one does.
+ *
+ * Sole statement of what `resolve_access` can emit, so the predicate and the throwing gate below
+ * cannot come to disagree about it.
+ */
+std::string unreadable_stream(ColumnDescriptor const& descriptor)
+{
+  if (!is_emittable_codec(*descriptor.value_spec)) {
+    return "a " + descriptor.value_spec->serialize() + " value stream";
+  }
+  if (!is_emittable_codec(*descriptor.pos_list_spec)) {
+    return "a " + descriptor.pos_list_spec->serialize() + " position list";
+  }
+  if (!descriptor.has_pos_list) { return {}; }
+
+  // The row addresses the position list; the value is gathered from the data buffer behind it,
+  // which must therefore be plain and unstaged.
+  if (!descriptor.value_spec->is_plain()) {
+    return "a " + descriptor.value_spec->serialize() + " value stream behind a position list";
+  }
+
+  if (descriptor.pos_list_spec->kind() == CodecKind::linear) {
+    return "a " + descriptor.pos_list_spec->serialize() + " position list to gather through";
+  }
+  return {};
+}
+
 }  // namespace
 
 void validate_column_descriptors(std::vector<ColumnDescriptor> const& descriptors,
                                  std::vector<SizeType> const& preload_columns)
 {
   for (ColumnDescriptor const& descriptor : descriptors) {
-    DBCOMPILER_EXPECTS(descriptor.has_pos_list || descriptor.pos_list_spec->is_plain(),
-                       "validate_column_descriptors: position-list encoding declared on a column "
-                       "without a position list");
+    validate_column_encoding(descriptor.encoding(), "validate_column_descriptors");
   }
   for (SizeType const column_idx : preload_columns) {
     DBCOMPILER_EXPECTS(column_idx < descriptors.size(),
@@ -45,19 +74,24 @@ void validate_column_descriptors(std::vector<ColumnDescriptor> const& descriptor
   }
 }
 
+bool is_directly_readable(ColumnDescriptor const& descriptor)
+{ return unreadable_stream(descriptor).empty(); }
+
+void expect_directly_readable(ColumnDescriptor const& descriptor, std::string_view context)
+{
+  validate_column_encoding(descriptor.encoding(), context);
+  std::string const unreadable = unreadable_stream(descriptor);
+  DBCOMPILER_EXPECTS(
+    unreadable.empty(),
+    "no generated read exists for " + unreadable + " (" + std::string{context} + ")",
+    NotImplementedError);
+}
+
 AccessPlan resolve_access(ColumnDescriptor const& descriptor,
                           ColumnSlots const& slots,
                           bool preloaded)
 {
-  DBCOMPILER_EXPECTS(
-    descriptor.has_pos_list || descriptor.pos_list_spec->is_plain(),
-    "resolve_access: position-list encoding declared on a column without a position list");
-  DBCOMPILER_EXPECTS(is_emittable_codec(*descriptor.value_spec),
-                     "resolve_access: unsupported data buffer codec",
-                     NotImplementedError);
-  DBCOMPILER_EXPECTS(is_emittable_codec(*descriptor.pos_list_spec),
-                     "resolve_access: unsupported position-list codec",
-                     NotImplementedError);
+  expect_directly_readable(descriptor, "resolve_access");
   // The assignment is keyed on the same descriptor, so a slot count that disagrees with the spec's
   // node count means the two were built from different descriptions of this column -- exactly the
   // drift the slot map exists to prevent. Every node after the first would read the wrong slot.
@@ -80,15 +114,6 @@ AccessPlan resolve_access(ColumnDescriptor const& descriptor,
                   .validity_slot = slots.validity};
 
   if (descriptor.has_pos_list) {
-    // The row addresses the position list; the value is gathered from the data buffer behind it,
-    // which must therefore be plain and unstaged.
-    DBCOMPILER_EXPECTS(descriptor.value_spec->is_plain(),
-                       "resolve_access: gathering from a compressed data buffer is not supported",
-                       NotImplementedError);
-
-    DBCOMPILER_EXPECTS(descriptor.pos_list_spec->kind() != CodecKind::linear,
-                       "resolve_access: LINEAR position lists are not supported",
-                       NotImplementedError);
     plan.route    = AccessRoute::gather_pos_list;
     plan.row_slot = {.slot_idx  = slots.pos_list,
                      .preloaded = preloaded,
@@ -99,46 +124,6 @@ AccessPlan resolve_access(ColumnDescriptor const& descriptor,
       .slot_idx = slots.data, .preloaded = preloaded, .codec = descriptor.value_spec->kind()};
   }
   return plan;
-}
-
-std::vector<AccessPlan> make_access_plans_from_index_sets(
-  std::vector<DataType> const& column_types,
-  std::vector<SizeType> const& preload_columns,
-  std::vector<SizeType> const& bitpacked_columns,
-  std::vector<SizeType> const& pos_list_columns)
-{
-  SizeType const num_columns = column_types.size();
-  auto const expect_in_range = [num_columns](SizeType column_idx) {
-    DBCOMPILER_EXPECTS(column_idx < num_columns,
-                       "make_access_plans_from_index_sets: column index has no type");
-  };
-
-  std::vector<ColumnDescriptor> descriptors;
-  descriptors.reserve(column_types.size());
-  for (DataType const type : column_types) {
-    descriptors.push_back(ColumnDescriptor{.type = type});
-  }
-  for (SizeType const column_idx : pos_list_columns) {
-    expect_in_range(column_idx);
-    descriptors[column_idx].has_pos_list = true;
-  }
-  auto const set_codec = [&](std::vector<SizeType> const& column_indices,
-                             std::shared_ptr<CodecSpec const> const& spec) {
-    for (SizeType const column_idx : column_indices) {
-      expect_in_range(column_idx);
-      ColumnDescriptor& descriptor = descriptors[column_idx];
-      if (descriptor.has_pos_list) {
-        descriptor.pos_list_spec = spec;
-      } else {
-        descriptor.value_spec = spec;
-      }
-    }
-  };
-  set_codec(bitpacked_columns, for_bitpack_spec());
-  for (SizeType const column_idx : preload_columns) {
-    expect_in_range(column_idx);
-  }
-  return make_access_plans(descriptors, preload_columns);
 }
 
 std::vector<AccessPlan> make_access_plans(std::vector<ColumnDescriptor> const& descriptors,

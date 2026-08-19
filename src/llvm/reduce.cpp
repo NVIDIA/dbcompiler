@@ -199,10 +199,8 @@ void emit_reduce_aggregate_extract(llvm::Module& module, AggregateLayout const& 
 
 ReduceBitcode emit_reduce(Expression const* predicate,
                           std::vector<AggregationNode::Aggregate> const& aggregates,
-                          std::vector<DataType> const& input_column_types,
-                          std::vector<SizeType> const& preload_columns,
-                          std::vector<SizeType> const& bitpacked_columns,
-                          std::vector<SizeType> const& pos_list_columns)
+                          std::vector<ColumnDescriptor> const& input_columns,
+                          std::vector<SizeType> const& preload_columns)
 {
   DBCOMPILER_EXPECTS(!aggregates.empty(), "emit_reduce requires at least one aggregate");
   // The layout builder deduplicates the aggregates into partial slots and enforces what the
@@ -211,11 +209,7 @@ ReduceBitcode emit_reduce(Expression const* predicate,
 
   // Per-column routing descriptors shared by the aggregate and filter emission below; the
   // DualIndexAccess constructor validates them.
-  std::vector<AccessPlan> const access_info =
-    make_access_plans_from_index_sets(input_column_types,
-                                      preload_columns,
-                                      bitpacked_columns,
-                                      pos_list_columns);
+  std::vector<AccessPlan> const access_info = make_access_plans(input_columns, preload_columns);
 
   // Share the state layout among the four fragments, so they agree on slot addresses by
   // construction.

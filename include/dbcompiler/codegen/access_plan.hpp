@@ -17,6 +17,7 @@
 #include <dbcompiler/plan/column_descriptor.hpp>
 #include <dbcompiler/types.hpp>
 
+#include <string_view>
 #include <vector>
 
 namespace dbcompiler {
@@ -79,6 +80,43 @@ struct AccessPlan {
 void validate_column_descriptors(std::vector<ColumnDescriptor> const& descriptors,
                                  std::vector<SizeType> const& preload_columns);
 
+[[nodiscard]] bool is_directly_readable(ColumnDescriptor const& descriptor);
+
+/**
+ * @brief Throws unless `is_directly_readable` holds for the column.
+ *
+ * `resolve_access` asks this first, and plan lowering asks it before committing to code that reads
+ * the column, so an unsupported encoding fails while the error can still name the column and the
+ * operator that wanted it instead of during JIT compilation.
+ *
+ * @throw LogicError if the descriptor is not well formed.
+ * @throw NotImplementedError if no generated read covers the shape, naming the stream at fault.
+ *
+ * @param[in] descriptor Description of the column.
+ * @param[in] context    Prefix for the error message, naming the caller and the column.
+ */
+void expect_directly_readable(ColumnDescriptor const& descriptor, std::string_view context);
+
+/**
+ * @brief Resolves how one column is read at the operator's current row.
+ *
+ * A position-list-backed column maps its preload and codec state onto its position-list slot: the
+ * indices are what the row addresses, and the values are gathered from the data slot behind them.
+ * Any other column maps that state onto its data slot.
+ *
+ * The caller supplies the column's slot assignment rather than an index into its table, so this
+ * cannot re-derive slot arithmetic of its own: `make_slot_map` stays the only place it lives.
+ *
+ * @throw LogicError if the descriptor declares position-list encoding without a position list, or
+ *        needs a slot the assignment did not give it.
+ * @throw NotImplementedError if `is_directly_readable` is false for the shape.
+ *
+ * @param[in] descriptor Description of the column.
+ * @param[in] slots      The column's slot assignment, from `make_slot_map`.
+ * @param[in] preloaded  Whether the operator stages this column into shared memory.
+ *
+ * @return The resolved access plan.
+ */
 [[nodiscard]] AccessPlan resolve_access(ColumnDescriptor const& descriptor,
                                         ColumnSlots const& slots,
                                         bool preloaded);
@@ -93,11 +131,5 @@ void validate_column_descriptors(std::vector<ColumnDescriptor> const& descriptor
  */
 [[nodiscard]] std::vector<AccessPlan> make_access_plans(
   std::vector<ColumnDescriptor> const& descriptors, std::vector<SizeType> const& preload_columns);
-
-[[nodiscard]] std::vector<AccessPlan> make_access_plans_from_index_sets(
-  std::vector<DataType> const& column_types,
-  std::vector<SizeType> const& preload_columns,
-  std::vector<SizeType> const& bitpacked_columns,
-  std::vector<SizeType> const& pos_list_columns);
 
 }  // namespace dbcompiler

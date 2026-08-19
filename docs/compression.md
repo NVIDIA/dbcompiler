@@ -69,7 +69,7 @@ Plain nodes have no codec-specific metadata. When a plain buffer is staged into 
 
 FOR bit packing stores each value as an unsigned delta from the column minimum and packs those deltas at the smallest width that covers the column's range. The encoded sequence is a single `for_bitpack` leaf. Its payload contains packed words, while `min_val` and `bit_width` live in the slot metadata. A width of zero represents a constant column and needs no payload bits.
 
-The encoder supports `INT32`, `DATE`, `INT64`, and `DECIMAL64`. At ingest, a whole-column FOR-encoded value stream must be non-nullable and have no position list. Operators may later attach a dense position list, and materialization can decode and gather only the selected rows. Generated LLVM and NVRTC readers can decode a direct FOR leaf from global or staged memory.
+The encoder supports `INT32`, `DATE`, `INT64`, and `DECIMAL64`. At ingest, a whole-column FOR-encoded value stream must be non-nullable and have no position list. Operators may later attach a dense position list, and materialization then decodes and gathers only the selected rows; without one it decodes the whole column. Generated LLVM and NVRTC readers can decode a direct FOR leaf from global or staged memory.
 
 Position-list codes may independently use FOR bit packing. This is how dictionary codes are compressed without introducing a separate combined codec.
 
@@ -107,13 +107,17 @@ The dictionary values are currently plain. The codes may be plain, FOR-bitpacked
 
 ## From schema to device memory
 
-`CatalogColumnSchema` records the requested value spec, whether dictionary indirection is present, and the position-list spec. The eager parquet loader first builds the dictionary when requested, then encodes the value stream, and finally encodes the dictionary codes. Compression happens on the GPU after dense parquet data is loaded.
+`CatalogColumnSchema` pairs a column's name and type with a `ColumnEncoding`: the value spec, whether dictionary indirection is present, and the position-list spec. The eager parquet loader first builds the dictionary when requested, then encodes the value stream, and finally encodes the dictionary codes. Compression happens on the GPU after dense parquet data is loaded.
+
+The catalog rejects malformed encodings and partitions whose type or encoding differs from the registered schema.
 
 The NVCOMP-Parquet writer considers dictionary encoding independently for each nonempty column chunk. Fixed-width dictionary values, string end offsets, and UInt32 codes use their typed Cascaded Next presets, while string characters use Snappy. The file scan decodes the dictionary and codes into an ordinary position-list-backed column, then gathers it before returning, so its observable output remains dense and code generation does not need to predict the writer's heuristic.
 
 Query assembly may select an encoding based on input residency. The compressed TPC-H queries keep device-resident RLE run ends plain and delta-bitpack host-resident run ends, which are restored to device memory before search. This policy is resolved to one `ColumnEncoding` before table registration, so the catalog, loader, and code generation remain residency-agnostic.
 
-At execution time, a `ColumnDescriptor` carries the information code generation needs: data type, value spec, position-list presence, and position-list spec. A table can derive descriptors from the sequences its columns actually hold. Query assembly also supplies descriptors to generated fragments; the broader plan layer does not yet derive every operator's descriptors automatically.
+`compile_plan` combines a projected scan column's registered type and encoding into a `ColumnDescriptor`, which is what code generation consumes.
+
+An in-memory scan cannot row-slice compressed values or position lists, so a projection containing either makes the scan emit each partition as one chunk.
 
 ## Compact kernel layout
 
@@ -140,6 +144,12 @@ The generated access path currently supports plain, FOR-bitpacked, and LINEAR va
 
 A `sequential` codec has no generated read and no prospect of one, so a descriptor naming `delta_bitpack` as a whole value stream or position list is refused when the fragment's columns are declared, whether or not any binding reads that column. The refusal names the fix, which is to restore the column with a `MaterializeOperator` first and describe it as what that leaves behind. A `delta_bitpack` leaf nested inside another codec's tree is a different case and stays describable: nothing reads such a column through a fragment, and its owner restores that child before consuming it.
 
+## What `compile_plan` accepts
+
+`compile_plan` validates each operator's inputs before code generation. Operators that read one row at a time use the generated-access rules above. Operators that move or compare whole buffers, such as sort, concatenation, and join build, require plain streams. Operators that select rows -- a filter, and the probe side of every join -- emit them as a position list that is folded into the one each input column already had, and that fold reads the existing entries as dense elements, so those columns must have a plain position list. Where lowering already knows to decode first, as it does for a join key and an inner-join build column, it inserts a materialization and continues with what that leaves behind. Anywhere else an unsupported shape fails with an error naming the column and consumer.
+
+General automatic decode placement is not implemented. For example, a filter can leave encoded values behind a position list that a later projection cannot read, so compilation rejects that plan.
+
 ## Worked example
 
 Consider an `INT64` column with one million rows and 40,000 runs. The RLE encoder produces the spec `rle(plain,plain)` and an `EncodedSequence` with three slots: an empty root carrying `num_runs = 40000`, a dense 40,000-entry run-values buffer, and a 40,001-entry run-ends buffer.
@@ -159,4 +169,4 @@ The data model is more general than the combinations currently executed:
 - Generic generated reads support plain, FOR-bitpacked, and LINEAR values, plus dictionary-style gathers into plain values. Neither RLE nor `delta_bitpack` is decoded by the generic reader.
 - RLE encoding and materialization support non-nullable `INT64` with plain, or LINEAR run values, and plain or delta-bitpacked run ends. A cascade under the run values is not supported, because both children are addressed at a fixed pre-order offset.
 - `delta_bitpack` is restored whole before use rather than read in place, and only where a consumer needs the elements. `AccessClass` and subtree operations provide the representation needed for selective decoding, but automatic decode placement is not part of the current plan layer.
-- Some query and LLVM assembly paths still construct descriptors or codec index sets explicitly. The slot map and access resolver keep their layout and routing decisions centralized once those descriptions are provided.
+- Some assembly paths construct descriptors explicitly; all emitters still use descriptors and the shared access resolver.

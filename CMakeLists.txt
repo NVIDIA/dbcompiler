@@ -155,6 +155,7 @@ add_library(dbcompiler
   src/codegen/fragment_builder.cpp
   src/codegen/slot_map.cpp
   src/compression/codec_spec.cpp
+  src/compression/column_encoding.cpp
   src/compression/delta_bitpack.cu
   src/compression/dictionary.cu
   src/compression/encoded_sequence.cpp

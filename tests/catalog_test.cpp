@@ -34,7 +34,22 @@ using dbcompiler::Table;
 using dbcompiler::test::make_int32_partition;
 using dbcompiler::test::read_int32_column;
 
-class CatalogTest : public dbcompiler::test::TestWithRmm {};
+class CatalogTest : public dbcompiler::test::TestWithRmm {
+ protected:
+  std::unique_ptr<Column> dict_column()
+  {
+    return dbcompiler::test::make_dict_int32_column(
+      {10, 20}, {0, 1, 1, 0}, /*bitpack_codes=*/true, stream(), mr());
+  }
+
+  static std::unique_ptr<Table> make_partition(std::unique_ptr<Column> column)
+  {
+    dbcompiler::SizeType const num_rows = column->num_rows();
+    std::vector<std::unique_ptr<Column>> columns;
+    columns.push_back(std::move(column));
+    return std::make_unique<Table>(num_rows, std::move(columns));
+  }
+};
 
 TEST_F(CatalogTest, RegisterWithoutAppendHasEmptyPartitions)
 {
@@ -102,9 +117,49 @@ TEST_F(CatalogTest, RegisterCodesEncodingWithoutADictionaryThrows)
   EXPECT_THROW(catalog.register_table("t",
                                       {{"a",
                                         DataType{DataType::INT32},
-                                        dbcompiler::plain_spec(),
-                                        /*has_pos_list=*/false,
-                                        dbcompiler::for_bitpack_spec()}}),
+                                        {dbcompiler::plain_spec(),
+                                         /*has_pos_list=*/false,
+                                         dbcompiler::for_bitpack_spec()}}}),
+               dbcompiler::LogicError);
+}
+
+TEST_F(CatalogTest, AppendMatchingEncodedPartition)
+{
+  dbcompiler::Catalog catalog;
+  catalog.register_table("t",
+                         {{"a",
+                           DataType{DataType::INT32},
+                           {dbcompiler::plain_spec(),
+                            /*has_pos_list=*/true,
+                            dbcompiler::for_bitpack_spec()}}});
+
+  catalog.append_partition("t", make_partition(dict_column()));
+  EXPECT_EQ(catalog.get_partitions("t").size(), 1u);
+}
+
+TEST_F(CatalogTest, AppendValueCodecMismatchThrows)
+{
+  dbcompiler::Catalog catalog;
+  catalog.register_table("t", {{"a", DataType{DataType::INT32}, {dbcompiler::for_bitpack_spec()}}});
+  EXPECT_THROW(catalog.append_partition("t", make_int32_partition(0, 4, stream())),
+               dbcompiler::LogicError);
+}
+
+TEST_F(CatalogTest, AppendMissingPositionListThrows)
+{
+  dbcompiler::Catalog catalog;
+  catalog.register_table(
+    "t", {{"a", DataType{DataType::INT32}, {dbcompiler::plain_spec(), /*has_pos_list=*/true}}});
+  EXPECT_THROW(catalog.append_partition("t", make_int32_partition(0, 4, stream())),
+               dbcompiler::LogicError);
+}
+
+TEST_F(CatalogTest, AppendPositionListCodecMismatchThrows)
+{
+  dbcompiler::Catalog catalog;
+  catalog.register_table(
+    "t", {{"a", DataType{DataType::INT32}, {dbcompiler::plain_spec(), /*has_pos_list=*/true}}});
+  EXPECT_THROW(catalog.append_partition("t", make_partition(dict_column())),
                dbcompiler::LogicError);
 }
 

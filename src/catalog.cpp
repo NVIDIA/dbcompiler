@@ -11,11 +11,15 @@
  */
 
 #include <dbcompiler/catalog.hpp>
+#include <dbcompiler/compression/column_encoding.hpp>
 #include <dbcompiler/error.hpp>
+#include <dbcompiler/plan/column_descriptor.hpp>
 
 #include <limits>
+#include <string>
 #include <unordered_set>
 #include <utility>
+#include <vector>
 
 namespace dbcompiler {
 namespace {
@@ -32,13 +36,7 @@ void validate_schema(std::vector<CatalogColumnSchema> const& schema)
                        "Catalog::register_table: column names must be non-empty");
     auto const [_, inserted] = seen_names.insert(col.name);
     DBCOMPILER_EXPECTS(inserted, "Catalog::register_table: duplicate column name");
-    DBCOMPILER_EXPECTS(col.value_spec != nullptr && col.pos_list_spec != nullptr,
-                       "Catalog::register_table: column encodings must not be null");
-    // The same rule `validate_column_descriptors` applies downstream: an encoding for codes that
-    // do not exist is a declaration that means nothing, and reads as one that was meant to.
-    DBCOMPILER_EXPECTS(col.has_pos_list || col.pos_list_spec->is_plain(),
-                       "Catalog::register_table: position-list encoding declared on a column that "
-                       "is not dictionary-encoded");
+    validate_column_encoding(col.encoding, "Catalog::register_table, column '" + col.name + "'");
   }
 }
 
@@ -68,7 +66,7 @@ void Catalog::register_file_table(std::string table_name,
   column_names.reserve(schema.size());
   column_types.reserve(schema.size());
   for (auto const& col : schema) {
-    DBCOMPILER_EXPECTS(col.value_spec->is_plain() && !col.has_pos_list,
+    DBCOMPILER_EXPECTS(!col.encoding.is_encoded(),
                        "Catalog::register_file_table: file-backed columns must be unencoded; the "
                        "streaming scan emits dense columns only",
                        NotImplementedError);
@@ -100,10 +98,21 @@ void Catalog::append_partition(std::string const& table_name, std::unique_ptr<Ta
   DBCOMPILER_EXPECTS(
     static_cast<std::size_t>(partition->num_columns()) == schema.size(),
     "Catalog::append_partition: partition column count does not match registered schema");
+  // Queries are compiled against the registered encoding, so a partition in a different shape would
+  // only surface later as generated code reading its buffers the wrong way.
+  std::vector<ColumnDescriptor> const descriptors = partition->column_descriptors();
   for (SizeType col_idx = 0; col_idx < partition->num_columns(); ++col_idx) {
-    DBCOMPILER_EXPECTS(partition->column(col_idx)->type() == schema[col_idx].type,
+    CatalogColumnSchema const& column_schema = schema[col_idx];
+    ColumnDescriptor const& descriptor       = descriptors[col_idx];
+    DBCOMPILER_EXPECTS(descriptor.type == column_schema.type,
                        "Catalog::append_partition: partition column type does not match "
-                       "registered schema");
+                       "registered schema, in table '" +
+                         table_name + "' column '" + column_schema.name + "'");
+    DBCOMPILER_EXPECTS(
+      descriptor.encoding() == column_schema.encoding,
+      "Catalog::append_partition: partition column holds " + descriptor.encoding().describe() +
+        " where the registered schema declares " + column_schema.encoding.describe() +
+        ", in table '" + table_name + "' column '" + column_schema.name + "'");
   }
 
   entry_it->second.partitions.push_back(std::move(partition));

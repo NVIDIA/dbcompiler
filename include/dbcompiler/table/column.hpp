@@ -279,32 +279,7 @@ class Column {
    */
   void reindex(std::shared_ptr<PositionList> pos_list);
 
-  /**
-   * @brief Resolves the position list in place, turning a late-materialized column into a plain
-   *        one.
-   *
-   * Gathers the fixed-width data buffer (and the validity mask, when present) through the position
-   * list so that logical row `i` indexes element `i` directly, then drops the position list. A
-   * string column's variable-length buffer is carried through unchanged: the gathered StringView
-   * words still hold valid offsets into it, so resolving a STRING does not make the column
-   * independent of borrowed varlen storage. Use `gather_varlen` when that ownership boundary is
-   * required.
-   *
-   * A whole-column RLE-encoded column (which is not row-indexable) is first turned into an ordinary
-   * run-values column indexed by a run-index position list via `decode_rle_to_pos_list`, then
-   * resolved by the same fixed-width gather. RLE decode currently supports only INT64 columns and a
-   * dense (uncompressed) position list.
-   *
-   * A FOR_BITPACK-compressed position list is supported when the data buffer is uncompressed: the
-   * gather unpacks each index on the fly. Any other combination of a compressed data buffer and a
-   * compressed position list throws `NotImplementedError`.
-   *
-   * With no position list this is a no-op, except for a LINEAR column, which is decoded whole, and
-   * a non-empty RLE one, which throws `NotImplementedError`.
-   *
-   * @param[in] stream CUDA stream used for allocation and the gather kernels.
-   * @param[in] mr     Device memory resource used to allocate the materialized buffers.
-   */
+  
   void materialize(rmm::cuda_stream_view stream, rmm::device_async_resource_ref mr);
 
   /**

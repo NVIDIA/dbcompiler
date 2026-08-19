@@ -390,8 +390,8 @@ int main(int argc, char** argv)
 
   using dbcompiler::DataType;
 
+  using dbcompiler::ColumnEncoding;
   using dbcompiler::for_bitpack_spec;
-  using dbcompiler::queries::ColumnEncoding;
   dbcompiler::Catalog catalog;
   dbcompiler::queries::register_and_load_tpch(
     &catalog,

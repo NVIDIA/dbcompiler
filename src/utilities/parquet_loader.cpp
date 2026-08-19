@@ -10,6 +10,7 @@
  * its affiliates is strictly prohibited.
  */
 
+#include <dbcompiler/compression/column_encoding.hpp>
 #include <dbcompiler/compression/delta_bitpack.hpp>
 #include <dbcompiler/compression/dictionary.hpp>
 #include <dbcompiler/compression/for_bitpack.hpp>
@@ -229,32 +230,30 @@ std::unique_ptr<Table> compress_partition(std::unique_ptr<Table> partition,
                                           rmm::cuda_stream_view stream,
                                           rmm::device_async_resource_ref mr)
 {
-  auto const is_encoded = [](CatalogColumnSchema const& column_schema) {
-    return column_schema.has_pos_list || !column_schema.value_spec->is_plain() ||
-           !column_schema.pos_list_spec->is_plain();
+  auto const requests_encoding = [](CatalogColumnSchema const& column_schema) {
+    return column_schema.encoding.is_encoded();
   };
-  if (std::none_of(schema.begin(), schema.end(), is_encoded)) { return partition; }
+  if (std::none_of(schema.begin(), schema.end(), requests_encoding)) { return partition; }
 
   auto const num_rows = partition->num_rows();
   auto columns        = partition->release();
   for (std::size_t col_idx = 0; col_idx < columns.size(); ++col_idx) {
-    CatalogColumnSchema const& column_schema = schema[col_idx];
-    if (!is_encoded(column_schema)) { continue; }
-    DBCOMPILER_EXPECTS(column_schema.has_pos_list || column_schema.pos_list_spec->is_plain(),
-                       "load_parquet_to_catalog: position-list encoding declared on a column that "
-                       "is not dictionary-encoded");
+    ColumnEncoding const& encoding = schema[col_idx].encoding;
+    if (!encoding.is_encoded()) { continue; }
+    validate_column_encoding(encoding,
+                             "load_parquet_to_catalog, column '" + schema[col_idx].name + "'");
 
     // Dictionary encoding first, because it is what decides what the value stream holds: the
     // distinct values, reached through a position list of codes.
-    if (column_schema.has_pos_list) {
-      DBCOMPILER_EXPECTS(column_schema.value_spec->is_plain(),
+    if (encoding.has_pos_list) {
+      DBCOMPILER_EXPECTS(encoding.value_spec->is_plain(),
                          "load_parquet_to_catalog: encoding a dictionary's values is not supported",
                          NotImplementedError);
       build_dict(columns[col_idx].get(), stream, mr);
     }
 
     // Then the value stream, in place, against whatever the dictionary step left there.
-    CodecKind const value_kind = column_schema.value_spec->kind();
+    CodecKind const value_kind = encoding.value_spec->kind();
     if (value_kind == CodecKind::for_bitpack || value_kind == CodecKind::delta_bitpack || value_kind == CodecKind::linear) {
 
       Column const* column = columns[col_idx].get();
@@ -296,7 +295,7 @@ std::unique_ptr<Table> compress_partition(std::unique_ptr<Table> partition,
       DBCOMPILER_EXPECTS(column->type().type_id() == DataType::INT64,
                          "load_parquet_to_catalog: RLE supports only INT64 columns",
                          NotImplementedError);
-      RleSpec const& requested = std::get<RleSpec>(column_schema.value_spec->node());
+      RleSpec const& requested = std::get<RleSpec>(encoding.value_spec->node());
       // RLE emits both streams plain; apply the requested child codecs separately.
       EncodedSequence encoded =
         encode_rle<int64_t>(static_cast<int64_t const*>(column->data()), num_rows, stream, mr);
@@ -329,13 +328,13 @@ std::unique_ptr<Table> compress_partition(std::unique_ptr<Table> partition,
             mr));
       }
       columns[col_idx] = std::make_unique<Column>(column->type(), num_rows, std::move(encoded));
-    } else if (!column_schema.value_spec->is_plain()) {
+    } else if (!encoding.value_spec->is_plain()) {
       throw NotImplementedError{"load_parquet_to_catalog: cannot encode a value stream as " +
-                                column_schema.value_spec->serialize()};
+                                encoding.value_spec->serialize()};
     }
 
     // Finally the codes, which exist only if the dictionary step ran.
-    CodecKind const codes_kind = column_schema.pos_list_spec->kind();
+    CodecKind const codes_kind = encoding.pos_list_spec->kind();
     if (codes_kind == CodecKind::for_bitpack || codes_kind == CodecKind::delta_bitpack) {
       Column* column                             = columns[col_idx].get();
       std::shared_ptr<PositionList> const& codes = column->pos_list();
@@ -353,9 +352,9 @@ std::unique_ptr<Table> compress_partition(std::unique_ptr<Table> partition,
       ColumnContents contents = column->release();
       contents.pos_list       = PositionList::from_encoded(std::move(encoded), num_rows);
       columns[col_idx]        = std::make_unique<Column>(std::move(contents));
-    } else if (!column_schema.pos_list_spec->is_plain()) {
+    } else if (!encoding.pos_list_spec->is_plain()) {
       throw NotImplementedError{"load_parquet_to_catalog: cannot encode a position list as " +
-                                column_schema.pos_list_spec->serialize()};
+                                encoding.pos_list_spec->serialize()};
     }
   }
   return std::make_unique<Table>(num_rows, std::move(columns));

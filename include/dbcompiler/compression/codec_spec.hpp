@@ -14,6 +14,7 @@
 
 #include <memory>
 #include <string>
+#include <string_view>
 #include <variant>
 
 namespace dbcompiler {
@@ -173,6 +174,10 @@ class CodecSpec {
   /// Constructs a node numbered from `preorder_offset`, rebasing its children onto it.
   CodecSpec(Node node, unsigned int preorder_offset);
 
+  /// Returns whether `preorder_offset` names a node of the subtree rooted here.
+  [[nodiscard]] bool contains(unsigned int preorder_offset) const
+  { return preorder_offset >= preorder_offset_ && preorder_offset < preorder_offset_ + num_nodes_; }
+
   /// Returns `spec` if it is already numbered from `preorder_offset`, else a renumbered clone.
   [[nodiscard]] static std::shared_ptr<CodecSpec const> rebase(
     std::shared_ptr<CodecSpec const> const& spec, unsigned int preorder_offset);
@@ -208,5 +213,21 @@ class CodecSpec {
  */
 [[nodiscard]] std::shared_ptr<CodecSpec const> rle_spec(std::shared_ptr<CodecSpec const> run_values,
                                                         std::shared_ptr<CodecSpec const> run_ends);
+
+/**
+ * @brief Parses the canonical serialization of a codec tree, e.g. `rle(for_bitpack,plain)`.
+ *
+ * The accepted grammar is exactly what `CodecSpec::serialize()` produces: a lone leaf name, or an
+ * interior codec name followed by its parenthesized, comma-separated children. Whitespace, unknown
+ * names, a wrong number of children and trailing characters are all rejected, so parsing is the
+ * inverse of serializing rather than a lenient reader of hand-written text.
+ *
+ * @throw LogicError if `text` is not a canonical serialization.
+ *
+ * @param[in] text Serialized codec tree.
+ *
+ * @return The parsed tree, numbered from zero.
+ */
+[[nodiscard]] std::shared_ptr<CodecSpec const> parse_codec_spec(std::string_view text);
 
 }  // namespace dbcompiler

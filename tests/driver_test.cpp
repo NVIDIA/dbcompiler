@@ -776,8 +776,8 @@ TEST_F(DriverTest, RejectsUnsupportedGroupbyTuning)
   AggregationNode const bad_dict{scan, nullptr, aggregates, keys, dict_without_preagg};
   EXPECT_THROW((void)compile_plan(bad_dict, catalog), LogicError);
 
-  // With the right strategy it is still refused, because the driver lowers every scan column as
-  // plain and the dict path would read those plain keys as dictionary codes.
+  // With the right strategy it is still refused, because these keys are plain columns and the dict
+  // path would read their values as dictionary codes.
   AggregationNode::Tuning dict_with_preagg;
   dict_with_preagg.use_dict_preagg = true;
   AggregationNode const unsupported_dict{scan, nullptr, aggregates, keys, dict_with_preagg};
@@ -864,6 +864,152 @@ TEST_F(DriverTest, RejectsInvalidColumnsAgainstCatalog)
 
   ProjectNode const bad_project_column{scan, {2}};
   EXPECT_THROW((void)compile_plan(bad_project_column, catalog), LogicError);
+}
+
+class DriverEncodingContractTest : public DriverTest {
+ protected:
+  Catalog make_encoded_catalog()
+  {
+    Catalog catalog;
+    catalog.register_table("sales",
+                           {{"store",
+                             DataType{DataType::INT32},
+                             {plain_spec(), /*has_pos_list=*/true, for_bitpack_spec()}},
+                            {"amount", DataType{DataType::INT32}, {for_bitpack_spec()}}});
+    std::vector<std::unique_ptr<Column>> columns;
+    columns.push_back(dbcompiler::test::make_dict_int32_column(
+      {10, 20, 30}, {0, 1, 2, 1}, /*bitpack_codes=*/true, stream(), mr()));
+    columns.push_back(
+      dbcompiler::test::make_for_bitpack_int32_column({5, 6, 7, 8}, stream(), mr()));
+    catalog.append_partition("sales", dbcompiler::test::make_table(std::move(columns)));
+    return catalog;
+  }
+
+  static std::shared_ptr<TableScanNode const> make_encoded_scan()
+  { return std::make_shared<TableScanNode>("sales", std::vector<std::string>{"store", "amount"}); }
+};
+
+TEST_F(DriverEncodingContractTest, ReducesEncodedColumnsWithoutDecodingThemFirst)
+{
+  Catalog catalog = make_encoded_catalog();
+
+  auto store  = std::make_shared<ColumnRefExpression>(0u, DataType{DataType::INT32});
+  auto amount = std::make_shared<ColumnRefExpression>(1u, DataType{DataType::INT32});
+  AggregationNode const plan{
+    make_encoded_scan(),
+    std::make_shared<BinaryExpression>(
+      BinaryOperator::LESS, store, std::make_shared<LiteralExpression>(int32_t{30})),
+    {{amount, AggregationNode::AggregateFunction::SUM}},
+    {},
+    AggregationNode::Tuning{}};
+
+  CompiledQuery query           = compile_plan(plan, catalog);
+  std::unique_ptr<Table> result = query.execute(catalog, stream(), mr(), ExecuteOptions{});
+  stream().synchronize();
+  ASSERT_NE(result, nullptr);
+  EXPECT_EQ(read_column<int64_t>(result->column(0), 1, stream())[0], 19);
+}
+
+TEST_F(DriverEncodingContractTest, GroupbyMaterializesUnreadableColumns)
+{
+  Catalog catalog;
+  catalog.register_table("metrics",
+                         {{"key", DataType{DataType::INT32}},
+                          {"amount", DataType{DataType::INT32}, {delta_bitpack_spec()}}});
+  std::vector<std::unique_ptr<Column>> columns;
+  columns.push_back(make_int32_column({1, 1, 2, 2}, stream()));
+  columns.push_back(
+    dbcompiler::test::make_delta_bitpack_int32_column({5, 6, 7, 8}, stream(), mr()));
+  catalog.append_partition("metrics", dbcompiler::test::make_table(std::move(columns)));
+
+  auto scan = std::make_shared<TableScanNode>("metrics", std::vector<std::string>{"key", "amount"});
+  auto key  = std::make_shared<ColumnRefExpression>(0u, DataType{DataType::INT32});
+  auto amount = std::make_shared<ColumnRefExpression>(1u, DataType{DataType::INT32});
+  AggregationNode const plan{scan,
+                             /*predicate=*/nullptr,
+                             {{amount, AggregationNode::AggregateFunction::SUM}},
+                             {key},
+                             AggregationNode::Tuning{}};
+
+  CompiledQuery query           = compile_plan(plan, catalog);
+  std::unique_ptr<Table> result = query.execute(catalog, stream(), mr(), ExecuteOptions{});
+  stream().synchronize();
+  ASSERT_NE(result, nullptr);
+
+  std::vector<int32_t> const keys =
+    read_column<int32_t>(result->column(0), result->num_rows(), stream());
+  std::vector<int64_t> const sums =
+    read_column<int64_t>(result->column(1), result->num_rows(), stream());
+  std::map<int32_t, int64_t> groups;
+  for (SizeType row_idx = 0; row_idx < result->num_rows(); ++row_idx) {
+    groups[keys[row_idx]] = sums[row_idx];
+  }
+  EXPECT_EQ(groups, (std::map<int32_t, int64_t>{{1, 11}, {2, 15}}));
+}
+
+TEST_F(DriverEncodingContractTest, ReusableMaterializationResolvesEncodedColumns)
+{
+  Catalog catalog = make_encoded_catalog();
+
+  // The sink decodes the FOR-bitpacked values and gathers the dictionary through its bitpacked
+  // codes. Later pipelines read the stored chunks as plain buffers, so the sums are only right if
+  // the sink left plain buffers behind.
+  auto store            = std::make_shared<ColumnRefExpression>(0u, DataType{DataType::INT32});
+  auto amount           = std::make_shared<ColumnRefExpression>(1u, DataType{DataType::INT32});
+  auto totals_per_store = std::make_shared<AggregationNode>(
+    std::make_shared<ReusableMaterializeNode>(make_encoded_scan()),
+    /*predicate=*/nullptr,
+    std::vector<AggregationNode::Aggregate>{{amount, AggregationNode::AggregateFunction::SUM}},
+    std::vector<std::shared_ptr<Expression const>>{store},
+    AggregationNode::Tuning{});
+  SortNode const plan{totals_per_store, {{.column_idx = 0}}};
+
+  CompiledQuery query           = compile_plan(plan, catalog);
+  std::unique_ptr<Table> result = query.execute(catalog, stream(), mr(), ExecuteOptions{});
+  stream().synchronize();
+  ASSERT_NE(result, nullptr);
+  ASSERT_EQ(result->num_rows(), 3u);
+  EXPECT_EQ(read_logical_column<int32_t>(*result, 0), (std::vector<int32_t>{10, 20, 30}));
+  EXPECT_EQ(read_logical_column<int64_t>(*result, 1), (std::vector<int64_t>{5, 14, 7}));
+}
+
+TEST_F(DriverEncodingContractTest, RejectsEncodingsItsConsumersCannotRead)
+{
+  Catalog catalog = make_encoded_catalog();
+  auto store      = std::make_shared<ColumnRefExpression>(0u, DataType{DataType::INT32});
+  auto amount     = std::make_shared<ColumnRefExpression>(1u, DataType{DataType::INT32});
+
+  // Restoring the dictionary column keeps the filter legal, so the projection is what fails.
+  auto filtered = std::make_shared<FilterNode>(
+    std::make_shared<MaterializeNode>(make_encoded_scan(), std::vector<SizeType>{0u}),
+    std::make_shared<BinaryExpression>(
+      BinaryOperator::LESS, store, std::make_shared<LiteralExpression>(int32_t{30})));
+  auto incremented_amount = std::make_shared<BinaryExpression>(
+    BinaryOperator::ADD, amount, std::make_shared<LiteralExpression>(int32_t{1}));
+  ProjectNode const projected_after_filter{
+    filtered, std::vector<ProjectNode::Projection>{incremented_amount}};
+  EXPECT_THROW((void)compile_plan(projected_after_filter, catalog), NotImplementedError);
+
+  SortNode const sorted_scan{make_encoded_scan(), {{.column_idx = 1}}};
+  EXPECT_THROW((void)compile_plan(sorted_scan, catalog), NotImplementedError);
+}
+
+TEST_F(DriverEncodingContractTest, RejectsFilteringThroughCompressedDictionaryCodes)
+{
+  Catalog catalog = make_encoded_catalog();
+  auto store      = std::make_shared<ColumnRefExpression>(0u, DataType{DataType::INT32});
+  auto amount     = std::make_shared<ColumnRefExpression>(1u, DataType{DataType::INT32});
+
+  auto filtered = std::make_shared<FilterNode>(
+    make_encoded_scan(),
+    std::make_shared<BinaryExpression>(
+      BinaryOperator::LESS, store, std::make_shared<LiteralExpression>(int32_t{30})));
+  AggregationNode const plan{filtered,
+                             /*predicate=*/nullptr,
+                             {{amount, AggregationNode::AggregateFunction::SUM}},
+                             {},
+                             AggregationNode::Tuning{}};
+  EXPECT_THROW((void)compile_plan(plan, catalog), NotImplementedError);
 }
 
 TEST_F(DriverTest, TableScanNodeValidatesLocally)

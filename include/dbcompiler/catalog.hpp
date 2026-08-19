@@ -13,6 +13,7 @@
 #pragma once
 
 #include <dbcompiler/compression/codec_spec.hpp>
+#include <dbcompiler/compression/column_encoding.hpp>
 #include <dbcompiler/io/nvcomp_parquet.hpp>
 #include <dbcompiler/table/table.hpp>
 #include <dbcompiler/types.hpp>
@@ -29,23 +30,14 @@ namespace dbcompiler {
 /**
  * @brief Schema entry: a column name, its data type, and how its data is encoded.
  *
- * The encoding is the intent recorded at `register_table` time, before any buffer exists; the
- * parquet loader applies it on the device while ingesting, and it is what the column's descriptor
- * says once loaded. Dictionary encoding is spelled as `has_pos_list`: the values become the
- * distinct set and the rows reach them through a position list of codes, whose own encoding is
- * `pos_list_spec`. That composition is why there is no dictionary codec and no
- * dictionary-plus-bitpacking codec -- "dictionary with FOR-bitpacked codes" is two independent
- * fields rather than a third enumerator.
+ * The encoding is declared before any data exists: the parquet loader applies it while ingesting,
+ * `append_partition` refuses partitions in a different shape, and plan lowering passes it on as the
+ * column's `ColumnDescriptor`.
  */
 struct CatalogColumnSchema {
   std::string name;
   DataType type;
-  /// Encoding of the value stream; the dictionary's values when `has_pos_list`.
-  std::shared_ptr<CodecSpec const> value_spec = plain_spec();
-  /// Dictionary-encode the column: distinct values plus a position list of codes.
-  bool has_pos_list = false;
-  /// Encoding of the codes; meaningful only when `has_pos_list`.
-  std::shared_ptr<CodecSpec const> pos_list_spec = plain_spec();
+  ColumnEncoding encoding;
 };
 
 /**
@@ -109,8 +101,8 @@ class Catalog {
   /**
    * @brief Appends a device-resident partition under the given table name.
    *
-   * Validates the partition against the registered schema: `partition->num_columns()` must equal
-   * the schema's column count, and each column's `DataType` must equal `schema[i].type`.
+   * The partition's column count, and every column's `DataType` and `ColumnEncoding`, must match
+   * the registered schema, which is what queries over this table are compiled against.
    *
    * @param[in] table_name Table name.
    * @param[in] partition Device-resident partition to append.

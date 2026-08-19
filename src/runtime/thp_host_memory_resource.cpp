@@ -13,10 +13,12 @@
 #include <dbcompiler/error.hpp>
 #include <dbcompiler/runtime/thp_host_memory_resource.hpp>
 #include <dbcompiler/utilities/helper.hpp>
+#include <dbcompiler/utilities/parse.hpp>
 
 #include <cuda_runtime.h>
 
 #include <sys/mman.h>
+#include <unistd.h>
 
 // MADV_POPULATE_WRITE (Linux 5.14+) prefaults the region's page tables. The conda toolchain builds
 // against an older sysroot that predates it, so define it when the build headers lack it.
@@ -32,6 +34,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <string>
 
@@ -104,6 +107,39 @@ std::size_t anon_huge_pages_for(void const* ptr, std::size_t size)
     }
   }
   return anon_huge_pages;
+}
+
+// Total memory of the NUMA nodes that have CPUs, or 0 when the NUMA sysfs is absent so the caller
+// can fall back to the system-wide total. A coherent GPU's memory appears as a CPU-less node, so
+// summing only CPU-bearing nodes is what separates host RAM from device memory.
+std::size_t cpu_numa_memory_bytes()
+{
+  namespace fs = std::filesystem;
+  std::error_code ec;
+  fs::path const node_root{"/sys/devices/system/node"};
+  if (!fs::is_directory(node_root, ec)) { return 0; }
+
+  std::size_t total_kb = 0;
+  for (auto const& entry : fs::directory_iterator{node_root, ec}) {
+    if (entry.path().filename().string().rfind("node", 0) != 0) { continue; }
+
+    std::ifstream cpulist_file{entry.path() / "cpulist"};
+    std::string cpulist;
+    std::getline(cpulist_file, cpulist);
+    if (cpulist.empty()) { continue; }
+
+    std::ifstream meminfo_file{entry.path() / "meminfo"};
+    std::string line;
+    while (std::getline(meminfo_file, line)) {
+      unsigned long kb = 0;
+      // Per-node line format: "Node 0 MemTotal:       493539248 kB".
+      if (std::sscanf(line.c_str(), "Node %*d MemTotal: %lu kB", &kb) == 1) {
+        total_kb += kb;
+        break;
+      }
+    }
+  }
+  return total_kb * 1024;
 }
 
 }  // namespace
@@ -208,6 +244,34 @@ bool THPHostMemoryResource::do_is_equal(rmm::mr::device_memory_resource const& o
   // while ATS/page-table allocations must not.
   return other_resource != nullptr &&
          cuda_registration_required_ == other_resource->cuda_registration_required_;
+}
+
+std::size_t host_memory_pool_size(std::size_t allocation_alignment)
+{
+  // RMM pool sizes must be 256 B-aligned; upstream THP allocations also need whole-page multiples.
+  constexpr std::size_t pool_memory_alignment = 256;
+  DBCOMPILER_EXPECTS(allocation_alignment >= pool_memory_alignment &&
+                       allocation_alignment % pool_memory_alignment == 0,
+                     "host_memory_pool_size: allocation alignment must be a multiple of 256 B");
+
+  if (char const* const override_bytes = std::getenv("DBCOMPILER_HOST_POOL_BYTES")) {
+    std::size_t const requested = parse_byte_count(override_bytes);
+    DBCOMPILER_EXPECTS(requested >= allocation_alignment,
+                       "DBCOMPILER_HOST_POOL_BYTES must be at least the allocation alignment");
+    return requested / allocation_alignment * allocation_alignment;
+  }
+
+  std::size_t host_bytes = cpu_numa_memory_bytes();
+  if (host_bytes == 0) {
+    long const num_pages = sysconf(_SC_PHYS_PAGES);
+    long const page_size = sysconf(_SC_PAGE_SIZE);
+    DBCOMPILER_EXPECTS(num_pages > 0 && page_size > 0, "host_memory_pool_size: sysconf failed");
+    host_bytes = static_cast<std::size_t>(num_pages) * static_cast<std::size_t>(page_size);
+  }
+
+  // 80% of host RAM (divide first to avoid overflow).
+  std::size_t const eighty_percent = host_bytes / 10 * 8;
+  return eighty_percent / allocation_alignment * allocation_alignment;
 }
 
 }  // namespace dbcompiler

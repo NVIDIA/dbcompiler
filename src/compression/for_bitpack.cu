@@ -11,6 +11,7 @@
  */
 
 #include <dbcompiler/compression/for_bitpack.hpp>
+#include <dbcompiler/compression/for_bitpack_device.cuh>
 #include <dbcompiler/error.hpp>
 #include <dbcompiler/utilities/helper.hpp>
 
@@ -33,6 +34,7 @@ namespace dbcompiler {
 namespace {
 
 constexpr int encode_block_size = 256;
+constexpr int decode_block_size = 128;
 // Grid-stride cap: enough blocks to keep every SM fed without launching one per row on huge
 // columns.
 constexpr uint32_t encode_max_grid = 65535;
@@ -62,6 +64,25 @@ __global__ void pack_kernel(
     for (uint32_t chunk_idx = 0; chunk_idx * 32u < total_bits; ++chunk_idx) {
       uint32_t const chunk = static_cast<uint32_t>(shifted >> (32u * chunk_idx));
       if (chunk != 0u) { atomicOr(packed + word_idx + chunk_idx, chunk); }
+    }
+  }
+}
+
+// Reuses the point decoder used by generated reads.
+template <typename T>
+__global__ void decode_kernel(T* __restrict__ values,
+                              void const* __restrict__ payload,
+                              long long min_val,
+                              unsigned int bit_width,
+                              SizeType num_rows)
+{
+  for (SizeType row_idx = blockIdx.x * blockDim.x + threadIdx.x; row_idx < num_rows;
+       row_idx += static_cast<SizeType>(blockDim.x) * gridDim.x) {
+    unsigned int const idx = static_cast<unsigned int>(row_idx);
+    if constexpr (sizeof(T) == 8) {
+      values[row_idx] = static_cast<T>(decode_for_bitpack_i64(payload, min_val, bit_width, idx));
+    } else {
+      values[row_idx] = static_cast<T>(decode_for_bitpack_i32(payload, min_val, bit_width, idx));
     }
   }
 }
@@ -127,5 +148,51 @@ template EncodedSequence encode_for_bitpack<int64_t>(int64_t const*,
                                                      SizeType,
                                                      rmm::cuda_stream_view,
                                                      rmm::device_async_resource_ref);
+
+template <typename T>
+Buffer decode_for_bitpack(void const* payload,
+                          FixedWidthMetadata metadata,
+                          SizeType num_rows,
+                          rmm::cuda_stream_view stream,
+                          rmm::device_async_resource_ref mr)
+{
+  DBCOMPILER_EXPECTS(payload != nullptr, "decode_for_bitpack: payload must not be null");
+  DBCOMPILER_EXPECTS(num_rows > 0, "decode_for_bitpack: num_rows must be positive");
+  DBCOMPILER_EXPECTS(metadata.bit_width <= 8 * sizeof(T),
+                     "decode_for_bitpack: bit_width is wider than the element type");
+
+  auto decoded = std::make_unique<rmm::device_buffer>(
+    static_cast<std::size_t>(num_rows) * sizeof(T), stream, mr);
+  uint32_t const grid_size = static_cast<uint32_t>(std::min<std::size_t>(
+    divide_round_up<std::size_t>(num_rows, decode_block_size), encode_max_grid));
+  decode_kernel<T><<<grid_size, decode_block_size, 0, stream.value()>>>(
+    static_cast<T*>(decoded->data()), payload, metadata.min_val, metadata.bit_width, num_rows);
+  DBCOMPILER_CUDA_TRY(cudaGetLastError());
+
+  return Buffer{std::move(decoded)};
+}
+
+template Buffer decode_for_bitpack<int32_t>(
+  void const*, FixedWidthMetadata, SizeType, rmm::cuda_stream_view, rmm::device_async_resource_ref);
+template Buffer decode_for_bitpack<int64_t>(
+  void const*, FixedWidthMetadata, SizeType, rmm::cuda_stream_view, rmm::device_async_resource_ref);
+
+Buffer decode_for_bitpack(void const* payload,
+                          FixedWidthMetadata metadata,
+                          DataType type,
+                          SizeType num_rows,
+                          rmm::cuda_stream_view stream,
+                          rmm::device_async_resource_ref mr)
+{
+  switch (type.type_id()) {
+    case DataType::INT32:
+    case DataType::DATE:
+      return decode_for_bitpack<int32_t>(payload, metadata, num_rows, stream, mr);
+    case DataType::INT64:
+    case DataType::DECIMAL64:
+      return decode_for_bitpack<int64_t>(payload, metadata, num_rows, stream, mr);
+    default: throw NotImplementedError{"decode_for_bitpack: this column type is not FOR-bitpacked"};
+  }
+}
 
 }  // namespace dbcompiler

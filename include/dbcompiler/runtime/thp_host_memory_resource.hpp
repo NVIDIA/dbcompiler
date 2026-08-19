@@ -97,4 +97,24 @@ static_assert(cuda::mr::resource_with<THPHostMemoryResource,
                                       cuda::mr::device_accessible,
                                       cuda::mr::host_accessible>);
 
+/**
+ * @brief Returns how many bytes to give a pool that stores tables in host memory.
+ *
+ * Defaults to 80% of host RAM, rounded down to `allocation_alignment`. Only nodes that have CPUs
+ * are counted, because a coherent GPU's memory is exposed as a CPU-less NUMA node and is included
+ * in the system-wide total, which would size the host pool against device memory. The
+ * `DBCOMPILER_HOST_POOL_BYTES` environment variable overrides the result, and accepts a byte count
+ * with an optional unit suffix.
+ *
+ * @param[in] allocation_alignment Allocation granularity of the upstream resource, i.e. the huge
+ *                                 page size for `THPHostMemoryResource`. Must be a multiple of the
+ *                                 256-byte alignment RMM pools require.
+ *
+ * @return Pool size in bytes.
+ *
+ * @throw LogicError if `allocation_alignment` is not a multiple of 256 bytes, an override is
+ *        smaller than one allocation, or host memory cannot be sized.
+ */
+[[nodiscard]] std::size_t host_memory_pool_size(std::size_t allocation_alignment);
+
 }  // namespace dbcompiler

@@ -19,6 +19,9 @@ from dbcompiler.plan import PlanNode
 
 _default_soft_row_limit = 200_000_000
 
+SchemaEntry = tuple[str, object] | tuple[str, object, object]
+"""``(name, DataType)`` for a dense column, or ``(name, DataType, ColumnEncoding)``."""
+
 
 class _ArrowDeviceArrayCapsules:
     """Minimal producer of the Arrow C device data interface PyCapsule protocol."""
@@ -120,20 +123,21 @@ class Session:
     def __init__(self, pool_percent_of_free_memory: int = 50):
         self._core = dbcompiler._native.Session(pool_percent_of_free_memory)
 
-    def register_table(self, table_name: str, schema: Iterable[tuple[str, object]]) -> None:
-        """Declares a table. ``schema`` is an iterable of (column_name, DataType) pairs."""
+    def register_table(self, table_name: str, schema: Iterable[SchemaEntry]) -> None:
+        """Declares a table from :data:`SchemaEntry` columns."""
         self._core.register_table(table_name, list(schema))
 
     def register_file_table(
         self,
         table_name: str,
-        schema: Iterable[tuple[str, object]],
+        schema: Iterable[SchemaEntry],
         paths: Iterable[str],
     ) -> None:
         """Declares a table whose data are file-backed (NVComp-Parquet).
 
         Registration parses and validates the file metadata. Every execution streams the files
-        by row group and decompresses projected columns on the device.
+        by row group and decompresses projected columns on the device. A declared
+        :class:`ColumnEncoding` raises ``NotImplementedError``; the scan only yields dense columns.
         """
         self._core.register_file_table(
             table_name,
@@ -145,19 +149,26 @@ class Session:
         self,
         table_name: str,
         paths: Iterable[str],
-        schema: Iterable[tuple[str, object]] | None = None,
+        schema: Iterable[SchemaEntry] | None = None,
         soft_row_limit: int = _default_soft_row_limit,
+        residency: str = "device",
     ) -> None:
         """Loads parquet files into ``table_name``, registering it first when ``schema`` is given.
 
         The parquet files must contain every registered column name; columns are cast to the
-        registered types while loading.
+        registered types and encoded as the registered ``ColumnEncoding`` asks while loading.
+
+        ``residency`` is ``"device"`` or ``"host"``; a host-resident table lives in
+        device-accessible host memory, which a query reads over the interconnect.
         """
         if schema is not None:
             self.register_table(table_name, schema)
-        self._core.load_parquet(table_name, [str(path) for path in paths], soft_row_limit)
+        self._core.load_parquet(
+            table_name, [str(path) for path in paths], soft_row_limit, residency
+        )
 
-    def table_schema(self, table_name: str) -> list[tuple[str, object]]:
+    def table_schema(self, table_name: str) -> list[tuple[str, object, object]]:
+        """Returns ``(name, DataType, ColumnEncoding)`` triples, as :meth:`register_table` takes."""
         return self._core.table_schema(table_name)
 
     def compile(self, plan: PlanNode) -> CompiledQuery:

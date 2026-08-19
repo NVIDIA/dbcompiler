@@ -108,17 +108,6 @@ struct CmdArguments {
 [[nodiscard]] std::size_t device_memory_pool_size();
 
 /**
- * @brief Returns the host-memory pool size for host-backed table storage.
- *
- * Defaults to 80% of total host RAM, rounded down to the upstream allocation alignment.
- * Overridable via the `DBCOMPILER_HOST_POOL_BYTES` environment variable.
- *
- * @param[in] allocation_alignment Alignment/granularity used by the upstream memory resource.
- * @return Pool size in bytes.
- */
-[[nodiscard]] std::size_t host_memory_pool_size(std::size_t allocation_alignment);
-
-/**
  * @brief Owns the memory resources a query uses and exposes its scratch/storage references.
  *
  * Always holds the device pool , used for all transient load scratch, compression temporaries, and

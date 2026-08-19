@@ -18,6 +18,8 @@
 #include "arrow_c_abi.hpp"
 
 #include <dbcompiler/catalog.hpp>
+#include <dbcompiler/compression/codec_spec.hpp>
+#include <dbcompiler/compression/column_encoding.hpp>
 #include <dbcompiler/compression/compression.hpp>
 #include <dbcompiler/error.hpp>
 #include <dbcompiler/io/io_cache.hpp>
@@ -34,6 +36,7 @@
 #include <dbcompiler/plan/sort.hpp>
 #include <dbcompiler/plan/table_scan.hpp>
 #include <dbcompiler/runtime/driver.hpp>
+#include <dbcompiler/runtime/thp_host_memory_resource.hpp>
 #include <dbcompiler/table/cudf_conversion.hpp>
 #include <dbcompiler/table/table.hpp>
 #include <dbcompiler/types.hpp>
@@ -55,6 +58,7 @@
 #include <nanobind/stl/optional.h>
 #include <nanobind/stl/pair.h>
 #include <nanobind/stl/string.h>
+#include <nanobind/stl/tuple.h>
 #include <nanobind/stl/variant.h>
 #include <nanobind/stl/vector.h>
 
@@ -62,6 +66,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -112,6 +117,30 @@ std::vector<std::shared_ptr<dbcompiler::Expression const>> unwrap_expressions(
 }
 
 /**
+ * @brief Converts a Python schema to catalog entries, requiring the GIL.
+ *
+ * An entry is `(name, DataType)`, which declares a dense unencoded column, or
+ * `(name, DataType, ColumnEncoding)`. Encodings can only be built by the bound `ColumnEncoding`, so
+ * Python cannot express a shape the engine has not already validated.
+ */
+[[nodiscard]] std::vector<dbcompiler::CatalogColumnSchema> to_catalog_schema(
+  nb::sequence const& schema)
+{
+  std::vector<dbcompiler::CatalogColumnSchema> catalog_schema;
+  for (nb::handle const entry : schema) {
+    std::vector<nb::object> const fields = nb::cast<std::vector<nb::object>>(entry);
+    DBCOMPILER_EXPECTS(fields.size() == 2 || fields.size() == 3,
+                       "a schema entry must be (name, DataType) or "
+                       "(name, DataType, ColumnEncoding)");
+    catalog_schema.push_back({nb::cast<std::string>(fields[0]),
+                              nb::cast<DataType>(fields[1]),
+                              fields.size() == 3 ? nb::cast<dbcompiler::ColumnEncoding>(fields[2])
+                                                 : dbcompiler::ColumnEncoding{}});
+  }
+  return catalog_schema;
+}
+
+/**
  * @brief Owns the process execution state used by every bound entry point: the CUDA context /
  * JIT-compiler initialization, an RMM pool over the device, and the Catalog.
  */
@@ -126,39 +155,47 @@ class Session {
   }
 
   void register_table(std::string const& table_name,
-                      std::vector<std::pair<std::string, DataType>> const& schema)
-  { catalog_.register_table(table_name, make_catalog_schema(schema)); }
+                      std::vector<dbcompiler::CatalogColumnSchema> schema)
+  { catalog_.register_table(table_name, std::move(schema)); }
 
   void register_file_table(std::string const& table_name,
-                           std::vector<std::pair<std::string, DataType>> const& schema,
+                           std::vector<dbcompiler::CatalogColumnSchema> schema,
                            std::vector<std::string> const& parquet_paths)
   {
 #ifdef DBCOMPILER_ENABLE_PARQUET
     ensure_staging_mr();
 #endif
-    catalog_.register_file_table(table_name, make_catalog_schema(schema), parquet_paths);
+    catalog_.register_file_table(table_name, std::move(schema), parquet_paths);
   }
 
   void load_parquet(std::string const& table_name,
                     std::vector<std::string> const& parquet_paths,
-                    std::size_t soft_row_limit)
+                    std::size_t soft_row_limit,
+                    std::string const& residency)
   {
     // The parquet-side projection names are the registered schema names.
     std::vector<std::string> column_names;
     for (dbcompiler::CatalogColumnSchema const& column : catalog_.get_schema(table_name)) {
       column_names.push_back(column.name);
     }
-    dbcompiler::load_parquet_to_catalog(
-      catalog_, table_name, parquet_paths, column_names, soft_row_limit, stream(), mr(), mr());
+    dbcompiler::load_parquet_to_catalog(catalog_,
+                                        table_name,
+                                        parquet_paths,
+                                        column_names,
+                                        soft_row_limit,
+                                        stream(),
+                                        mr(),
+                                        storage_mr(residency));
     stream().synchronize();
   }
 
-  [[nodiscard]] std::vector<std::pair<std::string, DataType>> table_schema(
-    std::string const& table_name) const
+  /// Entries are shaped exactly like `register_table` accepts them, so a schema round-trips.
+  [[nodiscard]] std::vector<std::tuple<std::string, DataType, dbcompiler::ColumnEncoding>>
+  table_schema(std::string const& table_name) const
   {
-    std::vector<std::pair<std::string, DataType>> schema;
+    std::vector<std::tuple<std::string, DataType, dbcompiler::ColumnEncoding>> schema;
     for (dbcompiler::CatalogColumnSchema const& column : catalog_.get_schema(table_name)) {
-      schema.emplace_back(column.name, column.type);
+      schema.emplace_back(column.name, column.type, column.encoding);
     }
     return schema;
   }
@@ -175,16 +212,29 @@ class Session {
   { return staging_mr_; }
 
  private:
-  [[nodiscard]] static std::vector<dbcompiler::CatalogColumnSchema> make_catalog_schema(
-    std::vector<std::pair<std::string, DataType>> const& schema)
+  /**
+   * @brief Resolves where a loaded table's persistent buffers live.
+   *
+   * Host storage trades bandwidth for capacity: the pages are device-accessible, so a query reads
+   * them over the interconnect instead of the table having to fit in device memory. Nothing else
+   * about execution changes, which is why this is the only thing residency decides here. Scratch
+   * allocations stay on the device either way.
+   */
+  [[nodiscard]] rmm::device_async_resource_ref storage_mr(std::string const& residency)
   {
-    std::vector<dbcompiler::CatalogColumnSchema> catalog_schema;
-    catalog_schema.reserve(schema.size());
-    for (auto const& [column_name, column_type] : schema) {
-      // Plain, non-dictionary columns: the only encoding the driver can lower today.
-      catalog_schema.push_back({column_name, column_type});
+    if (residency == "device") { return mr(); }
+    DBCOMPILER_EXPECTS(
+      residency == "host",
+      "load_parquet: residency must be 'device' or 'host', not '" + residency + "'");
+    if (host_pool_ == nullptr) {
+      host_mr_ = std::make_unique<dbcompiler::THPHostMemoryResource>();
+      // Initial equal to maximum, so the arena is reserved once instead of growing mid-load.
+      std::size_t const pool_bytes = dbcompiler::host_memory_pool_size(host_mr_->huge_page_size());
+      host_pool_ =
+        std::make_unique<rmm::mr::pool_memory_resource<dbcompiler::THPHostMemoryResource>>(
+          host_mr_.get(), pool_bytes, pool_bytes);
     }
-    return catalog_schema;
+    return *host_pool_;
   }
 
   void ensure_staging_mr()
@@ -204,6 +254,9 @@ class Session {
 
   rmm::mr::cuda_memory_resource cuda_mr_;
   std::unique_ptr<rmm::mr::pool_memory_resource<rmm::mr::cuda_memory_resource>> pool_mr_;
+  // Both null until a host-resident table is loaded; the pool then outlives the tables in it.
+  std::unique_ptr<dbcompiler::THPHostMemoryResource> host_mr_;
+  std::unique_ptr<rmm::mr::pool_memory_resource<dbcompiler::THPHostMemoryResource>> host_pool_;
   // pinned_mr_ and pinned_pool_ are only used when IOCache is not available.
   // If the global I/O cache exists, staging_mr_ references the cache’s pinned pool and both members
   // remain null.
@@ -348,6 +401,45 @@ NB_MODULE(_native, m)
     "type_id"_a,
     "scale"_a    = 0,
     "nullable"_a = false);
+
+  // ------------------------------------------------------------------------------ ColumnEncoding
+  // Codecs are named by their canonical serialization ("plain", "for_bitpack",
+  // "rle(linear,plain)", ...). Python holds the text and C++ owns the grammar and the legal
+  // combinations, so an encoding object exists only if the engine accepted it.
+  nb::class_<dbcompiler::ColumnEncoding>(m, "ColumnEncoding")
+    .def(
+      "__init__",
+      [](dbcompiler::ColumnEncoding* self,
+         std::string const& values,
+         bool has_pos_list,
+         std::string const& codes) {
+        dbcompiler::ColumnEncoding encoding{
+          dbcompiler::parse_codec_spec(values), has_pos_list, dbcompiler::parse_codec_spec(codes)};
+        dbcompiler::validate_column_encoding(encoding, "ColumnEncoding");
+        new (self) dbcompiler::ColumnEncoding{std::move(encoding)};
+      },
+      "values"_a       = "plain",
+      "has_pos_list"_a = false,
+      "codes"_a        = "plain")
+    .def_prop_ro(
+      "values", [](dbcompiler::ColumnEncoding const& self) { return self.value_spec->serialize(); })
+    .def_prop_ro("has_pos_list",
+                 [](dbcompiler::ColumnEncoding const& self) { return self.has_pos_list; })
+    .def_prop_ro(
+      "codes",
+      [](dbcompiler::ColumnEncoding const& self) { return self.pos_list_spec->serialize(); })
+    .def_prop_ro("is_encoded",
+                 [](dbcompiler::ColumnEncoding const& self) { return self.is_encoded(); })
+    .def("__eq__",
+         [](dbcompiler::ColumnEncoding const& self, nb::object const& other) {
+           if (!nb::isinstance<dbcompiler::ColumnEncoding>(other)) { return false; }
+           return self == nb::cast<dbcompiler::ColumnEncoding>(other);
+         })
+    .def("__repr__", [](dbcompiler::ColumnEncoding const& self) {
+      return "ColumnEncoding(values='" + self.value_spec->serialize() +
+             "', has_pos_list=" + (self.has_pos_list ? "True" : "False") + ", codes='" +
+             self.pos_list_spec->serialize() + "')";
+    });
 
   // --------------------------------------------------------------------------------- Expressions
   nb::enum_<dbcompiler::BinaryOperator>(m, "BinaryOperator")
@@ -657,18 +749,33 @@ NB_MODULE(_native, m)
   // ----------------------------------------------------------------------------- Session / query
   nb::class_<Session>(m, "Session")
     .def(nb::init<int32_t>(), "pool_percent_of_free_memory"_a = 50)
-    .def("register_table", &Session::register_table, "table_name"_a, "schema"_a)
-    .def("register_file_table",
-         &Session::register_file_table,
-         "table_name"_a,
-         "schema"_a,
-         "parquet_paths"_a,
-         nb::call_guard<nb::gil_scoped_release>())
+    .def(
+      "register_table",
+      [](Session& self, std::string const& table_name, nb::sequence const& schema) {
+        self.register_table(table_name, to_catalog_schema(schema));
+      },
+      "table_name"_a,
+      "schema"_a)
+    // The schema is converted while the GIL is still held; only the file-metadata pass releases it.
+    .def(
+      "register_file_table",
+      [](Session& self,
+         std::string const& table_name,
+         nb::sequence const& schema,
+         std::vector<std::string> const& parquet_paths) {
+        std::vector<dbcompiler::CatalogColumnSchema> catalog_schema = to_catalog_schema(schema);
+        nb::gil_scoped_release release;
+        self.register_file_table(table_name, std::move(catalog_schema), parquet_paths);
+      },
+      "table_name"_a,
+      "schema"_a,
+      "parquet_paths"_a)
     .def("load_parquet",
          &Session::load_parquet,
          "table_name"_a,
          "parquet_paths"_a,
          "soft_row_limit"_a,
+         "residency"_a = "device",
          nb::call_guard<nb::gil_scoped_release>())
     .def("table_schema", &Session::table_schema, "table_name"_a);
 

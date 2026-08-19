@@ -13,9 +13,11 @@
 #pragma once
 
 #include <dbcompiler/compression/codec_spec.hpp>
+#include <dbcompiler/compression/column_encoding.hpp>
 #include <dbcompiler/types.hpp>
 
 #include <memory>
+#include <utility>
 
 namespace dbcompiler {
 
@@ -34,8 +36,8 @@ namespace dbcompiler {
  *
  * Descriptors are the single source of truth from which `AccessPlan`s and layout slot assignments
  * are derived, so the routing seen by the LLVM and NVRTC backends cannot drift from what the layout
- * builder produced. They are currently constructed by hand at query assembly sites; the plan layer
- * will derive them per operator from its children.
+ * builder produced. A scan's descriptors come from the catalog schema; operators derive theirs from
+ * their children.
  */
 struct ColumnDescriptor {
   DataType type;              ///< Element type; carries schema nullability.
@@ -44,6 +46,19 @@ struct ColumnDescriptor {
   std::shared_ptr<CodecSpec const> value_spec = plain_spec();
   /// Encoding of the position-list stream; meaningful only when `has_pos_list`.
   std::shared_ptr<CodecSpec const> pos_list_spec = plain_spec();
+
+  /// @brief Returns the column's physical layout, without its element type.
+  [[nodiscard]] ColumnEncoding encoding() const
+  { return {value_spec, has_pos_list, pos_list_spec}; }
 };
+
+/// @brief Describes a column of `type` laid out as `encoding`.
+[[nodiscard]] inline ColumnDescriptor make_column_descriptor(DataType type, ColumnEncoding encoding)
+{
+  return ColumnDescriptor{.type          = type,
+                          .has_pos_list  = encoding.has_pos_list,
+                          .value_spec    = std::move(encoding.value_spec),
+                          .pos_list_spec = std::move(encoding.pos_list_spec)};
+}
 
 }  // namespace dbcompiler

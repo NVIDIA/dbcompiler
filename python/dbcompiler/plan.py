@@ -26,6 +26,7 @@ from dbcompiler.expression import (
 
 JoinBuildStrategy = dbcompiler._native.JoinBuildStrategy
 InnerJoinStrategy = dbcompiler._native.InnerJoinStrategy
+GroupbyHashFunction = dbcompiler._native.GroupbyHashFunction
 
 
 @dataclass(frozen=True)
@@ -475,9 +476,10 @@ class InnerJoinNode(PlanNode):
 class AggregationNode(PlanNode):
     """Aggregation over an input plan node, with optional group-by keys and fused predicate.
 
-    ``strategy`` and ``use_dict_preagg`` choose how a grouped aggregation is carried out. They
-    affect only cost, never the result. A keyless aggregation lowers to a single reduce and
-    ignores both.
+    ``strategy``, ``use_dict_preagg``, and ``hash_function`` choose how a grouped aggregation is
+    carried out. ``cardinality_upper_bound`` may name a table scan whose catalog row count bounds
+    the number of final groups. These settings affect only cost, never the result. A keyless
+    aggregation lowers to a single reduce and ignores all of them.
     """
 
     __slots__ = ()
@@ -492,9 +494,17 @@ class AggregationNode(PlanNode):
             dbcompiler._native.GroupbyStrategy.LOCAL_PREAGG_THEN_GLOBAL
         ),
         use_dict_preagg: bool = False,
+        hash_function: GroupbyHashFunction = GroupbyHashFunction.XXHASH32,
+        cardinality_upper_bound: TableScanNode | None = None,
     ):
         aggregate_list = list(aggregates)
         key_list = list(keys)
+        if cardinality_upper_bound is not None and not isinstance(
+            cardinality_upper_bound, TableScanNode
+        ):
+            raise TypeError(
+                "aggregation cardinality_upper_bound must be a TableScanNode or None"
+            )
         expression_builder = _NativeExpressionBuilder(
             {input: dbcompiler._native.ExpressionInputSide.UNSCOPED}
         )
@@ -526,6 +536,12 @@ class AggregationNode(PlanNode):
                 native_keys,
                 strategy,
                 use_dict_preagg,
+                hash_function,
+                (
+                    cardinality_upper_bound.table_name
+                    if cardinality_upper_bound is not None
+                    else None
+                ),
             ),
             [OutputColumn(key.name, key.data_type) for key in key_list]
             + [

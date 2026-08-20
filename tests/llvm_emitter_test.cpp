@@ -339,6 +339,56 @@ TEST(LlvmEmitterTest, GroupbyGlobalAssemblyMetadata)
   EXPECT_EQ(result.final_column_types[4].type_id(), DataType::INT64);
 }
 
+TEST(LlvmEmitterTest, GroupbyIdentityHasherReturnsLowKeyBits)
+{
+  using namespace dbcompiler;
+  DataType const int64_type{DataType::INT64};
+  std::vector<std::shared_ptr<Expression const>> const keys{
+    std::make_shared<ColumnRefExpression>(0u, int64_type)};
+  std::vector<AggregationNode::Aggregate> const aggregates{make_count_star()};
+  std::vector<ColumnDescriptor> const input_columns{{.type = int64_type}};
+
+  GlobalGroupbyBitcode const bitcode = emit_global_groupby(keys,
+                                                           aggregates,
+                                                           input_columns,
+                                                           {},
+                                                           GlobalGroupbyInputMode::fold_rows,
+                                                           AggregationNode::HashFunction::identity);
+  llvm::LLVMContext context;
+  std::unique_ptr<llvm::Module> module = parse_bitcode(bitcode.hasher_source.bitcode, context);
+  EXPECT_FALSE(llvm::verifyModule(*module, &llvm::errs()));
+  llvm::Function const* hasher = module->getFunction("row_hash");
+  ASSERT_NE(hasher, nullptr);
+  llvm::ReturnInst const* return_instruction =
+    llvm::dyn_cast<llvm::ReturnInst>(hasher->back().getTerminator());
+  ASSERT_NE(return_instruction, nullptr);
+  llvm::TruncInst const* identity_hash =
+    llvm::dyn_cast<llvm::TruncInst>(return_instruction->getReturnValue());
+  ASSERT_NE(identity_hash, nullptr);
+  EXPECT_EQ(identity_hash->getName(), "identity_hash");
+  EXPECT_TRUE(identity_hash->getSrcTy()->isIntegerTy(64));
+  EXPECT_TRUE(identity_hash->getDestTy()->isIntegerTy(32));
+}
+
+TEST(LlvmEmitterTest, GroupbyIdentityHasherRejectsCompoundKeys)
+{
+  using namespace dbcompiler;
+  DataType const int64_type{DataType::INT64};
+  std::vector<std::shared_ptr<Expression const>> const keys{
+    std::make_shared<ColumnRefExpression>(0u, int64_type),
+    std::make_shared<ColumnRefExpression>(1u, int64_type)};
+  std::vector<AggregationNode::Aggregate> const aggregates{make_count_star()};
+  std::vector<ColumnDescriptor> const input_columns(2, ColumnDescriptor{.type = int64_type});
+
+  EXPECT_THROW((void)emit_global_groupby(keys,
+                                         aggregates,
+                                         input_columns,
+                                         {},
+                                         GlobalGroupbyInputMode::fold_rows,
+                                         AggregationNode::HashFunction::identity),
+               NotImplementedError);
+}
+
 TEST(LlvmEmitterTest, GroupbyAssemblyRejectsEmptyKeys)
 {
   using namespace dbcompiler;

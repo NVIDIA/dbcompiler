@@ -87,6 +87,8 @@ struct GlobalGroupbyBitcode {
  * from them is the single authority the operator stages from; the non-preaggregation accumulate
  * kernel runs both fragments in one pass and stages the union of the two sets.
  *
+ * `hash_function` selects how each row's key is mapped into the local hash table.
+ *
  * Non-nullable fixed-width keys may be derived expressions and are evaluated for hashing,
  * comparison, and extraction. STRING keys must remain bare column references because runtime
  * varlen ownership handling needs a concrete source column. `keys` must not be empty; keyless
@@ -98,7 +100,8 @@ struct GlobalGroupbyBitcode {
   std::vector<AggregationNode::Aggregate> const& aggregates,
   std::vector<ColumnDescriptor> const& input_columns,
   std::vector<SizeType> const& mapping_preload_columns,
-  std::vector<SizeType> const& aggregate_preload_columns);
+  std::vector<SizeType> const& aggregate_preload_columns,
+  AggregationNode::HashFunction hash_function = AggregationNode::HashFunction::xxhash32);
 
 /**
  * @brief Output interface for a local groupby, used by the subsequent global phase.
@@ -144,6 +147,9 @@ enum class GlobalGroupbyInputMode {
  *
  * `preload_columns` is compiled into the fragments and recorded on their sources, so the
  * GlobalGroupbyCodeContainer built from them is the single authority the operator stages from.
+ *
+ * `hash_function` selects how each row's key is mapped into the global hash table.
+ *
  * `keys` must not be empty; keyless aggregation is emitted by the reduce path instead.
  */
 [[nodiscard]] GlobalGroupbyBitcode emit_global_groupby(
@@ -151,6 +157,7 @@ enum class GlobalGroupbyInputMode {
   std::vector<AggregationNode::Aggregate> const& aggregates,
   std::vector<ColumnDescriptor> const& input_columns,
   std::vector<SizeType> const& preload_columns,
-  GlobalGroupbyInputMode input_mode);
+  GlobalGroupbyInputMode input_mode,
+  AggregationNode::HashFunction hash_function = AggregationNode::HashFunction::xxhash32);
 
 }  // namespace dbcompiler

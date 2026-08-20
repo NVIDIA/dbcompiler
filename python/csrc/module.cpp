@@ -559,6 +559,10 @@ NB_MODULE(_native, m)
     .value("LOCAL_THEN_GLOBAL", dbcompiler::AggregationNode::GroupbyStrategy::local_then_global)
     .value("GLOBAL_ONLY", dbcompiler::AggregationNode::GroupbyStrategy::global_only);
 
+  nb::enum_<dbcompiler::AggregationNode::HashFunction>(m, "GroupbyHashFunction")
+    .value("XXHASH32", dbcompiler::AggregationNode::HashFunction::xxhash32)
+    .value("IDENTITY", dbcompiler::AggregationNode::HashFunction::identity);
+
   nb::enum_<dbcompiler::JoinBuildStrategy>(m, "JoinBuildStrategy")
     .value("BUILD_LEFT", dbcompiler::JoinBuildStrategy::build_left)
     .value("BUILD_RIGHT", dbcompiler::JoinBuildStrategy::build_right);
@@ -712,7 +716,9 @@ NB_MODULE(_native, m)
        std::vector<PyAggregate> const& aggregates,
        std::vector<PyExpression> const& keys,
        dbcompiler::AggregationNode::GroupbyStrategy strategy,
-       bool use_dict_preagg) {
+       bool use_dict_preagg,
+       dbcompiler::AggregationNode::HashFunction hash_function,
+       std::optional<std::string> cardinality_upper_bound_table) {
       std::vector<dbcompiler::AggregationNode::Aggregate> core_aggregates;
       core_aggregates.reserve(aggregates.size());
       for (PyAggregate const& aggregate : aggregates) {
@@ -723,7 +729,11 @@ NB_MODULE(_native, m)
       for (PyExpression const& key : keys) {
         core_keys.push_back(key.expression);
       }
-      dbcompiler::AggregationNode::Tuning const tuning{strategy, use_dict_preagg};
+      dbcompiler::AggregationNode::Tuning tuning;
+      tuning.strategy                      = strategy;
+      tuning.use_dict_preagg               = use_dict_preagg;
+      tuning.hash_function                 = hash_function;
+      tuning.cardinality_upper_bound_table = std::move(cardinality_upper_bound_table);
       return PyPlanNode{
         std::make_shared<dbcompiler::AggregationNode>(input.node,
                                                       predicate ? predicate->expression : nullptr,
@@ -736,7 +746,9 @@ NB_MODULE(_native, m)
     "aggregates"_a,
     "keys"_a,
     "strategy"_a        = dbcompiler::AggregationNode::GroupbyStrategy::local_preagg_then_global,
-    "use_dict_preagg"_a = false);
+    "use_dict_preagg"_a = false,
+    "hash_function"_a   = dbcompiler::AggregationNode::HashFunction::xxhash32,
+    "cardinality_upper_bound_table"_a.none() = nb::none());
 
   m.def(
     "sort_node",

@@ -37,7 +37,9 @@
 #include <dbcompiler/plan/table_scan.hpp>
 
 #include <algorithm>
+#include <cstdint>
 #include <iterator>
+#include <limits>
 #include <memory>
 #include <numeric>
 #include <string>
@@ -659,11 +661,14 @@ class LoweringContext {
   static void validate_groupby_tuning(AggregationNode const& aggregation,
                                       AggregationNode::Tuning const& tuning,
                                       LoweredPlan const& input);
+  [[nodiscard]] SizeType resolve_groupby_cardinality_upper_bound(
+    AggregationNode::Tuning const& tuning) const;
   [[nodiscard]] LoweredPlan lower_two_phase_groupby(AggregationNode const& aggregation,
                                                     LoweredPlan input,
                                                     AggregationNode::Tuning const& tuning);
   [[nodiscard]] LoweredPlan lower_global_only_groupby(AggregationNode const& aggregation,
-                                                      LoweredPlan input);
+                                                      LoweredPlan input,
+                                                      AggregationNode::Tuning const& tuning);
   // Decodes the columns no fragment can read in place, leaving the rest to direct reads.
   void materialize_unreadable(LoweredPlan& input);
   [[nodiscard]] LoweredPlan lower_aggregation(AggregationNode const& aggregation);
@@ -1372,6 +1377,12 @@ void LoweringContext::validate_groupby_tuning(AggregationNode const& aggregation
                        "the precompiled global accumulate kernel has no filter hook",
                        NotImplementedError);
   }
+  if (tuning.hash_function == AggregationNode::HashFunction::identity) {
+    DBCOMPILER_EXPECTS(aggregation.key_expressions().size() == 1 &&
+                         aggregation.key_expressions().front()->type().is_fixed_width(),
+                       "identity groupby hashing requires exactly one fixed-width key",
+                       NotImplementedError);
+  }
   if (!tuning.use_dict_preagg) { return; }
   DBCOMPILER_EXPECTS(
     tuning.strategy == AggregationNode::GroupbyStrategy::local_preagg_then_global,
@@ -1394,6 +1405,18 @@ void LoweringContext::validate_groupby_tuning(AggregationNode const& aggregation
   }
 }
 
+SizeType LoweringContext::resolve_groupby_cardinality_upper_bound(
+  AggregationNode::Tuning const& tuning) const
+{
+  if (!tuning.cardinality_upper_bound_table.has_value()) { return 0; }
+
+  std::uint64_t const row_count = catalog_.num_rows(*tuning.cardinality_upper_bound_table);
+  DBCOMPILER_EXPECTS(row_count <= std::numeric_limits<SizeType>::max(),
+                     "compile_plan: groupby cardinality upper-bound table row count exceeds "
+                     "SizeType");
+  return static_cast<SizeType>(row_count);
+}
+
 // Lower the aggregation node into a local groupby followed by a global groupby.
 // `use_preagg` decides whether the local phase links the shared-memory preaggregation fast path.
 LoweredPlan LoweringContext::lower_two_phase_groupby(AggregationNode const& aggregation,
@@ -1405,7 +1428,8 @@ LoweredPlan LoweringContext::lower_two_phase_groupby(AggregationNode const& aggr
                                                          aggregation.aggregates(),
                                                          input.columns,
                                                          {},
-                                                         {});
+                                                         {},
+                                                         tuning.hash_function);
   // The global phase consumes the local phase's output, so it groups on that table's key
   // positions rather than on the input columns the aggregation was written against.
   // describe_local_output remaps the keys to the local output's leading columns. In
@@ -1417,7 +1441,8 @@ LoweredPlan LoweringContext::lower_two_phase_groupby(AggregationNode const& aggr
                                                             aggregation.aggregates(),
                                                             local_output.columns,
                                                             {},
-                                                            GlobalGroupbyInputMode::merge_partials);
+                                                            GlobalGroupbyInputMode::merge_partials,
+                                                            tuning.hash_function);
 
   std::vector<DataType> output_types = global_bitcode.key_column_types;
   output_types.insert(output_types.end(),
@@ -1433,7 +1458,9 @@ LoweredPlan LoweringContext::lower_two_phase_groupby(AggregationNode const& aggr
   // Its partial output flows directly into the global sink, so the sink adds no second declaration.
   pipeline_builder_.finish(
     input.pipeline_id,
-    std::make_unique<GlobalGroupbyBlueprint>(std::move(global_bitcode), std::vector<PipelineId>{}),
+    std::make_unique<GlobalGroupbyBlueprint>(std::move(global_bitcode),
+                                             std::vector<PipelineId>{},
+                                             resolve_groupby_cardinality_upper_bound(tuning)),
     /*retained_provenance=*/{});
   return LoweredPlan{input.pipeline_id,
                      plain_descriptors(output_types),
@@ -1442,19 +1469,23 @@ LoweredPlan LoweringContext::lower_two_phase_groupby(AggregationNode const& aggr
 
 // Lower the aggregation node into a single global groupby operator.
 LoweredPlan LoweringContext::lower_global_only_groupby(AggregationNode const& aggregation,
-                                                       LoweredPlan input)
+                                                       LoweredPlan input,
+                                                       AggregationNode::Tuning const& tuning)
 {
   GlobalGroupbyBitcode bitcode       = emit_global_groupby(aggregation.key_expressions(),
                                                            aggregation.aggregates(),
                                                            input.columns,
                                                            {},
-                                                           GlobalGroupbyInputMode::fold_rows);
+                                                           GlobalGroupbyInputMode::fold_rows,
+                                                           tuning.hash_function);
   std::vector<DataType> output_types = bitcode.key_column_types;
   output_types.insert(
     output_types.end(), bitcode.final_column_types.begin(), bitcode.final_column_types.end());
   pipeline_builder_.finish(
     input.pipeline_id,
-    std::make_unique<GlobalGroupbyBlueprint>(std::move(bitcode), collect_provenance(input)),
+    std::make_unique<GlobalGroupbyBlueprint>(std::move(bitcode),
+                                             collect_provenance(input),
+                                             resolve_groupby_cardinality_upper_bound(tuning)),
     /*retained_provenance=*/{});
   return LoweredPlan{input.pipeline_id,
                      plain_descriptors(output_types),
@@ -1502,7 +1533,7 @@ LoweredPlan LoweringContext::lower_aggregation(AggregationNode const& aggregatio
   materialize_unreadable(input);
   expect_columns_readable(input, "group-by");
   if (tuning.strategy == AggregationNode::GroupbyStrategy::global_only) {
-    return lower_global_only_groupby(aggregation, std::move(input));
+    return lower_global_only_groupby(aggregation, std::move(input), tuning);
   }
   return lower_two_phase_groupby(aggregation, std::move(input), tuning);
 }

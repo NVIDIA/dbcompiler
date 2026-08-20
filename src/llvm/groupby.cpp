@@ -284,7 +284,8 @@ void emit_groupby_row_equal(llvm::Module& module,
 // incoming row.
 void emit_groupby_row_hash(llvm::Module& module,
                            std::vector<GroupbyKey> const& keys,
-                           std::vector<AccessPlan> const& access_info)
+                           std::vector<AccessPlan> const& access_info,
+                           AggregationNode::HashFunction hash_function)
 {
   auto& context = module.getContext();
   auto* i32_ty  = llvm::Type::getInt32Ty(context);
@@ -308,6 +309,19 @@ void emit_groupby_row_hash(llvm::Module& module,
   llvm::IRBuilder<> builder{entry};
 
   DualIndexAccess access{cols, shared_base, local_idx, global_idx, access_info};
+  if (hash_function == AggregationNode::HashFunction::identity) {
+    DBCOMPILER_EXPECTS(keys.size() == 1 && keys.front().type.is_fixed_width(),
+                       "identity groupby hashing requires exactly one fixed-width key",
+                       NotImplementedError);
+    ExpressionCompiler compiler{builder, access};
+    llvm::Value* value = compiler.compile(*keys.front().expression);
+    DBCOMPILER_EXPECTS(value->getType()->isIntegerTy(32) || value->getType()->isIntegerTy(64),
+                       "identity groupby hashing requires a 32-bit or 64-bit integer key",
+                       NotImplementedError);
+    builder.CreateRet(builder.CreateZExtOrTrunc(value, i32_ty, "identity_hash"));
+    return;
+  }
+
   llvm::Function* hash_helper = nullptr;
   llvm::Value* hash           = llvm::ConstantInt::get(i32_ty, 0);
   for (GroupbyKey const& key : keys) {
@@ -697,7 +711,8 @@ LocalGroupbyBitcode emit_local_groupby(Expression const* predicate,
                                        std::vector<AggregationNode::Aggregate> const& aggregates,
                                        std::vector<ColumnDescriptor> const& input_columns,
                                        std::vector<SizeType> const& mapping_preload_columns,
-                                       std::vector<SizeType> const& aggregate_preload_columns)
+                                       std::vector<SizeType> const& aggregate_preload_columns,
+                                       AggregationNode::HashFunction hash_function)
 {
   std::vector<AccessPlan> const mapping_access_info =
     make_access_plans(input_columns, mapping_preload_columns);
@@ -709,7 +724,7 @@ LocalGroupbyBitcode emit_local_groupby(Expression const* predicate,
   LocalGroupbyBitcode result;
   result.hasher_source =
     emit_symbol_module("row_hash", mapping_preload_columns, [&](llvm::Module& module) {
-      emit_groupby_row_hash(module, groupby_keys, mapping_access_info);
+      emit_groupby_row_hash(module, groupby_keys, mapping_access_info, hash_function);
     });
   result.comparator_source =
     emit_symbol_module("row_equal", mapping_preload_columns, [&](llvm::Module& module) {
@@ -741,7 +756,8 @@ GlobalGroupbyBitcode emit_global_groupby(std::vector<std::shared_ptr<Expression 
                                          std::vector<AggregationNode::Aggregate> const& aggregates,
                                          std::vector<ColumnDescriptor> const& input_columns,
                                          std::vector<SizeType> const& preload_columns,
-                                         GlobalGroupbyInputMode input_mode)
+                                         GlobalGroupbyInputMode input_mode,
+                                         AggregationNode::HashFunction hash_function)
 {
   std::vector<AccessPlan> const access_info  = make_access_plans(input_columns, preload_columns);
   std::vector<GroupbyKey> const groupby_keys = groupby_keys_from_expressions(keys);
@@ -756,7 +772,7 @@ GlobalGroupbyBitcode emit_global_groupby(std::vector<std::shared_ptr<Expression 
 
   GlobalGroupbyBitcode result;
   result.hasher_source = emit_symbol_module("row_hash", preload_columns, [&](llvm::Module& module) {
-    emit_groupby_row_hash(module, groupby_keys, access_info);
+    emit_groupby_row_hash(module, groupby_keys, access_info, hash_function);
   });
   result.comparator_source =
     emit_symbol_module("row_equal", preload_columns, [&](llvm::Module& module) {

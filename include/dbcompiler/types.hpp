@@ -77,6 +77,24 @@ class DataType {
 
   [[nodiscard]] constexpr int32_t scale() const { return scale_; }
 
+  /**
+   * @brief Returns whether values of this type have no variable-length payload.
+   */
+  [[nodiscard]] constexpr bool is_fixed_width() const
+  {
+    switch (type_id_) {
+      case BOOL:
+      case INT32:
+      case INT64:
+      case FLOAT32:
+      case FLOAT64:
+      case DATE:
+      case DECIMAL64: return true;
+      case STRING: return false;
+    }
+    return false;
+  }
+
   constexpr bool operator==(DataType const& other) const
   {
     return type_id_ == other.type_id_ && nullable_ == other.nullable_ &&

@@ -95,7 +95,7 @@ CMAKE_ARGS="-DDBCOMPILER_ENABLE_PARQUET=ON -DDBCOMPILER_NVCOMP_ROOT=/path/to/nvc
 Python query plans live in `queries/` next to their C++ siblings. The shared TPC-H runner loads the required table projections, compiles and times the selected plan, and verifies it against the reference output:
 
 ```bash
-python queries/tpch.py <1|2|3|4|5|6|7|8|9|10|12|14|15|17|19|20|21> <dataset_dir> <reference_dir>
+python queries/tpch.py <1|2|3|4|5|6|7|8|9|10|12|14|15|17|18|19|20|21> <dataset_dir> <reference_dir>
 ```
 
 Use `--input-location file` with a converted NVCOMP-Parquet dataset to stream it during every execution. `--num-threads N` uses the specified number of workers to run pipelines. For device-resident input, `--scan-chunk-rows N` sets the soft row limit used when loading catalog partitions, and the scan later emits one partition per morsel; the option has no effect on the NVComp-Parquet path.

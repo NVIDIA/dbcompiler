@@ -18,6 +18,7 @@
 
 #include <memory>
 #include <optional>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -72,10 +73,20 @@ class AggregationNode : public PlanNode {
   };
 
   /**
+   * @brief Hash function used to place keys into hash tables.
+   */
+  enum class HashFunction {
+    /// Hash every key component with xxHash32, chaining the previous component's hash as its seed.
+    xxhash32,
+    /// Return the low 32 bits of one fixed-width key expression without mixing them.
+    identity,
+  };
+
+  /**
    * @brief Physical settings for carrying out this aggregation.
    *
-   * These choose between implementations that all produce the same result, so a plan stays correct
-   * whichever way they are set -- with the one exception called out on `use_dict_preagg`.
+   * These choose between implementations that all produce the same result when their documented
+   * preconditions hold.
    */
   struct Tuning {
     GroupbyStrategy strategy = GroupbyStrategy::local_preagg_then_global;
@@ -88,6 +99,23 @@ class AggregationNode : public PlanNode {
      * show satisfies this. Requires `local_preagg_then_global`.
      */
     bool use_dict_preagg = false;
+    /**
+     * @brief Hasher function used.
+     *
+     * `identity` supports exactly one fixed-width INT32, INT64, DATE, or DECIMAL64 key. Hash-table
+     * key comparison still resolves collisions, so this setting changes cost but not results.
+     */
+    HashFunction hash_function = HashFunction::xxhash32;
+    /**
+     * @brief Catalog table whose row count bounds the final number of groups.
+     *
+     * Empty uses the aggregate input's row count. When set, `compile_plan` resolves the named
+     * table's current row count and passes it to the global group-by hash table. The caller must
+     * guarantee that the table has at least as many rows as the aggregation has distinct groups.
+     * This is helpful when we group by on a foreign key, so we know the upper bound is the number
+     * of rows of the primary key table.
+     */
+    std::optional<std::string> cardinality_upper_bound_table;
   };
 
   /**

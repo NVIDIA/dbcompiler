@@ -410,12 +410,14 @@ std::unique_ptr<Operator> LocalGroupbyBlueprint::make_operator(
 }
 
 GlobalGroupbyBlueprint::GlobalGroupbyBlueprint(GlobalGroupbyBitcode bitcode,
-                                               std::vector<PipelineId> input_storage_dependencies)
+                                               std::vector<PipelineId> input_storage_dependencies,
+                                               SizeType cardinality_upper_bound)
   : state_size_{bitcode.state_size},
     key_input_column_indices_{std::move(bitcode.key_input_column_indices)},
     key_column_types_{std::move(bitcode.key_column_types)},
     final_column_types_{std::move(bitcode.final_column_types)},
-    input_storage_dependencies_{std::move(input_storage_dependencies)}
+    input_storage_dependencies_{std::move(input_storage_dependencies)},
+    cardinality_upper_bound_{cardinality_upper_bound}
 {
   if (bitcode.has_row_pack) {
     code_ = std::make_unique<GlobalGroupbyCodeContainer>(std::move(bitcode.hasher_source),
@@ -446,8 +448,12 @@ std::vector<PipelineId> GlobalGroupbyBlueprint::execution_dependencies() const
 std::unique_ptr<Operator> GlobalGroupbyBlueprint::make_operator(
   RunContext const& /* context */) const
 {
-  return std::make_unique<GlobalGroupbyOperator>(
-    code_.get(), state_size_, key_input_column_indices_, key_column_types_, final_column_types_);
+  return std::make_unique<GlobalGroupbyOperator>(code_.get(),
+                                                 state_size_,
+                                                 key_input_column_indices_,
+                                                 key_column_types_,
+                                                 final_column_types_,
+                                                 cardinality_upper_bound_);
 }
 
 ReduceBlueprint::ReduceBlueprint(ReduceBitcode bitcode,

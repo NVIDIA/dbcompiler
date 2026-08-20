@@ -57,6 +57,23 @@ class CountingVisitor : public dbcompiler::RecursiveExpressionVisitor {
   }
 };
 
+TEST(DataTypeTest, ReportsFixedWidthTypes)
+{
+  using dbcompiler::DataType;
+
+  EXPECT_TRUE(DataType{DataType::BOOL}.is_fixed_width());
+  EXPECT_TRUE(DataType{DataType::INT32}.is_fixed_width());
+  EXPECT_TRUE(DataType{DataType::INT64}.is_fixed_width());
+  EXPECT_TRUE(DataType{DataType::FLOAT32}.is_fixed_width());
+  EXPECT_TRUE(DataType{DataType::FLOAT64}.is_fixed_width());
+  EXPECT_TRUE(DataType{DataType::DATE}.is_fixed_width());
+  EXPECT_TRUE((DataType{DataType::DECIMAL64, /*scale=*/2}.is_fixed_width()));
+  EXPECT_FALSE(DataType{DataType::STRING}.is_fixed_width());
+
+  EXPECT_TRUE((DataType{DataType::INT32, /*nullable=*/true}.is_fixed_width()));
+  EXPECT_FALSE((DataType{DataType::STRING, /*nullable=*/true}.is_fixed_width()));
+}
+
 TEST(ExpressionTest, CompositeExpressionsRejectNullChildren)
 {
   using namespace dbcompiler;

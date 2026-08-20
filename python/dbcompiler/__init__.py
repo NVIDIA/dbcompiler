@@ -21,6 +21,7 @@ from dbcompiler._native import (
     BinaryOperator,
     ColumnEncoding,
     DataType,
+    GroupbyHashFunction,
     GroupbyStrategy,
     UnaryOperator,
 )
@@ -82,6 +83,7 @@ __all__ = [
     "DataType",
     "Expression",
     "FilterNode",
+    "GroupbyHashFunction",
     "GroupbyStrategy",
     "InnerJoinNode",
     "InnerJoinStrategy",

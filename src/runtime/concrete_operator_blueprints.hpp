@@ -284,7 +284,8 @@ class LocalGroupbyBlueprint : public OperatorBlueprint {
 class GlobalGroupbyBlueprint : public OperatorBlueprint {
  public:
   GlobalGroupbyBlueprint(GlobalGroupbyBitcode bitcode,
-                         std::vector<PipelineId> input_storage_dependencies);
+                         std::vector<PipelineId> input_storage_dependencies,
+                         SizeType cardinality_upper_bound = 0);
 
   [[nodiscard]] CodeContainer* code_container() override;
   [[nodiscard]] bool is_pipeline_sink() const override;
@@ -298,6 +299,7 @@ class GlobalGroupbyBlueprint : public OperatorBlueprint {
   std::vector<DataType> key_column_types_;
   std::vector<DataType> final_column_types_;
   std::vector<PipelineId> input_storage_dependencies_;
+  SizeType cardinality_upper_bound_;
   std::unique_ptr<GlobalGroupbyCodeContainer> code_;
 };
 

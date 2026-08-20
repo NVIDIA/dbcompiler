@@ -580,9 +580,9 @@ TEST_F(DriverTest, CompilesAndExecutesKeylessAggregate)
   }
 }
 
-// The three group-by strategies are different ways of carrying out one logical aggregation, so
-// they have to agree group for group. Run without a predicate because the driver cannot fuse one
-// into global_only yet (covered by RejectsUnsupportedGroupbyTuning below).
+// The three group-by strategies and identity hashing are different ways of carrying out one
+// logical aggregation, so they have to agree group for group. Run without a predicate because the
+// driver cannot fuse one into global_only yet (covered by RejectsUnsupportedGroupbyTuning below).
 TEST_F(DriverTest, GroupbyStrategiesProduceTheSameGroups)
 {
   std::vector<std::vector<int32_t>> store_partitions(2);
@@ -599,22 +599,32 @@ TEST_F(DriverTest, GroupbyStrategiesProduceTheSameGroups)
   std::map<int32_t, GroupExpectation> const expected =
     host_reference(store_partitions, amount_partitions, /*store_limit=*/1000);
 
+  std::vector<AggregationNode::Tuning> tunings;
   for (AggregationNode::GroupbyStrategy const strategy :
        {AggregationNode::GroupbyStrategy::local_preagg_then_global,
         AggregationNode::GroupbyStrategy::local_then_global,
         AggregationNode::GroupbyStrategy::global_only}) {
+    AggregationNode::Tuning tuning;
+    tuning.strategy = strategy;
+    tunings.push_back(tuning);
+  }
+  AggregationNode::Tuning identity_tuning;
+  identity_tuning.strategy                      = AggregationNode::GroupbyStrategy::global_only;
+  identity_tuning.hash_function                 = AggregationNode::HashFunction::identity;
+  identity_tuning.cardinality_upper_bound_table = "sales";
+  tunings.push_back(identity_tuning);
+
+  for (std::size_t tuning_idx = 0; tuning_idx < tunings.size(); ++tuning_idx) {
     auto scan =
       std::make_shared<TableScanNode>("sales", std::vector<std::string>{"store", "amount"});
     auto store  = std::make_shared<ColumnRefExpression>(0u, DataType{DataType::INT32});
     auto amount = std::make_shared<ColumnRefExpression>(1u, DataType{DataType::INT32});
-    AggregationNode::Tuning tuning;
-    tuning.strategy = strategy;
     AggregationNode const plan{scan,
                                /*predicate=*/nullptr,
                                {{amount, AggregationNode::AggregateFunction::SUM},
                                 {nullptr, AggregationNode::AggregateFunction::COUNT}},
                                {store},
-                               tuning};
+                               tunings[tuning_idx]};
 
     CompiledQuery query = compile_plan(plan, catalog);
     // Both partitions hold every key, so every strategy has to merge groups seen in more than one
@@ -624,15 +634,13 @@ TEST_F(DriverTest, GroupbyStrategiesProduceTheSameGroups)
     ASSERT_NE(result, nullptr);
     ASSERT_EQ(result->num_columns(), 3u);
 
-    int const strategy_idx                           = static_cast<int>(strategy);
     std::map<int32_t, GroupExpectation> const groups = read_result(*result);
-    ASSERT_EQ(groups.size(), expected.size()) << "strategy " << strategy_idx;
+    ASSERT_EQ(groups.size(), expected.size()) << "tuning " << tuning_idx;
     for (auto const& [key, expectation] : expected) {
-      ASSERT_TRUE(groups.contains(key)) << "strategy " << strategy_idx << " key " << key;
-      EXPECT_EQ(groups.at(key).sum, expectation.sum)
-        << "strategy " << strategy_idx << " key " << key;
+      ASSERT_TRUE(groups.contains(key)) << "tuning " << tuning_idx << " key " << key;
+      EXPECT_EQ(groups.at(key).sum, expectation.sum) << "tuning " << tuning_idx << " key " << key;
       EXPECT_EQ(groups.at(key).count, expectation.count)
-        << "strategy " << strategy_idx << " key " << key;
+        << "tuning " << tuning_idx << " key " << key;
     }
   }
 }
@@ -782,6 +790,17 @@ TEST_F(DriverTest, RejectsUnsupportedGroupbyTuning)
   dict_with_preagg.use_dict_preagg = true;
   AggregationNode const unsupported_dict{scan, nullptr, aggregates, keys, dict_with_preagg};
   EXPECT_THROW((void)compile_plan(unsupported_dict, catalog), NotImplementedError);
+
+  AggregationNode::Tuning compound_identity;
+  compound_identity.hash_function = AggregationNode::HashFunction::identity;
+  AggregationNode const unsupported_identity{
+    scan, nullptr, aggregates, {store, amount}, compound_identity};
+  EXPECT_THROW((void)compile_plan(unsupported_identity, catalog), NotImplementedError);
+
+  AggregationNode::Tuning missing_bound;
+  missing_bound.cardinality_upper_bound_table = "missing_table";
+  AggregationNode const unresolved_bound{scan, nullptr, aggregates, keys, missing_bound};
+  EXPECT_THROW((void)compile_plan(unresolved_bound, catalog), LogicError);
 
   // A keyless aggregation lowers to a reduce, which none of these settings describe, so they are
   // ignored rather than rejected.

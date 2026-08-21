@@ -100,6 +100,14 @@ std::shared_ptr<PositionList> PositionList::from_encoded(EncodedSequence indices
   return std::shared_ptr<PositionList>(new PositionList(std::move(indices), count));
 }
 
+// Sole statement of which codecs the switch below composes, so the gate and the switch cannot come
+// to disagree about it.
+bool supports_position_list_composition(CodecKind codec)
+{
+  return codec == CodecKind::plain || codec == CodecKind::for_bitpack ||
+         codec == CodecKind::delta_bitpack;
+}
+
 std::shared_ptr<PositionList> compose_pos_list(PositionList const* existing,
                                                PositionList const* map,
                                                rmm::cuda_stream_view stream,
@@ -107,16 +115,51 @@ std::shared_ptr<PositionList> compose_pos_list(PositionList const* existing,
 {
   DBCOMPILER_EXPECTS(existing != nullptr, "compose_pos_list expects non-null existing");
   DBCOMPILER_EXPECTS(map != nullptr, "compose_pos_list expects non-null map");
-  // Composing compressed position lists is not supported.
-  DBCOMPILER_EXPECTS(!existing->is_compressed() && !map->is_compressed(),
-                     "compose_pos_list: composing a compressed position list is not supported",
+  DBCOMPILER_EXPECTS(!map->is_compressed(),
+                     "compose_pos_list: the new map must be a dense index array",
                      NotImplementedError);
 
   auto const num_elements = static_cast<SizeType>(map->size());
   rmm::device_uvector<SizeType> output(num_elements, stream, mr);
 
-  detail::launch_gather<SizeType>(
-    existing->indices(), map->indices(), output.data(), num_elements, stream);
+  CodecKind const codec = existing->spec().kind();
+  DBCOMPILER_EXPECTS(
+    supports_position_list_composition(codec),
+    "compose_pos_list: cannot compose a " + existing->spec().serialize() + " position list",
+    NotImplementedError);
+  switch (codec) {
+    case CodecKind::plain:
+      detail::launch_gather<SizeType>(
+        existing->indices(), map->indices(), output.data(), num_elements, stream);
+      break;
+    case CodecKind::for_bitpack: {
+      FixedWidthMetadata const packed = existing->metadata().packed;
+      detail::launch_gather_decode_bitpacked_data<SizeType>(existing->raw_data(),
+                                                            packed.min_val,
+                                                            packed.bit_width,
+                                                            map->indices(),
+                                                            output.data(),
+                                                            num_elements,
+                                                            stream);
+      break;
+    }
+    case CodecKind::delta_bitpack: {
+      if (num_elements == 0) { break; }
+      Buffer decoded = decode_delta_bitpack<SizeType>(existing->raw_data(),
+                                                      existing->metadata().delta_bitpack,
+                                                      static_cast<SizeType>(existing->size()),
+                                                      stream,
+                                                      mr);
+      detail::launch_gather<SizeType>(static_cast<SizeType const*>(decoded.data()),
+                                      map->indices(),
+                                      output.data(),
+                                      num_elements,
+                                      stream);
+      decoded.set_stream(stream);
+      break;
+    }
+    default: throw LogicError{"compose_pos_list: unsupported position-list codec"};
+  }
 
   return PositionList::from_device_uvector(std::move(output));
 }

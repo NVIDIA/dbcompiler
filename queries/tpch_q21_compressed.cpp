@@ -642,7 +642,10 @@ int main(int argc, char** argv)
       {
         TableScanOperator scan(&catalog, "nation", {0u, 1u});
         FilterOperator filter(&nation_filter_code);
-        MaterializeOperator materialize(/*preload_columns=*/{}, /*resolve_columns=*/{0u});
+        MaterializeOperator materialize(
+          /*preload_columns=*/{},
+          /*materialize_requests=*/
+          dbcompiler::build_materialize_requests({0u}, dbcompiler::AccessClass::plain));
         Operator* pipeline[] = {&scan, &filter, &materialize, &build_nation};
         dbcompiler::execute_single_thread(pipeline, stream, mr);
       }
@@ -650,7 +653,10 @@ int main(int argc, char** argv)
       {
         TableScanOperator scan(&catalog, "supplier", {0u, 1u, 2u});
         DistinctKeyInnerJoinProbeOperator join(&supplier_nation_probe_code, &build_nation);
-        MaterializeOperator materialize(/*preload_columns=*/{}, /*resolve_columns=*/{0u, 1u});
+        MaterializeOperator materialize(
+          /*preload_columns=*/{},
+          /*materialize_requests=*/
+          dbcompiler::build_materialize_requests({0u, 1u}, dbcompiler::AccessClass::plain));
         Operator* pipeline[] = {&scan, &join, &materialize, build_supplier.get()};
         dbcompiler::execute_single_thread(pipeline, stream, mr);
       }
@@ -663,7 +669,10 @@ int main(int argc, char** argv)
         TableScanOperator scan(&catalog, "lineitem", {0u, 1u, 2u, 3u});
         DistinctKeyInnerJoinProbeOperator supplier_join(&lineitem_supplier_probe_code,
                                                         build_supplier.get());
-        MaterializeOperator l1_materialize(/*preload_columns=*/{}, /*resolve_columns=*/{0u, 1u});
+        MaterializeOperator l1_materialize(
+          /*preload_columns=*/{},
+          /*materialize_requests=*/dbcompiler::build_materialize_requests(
+            {0u, 1u}, dbcompiler::AccessClass::plain));
         Operator* pipeline[] = {&scan, &supplier_join, &l1_materialize, &build_l1_anti};
         dbcompiler::execute_single_thread(pipeline, stream, mr);
       }
@@ -681,7 +690,10 @@ int main(int argc, char** argv)
       //     and s_name. Materialize l_orderkey.
       {
         RleAntiJoinBuildLeftEmitOperator emit(&build_l1_anti, &not_exists_probe);
-        MaterializeOperator materialize(/*preload_columns=*/{}, /*resolve_columns=*/{0u});
+        MaterializeOperator materialize(
+          /*preload_columns=*/{},
+          /*materialize_requests=*/
+          dbcompiler::build_materialize_requests({0u}, dbcompiler::AccessClass::plain));
         Operator* pipeline[] = {&emit, &materialize, &build_orders_semi};
         dbcompiler::execute_single_thread(pipeline, stream, mr);
       }
@@ -695,7 +707,10 @@ int main(int argc, char** argv)
       // 5c. Emit the orders semi join results and rebuild on l_orderkey for the EXISTS probe.
       {
         SemiJoinBuildLeftEmitOperator emit(&build_orders_semi, &orders_semi_probe);
-        MaterializeOperator materialize(/*preload_columns=*/{}, /*resolve_columns=*/{0u, 1u});
+        MaterializeOperator materialize(
+          /*preload_columns=*/{},
+          /*materialize_requests=*/
+          dbcompiler::build_materialize_requests({0u, 1u}, dbcompiler::AccessClass::plain));
         Operator* pipeline[] = {&emit, &materialize, &build_l1_semi};
         dbcompiler::execute_single_thread(pipeline, stream, mr);
       }
@@ -715,7 +730,10 @@ int main(int argc, char** argv)
                                            {DataType{DataType::INT64}});
       {
         RleSemiJoinBuildLeftEmitOperator emit(&build_l1_semi, &exists_probe);
-        MaterializeOperator materialize(/*preload_columns=*/{}, /*resolve_columns=*/{0u});
+        MaterializeOperator materialize(
+          /*preload_columns=*/{},
+          /*materialize_requests=*/
+          dbcompiler::build_materialize_requests({0u}, dbcompiler::AccessClass::plain));
         LocalGroupbyOperator local_groupby(&local_code,
                                            count_state_size,
                                            {0u},

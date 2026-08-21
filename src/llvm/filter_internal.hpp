@@ -14,6 +14,7 @@
 
 #include <dbcompiler/codegen/access_plan.hpp>
 
+#include <optional>
 #include <vector>
 
 namespace dbcompiler {
@@ -21,6 +22,6 @@ namespace dbcompiler {
 class Expression;
 
 [[nodiscard]] std::vector<char> emit_filter_bitcode_from_access_plans(
-  Expression const& root, std::vector<AccessPlan> const& access_plans);
+  Expression const& root, std::vector<std::optional<AccessPlan>> const& access_plans);
 
 }  // namespace dbcompiler

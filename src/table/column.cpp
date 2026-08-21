@@ -54,10 +54,12 @@ void check_buffer_invariants(DataType type,
   auto const elem_size    = fixed_element_size(type.type_id());
   bool const has_pos_list = pos_list != nullptr;
 
-  // These are properties of a whole-column codec: it consumes every row of the column, so nothing
-  // else may reinterpret the rows underneath it. Once a codec tree can sit behind a position list
-  // -- which is exactly what peeling an RLE node's run values produces -- they become properties of
-  // individual nodes instead.
+  // With a position list, `num_rows` describes the index layer rather than the value payload.
+  if (has_pos_list) {
+    DBCOMPILER_EXPECTS(pos_list->size() == static_cast<std::size_t>(num_rows),
+                       "Column pos_list size must equal num_rows");
+  }
+
   CodecKind const data_kind = data.spec().kind();
   if (data_kind == CodecKind::for_bitpack || data_kind == CodecKind::delta_bitpack || data_kind == CodecKind::linear) {
     auto const type_id = type.type_id();
@@ -69,26 +71,24 @@ void check_buffer_invariants(DataType type,
       !type.nullable(), "bit-packed columns must be non-nullable", NotImplementedError);
     DBCOMPILER_EXPECTS(
       validity.empty(), "bit-packed columns must not carry a validity mask", NotImplementedError);
-    DBCOMPILER_EXPECTS(
-      !has_pos_list, "bit-packed columns must not carry a position list", NotImplementedError);
     if (data_kind == CodecKind::delta_bitpack) {
-      // The payload says nothing about itself, and unlike the FOR codecs it does not even say how
-      // many elements it holds: the width has to be one the element type can hold a delta in, and
-      // the bytes have to be the ones `num_rows` deltas of that width occupy.
+      // A dense delta stream must contain one encoded delta per row.
       DeltaBitpackMetadata const params = data.slot(0).metadata.delta_bitpack;
       DBCOMPILER_EXPECTS(params.bit_width <= 8 * elem_size,
                          "DELTA_BITPACK bit_width must fit the element type");
-      DBCOMPILER_EXPECTS(num_rows == 0 || data.slot(0).buffer.size() >=
-                                            delta_bitpack_payload_bytes(num_rows, params.bit_width),
-                         "DELTA_BITPACK payload is smaller than the rows it must cover");
+      DBCOMPILER_EXPECTS(
+        has_pos_list || num_rows == 0 ||
+          data.slot(0).buffer.size() >= delta_bitpack_payload_bytes(num_rows, params.bit_width),
+        "DELTA_BITPACK payload is smaller than the rows it must cover");
     }
     if (data_kind == CodecKind::linear) {
       LinearMetadata const params = data.slot(0).metadata.linear;
       DBCOMPILER_EXPECTS(params.bit_width <= 8 * elem_size,
                          "LINEAR bit_width must fit the element type");
-      DBCOMPILER_EXPECTS(num_rows == 0 || data.slot(0).buffer.size() >=
-                                            linear_payload_bytes(num_rows, params.bit_width),
-                         "LINEAR payload is smaller than the rows it must cover");
+      DBCOMPILER_EXPECTS(
+        has_pos_list || num_rows == 0 ||
+          data.slot(0).buffer.size() >= linear_payload_bytes(num_rows, params.bit_width),
+        "LINEAR payload is smaller than the rows it must cover");
     }
     
     return;
@@ -98,8 +98,6 @@ void check_buffer_invariants(DataType type,
     DBCOMPILER_EXPECTS(!type.nullable(), "RLE columns must be non-nullable", NotImplementedError);
     DBCOMPILER_EXPECTS(
       validity.empty(), "RLE columns don't carry a validity mask", NotImplementedError);
-    DBCOMPILER_EXPECTS(
-      !has_pos_list, "RLE columns don't carry a position list", NotImplementedError);
     DBCOMPILER_EXPECTS(data.slot(rle_node_offset).buffer.empty(),
                        "an RLE node carries a run count, not a payload of its own");
     DBCOMPILER_EXPECTS(num_rows == 0 || !data.slot(rle_run_ends_offset).buffer.empty(),
@@ -148,12 +146,8 @@ void check_buffer_invariants(DataType type,
                      NotImplementedError);
   Buffer const& data_buffer = data.slot(0).buffer;
 
-  // pos_list, when present, indexes the physical data buffer once per logical row.
-  if (has_pos_list) {
-    DBCOMPILER_EXPECTS(pos_list->size() == static_cast<std::size_t>(num_rows),
-                       "Column pos_list size must equal num_rows");
-  } else {
-    // Without a position list, the data buffer must hold one element per row.
+  // Without a position list, the data buffer must hold one element per row.
+  if (!has_pos_list) {
     DBCOMPILER_EXPECTS(data_buffer.size() >= static_cast<std::size_t>(num_rows) * elem_size,
                        "Column data buffer is smaller than num_rows * element_size");
   }
@@ -259,8 +253,6 @@ void Column::decode_rle_to_pos_list(rmm::cuda_stream_view stream, rmm::device_as
 {
   DBCOMPILER_EXPECTS(data_.spec().kind() == CodecKind::rle,
                      "Column::decode_rle_to_pos_list: column is not RLE-encoded");
-  DBCOMPILER_EXPECTS(pos_list_ != nullptr,
-                     "Column::decode_rle_to_pos_list: requires a position list");
   DBCOMPILER_EXPECTS(type_.type_id() == DataType::INT64,
                      "Column::decode_rle_to_pos_list: RLE decode supports only INT64 columns",
                      NotImplementedError);
@@ -270,11 +262,12 @@ void Column::decode_rle_to_pos_list(rmm::cuda_stream_view stream, rmm::device_as
 
   unsigned int const num_runs = data_.slot(rle_node_offset).metadata.rle.num_runs;
 
-  // Map each logical row to its run index; this is the new position list into the run values.
-  auto run_index_pos_list = PositionList::from_device_uvector(gather_rle_run_indices(
+  // Map each logical row to its run; null row indices represent the dense identity mapping.
+  SizeType const* const row_indices = pos_list_ == nullptr ? nullptr : pos_list_->indices();
+  auto run_index_pos_list           = PositionList::from_device_uvector(gather_rle_run_indices(
     static_cast<SizeType const*>(data_.slot(rle_run_ends_offset).buffer.data()),
     num_runs,
-    pos_list_->indices(),
+    row_indices,
     num_rows_,
     stream,
     mr));
@@ -285,7 +278,7 @@ void Column::decode_rle_to_pos_list(rmm::cuda_stream_view stream, rmm::device_as
   data_ = data_.release_subtree(rle_run_values_offset);
 
   // The gather above still reads the old indices too; order their release after it as well.
-  pos_list_->set_stream(stream);
+  if (pos_list_ != nullptr) { pos_list_->set_stream(stream); }
   pos_list_ = std::move(run_index_pos_list);
 }
 

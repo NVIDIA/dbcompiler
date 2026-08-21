@@ -359,8 +359,10 @@ int main(int argc, char** argv)
       // Resolve the date filter's position list on the join key (o_orderkey, col 0) once, so the
       // build hasher and the semi-join probe predicate read it densely instead of indirecting per
       // access. This is the LINEAR decode-gather path: only the qualifying rows are decoded.
-      dbcompiler::MaterializeOperator orders_key_materialize(/*preload_columns=*/{},
-                                                             /*resolve_columns=*/{0u});
+      dbcompiler::MaterializeOperator orders_key_materialize(
+        /*preload_columns=*/{},
+        /*materialize_requests=*/
+        dbcompiler::build_materialize_requests({0u}, dbcompiler::AccessClass::plain));
       dbcompiler::JoinBuildMultiChunkOperator build(
         &build_code,
         /*build_output_column_indices=*/{2u},
@@ -390,8 +392,10 @@ int main(int argc, char** argv)
         // Resolve the emit's position list on the groupby key (o_orderpriority, col 0) per emitted
         // chunk, so the local groupby hashes and compares it densely. The gathered StringView words
         // keep referencing the build chunk's varlen, which outlives this pipeline.
-        dbcompiler::MaterializeOperator groupby_key_materialize(/*preload_columns=*/{},
-                                                                /*resolve_columns=*/{0u});
+        dbcompiler::MaterializeOperator groupby_key_materialize(
+          /*preload_columns=*/{},
+          /*materialize_requests=*/
+          dbcompiler::build_materialize_requests({0u}, dbcompiler::AccessClass::plain));
         dbcompiler::LocalGroupbyOperator local_groupby(
           &local_code, count_state_size, {0u}, key_column_types, agg_column_types);
         dbcompiler::Operator* groupby_pipeline[] = {

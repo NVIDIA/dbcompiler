@@ -92,7 +92,8 @@ EncodedSequence encode_rle(T const* d_values,
  *
  * @param[in] run_ends    The run-boundary payload: `SizeType[num_runs + 1]`.
  * @param[in] num_runs    Number of runs (from the interior node's `CompressionMetadata`).
- * @param[in] row_indices Device pointer to `count` row indices into the decoded column.
+ * @param[in] row_indices Device pointer to `count` row indices into the decoded column, or null to
+ *                        map row `i` to itself, which is what a column with no position list needs.
  * @param[in] count       Number of rows to map; returns an empty vector when 0.
  * @param[in] stream      CUDA stream for all work.
  * @param[in] mr          Device memory resource for the output vector.

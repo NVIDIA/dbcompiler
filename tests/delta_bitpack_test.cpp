@@ -67,6 +67,7 @@ DeltaBitpackMetadata round_trip(std::vector<T> const& values,
   // tail pad the unpack over-reads into.
   EXPECT_EQ(static_cast<T>(params.base_value_bits), values.front());
   EXPECT_EQ(encoded.slot(0).buffer.size(), delta_bitpack_payload_bytes(count, params.bit_width));
+  EXPECT_EQ(params.num_values, count);
 
   Buffer const decoded =
     dbcompiler::decode_delta_bitpack<T>(encoded.slot(0).buffer.data(), params, count, stream, mr);

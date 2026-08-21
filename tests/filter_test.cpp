@@ -82,6 +82,7 @@ dbcompiler::NvvmSource make_ast_predicate(dbcompiler::Expression const& expr,
 inline dbcompiler::DataType const nullable_int32_type{dbcompiler::DataType::INT32,
                                                       /*nullable=*/true};
 
+using dbcompiler::AccessClass;
 using dbcompiler::test::make_decimal64_column;
 using dbcompiler::test::make_int32_column;
 using dbcompiler::test::make_int32_column_nullable_no_mask;
@@ -1102,7 +1103,7 @@ TEST_F(FilterTest, BitpackedColumnGlobalDecodeAndMaterialize)
   }
 
   // Materialize gather-decodes the bitpacked data at the (unsorted) pos-list order.
-  result->column(0)->materialize(stream(), mr());
+  result->column(0)->materialize(stream(), mr(), AccessClass::plain);
   EXPECT_EQ(result->column(0)->pos_list(), nullptr);
   auto const values = dbcompiler::test::read_int32_column(result->column(0), 1000u, stream());
   for (size_t output_idx = 0; output_idx < values.size(); ++output_idx) {

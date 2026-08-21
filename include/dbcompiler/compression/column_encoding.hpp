@@ -46,6 +46,9 @@ struct ColumnEncoding {
   /// @brief Returns whether the column is anything other than a dense, unencoded one.
   [[nodiscard]] bool is_encoded() const;
 
+  /// @brief Returns the access class for reading a value at an arbitrary row.
+  [[nodiscard]] AccessClass access_class() const;
+
   /**
    * @brief Returns a human-readable description of the shape, for error messages.
    *

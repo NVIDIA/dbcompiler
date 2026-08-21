@@ -361,7 +361,10 @@ int main(int argc, char** argv)
     {
       dbcompiler::ResultEmitter emit(&qualifying_groupby, dbcompiler::ResultEmission::transfer);
       FilterOperator filter(&qualifying_filter_code);
-      MaterializeOperator materialize(/*preload_columns=*/{}, /*resolve_columns=*/{0u, 1u});
+      MaterializeOperator materialize(
+        /*preload_columns=*/{},
+        /*materialize_requests=*/dbcompiler::build_materialize_requests(
+          {0u, 1u}, dbcompiler::AccessClass::plain));
       Operator* build_pipeline[] = {&emit, &filter, &materialize, &qualified_orders_build};
       dbcompiler::execute_single_thread(build_pipeline, stream, mr);
     }
@@ -371,12 +374,16 @@ int main(int argc, char** argv)
         &catalog, "orders", {0u, 1u, 2u, 3u}, memory_resources.staging);
       DistinctKeyInnerJoinProbeOperator qualified_join(&orders_qualified_code,
                                                        &qualified_orders_build);
-      MaterializeOperator orders_materialize(/*preload_columns=*/{},
-                                             /*resolve_columns=*/{0u, 1u, 2u, 3u, 4u});
+      MaterializeOperator orders_materialize(
+        /*preload_columns=*/{},
+        /*materialize_requests=*/dbcompiler::build_materialize_requests(
+          {0u, 1u, 2u, 3u, 4u}, dbcompiler::AccessClass::plain));
       DistinctKeyInnerJoinProbeOperator customer_join(&orders_customer_code, customer_build.get());
       ProjectOperator reorder({5u, 1u, 0u, 2u, 3u, 4u});
-      MaterializeOperator materialize_result(/*preload_columns=*/{},
-                                             /*resolve_columns=*/{0u, 1u, 2u, 3u, 4u, 5u});
+      MaterializeOperator materialize_result(
+        /*preload_columns=*/{},
+        /*materialize_requests=*/dbcompiler::build_materialize_requests(
+          {0u, 1u, 2u, 3u, 4u, 5u}, dbcompiler::AccessClass::plain));
       dbcompiler::PrecompiledGlobalSortOperator sort(
         {{.column_idx = 4u, .ascending = false}, {.column_idx = 3u}});
       Operator* pipeline[] = {scan.get(),

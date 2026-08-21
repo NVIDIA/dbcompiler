@@ -70,9 +70,15 @@ enum class CodecKind {
   linear,
 };
 
-/// @brief Identifies the access pattern supported by an encoding.
+/**
+ * @brief Classifies the cost of accessing an encoded value at an arbitrary row.
+ *
+ * Classes are ordered from cheapest to most expensive. An encoding satisfies a consumer's demand
+ * when its class is less than or equal to the demanded class.
+ */
 enum class AccessClass {
-  random,      ///< O(1), e.g. a plain, FOR-bitpacked, or LINEAR leaf.
+  plain,       ///< A bare indexed load, i.e. a plain leaf reached without indirection.
+  random,      ///< O(1) with decode arithmetic, e.g. a FOR-bitpacked or LINEAR leaf.
   searchable,  ///< O(log n), e.g. RLE resolved by binary search over its run ends.
   sequential,  ///< Neither; the row's value cannot be reached without reading what precedes it.
 };
@@ -117,7 +123,7 @@ class CodecSpec {
   /**
    * @brief Returns the access pattern supported by this encoding.
    *
-   * Composite codecs include the access requirements of the child streams used for a row lookup.
+   * Composite codecs include the cost of locating and reading a value.
    */
   [[nodiscard]] AccessClass access_class() const;
 

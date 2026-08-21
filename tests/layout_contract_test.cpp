@@ -63,6 +63,9 @@ static_assert(offsetof(CompressionMetadata, delta_bitpack.base_value_bits) == 0,
 static_assert(offsetof(CompressionMetadata, delta_bitpack.bit_width) ==
                 offsetof(CompressionMetadata, packed.bit_width),
               "delta_bitpack.bit_width must alias packed.bit_width");
+static_assert(offsetof(CompressionMetadata, delta_bitpack.num_values) ==
+                offsetof(CompressionMetadata, linear.slope),
+              "delta_bitpack.num_values must sit in the mirror's field 3");
 
 // LINEAR is what makes the union 24 bytes rather than 16: its first three fields join the aliases
 // above so that a reader taught only the fixed-width variants still sizes the payload right and

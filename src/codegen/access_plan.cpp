@@ -17,6 +17,7 @@
 
 #include <algorithm>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -35,8 +36,8 @@ bool is_emittable_codec(CodecSpec const& spec)
 /**
  * @brief Names the part of a column's shape no generated read covers, empty when one does.
  *
- * Sole statement of what `resolve_access` can emit, so the predicate and the throwing gate below
- * cannot come to disagree about it.
+ * Sole statement of what `resolve_access` can emit, so the predicate `is_directly_readable` and the
+ * gate `resolve_access` itself passes through cannot come to disagree about it.
  */
 std::string unreadable_stream(ColumnDescriptor const& descriptor)
 {
@@ -60,6 +61,17 @@ std::string unreadable_stream(ColumnDescriptor const& descriptor)
   return {};
 }
 
+/// Refuses a shape while the caller's name is still around to say who wanted it.
+void expect_directly_readable(ColumnDescriptor const& descriptor, std::string_view context)
+{
+  validate_column_encoding(descriptor.encoding(), context);
+  std::string const unreadable = unreadable_stream(descriptor);
+  DBCOMPILER_EXPECTS(
+    unreadable.empty(),
+    "no generated read exists for " + unreadable + " (" + std::string{context} + ")",
+    NotImplementedError);
+}
+
 }  // namespace
 
 void validate_column_descriptors(std::vector<ColumnDescriptor> const& descriptors,
@@ -76,16 +88,6 @@ void validate_column_descriptors(std::vector<ColumnDescriptor> const& descriptor
 
 bool is_directly_readable(ColumnDescriptor const& descriptor)
 { return unreadable_stream(descriptor).empty(); }
-
-void expect_directly_readable(ColumnDescriptor const& descriptor, std::string_view context)
-{
-  validate_column_encoding(descriptor.encoding(), context);
-  std::string const unreadable = unreadable_stream(descriptor);
-  DBCOMPILER_EXPECTS(
-    unreadable.empty(),
-    "no generated read exists for " + unreadable + " (" + std::string{context} + ")",
-    NotImplementedError);
-}
 
 AccessPlan resolve_access(ColumnDescriptor const& descriptor,
                           ColumnSlots const& slots,
@@ -126,8 +128,8 @@ AccessPlan resolve_access(ColumnDescriptor const& descriptor,
   return plan;
 }
 
-std::vector<AccessPlan> make_access_plans(std::vector<ColumnDescriptor> const& descriptors,
-                                          std::vector<SizeType> const& preload_columns)
+std::vector<std::optional<AccessPlan>> make_access_plans(
+  std::vector<ColumnDescriptor> const& descriptors, std::vector<SizeType> const& preload_columns)
 {
   for (SizeType const column_idx : preload_columns) {
     DBCOMPILER_EXPECTS(column_idx < descriptors.size(),
@@ -135,9 +137,15 @@ std::vector<AccessPlan> make_access_plans(std::vector<ColumnDescriptor> const& d
   }
 
   SlotMap const slot_map = make_slot_map(descriptors);
-  std::vector<AccessPlan> plans;
+  std::vector<std::optional<AccessPlan>> plans;
   plans.reserve(descriptors.size());
   for (SizeType column_idx = 0; column_idx < descriptors.size(); ++column_idx) {
+    // Slots are assigned across the whole table, so a column that cannot be read still occupies its
+    // own; skipping it here would shift every later column's slots.
+    if (!is_directly_readable(descriptors[column_idx])) {
+      plans.emplace_back(std::nullopt);
+      continue;
+    }
     bool const preloaded = std::find(preload_columns.begin(), preload_columns.end(), column_idx) !=
                            preload_columns.end();
     plans.push_back(

@@ -137,7 +137,7 @@ class DriverJoinTest : public dbcompiler::test::TestWithRmm {
     std::unique_ptr<Table> result = query.execute(catalog, stream(), mr(), options);
     stream().synchronize();
     for (SizeType column_idx = 0; column_idx < result->num_columns(); ++column_idx) {
-      result->column(column_idx)->materialize(stream(), mr());
+      result->column(column_idx)->materialize(stream(), mr(), AccessClass::plain);
     }
     stream().synchronize();
     return result;
@@ -308,7 +308,7 @@ TEST_F(DriverJoinTest, SingleChunkJoinToSortDetachesOperatorOwnedStringVarlen)
   ASSERT_EQ(result->num_rows(), 2u);
   ASSERT_EQ(result->num_columns(), 3u);
   EXPECT_TRUE(result->column(2)->owns_varlen());
-  result->column(2)->materialize(stream(), mr());
+  result->column(2)->materialize(stream(), mr(), AccessClass::plain);
   EXPECT_EQ(read_strings(result->column(2), 2u, stream(), mr()),
             (std::vector<std::string>{"apple-long-label", "zebra-long-label"}));
 }

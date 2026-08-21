@@ -232,7 +232,8 @@ EncodedSequence encode_delta_bitpack(T const* d_values,
     Buffer{std::move(payload)},
     CompressionMetadata{.delta_bitpack = {.base_value_bits = static_cast<unsigned long long>(
                                             static_cast<Unsigned>(base)),
-                                          .bit_width = bit_width}});
+                                          .bit_width  = bit_width,
+                                          .num_values = static_cast<unsigned int>(count)}});
 }
 
 template EncodedSequence encode_delta_bitpack<int32_t>(int32_t const*,

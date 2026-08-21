@@ -13,6 +13,7 @@
 #include "test_utils.hpp"
 
 #include <dbcompiler/compression/codec_spec.hpp>
+#include <dbcompiler/compression/materialization_plan.hpp>
 #include <dbcompiler/compression/rle.hpp>
 #include <dbcompiler/compression/for_bitpack.hpp>
 #include <dbcompiler/error.hpp>
@@ -34,6 +35,7 @@
 
 namespace {
 
+using dbcompiler::AccessClass;
 using dbcompiler::CodecKind;
 using dbcompiler::Column;
 using dbcompiler::DataType;
@@ -196,7 +198,8 @@ TEST_F(RleTest, PeelingRefusesATreeWhoseOwnStreamsAreEncoded)
   column->reindex(PositionList::borrow(
     static_cast<SizeType const*>(device_rows->data()), static_cast<SizeType>(rows.size()), mr()));
 
-  EXPECT_THROW(column->decode_rle_to_pos_list(stream(), mr()), dbcompiler::NotImplementedError);
+  EXPECT_THROW(column->materialize(stream(), mr(), AccessClass::random),
+               dbcompiler::NotImplementedError);
 }
 
 TEST_F(RleTest, DeltaBitpackedBoundariesRestoreToThePlainOnes)
@@ -222,7 +225,7 @@ TEST_F(RleTest, DeltaBitpackedBoundariesRestoreToThePlainOnes)
   EXPECT_EQ(params.bit_width, 4u);
 
   void const* const run_values = encoded.slot(dbcompiler::rle_run_values_offset).buffer.data();
-  column->decode_rle_run_ends(stream(), mr());
+  column->materialize(stream(), mr(), AccessClass::searchable);
   stream().synchronize();
 
   // What comes back is an ordinary RLE tree, boundaries and all, and its sibling stream never
@@ -256,7 +259,7 @@ TEST_F(RleTest, AColumnWithPackedRleStreamsMaterializesLikeAnyOther)
   column->reindex(PositionList::borrow(
     static_cast<SizeType const*>(device_rows->data()), static_cast<SizeType>(rows.size()), mr()));
 
-  column->materialize(stream(), mr());
+  column->materialize(stream(), mr(), AccessClass::plain);
   stream().synchronize();
 
   EXPECT_TRUE(column->data_spec().is_plain());
@@ -275,10 +278,10 @@ TEST_F(RleTest, APositionListCannotCarryAMultiNodeEncoding)
 
 TEST_F(RleTest, PeelingRunValuesOutMovesTheirBufferRatherThanCopyingIt)
 {
-  // `decode_rle_to_pos_list` turns an RLE column into its run values behind a run-index position
-  // list. Nothing is decoded and nothing is allocated for the values: the same buffer carries
-  // through. A peel that decoded into a fresh buffer would add a full-column allocation and copy to
-  // every materialize of a Q21-RLE chunk, and only a wall-time regression would show it.
+  // Reaching `random` turns an RLE column into its run values behind a run-index position list.
+  // Nothing is decoded and nothing is allocated for the values: the same buffer carries through. A
+  // peel that decoded into a fresh buffer would add a full-column allocation and copy to every
+  // materialize of a Q21-RLE chunk, and only a wall-time regression would show it.
   std::vector<int64_t> const values = {7, 7, 7, 7, 7, 9, 9, 9, 4, 4, 4, 4, 9, 9, 9, 9, 9, 9, 9, 9};
   EncodedSequence encoded           = encode(values, stream(), mr());
   void const* const run_values      = encoded.slot(dbcompiler::rle_run_values_offset).buffer.data();
@@ -296,7 +299,7 @@ TEST_F(RleTest, PeelingRunValuesOutMovesTheirBufferRatherThanCopyingIt)
   column->reindex(PositionList::borrow(
     static_cast<SizeType const*>(device_rows->data()), static_cast<SizeType>(rows.size()), mr()));
 
-  column->decode_rle_to_pos_list(stream(), mr());
+  column->materialize(stream(), mr(), AccessClass::random);
   stream().synchronize();
 
   EXPECT_TRUE(column->data_spec().is_plain());
@@ -305,10 +308,54 @@ TEST_F(RleTest, PeelingRunValuesOutMovesTheirBufferRatherThanCopyingIt)
   EXPECT_TRUE(column->owns_data());
 
   // The position list now indexes runs, so resolving it reproduces the original values.
-  column->materialize(stream(), mr());
+  column->materialize(stream(), mr(), AccessClass::plain);
   stream().synchronize();
   EXPECT_EQ(column->pos_list(), nullptr);
   EXPECT_EQ(read_back<int64_t>(column->data(), values.size(), stream()), values);
 }
+
+/**
+ * Walks one column through each stopping point of the ladder, which RLE with delta boundaries is
+ * the only shape to reach by three different rewrites.
+ *
+ * Generated code is compiled against the planned shape and then run over what the runtime actually
+ * built, so a plan that disagrees with the rewrite is a kernel reading a buffer that is not there.
+ */
+class RleTargetTest : public dbcompiler::test::TestWithRmm,
+                      public testing::WithParamInterface<AccessClass> {};
+
+TEST_P(RleTargetTest, ThePredictedShapeIsTheShapeMaterializeLeavesBehind)
+{
+  std::vector<int64_t> const values = {7, 7, 7, 7, 7, 9, 9, 9, 4, 4, 4, 4, 9, 9, 9, 9, 9, 9, 9, 9};
+  auto column = std::make_unique<Column>(DataType{DataType::INT64},
+                                         static_cast<SizeType>(values.size()),
+                                         encode(values, stream(), mr(), /*delta_run_ends=*/true));
+  std::vector<SizeType> const rows = {0, 4, 5, 7, 8, 11, 12, 19};
+  std::unique_ptr<rmm::device_buffer> device_rows =
+    dbcompiler::test::copy_host_to_device(rows, stream());
+  stream().synchronize();
+  column->reindex(PositionList::borrow(
+    static_cast<SizeType const*>(device_rows->data()), static_cast<SizeType>(rows.size()), mr()));
+
+  dbcompiler::MaterializationPlan const plan = dbcompiler::plan_materialization(
+    column->type(), column->encoding(), GetParam(), "RleTargetTest");
+
+  column->materialize(stream(), mr(), GetParam());
+  stream().synchronize();
+
+  EXPECT_EQ(column->encoding(), plan.result);
+
+  // Whatever the stopping point rewrote, the rows the column stands for are still the same ones.
+  column->materialize(stream(), mr(), AccessClass::plain);
+  stream().synchronize();
+  EXPECT_EQ(read_back<int64_t>(column->data(), rows.size(), stream()),
+            (std::vector<int64_t>{7, 7, 9, 9, 4, 4, 9, 9}));
+}
+
+INSTANTIATE_TEST_SUITE_P(EveryStoppingPoint,
+                         RleTargetTest,
+                         testing::Values(AccessClass::searchable,
+                                         AccessClass::random,
+                                         AccessClass::plain));
 
 }  // namespace

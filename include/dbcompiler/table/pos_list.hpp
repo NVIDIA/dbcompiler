@@ -188,13 +188,19 @@ class PositionList {
   SizeType count_ = 0;
 };
 
+/// Whether `compose_pos_list` supports an existing position list with this codec.
+[[nodiscard]] bool supports_position_list_composition(CodecKind codec);
+
 /**
- * @brief Composes a position list by gathering through an existing position list.
+ * @brief Composes two position lists as `output[i] = existing[map[i]]`.
  *
- * Produces a new position list where `output[i] = existing[map[i]]`.
+ * `map` must be dense. `existing` may be dense, FOR-bitpacked, or delta-bitpacked. The result is
+ * always dense.
+ *
+ * @throw NotImplementedError if `map` is compressed or `existing` uses an unsupported codec.
  *
  * @param[in] existing Previous position list (must not be nullptr)
- * @param[in] map      New index map (e.g. from a filter or join)
+ * @param[in] map      New index map (e.g. from a filter or join); must be dense
  * @param[in] stream   CUDA stream for the gather kernel
  * @param[in] mr       Device memory resource used to allocate the result
  *

@@ -34,7 +34,8 @@ constexpr int gather_block_size = 256;
 constexpr std::size_t payload_tail_pad = 16;
 
 // One thread per output row: binary-search the run containing row `row_indices[output_idx]` and
-// write that run's index (a position into the run-values stream) to `out`.
+// write that run's index (a position into the run-values stream) to `out`. A null `row_indices`
+// means the output rows are the column's own rows in order.
 __global__ void rle_gather_run_index_kernel(SizeType const* run_ends,
                                             unsigned int num_runs,
                                             SizeType const* row_indices,
@@ -43,7 +44,7 @@ __global__ void rle_gather_run_index_kernel(SizeType const* run_ends,
 {
   SizeType const output_idx = blockIdx.x * blockDim.x + threadIdx.x;
   if (output_idx >= count) { return; }
-  long long const row = row_indices[output_idx];
+  long long const row = row_indices == nullptr ? output_idx : row_indices[output_idx];
 
   // Largest run `lo` with run_ends[lo] <= row; run_ends[num_runs] == num_rows is the upper
   // sentinel so the search always lands on a real run.

@@ -768,12 +768,15 @@ int main(int argc, char** argv)
         MaterializeOperator part_name_preload(
           /*preload_columns=*/{{.column_idx = 1u,
                                 .buffers    = dbcompiler::data_buffer | dbcompiler::varlen_buffer}},
-          /*resolve_columns=*/{});
+          /*materialize_requests=*/{});
         // After filter p_name like '%green%': p_partkey(0), p_name(1).
         FilterOperator filter(&part_filter_code);
         // After project: p_partkey(0).
         ProjectOperator project({0u});
-        MaterializeOperator materialize(/*preload_columns=*/{}, /*resolve_columns=*/{0u});
+        MaterializeOperator materialize(
+          /*preload_columns=*/{},
+          /*materialize_requests=*/
+          dbcompiler::build_materialize_requests({0u}, dbcompiler::AccessClass::plain));
         Operator* pipeline[] = {
           &scan, &part_name_preload, &filter, &project, &materialize, &build_part};
         // Build a hash map keyed by p_partkey.
@@ -785,7 +788,10 @@ int main(int argc, char** argv)
       {
         // After scan: s_suppkey(0), s_nationkey(1).
         TableScanOperator scan(&catalog, "supplier", {0u, 1u});
-        MaterializeOperator materialize(/*preload_columns=*/{}, /*resolve_columns=*/{0u, 1u});
+        MaterializeOperator materialize(
+          /*preload_columns=*/{},
+          /*materialize_requests=*/
+          dbcompiler::build_materialize_requests({0u, 1u}, dbcompiler::AccessClass::plain));
         Operator* pipeline[] = {&scan, &materialize, &build_supplier};
         // Build a hash map keyed by s_suppkey.
         dbcompiler::execute_single_thread(pipeline, stream, mr);
@@ -803,8 +809,10 @@ int main(int argc, char** argv)
         DistinctKeyInnerJoinProbeOperator join1(&join1_code, &build_part);
         // After join2: ps_suppkey(0), ps_partkey(1), ps_supplycost(2), s_nationkey(3).
         DistinctKeyInnerJoinProbeOperator join2(&join2_code, &build_supplier);
-        MaterializeOperator materialize(/*preload_columns=*/{},
-                                        /*resolve_columns=*/{0u, 1u, 2u, 3u});
+        MaterializeOperator materialize(
+          /*preload_columns=*/{},
+          /*materialize_requests=*/dbcompiler::build_materialize_requests(
+            {0u, 1u, 2u, 3u}, dbcompiler::AccessClass::plain));
         Operator* pipeline[] = {&scan, &join1, &join2, &materialize, &build_join2};
         // Build a hash map keyed by (ps_suppkey, ps_partkey).
         dbcompiler::execute_single_thread(pipeline, stream, mr);
@@ -831,7 +839,10 @@ int main(int argc, char** argv)
         // ps_supplycost(4), s_nationkey(5). The dead compound key l_suppkey/l_partkey is dropped.
         ProjectOperator project({2u, 3u, 4u, 5u, 6u, 7u});
         // Gather-decode l_orderkey before build_join3 hashes it.
-        MaterializeOperator materialize(/*preload_columns=*/{}, /*resolve_columns=*/{0u});
+        MaterializeOperator materialize(
+          /*preload_columns=*/{},
+          /*materialize_requests=*/
+          dbcompiler::build_materialize_requests({0u}, dbcompiler::AccessClass::plain));
         Operator* pipeline[] = {&scan, &join3, &project, &materialize, &build_join3};
         dbcompiler::execute_single_thread(pipeline, stream, mr);
       }
@@ -850,7 +861,10 @@ int main(int argc, char** argv)
         // After project: o_orderkey(0), o_orderdate(1), l_extendedprice(2), l_discount(3),
         // l_quantity(4), ps_supplycost(5), n_name(6). The dead s_nationkey (col 6) is dropped.
         ProjectOperator project({0u, 1u, 2u, 3u, 4u, 5u, 7u});
-        MaterializeOperator materialize(/*preload_columns=*/{}, /*resolve_columns=*/{1u, 6u});
+        MaterializeOperator materialize(
+          /*preload_columns=*/{},
+          /*materialize_requests=*/
+          dbcompiler::build_materialize_requests({1u, 6u}, dbcompiler::AccessClass::plain));
         // After local_groupby: nation(0), o_year(1), partial_sum_profit(2).
         LocalGroupbyOperator local_groupby(
           &local_code, sum_state_size, {6u, 0u}, key_column_types, agg_column_types);

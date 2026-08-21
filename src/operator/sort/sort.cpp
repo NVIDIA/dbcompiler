@@ -195,10 +195,10 @@ GlobalSortOperator::GlobalSortOperator(SortCodeContainer const* code,
 {
   DBCOMPILER_EXPECTS(code_ != nullptr, "GlobalSortOperator: code must not be null");
   if (!single_chunk_resolve_columns.empty() || !single_chunk_gather_varlen_columns.empty()) {
-    single_chunk_materializer_ =
-      std::make_unique<MaterializeOperator>(std::vector<PreloadSpec>{},
-                                            std::move(single_chunk_resolve_columns),
-                                            std::move(single_chunk_gather_varlen_columns));
+    single_chunk_materializer_ = std::make_unique<MaterializeOperator>(
+      std::vector<PreloadSpec>{},
+      build_materialize_requests(single_chunk_resolve_columns, AccessClass::plain),
+      std::move(single_chunk_gather_varlen_columns));
   }
 }
 

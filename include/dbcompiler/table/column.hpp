@@ -12,6 +12,7 @@
 
 #pragma once
 
+#include <dbcompiler/compression/column_encoding.hpp>
 #include <dbcompiler/compression/encoded_sequence.hpp>
 #include <dbcompiler/table/buffer.hpp>
 #include <dbcompiler/table/pos_list.hpp>
@@ -179,6 +180,14 @@ class Column {
   [[nodiscard]] bool is_data_compressed() const { return !data_.spec().is_plain(); }
 
   /**
+   * @brief Returns this column's physical layout, the same shape a plan-time descriptor carries.
+   *
+   * Comparing this against the descriptor a plan compiled against is how a chunk is checked to be
+   * the shape its kernels were generated for.
+   */
+  [[nodiscard]] ColumnEncoding encoding() const;
+
+  /**
    * @brief Returns the value stream root node's codec parameters.
    *
    * Meaningful for an encoded column, whose device bytes hold only the payload; zeroed otherwise.
@@ -279,8 +288,30 @@ class Column {
    */
   void reindex(std::shared_ptr<PositionList> pos_list);
 
-  
-  void materialize(rmm::cuda_stream_view stream, rmm::device_async_resource_ref mr);
+  /// @brief Returns how cheaply this column currently serves the value at an arbitrary row.
+  [[nodiscard]] AccessClass access_class() const;
+
+  /**
+   * @brief Rewrites the column in place until it is at least as cheap to read as `target`.
+   *
+   * `plan_materialization` decides which rewrites the target needs, and this runs them. A column
+   * already that cheap is left untouched, so asking for the weakest class a consumer accepts never
+   * costs more than that consumer needs. Generated code is compiled against the shape that same
+   * plan predicts, which is what keeps a kernel and the chunk it reads in agreement.
+   *
+   * Reaching `plain` removes any position list. A STRING column keeps its variable-length buffer;
+   * use `gather_varlen` when it must own that storage.
+   *
+   * @throw NotImplementedError if no rewrite reaches `target` for this column's shape, or if the
+   *        rewrite it needs is one the decode and gather kernels do not cover.
+   *
+   * @param[in] stream CUDA stream used for allocation and the decode and gather kernels.
+   * @param[in] mr     Device memory resource used to allocate the rewritten buffers.
+   * @param[in] target Weakest access class the consumer can work with.
+   */
+  void materialize(rmm::cuda_stream_view stream,
+                   rmm::device_async_resource_ref mr,
+                   AccessClass target);
 
   /**
    * @brief Makes a directly indexed STRING column independent of borrowed storage.
@@ -332,11 +363,24 @@ class Column {
   void set_stream(rmm::cuda_stream_view stream);
 
   /**
-   * @brief Rewrites an RLE column's position list to index its run values in place, deferring the
-   *        dense gather to a later `materialize` (no values moved). RLE INT64 columns only for now.
+   * @brief Transfers the column's buffers out as `ColumnContents`.
    *
-   * @param[in] stream CUDA stream for the run-index kernel.
-   * @param[in] mr     Device memory resource for the run-index buffer.
+   * After this call the column is in a moved-from state. Each `Buffer` is forwarded as-is:
+   * owning buffers transfer their storage, non-owning views carry their pointer and size
+   * through unchanged.
+   *
+   * @return The column contents.
+   */
+  ColumnContents release();
+
+ private:
+  /**
+   * @brief Turns an RLE column's runs into indirection: a position list naming each row's run,
+   *        over the run values left where they are. The dense gather is deferred to a later
+   *        `materialize` and no values are moved. RLE INT64 columns only for now.
+   *
+   * A column that already has a position list keeps addressing the same logical rows; one without
+   * comes out naming its own rows in order.
    */
   void decode_rle_to_pos_list(rmm::cuda_stream_view stream, rmm::device_async_resource_ref mr);
 
@@ -349,24 +393,24 @@ class Column {
    * @throw LogicError if the column is not RLE or its delta payload is too small.
    * @throw NotImplementedError if the boundary codec is unsupported or run values form a
    *        multi-node subtree.
-   *
-   * @param[in] stream CUDA stream for decoding.
-   * @param[in] mr     Device memory resource for decoded boundaries.
    */
   void decode_rle_run_ends(rmm::cuda_stream_view stream, rmm::device_async_resource_ref mr);
 
   /**
-   * @brief Transfers the column's buffers out as `ColumnContents`.
+   * @brief Restores the whole value stream, leaving any position list over it in place.
    *
-   * After this call the column is in a moved-from state. Each `Buffer` is forwarded as-is:
-   * owning buffers transfer their storage, non-owning views carry their pointer and size
-   * through unchanged.
+   * This is the rewrite for a stream that cannot be read at a row at all, so it is restored before
+   * anything indexes it. Its length comes from the encoding rather than from `num_rows()`, which a
+   * position list may have narrowed to the rows it names.
    *
-   * @return The column contents.
+   * @throw NotImplementedError if the value stream's codec has no whole-stream decode here.
+   * @throw LogicError if the encoding does not record a length its payload covers.
    */
-  ColumnContents release();
+  void decode_value_stream(rmm::cuda_stream_view stream, rmm::device_async_resource_ref mr);
 
- private:
+  /// Decodes and gathers the column into a directly indexed plain value stream.
+  void decode_and_gather_to_plain(rmm::cuda_stream_view stream, rmm::device_async_resource_ref mr);
+
   DataType type_;
   SizeType num_rows_ = 0;
   EncodedSequence data_;

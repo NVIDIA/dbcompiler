@@ -559,7 +559,10 @@ int main(int argc, char** argv)
         std::unique_ptr<Operator> scan = dbcompiler::queries::make_tpch_scan(
           &catalog, "nation", {0u, 1u}, memory_resources.staging);
         FilterOperator filter(&nation_filter_code);
-        MaterializeOperator materialize(/*preload_columns=*/{}, /*resolve_columns=*/{0u});
+        MaterializeOperator materialize(
+          /*preload_columns=*/{},
+          /*materialize_requests=*/
+          dbcompiler::build_materialize_requests({0u}, dbcompiler::AccessClass::plain));
         Operator* pipeline[] = {scan.get(), &filter, &materialize, &build_nation};
         dbcompiler::queries::execute_pipeline(pipeline, cmd_arguments->num_threads, stream, mr);
       }
@@ -568,7 +571,10 @@ int main(int argc, char** argv)
         std::unique_ptr<Operator> scan = dbcompiler::queries::make_tpch_scan(
           &catalog, "supplier", {0u, 1u, 2u}, memory_resources.staging);
         DistinctKeyInnerJoinProbeOperator join(&supplier_nation_probe_code, &build_nation);
-        MaterializeOperator materialize(/*preload_columns=*/{}, /*resolve_columns=*/{0u, 1u});
+        MaterializeOperator materialize(
+          /*preload_columns=*/{},
+          /*materialize_requests=*/
+          dbcompiler::build_materialize_requests({0u, 1u}, dbcompiler::AccessClass::plain));
         Operator* pipeline[] = {scan.get(), &join, &materialize, build_supplier.get()};
         dbcompiler::queries::execute_pipeline(pipeline, cmd_arguments->num_threads, stream, mr);
       }
@@ -580,8 +586,10 @@ int main(int argc, char** argv)
           &catalog, "lineitem", {0u, 1u, 2u, 3u}, memory_resources.staging);
         DistinctKeyInnerJoinProbeOperator supplier_join(&lineitem_supplier_probe_code,
                                                         build_supplier.get());
-        MaterializeOperator l1_materialize(/*preload_columns=*/{},
-                                           /*resolve_columns=*/{0u, 1u});
+        MaterializeOperator l1_materialize(
+          /*preload_columns=*/{},
+          /*materialize_requests=*/dbcompiler::build_materialize_requests(
+            {0u, 1u}, dbcompiler::AccessClass::plain));
         Operator* pipeline[] = {scan.get(), &supplier_join, &l1_materialize, &build_l1_anti};
         dbcompiler::queries::execute_pipeline(pipeline, cmd_arguments->num_threads, stream, mr);
       }
@@ -598,7 +606,10 @@ int main(int argc, char** argv)
       //     and s_name. Materialize l_orderkey.
       {
         AntiJoinBuildLeftEmitOperator emit(&build_l1_anti, &not_exists_probe);
-        MaterializeOperator materialize(/*preload_columns=*/{}, /*resolve_columns=*/{0u});
+        MaterializeOperator materialize(
+          /*preload_columns=*/{},
+          /*materialize_requests=*/
+          dbcompiler::build_materialize_requests({0u}, dbcompiler::AccessClass::plain));
         Operator* pipeline[] = {&emit, &materialize, &build_orders_semi};
         dbcompiler::execute_single_thread(pipeline, stream, mr);
       }
@@ -613,7 +624,10 @@ int main(int argc, char** argv)
       // 5c. Emit the orders semi join results and rebuild on l_orderkey for the EXISTS probe.
       {
         SemiJoinBuildLeftEmitOperator emit(&build_orders_semi, &orders_semi_probe);
-        MaterializeOperator materialize(/*preload_columns=*/{}, /*resolve_columns=*/{0u, 1u});
+        MaterializeOperator materialize(
+          /*preload_columns=*/{},
+          /*materialize_requests=*/
+          dbcompiler::build_materialize_requests({0u, 1u}, dbcompiler::AccessClass::plain));
         Operator* pipeline[] = {&emit, &materialize, &build_l1_semi};
         dbcompiler::execute_single_thread(pipeline, stream, mr);
       }
@@ -633,7 +647,10 @@ int main(int argc, char** argv)
                                            {DataType{DataType::INT64}});
       {
         SemiJoinBuildLeftEmitOperator emit(&build_l1_semi, &exists_probe);
-        MaterializeOperator materialize(/*preload_columns=*/{}, /*resolve_columns=*/{0u});
+        MaterializeOperator materialize(
+          /*preload_columns=*/{},
+          /*materialize_requests=*/
+          dbcompiler::build_materialize_requests({0u}, dbcompiler::AccessClass::plain));
         LocalGroupbyOperator local_groupby(&local_code,
                                            count_state_size,
                                            {0u},

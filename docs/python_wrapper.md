@@ -68,7 +68,7 @@ session.load_parquet("lineitem", paths=["lineitem.parquet"], schema=schema)
 
 Codec strings use the C++ notation, such as `"for_bitpack"` or `"rle(linear,plain)"`, and are parsed by C++. `Session.table_schema()` returns `(name, DataType, ColumnEncoding)` entries that can be passed back to `register_table()`.
 
-`register_file_table()` currently accepts only plain schemas. Compilation rejects an encoding that its consumer cannot read; supported combinations are listed in `docs/compression.md`.
+`register_file_table()` currently accepts only plain schemas. Compilation decodes a column only as far as its consumers need and rejects an encoding no decode can serve them, naming the column and the consumer; supported combinations are listed in `docs/compression.md`.
 
 ## Column References
 

@@ -227,7 +227,7 @@ TEST_F(MaterializeOperatorTest, PreloadRelocatesColumnIntoExecuteResource)
   ASSERT_FALSE(input->column(0)->data_memory_resource() == pool_ref());
 
   MaterializeOperator op(/*preload_columns=*/{{.column_idx = 0u, .buffers = all_buffers}},
-                         /*resolve_columns=*/{});
+                         /*materialize_requests=*/{});
   std::unique_ptr<Table> output;
   ASSERT_EQ(op.execute(std::move(input), output, stream(), pool_ref()), OperatorState::finished);
   stream().synchronize();
@@ -248,7 +248,7 @@ TEST_F(MaterializeOperatorTest, PreloadSkipsCopyWhenAlreadyOnExecuteResource)
 
   std::unique_ptr<Table> input = single_col_table(std::move(column));
   MaterializeOperator op(/*preload_columns=*/{{.column_idx = 0u, .buffers = all_buffers}},
-                         /*resolve_columns=*/{});
+                         /*materialize_requests=*/{});
   std::unique_ptr<Table> output;
   ASSERT_EQ(op.execute(std::move(input), output, stream(), pool_ref()), OperatorState::finished);
 
@@ -269,7 +269,7 @@ TEST_F(MaterializeOperatorTest, PreloadThenResolveYieldsDenseValuesInExecuteReso
   ASSERT_NE(input->column(0)->pos_list(), nullptr);
 
   MaterializeOperator op(/*preload_columns=*/{{.column_idx = 0u, .buffers = all_buffers}},
-                         /*resolve_columns=*/{0u});
+                         /*materialize_requests=*/{{0u, AccessClass::plain}});
   std::unique_ptr<Table> output;
   ASSERT_EQ(op.execute(std::move(input), output, stream(), pool_ref()), OperatorState::finished);
   stream().synchronize();
@@ -292,7 +292,7 @@ TEST_F(MaterializeOperatorTest, PreloadDictionaryBuffersLeavesPositionListInPlac
   std::shared_ptr<PositionList> const pos_list_before = input->column(0)->pos_list();
 
   MaterializeOperator op(/*preload_columns=*/{{.column_idx = 0u, .buffers = dictionary_buffers}},
-                         /*resolve_columns=*/{});
+                         /*materialize_requests=*/{});
   std::unique_ptr<Table> output;
   ASSERT_EQ(op.execute(std::move(input), output, stream(), pool_ref()), OperatorState::finished);
   stream().synchronize();
@@ -314,7 +314,7 @@ TEST_F(MaterializeOperatorTest, PreloadDictionaryThenResolveYieldsDenseValues)
     single_col_table(make_dict_for_bitpack_int32_column(dictionary, codes, stream(), mr()));
 
   MaterializeOperator op(/*preload_columns=*/{{.column_idx = 0u, .buffers = dictionary_buffers}},
-                         /*resolve_columns=*/{0u});
+                         /*materialize_requests=*/{{0u, AccessClass::plain}});
   std::unique_ptr<Table> output;
   ASSERT_EQ(op.execute(std::move(input), output, stream(), pool_ref()), OperatorState::finished);
   stream().synchronize();
@@ -336,7 +336,8 @@ TEST_F(MaterializeOperatorTest, ResolveOnlyMaterializesIntoExecuteResource)
   std::unique_ptr<Table> input =
     single_col_table(make_dict_for_bitpack_int32_column(dictionary, codes, stream(), mr()));
 
-  MaterializeOperator op(/*preload_columns=*/{}, /*resolve_columns=*/{0u});
+  MaterializeOperator op(/*preload_columns=*/{},
+                         /*materialize_requests=*/{{0u, AccessClass::plain}});
   std::unique_ptr<Table> output;
   ASSERT_EQ(op.execute(std::move(input), output, stream(), pool_ref()), OperatorState::finished);
   stream().synchronize();
@@ -355,7 +356,8 @@ TEST_F(MaterializeOperatorTest, ResolveStringLeavesVarlenBorrowedUnlessGatherIsE
   selected_view->reindex(dbcompiler::test::make_pos_list({1u}, stream(), mr()));
 
   std::unique_ptr<Table> input = single_col_table(std::move(selected_view));
-  MaterializeOperator op(/*preload_columns=*/{}, /*resolve_columns=*/{0u});
+  MaterializeOperator op(/*preload_columns=*/{},
+                         /*materialize_requests=*/{{0u, AccessClass::plain}});
   std::unique_ptr<Table> output;
   ASSERT_EQ(op.execute(std::move(input), output, stream(), pool_ref()), OperatorState::finished);
   stream().synchronize();
@@ -389,7 +391,7 @@ TEST_F(MaterializeOperatorTest, ExplicitVarlenGatherMakesBorrowedStringSelfConta
 
   std::unique_ptr<Table> input = single_col_table(std::move(selected_view));
   MaterializeOperator op(/*preload_columns=*/{},
-                         /*resolve_columns=*/{0u},
+                         /*materialize_requests=*/{{0u, AccessClass::plain}},
                          /*gather_varlen_columns=*/{0u});
   std::unique_ptr<Table> output;
   ASSERT_EQ(op.execute(std::move(input), output, stream(), pool_ref()), OperatorState::finished);
@@ -424,7 +426,7 @@ TEST_F(MaterializeOperatorTest, ExplicitVarlenGatherCopiesDenseBorrowedStringBuf
 
   std::unique_ptr<Table> input = single_col_table(std::move(dense_view));
   MaterializeOperator op(/*preload_columns=*/{},
-                         /*resolve_columns=*/{0u},
+                         /*materialize_requests=*/{{0u, AccessClass::plain}},
                          /*gather_varlen_columns=*/{0u});
   std::unique_ptr<Table> output;
   ASSERT_EQ(op.execute(std::move(input), output, stream(), pool_ref()), OperatorState::finished);
@@ -439,8 +441,8 @@ TEST_F(MaterializeOperatorTest, ExplicitVarlenGatherCopiesDenseBorrowedStringBuf
 }
 
 // A sequential leaf has no read at a row, so resolve is not an optimization for it but the only way
-// its column is ever read. Both places one can sit -- the value stream and the position list --
-// come out dense, and a value stream that had nothing to resolve is resolved all the same.
+// its column is ever read. Every place one can sit -- the value stream, dense or behind a row
+// selection, and the position list -- comes out dense.
 TEST_F(MaterializeOperatorTest, ResolveRestoresASequentialLeafWhereverItSits)
 {
   std::vector<int32_t> const values = {40, 41, 39, 39, 500, -12, -12, 7};
@@ -449,7 +451,8 @@ TEST_F(MaterializeOperatorTest, ResolveRestoresASequentialLeafWhereverItSits)
   ASSERT_EQ(value_input->column(0)->data_spec().kind(), CodecKind::delta_bitpack);
   ASSERT_EQ(value_input->column(0)->pos_list(), nullptr);
 
-  MaterializeOperator op(/*preload_columns=*/{}, /*resolve_columns=*/{0u});
+  MaterializeOperator op(/*preload_columns=*/{},
+                         /*materialize_requests=*/{{0u, AccessClass::plain}});
   std::unique_ptr<Table> value_output;
   ASSERT_EQ(op.execute(std::move(value_input), value_output, stream(), pool_ref()),
             OperatorState::finished);
@@ -459,6 +462,23 @@ TEST_F(MaterializeOperatorTest, ResolveRestoresASequentialLeafWhereverItSits)
   EXPECT_EQ(
     read_int32_column(value_output->column(0), static_cast<SizeType>(values.size()), stream()),
     values);
+
+  // A row selection leaves the stream where it was, so the restore has to work behind a position
+  // list too. Its length comes from the encoding, which is the only thing left that still knows how
+  // many elements the payload holds.
+  std::unique_ptr<Column> selected = make_delta_bitpack_int32_column(values, stream(), mr());
+  selected->reindex(dbcompiler::test::make_pos_list({5u, 1u, 6u}, stream(), mr()));
+
+  std::unique_ptr<Table> selected_output;
+  ASSERT_EQ(
+    op.execute(single_col_table(std::move(selected)), selected_output, stream(), pool_ref()),
+    OperatorState::finished);
+  stream().synchronize();
+
+  EXPECT_TRUE(selected_output->column(0)->data_spec().is_plain());
+  EXPECT_EQ(selected_output->column(0)->pos_list(), nullptr);
+  EXPECT_EQ(read_int32_column(selected_output->column(0), 3u, stream()),
+            (std::vector<int32_t>{-12, 41, -12}));
 
   // As a position list the leaf is a map read at arbitrary offsets, so it is restored before the
   // gather rather than instead of it.
@@ -487,7 +507,8 @@ TEST_F(MaterializeOperatorTest, ResolveDecodesADenseLinearValueStream)
   ASSERT_EQ(input->column(0)->data_spec().kind(), CodecKind::linear);
   ASSERT_EQ(input->column(0)->pos_list(), nullptr);
 
-  MaterializeOperator op(/*preload_columns=*/{}, /*resolve_columns=*/{0u});
+  MaterializeOperator op(/*preload_columns=*/{},
+                         /*materialize_requests=*/{{0u, AccessClass::plain}});
   std::unique_ptr<Table> output;
   ASSERT_EQ(op.execute(std::move(input), output, stream(), pool_ref()), OperatorState::finished);
   stream().synchronize();

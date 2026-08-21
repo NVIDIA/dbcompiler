@@ -468,7 +468,7 @@ int main(int argc, char** argv)
       /*preload_columns=*/{{.column_idx = 0u, .buffers = dbcompiler::all_buffers},
                            {.column_idx = 1u, .buffers = dbcompiler::all_buffers},
                            {.column_idx = 2u, .buffers = dbcompiler::dictionary_buffers}},
-      /*resolve_columns=*/{});
+      /*materialize_requests=*/{});
     dbcompiler::LocalGroupbyOperator local_groupby(&local_code,
                                                    sizeof(int64_t) * 6,
                                                    /*key_input_column_indices=*/{0u, 1u},

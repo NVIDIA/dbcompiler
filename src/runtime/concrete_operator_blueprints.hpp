@@ -114,14 +114,14 @@ class FilterBlueprint : public OperatorBlueprint {
 
 class MaterializeBlueprint : public OperatorBlueprint {
  public:
-  MaterializeBlueprint(std::vector<SizeType> resolve_columns,
+  MaterializeBlueprint(std::vector<MaterializeRequest> materialize_requests,
                        std::vector<PipelineId> input_storage_dependencies);
 
   [[nodiscard]] std::unique_ptr<Operator> make_operator(RunContext const& context) const override;
   [[nodiscard]] std::vector<PipelineId> execution_dependencies() const override;
 
  private:
-  std::vector<SizeType> resolve_columns_;
+  std::vector<MaterializeRequest> materialize_requests_;
   std::vector<PipelineId> input_storage_dependencies_;
 };
 

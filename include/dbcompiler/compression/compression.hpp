@@ -38,13 +38,14 @@ struct LinearMetadata {
 /**
  * @brief Metadata variant for a DELTA_BITPACK node.
  *
- * The payload holds only the packed deltas, so the first element lives here. The layout the two
- * fields describe is in `compression/delta_bitpack.hpp`.
+ * The payload holds only the packed deltas, so the first element lives here. The layout the fields
+ * describe is in `compression/delta_bitpack.hpp`.
  */
 struct DeltaBitpackMetadata {
   unsigned long long base_value_bits = 0;  ///< Bit pattern of element 0 in the element's type.
   unsigned int bit_width             = 0;  ///< Bits per packed delta; 0 when every delta is zero.
   unsigned int reserved = 0;  ///< Reserved for metadata alignment. Must be zero.
+  unsigned int num_values            = 0;  ///< Elements encoded; may exceed the row count.
 };
 
 /// @brief Metadata variant for a run-length-encoded node.

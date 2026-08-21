@@ -26,10 +26,12 @@
 
 namespace {
 
+using dbcompiler::AccessClass;
 using dbcompiler::Column;
 using dbcompiler::DataType;
 using dbcompiler::SizeType;
 using dbcompiler::Table;
+using dbcompiler::test::make_dict_delta_bitpack_int32_column;
 using dbcompiler::test::make_dict_for_bitpack_int32_column;
 using dbcompiler::test::make_int32_column;
 using dbcompiler::test::make_int64_column;
@@ -38,10 +40,8 @@ using dbcompiler::test::read_int32_column;
 
 class TableViewTest : public dbcompiler::test::TestWithRmm {};
 
-// A compressed (FOR-bitpacked) position list is a self-describing codec blob, not a dense index
-// array. The dense random-access paths (row-slicing, interleaved pointers, compose) reject it;
-// Column::materialize decodes it on the fly (DICT_FOR_BITPACK columns are otherwise consumed only
-// through Table::column_layout in this scope).
+// Dense pointer and slicing paths reject compressed position lists, while materialize and compose
+// read the codes where they lie.
 
 TEST_F(TableViewTest, CompressedPositionListAllowsWholePartitionView)
 {
@@ -88,7 +88,7 @@ TEST_F(TableViewTest, CompressedPositionListMaterializeDecodes)
   ASSERT_NE(column->pos_list(), nullptr);
   ASSERT_TRUE(column->pos_list()->is_compressed());
 
-  column->materialize(stream(), mr());
+  column->materialize(stream(), mr(), AccessClass::plain);
 
   EXPECT_EQ(column->pos_list(), nullptr);
   EXPECT_EQ(read_int32_column(column.get(), 8u, stream()),
@@ -101,22 +101,40 @@ TEST_F(TableViewTest, CompressedPositionListMaterializeConstantCodes)
   // return the single referenced dictionary entry for every row.
   auto column = make_dict_for_bitpack_int32_column({7, 8, 9}, {2u, 2u, 2u, 2u}, stream(), mr());
 
-  column->materialize(stream(), mr());
+  column->materialize(stream(), mr(), AccessClass::plain);
 
   EXPECT_EQ(column->pos_list(), nullptr);
   EXPECT_EQ(read_int32_column(column.get(), 4u, stream()), (std::vector<int32_t>{9, 9, 9, 9}));
 }
 
-TEST_F(TableViewTest, CompressedPositionListRejectsCompose)
+TEST_F(TableViewTest, ComposingFoldsCompressedCodesIntoADenseList)
 {
-  auto column = make_dict_for_bitpack_int32_column({5, 6, 7, 8}, {0u, 1u, 2u, 3u}, stream(), mr());
-  std::vector<std::unique_ptr<Column>> columns;
-  columns.push_back(std::move(column));
-  auto table = std::make_unique<Table>(4u, std::move(columns));
+  // FOR codes are unpacked during the gather and delta codes are restored before it, so either
+  // way the fold leaves one dense list over the untouched dictionary.
+  using MakeDictColumn = std::unique_ptr<Column> (*)(std::vector<int32_t> const&,
+                                                     std::vector<SizeType> const&,
+                                                     rmm::cuda_stream_view,
+                                                     rmm::device_async_resource_ref);
+  for (MakeDictColumn const make_dict_column :
+       {&make_dict_for_bitpack_int32_column, &make_dict_delta_bitpack_int32_column}) {
+    std::unique_ptr<Column> column =
+      make_dict_column({5, 6, 7, 8}, {0u, 1u, 2u, 3u}, stream(), mr());
+    void const* const dictionary = column->data();
+    std::vector<std::unique_ptr<Column>> columns;
+    columns.push_back(std::move(column));
+    auto table = std::make_unique<Table>(4u, std::move(columns));
 
-  auto new_indices = make_pos_list({0u, 2u}, stream(), mr());
-  EXPECT_THROW(dbcompiler::compose_table_pos_list(std::move(table), new_indices, stream(), mr()),
-               dbcompiler::NotImplementedError);
+    std::unique_ptr<Table> composed = dbcompiler::compose_table_pos_list(
+      std::move(table), make_pos_list({3u, 1u}, stream(), mr()), stream(), mr());
+
+    ASSERT_EQ(composed->num_rows(), 2u);
+    EXPECT_EQ(composed->column(0)->data(), dictionary);
+    ASSERT_NE(composed->column(0)->pos_list(), nullptr);
+    EXPECT_FALSE(composed->column(0)->pos_list()->is_compressed());
+
+    composed->column(0)->materialize(stream(), mr(), AccessClass::plain);
+    EXPECT_EQ(read_int32_column(composed->column(0), 2u, stream()), (std::vector<int32_t>{8, 6}));
+  }
 }
 
 TEST_F(TableViewTest, ColumnViewPreservesPositionList)
@@ -272,7 +290,7 @@ TEST_F(TableViewTest, RowSliceWithPositionListBorrowsSlicedPositionList)
   EXPECT_EQ(view->column(0)->pos_list()->indices(), pos_list->indices() + 1);
   EXPECT_FALSE(view->column(0)->pos_list()->owns());
 
-  view->column(0)->materialize(stream(), mr());
+  view->column(0)->materialize(stream(), mr(), AccessClass::plain);
   EXPECT_EQ(read_int32_column(view->column(0), 2u, stream()), (std::vector<int32_t>{2, 4}));
 }
 

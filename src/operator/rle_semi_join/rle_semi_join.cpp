@@ -135,7 +135,7 @@ OperatorState RleSemiJoinBuildLeftProbeOperator::execute(std::unique_ptr<Table> 
     // read here to size the grid (one warp per `rle_runs_per_warp` runs with no grid-stride loop,
     // so the grid must cover them all) and also reaches the kernel through the ColumnLayout below.
     Column const* const probe_column = input->column(0);
-    input->column(0)->decode_rle_run_ends(stream, mr);
+    input->column(0)->materialize(stream, mr, AccessClass::searchable);
     CodecKind const run_values_codec =
       std::get<RleSpec>(probe_column->data_spec().node()).run_values->kind();
     unsigned int const num_runs = probe_column->data_metadata().rle.num_runs;

@@ -28,6 +28,7 @@
 #include <llvm/IR/Type.h>
 
 #include <memory>
+#include <optional>
 #include <vector>
 
 namespace dbcompiler {
@@ -36,7 +37,7 @@ namespace {
 
 void generate_filter_predicate(llvm::Module& module,
                                Expression const& root,
-                               std::vector<AccessPlan> const& access_plans)
+                               std::vector<std::optional<AccessPlan>> const& access_plans)
 {
   DBCOMPILER_EXPECTS(root.type().type_id() == DataType::BOOL,
                      "filter predicate root expression must have BOOL type");
@@ -71,8 +72,8 @@ void generate_filter_predicate(llvm::Module& module,
 
 }  // namespace
 
-std::vector<char> emit_filter_bitcode_from_access_plans(Expression const& root,
-                                                        std::vector<AccessPlan> const& access_plans)
+std::vector<char> emit_filter_bitcode_from_access_plans(
+  Expression const& root, std::vector<std::optional<AccessPlan>> const& access_plans)
 {
   llvm::LLVMContext context;
   std::unique_ptr<llvm::Module> module = create_nvvm_module("filter_predicate_module", context);
@@ -84,7 +85,8 @@ NvvmSource emit_filter_bitcode(Expression const& root,
                                std::vector<ColumnDescriptor> const& input_columns,
                                std::vector<SizeType> const& preload_columns)
 {
-  std::vector<AccessPlan> const access_plans = make_access_plans(input_columns, preload_columns);
+  std::vector<std::optional<AccessPlan>> const access_plans =
+    make_access_plans(input_columns, preload_columns);
   return NvvmSource{emit_filter_bitcode_from_access_plans(root, access_plans),
                     "filter_predicate.bc",
                     preload_columns};

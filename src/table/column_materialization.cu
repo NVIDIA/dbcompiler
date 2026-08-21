@@ -14,6 +14,7 @@
 #include <dbcompiler/compression/delta_bitpack.hpp>
 #include <dbcompiler/compression/for_bitpack.hpp>
 #include <dbcompiler/compression/linear.hpp>
+#include <dbcompiler/compression/materialization_plan.hpp>
 #include <dbcompiler/error.hpp>
 #include <dbcompiler/primitive/gather.cuh>
 #include <dbcompiler/table/column.hpp>
@@ -28,27 +29,60 @@
 
 namespace dbcompiler {
 
-void Column::materialize(rmm::cuda_stream_view stream, rmm::device_async_resource_ref mr)
+ColumnEncoding Column::encoding() const
 {
-  // A sequential value stream cannot be read at a row by anything, gather included, so it is
-  // restored whole and before everything else -- this is the decode a query puts a
-  // `MaterializeOperator` in front of a delta-bitpacked column to get.
-  if (data_.spec().kind() == CodecKind::delta_bitpack) {
-    DBCOMPILER_EXPECTS(
-      pos_list_ == nullptr,
-      "Column::materialize: a delta-bitpacked value stream must be restored before "
-      "the column is reindexed",
-      NotImplementedError);
-    Buffer values = decode_delta_bitpack(data_.slot(0).buffer.data(),
-                                         data_.slot(0).metadata.delta_bitpack,
-                                         type_,
-                                         num_rows_,
-                                         stream,
-                                         mr);
-    data_.set_stream(stream);
-    data_.replace_subtree(0, std::move(values));
-  }
+  if (pos_list_ == nullptr) { return ColumnEncoding{data_.spec_ptr()}; }
+  return ColumnEncoding{data_.spec_ptr(), /*has_pos_list=*/true, pos_list_->sequence().spec_ptr()};
+}
 
+AccessClass Column::access_class() const { return encoding().access_class(); }
+
+void Column::materialize(rmm::cuda_stream_view stream,
+                         rmm::device_async_resource_ref mr,
+                         AccessClass target)
+{
+  // Execute the same plan lowering used to predict the resulting encoding.
+  MaterializationPlan const plan =
+    plan_materialization(type_, encoding(), target, "Column::materialize");
+  for (MaterializationAction const action : plan.actions) {
+    switch (action) {
+      case MaterializationAction::decode_run_ends: decode_rle_run_ends(stream, mr); break;
+      case MaterializationAction::decode_position_list:
+        pos_list_->decode_indices(stream, mr);
+        break;
+      case MaterializationAction::map_rows_to_runs: decode_rle_to_pos_list(stream, mr); break;
+      case MaterializationAction::decode_value_stream: decode_value_stream(stream, mr); break;
+      case MaterializationAction::materialize_to_plain:
+        decode_and_gather_to_plain(stream, mr);
+        break;
+    }
+  }
+}
+
+void Column::decode_value_stream(rmm::cuda_stream_view stream, rmm::device_async_resource_ref mr)
+{
+  DBCOMPILER_EXPECTS(data_.spec().kind() == CodecKind::delta_bitpack,
+                     "Column::materialize: no whole-stream decode restores a " +
+                       data_.spec().serialize() + " value stream",
+                     NotImplementedError);
+  DeltaBitpackMetadata const params = data_.slot(0).metadata.delta_bitpack;
+  SizeType const count              = params.num_values;
+  DBCOMPILER_EXPECTS(count > 0,
+                     "Column::materialize: the delta-bitpacked encoding records no element count");
+  DBCOMPILER_EXPECTS(
+    data_.slot(0).buffer.size() >= delta_bitpack_payload_bytes(count, params.bit_width),
+    "Column::materialize: the delta-bitpacked payload is smaller than the elements it records");
+
+  Buffer values =
+    decode_delta_bitpack(data_.slot(0).buffer.data(), params, type_, count, stream, mr);
+  // The decode still reads the payload on `stream`; order its release after that.
+  data_.set_stream(stream);
+  data_.replace_subtree(0, std::move(values));
+}
+
+void Column::decode_and_gather_to_plain(rmm::cuda_stream_view stream,
+                                        rmm::device_async_resource_ref mr)
+{
   // With no position list to gather through, decode the whole stream to produce a plain buffer.
   if (pos_list_ == nullptr) {
     CodecKind const dense_kind = data_.spec().kind();
@@ -64,31 +98,15 @@ void Column::materialize(rmm::cuda_stream_view stream, rmm::device_async_resourc
       data_.set_stream(stream);
       data_.replace_subtree(0, std::move(values));
     }
-    // Expanding a dense RLE blob run by run is not implemented, and callers read the data buffer as
-    // plain, so refuse instead of handing one back encoded. Empty chunks read nothing.
+    // RLE must first be mapped to a run-index position list before it can be gathered.
     DBCOMPILER_EXPECTS(num_rows_ == 0 || data_.spec().kind() != CodecKind::rle,
-                       "Column::materialize: resolving a dense RLE column without a position list "
-                       "is not supported",
+                       "Column::materialize: cannot gather runs without first rewriting them into "
+                       "a position list",
                        NotImplementedError);
     return;
   }
 
-  // Indices that cannot be gathered through are restored before they are used as a map.
-  pos_list_->decode_indices(stream, mr);
-
   bool const compressed = pos_list_->is_compressed();
-
-  // A whole-column RLE blob is not row-indexable, so first turn it into an ordinary run-values
-  // column indexed by a run-index position list; the generic fixed-width gather below then resolves
-  // it the same way it resolves any other late-materialized column. RLE columns are non-nullable,
-  // so there is no validity mask to bring down to the logical row count.
-  if (data_.spec().kind() == CodecKind::rle) {
-    DBCOMPILER_EXPECTS(!compressed,
-                       "Column::materialize: RLE decode requires a dense (uncompressed) position "
-                       "list",
-                       NotImplementedError);
-    decode_rle_to_pos_list(stream, mr);
-  }
 
   // Resolve a FOR-bitpacked blob -- whole-column or grouped -- by decode-gathering just the rows
   // the position list names.

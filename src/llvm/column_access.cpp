@@ -24,6 +24,8 @@
 #include <llvm/IR/Type.h>
 
 #include <cstdint>
+#include <optional>
+#include <string>
 #include <utility>
 
 namespace dbcompiler {
@@ -261,7 +263,7 @@ DualIndexAccess::DualIndexAccess(llvm::Value* cols,
                                  llvm::Value* shared_base,
                                  llvm::Value* local_idx,
                                  llvm::Value* global_idx,
-                                 std::vector<AccessPlan> access_plans)
+                                 std::vector<std::optional<AccessPlan>> access_plans)
   : cols_{cols},
     shared_base_{shared_base},
     local_idx_{local_idx},
@@ -279,7 +281,14 @@ AccessPlan const& DualIndexAccess::column_plan(SizeType column_idx) const
 {
   DBCOMPILER_EXPECTS(column_idx < access_plans_.size(),
                      "DualIndexAccess: column reference has no access plan");
-  return access_plans_[column_idx];
+  std::optional<AccessPlan> const& plan = access_plans_[column_idx];
+  // An unreadable column may pass through, but generated code cannot reference it.
+  DBCOMPILER_EXPECTS(plan.has_value(),
+                     "DualIndexAccess: no generated read exists for the shape of column " +
+                       std::to_string(column_idx) +
+                       "; materialize it before the operator that reads it",
+                     NotImplementedError);
+  return *plan;
 }
 
 llvm::Value* DualIndexAccess::emit_slot_value(llvm::IRBuilder<>& builder,

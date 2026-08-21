@@ -32,6 +32,7 @@
 #include <llvm/IR/Type.h>
 
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -104,7 +105,7 @@ std::vector<KeyColumn> resolve_keys(std::vector<std::shared_ptr<Expression const
 void emit_row_hash(llvm::Module& module,
                    char const* symbol_name,
                    std::vector<KeyColumn> const& keys,
-                   std::vector<AccessPlan> const& access_plans)
+                   std::vector<std::optional<AccessPlan>> const& access_plans)
 {
   llvm::LLVMContext& context        = module.getContext();
   llvm::Type* i32_type              = llvm::Type::getInt32Ty(context);
@@ -149,8 +150,8 @@ void emit_row_predicate(llvm::Module& module,
                         std::vector<KeyColumn> const& left_keys,
                         std::vector<KeyColumn> const& right_keys,
                         Expression const* residual_predicate,
-                        std::vector<AccessPlan> const& left_access_plans,
-                        std::vector<AccessPlan> const& right_access_plans)
+                        std::vector<std::optional<AccessPlan>> const& left_access_plans,
+                        std::vector<std::optional<AccessPlan>> const& right_access_plans)
 {
   llvm::LLVMContext& context        = module.getContext();
   llvm::Type* i32_type              = llvm::Type::getInt32Ty(context);
@@ -258,9 +259,10 @@ EqualityJoinBitcode emit_equality_join(
                        "equality-join paired key types must match");
   }
 
-  std::vector<AccessPlan> const left_access_plans =
+  std::vector<std::optional<AccessPlan>> const left_access_plans =
     make_access_plans(left_columns, left_preload_columns);
-  std::vector<AccessPlan> const right_access_plans = make_access_plans(right_columns, {});
+  std::vector<std::optional<AccessPlan>> const right_access_plans =
+    make_access_plans(right_columns, {});
   NvvmSource left_hasher =
     emit_symbol_module("row_hash_left", left_preload_columns, [&](llvm::Module& module) {
       emit_row_hash(module, "row_hash_left", resolved_left_keys, left_access_plans);

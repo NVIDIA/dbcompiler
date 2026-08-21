@@ -65,7 +65,7 @@ std::shared_ptr<CodecSpec const> const& CodecSpec::owning_node_at(
 AccessClass CodecSpec::access_class() const
 {
   switch (kind()) {
-    case CodecKind::plain:
+    case CodecKind::plain: return AccessClass::plain;
     case CodecKind::for_bitpack:
     case CodecKind::linear: return AccessClass::random;
     case CodecKind::delta_bitpack: return AccessClass::sequential;
@@ -74,7 +74,7 @@ AccessClass CodecSpec::access_class() const
       // The binary search needs to land on an arbitrary run end; without that there is no way in
       // other than walking the runs. Given it, a lookup still has to reach the run's value, so the
       // whole node is no cheaper than `run_values` is.
-      if (rle.run_ends->access_class() != AccessClass::random) { return AccessClass::sequential; }
+      if (rle.run_ends->access_class() > AccessClass::random) { return AccessClass::sequential; }
       return std::max(AccessClass::searchable, rle.run_values->access_class());
     }
   }

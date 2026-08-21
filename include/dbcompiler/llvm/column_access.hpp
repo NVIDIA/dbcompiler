@@ -19,6 +19,7 @@
 #include <llvm/IR/IRBuilder.h>
 #include <llvm/IR/Value.h>
 
+#include <optional>
 #include <vector>
 
 namespace dbcompiler {
@@ -56,7 +57,7 @@ class DualIndexAccess {
                   llvm::Value* shared_base,
                   llvm::Value* local_idx,
                   llvm::Value* global_idx,
-                  std::vector<AccessPlan> access_plans);
+                  std::vector<std::optional<AccessPlan>> access_plans);
 
   /// Emits IR loading `column_ref_expr`'s value at the current row. The returned SSA value's
   /// LLVM type matches the column DataType's storage (For example, i32 for INT32/DATE, i64 for
@@ -110,7 +111,7 @@ class DualIndexAccess {
   llvm::Value* shared_base_;
   llvm::Value* local_idx_;
   llvm::Value* global_idx_;
-  std::vector<AccessPlan> access_plans_;
+  std::vector<std::optional<AccessPlan>> access_plans_;
 };
 
 }  // namespace dbcompiler

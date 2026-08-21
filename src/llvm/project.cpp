@@ -29,6 +29,7 @@
 #include <llvm/IR/Type.h>
 
 #include <memory>
+#include <optional>
 #include <vector>
 
 namespace dbcompiler {
@@ -49,7 +50,7 @@ llvm::Type* project_storage_type(llvm::LLVMContext& context, DataType type)
 
 void generate_project_row(llvm::Module& module,
                           std::vector<std::shared_ptr<Expression const>> const& expressions,
-                          std::vector<AccessPlan> const& access_plans)
+                          std::vector<std::optional<AccessPlan>> const& access_plans)
 {
   DBCOMPILER_EXPECTS(!expressions.empty(), "emit_project_bitcode requires at least one expression");
 
@@ -113,7 +114,8 @@ NvvmSource emit_project_bitcode(std::vector<std::shared_ptr<Expression const>> c
                                 std::vector<ColumnDescriptor> const& input_columns,
                                 std::vector<SizeType> const& preload_columns)
 {
-  std::vector<AccessPlan> const access_plans = make_access_plans(input_columns, preload_columns);
+  std::vector<std::optional<AccessPlan>> const access_plans =
+    make_access_plans(input_columns, preload_columns);
   llvm::LLVMContext context;
   std::unique_ptr<llvm::Module> module = create_nvvm_module("project_row_module", context);
   generate_project_row(*module, expressions, access_plans);

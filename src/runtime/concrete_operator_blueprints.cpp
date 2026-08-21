@@ -117,15 +117,15 @@ std::vector<PipelineId> FilterBlueprint::execution_dependencies() const
 std::unique_ptr<Operator> FilterBlueprint::make_operator(RunContext const& /* context */) const
 { return std::make_unique<FilterOperator>(code_.get()); }
 
-MaterializeBlueprint::MaterializeBlueprint(std::vector<SizeType> resolve_columns,
+MaterializeBlueprint::MaterializeBlueprint(std::vector<MaterializeRequest> materialize_requests,
                                            std::vector<PipelineId> input_storage_dependencies)
-  : resolve_columns_{std::move(resolve_columns)},
+  : materialize_requests_{std::move(materialize_requests)},
     input_storage_dependencies_{std::move(input_storage_dependencies)}
 {
 }
 
 std::unique_ptr<Operator> MaterializeBlueprint::make_operator(RunContext const& /* context */) const
-{ return std::make_unique<MaterializeOperator>(std::vector<PreloadSpec>{}, resolve_columns_); }
+{ return std::make_unique<MaterializeOperator>(std::vector<PreloadSpec>{}, materialize_requests_); }
 
 std::vector<PipelineId> MaterializeBlueprint::execution_dependencies() const
 { return input_storage_dependencies_; }

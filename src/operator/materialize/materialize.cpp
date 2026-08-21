@@ -21,10 +21,10 @@
 namespace dbcompiler {
 
 MaterializeOperator::MaterializeOperator(std::vector<PreloadSpec> preload_columns,
-                                         std::vector<SizeType> resolve_columns,
+                                         std::vector<MaterializeRequest> materialize_requests,
                                          std::vector<SizeType> gather_varlen_columns)
   : preload_columns_{std::move(preload_columns)},
-    resolve_columns_{std::move(resolve_columns)},
+    materialize_requests_{std::move(materialize_requests)},
     gather_varlen_columns_{std::move(gather_varlen_columns)}
 {
   for (PreloadSpec const& spec : preload_columns_) {
@@ -32,9 +32,16 @@ MaterializeOperator::MaterializeOperator(std::vector<PreloadSpec> preload_column
                        "MaterializeOperator: preload spec must select at least one buffer");
   }
   for (SizeType const column_idx : gather_varlen_columns_) {
-    DBCOMPILER_EXPECTS(std::find(resolve_columns_.begin(), resolve_columns_.end(), column_idx) !=
-                         resolve_columns_.end(),
-                       "MaterializeOperator: gather-varlen column must also be a resolve column");
+    // Varlen gathering requires directly indexed plain StringView data.
+    bool const has_plain_request =
+      std::any_of(materialize_requests_.begin(),
+                  materialize_requests_.end(),
+                  [column_idx](MaterializeRequest const& request) {
+                    return request.column_idx == column_idx && request.target == AccessClass::plain;
+                  });
+    DBCOMPILER_EXPECTS(
+      has_plain_request,
+      "MaterializeOperator: gather-varlen column must also be materialized to plain");
   }
 }
 
@@ -54,15 +61,16 @@ OperatorState MaterializeOperator::execute(std::unique_ptr<Table> input,
     input->column(spec.column_idx)->relocate(stream, mr, spec.buffers);
   }
 
-  // Then resolve position lists, gathering into `mr`.
-  for (SizeType const column_idx : resolve_columns_) {
-    DBCOMPILER_EXPECTS(column_idx < num_columns,
-                       "MaterializeOperator: resolve column index out of range for input chunk");
-    input->column(column_idx)->materialize(stream, mr);
+  // Then rewrite each requested column just far enough for its own consumer, allocating from `mr`.
+  for (MaterializeRequest const& request : materialize_requests_) {
+    DBCOMPILER_EXPECTS(
+      request.column_idx < num_columns,
+      "MaterializeOperator: materialize column index out of range for input chunk");
+    input->column(request.column_idx)->materialize(stream, mr, request.target);
   }
 
-  // Varlen gather is deliberately separate from ordinary resolution: only explicitly configured
-  // STRING columns cross an ownership boundary here.
+  // Varlen gather is deliberately separate from ordinary materialization: only explicitly
+  // configured STRING columns cross an ownership boundary here.
   for (SizeType const column_idx : gather_varlen_columns_) {
     DBCOMPILER_EXPECTS(column_idx < num_columns,
                        "MaterializeOperator: gather-varlen column index out of range for input "

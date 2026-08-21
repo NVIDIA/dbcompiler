@@ -17,7 +17,7 @@
 #include <dbcompiler/plan/column_descriptor.hpp>
 #include <dbcompiler/types.hpp>
 
-#include <string_view>
+#include <optional>
 #include <vector>
 
 namespace dbcompiler {
@@ -83,21 +83,6 @@ void validate_column_descriptors(std::vector<ColumnDescriptor> const& descriptor
 [[nodiscard]] bool is_directly_readable(ColumnDescriptor const& descriptor);
 
 /**
- * @brief Throws unless `is_directly_readable` holds for the column.
- *
- * `resolve_access` asks this first, and plan lowering asks it before committing to code that reads
- * the column, so an unsupported encoding fails while the error can still name the column and the
- * operator that wanted it instead of during JIT compilation.
- *
- * @throw LogicError if the descriptor is not well formed.
- * @throw NotImplementedError if no generated read covers the shape, naming the stream at fault.
- *
- * @param[in] descriptor Description of the column.
- * @param[in] context    Prefix for the error message, naming the caller and the column.
- */
-void expect_directly_readable(ColumnDescriptor const& descriptor, std::string_view context);
-
-/**
  * @brief Resolves how one column is read at the operator's current row.
  *
  * A position-list-backed column maps its preload and codec state onto its position-list slot: the
@@ -124,12 +109,15 @@ void expect_directly_readable(ColumnDescriptor const& descriptor, std::string_vi
 /**
  * @brief Resolves access plans for every column of a table.
  *
+ * A column with no generated read gets `std::nullopt`. This lets unused columns keep unsupported
+ * encodings while preserving column-index alignment.
+ *
  * @param[in] descriptors     One descriptor per column, in column order.
  * @param[in] preload_columns Indices of columns the operator stages into shared memory.
  *
- * @return One plan per descriptor, in column order.
+ * @return One optional plan per descriptor, in column order.
  */
-[[nodiscard]] std::vector<AccessPlan> make_access_plans(
+[[nodiscard]] std::vector<std::optional<AccessPlan>> make_access_plans(
   std::vector<ColumnDescriptor> const& descriptors, std::vector<SizeType> const& preload_columns);
 
 }  // namespace dbcompiler

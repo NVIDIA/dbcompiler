@@ -39,13 +39,14 @@ RLE children are named because their roles are different. `run_values` holds one
 
 Specs are immutable and shared. Data-dependent facts such as a reference value, bit width, or run count do not belong in the spec, so columns with the same codec shape can use the same generated kernel. `CodecSpec::serialize()` provides a canonical name for the shape, such as `rle(plain,plain)`.
 
-Each spec also computes an `AccessClass`:
+Each spec also computes an `AccessClass`, from cheapest to most expensive:
 
-- `random` means a row can be reached in constant time. Plain, FOR, and LINEAR leaves are random-access.
+- `plain` means a bare indexed load suffices. Only a plain leaf is plain.
+- `random` means a row can be reached in constant time, but with decode arithmetic. FOR and LINEAR leaves are random-access.
 - `searchable` means a row can be reached with a search. RLE is searchable when its run ends are random-access and reaching its run values is no more expensive than a search.
 - `sequential` means the preceding values must be processed before an arbitrary row can be reached.
 
-The classification composes through the tree. It records an encoding's access properties, although the current operator layer does not yet perform general access-class-based decode placement.
+The classification composes through the tree, and a column adds one layer on top of it: a position list is an indirection, so `ColumnEncoding::access_class()` reports at best `random` for a column carrying one. Decoding is then placed by comparing what a consumer needs against what a column has.
 
 ### `EncodedSequence`: the runtime instance
 
@@ -83,7 +84,7 @@ Generated LLVM and NVRTC readers decode `linear` values from global or staged me
 
 `delta_bitpack` stores the first element as a base and bit-packs the differences between adjacent elements. A bit width of zero represents a constant sequence or a single element.
 
-Because each value depends on all preceding differences, the codec supports only whole-sequence decoding, not random access. It can encode column values and position lists, which `Column::materialize()` restores when needed.
+Because each value depends on all preceding differences, the codec supports only whole-sequence decoding, not random access. It can encode column values and position lists, which `Column::materialize()` restores when needed. The metadata records how many elements the payload holds, because a row count stops describing that once a position list is layered over the stream, and a decode that walks from the first element still needs its length.
 
 ### Run-length encoding
 
@@ -97,13 +98,25 @@ The RLE encoder currently supports non-nullable `INT64` columns. It always produ
 
 The final run-end entry is the total row count, which acts as a sentinel for binary search. The two leaf buffers are separate allocations, so the streams can be addressed and moved independently.
 
-Generic generated column reads do not directly decode RLE. Run-oriented operators can consume its three slots explicitly. When an RLE column has acquired a dense position list and must be materialized, DBCompiler binary-searches the run ends to translate each logical row into a run index, moves the run-values subtree out without copying it, and then uses the ordinary position-list gather path. Both consumers reach an arbitrary run, which is what decides how each stream may be encoded: the boundaries are restored whole first because a delta-bitpacked stream cannot be searched in place, while the run values are left encoded and unpacked at the run being read.
+Generic generated column reads do not directly decode RLE. Run-oriented operators can consume its three slots explicitly. When an RLE column is materialized to `plain`, DBCompiler binary-searches the run ends to translate each logical row into a run index, moves the run-values subtree out without copying it, and then uses the ordinary position-list gather path. Both consumers reach an arbitrary run, which is what decides how each stream may be encoded: the boundaries are restored whole first because a delta-bitpacked stream cannot be searched in place, while the run values are left encoded and unpacked at the run being read.
 
 ### Dictionary representation
 
 Dictionary encoding is represented as a composition of column streams rather than as a codec-tree node. `encode_dictionary()` returns independently owned dictionary values, optional varlen data, one `SizeType` code per source row, and the cardinality. `build_dict()` is the consuming compatibility wrapper: it calls that encoder and replaces the input column with the dictionary buffers and a position list. `ColumnDescriptor::has_pos_list` records this indirection, and `pos_list_spec` describes the codes.
 
 The dictionary values are currently plain. The codes may be plain, FOR-bitpacked or delta-bitpacked. Generated column access resolves the first two as a gather through the position list; delta-bitpacked codes are restored before the gather rather than read by it. This makes “dictionary with bit-packed codes” the combination of a plain value stream, a position list, and a position-list spec rather than a special compression format.
+
+## Materializing to a target
+
+`Column::materialize(stream, mr, target)` applies only the rewrites needed to reach `target`. `plan_materialization(type, encoding, target, context)` supplies both the actions and their result, so lowering and runtime use the same plan:
+
+1. Restore run ends for binary search.
+2. Restore a delta-bitpacked position list before indexing it.
+3. Map rows to RLE runs, preserving the run-values encoding.
+4. Restore a value stream that cannot be read at a row at all, leaving any position list over it.
+5. Decode and gather into a dense plain value stream.
+
+Lowering plans before code generation because kernels need the exact result shape, and runtime applies the same plan.
 
 ## From schema to device memory
 
@@ -142,13 +155,17 @@ Slot existence depends on the schema and codec shape, not on incidental runtime 
 
 The generated access path currently supports plain, FOR-bitpacked, and LINEAR value leaves for direct reads, plus plain values gathered through a plain or FOR-bitpacked position list. A position list using `linear` codes is refused because no encoder produces one. RLE is handled by run-oriented kernels or by materialization rather than by the generic reader.
 
-A `sequential` codec has no generated read and no prospect of one, so a descriptor naming `delta_bitpack` as a whole value stream or position list is refused when the fragment's columns are declared, whether or not any binding reads that column. The refusal names the fix, which is to restore the column with a `MaterializeOperator` first and describe it as what that leaves behind. A `delta_bitpack` leaf nested inside another codec's tree is a different case and stays describable: nothing reads such a column through a fragment, and its owner restores that child before consuming it.
+A `sequential` codec has no generated read. A column may still declare and carry one, but emitting a read for it requires materialization first. A nested `delta_bitpack` leaf remains valid because its owner restores it before use.
 
-## What `compile_plan` accepts
+## Where decoding is placed
 
-`compile_plan` validates each operator's inputs before code generation. Operators that read one row at a time use the generated-access rules above. Operators that move or compare whole buffers, such as sort, concatenation, and join build, require plain streams. Operators that select rows -- a filter, and the probe side of every join -- emit them as a position list that is folded into the one each input column already had, and that fold reads the existing entries as dense elements, so those columns must have a plain position list. Where lowering already knows to decode first, as it does for a join key and an inner-join build column, it inserts a materialization and continues with what that leaves behind. Anywhere else an unsupported shape fails with an error naming the column and consumer.
+For consumers expressed through `AccessClass`, lowering compares the demand with the column's current class. `materialize_if_needed` inserts a `MaterializeBlueprint` only when the current encoding does not meet that demand, then updates the descriptor to the planned result.
 
-General automatic decode placement is not implemented. For example, a filter can leave encoded values behind a position list that a later projection cannot read, so compilation rejects that plan.
+- Generated expressions ask for `random`, escalating to `plain` when `is_directly_readable` rejects the planned shape.
+- Consumers of raw buffers ask for `plain`; sort may retain a dense position list, and an RLE semi-join asks for `searchable`.
+- Row-selecting operators preserve carried value encodings but require each retained position list to support composition.
+
+A column-reference collector limits generated-expression demands to referenced columns, so columns merely carried through those operators keep their encoding. An explicit `MaterializeNode` still requests `plain`.
 
 ## Worked example
 
@@ -168,5 +185,6 @@ The data model is more general than the combinations currently executed:
 - Varlen heaps and validity masks are plain buffers.
 - Generic generated reads support plain, FOR-bitpacked, and LINEAR values, plus dictionary-style gathers into plain values. Neither RLE nor `delta_bitpack` is decoded by the generic reader.
 - RLE encoding and materialization support non-nullable `INT64` with plain, or LINEAR run values, and plain or delta-bitpacked run ends. A cascade under the run values is not supported, because both children are addressed at a fixed pre-order offset.
-- `delta_bitpack` is restored whole before use rather than read in place, and only where a consumer needs the elements. `AccessClass` and subtree operations provide the representation needed for selective decoding, but automatic decode placement is not part of the current plan layer.
+- `delta_bitpack` is restored whole before use rather than read in place, and only where a consumer needs the elements.
+- A column reached through a position list can only be gathered when the codes are plain or FOR-bitpacked, and, if the codes are packed, only when the values behind them are plain. Decoding encoded values while gathering through a position list does not support nullable columns.
 - Some assembly paths construct descriptors explicitly; all emitters still use descriptors and the shared access resolver.

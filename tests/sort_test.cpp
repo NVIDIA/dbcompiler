@@ -62,6 +62,7 @@ std::vector<dbcompiler::SizeType> get_pos_list(dbcompiler::Column const* column,
   return host_pos_list;
 }
 
+using dbcompiler::AccessClass;
 using dbcompiler::test::make_bool_column;
 using dbcompiler::test::make_dict_int32_column;
 using dbcompiler::test::make_float64_column;
@@ -386,7 +387,7 @@ TEST_F(SortTest, PrecompiledGlobalSortGathersVarlenOnlyForSingleChunk)
   EXPECT_TRUE(result->column(0)->owns_varlen());
   EXPECT_LT(result->column(0)->varlen_size(), source_varlen_size);
   source.reset();
-  result->column(0)->materialize(stream(), mr());
+  result->column(0)->materialize(stream(), mr(), AccessClass::plain);
   EXPECT_EQ(read_strings(result->column(0), 2u, stream(), mr()),
             (std::vector<std::string>{"apple-long-value", "zebra-long-value"}));
 }
@@ -423,7 +424,7 @@ TEST_F(SortTest, PrecompiledGlobalSortDoesNotRegatherMultiChunkVarlen)
   EXPECT_EQ(result->column(0)->varlen_size(), concatenated_varlen_size);
   first_source.reset();
   second_source.reset();
-  result->column(0)->materialize(stream(), mr());
+  result->column(0)->materialize(stream(), mr(), AccessClass::plain);
   EXPECT_EQ(read_strings(result->column(0), 2u, stream(), mr()),
             (std::vector<std::string>{"apple-long-value", "zebra-long-value"}));
 }

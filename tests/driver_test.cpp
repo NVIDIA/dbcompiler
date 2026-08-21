@@ -40,6 +40,7 @@
 #include <limits>
 #include <map>
 #include <memory>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -497,8 +498,8 @@ TEST_F(DriverTest, ExecutesBuildLeftSemiJoinThroughPhysicalPipelines)
     stream().synchronize();
     ASSERT_NE(result, nullptr);
     ASSERT_EQ(result->num_rows(), 2);
-    result->column(0)->materialize(stream(), mr());
-    result->column(1)->materialize(stream(), mr());
+    result->column(0)->materialize(stream(), mr(), AccessClass::plain);
+    result->column(1)->materialize(stream(), mr(), AccessClass::plain);
     EXPECT_EQ(read_strings(result->column(0), 2, stream(), mr()),
               (std::vector<std::string>{"1-URGENT", "2-HIGH"}));
     EXPECT_EQ(read_column<int64_t>(result->column(1), 2, stream()), (std::vector<int64_t>{2, 1}));
@@ -515,7 +516,7 @@ TEST_F(DriverTest, ExecutesBuildLeftSemiJoinThroughPhysicalPipelines)
   ASSERT_NE(direct_result, nullptr);
   ASSERT_EQ(direct_result->num_rows(), 3);
   for (SizeType column_idx = 0; column_idx < direct_result->num_columns(); ++column_idx) {
-    direct_result->column(column_idx)->materialize(stream(), mr());
+    direct_result->column(column_idx)->materialize(stream(), mr(), AccessClass::plain);
   }
   EXPECT_EQ(read_column<int64_t>(direct_result->column(0), 3, stream()),
             (std::vector<int64_t>{1, 3, 6}));
@@ -964,6 +965,28 @@ TEST_F(DriverEncodingContractTest, GroupbyMaterializesUnreadableColumns)
     groups[keys[row_idx]] = sums[row_idx];
   }
   EXPECT_EQ(groups, (std::map<int32_t, int64_t>{{1, 11}, {2, 15}}));
+
+  // A filter reading another column leaves the values where they were and puts its row selection
+  // over them, and they are no more readable there than they were before. Restoring the whole
+  // stream is still open, so the groupby behind the filter reads the same column just as well.
+  auto filtered = std::make_shared<FilterNode>(
+    scan,
+    std::make_shared<BinaryExpression>(
+      BinaryOperator::GREATER, key, std::make_shared<LiteralExpression>(int32_t{1})));
+  AggregationNode const filtered_plan{filtered,
+                                      /*predicate=*/nullptr,
+                                      {{amount, AggregationNode::AggregateFunction::SUM}},
+                                      {key},
+                                      AggregationNode::Tuning{}};
+
+  CompiledQuery filtered_query = compile_plan(filtered_plan, catalog);
+  std::unique_ptr<Table> filtered_result =
+    filtered_query.execute(catalog, stream(), mr(), ExecuteOptions{});
+  stream().synchronize();
+  ASSERT_NE(filtered_result, nullptr);
+  ASSERT_EQ(filtered_result->num_rows(), 1u);
+  EXPECT_EQ(read_column<int32_t>(filtered_result->column(0), 1, stream())[0], 2);
+  EXPECT_EQ(read_column<int64_t>(filtered_result->column(1), 1, stream())[0], 15);
 }
 
 TEST_F(DriverEncodingContractTest, ReusableMaterializationResolvesEncodedColumns)
@@ -992,33 +1015,14 @@ TEST_F(DriverEncodingContractTest, ReusableMaterializationResolvesEncodedColumns
   EXPECT_EQ(read_logical_column<int64_t>(*result, 1), (std::vector<int64_t>{5, 14, 7}));
 }
 
-TEST_F(DriverEncodingContractTest, RejectsEncodingsItsConsumersCannotRead)
+TEST_F(DriverEncodingContractTest, FiltersThroughDictionaryCodesWithoutGatheringTheValues)
 {
   Catalog catalog = make_encoded_catalog();
   auto store      = std::make_shared<ColumnRefExpression>(0u, DataType{DataType::INT32});
   auto amount     = std::make_shared<ColumnRefExpression>(1u, DataType{DataType::INT32});
 
-  // Restoring the dictionary column keeps the filter legal, so the projection is what fails.
-  auto filtered = std::make_shared<FilterNode>(
-    std::make_shared<MaterializeNode>(make_encoded_scan(), std::vector<SizeType>{0u}),
-    std::make_shared<BinaryExpression>(
-      BinaryOperator::LESS, store, std::make_shared<LiteralExpression>(int32_t{30})));
-  auto incremented_amount = std::make_shared<BinaryExpression>(
-    BinaryOperator::ADD, amount, std::make_shared<LiteralExpression>(int32_t{1}));
-  ProjectNode const projected_after_filter{
-    filtered, std::vector<ProjectNode::Projection>{incremented_amount}};
-  EXPECT_THROW((void)compile_plan(projected_after_filter, catalog), NotImplementedError);
-
-  SortNode const sorted_scan{make_encoded_scan(), {{.column_idx = 1}}};
-  EXPECT_THROW((void)compile_plan(sorted_scan, catalog), NotImplementedError);
-}
-
-TEST_F(DriverEncodingContractTest, RejectsFilteringThroughCompressedDictionaryCodes)
-{
-  Catalog catalog = make_encoded_catalog();
-  auto store      = std::make_shared<ColumnRefExpression>(0u, DataType{DataType::INT32});
-  auto amount     = std::make_shared<ColumnRefExpression>(1u, DataType{DataType::INT32});
-
+  // Both inputs already reach a row, so the filter only folds the rows it keeps into the existing
+  // codes; neither column is gathered on the way.
   auto filtered = std::make_shared<FilterNode>(
     make_encoded_scan(),
     std::make_shared<BinaryExpression>(
@@ -1028,7 +1032,84 @@ TEST_F(DriverEncodingContractTest, RejectsFilteringThroughCompressedDictionaryCo
                              {{amount, AggregationNode::AggregateFunction::SUM}},
                              {},
                              AggregationNode::Tuning{}};
-  EXPECT_THROW((void)compile_plan(plan, catalog), NotImplementedError);
+
+  CompiledQuery query           = compile_plan(plan, catalog);
+  std::unique_ptr<Table> result = query.execute(catalog, stream(), mr(), ExecuteOptions{});
+  stream().synchronize();
+  ASSERT_NE(result, nullptr);
+  // Logical stores are {10, 20, 30, 20}, so the rows below 30 carry amounts 5, 6 and 8.
+  EXPECT_EQ(read_column<int64_t>(result->column(0), 1, stream())[0], 19);
+}
+
+TEST_F(DriverEncodingContractTest, ACarriedColumnNoConsumerReadsKeepsItsEncoding)
+{
+  // Nothing reads `comment`, whose nullable encoded values cannot be gathered through their
+  // position list, so the plan only compiles if that column is never demanded.
+  Catalog catalog;
+  catalog.register_table("shipments",
+                         {{"region", DataType{DataType::INT32}},
+                          {"weight", DataType{DataType::INT32}},
+                          {"comment",
+                           DataType{DataType::INT32, /*nullable=*/true},
+                           {for_bitpack_spec(), /*has_pos_list=*/true, plain_spec()}}});
+
+  auto scan = std::make_shared<TableScanNode>(
+    "shipments", std::vector<std::string>{"region", "weight", "comment"});
+  auto region   = std::make_shared<ColumnRefExpression>(0u, DataType{DataType::INT32});
+  auto weight   = std::make_shared<ColumnRefExpression>(1u, DataType{DataType::INT32});
+  auto filtered = std::make_shared<FilterNode>(
+    scan,
+    std::make_shared<BinaryExpression>(
+      BinaryOperator::LESS, region, std::make_shared<LiteralExpression>(int32_t{10})));
+  AggregationNode const plan{filtered,
+                             /*predicate=*/nullptr,
+                             {{weight, AggregationNode::AggregateFunction::SUM}},
+                             {region},
+                             AggregationNode::Tuning{}};
+
+  EXPECT_NO_THROW((void)compile_plan(plan, catalog));
+}
+
+TEST_F(DriverEncodingContractTest, AShapeNoConsumerCanUseIsRefusedByNameAtCompileTime)
+{
+  // The column and the consumer are the only actionable part of such a refusal, so both are
+  // expected in the message.
+  auto expect_refusal_naming =
+    [](PlanNode const& plan, Catalog const& catalog, std::string_view consumer) {
+      try {
+        (void)compile_plan(plan, catalog);
+        FAIL() << "a shape " << consumer << " cannot use should not compile";
+      } catch (NotImplementedError const& error) {
+        std::string const message{error.what()};
+        EXPECT_NE(message.find("store"), std::string::npos) << message;
+        EXPECT_NE(message.find(consumer), std::string::npos) << message;
+      }
+    };
+
+  // Grouped 16-bit codes hold a whole group behind one row, which no gather unpacks, so no rewrite
+  // reaches the dense buffers the sort needs.
+  Catalog grouped_codes;
+  grouped_codes.register_table("sales",
+                               {{"store",
+                                 DataType{DataType::INT32},
+                                 {plain_spec(), /*has_pos_list=*/true, linear_spec()}}});
+  SortNode const sorted{std::make_shared<TableScanNode>("sales", std::vector<std::string>{"store"}),
+                        {{.column_idx = 0}}};
+  expect_refusal_naming(sorted, grouped_codes, "sort");
+
+  // LINEAR codes are computed from the row rather than stored, so the filter has nothing to fold
+  // its row map into.
+  Catalog linear_codes;
+  linear_codes.register_table(
+    "sales",
+    {{"region", DataType{DataType::INT32}},
+     {"store", DataType{DataType::INT32}, {plain_spec(), /*has_pos_list=*/true, linear_spec()}}});
+  auto region = std::make_shared<ColumnRefExpression>(0u, DataType{DataType::INT32});
+  FilterNode const filtered{
+    std::make_shared<TableScanNode>("sales", std::vector<std::string>{"region", "store"}),
+    std::make_shared<BinaryExpression>(
+      BinaryOperator::LESS, region, std::make_shared<LiteralExpression>(int32_t{10}))};
+  expect_refusal_naming(filtered, linear_codes, "filter");
 }
 
 TEST_F(DriverTest, TableScanNodeValidatesLocally)

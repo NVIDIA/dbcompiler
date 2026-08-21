@@ -39,6 +39,7 @@
 #include <llvm/Support/AtomicOrdering.h>
 
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -51,10 +52,11 @@ namespace {
 
 // Returns a copy of `access_plans` with the preload routing cleared, for fragments that read rows
 // from global memory only (stored representatives and extract inputs are never staged).
-std::vector<AccessPlan> strip_preload(std::vector<AccessPlan> access_plans)
+std::vector<std::optional<AccessPlan>> strip_preload(
+  std::vector<std::optional<AccessPlan>> access_plans)
 {
-  for (AccessPlan& plan : access_plans) {
-    plan.row_slot.preloaded = false;
+  for (std::optional<AccessPlan>& plan : access_plans) {
+    if (plan.has_value()) { plan->row_slot.preloaded = false; }
   }
   return access_plans;
 }
@@ -67,7 +69,7 @@ std::vector<AccessPlan> strip_preload(std::vector<AccessPlan> access_plans)
 // three paths to share this loop.
 void emit_groupby_aggregate_update(llvm::Module& module,
                                    AggregateLayout const& layout,
-                                   std::vector<AccessPlan> const& access_info)
+                                   std::vector<std::optional<AccessPlan>> const& access_info)
 {
   auto& context = module.getContext();
   auto* void_ty = llvm::Type::getVoidTy(context);
@@ -198,7 +200,7 @@ std::vector<GroupbyKey> groupby_keys_from_expressions(
 // from its own ColumnLayout at rhs_global_idx.
 void emit_groupby_row_equal(llvm::Module& module,
                             std::vector<GroupbyKey> const& keys,
-                            std::vector<AccessPlan> const& access_info)
+                            std::vector<std::optional<AccessPlan>> const& access_info)
 {
   auto& context = module.getContext();
   auto* i32_ty  = llvm::Type::getInt32Ty(context);
@@ -284,7 +286,7 @@ void emit_groupby_row_equal(llvm::Module& module,
 // incoming row.
 void emit_groupby_row_hash(llvm::Module& module,
                            std::vector<GroupbyKey> const& keys,
-                           std::vector<AccessPlan> const& access_info,
+                           std::vector<std::optional<AccessPlan>> const& access_info,
                            AggregationNode::HashFunction hash_function)
 {
   auto& context = module.getContext();
@@ -367,7 +369,7 @@ bool can_pack_groupby_keys(std::vector<GroupbyKey> const& keys)
 // Emits `uint64_t row_pack(ptr cols, ptr shared_base, i32 local_idx, i32 global_idx)`.
 void emit_groupby_row_pack(llvm::Module& module,
                            std::vector<GroupbyKey> const& keys,
-                           std::vector<AccessPlan> const& access_info)
+                           std::vector<std::optional<AccessPlan>> const& access_info)
 {
   auto& context = module.getContext();
   auto* i32_ty  = llvm::Type::getInt32Ty(context);
@@ -503,7 +505,7 @@ void emit_extract_key_columns(llvm::IRBuilder<>& builder,
                               llvm::Value* output_row,
                               llvm::Value* chunk_idx,
                               bool global_phase,
-                              std::vector<AccessPlan> const& access_info,
+                              std::vector<std::optional<AccessPlan>> const& access_info,
                               SlotMap const& output_slots,
                               llvm::Type* i64_ty)
 {
@@ -567,7 +569,7 @@ llvm::Function* create_aggregate_extract(llvm::Module& module, llvm::IRBuilder<>
 void emit_groupby_local_extract(llvm::Module& module,
                                 std::vector<GroupbyKey> const& keys,
                                 AggregateLayout const& layout,
-                                std::vector<AccessPlan> const& access_info)
+                                std::vector<std::optional<AccessPlan>> const& access_info)
 {
   auto& context = module.getContext();
   auto* i64_ty  = llvm::Type::getInt64Ty(context);
@@ -616,7 +618,7 @@ void emit_groupby_local_extract(llvm::Module& module,
 void emit_groupby_global_extract(llvm::Module& module,
                                  std::vector<GroupbyKey> const& keys,
                                  AggregateLayout const& layout,
-                                 std::vector<AccessPlan> const& access_info,
+                                 std::vector<std::optional<AccessPlan>> const& access_info,
                                  bool extract_keys)
 {
   auto& context = module.getContext();
@@ -714,9 +716,9 @@ LocalGroupbyBitcode emit_local_groupby(Expression const* predicate,
                                        std::vector<SizeType> const& aggregate_preload_columns,
                                        AggregationNode::HashFunction hash_function)
 {
-  std::vector<AccessPlan> const mapping_access_info =
+  std::vector<std::optional<AccessPlan>> const mapping_access_info =
     make_access_plans(input_columns, mapping_preload_columns);
-  std::vector<AccessPlan> const aggregate_access_info =
+  std::vector<std::optional<AccessPlan>> const aggregate_access_info =
     make_access_plans(input_columns, aggregate_preload_columns);
   std::vector<GroupbyKey> const groupby_keys = groupby_keys_from_expressions(keys);
   AggregateLayout const layout               = build_aggregate_layout(aggregates);
@@ -759,7 +761,8 @@ GlobalGroupbyBitcode emit_global_groupby(std::vector<std::shared_ptr<Expression 
                                          GlobalGroupbyInputMode input_mode,
                                          AggregationNode::HashFunction hash_function)
 {
-  std::vector<AccessPlan> const access_info  = make_access_plans(input_columns, preload_columns);
+  std::vector<std::optional<AccessPlan>> const access_info =
+    make_access_plans(input_columns, preload_columns);
   std::vector<GroupbyKey> const groupby_keys = groupby_keys_from_expressions(keys);
   AggregateLayout const layout               = build_aggregate_layout(aggregates);
   // Merging and folding are the same accumulate loop; they differ only in what each slot reads, so

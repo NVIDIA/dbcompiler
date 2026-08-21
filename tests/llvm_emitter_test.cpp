@@ -40,6 +40,7 @@
 #include <cstdint>
 #include <iostream>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -123,8 +124,9 @@ std::vector<dbcompiler::ColumnDescriptor> date_column_descriptors()
 
 /// Exercises DualIndexAccess's varlen-plan validation in a minimal function. Tests that expect an
 /// exception never serialize the unfinished module.
-void emit_varlen_slot_access_for_test(dbcompiler::ColumnRefExpression const& column_ref,
-                                      std::vector<dbcompiler::AccessPlan> const& access_info)
+void emit_varlen_slot_access_for_test(
+  dbcompiler::ColumnRefExpression const& column_ref,
+  std::vector<std::optional<dbcompiler::AccessPlan>> const& access_info)
 {
   llvm::LLVMContext context;
   llvm::Module module{"varlen_access_test", context};

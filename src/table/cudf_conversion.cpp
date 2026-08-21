@@ -207,10 +207,10 @@ std::unique_ptr<cudf::table> to_cudf(std::unique_ptr<Table> table,
                                      rmm::device_async_resource_ref mr)
 {
   DBCOMPILER_EXPECTS(table != nullptr, "to_cudf: table must not be null");
-  // Resolve any attached position lists so the conversion below reads dense, directly-indexed
-  // buffers. materialize() is a no-op for a column that already indexes its data directly.
+  // cuDF takes ownership of raw buffers, so every column has to be resolved all the way down to a
+  // dense, directly indexed one. This is a no-op for a column that already is.
   for (SizeType col_idx = 0; col_idx < table->num_columns(); ++col_idx) {
-    table->column(col_idx)->materialize(stream, mr);
+    table->column(col_idx)->materialize(stream, mr, AccessClass::plain);
   }
 
   auto const num_rows = table->num_rows();

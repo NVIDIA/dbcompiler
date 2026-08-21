@@ -33,6 +33,7 @@
 #include <llvm/IR/Module.h>
 #include <llvm/IR/Type.h>
 
+#include <optional>
 #include <vector>
 
 namespace dbcompiler {
@@ -45,7 +46,7 @@ namespace {
 /// signed extremum against the current slot value.
 void emit_reduce_aggregate_update(llvm::Module& module,
                                   AggregateLayout const& layout,
-                                  std::vector<AccessPlan> const& access_info)
+                                  std::vector<std::optional<AccessPlan>> const& access_info)
 {
   auto& context = module.getContext();
   auto* void_ty = llvm::Type::getVoidTy(context);
@@ -209,7 +210,8 @@ ReduceBitcode emit_reduce(Expression const* predicate,
 
   // Per-column routing descriptors shared by the aggregate and filter emission below; the
   // DualIndexAccess constructor validates them.
-  std::vector<AccessPlan> const access_info = make_access_plans(input_columns, preload_columns);
+  std::vector<std::optional<AccessPlan>> const access_info =
+    make_access_plans(input_columns, preload_columns);
 
   // Share the state layout among the four fragments, so they agree on slot addresses by
   // construction.

@@ -13,6 +13,7 @@
 #include <dbcompiler/compression/column_encoding.hpp>
 #include <dbcompiler/error.hpp>
 
+#include <algorithm>
 #include <string>
 #include <string_view>
 
@@ -20,6 +21,12 @@ namespace dbcompiler {
 
 bool ColumnEncoding::is_encoded() const
 { return has_pos_list || !value_spec->is_plain() || !pos_list_spec->is_plain(); }
+
+AccessClass ColumnEncoding::access_class() const
+{
+  if (!has_pos_list) { return value_spec->access_class(); }
+  return std::max({AccessClass::random, pos_list_spec->access_class(), value_spec->access_class()});
+}
 
 std::string ColumnEncoding::describe() const
 {

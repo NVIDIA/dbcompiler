@@ -597,9 +597,7 @@ class LoweringContext {
                              std::vector<std::shared_ptr<Expression const>> const& keys,
                              char const* join_name,
                              char const* side);
-  void materialize_inner_build_columns(LoweredPlan& right,
-                                       InnerJoinNode const& inner_join,
-                                       std::vector<SizeType> const& right_output_indices);
+  void normalize_inner_build_columns(LoweredPlan& right);
   static void describe_all_columns(std::vector<ColumnDescriptor> const& columns,
                                    std::vector<SizeType>& column_indices,
                                    std::vector<DataType>& column_types);
@@ -1050,24 +1048,33 @@ void LoweringContext::materialize_join_keys(
                         std::string{join_name} + " " + side + " build key");
 }
 
-void LoweringContext::materialize_inner_build_columns(
-  LoweredPlan& right,
-  InnerJoinNode const& inner_join,
-  std::vector<SizeType> const& right_output_indices)
+void LoweringContext::normalize_inner_build_columns(LoweredPlan& right)
 {
-  std::vector<SizeType> accessed_columns;
-  for (std::shared_ptr<Expression const> const& key : inner_join.right_keys()) {
-    accessed_columns.push_back(key_column_index(key, "inner join", "right"));
+  // The build sink merges its buffered chunks with `concatenate`. Each column in the output is
+  // dense, plain, and owning.
+  //
+  // `concatenate` gathers plain position lists itself but cannot decode codecs, so any
+  // encoded column, whether used by the join or not, is decoded by a materialization ahead of the
+  // sink. This is because the sink concatenates every column.
+  std::vector<SizeType> decode_columns;
+  for (SizeType column_idx = 0; column_idx < right.columns.size(); ++column_idx) {
+    ColumnDescriptor const& column = right.columns[column_idx];
+    if (!column.value_spec->is_plain() || !column.pos_list_spec->is_plain()) {
+      decode_columns.push_back(column_idx);
+    }
   }
-  ColumnRefCollector collector;
-  collector.collect(inner_join.residual_predicate(), ExpressionInputSide::right);
-  accessed_columns.insert(
-    accessed_columns.end(), collector.column_indices().begin(), collector.column_indices().end());
-  accessed_columns.insert(
-    accessed_columns.end(), right_output_indices.begin(), right_output_indices.end());
+  materialize_if_needed(right,
+                        build_materialize_requests(decode_columns, AccessClass::plain),
+                        "inner join build");
 
-  materialize_if_needed(
-    right, build_materialize_requests(accessed_columns, AccessClass::plain), "inner join build");
+  // The generated code addresses the concatenated table, not the buffered chunks, so every
+  // descriptor drops its position list to match the shape the kernels will see. Provenance is
+  // unchanged since the buffered chunks still borrow their producers' buffers until `concatenate`
+  // in the sink's finalize gathers them.
+  for (ColumnDescriptor& column : right.columns) {
+    column.has_pos_list  = false;
+    column.pos_list_spec = plain_spec();
+  }
 }
 
 void LoweringContext::describe_all_columns(std::vector<ColumnDescriptor> const& columns,
@@ -1273,10 +1280,9 @@ LoweredPlan LoweringContext::lower_inner_join(InnerJoinNode const& inner_join,
     if (logical_column_idx < num_left_columns) { continue; }
     right_output_indices.push_back(logical_column_idx - num_left_columns);
   }
-  // Concatenate preserves a single chunk as-is but resolves columns when it merges multiple
-  // chunks. Normalize every build column generated code or output may access so its descriptor
-  // is correct for both runtime paths. Unused columns may safely retain their original layout.
-  materialize_inner_build_columns(right, inner_join, right_output_indices);
+  // `concatenate` cannot decode codecs, so normalize every encoded build column and update the
+  // descriptors to the dense layout the sink produces.
+  normalize_inner_build_columns(right);
   ColumnRefCollector left_reads;
   left_reads.collect(inner_join.left_keys());
   left_reads.collect(inner_join.residual_predicate(), ExpressionInputSide::left);
@@ -1295,6 +1301,9 @@ LoweredPlan LoweringContext::lower_inner_join(InnerJoinNode const& inner_join,
   for (SizeType const column_idx : right_output_indices) {
     output_column_types.push_back(right.columns[column_idx].type);
   }
+  // The upstream storage owners are execution dependencies: they must live while the sink buffers
+  // borrowed chunks and while its finalize concatenates them. No retained provenance is needed: the
+  // concatenated build table owns every buffer.
   std::vector<PipelineId> const right_provenance = collect_provenance(right);
   pipeline_builder_.finish(
     right.pipeline_id,
@@ -1304,7 +1313,7 @@ LoweredPlan LoweringContext::lower_inner_join(InnerJoinNode const& inner_join,
                                          std::move(output_column_indices),
                                          std::move(output_column_types),
                                          right_provenance),
-    /*retained_provenance=*/right_provenance);
+    /*retained_provenance=*/{});
 
   pipeline_builder_.append(
     left.pipeline_id,
@@ -1560,29 +1569,13 @@ LoweredPlan LoweringContext::lower_sort(SortNode const& sort)
     keys.push_back({key.column_idx, key.ascending, key.nulls_first});
   }
 
-  // Concatenating multiple chunks creates owning buffers, but the single-chunk path passes its
-  // table through. Configure only that zero-copy path to detach operator-owned columns, and retain
-  // their owners as execution dependencies until sort finalization performs the gather.
-  std::vector<SizeType> single_chunk_resolve_columns;
-  std::vector<SizeType> single_chunk_gather_varlen_columns;
-  for (SizeType column_idx = 0; column_idx < input.columns.size(); ++column_idx) {
-    if (input.column_provenance[column_idx].empty()) { continue; }
-    ColumnDescriptor const& column = input.columns[column_idx];
-    bool const is_string           = column.type.type_id() == DataType::STRING;
-    DBCOMPILER_EXPECTS(column.has_pos_list || is_string,
-                       "compile_plan: cannot detach a dense non-owning fixed-width column from "
-                       "operator state with MaterializeOperator",
-                       NotImplementedError);
-    single_chunk_resolve_columns.push_back(column_idx);
-    if (is_string) { single_chunk_gather_varlen_columns.push_back(column_idx); }
-  }
-
+  // The sink concatenates its buffered chunks into one table that owns every buffer, so the sorted
+  // result is safe to hand to the caller after the input pipelines are torn down. The input owners
+  // only need to live until sort finalization reads the buffered chunks, which the execution
+  // dependencies provide.
   pipeline_builder_.finish(
     input.pipeline_id,
-    std::make_unique<PrecompiledGlobalSortBlueprint>(std::move(keys),
-                                                     std::move(single_chunk_resolve_columns),
-                                                     std::move(single_chunk_gather_varlen_columns),
-                                                     input_provenance),
+    std::make_unique<PrecompiledGlobalSortBlueprint>(std::move(keys), input_provenance),
     /*retained_provenance=*/{});
   for (SizeType column_idx = 0; column_idx < input.columns.size(); ++column_idx) {
     ColumnDescriptor& column = input.columns[column_idx];

@@ -292,14 +292,14 @@ void Column::reindex(std::shared_ptr<PositionList> pos_list)
   pos_list_ = std::move(pos_list);
 }
 
-void Column::gather_varlen(rmm::cuda_stream_view stream, rmm::device_async_resource_ref mr)
+void Column::gather_varlen_dense(rmm::cuda_stream_view stream, rmm::device_async_resource_ref mr)
 {
   DBCOMPILER_EXPECTS(type_.type_id() == DataType::STRING,
-                     "Column::gather_varlen requires a STRING column");
+                     "Column::gather_varlen_dense requires a STRING column");
   DBCOMPILER_EXPECTS(pos_list_ == nullptr,
-                     "Column::gather_varlen requires directly indexed StringView data");
+                     "Column::gather_varlen_dense requires directly indexed StringView data");
   DBCOMPILER_EXPECTS(data_.spec().is_plain(),
-                     "Column::gather_varlen requires plain StringView data",
+                     "Column::gather_varlen_dense requires plain StringView data",
                      NotImplementedError);
 
   // Offsets are rewritten in place, so borrowed StringView words first become mutable. Copying a

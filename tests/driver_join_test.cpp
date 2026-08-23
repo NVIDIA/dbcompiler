@@ -255,9 +255,9 @@ TEST_F(DriverJoinTest, ExecutesDistinctRightKeyInnerJoin)
 }
 
 // The right build concatenates two chunks and therefore owns the merged STRING varlen buffer. The
-// probe emits one chunk that borrows it, and global sort's single-chunk path preserves that chunk.
-// Lowering keeps the build alive through finalize, where the sort's explicitly configured
-// single-chunk materializer must detach varlen before the endpoint is swept from the execution.
+// probe emits one chunk that borrows it. When the sort's finalize concatenates that lone chunk,
+// the concatenate contract (dense, plain, owning on every path) makes the result self-contained,
+// so it stays readable after the build endpoint is swept from the execution.
 TEST_F(DriverJoinTest, SingleChunkJoinToSortDetachesOperatorOwnedStringVarlen)
 {
   Catalog catalog;

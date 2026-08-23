@@ -42,9 +42,6 @@ def build_query(builder: tpch.QueryBuilder) -> tpch.Query:
         order_totals,
         order_totals.column(sum_quantity_name) > dbc.lit_decimal64(30_000, 2),
     )
-    qualifying_order_totals = dbc.MaterializeNode(
-        qualifying_order_totals, ["l_orderkey", sum_quantity_name]
-    )
 
     orders_totals_join = dbc.InnerJoinNode(
         left=orders,
@@ -87,17 +84,6 @@ def build_query(builder: tpch.QueryBuilder) -> tpch.Query:
     # the SQL query's outer group-by would only sum one already-finalized quantity value.
     result = dbc.ProjectNode(
         orders_customer_join,
-        [
-            "c_name",
-            "c_custkey",
-            "o_orderkey",
-            "o_orderdate",
-            "o_totalprice",
-            sum_quantity_name,
-        ],
-    )
-    result = dbc.MaterializeNode(
-        result,
         [
             "c_name",
             "c_custkey",

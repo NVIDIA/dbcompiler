@@ -66,16 +66,15 @@ OperatorState MaterializeOperator::execute(std::unique_ptr<Table> input,
     DBCOMPILER_EXPECTS(
       request.column_idx < num_columns,
       "MaterializeOperator: materialize column index out of range for input chunk");
-    input->column(request.column_idx)->materialize(stream, mr, request.target);
-  }
-
-  // Varlen gather is deliberately separate from ordinary materialization: only explicitly
-  // configured STRING columns cross an ownership boundary here.
-  for (SizeType const column_idx : gather_varlen_columns_) {
-    DBCOMPILER_EXPECTS(column_idx < num_columns,
-                       "MaterializeOperator: gather-varlen column index out of range for input "
-                       "chunk");
-    input->column(column_idx)->gather_varlen(stream, mr);
+    bool const gathers_varlen =
+      std::find(gather_varlen_columns_.begin(), gather_varlen_columns_.end(), request.column_idx) !=
+      gather_varlen_columns_.end();
+    if (gathers_varlen) {
+      // gather_varlen resolves its position list and compacts the referenced bytes in one pass.
+      input->column(request.column_idx)->gather_varlen(stream, mr);
+    } else {
+      input->column(request.column_idx)->materialize(stream, mr, request.target);
+    }
   }
 
   output = std::move(input);

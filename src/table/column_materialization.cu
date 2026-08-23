@@ -19,8 +19,11 @@
 #include <dbcompiler/primitive/gather.cuh>
 #include <dbcompiler/table/column.hpp>
 #include <dbcompiler/table/pos_list.hpp>
+#include <dbcompiler/table/string_conversion.hpp>
 
 #include <rmm/device_buffer.hpp>
+#include <rmm/device_scalar.hpp>
+#include <rmm/device_uvector.hpp>
 
 #include <cstddef>
 #include <cstdint>
@@ -225,6 +228,75 @@ void Column::decode_and_gather_to_plain(rmm::cuda_stream_view stream,
   validity_.set_stream(stream);
   pos_list_->set_stream(stream);
   data_     = EncodedSequence{Buffer{std::move(data_storage)}};
+  validity_ = std::move(materialized_validity);
+  pos_list_ = nullptr;
+}
+
+void Column::gather_varlen(rmm::cuda_stream_view stream, rmm::device_async_resource_ref mr)
+{
+  DBCOMPILER_EXPECTS(type_.type_id() == DataType::STRING,
+                     "Column::gather_varlen requires a STRING column");
+
+  // We fuse the gather and compact for plain StringView words behind a plain position list.
+  bool fused_shape = pos_list_ != nullptr && data_.spec().is_plain();
+  if (fused_shape) {
+    pos_list_->decode_indices(stream, mr);
+    fused_shape = !pos_list_->is_compressed();
+  }
+  // Anything else -- no position list, a compressed one, or encoded words -- resolves via
+  // materialize() and then compacts densely.
+  if (!fused_shape) {
+    materialize(stream, mr, AccessClass::plain);
+    gather_varlen_dense(stream, mr);
+    return;
+  }
+
+  SizeType const* indices = pos_list_->indices();
+
+  // Validity covers the physical entries under a position list. The compaction plan and scatter
+  // read it by logical row, so gather it through the indices first.
+  Buffer materialized_validity{};
+  if (!validity_.empty()) {
+    auto validity_storage =
+      std::make_unique<rmm::device_buffer>(static_cast<std::size_t>(num_rows_), stream, mr);
+    detail::launch_gather(static_cast<uint8_t const*>(validity_.data()),
+                          indices,
+                          static_cast<uint8_t*>(validity_storage->data()),
+                          num_rows_,
+                          stream);
+    materialized_validity = Buffer{std::move(validity_storage)};
+  }
+
+  // Plan and then scatter against the source words through the position list.
+  rmm::device_scalar<unsigned long long> total_size(0, stream, mr);
+  rmm::device_uvector<unsigned long long> block_offsets = plan_compact_varlen(
+    data(), indices, num_rows_, materialized_validity.data(), total_size.data(), stream, mr);
+  std::size_t const compacted_size = static_cast<std::size_t>(total_size.value(stream));
+
+  auto words_storage = std::make_unique<rmm::device_buffer>(
+    static_cast<std::size_t>(num_rows_) * fixed_element_size(type_.type_id()), stream, mr);
+  std::unique_ptr<rmm::device_buffer> varlen_storage;
+  if (compacted_size > 0) {
+    varlen_storage = std::make_unique<rmm::device_buffer>(compacted_size, stream, mr);
+  }
+  scatter_compact_varlen(data(),
+                         indices,
+                         words_storage->data(),
+                         num_rows_,
+                         materialized_validity.data(),
+                         varlen(),
+                         varlen_storage ? varlen_storage->data() : nullptr,
+                         /*varlen_base=*/0,
+                         block_offsets,
+                         stream);
+
+  // Retarget the old buffers' deallocation onto `stream` to order it after the pending reads.
+  data_.set_stream(stream);
+  varlen_.set_stream(stream);
+  validity_.set_stream(stream);
+  pos_list_->set_stream(stream);
+  data_     = EncodedSequence{Buffer{std::move(words_storage)}};
+  varlen_   = varlen_storage ? Buffer{std::move(varlen_storage)} : Buffer{};
   validity_ = std::move(materialized_validity);
   pos_list_ = nullptr;
 }

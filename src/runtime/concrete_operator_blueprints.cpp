@@ -486,14 +486,8 @@ std::unique_ptr<Operator> ReduceBlueprint::make_operator(RunContext const& conte
 }
 
 PrecompiledGlobalSortBlueprint::PrecompiledGlobalSortBlueprint(
-  std::vector<SortKey> keys,
-  std::vector<SizeType> single_chunk_resolve_columns,
-  std::vector<SizeType> single_chunk_gather_varlen_columns,
-  std::vector<PipelineId> input_storage_dependencies)
-  : keys_{std::move(keys)},
-    single_chunk_resolve_columns_{std::move(single_chunk_resolve_columns)},
-    single_chunk_gather_varlen_columns_{std::move(single_chunk_gather_varlen_columns)},
-    input_storage_dependencies_{std::move(input_storage_dependencies)}
+  std::vector<SortKey> keys, std::vector<PipelineId> input_storage_dependencies)
+  : keys_{std::move(keys)}, input_storage_dependencies_{std::move(input_storage_dependencies)}
 {
 }
 
@@ -506,9 +500,6 @@ std::vector<PipelineId> PrecompiledGlobalSortBlueprint::execution_dependencies()
 
 std::unique_ptr<Operator> PrecompiledGlobalSortBlueprint::make_operator(
   RunContext const& /* context */) const
-{
-  return std::make_unique<PrecompiledGlobalSortOperator>(
-    keys_, single_chunk_resolve_columns_, single_chunk_gather_varlen_columns_);
-}
+{ return std::make_unique<PrecompiledGlobalSortOperator>(keys_); }
 
 }  // namespace dbcompiler

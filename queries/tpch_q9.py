@@ -29,10 +29,8 @@ def build_query(builder: tpch.QueryBuilder) -> tpch.Query:
         part_scan, part_scan.column("p_name").contains("green")
     )
     green_part_keys = dbc.ProjectNode(green_parts, ["p_partkey"])
-    green_part_keys = dbc.MaterializeNode(green_part_keys, ["p_partkey"])
 
     supplier = builder.scan("supplier", ["s_suppkey", "s_nationkey"])
-    supplier = dbc.MaterializeNode(supplier, ["s_suppkey", "s_nationkey"])
 
     partsupp = builder.scan(
         "partsupp", ["ps_suppkey", "ps_partkey", "ps_supplycost"]
@@ -58,10 +56,6 @@ def build_query(builder: tpch.QueryBuilder) -> tpch.Query:
     )
     partsupp_supplier = dbc.ProjectNode(
         partsupp_supplier_join,
-        ["ps_suppkey", "ps_partkey", "ps_supplycost", "s_nationkey"],
-    )
-    partsupp_supplier = dbc.MaterializeNode(
-        partsupp_supplier,
         ["ps_suppkey", "ps_partkey", "ps_supplycost", "s_nationkey"],
     )
 
@@ -97,8 +91,6 @@ def build_query(builder: tpch.QueryBuilder) -> tpch.Query:
             "s_nationkey",
         ],
     )
-    profit_lineitems = dbc.MaterializeNode(profit_lineitems, ["l_orderkey"])
-
     orders = builder.scan("orders", ["o_orderkey", "o_orderdate"])
     orders_lineitems_join = dbc.InnerJoinNode(
         left=orders,

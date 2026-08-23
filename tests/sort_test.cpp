@@ -364,8 +364,10 @@ TEST_F(SortTest, PrecompiledGlobalSort)
   EXPECT_EQ(pos_list, (std::vector<dbcompiler::SizeType>{1, 2, 0}));
 }
 
-TEST_F(SortTest, PrecompiledGlobalSortGathersVarlenOnlyForSingleChunk)
+TEST_F(SortTest, PrecompiledGlobalSortSingleChunkResultIsSelfContained)
 {
+  // Concatenate normalizes a lone borrowed, position-list-encoded chunk into an owning table, so
+  // the sorted result stays readable after the source column is destroyed.
   std::unique_ptr<dbcompiler::Column> source = make_string_column(
     {"zebra-long-value", "apple-long-value", "unselected-long-value"}, stream(), mr());
   std::unique_ptr<dbcompiler::Column> selected = source->view();
@@ -373,9 +375,7 @@ TEST_F(SortTest, PrecompiledGlobalSortGathersVarlenOnlyForSingleChunk)
   std::size_t const source_varlen_size = selected->varlen_size();
 
   dbcompiler::PrecompiledGlobalSortOperator global_sort(
-    {{0, /*ascending=*/true, /*nulls_first=*/false}},
-    /*single_chunk_resolve_columns=*/{0u},
-    /*single_chunk_gather_varlen_columns=*/{0u});
+    {{0, /*ascending=*/true, /*nulls_first=*/false}});
   std::vector<std::unique_ptr<dbcompiler::Column>> columns;
   columns.push_back(std::move(selected));
   std::unique_ptr<dbcompiler::Table> output;
@@ -385,6 +385,8 @@ TEST_F(SortTest, PrecompiledGlobalSortGathersVarlenOnlyForSingleChunk)
 
   ASSERT_NE(result, nullptr);
   EXPECT_TRUE(result->column(0)->owns_varlen());
+  // Concatenate compacts a position-list-backed chunk to the long-string bytes its rows
+  // reference, so the unselected string's bytes are left behind.
   EXPECT_LT(result->column(0)->varlen_size(), source_varlen_size);
   source.reset();
   result->column(0)->materialize(stream(), mr(), AccessClass::plain);
@@ -392,7 +394,7 @@ TEST_F(SortTest, PrecompiledGlobalSortGathersVarlenOnlyForSingleChunk)
             (std::vector<std::string>{"apple-long-value", "zebra-long-value"}));
 }
 
-TEST_F(SortTest, PrecompiledGlobalSortDoesNotRegatherMultiChunkVarlen)
+TEST_F(SortTest, PrecompiledGlobalSortCompactsMultiChunkVarlen)
 {
   std::unique_ptr<dbcompiler::Column> first_source =
     make_string_column({"zebra-long-value", "first-unselected-long-value"}, stream(), mr());
@@ -406,9 +408,7 @@ TEST_F(SortTest, PrecompiledGlobalSortDoesNotRegatherMultiChunkVarlen)
     first_selected->varlen_size() + second_selected->varlen_size();
 
   dbcompiler::PrecompiledGlobalSortOperator global_sort(
-    {{0, /*ascending=*/true, /*nulls_first=*/false}},
-    /*single_chunk_resolve_columns=*/{0u},
-    /*single_chunk_gather_varlen_columns=*/{0u});
+    {{0, /*ascending=*/true, /*nulls_first=*/false}});
   std::vector<std::unique_ptr<dbcompiler::Column>> first_columns;
   first_columns.push_back(std::move(first_selected));
   std::vector<std::unique_ptr<dbcompiler::Column>> second_columns;
@@ -421,7 +421,9 @@ TEST_F(SortTest, PrecompiledGlobalSortDoesNotRegatherMultiChunkVarlen)
 
   ASSERT_NE(result, nullptr);
   EXPECT_TRUE(result->column(0)->owns_varlen());
-  EXPECT_EQ(result->column(0)->varlen_size(), concatenated_varlen_size);
+  // Each position-list-backed chunk contributes only its selected long strings, not the whole
+  // borrowed source varlen it views.
+  EXPECT_LT(result->column(0)->varlen_size(), concatenated_varlen_size);
   first_source.reset();
   second_source.reset();
   result->column(0)->materialize(stream(), mr(), AccessClass::plain);

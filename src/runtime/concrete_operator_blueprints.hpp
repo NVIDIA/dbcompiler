@@ -326,8 +326,6 @@ class ReduceBlueprint : public OperatorBlueprint {
 class PrecompiledGlobalSortBlueprint : public OperatorBlueprint {
  public:
   PrecompiledGlobalSortBlueprint(std::vector<SortKey> keys,
-                                 std::vector<SizeType> single_chunk_resolve_columns,
-                                 std::vector<SizeType> single_chunk_gather_varlen_columns,
                                  std::vector<PipelineId> input_storage_dependencies);
 
   [[nodiscard]] bool is_pipeline_sink() const override;
@@ -337,8 +335,6 @@ class PrecompiledGlobalSortBlueprint : public OperatorBlueprint {
 
  private:
   std::vector<SortKey> keys_;
-  std::vector<SizeType> single_chunk_resolve_columns_;
-  std::vector<SizeType> single_chunk_gather_varlen_columns_;
   std::vector<PipelineId> input_storage_dependencies_;
 };
 

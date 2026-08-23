@@ -15,6 +15,7 @@
 #include <dbcompiler/table/column.hpp>
 
 #include <rmm/cuda_stream_view.hpp>
+#include <rmm/device_uvector.hpp>
 #include <rmm/resource_ref.hpp>
 
 namespace dbcompiler {
@@ -77,6 +78,66 @@ struct OffsetCharsBuffers {
   void const* validity,
   rmm::cuda_stream_view stream,
   rmm::device_async_resource_ref mr);
+
+/**
+ * @brief Plans one compaction of the varlen bytes referenced by a row range.
+ *
+ * @param[in] source_views Device array of StringView words to compact.
+ * @param[in] indices      Device array mapping each of the `num_rows` output rows to its word in
+ *                         `source_views`, or nullptr when row `i` reads `source_views[i]`
+ *                         directly.
+ * @param[in] num_rows     Number of output rows in the planned region.
+ * @param[in] validity     Byte-per-row mask indexed by output row (row `i`, not `indices[i]`), or
+ *                         nullptr for all-valid. Null rows contribute no bytes.
+ * @param[in,out] total_size Device counter the region's total is added to with one atomic add;
+ *                           zero it beforehand.
+ * @param[in] stream       CUDA stream the plan kernel runs on.
+ * @param[in] mr           Device memory resource for the returned block offsets.
+ *
+ * @return Per-block base offsets to pass to `scatter_compact_varlen` with the same views,
+ * indices, and validity.
+ */
+[[nodiscard]] rmm::device_uvector<unsigned long long> plan_compact_varlen(
+  void const* source_views,
+  SizeType const* indices,
+  SizeType num_rows,
+  void const* validity,
+  unsigned long long* total_size,
+  rmm::cuda_stream_view stream,
+  rmm::device_async_resource_ref mr);
+
+/**
+ * @brief Executes a planned compaction by writing the output StringView words and the varlen bytes
+ * they reference.
+ *
+ * Each output row's StringView word is always written: zero for null rows, the source word
+ * verbatim for empty and inline strings, and a rewritten (length, `varlen_base` + region offset)
+ * word for a long string, whose bytes are copied to that offset in `output_varlen`.
+ *
+ * @param[in] source_views  StringView words the plan used. May alias `output_views` for an in-place
+ *                          rewrite.
+ * @param[in] indices       Row-to-word mapping the plan used, or nullptr for direct indexing.
+ * @param[out] output_views Device array one StringView word per output row is written to.
+ * @param[in] num_rows      Number of output rows the plan used.
+ * @param[in] validity      Output-row-indexed mask the plan used, or nullptr for all-valid.
+ * @param[in] source_varlen Varlen buffer the source words' long-string offsets reference.
+ * @param[out] output_varlen Buffer receiving the compacted bytes starting at `varlen_base`. May be
+ *                           nullptr when the planned total is zero.
+ * @param[in] varlen_base   Byte offset of this region within `output_varlen`. Must be 4-byte
+ *                          aligned because payload bytes move as 4-byte words.
+ * @param[in] block_offsets Plan result for these rows.
+ * @param[in] stream        CUDA stream the scatter kernel runs on.
+ */
+void scatter_compact_varlen(void const* source_views,
+                            SizeType const* indices,
+                            void* output_views,
+                            SizeType num_rows,
+                            void const* validity,
+                            void const* source_varlen,
+                            void* output_varlen,
+                            std::size_t varlen_base,
+                            rmm::device_uvector<unsigned long long> const& block_offsets,
+                            rmm::cuda_stream_view stream);
 
 /**
  * @brief Converts dbcompiler StringViews on GPU to an offset/chars representation.

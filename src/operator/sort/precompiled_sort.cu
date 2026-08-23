@@ -247,20 +247,9 @@ OperatorState PrecompiledSortOperator::execute(std::unique_ptr<Table> input,
   return OperatorState::finished;
 }
 
-PrecompiledGlobalSortOperator::PrecompiledGlobalSortOperator(
-  std::vector<SortKey> keys,
-  std::vector<SizeType> single_chunk_resolve_columns,
-  std::vector<SizeType> single_chunk_gather_varlen_columns)
+PrecompiledGlobalSortOperator::PrecompiledGlobalSortOperator(std::vector<SortKey> keys)
   : keys_{std::move(keys)}
-{
-  validate_sort_keys(keys_);
-  if (!single_chunk_resolve_columns.empty() || !single_chunk_gather_varlen_columns.empty()) {
-    single_chunk_materializer_ = std::make_unique<MaterializeOperator>(
-      std::vector<PreloadSpec>{},
-      build_materialize_requests(single_chunk_resolve_columns, AccessClass::plain),
-      std::move(single_chunk_gather_varlen_columns));
-  }
-}
+{ validate_sort_keys(keys_); }
 
 OperatorState PrecompiledGlobalSortOperator::execute(
   std::unique_ptr<Table> input,
@@ -298,13 +287,8 @@ void PrecompiledGlobalSortOperator::finalize(rmm::cuda_stream_view stream,
     return;
   }
 
-  bool const single_chunk             = buffered.size() == 1;
+  // Concatenate every buffered chunk into one table, then sort it.
   std::unique_ptr<Table> concatenated = concatenate(std::move(buffered), stream, mr);
-  if (single_chunk && single_chunk_materializer_ != nullptr) {
-    std::unique_ptr<Table> materialized;
-    single_chunk_materializer_->execute(std::move(concatenated), materialized, stream, mr);
-    concatenated = std::move(materialized);
-  }
   PrecompiledSortOperator sort_op(keys_);
   sort_op.execute(std::move(concatenated), result_, stream, mr);
 

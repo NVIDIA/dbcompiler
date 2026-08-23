@@ -88,14 +88,13 @@ class JoinBuildCodeContainer : public CodeContainer {
  *   * JoinBuildMultiChunkOperator keeps the chunks separate and tags each slot with its chunk
  *     (used by the semi-join variants, whose build columns are never emitted or emitted per chunk).
  *   * JoinBuildConcatenateOperator merges the chunks into one contiguous table and builds over it
- *     (used by distinct-key inner join, whose output pairs probe rows with build rows that may
+ *     (used by inner joins, whose output pairs probe rows with build rows that may
  *     match from any chunk under one position list).
  *
- * Either layout invokes the hash and predicate fragments with a row's index into the
- * buffered columns and does not itself resolve any position list on them. So when a buffered chunk
- * carries a position list -- e.g. a filter or join result -- those fragments must handle it, either
- * by materializing explicitly beforehand or by resolving the position list themselves (via
- * `column_pos_list`).
+ * The multi-chunk layout preserves each buffered column's position list. Its hash and predicate
+ * fragments must therefore handle that indirection, either after explicit materialization or by
+ * resolving the position list themselves. The concatenate layout instead resolves every position
+ * list while merging the chunks, so its fragments always address dense columns directly.
  */
 class JoinBuildOperator : public Operator {
  public:
@@ -309,11 +308,10 @@ class JoinBuildMultiChunkOperator : public JoinBuildOperator {
 /**
  * @brief Build sink that merges the build chunks into one contiguous table before building.
  *
- * Used by distinct-key inner join. finalize() concatenates the buffered chunks (via
- * `dbcompiler::concatenate`) into one table, then builds the hash table over it in a single launch
- * (chunk_idx 0). `concatenate` gives no guarantee that position lists are resolved; see the
- * JoinBuildOperator note on how the hash and predicate fragments must handle a position-list-backed
- * input.
+ * Used by inner joins. finalize() concatenates the buffered chunks (via `dbcompiler::concatenate`)
+ * into one table, then builds the hash table over it. `concatenate` returns a table with dense,
+ * plain, and owning columns so the hash and predicate fragments never see a position list through
+ * this operator, and the concatenated table outlives the buffered inputs.
  */
 class JoinBuildConcatenateOperator : public JoinBuildOperator {
  public:

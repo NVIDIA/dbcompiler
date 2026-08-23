@@ -279,6 +279,11 @@ class Column {
   [[nodiscard]] bool owns_varlen() const { return varlen_.owns(); }
 
   /**
+   * @brief Returns whether this column owns its validity mask buffer.
+   */
+  [[nodiscard]] bool owns_validity() const { return validity_.owns(); }
+
+  /**
    * @brief Updates row count and position list after row-index remapping.
    *
    * This does not modify data/varlen/validity buffers. The row count is inferred from
@@ -314,21 +319,19 @@ class Column {
                    AccessClass target);
 
   /**
-   * @brief Makes a directly indexed STRING column independent of borrowed storage.
+   * @brief Turns the STRING column into a directly indexed, self-contained one.
    *
-   * Copies borrowed fixed-width StringView and validity buffers when needed, compacts only the
-   * referenced long-string bytes into an owning varlen buffer, and rewrites their offsets in
-   * place. Inline strings remain unchanged and null rows copy no varlen bytes. Already-owning
-   * buffers are preserved where no rewrite is required.
+   * After the call the column has plain owning StringView words, one per logical row, an owning
+   * varlen buffer holding only the long-string bytes those rows reference, an owning per-row
+   * validity mask when one exists. Null rows are filled with zero. A position list is resolved as
+   * part of the call.
    *
-   * The column must have plain, directly indexed StringView data. Call `materialize` first when it
-   * has a position list.
+   * @throw LogicError if the column is not STRING.
+   * @throw NotImplementedError for a position list or value encoding `materialize()` cannot
+   *        restore.
    *
-   * @throw LogicError if the column is not STRING or still has a position list.
-   * @throw NotImplementedError if the StringView data is encoded.
-   *
-   * @param[in] stream CUDA stream used for copies, kernels, and allocations.
-   * @param[in] mr Device memory resource used for owning replacement buffers.
+   * @param[in] stream CUDA stream used for kernels and allocations.
+   * @param[in] mr     Device memory resource used for the replacement buffers.
    */
   void gather_varlen(rmm::cuda_stream_view stream, rmm::device_async_resource_ref mr);
 
@@ -410,6 +413,12 @@ class Column {
 
   /// Decodes and gathers the column into a directly indexed plain value stream.
   void decode_and_gather_to_plain(rmm::cuda_stream_view stream, rmm::device_async_resource_ref mr);
+
+  // Copies borrowed StringView and validity buffers when needed, compacts the referenced
+  // long-string bytes into an owning varlen buffer, and rewrites their offsets in place.
+  // Already-owning buffers are preserved where no rewrite is required. Requires plain, directly
+  // indexed StringView data (without position list or compression).
+  void gather_varlen_dense(rmm::cuda_stream_view stream, rmm::device_async_resource_ref mr);
 
   DataType type_;
   SizeType num_rows_ = 0;

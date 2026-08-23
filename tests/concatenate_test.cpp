@@ -75,7 +75,8 @@ TEST_F(ConcatenateTest, SingleTable)
   tables.push_back(single_col_table(std::move(column)));
   auto result = concatenate(std::move(tables), stream(), mr());
 
-  // A lone table is moved through unchanged: same buffer pointer, no position list added.
+  // A lone table already in canonical form (dense, plain, owning) is moved through unchanged:
+  // same buffer pointer, no position list added.
   EXPECT_EQ(result->num_rows(), 3u);
   EXPECT_EQ(result->column(0)->data(), data_ptr);
   EXPECT_EQ(result->column(0)->pos_list(), nullptr);
@@ -270,7 +271,7 @@ TEST_F(ConcatenateTest, MixedShortAndLongStrings)
 TEST_F(ConcatenateTest, LongStringsWithPosList)
 {
   // A position-list-encoded long-string chunk exercises the width-8 gather of StringView words
-  // together with whole-varlen copy and offset rebasing across chunks.
+  // together with varlen compaction and offset rebasing across chunks.
   auto col0 =
     make_string_column({"alpha_long_one", "beta_long_two", "gamma_long_three"}, stream(), mr());
   col0->reindex(make_pos_list({2, 0}, stream(), mr()));  // -> "gamma_long_three", "alpha_long_one"
@@ -412,24 +413,152 @@ TEST_F(ConcatenateTest, CompressedPosListThrows)
   EXPECT_THROW(concatenate(std::move(tables), stream(), mr()), NotImplementedError);
 }
 
-TEST_F(ConcatenateTest, SingleTableWithPosListPassesThrough)
+TEST_F(ConcatenateTest, SingleTableWithPosListIsResolved)
 {
-  // A lone input is never materialized: it is moved through unchanged and keeps its position
-  // list.
-  auto column                    = make_int32_column({30, 10, 20}, stream());
-  void const* const data_ptr     = column->data();
-  auto pos_list                  = make_pos_list({1, 2, 0}, stream(), mr());
-  void const* const pos_list_ptr = pos_list->indices();
-  column->reindex(pos_list);
+  // The output shape is chunk-count-independent: a lone position-list-encoded input is gathered
+  // into a dense owning column exactly as a multi-chunk merge would produce.
+  auto column = make_int32_column({30, 10, 20}, stream());
+  column->reindex(make_pos_list({1, 2, 0}, stream(), mr()));  // -> 10, 20, 30
 
   std::vector<std::unique_ptr<Table>> tables;
   tables.push_back(single_col_table(std::move(column)));
   auto result = concatenate(std::move(tables), stream(), mr());
 
   EXPECT_EQ(result->num_rows(), 3u);
-  EXPECT_EQ(result->column(0)->data(), data_ptr);
-  ASSERT_NE(result->column(0)->pos_list(), nullptr);
-  EXPECT_EQ(result->column(0)->pos_list()->indices(), pos_list_ptr);
+  EXPECT_EQ(result->column(0)->pos_list(), nullptr);
+  EXPECT_TRUE(result->column(0)->owns_data());
+  EXPECT_EQ(read_int32_column(result->column(0), 3, stream()), (std::vector<int32_t>{10, 20, 30}));
+}
+
+TEST_F(ConcatenateTest, SingleNonOwningTableIsCopied)
+{
+  // The output owns its buffers on every path, so a lone dense view is copied into fresh owning
+  // storage rather than moved through.
+  auto owner                 = make_int32_column({7, 8, 9}, stream());
+  void const* const data_ptr = owner->data();
+
+  std::vector<std::unique_ptr<Table>> tables;
+  tables.push_back(single_col_table(owner->view()));
+  auto result = concatenate(std::move(tables), stream(), mr());
+
+  EXPECT_EQ(result->num_rows(), 3u);
+  EXPECT_NE(result->column(0)->data(), data_ptr);
+  EXPECT_TRUE(result->column(0)->owns_data());
+  owner.reset();
+  EXPECT_EQ(read_int32_column(result->column(0), 3, stream()), (std::vector<int32_t>{7, 8, 9}));
+}
+
+TEST_F(ConcatenateTest, SingleTableWithPosListGathersValidity)
+{
+  // The lone-input normalization gathers the physical validity mask through the position list
+  // just like the multi-chunk path.
+  auto column = make_int32_column_with_validity({100, 200}, {0, 1}, stream());
+  column->reindex(make_pos_list({1, 0}, stream(), mr()));  // -> (200, valid), (100, null)
+
+  std::vector<std::unique_ptr<Table>> tables;
+  tables.push_back(single_col_table(std::move(column)));
+  auto result = concatenate(std::move(tables), stream(), mr());
+
+  EXPECT_EQ(result->num_rows(), 2u);
+  EXPECT_EQ(result->column(0)->pos_list(), nullptr);
+  EXPECT_TRUE(result->column(0)->has_validity_mask());
+  EXPECT_TRUE(result->column(0)->owns_validity());
+  EXPECT_EQ(read_int32_column(result->column(0), 2, stream()), (std::vector<int32_t>{200, 100}));
+  EXPECT_EQ(read_validity(result->column(0), 2, stream()), (std::vector<uint8_t>{1, 0}));
+}
+
+TEST_F(ConcatenateTest, SingleStringTableWithPosListCompactsVarlen)
+{
+  // Normalizing a lone string view compacts the referenced long-string bytes into an owning
+  // buffer, so the result stays readable after the source column is destroyed and does not carry
+  // the unselected string's bytes.
+  auto source =
+    make_string_column({"alpha_long_one", "beta_long_two", "gamma_long_three"}, stream(), mr());
+  auto selected                        = source->view();
+  std::size_t const source_varlen_size = selected->varlen_size();
+  selected->reindex(make_pos_list({2, 0}, stream(), mr()));
+
+  std::vector<std::unique_ptr<Table>> tables;
+  tables.push_back(single_col_table(std::move(selected)));
+  auto result = concatenate(std::move(tables), stream(), mr());
+
+  EXPECT_EQ(result->num_rows(), 2u);
+  EXPECT_EQ(result->column(0)->pos_list(), nullptr);
+  EXPECT_TRUE(result->column(0)->owns_data());
+  EXPECT_TRUE(result->column(0)->owns_varlen());
+  EXPECT_LT(result->column(0)->varlen_size(), source_varlen_size);
+  source.reset();
+  EXPECT_EQ(read_strings(result->column(0), 2, stream(), mr()),
+            (std::vector<std::string>{"gamma_long_three", "alpha_long_one"}));
+}
+
+TEST_F(ConcatenateTest, SingleTableMixedColumnsPreservesCanonicalColumn)
+{
+  // The lone-input rebuild is per column: a column already in canonical form keeps its buffers
+  // while a position-list-backed sibling is resolved.
+  auto canonical                       = make_int32_column({1, 2, 3}, stream());
+  void const* const canonical_data_ptr = canonical->data();
+  auto selected                        = make_int32_column({30, 10, 20}, stream());
+  selected->reindex(make_pos_list({1, 2, 0}, stream(), mr()));  // -> 10, 20, 30
+
+  std::vector<std::unique_ptr<Column>> columns;
+  columns.push_back(std::move(canonical));
+  columns.push_back(std::move(selected));
+  std::vector<std::unique_ptr<Table>> tables;
+  tables.push_back(std::make_unique<Table>(3u, std::move(columns)));
+  auto result = concatenate(std::move(tables), stream(), mr());
+
+  EXPECT_EQ(result->num_rows(), 3u);
+  EXPECT_EQ(result->column(0)->data(), canonical_data_ptr);
+  EXPECT_EQ(result->column(1)->pos_list(), nullptr);
+  EXPECT_TRUE(result->column(1)->owns_data());
+  EXPECT_EQ(read_int32_column(result->column(0), 3, stream()), (std::vector<int32_t>{1, 2, 3}));
+  EXPECT_EQ(read_int32_column(result->column(1), 3, stream()), (std::vector<int32_t>{10, 20, 30}));
+}
+
+TEST_F(ConcatenateTest, CompactsBorrowedVarlenAcrossChunks)
+{
+  // Each chunk views a larger source and selects one long string, so the output varlen holds only
+  // the referenced bytes of both chunks rather than both whole source buffers.
+  auto first_source =
+    make_string_column({"first_selected_long", "first_unselected_long"}, stream(), mr());
+  auto second_source =
+    make_string_column({"second_selected_long", "second_unselected_long"}, stream(), mr());
+  auto first  = first_source->view();
+  auto second = second_source->view();
+  first->reindex(make_pos_list({0}, stream(), mr()));
+  second->reindex(make_pos_list({0}, stream(), mr()));
+  std::size_t const source_varlen_total = first->varlen_size() + second->varlen_size();
+
+  std::vector<std::unique_ptr<Table>> tables;
+  tables.push_back(single_col_table(std::move(first)));
+  tables.push_back(single_col_table(std::move(second)));
+  auto result = concatenate(std::move(tables), stream(), mr());
+
+  EXPECT_EQ(result->num_rows(), 2u);
+  EXPECT_TRUE(result->column(0)->owns_varlen());
+  EXPECT_LT(result->column(0)->varlen_size(), source_varlen_total);
+  first_source.reset();
+  second_source.reset();
+  EXPECT_EQ(read_strings(result->column(0), 2, stream(), mr()),
+            (std::vector<std::string>{"first_selected_long", "second_selected_long"}));
+}
+
+TEST_F(ConcatenateTest, SingleCompressedDataColumnThrows)
+{
+  // Compressed inputs are rejected on every path, so a plan that runs with one chunk cannot
+  // silently start corrupting when the producer emits two.
+  std::vector<std::unique_ptr<Table>> tables;
+  tables.push_back(single_col_table(make_for_bitpack_int32_column({1, 2, 3}, stream(), mr())));
+  EXPECT_THROW(concatenate(std::move(tables), stream(), mr()), NotImplementedError);
+}
+
+TEST_F(ConcatenateTest, SingleCompressedPosListThrows)
+{
+  std::vector<std::unique_ptr<Table>> tables;
+  tables.push_back(single_col_table(
+    make_dict_int32_column({10, 20}, {0, 1, 0}, /*bitpack_codes=*/true, stream(), mr())));
+  EXPECT_THROW(concatenate(std::move(tables), stream(), mr()), NotImplementedError);
 }
 
 }  // namespace

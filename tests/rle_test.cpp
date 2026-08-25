@@ -61,7 +61,8 @@ EncodedSequence encode(std::vector<int64_t> const& values,
                        rmm::cuda_stream_view stream,
                        rmm::device_async_resource_ref mr,
                        bool delta_run_ends        = false,
-                       bool packed_run_values = false)
+                       bool packed_run_values = false,
+                       bool delta_run_values      = false)
 {
   std::unique_ptr<rmm::device_buffer> device_values =
     dbcompiler::test::copy_host_to_device(values, stream);
@@ -76,6 +77,15 @@ EncodedSequence encode(std::vector<int64_t> const& values,
     encoded.replace_subtree(
       dbcompiler::rle_run_values_offset,
       dbcompiler::encode_for_bitpack(
+        static_cast<int64_t const*>(encoded.slot(dbcompiler::rle_run_values_offset).buffer.data()),
+        num_runs,
+        stream,
+        mr));
+  }
+  if (delta_run_values) {
+    encoded.replace_subtree(
+      dbcompiler::rle_run_values_offset,
+      dbcompiler::encode_delta_bitpack<int64_t>(
         static_cast<int64_t const*>(encoded.slot(dbcompiler::rle_run_values_offset).buffer.data()),
         num_runs,
         stream,
@@ -236,6 +246,28 @@ TEST_F(RleTest, DeltaBitpackedBoundariesRestoreToThePlainOnes)
   EXPECT_EQ(
     read_back<SizeType>(encoded.slot(dbcompiler::rle_run_ends_offset).buffer.data(), 5u, stream()),
     (std::vector<SizeType>{0, 5, 8, 12, 20}));
+}
+
+TEST_F(RleTest, SequentialRunValuesAreRestoredWhereTheyAreRatherThanUnrolledPerRow)
+{
+  std::vector<int64_t> const values = {7, 7, 7, 7, 7, 9, 9, 9, 4, 4, 4, 4, 9, 9, 9, 9, 9, 9, 9, 9};
+  auto column                       = std::make_unique<Column>(
+    DataType{DataType::INT64},
+    static_cast<SizeType>(values.size()),
+    encode(
+      values, stream(), mr(), /*delta_run_ends=*/false, /*packed_run_values=*/false, true));
+  ASSERT_EQ(column->data_spec().serialize(), "rle(delta_bitpack,plain)");
+  ASSERT_EQ(column->access_class(), AccessClass::sequential);
+
+  column->materialize(stream(), mr(), AccessClass::searchable);
+  stream().synchronize();
+
+  EXPECT_EQ(column->data_spec().serialize(), "rle(plain,plain)");
+  EXPECT_EQ(column->data_sequence().slot(dbcompiler::rle_node_offset).metadata.rle.num_runs, 4u);
+  EXPECT_EQ(
+    read_back<int64_t>(
+      column->data_sequence().slot(dbcompiler::rle_run_values_offset).buffer.data(), 4u, stream()),
+    (std::vector<int64_t>{7, 9, 4, 9}));
 }
 
 TEST_F(RleTest, AColumnWithPackedRleStreamsMaterializesLikeAnyOther)

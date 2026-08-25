@@ -1070,6 +1070,29 @@ TEST_F(DriverEncodingContractTest, ACarriedColumnNoConsumerReadsKeepsItsEncoding
   EXPECT_NO_THROW((void)compile_plan(plan, catalog));
 }
 
+TEST_F(DriverEncodingContractTest, ReadingANullableEncodedColumnIsRefusedDuringLowering)
+{
+  Catalog catalog;
+  DataType const nullable_int{DataType::INT32, /*nullable=*/true};
+  catalog.register_table(
+    "shipments",
+    {{"comment", nullable_int, {for_bitpack_spec(), /*has_pos_list=*/false, plain_spec()}}});
+
+  auto scan = std::make_shared<TableScanNode>("shipments", std::vector<std::string>{"comment"});
+  MaterializeNode const materialized{scan, {0}};
+
+  try {
+    (void)compile_plan(materialized, catalog);
+    FAIL() << "reading a nullable encoded column should not compile";
+  } catch (NotImplementedError const& error) {
+    std::string const message{error.what()};
+    EXPECT_NE(message.find("materialization"), std::string::npos) << message;
+    EXPECT_NE(message.find("comment"), std::string::npos) << message;
+    EXPECT_NE(message.find("nullable encoded"), std::string::npos) << message;
+    EXPECT_NE(message.find("for_bitpack"), std::string::npos) << message;
+  }
+}
+
 TEST_F(DriverEncodingContractTest, AShapeNoConsumerCanUseIsRefusedByNameAtCompileTime)
 {
   // The column and the consumer are the only actionable part of such a refusal, so both are

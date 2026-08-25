@@ -12,6 +12,7 @@
 
 #include <dbcompiler/compression/compression.hpp>
 #include <dbcompiler/compression/delta_bitpack.hpp>
+#include <dbcompiler/compression/for_bitpack.hpp>
 #include <dbcompiler/error.hpp>
 #include <dbcompiler/primitive/gather.cuh>
 #include <dbcompiler/table/column.hpp>
@@ -78,9 +79,21 @@ SizeType const* PositionList::indices() const
 
 void PositionList::decode_indices(rmm::cuda_stream_view stream, rmm::device_async_resource_ref mr)
 {
-  if (data_.spec().kind() != CodecKind::delta_bitpack) { return; }
-  Buffer indices = decode_delta_bitpack<SizeType>(
-    data_.slot(0).buffer.data(), data_.slot(0).metadata.delta_bitpack, count_, stream, mr);
+  CodecKind const kind = data_.spec().kind();
+  if (kind == CodecKind::plain) { return; }
+  DBCOMPILER_EXPECTS(kind == CodecKind::delta_bitpack || kind == CodecKind::for_bitpack,
+                     "PositionList::decode_indices: no decode restores a " +
+                       data_.spec().serialize() + " index stream",
+                     NotImplementedError);
+  Buffer indices{};
+  if (count_ > 0) {
+    indices =
+      kind == CodecKind::delta_bitpack
+        ? decode_delta_bitpack<SizeType>(
+            data_.slot(0).buffer.data(), data_.slot(0).metadata.delta_bitpack, count_, stream, mr)
+        : decode_for_bitpack<SizeType>(
+            data_.slot(0).buffer.data(), data_.slot(0).metadata.packed, count_, stream, mr);
+  }
   data_.set_stream(stream);
   data_.replace_subtree(0, std::move(indices));
 }

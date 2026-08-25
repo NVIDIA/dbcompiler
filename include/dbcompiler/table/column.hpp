@@ -400,6 +400,17 @@ class Column {
   void decode_rle_run_ends(rmm::cuda_stream_view stream, rmm::device_async_resource_ref mr);
 
   /**
+   * @brief Restores this RLE column's run values in place, leaving the runs standing.
+   *
+   * This is the rewrite for run values that cannot be read at a run index, and it decodes only the
+   * one value per run rather than turning the whole column into indirection.
+   *
+   * @throw LogicError if the column is not RLE or its payload is too small for the run count.
+   * @throw NotImplementedError if the run-values codec has no whole-stream decode here.
+   */
+  void decode_rle_run_values(rmm::cuda_stream_view stream, rmm::device_async_resource_ref mr);
+
+  /**
    * @brief Restores the whole value stream, leaving any position list over it in place.
    *
    * This is the rewrite for a stream that cannot be read at a row at all, so it is restored before

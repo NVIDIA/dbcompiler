@@ -499,6 +499,27 @@ TEST_F(MaterializeOperatorTest, ResolveRestoresASequentialLeafWhereverItSits)
     (std::vector<int32_t>{10, 20, 20, 40, 30, 10}));
 }
 
+TEST_F(MaterializeOperatorTest, ResolveHandlesACompressedStreamBehindCompressedCodes)
+{
+  std::vector<int32_t> const values = {100, 100, 250, 300, 100, 250, 175, 220};
+  std::unique_ptr<Column> column    = make_for_bitpack_int32_column(values, stream(), mr());
+  column->reindex(dbcompiler::test::make_for_bitpack_pos_list({5u, 0u, 7u, 2u}, stream(), mr()));
+  ASSERT_EQ(column->data_spec().kind(), CodecKind::for_bitpack);
+  ASSERT_EQ(column->pos_list()->spec().kind(), CodecKind::for_bitpack);
+
+  MaterializeOperator op(/*preload_columns=*/{},
+                         /*materialize_requests=*/{{0u, AccessClass::plain}});
+  std::unique_ptr<Table> output;
+  ASSERT_EQ(op.execute(single_col_table(std::move(column)), output, stream(), pool_ref()),
+            OperatorState::finished);
+  stream().synchronize();
+
+  EXPECT_TRUE(output->column(0)->data_spec().is_plain());
+  EXPECT_EQ(output->column(0)->pos_list(), nullptr);
+  EXPECT_EQ(read_int32_column(output->column(0), 4u, stream()),
+            (std::vector<int32_t>{250, 100, 220, 250}));
+}
+
 // A dense LINEAR column has no position list to decode through, so resolve decodes it whole.
 TEST_F(MaterializeOperatorTest, ResolveDecodesADenseLinearValueStream)
 {

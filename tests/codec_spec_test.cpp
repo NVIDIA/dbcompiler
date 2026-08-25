@@ -244,6 +244,36 @@ TEST(MaterializationPlanTest, EachTargetPredictsTheCheapestShapeThatReachesIt)
     plan_materialization(int64, dense_runs, AccessClass::random, "test").result;
   EXPECT_EQ(peeled.value_spec->serialize(), "for_bitpack");
   EXPECT_TRUE(peeled.has_pos_list);
+  EXPECT_TRUE(
+    plan_materialization(int64, dense_runs, AccessClass::searchable, "test").actions.empty());
+
+  // Run values that cannot be read at a run index are restored where they are, which is `num_runs`
+  // values rather than the whole-column rewrite the boundaries would otherwise force.
+  ColumnEncoding const packed_values_in_runs{
+    rle_spec(delta_bitpack_spec(), plain_spec()), false, plain_spec()};
+  MaterializationPlan const runs_kept =
+    plan_materialization(int64, packed_values_in_runs, AccessClass::searchable, "test");
+  EXPECT_EQ(runs_kept.result.value_spec->serialize(), "rle(plain,plain)");
+  EXPECT_FALSE(runs_kept.result.has_pos_list);
+  EXPECT_EQ(runs_kept.actions, std::vector{MaterializationAction::decode_run_values});
+
+  // Both layers compressed: the codes come dense first, then the step that reads them at an
+  // arbitrary offset runs against a shape it can address.
+  ColumnEncoding const packed_values_behind_codes{for_bitpack_spec(), true, for_bitpack_spec()};
+  EXPECT_EQ(
+    plan_materialization(int64, packed_values_behind_codes, AccessClass::plain, "test").actions,
+    (std::vector{MaterializationAction::decode_position_list,
+                 MaterializationAction::materialize_to_plain}));
+  ColumnEncoding const runs_behind_codes{
+    rle_spec(plain_spec(), plain_spec()), true, for_bitpack_spec()};
+  EXPECT_EQ(plan_materialization(int64, runs_behind_codes, AccessClass::random, "test").actions,
+            (std::vector{MaterializationAction::decode_position_list,
+                         MaterializationAction::map_rows_to_runs}));
+  // Plain values are gathered through packed codes in one pass, so those codes stay as they are.
+  ColumnEncoding const plain_values_behind_codes{plain_spec(), true, for_bitpack_spec()};
+  EXPECT_EQ(
+    plan_materialization(int64, plain_values_behind_codes, AccessClass::plain, "test").actions,
+    std::vector{MaterializationAction::materialize_to_plain});
 
   // A delta stream behind a position list is restored whole before the remaining gather.
   ColumnEncoding const reindexed_deltas{delta_bitpack_spec(), true, plain_spec()};
@@ -267,11 +297,11 @@ TEST(MaterializationPlanTest, EachTargetPredictsTheCheapestShapeThatReachesIt)
 TEST(MaterializationPlanTest, RewritesThatDoNotExistAreRejectedBeforeAnythingRuns)
 {
   DataType const int64{DataType::INT64};
-  // Naming each row's run reads the existing indices at arbitrary offsets, which packed codes do
-  // not allow.
-  ColumnEncoding const runs_behind_codes{
-    rle_spec(plain_spec(), plain_spec()), true, for_bitpack_spec()};
-  EXPECT_THROW((void)plan_materialization(int64, runs_behind_codes, AccessClass::random, "test"),
+  // Naming each row's run reads the existing indices at arbitrary offsets, so packed codes come
+  // dense first; grouped ones have no such decode and are rejected outright.
+  ColumnEncoding const runs_behind_groups{
+    rle_spec(plain_spec(), plain_spec()), true, linear_spec()};
+  EXPECT_THROW((void)plan_materialization(int64, runs_behind_groups, AccessClass::random, "test"),
                dbcompiler::NotImplementedError);
   // The fused decode-gather writes values without their validity, so a nullable column behind a
   // position list cannot be resolved at all while its values are still encoded.

@@ -176,6 +176,9 @@ template Buffer decode_for_bitpack<int32_t>(
   void const*, FixedWidthMetadata, SizeType, rmm::cuda_stream_view, rmm::device_async_resource_ref);
 template Buffer decode_for_bitpack<int64_t>(
   void const*, FixedWidthMetadata, SizeType, rmm::cuda_stream_view, rmm::device_async_resource_ref);
+// Position-list indices, which `PositionList::decode_indices` restores through the 32-bit unpack.
+template Buffer decode_for_bitpack<SizeType>(
+  void const*, FixedWidthMetadata, SizeType, rmm::cuda_stream_view, rmm::device_async_resource_ref);
 
 Buffer decode_for_bitpack(void const* payload,
                           FixedWidthMetadata metadata,

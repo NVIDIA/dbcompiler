@@ -238,6 +238,67 @@ void emit_row_predicate(llvm::Module& module,
   }
 }
 
+void emit_rle_probe_hash(llvm::Module& module)
+{
+  llvm::LLVMContext& context        = module.getContext();
+  llvm::Type* i32_type              = llvm::Type::getInt32Ty(context);
+  llvm::Type* i64_type              = llvm::Type::getInt64Ty(context);
+  llvm::FunctionType* function_type = llvm::FunctionType::get(i32_type, {i64_type}, false);
+  llvm::Function* function          = llvm::Function::Create(
+    function_type, llvm::Function::ExternalLinkage, "rle_probe_hash", &module);
+  llvm::Value* run_value = function->arg_begin();
+  run_value->setName("run_value");
+
+  llvm::BasicBlock* entry = llvm::BasicBlock::Create(context, "entry", function);
+  llvm::IRBuilder<> builder{entry};
+  // The run value is the key itself, already widened to the i64 the left hasher's column load
+  // produces, so the same hash of the same bits comes out.
+  builder.CreateRet(
+    emit_xxhash32_value(builder, context, run_value, llvm::ConstantInt::get(i32_type, 0)));
+}
+
+void emit_rle_probe_residual(llvm::Module& module,
+                             Expression const* residual_predicate,
+                             std::vector<std::optional<AccessPlan>> const& build_access_plans,
+                             std::vector<std::optional<AccessPlan>> const& probe_access_plans)
+{
+  llvm::LLVMContext& context        = module.getContext();
+  llvm::Type* i32_type              = llvm::Type::getInt32Ty(context);
+  llvm::PointerType* pointer_type   = llvm::PointerType::get(context, /*AddrSpace=*/0);
+  llvm::FunctionType* function_type = llvm::FunctionType::get(
+    i32_type, {pointer_type, i32_type, pointer_type, i32_type}, /*isVarArg=*/false);
+  llvm::Function* function = llvm::Function::Create(
+    function_type, llvm::Function::ExternalLinkage, "rle_probe_residual", &module);
+
+  llvm::Function::arg_iterator arguments = function->arg_begin();
+  llvm::Value* build_columns             = &*arguments++;
+  build_columns->setName("build_cols");
+  llvm::Value* build_row = &*arguments++;
+  build_row->setName("build_row");
+  llvm::Value* probe_columns = &*arguments++;
+  probe_columns->setName("probe_cols");
+  llvm::Value* probe_row = &*arguments++;
+  probe_row->setName("probe_row");
+
+  llvm::BasicBlock* entry = llvm::BasicBlock::Create(context, "entry", function);
+  llvm::IRBuilder<> builder{entry};
+  if (residual_predicate == nullptr) {
+    builder.CreateRet(llvm::ConstantInt::get(i32_type, 1));
+    return;
+  }
+  DBCOMPILER_EXPECTS(residual_predicate->type().type_id() == DataType::BOOL,
+                     "RLE semi-join residual predicate must have BOOL type");
+  // Neither side stages a shared-memory tile, so each side's row index serves as both indices.
+  llvm::Constant* no_shared_base = llvm::ConstantPointerNull::get(pointer_type);
+  DualIndexAccess build_access{
+    build_columns, no_shared_base, build_row, build_row, build_access_plans};
+  DualIndexAccess probe_access{
+    probe_columns, no_shared_base, probe_row, probe_row, probe_access_plans};
+  ExpressionCompiler compiler{builder, build_access, probe_access};
+  llvm::Value* residual_matches = compiler.compile(*residual_predicate);
+  builder.CreateRet(builder.CreateZExt(residual_matches, i32_type, "residual_result"));
+}
+
 }  // namespace
 
 EqualityJoinBitcode emit_equality_join(
@@ -280,6 +341,37 @@ EqualityJoinBitcode emit_equality_join(
                          right_access_plans);
     });
   return EqualityJoinBitcode{std::move(left_hasher), std::move(right_hasher), std::move(predicate)};
+}
+
+RleSemiJoinBitcode emit_rle_semi_join(std::shared_ptr<Expression const> const& build_key,
+                                      std::shared_ptr<Expression const> const& probe_key,
+                                      Expression const* residual_predicate,
+                                      std::vector<ColumnDescriptor> const& build_columns,
+                                      std::vector<ColumnDescriptor> const& probe_columns)
+{
+  std::vector<KeyColumn> const resolved_build_key =
+    resolve_keys({build_key}, build_columns, "left");
+  std::vector<KeyColumn> const resolved_probe_key =
+    resolve_keys({probe_key}, probe_columns, "right");
+  DBCOMPILER_EXPECTS(resolved_build_key.front().type == resolved_probe_key.front().type,
+                     "equality-join paired key types must match");
+  DBCOMPILER_EXPECTS(resolved_build_key.front().type.type_id() == DataType::INT64,
+                     "a run-oriented semi join reads only an INT64 key",
+                     NotImplementedError);
+
+  std::vector<std::optional<AccessPlan>> const build_access_plans =
+    make_access_plans(build_columns, {});
+  std::vector<std::optional<AccessPlan>> const probe_access_plans =
+    make_access_plans(probe_columns, {});
+  NvvmSource build_hasher = emit_symbol_module("row_hash_left", {}, [&](llvm::Module& module) {
+    emit_row_hash(module, "row_hash_left", resolved_build_key, build_access_plans);
+  });
+  NvvmSource probe_hash   = emit_symbol_module(
+    "rle_probe_hash", {}, [](llvm::Module& module) { emit_rle_probe_hash(module); });
+  NvvmSource residual = emit_symbol_module("rle_probe_residual", {}, [&](llvm::Module& module) {
+    emit_rle_probe_residual(module, residual_predicate, build_access_plans, probe_access_plans);
+  });
+  return RleSemiJoinBitcode{std::move(build_hasher), std::move(probe_hash), std::move(residual)};
 }
 
 }  // namespace dbcompiler

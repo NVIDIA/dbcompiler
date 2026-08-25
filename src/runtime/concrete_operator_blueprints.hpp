@@ -28,6 +28,7 @@
 #include <dbcompiler/operator/reduce.hpp>
 #include <dbcompiler/operator/result_emitter.hpp>
 #include <dbcompiler/operator/reusable_materialize.hpp>
+#include <dbcompiler/operator/rle_semi_join.hpp>
 #include <dbcompiler/operator/semi_join.hpp>
 #include <dbcompiler/operator/sort.hpp>
 #include <dbcompiler/operator/table_scan.hpp>
@@ -215,6 +216,41 @@ class SemiJoinBuildLeftProbeBlueprint : public OperatorBlueprint {
   PipelineId build_pipeline_id_;
   std::vector<PipelineId> input_storage_dependencies_;
   std::unique_ptr<SemiJoinBuildLeftProbeCodeContainer> code_;
+};
+
+// Run-oriented replacement for `SemiJoinBuildLeftProbeBlueprint`, shared by semi and anti joins
+// because both only mark the build-side match mask. The emit stage is unchanged: the operator this
+// builds is a `MatchMaskSource` like the row-oriented probe, so `SemiJoinBuildLeftEmitBlueprint`
+// and `AntiJoinBuildLeftEmitBlueprint` read it without knowing which probe produced the mask.
+class RleSemiJoinBuildLeftProbeBlueprint : public OperatorBlueprint {
+ public:
+  /**
+   * @param[in] hash_source           Bitcode defining `rle_probe_hash`.
+   * @param[in] residual_source       Bitcode defining `rle_probe_residual`.
+   * @param[in] run_values_codec      Encoding of the probe key's run values, which selects the
+   *                                  kernel.
+   * @param[in] build_key_column_idx  Index of the join key in the build input.
+   * @param[in] probe_key_column_idx  Index of the RLE join key in the probe input.
+   */
+  RleSemiJoinBuildLeftProbeBlueprint(NvvmSource hash_source,
+                                     NvvmSource residual_source,
+                                     CodecKind run_values_codec,
+                                     SizeType build_key_column_idx,
+                                     SizeType probe_key_column_idx,
+                                     PipelineId build_pipeline_id,
+                                     std::vector<PipelineId> input_storage_dependencies);
+
+  [[nodiscard]] CodeContainer* code_container() override;
+  [[nodiscard]] bool is_pipeline_sink() const override;
+  [[nodiscard]] std::vector<PipelineId> execution_dependencies() const override;
+  [[nodiscard]] std::unique_ptr<Operator> make_operator(RunContext const& context) const override;
+
+ private:
+  SizeType build_key_column_idx_;
+  SizeType probe_key_column_idx_;
+  PipelineId build_pipeline_id_;
+  std::vector<PipelineId> input_storage_dependencies_;
+  std::unique_ptr<RleSemiJoinBuildLeftProbeCodeContainer> code_;
 };
 
 class SemiJoinBuildLeftEmitBlueprint : public OperatorBlueprint {

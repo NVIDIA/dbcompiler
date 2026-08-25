@@ -153,13 +153,15 @@ class PositionList {
   /**
    * @brief Restores the indices to something that can be gathered through, if they are not already.
    *
-   * A position list is a map read at arbitrary offsets, so an encoding that cannot serve an
-   * arbitrary index -- a delta-bitpacked index stream, whose element is the sum of everything
-   * before it -- has to be undone before the indices are used at all. This is that decode, done
-   * once and in place: the logical indices are unchanged, so every column sharing this list sees
-   * the restored form.
+   * A position list is a map read at arbitrary offsets. A delta-bitpacked stream, whose element is
+   * the sum of everything before it, cannot serve one at all; a FOR-bitpacked one can, but only
+   * where the reader unpacks codes itself, which the run search and the fused decode-gather do not.
+   * This is the decode both are restored by, done once and in place: the logical indices are
+   * unchanged, so every column sharing this list sees the restored form.
    *
-   * Encodings a gather can read directly, dense or FOR-bitpacked, are left as they are.
+   * Dense indices are left as they are.
+   *
+   * @throw NotImplementedError if the index stream's codec has no whole-stream decode here.
    *
    * @param[in] stream CUDA stream for the decode.
    * @param[in] mr     Device memory resource for the restored indices.

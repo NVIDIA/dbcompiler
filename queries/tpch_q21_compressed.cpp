@@ -625,7 +625,10 @@ int main(int argc, char** argv)
         DataType{DataType::INT64}, DataType{DataType::INT64}, DataType{DataType::STRING}};
       JoinBuildMultiChunkOperator build_l1_anti(
         &l1_build_code, /*build_output=*/{0u, 1u, 4u}, l1_build_types, /*bloom=*/true);
-      RleAntiJoinBuildLeftProbeOperator not_exists_probe(&not_exists_probe_code, &build_l1_anti);
+      RleAntiJoinBuildLeftProbeOperator not_exists_probe(&not_exists_probe_code,
+                                                         &build_l1_anti,
+                                                         /*build_key_column_idx=*/0,
+                                                         /*probe_key_column_idx=*/0);
 
       // The NOT EXISTS survivors, keyed on l_orderkey, carrying (l_orderkey, l_suppkey, s_name).
       // This is what the orders semi-join probes.
@@ -635,7 +638,10 @@ int main(int argc, char** argv)
 
       JoinBuildMultiChunkOperator build_l1_semi(
         &l1_build_code, /*build_output=*/{2u}, {DataType{DataType::STRING}}, /*bloom=*/true);
-      RleSemiJoinBuildLeftProbeOperator exists_probe(&exists_probe_code, &build_l1_semi);
+      RleSemiJoinBuildLeftProbeOperator exists_probe(&exists_probe_code,
+                                                     &build_l1_semi,
+                                                     /*build_key_column_idx=*/0,
+                                                     /*probe_key_column_idx=*/0);
 
       // 1. build_nation: scan nation, filter n_name = 'SAUDI ARABIA', and hash
       //    n_nationkey. Materialize n_nationkey before the build.
@@ -683,7 +689,11 @@ int main(int argc, char** argv)
       // probe.
       {
         TableScanOperator scan(&catalog, "lineitem", {0u, 1u, 2u, 3u});
-        Operator* pipeline[] = {&scan, &not_exists_probe};
+        MaterializeOperator prepare_probe_key(
+          /*preload_columns=*/{},
+          /*materialize_requests=*/
+          dbcompiler::build_materialize_requests({0u}, dbcompiler::AccessClass::searchable));
+        Operator* pipeline[] = {&scan, &prepare_probe_key, &not_exists_probe};
         dbcompiler::execute_single_thread(pipeline, stream, mr);
       }
       // 5a. Build the NOT EXISTS survivors into a semi join keyed on l_orderkey, carrying l_suppkey
@@ -718,7 +728,11 @@ int main(int argc, char** argv)
       //    l_orderkey column stays RLE encoded and is consumed run by run by the probe.
       {
         TableScanOperator scan(&catalog, "lineitem", {0u, 1u});
-        Operator* pipeline[] = {&scan, &exists_probe};
+        MaterializeOperator prepare_probe_key(
+          /*preload_columns=*/{},
+          /*materialize_requests=*/
+          dbcompiler::build_materialize_requests({0u}, dbcompiler::AccessClass::searchable));
+        Operator* pipeline[] = {&scan, &prepare_probe_key, &exists_probe};
         dbcompiler::execute_single_thread(pipeline, stream, mr);
       }
       // 7. Emit the surviving EXISTS rows and group by s_name, count(*).

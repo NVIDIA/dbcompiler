@@ -15,6 +15,7 @@
 #include <dbcompiler/compression/rle.hpp>
 #include <dbcompiler/compression/for_bitpack.hpp>
 #include <dbcompiler/operator/join_build.hpp>
+#include <dbcompiler/operator/materialize.hpp>
 #include <dbcompiler/operator/rle_semi_join.hpp>
 #include <dbcompiler/table/column.hpp>
 #include <dbcompiler/table/table.hpp>
@@ -55,7 +56,7 @@ extern "C" __device__ unsigned int row_hash_left(ColumnLayout const* cols,
                                                  void const* shared_base,
                                                  unsigned int local_idx,
                                                  unsigned int global_idx) {
-  auto const* keys = static_cast<unsigned long long const*>(slot_ptr(cols, 0u));
+  auto const* keys = static_cast<unsigned long long const*>(slot_ptr(cols, 1u));
   return xxhash32(keys[global_idx], 0u);
 }
 )";
@@ -76,17 +77,14 @@ constexpr char compressed_build_residual_source[] = R"(
 
 using namespace dbcompiler;
 
-extern "C" __device__ bool rle_probe_residual(ColumnLayout const* build_cols,
-                                               unsigned int build_row,
-                                               ColumnLayout const* probe_cols,
-                                               unsigned int probe_row) {
-  // Build is (INT64 key, FOR-bitpacked INT64 value, INT32 id): every column is one node, so each
-  // owns the slot at its own index. Probe is (RLE INT64 key, INT64 threshold), and the RLE key is
-  // three nodes -- interior, run values, run ends -- so the threshold column starts at slot 3.
+extern "C" __device__ unsigned int rle_probe_residual(ColumnLayout const* build_cols,
+                                                      unsigned int build_row,
+                                                      ColumnLayout const* probe_cols,
+                                                      unsigned int probe_row) {
   long long const build_value =
-    decode_for_bitpack_slot_i64(build_cols, slot_ptr(build_cols, 1u), 1u, build_row);
-  auto const* probe_thresholds = static_cast<long long const*>(slot_ptr(probe_cols, 3u));
-  return build_value > probe_thresholds[probe_row];
+    decode_for_bitpack_slot_i64(build_cols, slot_ptr(build_cols, 0u), 0u, build_row);
+  auto const* probe_thresholds = static_cast<long long const*>(slot_ptr(probe_cols, 0u));
+  return build_value > probe_thresholds[probe_row] ? 1u : 0u;
 }
 )";
 
@@ -94,6 +92,9 @@ class RleSemiJoinBuildLeftTest : public dbcompiler::test::TestWithRmm {
  protected:
   void SetUp() override { DBCOMPILER_CUDA_TRY(cudaFree(nullptr)); }
 };
+
+constexpr SizeType build_key_column_idx = 1;
+constexpr SizeType probe_key_column_idx = 1;
 
 std::unique_ptr<Table> make_build_chunk(std::vector<int64_t> const& keys,
                                         std::vector<int64_t> const& values,
@@ -104,9 +105,9 @@ std::unique_ptr<Table> make_build_chunk(std::vector<int64_t> const& keys,
   EXPECT_EQ(keys.size(), values.size());
   EXPECT_EQ(keys.size(), ids.size());
   std::vector<std::unique_ptr<Column>> columns;
-  columns.push_back(dbcompiler::test::make_int64_column(keys, stream));
   columns.push_back(dbcompiler::test::make_for_bitpack_column<int64_t>(
     values, DataType{DataType::INT64}, stream, mr));
+  columns.push_back(dbcompiler::test::make_int64_column(keys, stream));
   columns.push_back(dbcompiler::test::make_int32_column(ids, stream));
   return std::make_unique<Table>(static_cast<SizeType>(keys.size()), std::move(columns));
 }
@@ -151,9 +152,9 @@ std::unique_ptr<Table> make_rle_probe_chunk(std::vector<int64_t> const& keys,
   stream.synchronize();
 
   std::vector<std::unique_ptr<Column>> columns;
+  columns.push_back(dbcompiler::test::make_int64_column(thresholds, stream));
   columns.push_back(std::make_unique<Column>(
     DataType{DataType::INT64}, static_cast<SizeType>(keys.size()), std::move(encoded_keys)));
-  columns.push_back(dbcompiler::test::make_int64_column(thresholds, stream));
   return std::make_unique<Table>(static_cast<SizeType>(keys.size()), std::move(columns));
 }
 
@@ -219,8 +220,8 @@ TEST_F(RleSemiJoinBuildLeftTest, ResidualUsesCompressionMetadataForMatchedBuildC
   build.finalize(stream(), mr());
 
   EXPECT_NE(build.chunk_column_layouts(), nullptr);
-  CompressionMetadata const first_metadata  = build.build_chunk(0)->column(1)->data_metadata();
-  CompressionMetadata const second_metadata = build.build_chunk(1)->column(1)->data_metadata();
+  CompressionMetadata const first_metadata  = build.build_chunk(0)->column(0)->data_metadata();
+  CompressionMetadata const second_metadata = build.build_chunk(1)->column(0)->data_metadata();
   EXPECT_NE(first_metadata.packed.min_val, second_metadata.packed.min_val);
   EXPECT_NE(first_metadata.packed.bit_width, second_metadata.packed.bit_width);
 
@@ -229,7 +230,8 @@ TEST_F(RleSemiJoinBuildLeftTest, ResidualUsesCompressionMetadataForMatchedBuildC
     NvrtcSource{compressed_build_residual_source, "rle_probe_residual.cu"},
     dbcompiler::CodecKind::plain);
   probe_code.compile();
-  RleSemiJoinBuildLeftProbeOperator probe(&probe_code, &build);
+  RleSemiJoinBuildLeftProbeOperator probe(
+    &probe_code, &build, build_key_column_idx, probe_key_column_idx);
 
   auto const [probe_keys, probe_thresholds] = make_probe_scenario();
   std::unique_ptr<Table> probe_output;
@@ -269,7 +271,8 @@ TEST_F(RleSemiJoinBuildLeftTest, PackedRunValuesAndRunEndsProbeTheSameAsPlainOne
     NvrtcSource{compressed_build_residual_source, "rle_probe_residual.cu"},
     dbcompiler::CodecKind::for_bitpack);
   probe_code.compile();
-  RleSemiJoinBuildLeftProbeOperator probe(&probe_code, &build);
+  RleSemiJoinBuildLeftProbeOperator probe(
+    &probe_code, &build, build_key_column_idx, probe_key_column_idx);
 
   auto const [probe_keys, probe_thresholds] = make_probe_scenario();
   std::unique_ptr<Table> probe_input        = make_rle_probe_chunk(probe_keys,
@@ -278,10 +281,21 @@ TEST_F(RleSemiJoinBuildLeftTest, PackedRunValuesAndRunEndsProbeTheSameAsPlainOne
                                                                    mr(),
                                                                    /*delta_run_ends=*/true,
                                                                    /*packed_run_values=*/true);
-  ASSERT_EQ(probe_input->column(0)->data_spec().serialize(), "rle(for_bitpack,delta_bitpack)");
+  Column* const probe_key                   = probe_input->column(probe_key_column_idx);
+  ASSERT_EQ(probe_key->data_spec().serialize(), "rle(for_bitpack,delta_bitpack)");
+
+  dbcompiler::MaterializeOperator prepare_probe_key(
+    /*preload_columns=*/{},
+    /*materialize_requests=*/dbcompiler::build_materialize_requests(
+      {probe_key_column_idx}, dbcompiler::AccessClass::searchable));
+  std::unique_ptr<Table> prepared_probe_input;
+  EXPECT_EQ(prepare_probe_key.execute(std::move(probe_input), prepared_probe_input, stream(), mr()),
+            OperatorState::finished);
+  ASSERT_EQ(prepared_probe_input->column(probe_key_column_idx)->data_spec().serialize(),
+            "rle(for_bitpack,plain)");
 
   std::unique_ptr<Table> probe_output;
-  EXPECT_EQ(probe.execute(std::move(probe_input), probe_output, stream(), mr()),
+  EXPECT_EQ(probe.execute(std::move(prepared_probe_input), probe_output, stream(), mr()),
             OperatorState::finished);
 
   RleSemiJoinBuildLeftEmitOperator emit(&build, &probe);

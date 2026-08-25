@@ -93,12 +93,12 @@ The RLE encoder currently supports non-nullable `INT64` columns. It always produ
 | Pre-order offset | Node | Payload | Metadata |
 |---|---|---|---|
 | 0 | RLE root | none | number of runs |
-| 1 | run values | one `INT64` value per run, plain or 16-byte-group FOR-bitpacked | the leaf's codec parameters |
+| 1 | run values | one `INT64` value per run, plain, FOR-bitpacked, LINEAR, or delta-bitpacked | the leaf's codec parameters |
 | 2 | run ends | `num_runs + 1` boundaries, plain `SizeType` or delta-bitpacked | the leaf's codec parameters |
 
 The final run-end entry is the total row count, which acts as a sentinel for binary search. The two leaf buffers are separate allocations, so the streams can be addressed and moved independently.
 
-Generic generated column reads do not directly decode RLE. Run-oriented operators can consume its three slots explicitly. When an RLE column is materialized to `plain`, DBCompiler binary-searches the run ends to translate each logical row into a run index, moves the run-values subtree out without copying it, and then uses the ordinary position-list gather path. Both consumers reach an arbitrary run, which is what decides how each stream may be encoded: the boundaries are restored whole first because a delta-bitpacked stream cannot be searched in place, while the run values are left encoded and unpacked at the run being read.
+Generic generated column reads do not directly decode RLE. Run-oriented operators consume its three slots explicitly. Materialization restores run ends when needed for search and restores run values that cannot be read by run index while preserving the runs.
 
 ### Dictionary representation
 
@@ -111,10 +111,11 @@ The dictionary values are currently plain. The codes may be plain, FOR-bitpacked
 `Column::materialize(stream, mr, target)` applies only the rewrites needed to reach `target`. `plan_materialization(type, encoding, target, context)` supplies both the actions and their result, so lowering and runtime use the same plan:
 
 1. Restore run ends for binary search.
-2. Restore a delta-bitpacked position list before indexing it.
-3. Map rows to RLE runs, preserving the run-values encoding.
-4. Restore a value stream that cannot be read at a row at all, leaving any position list over it.
-5. Decode and gather into a dense plain value stream.
+2. Restore run values that no read reaches at a run index, leaving the runs standing.
+3. Restore a value stream that cannot be read at a row at all, leaving any position list over it.
+4. Restore an encoded position list when required by the resulting value access.
+5. Map rows to RLE runs, preserving the run-values encoding.
+6. Decode and gather into a dense plain value stream.
 
 Lowering plans before code generation because kernels need the exact result shape, and runtime applies the same plan.
 
@@ -167,6 +168,12 @@ For consumers expressed through `AccessClass`, lowering compares the demand with
 
 A column-reference collector limits generated-expression demands to referenced columns, so columns merely carried through those operators keep their encoding. An explicit `MaterializeNode` still requests `plain`.
 
+## The run-oriented semi/anti join
+
+`compile_plan` uses the run-oriented probe for a build-left semi or anti join with one non-nullable `INT64` RLE probe key, no probe position list, plain or delta-bitpacked run ends, and supported run values. It materializes the key to `searchable`; other shapes use the generic probe.
+
+The build and probe keys may be in any column.
+
 ## Worked example
 
 Consider an `INT64` column with one million rows and 40,000 runs. The RLE encoder produces the spec `rle(plain,plain)` and an `EncodedSequence` with three slots: an empty root carrying `num_runs = 40000`, a dense 40,000-entry run-values buffer, and a 40,001-entry run-ends buffer.
@@ -179,12 +186,12 @@ If a filter later selects rows from the RLE column, its position list names rows
 
 The data model is more general than the combinations currently executed:
 
-- Value specs can represent nested codec trees, but ingest currently produces only plain leaves, the FOR leaf, `linear`, `delta_bitpack`, and RLE whose run values are plain, or `linear` and whose run ends are plain or `delta_bitpack`.
+- Value specs can represent nested codec trees, but ingest currently produces only plain leaves, the FOR leaf, `linear`, `delta_bitpack`, and RLE whose run values are plain, `for_bitpack`, `linear`, or `delta_bitpack` and whose run ends are plain or `delta_bitpack`.
 - Dictionary encoding is supported outside the value tree as plain distinct values plus a plain, FOR-bitpacked or delta-bitpacked position list of codes.
-- Position lists are encoded sequences but are restricted to one node; plain, FOR-bitpacked and delta-bitpacked indices are supported.
+- Position lists are encoded sequences but are restricted to one node; plain, FOR-bitpacked and delta-bitpacked indices are supported and can be restored to plain.
 - Varlen heaps and validity masks are plain buffers.
 - Generic generated reads support plain, FOR-bitpacked, and LINEAR values, plus dictionary-style gathers into plain values. Neither RLE nor `delta_bitpack` is decoded by the generic reader.
-- RLE encoding and materialization support non-nullable `INT64` with plain, or LINEAR run values, and plain or delta-bitpacked run ends. A cascade under the run values is not supported, because both children are addressed at a fixed pre-order offset.
+- RLE encoding produces `rle(plain,plain)` and refuses a column it cannot shrink. Materialization supports non-nullable `INT64` with plain, FOR-bitpacked, LINEAR, or delta-bitpacked run values, and plain or delta-bitpacked run ends. Nested children are not supported.
 - `delta_bitpack` is restored whole before use rather than read in place, and only where a consumer needs the elements.
-- A column reached through a position list can only be gathered when the codes are plain or FOR-bitpacked, and, if the codes are packed, only when the values behind them are plain. Decoding encoded values while gathering through a position list does not support nullable columns.
+- Position-list gathers read plain or FOR-bitpacked codes directly. Materialization restores compressed FOR or delta-bitpacked codes to plain before decoding encoded values behind them. This decode-gather path does not support nullable columns.
 - Some assembly paths construct descriptors explicitly; all emitters still use descriptors and the shared access resolver.

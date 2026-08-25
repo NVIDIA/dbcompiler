@@ -30,6 +30,7 @@ namespace dbcompiler {
  */
 enum class MaterializationAction {
   decode_run_ends,       ///< Decode RLE run boundaries so they can be searched.
+  decode_run_values,     ///< Decode RLE run values in place, leaving the runs standing.
   decode_position_list,  ///< Decode position-list indices so they can be read at any row.
   map_rows_to_runs,      ///< Map each logical row to its RLE run.
   decode_value_stream,   ///< Decode the whole value stream, keeping any position list over it.

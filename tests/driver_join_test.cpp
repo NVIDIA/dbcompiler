@@ -431,6 +431,74 @@ TEST_F(DriverJoinTest, ExecutesBuildLeftAntiJoinWithCrossInputResidual)
   EXPECT_EQ(read_column<int32_t>(result->column(1), 2, stream()), (std::vector<int32_t>{10, 40}));
 }
 
+class DriverRleJoinTest : public DriverJoinTest {
+ protected:
+  Catalog make_rle_catalog()
+  {
+    Catalog catalog;
+    catalog.register_table(
+      "candidate",
+      {{"supplier_key", DataType{DataType::INT64}}, {"order_key", DataType{DataType::INT64}}});
+    catalog.register_table(
+      "lineitem_alias",
+      {{"supplier_key", DataType{DataType::INT64}},
+       {"order_key",
+        DataType{DataType::INT64},
+        ColumnEncoding{.value_spec = rle_spec(plain_spec(), delta_bitpack_spec())}}});
+
+    std::vector<std::unique_ptr<Column>> candidate;
+    candidate.push_back(dbcompiler::test::make_int64_column({10, 20, 30, 40}, stream()));
+    candidate.push_back(dbcompiler::test::make_int64_column({1, 2, 3, 4}, stream()));
+    catalog.append_partition("candidate", dbcompiler::test::make_table(std::move(candidate)));
+
+    std::vector<int64_t> order_keys;
+    for (int64_t const order_key : {1, 2, 3, 5}) {
+      order_keys.insert(order_keys.end(), 6, order_key);
+    }
+    std::vector<std::unique_ptr<Column>> lineitem;
+    lineitem.push_back(dbcompiler::test::make_int64_column({10, 11, 11, 11, 11, 11,  //
+                                                            21, 21, 21, 21, 21, 21,  //
+                                                            30, 30, 30, 30, 30, 31,  //
+                                                            50, 50, 50, 50, 50, 50},
+                                                           stream()));
+    lineitem.push_back(
+      dbcompiler::test::make_rle_int64_column(order_keys, stream(), mr(), /*delta_run_ends=*/true));
+    catalog.append_partition("lineitem_alias", dbcompiler::test::make_table(std::move(lineitem)));
+    return catalog;
+  }
+
+  std::shared_ptr<PlanNode> make_rle_join()
+  {
+    DataType const int64_type{DataType::INT64};
+    auto right = std::make_shared<TableScanNode>(
+      "lineitem_alias", std::vector<std::string>{"supplier_key", "order_key"});
+    auto left = std::make_shared<TableScanNode>(
+      "candidate", std::vector<std::string>{"supplier_key", "order_key"});
+    std::vector<std::shared_ptr<Expression const>> left_keys{
+      std::make_shared<ColumnRefExpression>(1, int64_type)};
+    std::vector<std::shared_ptr<Expression const>> right_keys{
+      std::make_shared<ColumnRefExpression>(1, int64_type)};
+    std::shared_ptr<Expression const> residual = std::make_shared<BinaryExpression>(
+      BinaryOperator::NOT_EQUAL,
+      std::make_shared<ColumnRefExpression>(0, int64_type, ExpressionInputSide::left),
+      std::make_shared<ColumnRefExpression>(0, int64_type, ExpressionInputSide::right));
+    return std::make_shared<SemiJoinNode>(
+      left, right, left_keys, right_keys, residual, JoinBuildStrategy::build_left);
+  }
+};
+
+TEST_F(DriverRleJoinTest, ExecutesRunOrientedSemiJoin)
+{
+  Catalog catalog = make_rle_catalog();
+  SortNode const plan{make_rle_join(), {{.column_idx = 0}}};
+
+  std::unique_ptr<Table> result = execute_sorted(plan, catalog);
+  ASSERT_EQ(result->num_rows(), 3);
+  EXPECT_EQ(read_column<int64_t>(result->column(0), 3, stream()),
+            (std::vector<int64_t>{10, 20, 30}));
+  EXPECT_EQ(read_column<int64_t>(result->column(1), 3, stream()), (std::vector<int64_t>{1, 2, 3}));
+}
+
 TEST_F(DriverJoinTest, ReusesMaterializedCandidateRowsForGroupedMinAndFinalJoin)
 {
   Catalog catalog;

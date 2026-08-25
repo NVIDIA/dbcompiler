@@ -17,6 +17,7 @@
 #include <dbcompiler/compression/encoded_sequence.hpp>
 #include <dbcompiler/compression/for_bitpack.hpp>
 #include <dbcompiler/compression/linear.hpp>
+#include <dbcompiler/compression/rle.hpp>
 #include <dbcompiler/error.hpp>
 #include <dbcompiler/table/column.hpp>
 #include <dbcompiler/table/pos_list.hpp>
@@ -177,6 +178,31 @@ inline std::unique_ptr<Column> make_linear_int64_column(std::vector<int64_t> con
                                                         rmm::cuda_stream_view stream,
                                                         rmm::device_async_resource_ref mr)
 { return make_linear_column(host_data, DataType{DataType::INT64}, stream, mr); }
+
+inline std::unique_ptr<Column> make_rle_int64_column(std::vector<int64_t> const& host_data,
+                                                     rmm::cuda_stream_view stream,
+                                                     rmm::device_async_resource_ref mr,
+                                                     bool delta_run_ends = false)
+{
+  std::unique_ptr<rmm::device_buffer> d_values = copy_host_to_device(host_data, stream);
+  stream.synchronize();
+  EncodedSequence encoded = encode_rle<int64_t>(static_cast<int64_t const*>(d_values->data()),
+                                                static_cast<SizeType>(host_data.size()),
+                                                stream,
+                                                mr);
+  if (delta_run_ends) {
+    SizeType const num_boundaries = encoded.slot(rle_node_offset).metadata.rle.num_runs + 1;
+    encoded.replace_subtree(
+      rle_run_ends_offset,
+      encode_delta_bitpack<SizeType>(
+        static_cast<SizeType const*>(encoded.slot(rle_run_ends_offset).buffer.data()),
+        num_boundaries,
+        stream,
+        mr));
+  }
+  return std::make_unique<Column>(
+    DataType{DataType::INT64}, static_cast<SizeType>(host_data.size()), std::move(encoded));
+}
 
 /// Builds an owning DECIMAL64 Column (i64 storage) whose data buffer is FOR-bitpack encoded.
 inline std::unique_ptr<Column> make_for_bitpack_decimal64_column(
@@ -339,6 +365,21 @@ inline std::shared_ptr<PositionList> make_pos_list(std::vector<SizeType> const& 
                                                    rmm::cuda_stream_view stream,
                                                    rmm::device_async_resource_ref mr)
 { return PositionList::from_device_uvector(std::move(*copy_to_device(indices, stream, mr))); }
+
+inline std::shared_ptr<PositionList> make_for_bitpack_pos_list(std::vector<SizeType> const& indices,
+                                                               rmm::cuda_stream_view stream,
+                                                               rmm::device_async_resource_ref mr)
+{
+  std::vector<int32_t> indices_i32(indices.begin(), indices.end());
+  std::unique_ptr<rmm::device_buffer> d_indices = copy_host_to_device(indices_i32, stream);
+  stream.synchronize();
+  EncodedSequence encoded =
+    encode_for_bitpack<int32_t>(static_cast<int32_t const*>(d_indices->data()),
+                                static_cast<SizeType>(indices.size()),
+                                stream,
+                                mr);
+  return PositionList::from_encoded(std::move(encoded), static_cast<SizeType>(indices.size()));
+}
 
 /// Builds an owning INT32 column with an uncompressed dictionary `data` buffer and a FOR-bitpacked
 /// position list of `codes` (one per logical row), mirroring a DICT_FOR_BITPACK-encoded column. The

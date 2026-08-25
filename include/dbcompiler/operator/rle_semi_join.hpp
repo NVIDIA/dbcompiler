@@ -57,8 +57,9 @@ namespace dbcompiler {
  * The two probe-side fragments are linked with the precompiled run-oriented probe kernel and
  * define its query-specific seams:
  *   * `rle_probe_hash`     hashes one int64 run/key value; must agree with the build-side hasher.
- *   * `rle_probe_residual` the non-key match condition for one (build row, probe row) pair; returns
- *                          true for a pure semi join with no extra condition.
+ *   * `rle_probe_residual` the non-key match condition for one (build row, probe row) pair, as a
+ *                          32-bit zero or nonzero; nonzero for a pure semi join with no extra
+ *                          condition.
  *
  * The probe kernel is precompiled once per run-values encoding it can read, and the container links
  * the one that `run_values_codec` names.
@@ -81,6 +82,13 @@ class RleSemiJoinBuildLeftProbeCodeContainer : public CodeContainer {
                                          CodecKind run_values_codec);
 
   /**
+   * @brief Captures LLVM bitcode probe fragments and links them with the run-oriented probe kernel.
+   */
+  RleSemiJoinBuildLeftProbeCodeContainer(NvvmSource hash,
+                                         NvvmSource residual,
+                                         CodecKind run_values_codec);
+
+  /**
    * @brief The linked probe kernel. Throws `LogicError` unless `run_values_codec` is the encoding
    * this container was constructed for.
    */
@@ -100,19 +108,27 @@ class RleSemiJoinBuildLeftProbeCodeContainer : public CodeContainer {
  * hash map is built, and it must outlive this operator. Each execute() marks the build rows matched
  * by one probe chunk into a shared byte mask and emits no output; the matched rows are emitted
  * later by `SemiJoinBuildLeftEmitOperator` (shared with the row-oriented semi join), which reads
- * this mask through the `MatchMaskSource` interface. The probe chunk's column 0 must be an RLE blob
- * (the join key); any other columns are read only by the injected residual fragment.
+ * this mask through the `MatchMaskSource` interface.
+ *
+ * The probe key must be searchable whole-column INT64 RLE with plain run boundaries and a supported
+ * run-values encoding. The build key must be plain INT64. Either key may be in any column. Other
+ * columns are available to the residual predicate.
  */
 class RleSemiJoinBuildLeftProbeOperator : public Operator, public MatchMaskSource {
  public:
   /**
    * @brief Constructs the RLE build-left semi-join probe sink.
    *
-   * @param[in] code  Compiled probe fragments and kernel; must outlive this object.
-   * @param[in] build Finalized multi-chunk build operator over the left table; must outlive this.
+   * @param[in] code                  Compiled probe fragments and kernel; must outlive this object.
+   * @param[in] build                 Finalized multi-chunk build operator over the left table; must
+   *                                  outlive this.
+   * @param[in] build_key_column_idx  Index of the join key in the build chunks.
+   * @param[in] probe_key_column_idx  Index of the RLE join key in each probe chunk.
    */
   RleSemiJoinBuildLeftProbeOperator(RleSemiJoinBuildLeftProbeCodeContainer const* code,
-                                    JoinBuildMultiChunkOperator const* build);
+                                    JoinBuildMultiChunkOperator const* build,
+                                    SizeType build_key_column_idx,
+                                    SizeType probe_key_column_idx);
 
   /**
    * @brief Marks the build rows matched by this probe chunk. Sets output to null; returns finished.
@@ -136,6 +152,8 @@ class RleSemiJoinBuildLeftProbeOperator : public Operator, public MatchMaskSourc
 
   RleSemiJoinBuildLeftProbeCodeContainer const* code_;
   JoinBuildMultiChunkOperator const* build_;
+  SizeType build_key_column_idx_;
+  SizeType probe_key_column_idx_;
 
   std::mutex init_mutex_;
   bool initialized_{false};
@@ -143,6 +161,8 @@ class RleSemiJoinBuildLeftProbeOperator : public Operator, public MatchMaskSourc
   std::vector<SizeType> chunk_offsets_;  ///< Host prefix sum of chunk row counts.
   std::unique_ptr<rmm::device_uvector<uint8_t*>>
     chunk_mask_ptrs_;  ///< Per-chunk mask base pointers.
+  std::unique_ptr<rmm::device_uvector<long long const*>>
+    build_key_ptrs_;  ///< Per-chunk build key base pointers.
 };
 
 // The emit (mask-compaction) stage is identical for the row- and run-oriented build-left semi joins

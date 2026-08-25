@@ -272,6 +272,43 @@ std::unique_ptr<Operator> SemiJoinBuildLeftProbeBlueprint::make_operator(
   return std::make_unique<SemiJoinBuildLeftProbeOperator>(code_.get(), build);
 }
 
+RleSemiJoinBuildLeftProbeBlueprint::RleSemiJoinBuildLeftProbeBlueprint(
+  NvvmSource hash_source,
+  NvvmSource residual_source,
+  CodecKind run_values_codec,
+  SizeType build_key_column_idx,
+  SizeType probe_key_column_idx,
+  PipelineId build_pipeline_id,
+  std::vector<PipelineId> input_storage_dependencies)
+  : build_key_column_idx_{build_key_column_idx},
+    probe_key_column_idx_{probe_key_column_idx},
+    build_pipeline_id_{build_pipeline_id},
+    input_storage_dependencies_{std::move(input_storage_dependencies)},
+    code_{std::make_unique<RleSemiJoinBuildLeftProbeCodeContainer>(
+      std::move(hash_source), std::move(residual_source), run_values_codec)}
+{
+}
+
+CodeContainer* RleSemiJoinBuildLeftProbeBlueprint::code_container() { return code_.get(); }
+
+bool RleSemiJoinBuildLeftProbeBlueprint::is_pipeline_sink() const { return true; }
+
+std::vector<PipelineId> RleSemiJoinBuildLeftProbeBlueprint::execution_dependencies() const
+{ return merge_dependencies({build_pipeline_id_}, input_storage_dependencies_); }
+
+std::unique_ptr<Operator> RleSemiJoinBuildLeftProbeBlueprint::make_operator(
+  RunContext const& context) const
+{
+  DBCOMPILER_EXPECTS(build_pipeline_id_ < context.pipeline_endpoints.size(),
+                     "RleSemiJoinBuildLeftProbeBlueprint: build pipeline has not executed yet");
+  JoinBuildMultiChunkOperator const* const build =
+    dynamic_cast<JoinBuildMultiChunkOperator*>(context.pipeline_endpoints[build_pipeline_id_]);
+  DBCOMPILER_EXPECTS(build != nullptr,
+                     "RleSemiJoinBuildLeftProbeBlueprint: build endpoint has the wrong type");
+  return std::make_unique<RleSemiJoinBuildLeftProbeOperator>(
+    code_.get(), build, build_key_column_idx_, probe_key_column_idx_);
+}
+
 SemiJoinBuildLeftEmitBlueprint::SemiJoinBuildLeftEmitBlueprint(PipelineId build_pipeline_id,
                                                                PipelineId probe_pipeline_id)
   : build_pipeline_id_{build_pipeline_id}, probe_pipeline_id_{probe_pipeline_id}

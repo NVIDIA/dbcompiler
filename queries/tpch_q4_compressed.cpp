@@ -377,10 +377,18 @@ int main(int argc, char** argv)
       // Pipeline 2: scan lineitem (whole RLE partitions) and probe; the run-oriented probe marks
       // the matched build rows in a shared mask. Its JIT fragments apply the key hash and the fused
       // l_commitdate < l_receiptdate predicate, so no separate lineitem filter is needed.
-      dbcompiler::RleSemiJoinBuildLeftProbeOperator rle_probe(&rle_probe_code, &build);
+      dbcompiler::RleSemiJoinBuildLeftProbeOperator rle_probe(
+        &rle_probe_code, &build, /*build_key_column_idx=*/0, /*probe_key_column_idx=*/0);
       {
         dbcompiler::TableScanOperator lineitem_scan(&catalog, "lineitem", {0u, 1u, 2u});
-        dbcompiler::Operator* probe_pipeline[] = {&lineitem_scan, &rle_probe};
+        // Host input keeps the RLE run boundaries delta-bitpacked. Restore only those boundaries so
+        // the probe can binary-search the runs; device input already satisfies this target.
+        dbcompiler::MaterializeOperator probe_key_materialize(
+          /*preload_columns=*/{},
+          /*materialize_requests=*/
+          dbcompiler::build_materialize_requests({0u}, dbcompiler::AccessClass::searchable));
+        dbcompiler::Operator* probe_pipeline[] = {
+          &lineitem_scan, &probe_key_materialize, &rle_probe};
         dbcompiler::execute_single_thread(probe_pipeline, stream, mr);
       }
 

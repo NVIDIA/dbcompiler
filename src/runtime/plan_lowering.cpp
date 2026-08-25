@@ -43,6 +43,8 @@
 #include <iterator>
 #include <limits>
 #include <memory>
+#include <numeric>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -403,6 +405,19 @@ struct ReusableMaterialization {
                                        std::string_view consumer)
 { return "compile_plan: " + std::string{consumer} + " reads " + describe_column(plan, column_idx); }
 
+/// Refuses nullable encoded input before a consumer reaches backend-specific code generation.
+void validate_nullable_encoding_read(LoweredPlan const& plan,
+                                     SizeType column_idx,
+                                     std::string_view consumer)
+{
+  ColumnDescriptor const& column = plan.columns[column_idx];
+  ColumnEncoding const encoding  = column.encoding();
+  DBCOMPILER_EXPECTS(!column.type.nullable() || !encoding.is_encoded(),
+                     "compile_plan: " + std::string{consumer} + " cannot read nullable encoded " +
+                       describe_column(plan, column_idx) + " (" + encoding.describe() + ")",
+                     NotImplementedError);
+}
+
 /// Predicts the descriptor produced by materializing a column to `target`.
 [[nodiscard]] ColumnDescriptor predict_materialized_shape(ColumnDescriptor const& column,
                                                           AccessClass target,
@@ -446,6 +461,33 @@ void validate_all_position_lists_composable(LoweredPlan const& plan, std::string
 {
   for (SizeType column_idx = 0; column_idx < plan.columns.size(); ++column_idx) {
     validate_composable_position_list(plan, column_idx, consumer);
+  }
+}
+
+/**
+ * @brief Run-values encoding a run-oriented probe could read this key as, or nothing.
+ *
+ * Eligible is a whole-column INT64 RLE key whose searchable shape is reachable without unrolling
+ * the runs into a row-by-row run-index map -- the rewrite that would undo what the probe exploits.
+ * Delta run values are restored in place, so the kernel reads them as plain.
+ *
+ * This mirrors what `plan_materialization` does for a `searchable` target; the caller checks the
+ * shape that actually came out before compiling a kernel against it.
+ */
+[[nodiscard]] std::optional<CodecKind> rle_probe_run_values_codec(ColumnDescriptor const& key)
+{
+  if (key.type != DataType{DataType::INT64} || key.has_pos_list) { return std::nullopt; }
+  if (key.value_spec->kind() != CodecKind::rle) { return std::nullopt; }
+  RleSpec const& runs = std::get<RleSpec>(key.value_spec->node());
+  if (!runs.run_ends->is_plain() && runs.run_ends->kind() != CodecKind::delta_bitpack) {
+    return std::nullopt;
+  }
+  switch (runs.run_values->kind()) {
+    case CodecKind::plain:
+    case CodecKind::for_bitpack:
+    case CodecKind::linear: return runs.run_values->kind();
+    case CodecKind::delta_bitpack: return CodecKind::plain;
+    default: return std::nullopt;
   }
 }
 
@@ -503,6 +545,29 @@ void update_materialized_descriptors(LoweredPlan& plan,
   }
   return types;
 }
+
+/// The columns an optional projection selects, or every column in order when there is none.
+[[nodiscard]] std::vector<SizeType> projection_or_all_columns(
+  std::vector<SizeType> const* column_indices, SizeType num_columns)
+{
+  if (column_indices != nullptr) { return *column_indices; }
+  std::vector<SizeType> all(num_columns);
+  std::iota(all.begin(), all.end(), SizeType{0});
+  return all;
+}
+
+/// Run-oriented probe key indices and run-values encoding.
+struct RleProbePlan {
+  SizeType build_key_idx;
+  SizeType probe_key_idx;
+  CodecKind run_values_codec;
+};
+
+/// Probe blueprint and matching build-side hasher.
+struct BuildLeftProbeLowering {
+  std::unique_ptr<OperatorBlueprint> probe_blueprint;
+  NvvmSource build_hasher_source;
+};
 
 /**
  * @brief Accumulates physical pipelines while recursively lowering one logical plan root.
@@ -598,9 +663,13 @@ class LoweringContext {
                              char const* join_name,
                              char const* side);
   void normalize_inner_build_columns(LoweredPlan& right);
-  static void describe_all_columns(std::vector<ColumnDescriptor> const& columns,
-                                   std::vector<SizeType>& column_indices,
-                                   std::vector<DataType>& column_types);
+  [[nodiscard]] static std::optional<RleProbePlan> choose_rle_probe_plan(
+    EqualityJoinNode const& join, LoweredPlan const& right, char const* join_name);
+  [[nodiscard]] BuildLeftProbeLowering lower_rle_probe_side(LoweredPlan& right,
+                                                            RleProbePlan const& rle_probe,
+                                                            EqualityJoinNode const& join,
+                                                            LoweredPlan const& left,
+                                                            std::string_view right_name);
   [[nodiscard]] LoweredPlan lower_build_left_selection_join(
     EqualityJoinNode const& join,
     bool anti,
@@ -729,6 +798,7 @@ void LoweringContext::materialize_if_needed(LoweredPlan& input,
     DBCOMPILER_EXPECTS(request.column_idx < input.columns.size(),
                        "compile_plan: materialization request names a column outside the input "
                        "schema");
+    validate_nullable_encoding_read(input, request.column_idx, consumer);
     if (input.columns[request.column_idx].encoding().access_class() <= request.target) { continue; }
     auto const existing =
       std::find_if(required.begin(), required.end(), [&request](MaterializeRequest const& pending) {
@@ -757,6 +827,7 @@ void LoweringContext::prepare_columns_for_codegen(LoweredPlan& input,
   for (SizeType const column_idx : column_indices) {
     DBCOMPILER_EXPECTS(column_idx < input.columns.size(),
                        "compile_plan: codegen column index is outside the input schema");
+    validate_nullable_encoding_read(input, column_idx, consumer);
     requests.push_back(MaterializeRequest{
       column_idx,
       codegen_read_target(input.columns[column_idx], read_context(input, column_idx, consumer))});
@@ -1063,9 +1134,8 @@ void LoweringContext::normalize_inner_build_columns(LoweredPlan& right)
       decode_columns.push_back(column_idx);
     }
   }
-  materialize_if_needed(right,
-                        build_materialize_requests(decode_columns, AccessClass::plain),
-                        "inner join build");
+  materialize_if_needed(
+    right, build_materialize_requests(decode_columns, AccessClass::plain), "inner join build");
 
   // The generated code addresses the concatenated table, not the buffered chunks, so every
   // descriptor drops its position list to match the shape the kernels will see. Provenance is
@@ -1077,16 +1147,56 @@ void LoweringContext::normalize_inner_build_columns(LoweredPlan& right)
   }
 }
 
-void LoweringContext::describe_all_columns(std::vector<ColumnDescriptor> const& columns,
-                                           std::vector<SizeType>& column_indices,
-                                           std::vector<DataType>& column_types)
+std::optional<RleProbePlan> LoweringContext::choose_rle_probe_plan(EqualityJoinNode const& join,
+                                                                   LoweredPlan const& right,
+                                                                   char const* join_name)
 {
-  column_indices.reserve(columns.size());
-  column_types.reserve(columns.size());
-  for (SizeType column_idx = 0; column_idx < columns.size(); ++column_idx) {
-    column_indices.push_back(column_idx);
-    column_types.push_back(columns[column_idx].type);
-  }
+  if (join.right_keys().size() != 1) { return std::nullopt; }
+  SizeType const probe_key_idx = key_column_index(join.right_keys().front(), join_name, "right");
+  std::optional<CodecKind> const run_values_codec =
+    rle_probe_run_values_codec(right.columns[probe_key_idx]);
+  if (!run_values_codec.has_value()) { return std::nullopt; }
+  return RleProbePlan{key_column_index(join.left_keys().front(), join_name, "left"),
+                      probe_key_idx,
+                      *run_values_codec};
+}
+
+BuildLeftProbeLowering LoweringContext::lower_rle_probe_side(LoweredPlan& right,
+                                                             RleProbePlan const& rle_probe,
+                                                             EqualityJoinNode const& join,
+                                                             LoweredPlan const& left,
+                                                             std::string_view right_name)
+{
+  // The runs have to stand before the probe runs, and nothing weaker than `searchable` restores
+  // boundaries the kernel reads as a dense array.
+  materialize_if_needed(
+    right, {MaterializeRequest{rle_probe.probe_key_idx, AccessClass::searchable}}, right_name);
+
+  // The kernel is compiled for one run-values encoding, so the shape lowering predicted has to be
+  // the shape it asks for.
+  ColumnDescriptor const& key = right.columns[rle_probe.probe_key_idx];
+  DBCOMPILER_EXPECTS(!key.has_pos_list && key.value_spec->kind() == CodecKind::rle,
+                     "compile_plan: the run-oriented probe key lost its runs while being prepared");
+  RleSpec const& runs = std::get<RleSpec>(key.value_spec->node());
+  DBCOMPILER_EXPECTS(
+    runs.run_ends->is_plain() && runs.run_values->kind() == rle_probe.run_values_codec,
+    "compile_plan: the run-oriented probe key was prepared into a shape no probe "
+    "kernel was compiled for");
+
+  RleSemiJoinBitcode bitcode = emit_rle_semi_join(join.left_keys().front(),
+                                                  join.right_keys().front(),
+                                                  join.residual_predicate(),
+                                                  left.columns,
+                                                  right.columns);
+  return BuildLeftProbeLowering{
+    std::make_unique<RleSemiJoinBuildLeftProbeBlueprint>(std::move(bitcode.probe_hash_source),
+                                                         std::move(bitcode.residual_source),
+                                                         rle_probe.run_values_codec,
+                                                         rle_probe.build_key_idx,
+                                                         rle_probe.probe_key_idx,
+                                                         left.pipeline_id,
+                                                         collect_provenance(right)),
+    std::move(bitcode.build_hasher_source)};
 }
 
 LoweredPlan LoweringContext::lower_build_left_selection_join(
@@ -1098,44 +1208,58 @@ LoweredPlan LoweringContext::lower_build_left_selection_join(
   if (projected_column_indices != nullptr) {
     validate_projection(*projected_column_indices, left.columns.size());
   }
+  // Columns carried from the build side to the emit stage.
+  std::vector<SizeType> output_column_indices =
+    projection_or_all_columns(projected_column_indices, left.columns.size());
   char const* const join_name  = anti ? "anti join" : "semi join";
   std::string const left_name  = std::string{join_name} + " left input";
   std::string const right_name = std::string{join_name} + " right input";
   materialize_join_keys(left, join.left_keys(), join_name, "left");
+
+  // Whether the probe side takes the run-oriented path. This is decided before the probe key is
+  // prepared for a row-by-row read, because that preparation is what would decode the runs away.
+  std::optional<RleProbePlan> const rle_probe = choose_rle_probe_plan(join, right, join_name);
+
   ColumnRefCollector right_reads;
-  right_reads.collect(join.right_keys());
+  if (!rle_probe.has_value()) { right_reads.collect(join.right_keys()); }
   right_reads.collect(join.residual_predicate(), ExpressionInputSide::right);
   prepare_columns_for_codegen(right, right_reads.column_indices(), right_name);
   ColumnRefCollector left_reads;
   left_reads.collect(join.residual_predicate(), ExpressionInputSide::left);
   prepare_columns_for_codegen(left, left_reads.column_indices(), left_name);
-  if (projected_column_indices == nullptr) {
-    validate_all_position_lists_composable(left, left_name);
-  } else {
-    for (SizeType const column_idx : *projected_column_indices) {
-      validate_composable_position_list(left, column_idx, left_name);
-    }
+  for (SizeType const column_idx : output_column_indices) {
+    validate_composable_position_list(left, column_idx, left_name);
   }
 
-  EqualityJoinBitcode bitcode = emit_equality_join(
-    join.left_keys(), join.right_keys(), join.residual_predicate(), left.columns, right.columns);
-  std::vector<SizeType> output_column_indices;
-  std::vector<DataType> output_column_types;
-  if (projected_column_indices == nullptr) {
-    describe_all_columns(left.columns, output_column_indices, output_column_types);
+  BuildLeftProbeLowering probe;
+  if (rle_probe.has_value()) {
+    probe = lower_rle_probe_side(right, *rle_probe, join, left, right_name);
   } else {
-    output_column_indices = *projected_column_indices;
-    output_column_types.reserve(output_column_indices.size());
-    for (SizeType const column_idx : output_column_indices) {
-      output_column_types.push_back(left.columns[column_idx].type);
-    }
+    EqualityJoinBitcode bitcode = emit_equality_join(
+      join.left_keys(), join.right_keys(), join.residual_predicate(), left.columns, right.columns);
+    probe = BuildLeftProbeLowering{
+      std::make_unique<SemiJoinBuildLeftProbeBlueprint>(std::move(bitcode.right_hasher_source),
+                                                        std::move(bitcode.predicate_source),
+                                                        left.pipeline_id,
+                                                        collect_provenance(right)),
+      std::move(bitcode.left_hasher_source)};
   }
+
+  std::vector<ColumnDescriptor> output_columns;
+  output_columns.reserve(output_column_indices.size());
+  for (SizeType const column_idx : output_column_indices) {
+    output_columns.push_back(left.columns[column_idx]);
+  }
+  std::vector<DataType> output_column_types = column_types(output_columns);
+  std::vector<std::string> output_names =
+    select_column_names(left.column_names, output_column_indices);
+
   // Borrowed rows require their owners during hash-table construction and remain referenced by the
   // completed build sink. The same IDs therefore have execution and retained-provenance lifetimes.
   std::vector<PipelineId> const left_provenance = collect_provenance(left);
   pipeline_builder_.finish(
     left.pipeline_id,
-    std::make_unique<JoinBuildBlueprint>(std::move(bitcode.left_hasher_source),
+    std::make_unique<JoinBuildBlueprint>(std::move(probe.build_hasher_source),
                                          JoinBuildSide::left,
                                          JoinBuildBlueprint::Layout::multi_chunk,
                                          std::move(output_column_indices),
@@ -1143,12 +1267,7 @@ LoweredPlan LoweringContext::lower_build_left_selection_join(
                                          left_provenance),
     /*retained_provenance=*/left_provenance);
   pipeline_builder_.finish(
-    right.pipeline_id,
-    std::make_unique<SemiJoinBuildLeftProbeBlueprint>(std::move(bitcode.right_hasher_source),
-                                                      std::move(bitcode.predicate_source),
-                                                      left.pipeline_id,
-                                                      collect_provenance(right)),
-    /*retained_provenance=*/{});
+    right.pipeline_id, std::move(probe.probe_blueprint), /*retained_provenance=*/{});
 
   std::unique_ptr<OperatorBlueprint> emit_blueprint;
   if (anti) {
@@ -1159,22 +1278,9 @@ LoweredPlan LoweringContext::lower_build_left_selection_join(
       std::make_unique<SemiJoinBuildLeftEmitBlueprint>(left.pipeline_id, right.pipeline_id);
   }
   PipelineId const emit_pipeline_id = pipeline_builder_.start(std::move(emit_blueprint));
-  std::vector<ColumnDescriptor> output_columns;
-  if (projected_column_indices == nullptr) {
-    output_columns = std::move(left.columns);
-  } else {
-    output_columns.reserve(projected_column_indices->size());
-    for (SizeType const column_idx : *projected_column_indices) {
-      output_columns.push_back(left.columns[column_idx]);
-    }
-  }
   for (ColumnDescriptor& column : output_columns) {
     column.has_pos_list  = true;
     column.pos_list_spec = plain_spec();
-  }
-  std::vector<std::string> output_names = left.column_names;
-  if (projected_column_indices != nullptr) {
-    output_names = select_column_names(left.column_names, *projected_column_indices);
   }
   std::vector<std::vector<PipelineId>> output_provenance(output_columns.size(),
                                                          std::vector<PipelineId>{left.pipeline_id});

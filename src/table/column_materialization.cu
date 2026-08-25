@@ -11,9 +11,8 @@
  */
 
 #include <dbcompiler/compression/compression.hpp>
+#include <dbcompiler/compression/decode.hpp>
 #include <dbcompiler/compression/delta_bitpack.hpp>
-#include <dbcompiler/compression/for_bitpack.hpp>
-#include <dbcompiler/compression/linear.hpp>
 #include <dbcompiler/compression/materialization_plan.hpp>
 #include <dbcompiler/error.hpp>
 #include <dbcompiler/primitive/gather.cuh>
@@ -50,6 +49,7 @@ void Column::materialize(rmm::cuda_stream_view stream,
   for (MaterializationAction const action : plan.actions) {
     switch (action) {
       case MaterializationAction::decode_run_ends: decode_rle_run_ends(stream, mr); break;
+      case MaterializationAction::decode_run_values: decode_rle_run_values(stream, mr); break;
       case MaterializationAction::decode_position_list:
         pos_list_->decode_indices(stream, mr);
         break;
@@ -89,15 +89,8 @@ void Column::decode_and_gather_to_plain(rmm::cuda_stream_view stream,
   // With no position list to gather through, decode the whole stream to produce a plain buffer.
   if (pos_list_ == nullptr) {
     CodecKind const dense_kind = data_.spec().kind();
-    if (num_rows_ > 0 && (dense_kind == CodecKind::linear || dense_kind == CodecKind::for_bitpack)) {
-      CompressionMetadata const metadata = data_.slot(0).metadata;
-      void const* const payload          = data_.slot(0).buffer.data();
-      Buffer values{};
-      if (dense_kind == CodecKind::linear) {
-        values = decode_linear(payload, metadata.linear, type_, num_rows_, stream, mr);
-      } else if (dense_kind == CodecKind::for_bitpack) {
-        values = decode_for_bitpack(payload, metadata.packed, type_, num_rows_, stream, mr);
-      }
+    if (num_rows_ > 0 && supports_full_stream_decode(dense_kind)) {
+      Buffer values = decode_full_stream(dense_kind, data_.slot(0), type_, num_rows_, stream, mr);
       data_.set_stream(stream);
       data_.replace_subtree(0, std::move(values));
     }

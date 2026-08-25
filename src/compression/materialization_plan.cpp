@@ -10,6 +10,7 @@
  * its affiliates is strictly prohibited.
  */
 
+#include <dbcompiler/compression/decode.hpp>
 #include <dbcompiler/compression/materialization_plan.hpp>
 #include <dbcompiler/error.hpp>
 
@@ -27,7 +28,6 @@ namespace {
 
 /// Decode and gather operations supported for a codec by the current kernels.
 struct CodecCapabilities {
-  bool supports_full_stream_decode;
   bool supports_position_list_lookup;
   bool supports_indexed_value_decode;
 };
@@ -35,13 +35,33 @@ struct CodecCapabilities {
 [[nodiscard]] CodecCapabilities codec_capabilities(CodecKind kind)
 {
   switch (kind) {
-    case CodecKind::plain: return {true, true, true};
-    case CodecKind::for_bitpack: return {true, true, true};
-    case CodecKind::linear: return {true, false, true};
-    case CodecKind::delta_bitpack: return {true, false, false};
-    case CodecKind::rle: return {false, false, false};
+    case CodecKind::plain: return {true, true};
+    case CodecKind::for_bitpack: return {true, true};
+    case CodecKind::linear: return {false, true};
+    case CodecKind::delta_bitpack: return {false, false};
+    case CodecKind::rle: return {false, false};
   }
   throw LogicError{"plan_materialization: unhandled codec"};
+}
+
+/// Codecs `PositionList::decode_indices` restores to a dense index array.
+[[nodiscard]] bool supports_position_list_decode(CodecKind kind)
+{ return kind == CodecKind::for_bitpack || kind == CodecKind::delta_bitpack; }
+
+/**
+ * @brief Returns whether the codes have to be dense before the remaining rewrites can run.
+ *
+ * Three reasons, in order: no gather reads these codes where they lie; the run search reads them at
+ * an arbitrary offset; or the column will be gathered while its values are still encoded, and
+ * unpacking an index and decoding a value are fused into one pass no kernel does both ways.
+ */
+[[nodiscard]] bool needs_dense_position_list(ColumnEncoding const& encoding, AccessClass target)
+{
+  if (!codec_capabilities(encoding.pos_list_spec->kind()).supports_position_list_lookup) {
+    return true;
+  }
+  if (encoding.value_spec->kind() == CodecKind::rle) { return true; }
+  return target == AccessClass::plain && !encoding.value_spec->is_plain();
 }
 
 /**
@@ -77,13 +97,28 @@ struct CodecCapabilities {
   return CodecSpec::replace_subtree(spec, rle.run_ends->preorder_offset(), plain_spec());
 }
 
+/// Returns `spec` with its RLE run values replaced by the plain ones a decode restores them to.
+[[nodiscard]] std::shared_ptr<CodecSpec const> restore_run_values(
+  std::shared_ptr<CodecSpec const> const& spec,
+  ColumnEncoding const& encoding,
+  std::string_view context)
+{
+  RleSpec const& rle = std::get<RleSpec>(spec->node());
+  DBCOMPILER_EXPECTS(rle.run_values->access_class() > AccessClass::random &&
+                       supports_full_stream_decode(rle.run_values->kind()),
+                     "materialize: no decode restores the " + rle.run_values->serialize() +
+                       " run values of " + describe(encoding, context),
+                     NotImplementedError);
+  return CodecSpec::replace_subtree(spec, rle.run_values->preorder_offset(), plain_spec());
+}
+
 /// @brief Validates that the remaining encoding can be materialized to one plain buffer.
 void validate_materialize_to_plain(DataType type,
                                    ColumnEncoding const& encoding,
                                    std::string_view context)
 {
   if (!encoding.has_pos_list) {
-    DBCOMPILER_EXPECTS(codec_capabilities(encoding.value_spec->kind()).supports_full_stream_decode,
+    DBCOMPILER_EXPECTS(supports_full_stream_decode(encoding.value_spec->kind()),
                        "materialize: no decode restores the whole " +
                          encoding.value_spec->serialize() + " value stream of " +
                          describe(encoding, context),
@@ -131,11 +166,32 @@ MaterializationPlan plan_materialization(DataType type,
     if (reaches_target()) { return plan; }
   }
 
-  // Codes no gather can read where they lie have to be restored before anything indexes or composes
-  // them, and only a delta stream has such a decode.
-  if (plan.result.has_pos_list &&
-      !codec_capabilities(plan.result.pos_list_spec->kind()).supports_position_list_lookup) {
-    DBCOMPILER_EXPECTS(plan.result.pos_list_spec->kind() == CodecKind::delta_bitpack,
+  // Run values no kernel reads at a run index are restored where they are, which keeps the runs
+  // standing rather than paying for the whole-column rewrite below.
+  if (plan.result.value_spec->kind() == CodecKind::rle) {
+    RleSpec const& runs = std::get<RleSpec>(plan.result.value_spec->node());
+    if (runs.run_values->access_class() > AccessClass::random) {
+      plan.result.value_spec = restore_run_values(plan.result.value_spec, encoding, context);
+      plan.actions.push_back(MaterializationAction::decode_run_values);
+      if (reaches_target()) { return plan; }
+    }
+  }
+
+  // Restore value streams that cannot be decoded at an arbitrary index before anything indexes
+  // them.
+  CodecCapabilities const value_codec = codec_capabilities(plan.result.value_spec->kind());
+  if (!value_codec.supports_indexed_value_decode &&
+      supports_full_stream_decode(plan.result.value_spec->kind())) {
+    plan.result.value_spec = plain_spec();
+    plan.actions.push_back(MaterializationAction::decode_value_stream);
+    if (reaches_target()) { return plan; }
+  }
+
+  // With the value stream in its final shape, the codes can be restored knowing what will read
+  // them.
+  if (plan.result.has_pos_list && !plan.result.pos_list_spec->is_plain() &&
+      needs_dense_position_list(plan.result, target)) {
+    DBCOMPILER_EXPECTS(supports_position_list_decode(plan.result.pos_list_spec->kind()),
                        "materialize: no decode restores the " +
                          plan.result.pos_list_spec->serialize() + " position list of " +
                          describe(encoding, context),
@@ -154,23 +210,10 @@ MaterializationPlan plan_materialization(DataType type,
       "materialize: rewriting runs into a position list supports only INT64, not " +
         describe(encoding, context),
       NotImplementedError);
-    // Finding each row's run reads the existing indices at arbitrary offsets.
-    DBCOMPILER_EXPECTS(!plan.result.has_pos_list || plan.result.pos_list_spec->is_plain(),
-                       "materialize: cannot find the runs of " + describe(encoding, context) +
-                         " through its compressed position list",
-                       NotImplementedError);
     plan.result.value_spec    = run_values_of(plan.result.value_spec);
     plan.result.has_pos_list  = true;
     plan.result.pos_list_spec = plain_spec();
     plan.actions.push_back(MaterializationAction::map_rows_to_runs);
-    if (reaches_target()) { return plan; }
-  }
-
-  // Restore value streams that cannot be decoded at an arbitrary index before gathering.
-  CodecCapabilities const value_codec = codec_capabilities(plan.result.value_spec->kind());
-  if (!value_codec.supports_indexed_value_decode && value_codec.supports_full_stream_decode) {
-    plan.result.value_spec = plain_spec();
-    plan.actions.push_back(MaterializationAction::decode_value_stream);
     if (reaches_target()) { return plan; }
   }
 

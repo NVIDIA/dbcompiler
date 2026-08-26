@@ -28,6 +28,7 @@
 #include <dbcompiler/plan/semi_join.hpp>
 #include <dbcompiler/plan/sort.hpp>
 #include <dbcompiler/plan/table_scan.hpp>
+#include <dbcompiler/plan/tma_preload.hpp>
 #include <dbcompiler/runtime/driver.hpp>
 #include <dbcompiler/table/table.hpp>
 #include <dbcompiler/types.hpp>
@@ -81,7 +82,8 @@ class DriverTest : public dbcompiler::test::TestWithRmm {
   }
 
   // SELECT store, SUM(amount), COUNT(*) FROM sales WHERE store < `store_limit` GROUP BY store.
-  std::shared_ptr<AggregationNode const> make_sales_plan(int32_t store_limit)
+  std::shared_ptr<AggregationNode const> make_sales_plan(int32_t store_limit,
+                                                         AggregationNode::Tuning tuning = {})
   {
     auto scan =
       std::make_shared<TableScanNode>("sales", std::vector<std::string>{"store", "amount"});
@@ -96,7 +98,7 @@ class DriverTest : public dbcompiler::test::TestWithRmm {
                                              predicate,
                                              aggregates,
                                              std::vector<std::shared_ptr<Expression const>>{store},
-                                             AggregationNode::Tuning{});
+                                             std::move(tuning));
   }
 
   struct GroupExpectation {
@@ -172,8 +174,12 @@ TEST_F(DriverTest, CompilesAndExecutesFilteredGroupedAggregate)
   }
   Catalog catalog = make_sales_catalog(store_partitions, amount_partitions);
 
-  constexpr int32_t store_limit               = 3;
-  std::shared_ptr<AggregationNode const> plan = make_sales_plan(store_limit);
+  constexpr int32_t store_limit = 3;
+  AggregationNode::Tuning tuning;
+  tuning.mapping_preload_columns              = {0};
+  tuning.aggregate_preload_columns            = {1};
+  tuning.preload_tile_rows                    = 256;
+  std::shared_ptr<AggregationNode const> plan = make_sales_plan(store_limit, std::move(tuning));
   CompiledQuery query                         = compile_plan(*plan, catalog);
 
   std::map<int32_t, GroupExpectation> const expected =
@@ -211,7 +217,8 @@ TEST_F(DriverTest, MaterializesSelectedFilteredColumns)
     std::make_shared<ColumnRefExpression>(0u, DataType{DataType::INT32});
   std::shared_ptr<Expression const> predicate = std::make_shared<BinaryExpression>(
     BinaryOperator::LESS, scan_store, std::make_shared<LiteralExpression>(3));
-  std::shared_ptr<FilterNode> filtered = std::make_shared<FilterNode>(scan, predicate);
+  std::shared_ptr<FilterNode> filtered =
+    std::make_shared<FilterNode>(scan, predicate, TmaPreloadConfig{{0}, 256});
   std::shared_ptr<MaterializeNode> materialized =
     std::make_shared<MaterializeNode>(filtered, std::vector<SizeType>{0, 1});
   std::shared_ptr<ColumnRefExpression> store =
@@ -378,7 +385,9 @@ TEST_F(DriverTest, ProjectsExpressionsAfterAnAggregate)
   auto count     = std::make_shared<ColumnRefExpression>(1u, int64_type);
   auto average   = std::make_shared<BinaryExpression>(BinaryOperator::DIV, sum, count);
   auto projected = std::make_shared<ProjectNode>(
-    aggregate, std::vector<ProjectNode::Projection>{SizeType{0}, average, SizeType{1}});
+    aggregate,
+    std::vector<ProjectNode::Projection>{SizeType{0}, average, SizeType{1}},
+    TmaPreloadConfig{{0, 1}, 256});
   SortNode const plan{projected, {{.column_idx = 0}}};
 
   CompiledQuery query           = compile_plan(plan, catalog);
@@ -547,12 +556,16 @@ TEST_F(DriverTest, CompilesAndExecutesKeylessAggregate)
   auto amount    = std::make_shared<ColumnRefExpression>(1u, DataType{DataType::INT32});
   auto predicate = std::make_shared<BinaryExpression>(
     BinaryOperator::LESS, store, std::make_shared<LiteralExpression>(store_limit));
+  AggregationNode::Tuning tuning;
+  tuning.mapping_preload_columns   = {0};
+  tuning.aggregate_preload_columns = {1};
+  tuning.preload_tile_rows         = 256;
   AggregationNode const plan{scan,
                              predicate,
                              {{amount, AggregationNode::AggregateFunction::SUM},
                               {nullptr, AggregationNode::AggregateFunction::COUNT}},
                              {},
-                             AggregationNode::Tuning{}};
+                             std::move(tuning)};
 
   CompiledQuery query = compile_plan(plan, catalog);
 
@@ -1133,6 +1146,51 @@ TEST_F(DriverEncodingContractTest, AShapeNoConsumerCanUseIsRefusedByNameAtCompil
     std::make_shared<BinaryExpression>(
       BinaryOperator::LESS, region, std::make_shared<LiteralExpression>(int32_t{10}))};
   expect_refusal_naming(filtered, linear_codes, "filter");
+}
+
+TEST_F(DriverTest, RejectsStagingHintsItCannotHonor)
+{
+  std::vector<std::vector<int32_t>> const stores{{0, 1, 2, 3}};
+  std::vector<std::vector<int32_t>> const amounts{{10, 20, 30, 40}};
+  Catalog catalog = make_sales_catalog(stores, amounts);
+
+  auto filter_with_hint = [](TmaPreloadConfig preload) {
+    auto scan =
+      std::make_shared<TableScanNode>("sales", std::vector<std::string>{"store", "amount"});
+    auto store     = std::make_shared<ColumnRefExpression>(0u, DataType{DataType::INT32});
+    auto amount    = std::make_shared<ColumnRefExpression>(1u, DataType{DataType::INT32});
+    auto predicate = std::make_shared<BinaryExpression>(
+      BinaryOperator::LESS, store, std::make_shared<LiteralExpression>(int32_t{3}));
+    auto filtered = std::make_shared<FilterNode>(scan, predicate, std::move(preload));
+    return std::make_shared<AggregationNode>(
+      filtered,
+      /*predicate=*/nullptr,
+      std::vector<AggregationNode::Aggregate>{{amount, AggregationNode::AggregateFunction::SUM}},
+      std::vector<std::shared_ptr<Expression const>>{},
+      AggregationNode::Tuning{});
+  };
+
+  struct UnhonorableHint {
+    TmaPreloadConfig hint;
+    char const* expected_message;
+  };
+  std::vector<UnhonorableHint> const unhonorable_hints{
+    {TmaPreloadConfig{{0}, 200}, "multiple of 128"},
+    {TmaPreloadConfig{{0}, 0}, "multiple of 128"},
+    {TmaPreloadConfig{{7}, 256}, "out of range"},
+    {TmaPreloadConfig{{0, 0}, 256}, "twice"},
+    {TmaPreloadConfig{{1}, 256}, "does not read"},
+  };
+  for (UnhonorableHint const& unhonorable : unhonorable_hints) {
+    try {
+      (void)compile_plan(*filter_with_hint(unhonorable.hint), catalog);
+      FAIL() << "a hint asking for " << unhonorable.expected_message << " should not compile";
+    } catch (LogicError const& error) {
+      std::string const message{error.what()};
+      EXPECT_NE(message.find(unhonorable.expected_message), std::string::npos) << message;
+      EXPECT_NE(message.find("filter"), std::string::npos) << message;
+    }
+  }
 }
 
 TEST_F(DriverTest, TableScanNodeValidatesLocally)

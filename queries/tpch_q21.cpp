@@ -179,7 +179,7 @@ dbcompiler::NvrtcSource make_nation_filter_source()
 }
 
 // ---------------------------------------------------------------------------------------------
-// Join predicates, in logical (left, right) order.
+// Join predicates use physical (probe, build) order.
 // ---------------------------------------------------------------------------------------------
 
 // supplier (left) inner join nation (right): s_nationkey (left col 2) == n_nationkey (right col 0).
@@ -215,12 +215,7 @@ dbcompiler::NvrtcSource make_lineitem_supplier_predicate_source()
     .render("row_predicate.cu");
 }
 
-// lineitem-orders semi-join (left = l1 candidate, right = orders), with the o_orderstatus = 'F'
-// filter fused into the join condition: candidate.l_orderkey (left col 0) == o_orderkey (right col
-// 0) and o_orderstatus (right col 1) == 'F'.
-// The right side is the dense orders scan (o_orderkey, o_orderstatus), so o_orderkey is slot 0 and
-// o_orderstatus occupies slots 1 (word) and 2 (varlen bytes). The left side is the candidate build,
-// whose l_orderkey the preceding materialize resolved dense into slot 0.
+// Build-left lineitem-orders predicate with the o_orderstatus = 'F' filter fused in.
 std::string const orders_f_equal_predicate_src = R"(
 #include <dbcompiler/nvrtc/row_hasher.cuh>
 #include <dbcompiler/nvrtc/string_view.cuh>
@@ -228,66 +223,64 @@ std::string const orders_f_equal_predicate_src = R"(
 
 using namespace dbcompiler;
 
-extern "C" __device__ unsigned int row_predicate(ColumnLayout const* left_cols,
-                                         void const* left_shared,
-                                         unsigned int left_local_idx, unsigned int left_global_idx,
-                                         ColumnLayout const* right_cols,
-                                         unsigned int right_row_idx) {
-  auto const* l_orderkey = static_cast<long long const*>(slot_ptr(left_cols, 0u));
-  auto const* o_orderkey = static_cast<long long const*>(slot_ptr(right_cols, 0u));
-  if (l_orderkey[left_global_idx] != o_orderkey[right_row_idx]) { return false; }
+extern "C" __device__ unsigned int row_predicate(ColumnLayout const* probe_cols,
+                                         void const* probe_shared,
+                                         unsigned int probe_local_idx,
+                                         unsigned int probe_global_idx,
+                                         ColumnLayout const* build_cols,
+                                         unsigned int build_row_idx) {
+  auto const* l_orderkey = static_cast<long long const*>(slot_ptr(build_cols, 0u));
+  auto const* o_orderkey = static_cast<long long const*>(slot_ptr(probe_cols, 0u));
+  if (l_orderkey[build_row_idx] != o_orderkey[probe_global_idx]) { return false; }
   unsigned long long const status =
-    static_cast<unsigned long long const*>(slot_ptr(right_cols, 1u))[right_row_idx];
+    static_cast<unsigned long long const*>(slot_ptr(probe_cols, 1u))[probe_global_idx];
   if (string_length(status) != 1) { return false; }
-  return string_chars(status, static_cast<char const*>(slot_ptr(right_cols, 2u)))[0] == 'F';
+  return string_chars(status, static_cast<char const*>(slot_ptr(probe_cols, 2u)))[0] == 'F';
 }
 )";
 
-// EXISTS self-join (left = candidate, right = probe lineitem l2):
-// candidate.l_orderkey (left col 0) == l2.l_orderkey (right col 0)
-// and candidate.l_suppkey (left col 1) != l2.l_suppkey (right col 1).
+// Build-left EXISTS self-join; l2 is the probe.
 std::string const exists_predicate_src = R"(
 #include <dbcompiler/nvrtc/table.cuh>
 
 using namespace dbcompiler;
 
-extern "C" __device__ unsigned int row_predicate(ColumnLayout const* left_cols,
-                                         void const* left_shared,
-                                         unsigned int left_local_idx, unsigned int left_global_idx,
-                                         ColumnLayout const* right_cols,
-                                         unsigned int right_row_idx) {
-  auto const* l1_orderkey = static_cast<long long const*>(slot_ptr(left_cols, 0u));
-  auto const* l2_orderkey = static_cast<long long const*>(slot_ptr(right_cols, 0u));
-  if (l1_orderkey[left_global_idx] != l2_orderkey[right_row_idx]) { return false; }
-  auto const* l1_suppkey = static_cast<long long const*>(slot_ptr(left_cols, 1u));
-  auto const* l2_suppkey = static_cast<long long const*>(slot_ptr(right_cols, 1u));
-  return l1_suppkey[left_global_idx] != l2_suppkey[right_row_idx];
+extern "C" __device__ unsigned int row_predicate(ColumnLayout const* probe_cols,
+                                         void const* probe_shared,
+                                         unsigned int probe_local_idx,
+                                         unsigned int probe_global_idx,
+                                         ColumnLayout const* build_cols,
+                                         unsigned int build_row_idx) {
+  auto const* l1_orderkey = static_cast<long long const*>(slot_ptr(build_cols, 0u));
+  auto const* l2_orderkey = static_cast<long long const*>(slot_ptr(probe_cols, 0u));
+  if (l1_orderkey[build_row_idx] != l2_orderkey[probe_global_idx]) { return false; }
+  auto const* l1_suppkey = static_cast<long long const*>(slot_ptr(build_cols, 1u));
+  auto const* l2_suppkey = static_cast<long long const*>(slot_ptr(probe_cols, 1u));
+  return l1_suppkey[build_row_idx] != l2_suppkey[probe_global_idx];
 }
 )";
 
-// NOT EXISTS self-join (left = candidate, right = probe lineitem l3):
-// candidate.l_orderkey (left col 0) == l3.l_orderkey (right col 0)
-// and candidate.l_suppkey (left col 1) != l3.l_suppkey (right col 1)
-// and l3.l_receiptdate (right col 3) > l3.l_commitdate (right col 2).
+// Build-left NOT EXISTS self-join; l3 is the probe.
 std::string const not_exists_predicate_src = R"(
 #include <dbcompiler/nvrtc/table.cuh>
 
 using namespace dbcompiler;
 
-extern "C" __device__ unsigned int row_predicate(ColumnLayout const* left_cols,
-                                         void const* left_shared,
-                                         unsigned int left_local_idx, unsigned int left_global_idx,
-                                         ColumnLayout const* right_cols,
-                                         unsigned int right_row_idx) {
-  auto const* l1_orderkey = static_cast<long long const*>(slot_ptr(left_cols, 0u));
-  auto const* l3_orderkey = static_cast<long long const*>(slot_ptr(right_cols, 0u));
-  if (l1_orderkey[left_global_idx] != l3_orderkey[right_row_idx]) { return false; }
-  auto const* l1_suppkey = static_cast<long long const*>(slot_ptr(left_cols, 1u));
-  auto const* l3_suppkey = static_cast<long long const*>(slot_ptr(right_cols, 1u));
-  if (l1_suppkey[left_global_idx] == l3_suppkey[right_row_idx]) { return false; }
-  auto const* l3_commitdate  = static_cast<int const*>(slot_ptr(right_cols, 2u));
-  auto const* l3_receiptdate = static_cast<int const*>(slot_ptr(right_cols, 3u));
-  return l3_receiptdate[right_row_idx] > l3_commitdate[right_row_idx];
+extern "C" __device__ unsigned int row_predicate(ColumnLayout const* probe_cols,
+                                         void const* probe_shared,
+                                         unsigned int probe_local_idx,
+                                         unsigned int probe_global_idx,
+                                         ColumnLayout const* build_cols,
+                                         unsigned int build_row_idx) {
+  auto const* l1_orderkey = static_cast<long long const*>(slot_ptr(build_cols, 0u));
+  auto const* l3_orderkey = static_cast<long long const*>(slot_ptr(probe_cols, 0u));
+  if (l1_orderkey[build_row_idx] != l3_orderkey[probe_global_idx]) { return false; }
+  auto const* l1_suppkey = static_cast<long long const*>(slot_ptr(build_cols, 1u));
+  auto const* l3_suppkey = static_cast<long long const*>(slot_ptr(probe_cols, 1u));
+  if (l1_suppkey[build_row_idx] == l3_suppkey[probe_global_idx]) { return false; }
+  auto const* l3_commitdate  = static_cast<int const*>(slot_ptr(probe_cols, 2u));
+  auto const* l3_receiptdate = static_cast<int const*>(slot_ptr(probe_cols, 3u));
+  return l3_receiptdate[probe_global_idx] > l3_commitdate[probe_global_idx];
 }
 )";
 

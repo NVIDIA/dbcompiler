@@ -33,13 +33,17 @@ class AntiJoinNode : public EqualityJoinNode {
                std::vector<std::shared_ptr<Expression const>> left_keys,
                std::vector<std::shared_ptr<Expression const>> right_keys,
                std::shared_ptr<Expression const> residual_predicate = nullptr,
-               JoinBuildStrategy build_strategy = JoinBuildStrategy::build_right)
+               JoinBuildStrategy build_strategy = JoinBuildStrategy::build_right,
+               TmaPreloadConfig left_preload    = {},
+               TmaPreloadConfig right_preload   = {})
     : EqualityJoinNode{"AntiJoinNode",
                        std::move(left),
                        std::move(right),
                        std::move(left_keys),
                        std::move(right_keys),
-                       std::move(residual_predicate)},
+                       std::move(residual_predicate),
+                       std::move(left_preload),
+                       std::move(right_preload)},
       build_strategy_{build_strategy}
   {
   }

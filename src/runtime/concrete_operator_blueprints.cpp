@@ -103,9 +103,11 @@ std::unique_ptr<Operator> ReusableMaterializeBlueprint::make_operator(
 { return std::make_unique<ReusableMaterializeSinkOperator>(num_columns_, string_columns_); }
 
 FilterBlueprint::FilterBlueprint(NvvmSource predicate_source,
-                                 std::vector<PipelineId> input_storage_dependencies)
+                                 std::vector<PipelineId> input_storage_dependencies,
+                                 SizeType tile_rows)
   : code_{std::make_unique<FilterCodeContainer>(std::move(predicate_source))},
-    input_storage_dependencies_{std::move(input_storage_dependencies)}
+    input_storage_dependencies_{std::move(input_storage_dependencies)},
+    tile_rows_{tile_rows}
 {
 }
 
@@ -115,7 +117,7 @@ std::vector<PipelineId> FilterBlueprint::execution_dependencies() const
 { return input_storage_dependencies_; }
 
 std::unique_ptr<Operator> FilterBlueprint::make_operator(RunContext const& /* context */) const
-{ return std::make_unique<FilterOperator>(code_.get()); }
+{ return std::make_unique<FilterOperator>(code_.get(), tile_rows_); }
 
 MaterializeBlueprint::MaterializeBlueprint(std::vector<MaterializeRequest> materialize_requests,
                                            std::vector<PipelineId> input_storage_dependencies)
@@ -131,6 +133,7 @@ std::vector<PipelineId> MaterializeBlueprint::execution_dependencies() const
 { return input_storage_dependencies_; }
 
 ProjectBlueprint::ProjectBlueprint(std::vector<SizeType> column_indices)
+  : tile_rows_{project_default_tma_preload_tile_rows}
 {
   output_columns_.reserve(column_indices.size());
   for (SizeType const column_idx : column_indices) {
@@ -140,17 +143,22 @@ ProjectBlueprint::ProjectBlueprint(std::vector<SizeType> column_indices)
 
 ProjectBlueprint::ProjectBlueprint(NvvmSource source,
                                    std::vector<ProjectColumn> output_columns,
-                                   std::vector<DataType> computed_column_types)
+                                   std::vector<DataType> computed_column_types,
+                                   SizeType tile_rows)
   : output_columns_{std::move(output_columns)},
     computed_column_types_{std::move(computed_column_types)},
-    code_{std::make_unique<ProjectCodeContainer>(std::move(source))}
+    code_{std::make_unique<ProjectCodeContainer>(std::move(source))},
+    tile_rows_{tile_rows}
 {
 }
 
 CodeContainer* ProjectBlueprint::code_container() { return code_.get(); }
 
 std::unique_ptr<Operator> ProjectBlueprint::make_operator(RunContext const& /* context */) const
-{ return std::make_unique<ProjectOperator>(code_.get(), output_columns_, computed_column_types_); }
+{
+  return std::make_unique<ProjectOperator>(
+    code_.get(), output_columns_, computed_column_types_, tile_rows_);
+}
 
 JoinBuildBlueprint::JoinBuildBlueprint(NvvmSource hasher_source,
                                        JoinBuildSide build_side,
@@ -187,11 +195,13 @@ SemiJoinBuildRightProbeBlueprint::SemiJoinBuildRightProbeBlueprint(
   NvvmSource left_hasher_source,
   NvvmSource predicate_source,
   PipelineId build_pipeline_id,
-  std::vector<PipelineId> input_storage_dependencies)
+  std::vector<PipelineId> input_storage_dependencies,
+  SizeType tile_rows)
   : build_pipeline_id_{build_pipeline_id},
     input_storage_dependencies_{std::move(input_storage_dependencies)},
     code_{std::make_unique<SemiJoinBuildRightProbeCodeContainer>(std::move(left_hasher_source),
-                                                                 std::move(predicate_source))}
+                                                                 std::move(predicate_source))},
+    tile_rows_{tile_rows}
 {
 }
 
@@ -209,18 +219,20 @@ std::unique_ptr<Operator> SemiJoinBuildRightProbeBlueprint::make_operator(
     dynamic_cast<JoinBuildMultiChunkOperator*>(context.pipeline_endpoints[build_pipeline_id_]);
   DBCOMPILER_EXPECTS(build != nullptr,
                      "SemiJoinBuildRightProbeBlueprint: build endpoint has the wrong type");
-  return std::make_unique<SemiJoinBuildRightProbeOperator>(code_.get(), build);
+  return std::make_unique<SemiJoinBuildRightProbeOperator>(code_.get(), build, tile_rows_);
 }
 
 AntiJoinBuildRightProbeBlueprint::AntiJoinBuildRightProbeBlueprint(
   NvvmSource left_hasher_source,
   NvvmSource predicate_source,
   PipelineId build_pipeline_id,
-  std::vector<PipelineId> input_storage_dependencies)
+  std::vector<PipelineId> input_storage_dependencies,
+  SizeType tile_rows)
   : build_pipeline_id_{build_pipeline_id},
     input_storage_dependencies_{std::move(input_storage_dependencies)},
     code_{std::make_unique<AntiJoinBuildRightProbeCodeContainer>(std::move(left_hasher_source),
-                                                                 std::move(predicate_source))}
+                                                                 std::move(predicate_source))},
+    tile_rows_{tile_rows}
 {
 }
 
@@ -238,18 +250,20 @@ std::unique_ptr<Operator> AntiJoinBuildRightProbeBlueprint::make_operator(
     dynamic_cast<JoinBuildMultiChunkOperator*>(context.pipeline_endpoints[build_pipeline_id_]);
   DBCOMPILER_EXPECTS(build != nullptr,
                      "AntiJoinBuildRightProbeBlueprint: build endpoint has the wrong type");
-  return std::make_unique<AntiJoinBuildRightProbeOperator>(code_.get(), build);
+  return std::make_unique<AntiJoinBuildRightProbeOperator>(code_.get(), build, tile_rows_);
 }
 
 SemiJoinBuildLeftProbeBlueprint::SemiJoinBuildLeftProbeBlueprint(
   NvvmSource right_hasher_source,
   NvvmSource predicate_source,
   PipelineId build_pipeline_id,
-  std::vector<PipelineId> input_storage_dependencies)
+  std::vector<PipelineId> input_storage_dependencies,
+  SizeType tile_rows)
   : build_pipeline_id_{build_pipeline_id},
     input_storage_dependencies_{std::move(input_storage_dependencies)},
     code_{std::make_unique<SemiJoinBuildLeftProbeCodeContainer>(std::move(right_hasher_source),
-                                                                std::move(predicate_source))}
+                                                                std::move(predicate_source))},
+    tile_rows_{tile_rows}
 {
 }
 
@@ -269,7 +283,7 @@ std::unique_ptr<Operator> SemiJoinBuildLeftProbeBlueprint::make_operator(
     dynamic_cast<JoinBuildMultiChunkOperator*>(context.pipeline_endpoints[build_pipeline_id_]);
   DBCOMPILER_EXPECTS(build != nullptr,
                      "SemiJoinBuildLeftProbeBlueprint: build endpoint has the wrong type");
-  return std::make_unique<SemiJoinBuildLeftProbeOperator>(code_.get(), build);
+  return std::make_unique<SemiJoinBuildLeftProbeOperator>(code_.get(), build, tile_rows_);
 }
 
 RleSemiJoinBuildLeftProbeBlueprint::RleSemiJoinBuildLeftProbeBlueprint(
@@ -367,10 +381,12 @@ InnerJoinProbeBlueprint::InnerJoinProbeBlueprint(NvvmSource left_hasher_source,
                                                  NvvmSource predicate_source,
                                                  PipelineId build_pipeline_id,
                                                  InnerJoinStrategy strategy,
-                                                 std::vector<PipelineId> input_storage_dependencies)
+                                                 std::vector<PipelineId> input_storage_dependencies,
+                                                 SizeType tile_rows)
   : build_pipeline_id_{build_pipeline_id},
     strategy_{strategy},
-    input_storage_dependencies_{std::move(input_storage_dependencies)}
+    input_storage_dependencies_{std::move(input_storage_dependencies)},
+    tile_rows_{tile_rows}
 {
   if (strategy_ == InnerJoinStrategy::distinct_right_keys) {
     distinct_code_ = std::make_unique<DistinctKeyInnerJoinProbeCodeContainer>(
@@ -399,20 +415,23 @@ std::unique_ptr<Operator> InnerJoinProbeBlueprint::make_operator(RunContext cons
   DBCOMPILER_EXPECTS(build != nullptr,
                      "InnerJoinProbeBlueprint: build endpoint has the wrong type");
   if (strategy_ == InnerJoinStrategy::distinct_right_keys) {
-    return std::make_unique<DistinctKeyInnerJoinProbeOperator>(distinct_code_.get(), build);
+    return std::make_unique<DistinctKeyInnerJoinProbeOperator>(
+      distinct_code_.get(), build, tile_rows_);
   }
-  return std::make_unique<GenericInnerJoinProbeOperator>(generic_code_.get(), build);
+  return std::make_unique<GenericInnerJoinProbeOperator>(generic_code_.get(), build, tile_rows_);
 }
 
 LocalGroupbyBlueprint::LocalGroupbyBlueprint(LocalGroupbyBitcode bitcode,
                                              bool use_preagg,
                                              bool use_dict_preagg,
-                                             std::vector<PipelineId> input_storage_dependencies)
+                                             std::vector<PipelineId> input_storage_dependencies,
+                                             SizeType tile_rows)
   : state_size_{bitcode.state_size},
     key_input_column_indices_{std::move(bitcode.key_input_column_indices)},
     key_column_types_{std::move(bitcode.key_column_types)},
     partial_column_types_{std::move(bitcode.partial_column_types)},
-    input_storage_dependencies_{std::move(input_storage_dependencies)}
+    input_storage_dependencies_{std::move(input_storage_dependencies)},
+    tile_rows_{tile_rows}
 {
   if (bitcode.has_filter) {
     code_ = std::make_unique<LocalGroupbyCodeContainer>(std::move(bitcode.hasher_source),
@@ -442,19 +461,25 @@ std::vector<PipelineId> LocalGroupbyBlueprint::execution_dependencies() const
 std::unique_ptr<Operator> LocalGroupbyBlueprint::make_operator(
   RunContext const& /* context */) const
 {
-  return std::make_unique<LocalGroupbyOperator>(
-    code_.get(), state_size_, key_input_column_indices_, key_column_types_, partial_column_types_);
+  return std::make_unique<LocalGroupbyOperator>(code_.get(),
+                                                state_size_,
+                                                key_input_column_indices_,
+                                                key_column_types_,
+                                                partial_column_types_,
+                                                tile_rows_);
 }
 
 GlobalGroupbyBlueprint::GlobalGroupbyBlueprint(GlobalGroupbyBitcode bitcode,
                                                std::vector<PipelineId> input_storage_dependencies,
-                                               SizeType cardinality_upper_bound)
+                                               SizeType cardinality_upper_bound,
+                                               SizeType tile_rows)
   : state_size_{bitcode.state_size},
     key_input_column_indices_{std::move(bitcode.key_input_column_indices)},
     key_column_types_{std::move(bitcode.key_column_types)},
     final_column_types_{std::move(bitcode.final_column_types)},
     input_storage_dependencies_{std::move(input_storage_dependencies)},
-    cardinality_upper_bound_{cardinality_upper_bound}
+    cardinality_upper_bound_{cardinality_upper_bound},
+    tile_rows_{tile_rows}
 {
   if (bitcode.has_row_pack) {
     code_ = std::make_unique<GlobalGroupbyCodeContainer>(std::move(bitcode.hasher_source),
@@ -490,14 +515,17 @@ std::unique_ptr<Operator> GlobalGroupbyBlueprint::make_operator(
                                                  key_input_column_indices_,
                                                  key_column_types_,
                                                  final_column_types_,
-                                                 cardinality_upper_bound_);
+                                                 cardinality_upper_bound_,
+                                                 tile_rows_);
 }
 
 ReduceBlueprint::ReduceBlueprint(ReduceBitcode bitcode,
-                                 std::vector<PipelineId> input_storage_dependencies)
+                                 std::vector<PipelineId> input_storage_dependencies,
+                                 SizeType tile_rows)
   : state_size_{bitcode.state_size},
     output_column_types_{std::move(bitcode.output_column_types)},
-    input_storage_dependencies_{std::move(input_storage_dependencies)}
+    input_storage_dependencies_{std::move(input_storage_dependencies)},
+    tile_rows_{tile_rows}
 {
   if (bitcode.filter_source.bitcode.empty()) {
     code_ = std::make_unique<ReduceCodeContainer>(std::move(bitcode.aggregate_source));
@@ -519,7 +547,7 @@ std::vector<PipelineId> ReduceBlueprint::execution_dependencies() const
 std::unique_ptr<Operator> ReduceBlueprint::make_operator(RunContext const& context) const
 {
   return std::make_unique<ReduceOperator>(
-    code_.get(), state_size_, output_column_types_, context.stream, context.mr);
+    code_.get(), state_size_, output_column_types_, context.stream, context.mr, tile_rows_);
 }
 
 PrecompiledGlobalSortBlueprint::PrecompiledGlobalSortBlueprint(

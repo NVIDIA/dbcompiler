@@ -12,6 +12,7 @@
 
 #include <dbcompiler/compression/compression.hpp>
 #include <dbcompiler/error.hpp>
+#include <dbcompiler/plan/tma_preload.hpp>
 #include <dbcompiler/table/pos_list.hpp>
 #include <dbcompiler/table/table.hpp>
 #include <dbcompiler/utilities/helper.hpp>
@@ -22,6 +23,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <string>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -118,7 +120,7 @@ ColumnLayoutResult Table::column_layout(std::vector<SizeType> const& preload_col
   // Throws when the assignment does not fit `column_layout_max_slots`.
   SlotMap const slot_map = this->slot_map();
   if (!preload_columns.empty()) {
-    DBCOMPILER_EXPECTS(tile_rows > 0 && tile_rows % 128 == 0,
+    DBCOMPILER_EXPECTS(is_valid_preload_tile_rows(tile_rows),
                        "Table::column_layout: tile_rows must be a positive multiple of 128 when "
                        "preloading columns");
   }
@@ -139,6 +141,7 @@ ColumnLayoutResult Table::column_layout(std::vector<SizeType> const& preload_col
   };
 
   // staged[slot] marks a buffer to preload into the shared-memory tile.
+  std::vector<ColumnDescriptor> const descriptors = column_descriptors();
   std::vector<bool> staged(static_cast<std::size_t>(slot_map.num_slots), false);
   for (SizeType const col : preload_columns) {
     DBCOMPILER_EXPECTS(col < num_cols, "Table::column_layout: preload column index out of range");
@@ -147,33 +150,14 @@ ColumnLayoutResult Table::column_layout(std::vector<SizeType> const& preload_col
                        "Table::column_layout: preloading columns with a validity mask is not "
                        "supported",
                        NotImplementedError);
+    std::string const unstageable = unstageable_reason(descriptors[col]);
+    DBCOMPILER_EXPECTS(unstageable.empty(),
+                       "Table::column_layout: cannot preload column " + std::to_string(col) +
+                         ", which has " + unstageable,
+                       NotImplementedError);
     std::shared_ptr<PositionList> const& pos_list = table_column->pos_list();
-    if (pos_list != nullptr) {
-      // When a position list is present, stage the position list (the fixed-width code array)
-      // rather than the variable-width data buffer. This allows preloading dict-encoded columns
-      // including STRING. RLE is not stageable: the tile holds a run payload the decode path can't
-      // expand from shared memory.
-      DBCOMPILER_EXPECTS(pos_list->spec().kind() != CodecKind::rle,
-                         "Table::column_layout: preloading an RLE position list is not supported",
-                         NotImplementedError);
-      staged[slot_map.columns[col].pos_list] = true;
-    } else {
-      // No position list: stage the data buffer directly. Must be fixed-width and not RLE (see
-      // above).
-      DBCOMPILER_EXPECTS(table_column->type().type_id() != DataType::STRING,
-                         "Table::column_layout: preloading variable-length columns without a "
-                         "position list is not supported",
-                         NotImplementedError);
-      DBCOMPILER_EXPECTS(table_column->data_spec().kind() != CodecKind::rle,
-                         "Table::column_layout: preloading an RLE data column is not supported",
-                         NotImplementedError);
-      std::size_t const elem_size = fixed_element_size(table_column->type().type_id());
-      DBCOMPILER_EXPECTS(
-        elem_size > 0 && elem_size <= 8,
-        "Table::column_layout: preloaded columns must be fixed-width and at most 8 bytes",
-        NotImplementedError);
-      staged[slot_map.columns[col].data] = true;
-    }
+    staged[pos_list != nullptr ? slot_map.columns[col].pos_list : slot_map.columns[col].data] =
+      true;
     void const* staged_buffer = pos_list != nullptr ? pos_list->raw_data() : table_column->data();
     DBCOMPILER_EXPECTS(
       reinterpret_cast<std::uintptr_t>(staged_buffer) % tma_bulk_alignment == 0,
@@ -240,12 +224,12 @@ ColumnLayoutResult Table::column_layout(std::vector<SizeType> const& preload_col
     unsigned int const bit_width        = cols.comp_metadata[slot].packed.bit_width;
     auto const [slice_it, inserted]     = slice_by_staged_buffer.try_emplace(
       cols.buffer_ptr[slot], StagedSlice{running_offset, bit_width});
-    DBCOMPILER_EXPECTS(slice_it->second.bit_width == bit_width,
+    bool const is_alias = !inserted && cols.buffer_ptr[slot] != nullptr;
+    DBCOMPILER_EXPECTS(!is_alias || (slice_it->second.bit_width == bit_width),
                        "Table::column_layout: aliased staged buffers must agree on their layout");
-    cols.shared_offset[slot] = inserted
-                                 ? slice_it->second.shared_offset
-                                 : (slice_it->second.shared_offset | column_layout_alias_flag);
-    if (!inserted) { continue; }
+    cols.shared_offset[slot] =
+      is_alias ? (slice_it->second.shared_offset | column_layout_alias_flag) : running_offset;
+    if (is_alias) { continue; }
     std::size_t reservation = 0;
     
       std::size_t const packed_bits  = static_cast<std::size_t>(tile_rows) * bit_width;

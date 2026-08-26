@@ -14,6 +14,7 @@
 
 #include <dbcompiler/plan/base.hpp>
 #include <dbcompiler/plan/expression.hpp>
+#include <dbcompiler/plan/tma_preload.hpp>
 #include <dbcompiler/types.hpp>
 
 #include <initializer_list>
@@ -57,15 +58,20 @@ class ProjectNode : public PlanNode {
    * @param[in] input       Input plan node.
    * @param[in] projections Output positions. An integer selects and moves an input column; an
    *                        expression computes a new column from the input row.
+   * @param[in] preload     TMA config; index-only projections must not request columns.
    *
    * @throw LogicError if `input` is null, no outputs are requested, an expression is null, or an
    *        input position is selected more than once.
    */
-  ProjectNode(std::shared_ptr<PlanNode const> input, std::vector<Projection> projections);
+  ProjectNode(std::shared_ptr<PlanNode const> input,
+              std::vector<Projection> projections,
+              TmaPreloadConfig preload = {});
 
   [[nodiscard]] PlanNode const& input() const;
 
   [[nodiscard]] std::vector<Projection> const& projections() const;
+
+  [[nodiscard]] TmaPreloadConfig const& preload() const;
 
   /**
    * @brief Returns whether every output selects an existing input column.
@@ -77,6 +83,7 @@ class ProjectNode : public PlanNode {
 
   std::shared_ptr<PlanNode const> input_;
   std::vector<Projection> projections_;
+  TmaPreloadConfig preload_;
 };
 
 }  // namespace dbcompiler

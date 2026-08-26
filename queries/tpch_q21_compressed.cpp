@@ -118,29 +118,29 @@ using dbcompiler::rle_spec;
 using dbcompiler::queries::ColumnEncodingPolicy;
 
 // ---------------------------------------------------------------------------------------------
-// Column descriptors, one set per table shape a built fragment reads. nation is plain;
-// supplier.s_suppkey is LINEAR at scan and plain after materialization; orders.o_orderkey is
-// LINEAR; lineitem uses the encodings stated below even though no fragment reads its RLE column --
-// the run-oriented probes consume it in the kernel. Every other set describes its columns as dense:
-// the columns the fragments read are either fresh scan output or were resolved by the
-// MaterializeOperator that precedes the stage, and the remaining entries only keep the column
-// indices aligned.
+// Column descriptors, one set per table shape a built fragment reads.
 // ---------------------------------------------------------------------------------------------
 
-/// nation as the scan projects it: (n_nationkey, n_name). Also the shape of build_nation's
-/// buffered build table, whose n_nationkey the pipeline materializes before the build.
-std::vector<ColumnDescriptor> nation_descriptors()
+/// The nation scan: (LINEAR n_nationkey, n_name).
+std::vector<ColumnDescriptor> nation_scan_descriptors()
+{
+  return {ColumnDescriptor{.type = DataType{DataType::INT64}, .value_spec = linear_spec()},
+          ColumnDescriptor{.type = DataType{DataType::STRING}}};
+}
+
+/// The nation build after n_nationkey is materialized.
+std::vector<ColumnDescriptor> build_nation_descriptors()
 {
   return {ColumnDescriptor{.type = DataType{DataType::INT64}},
           ColumnDescriptor{.type = DataType{DataType::STRING}}};
 }
 
-/// supplier scan: (LINEAR s_suppkey, s_name, s_nationkey).
+/// The supplier scan: (LINEAR s_suppkey, s_name, FOR-bitpacked s_nationkey).
 std::vector<ColumnDescriptor> supplier_scan_descriptors()
 {
   return {ColumnDescriptor{.type = DataType{DataType::INT64}, .value_spec = linear_spec()},
           ColumnDescriptor{.type = DataType{DataType::STRING}},
-          ColumnDescriptor{.type = DataType{DataType::INT64}}};
+          ColumnDescriptor{.type = DataType{DataType::INT64}, .value_spec = for_bitpack_spec()}};
 }
 
 /// build_supplier input after s_suppkey is materialized: (s_suppkey, s_name, s_nationkey).
@@ -183,8 +183,6 @@ std::string const hash_left_col0_src = make_int64_join_hasher_src(
 // orders.o_orderkey is LINEAR, so its semi-join probe needs a dedicated descriptor-driven hasher.
 std::string const orders_hash_right_col0_src =
   make_int64_join_hasher_src("row_hash_right", orders_descriptors(), 0u);
-// The lineitem-supplier probe TMA-stages the FOR-bitpacked l_suppkey column and hashes the decoded
-// value from the shared tile.
 /// The run-oriented probes consume RLE `l_orderkey`; fragments read the remaining columns.
 std::vector<ColumnDescriptor> lineitem_descriptors(
   std::shared_ptr<CodecSpec const> const& orderkey_spec)
@@ -204,16 +202,12 @@ std::vector<ColumnDescriptor> l1_candidate_descriptors()
           ColumnDescriptor{.type = DataType{DataType::STRING}}};
 }
 
-/// The lineitem-supplier probe TMA-stages the three FOR-bitpacked columns it reads.
-std::vector<dbcompiler::SizeType> const lineitem_supplier_preload_columns = {1u, 2u, 3u};
-
 dbcompiler::NvrtcSource make_lineitem_suppkey_hasher_source(
   std::shared_ptr<CodecSpec const> const& orderkey_spec)
 {
   return FragmentBuilder{FragmentKind::row_hash}
     .set_entry_name("row_hash_left")
-    .set_columns(
-      FragmentSide::primary, lineitem_descriptors(orderkey_spec), lineitem_supplier_preload_columns)
+    .set_columns(FragmentSide::primary, lineitem_descriptors(orderkey_spec))
     .add_include("<dbcompiler/nvrtc/row_hasher.cuh>")
     .bind("key", 1)
     .set_body("  return xxhash32(static_cast<unsigned long long>(key), 0u);")
@@ -232,7 +226,7 @@ std::string const hash_left_col2_src =
 dbcompiler::NvrtcSource make_nation_filter_source()
 {
   return FragmentBuilder{FragmentKind::filter_predicate}
-    .set_columns(FragmentSide::primary, nation_descriptors())
+    .set_columns(FragmentSide::primary, nation_scan_descriptors())
     .add_include("<dbcompiler/nvrtc/row_hasher.cuh>")
     .bind("n_name", 1)
     .set_body(
@@ -247,7 +241,7 @@ dbcompiler::NvrtcSource make_nation_filter_source()
 }
 
 // ---------------------------------------------------------------------------------------------
-// Join predicates, in logical (left, right) order.
+// Join predicates use physical (probe, build) order.
 // ---------------------------------------------------------------------------------------------
 
 // supplier (left) inner join nation (right): s_nationkey (left col 2) == n_nationkey (right col 0).
@@ -256,7 +250,7 @@ dbcompiler::NvrtcSource make_supplier_nation_predicate_source()
 {
   return FragmentBuilder{FragmentKind::join_row_predicate}
     .set_columns(FragmentSide::primary, supplier_scan_descriptors())
-    .set_columns(FragmentSide::secondary, nation_descriptors())
+    .set_columns(FragmentSide::secondary, build_nation_descriptors())
     .bind("s_nationkey", 2, FragmentSide::primary)
     .bind("n_nationkey", 0, FragmentSide::secondary)
     .set_body("  return s_nationkey == n_nationkey;")
@@ -265,15 +259,13 @@ dbcompiler::NvrtcSource make_supplier_nation_predicate_source()
 
 // lineitem (left) inner join supplier (right): l_suppkey (left col 1) == s_suppkey (right col 0),
 // with the l1 predicate l_receiptdate (left col 3) > l_commitdate (left col 2) fused in. The three
-// referenced lineitem columns are FOR-bitpacked and TMA-staged; l_orderkey (col 0) stays RLE
-// encoded through this join and is decoded later by the materialize step.
+// referenced lineitem columns are FOR-bitpacked; l_orderkey (col 0) stays RLE encoded through this
+// join and is decoded later by the materialize step.
 dbcompiler::NvrtcSource make_lineitem_supplier_predicate_source(
   std::shared_ptr<CodecSpec const> const& orderkey_spec)
 {
   FragmentBuilder builder{FragmentKind::join_row_predicate};
-  builder
-    .set_columns(
-      FragmentSide::primary, lineitem_descriptors(orderkey_spec), lineitem_supplier_preload_columns)
+  builder.set_columns(FragmentSide::primary, lineitem_descriptors(orderkey_spec))
     .set_columns(FragmentSide::secondary, build_supplier_descriptors())
     .bind("l_suppkey", 1, FragmentSide::primary)
     .bind("s_suppkey", 0, FragmentSide::secondary);
@@ -289,17 +281,15 @@ dbcompiler::NvrtcSource make_lineitem_supplier_predicate_source(
     .render("row_predicate.cu");
 }
 
-// lineitem-orders semi-join (left = l1 candidate, right = orders), with the o_orderstatus = 'F'
-// filter fused into the join condition: candidate.l_orderkey (left col 0) == o_orderkey (right col
-// 0) and o_orderstatus (right col 1) == 'F'.
+// Build-left lineitem-orders predicate with the o_orderstatus = 'F' filter fused in.
 dbcompiler::NvrtcSource make_orders_f_equal_predicate_source()
 {
   return FragmentBuilder{FragmentKind::join_row_predicate}
-    .set_columns(FragmentSide::primary, l1_candidate_descriptors())
-    .set_columns(FragmentSide::secondary, orders_descriptors())
-    .bind("l_orderkey", 0, FragmentSide::primary)
-    .bind("o_orderkey", 0, FragmentSide::secondary)
-    .bind("o_orderstatus", 1, FragmentSide::secondary)
+    .set_columns(FragmentSide::primary, orders_descriptors())
+    .set_columns(FragmentSide::secondary, l1_candidate_descriptors())
+    .bind("l_orderkey", 0, FragmentSide::secondary)
+    .bind("o_orderkey", 0, FragmentSide::primary)
+    .bind("o_orderstatus", 1, FragmentSide::primary)
     .set_body(
       R"(  if (l_orderkey != o_orderkey) { return false; }
   if (string_length(o_orderstatus) != 1) { return false; }
@@ -328,10 +318,10 @@ dbcompiler::NvrtcSource make_exists_rle_residual_source(
   std::shared_ptr<CodecSpec const> const& orderkey_spec)
 {
   return FragmentBuilder{FragmentKind::rle_probe_residual}
-    .set_columns(FragmentSide::primary, l1_candidate_descriptors())
-    .set_columns(FragmentSide::secondary, lineitem_descriptors(orderkey_spec))
-    .bind("l1_suppkey", 1, FragmentSide::primary)
-    .bind("l2_suppkey", 1, FragmentSide::secondary)
+    .set_columns(FragmentSide::primary, lineitem_descriptors(orderkey_spec))
+    .set_columns(FragmentSide::secondary, l1_candidate_descriptors())
+    .bind("l1_suppkey", 1, FragmentSide::secondary)
+    .bind("l2_suppkey", 1, FragmentSide::primary)
     .set_body("  return l1_suppkey != l2_suppkey;")
     .render("rle_probe_residual.cu");
 }
@@ -343,18 +333,18 @@ dbcompiler::NvrtcSource make_not_exists_rle_residual_source(
   std::shared_ptr<CodecSpec const> const& orderkey_spec)
 {
   FragmentBuilder builder{FragmentKind::rle_probe_residual};
-  builder.set_columns(FragmentSide::primary, l1_candidate_descriptors())
-    .set_columns(FragmentSide::secondary, lineitem_descriptors(orderkey_spec))
-    .bind("l1_suppkey", 1, FragmentSide::primary)
-    .bind("l3_suppkey", 1, FragmentSide::secondary);
+  builder.set_columns(FragmentSide::primary, lineitem_descriptors(orderkey_spec))
+    .set_columns(FragmentSide::secondary, l1_candidate_descriptors())
+    .bind("l1_suppkey", 1, FragmentSide::secondary)
+    .bind("l3_suppkey", 1, FragmentSide::primary);
   // The date comparison runs only for run members that survived the supplier inequality.
   return builder
     .set_body(std::format("  if (l1_suppkey == l3_suppkey) {{ return false; }}\n"
                           "{}"
                           "{}"
                           "  return l3_receiptdate > l3_commitdate;",
-                          builder.declare("l3_commitdate", 2, FragmentSide::secondary),
-                          builder.declare("l3_receiptdate", 3, FragmentSide::secondary)))
+                          builder.declare("l3_commitdate", 2, FragmentSide::primary),
+                          builder.declare("l3_receiptdate", 3, FragmentSide::primary)))
     .render("rle_probe_residual.cu");
 }
 
@@ -488,7 +478,7 @@ int main(int argc, char** argv)
     "nation",
     {"n_nationkey", "n_name"},
     {dbcompiler::queries::tpch_table_path(dataset, "nation.parquet")},
-    {ColumnEncoding{}, ColumnEncoding{}},
+    {ColumnEncoding{.value_spec = linear_spec()}, ColumnEncoding{}},
     load_chunk_rows,
     DataType::INT64,
     stream,
@@ -499,7 +489,9 @@ int main(int argc, char** argv)
     "supplier",
     {"s_suppkey", "s_name", "s_nationkey"},
     {dbcompiler::queries::tpch_table_path(dataset, "supplier.parquet")},
-    {ColumnEncoding{.value_spec = linear_spec()}, ColumnEncoding{}, ColumnEncoding{}},
+    {ColumnEncoding{.value_spec = linear_spec()},
+     ColumnEncoding{},
+     ColumnEncoding{.value_spec = for_bitpack_spec()}},
     load_chunk_rows,
     DataType::INT64,
     stream,
@@ -662,7 +654,7 @@ int main(int argc, char** argv)
         MaterializeOperator materialize(
           /*preload_columns=*/{},
           /*materialize_requests=*/
-          dbcompiler::build_materialize_requests({0u, 1u}, dbcompiler::AccessClass::plain));
+          dbcompiler::build_materialize_requests({0u, 1u, 2u}, dbcompiler::AccessClass::plain));
         Operator* pipeline[] = {&scan, &join, &materialize, build_supplier.get()};
         dbcompiler::execute_single_thread(pipeline, stream, mr);
       }

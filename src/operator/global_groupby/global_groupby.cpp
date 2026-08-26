@@ -17,6 +17,7 @@
 
 #include <dbcompiler/error.hpp>
 #include <dbcompiler/operator/global_groupby.hpp>
+#include <dbcompiler/plan/tma_preload.hpp>
 #include <dbcompiler/primitive/hash_map.hpp>
 #include <dbcompiler/table/buffer.hpp>
 #include <dbcompiler/table/column.hpp>
@@ -208,7 +209,7 @@ GlobalGroupbyOperator::GlobalGroupbyOperator(GlobalGroupbyCodeContainer const* c
   DBCOMPILER_EXPECTS(key_input_column_indices_.size() == key_column_types_.size(),
                      "GlobalGroupbyOperator: key_input_column_indices size must match key column "
                      "count");
-  DBCOMPILER_EXPECTS(tile_rows_ > 0 && tile_rows_ % 128 == 0,
+  DBCOMPILER_EXPECTS(is_valid_preload_tile_rows(tile_rows_),
                      "GlobalGroupbyOperator: tile_rows must be a positive multiple of 128");
 }
 

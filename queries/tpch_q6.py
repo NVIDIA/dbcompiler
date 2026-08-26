@@ -23,6 +23,7 @@ if TYPE_CHECKING:
 
 def build_query(builder: tpch.QueryBuilder) -> tpch.Query:
     """Build Q6 as a keyless filtered SUM."""
+    compressed = builder.compression == "compressed"
     scan = builder.scan(
         "lineitem",
         ["l_quantity", "l_extendedprice", "l_discount", "l_shipdate"],
@@ -43,5 +44,9 @@ def build_query(builder: tpch.QueryBuilder) -> tpch.Query:
         input=scan,
         predicate=predicate,
         aggregates=[dbc.sum(revenue).alias("revenue")],
+        mapping_preload_columns=(
+            ["l_quantity", "l_discount", "l_shipdate"] if compressed else ["l_shipdate"]
+        ),
+        tile_rows=2048 if compressed else dbc.DEFAULT_PRELOAD_TILE_ROWS,
     )
     return builder.query(plan)

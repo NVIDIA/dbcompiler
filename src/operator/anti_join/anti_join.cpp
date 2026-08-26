@@ -17,6 +17,7 @@
 
 #include <dbcompiler/error.hpp>
 #include <dbcompiler/operator/anti_join.hpp>
+#include <dbcompiler/plan/tma_preload.hpp>
 #include <dbcompiler/table/pos_list.hpp>
 #include <dbcompiler/utilities/device.hpp>
 #include <dbcompiler/utilities/helper.hpp>
@@ -105,9 +106,10 @@ AntiJoinBuildRightProbeOperator::AntiJoinBuildRightProbeOperator(
 {
   DBCOMPILER_EXPECTS(code_ != nullptr, "AntiJoinBuildRightProbeOperator: code must not be null");
   DBCOMPILER_EXPECTS(build_ != nullptr, "AntiJoinBuildRightProbeOperator: build must not be null");
-  DBCOMPILER_EXPECTS(tile_rows_ % 128 == 0 && tile_rows_ >= join_internal::block_size,
-                     "AntiJoinBuildRightProbeOperator: tile_rows must be a positive multiple of "
-                     "128 and >= block_size");
+  DBCOMPILER_EXPECTS(
+    is_valid_preload_tile_rows(tile_rows_) && tile_rows_ >= join_internal::block_size,
+    "AntiJoinBuildRightProbeOperator: tile_rows must be a positive multiple of "
+    "128 and >= block_size");
 }
 
 OperatorState AntiJoinBuildRightProbeOperator::execute(std::unique_ptr<Table> input,

@@ -32,7 +32,7 @@
 
 namespace dbcompiler {
 
-/// Default number of streamed probe rows in one build-right semi-join TMA tile.
+/// Default number of streamed probe rows in one semi-join TMA tile, for either build strategy.
 inline constexpr SizeType semi_join_default_tma_preload_tile_rows = 1024;
 
 // Left semi join: emit each left row that has at least one match in the right table. The same
@@ -42,8 +42,7 @@ inline constexpr SizeType semi_join_default_tma_preload_tile_rows = 1024;
 //                  left rows directly.
 //   * build-left:  build the hash map from the left table, stream the right as probe to mark a
 //                  match mask, then emit the marked left rows from a separate source operator.
-// All three fragments (`row_hash_left`, `row_hash_right`, `row_predicate`) are written once in
-// logical (left, right) order.
+// Hashers keep logical side names; `row_predicate` uses physical (probe, build) order.
 
 /**
  * @brief Compiled fragments for build-right left semi join.
@@ -54,7 +53,7 @@ class SemiJoinBuildRightProbeCodeContainer : public CodeContainer {
    * @brief Captures the probe fragments to compile and link with the build-right probe kernel.
    *
    * @param[in] left_hasher Source defining `row_hash_left` (the probe side).
-   * @param[in] predicate   Source defining 32-bit `row_predicate(left, right)` (zero or nonzero).
+   * @param[in] predicate   Source defining 32-bit `row_predicate(probe, build)`.
    */
   SemiJoinBuildRightProbeCodeContainer(NvrtcSource left_hasher, NvrtcSource predicate);
 
@@ -122,9 +121,6 @@ class SemiJoinBuildRightProbeOperator : public Operator {
 
 /**
  * @brief Compiled fragments for build-left left semi join.
- *
- * The build-left probe kernel never stages a shared-memory tile, so the constructors reject
- * sources compiled with preload columns.
  */
 class SemiJoinBuildLeftProbeCodeContainer : public CodeContainer {
  public:
@@ -132,7 +128,7 @@ class SemiJoinBuildLeftProbeCodeContainer : public CodeContainer {
    * @brief Captures the probe fragments to compile and link with the build-left probe kernel.
    *
    * @param[in] right_hasher Source defining `row_hash_right` (the probe side).
-   * @param[in] predicate    Source defining 32-bit `row_predicate(left, right)` (zero or nonzero).
+   * @param[in] predicate    Source defining 32-bit `row_predicate(probe, build)`.
    */
   SemiJoinBuildLeftProbeCodeContainer(NvrtcSource right_hasher, NvrtcSource predicate);
 
@@ -143,10 +139,18 @@ class SemiJoinBuildLeftProbeCodeContainer : public CodeContainer {
 
   [[nodiscard]] CUfunction probe_kernel() const;
 
+  /// Returns the kernel's dynamic shared-memory ceiling.
+  [[nodiscard]] SizeType max_dynamic_smem_bytes() const;
+
+  /// Returns the probe columns using TMA preload.
+  [[nodiscard]] std::vector<SizeType> const& preload_columns() const;
+
  private:
   void resolve_kernels(LTOIRModule const& module);
 
   CUfunction probe_kernel_{};
+  SizeType max_dynamic_smem_bytes_{};
+  std::vector<SizeType> preload_columns_;
 };
 
 /**
@@ -186,11 +190,15 @@ class SemiJoinBuildLeftProbeOperator : public Operator, public MatchMaskSource {
   /**
    * @brief Constructs the build-left semi-join probe sink.
    *
-   * @param[in] code  Compiled probe fragments and kernel; must outlive this object.
-   * @param[in] build Finalized multi-chunk build operator over the left table; must outlive this.
+   * @param[in] code      Compiled probe fragments and kernel; must outlive this object.
+   * @param[in] build     Finalized multi-chunk build operator over the left table; must outlive
+   *                      this object.
+   * @param[in] tile_rows Probe rows per tile. Must be a positive multiple of 128 and at least the
+   *                      kernel block size.
    */
   SemiJoinBuildLeftProbeOperator(SemiJoinBuildLeftProbeCodeContainer const* code,
-                                 JoinBuildMultiChunkOperator const* build);
+                                 JoinBuildMultiChunkOperator const* build,
+                                 SizeType tile_rows = semi_join_default_tma_preload_tile_rows);
 
   /**
    * @brief Marks the build rows matched by this right chunk. Sets output to null; returns finished.
@@ -214,6 +222,7 @@ class SemiJoinBuildLeftProbeOperator : public Operator, public MatchMaskSource {
 
   SemiJoinBuildLeftProbeCodeContainer const* code_;
   JoinBuildMultiChunkOperator const* build_;
+  SizeType tile_rows_;
 
   std::mutex init_mutex_;
   bool initialized_{false};

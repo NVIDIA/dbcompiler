@@ -44,7 +44,7 @@ class DistinctKeyInnerJoinProbeCodeContainer : public CodeContainer {
    * @brief Captures the probe fragments to compile and link with the distinct-inner probe kernel.
    *
    * @param[in] left_hasher Source defining `row_hash_left` (the probe side).
-   * @param[in] predicate   Source defining `row_predicate(left, right)`.
+   * @param[in] predicate   Source defining `row_predicate(probe, build)`.
    */
   DistinctKeyInnerJoinProbeCodeContainer(NvrtcSource left_hasher, NvrtcSource predicate);
 
@@ -128,7 +128,7 @@ class GenericInnerJoinProbeCodeContainer : public CodeContainer {
    * @brief Captures the probe fragments to compile and link with the generic-inner probe kernels.
    *
    * @param[in] left_hasher Source defining `row_hash_left` (the probe side).
-   * @param[in] predicate   Source defining `row_predicate(left, right)`.
+   * @param[in] predicate   Source defining `row_predicate(probe, build)`.
    */
   GenericInnerJoinProbeCodeContainer(NvrtcSource left_hasher, NvrtcSource predicate);
 

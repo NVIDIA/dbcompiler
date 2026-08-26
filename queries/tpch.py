@@ -322,7 +322,12 @@ class Query:
 class QueryBuilder:
     """Build query scans while recording the inputs that must be registered before compilation."""
 
-    def __init__(self):
+    def __init__(self, compression: str = "plain"):
+        if compression not in supported_compressions:
+            raise ValueError(
+                f"unsupported compression {compression!r}; choose one of {supported_compressions}"
+            )
+        self.compression = compression
         self._inputs: dict[str, QueryInput] = {}
 
     def scan(
@@ -716,9 +721,14 @@ def run_query(
         return 1
 
     session = dbc.Session()
-    query = factories[query_number](QueryBuilder())
+    query = factories[query_number](QueryBuilder(compression))
     _prepare_query_inputs(
-        session, query, dataset_dir, input_location, compression, soft_row_limit
+        session,
+        query,
+        dataset_dir,
+        input_location,
+        compression,
+        soft_row_limit,
     )
 
     jit_start = time.perf_counter()

@@ -28,6 +28,9 @@ JoinBuildStrategy = dbcompiler._native.JoinBuildStrategy
 InnerJoinStrategy = dbcompiler._native.InnerJoinStrategy
 GroupbyHashFunction = dbcompiler._native.GroupbyHashFunction
 
+#: Rows a node stages per bulk copy when it does not ask for a different tile size.
+DEFAULT_PRELOAD_TILE_ROWS = dbcompiler._native.default_preload_tile_rows
+
 
 @dataclass(frozen=True)
 class OutputColumn:
@@ -190,8 +193,42 @@ def count() -> Aggregate:
     return Aggregate(dbcompiler._native.AggregateFunction.COUNT)
 
 
+def _resolve_preload_columns(
+    node: PlanNode,
+    columns: Iterable[str | int] | None,
+    argument_name: str,
+) -> list[int]:
+    if columns is None:
+        return []
+    column_indices = [node.column_index(column) for column in columns]
+    repeated = sorted(
+        column_idx for column_idx, count in Counter(column_indices).items() if count > 1
+    )
+    if repeated:
+        raise ValueError(
+            f"{argument_name} names input column positions {repeated} more than once"
+        )
+    return column_indices
+
+
+def _validate_tile_rows(tile_rows: int) -> int:
+    if isinstance(tile_rows, bool) or not isinstance(tile_rows, int):
+        raise TypeError("tile_rows must be an integer")
+    alignment = dbcompiler._native.preload_tile_row_alignment
+    if tile_rows <= 0 or tile_rows % alignment != 0:
+        raise ValueError(
+            f"tile_rows must be a positive multiple of {alignment}, got {tile_rows}"
+        )
+    return tile_rows
+
+
 class FilterNode(PlanNode):
-    """Row filter that preserves its input schema and order."""
+    """Row filter that preserves its input schema and order.
+
+    ``preload_columns`` names input columns the predicate should read from a shared-memory tile
+    instead of from global memory, and ``tile_rows`` sets how many rows one such tile holds. Both
+    are performance tuning only and never change which rows survive the filter.
+    """
 
     __slots__ = ()
 
@@ -199,13 +236,20 @@ class FilterNode(PlanNode):
         self,
         input: PlanNode,  # noqa: A002 - mirrors the C++ parameter name
         predicate: Expression,
+        preload_columns: Iterable[str | int] | None = None,
+        tile_rows: int = DEFAULT_PRELOAD_TILE_ROWS,
     ):
         expression_builder = _NativeExpressionBuilder(
             {input: dbcompiler._native.ExpressionInputSide.UNSCOPED}
         )
         native_predicate = expression_builder.build(predicate, "filter predicate")
         super().__init__(
-            dbcompiler._native.filter_node(input._native, native_predicate),
+            dbcompiler._native.filter_node(
+                input._native,
+                native_predicate,
+                _resolve_preload_columns(input, preload_columns, "preload_columns"),
+                _validate_tile_rows(tile_rows),
+            ),
             input.output_columns,
         )
 
@@ -260,6 +304,10 @@ class ProjectNode(PlanNode):
     evaluated into new dense columns and use their alias, if any, as the output name. The two forms
     may be freely interleaved. Lowering may push an index-only project into a join so unused build
     outputs are never produced.
+
+    ``preload_columns`` names input columns the output expressions should read from a shared-memory
+    tile of ``tile_rows`` rows. Only a project that computes something runs a per-row kernel, so a
+    project that merely selects columns rejects a non-empty set.
     """
 
     __slots__ = ()
@@ -268,6 +316,8 @@ class ProjectNode(PlanNode):
         self,
         input: PlanNode,  # noqa: A002 - mirrors the C++ parameter name
         columns: Iterable[str | int | Expression],
+        preload_columns: Iterable[str | int] | None = None,
+        tile_rows: int = DEFAULT_PRELOAD_TILE_ROWS,
     ):
         requested_columns = list(columns)
         if not requested_columns:
@@ -297,7 +347,12 @@ class ProjectNode(PlanNode):
             output_columns.append(input.output_columns[column_idx])
 
         super().__init__(
-            dbcompiler._native.project_node(input._native, native_projections),
+            dbcompiler._native.project_node(
+                input._native,
+                native_projections,
+                _resolve_preload_columns(input, preload_columns, "preload_columns"),
+                _validate_tile_rows(tile_rows),
+            ),
             output_columns,
         )
 
@@ -358,6 +413,9 @@ class SemiJoinNode(PlanNode):
     The output schema is the left schema. ``residual_predicate`` may reference columns from both
     immediate inputs. The current physical implementation supports either build side.
     ``build_strategy`` is a physical tuning choice and does not change the result.
+
+    ``BUILD_RIGHT`` may stage ``left_preload_columns``; ``BUILD_LEFT`` may stage
+    ``right_preload_columns``. Columns from the build side are rejected.
     """
 
     __slots__ = ()
@@ -370,6 +428,9 @@ class SemiJoinNode(PlanNode):
         right_keys: Iterable[Expression],
         residual_predicate: Expression | None = None,
         build_strategy: JoinBuildStrategy = JoinBuildStrategy.BUILD_LEFT,
+        left_preload_columns: Iterable[str | int] | None = None,
+        right_preload_columns: Iterable[str | int] | None = None,
+        tile_rows: int = DEFAULT_PRELOAD_TILE_ROWS,
     ):
         native_left_keys, native_right_keys, native_predicate = _build_join_expressions(
             "SemiJoinNode",
@@ -388,6 +449,9 @@ class SemiJoinNode(PlanNode):
                 native_right_keys,
                 native_predicate,
                 build_strategy,
+                _resolve_preload_columns(left, left_preload_columns, "left_preload_columns"),
+                _resolve_preload_columns(right, right_preload_columns, "right_preload_columns"),
+                _validate_tile_rows(tile_rows),
             ),
             left.output_columns,
         )
@@ -399,6 +463,9 @@ class AntiJoinNode(PlanNode):
     The output schema is the left schema. ``residual_predicate`` may compare both immediate inputs.
     ``build_strategy`` selects between direct build-right probing and build-left match marking
     followed by unmatched-row emission.
+
+    ``BUILD_RIGHT`` may stage ``left_preload_columns``; ``BUILD_LEFT`` may stage
+    ``right_preload_columns``. Columns from the build side are rejected.
     """
 
     __slots__ = ()
@@ -411,6 +478,9 @@ class AntiJoinNode(PlanNode):
         right_keys: Iterable[Expression],
         residual_predicate: Expression | None = None,
         build_strategy: JoinBuildStrategy = JoinBuildStrategy.BUILD_RIGHT,
+        left_preload_columns: Iterable[str | int] | None = None,
+        right_preload_columns: Iterable[str | int] | None = None,
+        tile_rows: int = DEFAULT_PRELOAD_TILE_ROWS,
     ):
         native_left_keys, native_right_keys, native_predicate = _build_join_expressions(
             "AntiJoinNode",
@@ -428,6 +498,9 @@ class AntiJoinNode(PlanNode):
                 native_right_keys,
                 native_predicate,
                 build_strategy,
+                _resolve_preload_columns(left, left_preload_columns, "left_preload_columns"),
+                _resolve_preload_columns(right, right_preload_columns, "right_preload_columns"),
+                _validate_tile_rows(tile_rows),
             ),
             left.output_columns,
         )
@@ -439,6 +512,8 @@ class InnerJoinNode(PlanNode):
     ``GENERIC`` preserves every duplicate match. ``DISTINCT_RIGHT_KEYS`` is an optimization that
     the caller may select only when the right equality keys are unique. ``residual_predicate`` may
     compare both immediate inputs.
+
+    ``left_preload_columns`` names left-input columns to stage in the probe kernel.
     """
 
     __slots__ = ()
@@ -451,6 +526,8 @@ class InnerJoinNode(PlanNode):
         right_keys: Iterable[Expression],
         residual_predicate: Expression | None = None,
         strategy: InnerJoinStrategy = InnerJoinStrategy.GENERIC,
+        left_preload_columns: Iterable[str | int] | None = None,
+        tile_rows: int = DEFAULT_PRELOAD_TILE_ROWS,
     ):
         native_left_keys, native_right_keys, native_predicate = _build_join_expressions(
             "InnerJoinNode",
@@ -468,6 +545,8 @@ class InnerJoinNode(PlanNode):
                 native_right_keys,
                 native_predicate,
                 strategy,
+                _resolve_preload_columns(left, left_preload_columns, "left_preload_columns"),
+                _validate_tile_rows(tile_rows),
             ),
             left.output_columns + right.output_columns,
         )
@@ -480,6 +559,9 @@ class AggregationNode(PlanNode):
     carried out. ``cardinality_upper_bound`` may name a table scan whose catalog row count bounds
     the number of final groups. These settings affect only cost, never the result. A keyless
     aggregation lowers to a single reduce and ignores all of them.
+
+    ``mapping_preload_columns`` stages keys and predicate inputs;
+    ``aggregate_preload_columns`` stages aggregate inputs.
     """
 
     __slots__ = ()
@@ -496,6 +578,9 @@ class AggregationNode(PlanNode):
         use_dict_preagg: bool = False,
         hash_function: GroupbyHashFunction = GroupbyHashFunction.XXHASH32,
         cardinality_upper_bound: TableScanNode | None = None,
+        mapping_preload_columns: Iterable[str | int] | None = None,
+        aggregate_preload_columns: Iterable[str | int] | None = None,
+        tile_rows: int = DEFAULT_PRELOAD_TILE_ROWS,
     ):
         aggregate_list = list(aggregates)
         key_list = list(keys)
@@ -542,6 +627,13 @@ class AggregationNode(PlanNode):
                     if cardinality_upper_bound is not None
                     else None
                 ),
+                _resolve_preload_columns(
+                    input, mapping_preload_columns, "mapping_preload_columns"
+                ),
+                _resolve_preload_columns(
+                    input, aggregate_preload_columns, "aggregate_preload_columns"
+                ),
+                _validate_tile_rows(tile_rows),
             ),
             [OutputColumn(key.name, key.data_type) for key in key_list]
             + [

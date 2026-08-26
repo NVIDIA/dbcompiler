@@ -17,6 +17,7 @@
 
 #include <dbcompiler/error.hpp>
 #include <dbcompiler/operator/semi_join.hpp>
+#include <dbcompiler/plan/tma_preload.hpp>
 #include <dbcompiler/table/pos_list.hpp>
 #include <dbcompiler/utilities/device.hpp>
 #include <dbcompiler/utilities/helper.hpp>
@@ -107,9 +108,10 @@ SemiJoinBuildRightProbeOperator::SemiJoinBuildRightProbeOperator(
 {
   DBCOMPILER_EXPECTS(code_ != nullptr, "SemiJoinBuildRightProbeOperator: code must not be null");
   DBCOMPILER_EXPECTS(build_ != nullptr, "SemiJoinBuildRightProbeOperator: build must not be null");
-  DBCOMPILER_EXPECTS(tile_rows_ % 128 == 0 && tile_rows_ >= join_internal::block_size,
-                     "SemiJoinBuildRightProbeOperator: tile_rows must be a positive multiple of "
-                     "128 and >= block_size");
+  DBCOMPILER_EXPECTS(
+    is_valid_preload_tile_rows(tile_rows_) && tile_rows_ >= join_internal::block_size,
+    "SemiJoinBuildRightProbeOperator: tile_rows must be a positive multiple of "
+    "128 and >= block_size");
 }
 
 OperatorState SemiJoinBuildRightProbeOperator::execute(std::unique_ptr<Table> input,
@@ -197,8 +199,9 @@ std::vector<NvrtcSource> build_left_probe_sources(NvrtcSource right_hasher, Nvrt
 
 SemiJoinBuildLeftProbeCodeContainer::SemiJoinBuildLeftProbeCodeContainer(NvrtcSource right_hasher,
                                                                          NvrtcSource predicate)
+  : preload_columns_{
+      common_preload_columns("SemiJoinBuildLeftProbeCodeContainer", {right_hasher, predicate})}
 {
-  expect_no_preload_columns("SemiJoinBuildLeftProbeCodeContainer", {right_hasher, predicate});
   add_link_unit(build_left_probe_sources(std::move(right_hasher), std::move(predicate)),
                 {},
                 {KernelObject{SEMI_JOIN_BUILD_LEFT_PROBE_LTOIR_PATH,
@@ -209,8 +212,9 @@ SemiJoinBuildLeftProbeCodeContainer::SemiJoinBuildLeftProbeCodeContainer(NvrtcSo
 
 SemiJoinBuildLeftProbeCodeContainer::SemiJoinBuildLeftProbeCodeContainer(NvvmSource right_hasher,
                                                                          NvvmSource predicate)
+  : preload_columns_{
+      common_preload_columns("SemiJoinBuildLeftProbeCodeContainer", {right_hasher, predicate})}
 {
-  expect_no_preload_columns("SemiJoinBuildLeftProbeCodeContainer", {right_hasher, predicate});
   std::vector<NvrtcSource> nvrtc_sources;
   nvrtc_sources.push_back(join_common::make_hash_routing_shim("row_hash_probe", "row_hash_right"));
   std::vector<NvvmSource> nvvm_sources;
@@ -225,16 +229,31 @@ SemiJoinBuildLeftProbeCodeContainer::SemiJoinBuildLeftProbeCodeContainer(NvvmSou
 }
 
 void SemiJoinBuildLeftProbeCodeContainer::resolve_kernels(LTOIRModule const& module)
-{ probe_kernel_ = module.get_function("semi_join_build_left_probe_kernel"); }
+{
+  probe_kernel_           = module.get_function("semi_join_build_left_probe_kernel");
+  max_dynamic_smem_bytes_ = static_cast<SizeType>(set_max_dynamic_shared_memory(probe_kernel_));
+}
 
 CUfunction SemiJoinBuildLeftProbeCodeContainer::probe_kernel() const { return probe_kernel_; }
 
+SizeType SemiJoinBuildLeftProbeCodeContainer::max_dynamic_smem_bytes() const
+{ return max_dynamic_smem_bytes_; }
+
+std::vector<SizeType> const& SemiJoinBuildLeftProbeCodeContainer::preload_columns() const
+{ return preload_columns_; }
+
 SemiJoinBuildLeftProbeOperator::SemiJoinBuildLeftProbeOperator(
-  SemiJoinBuildLeftProbeCodeContainer const* code, JoinBuildMultiChunkOperator const* build)
-  : code_{code}, build_{build}
+  SemiJoinBuildLeftProbeCodeContainer const* code,
+  JoinBuildMultiChunkOperator const* build,
+  SizeType tile_rows)
+  : code_{code}, build_{build}, tile_rows_{tile_rows}
 {
   DBCOMPILER_EXPECTS(code_ != nullptr, "SemiJoinBuildLeftProbeOperator: code must not be null");
   DBCOMPILER_EXPECTS(build_ != nullptr, "SemiJoinBuildLeftProbeOperator: build must not be null");
+  DBCOMPILER_EXPECTS(
+    is_valid_preload_tile_rows(tile_rows_) && tile_rows_ >= join_internal::block_size,
+    "SemiJoinBuildLeftProbeOperator: tile_rows must be a positive multiple of "
+    "128 and >= block_size");
 }
 
 void SemiJoinBuildLeftProbeOperator::initialize_byte_mask(rmm::cuda_stream_view stream,
@@ -278,26 +297,34 @@ OperatorState SemiJoinBuildLeftProbeOperator::execute(std::unique_ptr<Table> inp
 
   SizeType const num_rows = input->num_rows();
   if (num_rows > 0) {
-    ColumnLayout probe_cols =
-      input->column_layout(/*preload_columns=*/{}, /*tile_rows=*/0, stream).cols;
+    ColumnLayoutResult layout = input->column_layout(code_->preload_columns(), tile_rows_, stream);
+    ColumnLayout& probe_cols  = layout.cols;
+    std::size_t const smem_bytes = layout.tile_buffer_bytes;
+    DBCOMPILER_EXPECTS(smem_bytes <= static_cast<std::size_t>(code_->max_dynamic_smem_bytes()),
+                       "SemiJoinBuildLeftProbeOperator: staged TMA tile exceeds the kernel's "
+                       "dynamic shared-memory limit; reduce tile_rows or the preloaded column set");
     SizeType const grid_size =
-      std::min(divide_round_up(num_rows, join_internal::block_size), join_internal::max_grid_size);
+      std::min(divide_round_up(num_rows, tile_rows_), join_internal::max_grid_size);
 
     SizeType num_rows_arg                   = num_rows;
+    SizeType tile_rows_arg                  = tile_rows_;
     hash_map::Slot const* slots_ptr         = build_->slots();
     SizeType capacity_arg                   = build_->capacity();
     ColumnLayout const* build_chunk_layouts = build_->chunk_column_layouts();
     uint8_t* const* mask_ptrs               = chunk_mask_ptrs_->data();
     uint32_t const* bloom_ptr               = build_->bloom_filter();
     SizeType bloom_num_words_arg            = build_->bloom_num_words();
+    SizeType preload_enabled_arg            = code_->preload_columns().empty() ? 0 : 1;
     void* args[]                            = {&probe_cols,
                                                &num_rows_arg,
+                                               &tile_rows_arg,
                                                &slots_ptr,
                                                &capacity_arg,
                                                &build_chunk_layouts,
                                                &mask_ptrs,
                                                &bloom_ptr,
-                                               &bloom_num_words_arg};
+                                               &bloom_num_words_arg,
+                                               &preload_enabled_arg};
     DBCOMPILER_CU_TRY(cuLaunchKernel(code_->probe_kernel(),
                                      grid_size,
                                      1,
@@ -305,7 +332,7 @@ OperatorState SemiJoinBuildLeftProbeOperator::execute(std::unique_ptr<Table> inp
                                      join_internal::block_size,
                                      1,
                                      1,
-                                     0,
+                                     static_cast<unsigned int>(smem_bytes),
                                      stream.value(),
                                      args,
                                      nullptr));

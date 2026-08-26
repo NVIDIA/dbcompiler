@@ -23,6 +23,7 @@ if TYPE_CHECKING:
 
 def build_query(builder: tpch.QueryBuilder) -> tpch.Query:
     """Build Q1, including its output aliases and required result ordering."""
+    compressed = builder.compression == "compressed"
     scan = builder.scan(
         "lineitem",
         [
@@ -58,6 +59,15 @@ def build_query(builder: tpch.QueryBuilder) -> tpch.Query:
             dbc.avg(scan.column("l_discount")).alias("avg_disc"),
             dbc.count().alias("count_order"),
         ],
+        use_dict_preagg=compressed,
+        mapping_preload_columns=(
+            ["l_returnflag", "l_linestatus", "l_shipdate"] if compressed else None
+        ),
+        aggregate_preload_columns=(
+            ["l_quantity", "l_extendedprice", "l_discount", "l_tax"]
+            if compressed
+            else None
+        ),
     )
     plan = dbc.SortNode(plan, ["l_returnflag", "l_linestatus"])
     return builder.query(plan)

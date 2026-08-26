@@ -17,6 +17,7 @@
 
 #include <dbcompiler/error.hpp>
 #include <dbcompiler/operator/inner_join.hpp>
+#include <dbcompiler/plan/tma_preload.hpp>
 #include <dbcompiler/table/column.hpp>
 #include <dbcompiler/table/pos_list.hpp>
 #include <dbcompiler/utilities/device.hpp>
@@ -107,9 +108,10 @@ GenericInnerJoinProbeOperator::GenericInnerJoinProbeOperator(
 {
   DBCOMPILER_EXPECTS(code_ != nullptr, "GenericInnerJoinProbeOperator: code must not be null");
   DBCOMPILER_EXPECTS(build_ != nullptr, "GenericInnerJoinProbeOperator: build must not be null");
-  DBCOMPILER_EXPECTS(tile_rows_ % 128 == 0 && tile_rows_ >= join_internal::block_size,
-                     "GenericInnerJoinProbeOperator: tile_rows must be a positive multiple of 128 "
-                     "and >= block_size");
+  DBCOMPILER_EXPECTS(
+    is_valid_preload_tile_rows(tile_rows_) && tile_rows_ >= join_internal::block_size,
+    "GenericInnerJoinProbeOperator: tile_rows must be a positive multiple of 128 "
+    "and >= block_size");
 }
 
 OperatorState GenericInnerJoinProbeOperator::execute(std::unique_ptr<Table> input,

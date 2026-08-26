@@ -30,6 +30,7 @@ def build_query(builder: tpch.QueryBuilder) -> tpch.Query:
         orders_scan,
         (orders_scan.column("o_orderdate") >= dbc.lit_date(datetime.date(1993, 7, 1)))
         & (orders_scan.column("o_orderdate") < dbc.lit_date(datetime.date(1993, 10, 1))),
+        preload_columns=["o_orderdate"] if builder.compression == "compressed" else None,
     )
 
     lineitem = builder.scan(

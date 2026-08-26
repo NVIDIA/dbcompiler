@@ -705,7 +705,7 @@ TEST_F(GenericInnerJoinTest, MatchesDistinctKeyOnUniqueBuild)
 // Generic join has separate count and emit passes. Both must assign tiles to blocks identically,
 // and both must read staged rows with tile-local indices. A fan-out build makes each probe row
 // produce two output pairs, exercising those invariants across a partial second tile.
-TEST_F(GenericInnerJoinTest, TmaPreloadMultiTileMatchesNoPreload)
+TEST_F(GenericInnerJoinTest, TmaPreloadAcrossTileBoundaryMatchesNoPreload)
 {
   std::vector<int32_t> build_keys;
   std::vector<int32_t> build_values;

@@ -14,6 +14,7 @@
 
 #include <dbcompiler/error.hpp>
 #include <dbcompiler/plan/base.hpp>
+#include <dbcompiler/plan/tma_preload.hpp>
 #include <dbcompiler/types.hpp>
 
 #include <memory>
@@ -116,6 +117,12 @@ class AggregationNode : public PlanNode {
      * of rows of the primary key table.
      */
     std::optional<std::string> cardinality_upper_bound_table;
+    /// Columns staged while evaluating the predicate and locating or comparing group keys.
+    std::vector<SizeType> mapping_preload_columns;
+    /// Columns staged while updating aggregate states.
+    std::vector<SizeType> aggregate_preload_columns;
+    /// Rows staged per bulk copy. Must be a positive multiple of `preload_tile_row_alignment`.
+    SizeType preload_tile_rows = default_preload_tile_rows;
   };
 
   /**
@@ -126,8 +133,8 @@ class AggregationNode : public PlanNode {
    *                            unfiltered aggregate.
    * @param[in] aggregates      Aggregate descriptors.
    * @param[in] key_expressions Group-by key expressions. Empty for a non-grouping aggregate.
-   * @param[in] tuning          How to carry the aggregation out; see `Tuning`. Ignored when
-   *                            `key_expressions` is empty.
+   * @param[in] tuning          How to carry the aggregation out; see `Tuning`. A non-grouping
+   *                            aggregate uses only the preload fields.
    */
   AggregationNode(std::shared_ptr<PlanNode const> input,
                   std::shared_ptr<Expression const> predicate,
@@ -138,7 +145,7 @@ class AggregationNode : public PlanNode {
       predicate_{std::move(predicate)},
       aggregates_{std::move(aggregates)},
       key_expressions_{std::move(key_expressions)},
-      tuning_{tuning}
+      tuning_{std::move(tuning)}
   { DBCOMPILER_EXPECTS(input_ != nullptr, "AggregationNode input must not be null"); }
 
   [[nodiscard]] PlanNode const& input() const { return *input_; }

@@ -230,8 +230,7 @@ TEST_F(AntiJoinBuildLeftTest, EmptyProbeEmitsAll)
   EXPECT_EQ(survivors, (std::vector<int32_t>{10, 20}));
 }
 
-// right.value > left.value residual, on the build (left) operand order. A build row is matched only
-// if some same-key right row has a greater value, so the rows that fail the residual survive.
+// right.value > left.value residual with the right input as probe.
 TEST_F(AntiJoinBuildLeftTest, ResidualPredicate)
 {
   auto left  = one_chunk(join::make_int32_table({{1, 1, 2}, {5, 15, 7}}, stream()));
@@ -239,7 +238,7 @@ TEST_F(AntiJoinBuildLeftTest, ResidualPredicate)
 
   auto const survivors = run_anti(join::int32_left_hasher(),
                                   join::int32_right_hasher(),
-                                  join::int32_residual_predicate(),
+                                  join::int32_residual_predicate(join::ProbeSide::right),
                                   /*left_output_cols=*/{1},
                                   int32_type(),
                                   std::move(left),

@@ -474,13 +474,13 @@ inline NvrtcSource make_rle_probe_residual_source()
   // The probed lineitem scan. `l_orderkey` (col 0) is whole-column RLE and is consumed run by run
   // by the probe kernel itself, never by this fragment.
   return FragmentBuilder{FragmentKind::rle_probe_residual}
-    .set_columns(FragmentSide::secondary,
+    .set_columns(FragmentSide::primary,
                  {ColumnDescriptor{.type       = DataType{DataType::INT64},
                                    .value_spec = rle_spec(linear_spec(), plain_spec())},
                   ColumnDescriptor{.type = DataType{DataType::DATE}},
                   ColumnDescriptor{.type = DataType{DataType::DATE}}})
-    .bind("commitdate", 1, FragmentSide::secondary)
-    .bind("receiptdate", 2, FragmentSide::secondary)
+    .bind("commitdate", 1, FragmentSide::primary)
+    .bind("receiptdate", 2, FragmentSide::primary)
     .set_body("  return commitdate < receiptdate;")
     .render("rle_probe_residual.cu");
 }
@@ -809,52 +809,45 @@ inline NvrtcSource make_int64_compound_hasher_source(std::string const& function
     .render("row_hash_left.cu");
 }
 
-// Single-column INT64 equality predicate on the distinct-key probe kernel's dual-index ABI. The
-// left (probe) key is read from global at the absolute row -- through the column's position list
-// when `left_resolve_pos_list` is set; the right (build) key comes from the materialized (dense)
-// concatenated build at the absolute build row.
-inline NvrtcSource make_eq_predicate_source(std::vector<ColumnDescriptor> left_descriptors,
-                                            std::vector<ColumnDescriptor> right_descriptors,
-                                            SizeType left_col,
-                                            SizeType right_col)
+// Single-column INT64 equality predicate for a build-right join.
+inline NvrtcSource make_eq_predicate_source(std::vector<ColumnDescriptor> probe_descriptors,
+                                            std::vector<ColumnDescriptor> build_descriptors,
+                                            SizeType probe_col,
+                                            SizeType build_col)
 {
   return FragmentBuilder{FragmentKind::join_row_predicate}
-    .set_columns(FragmentSide::primary, std::move(left_descriptors))
-    .set_columns(FragmentSide::secondary, std::move(right_descriptors))
-    .bind("left_key", left_col, FragmentSide::primary)
-    .bind("right_key", right_col, FragmentSide::secondary)
-    .set_body("  return left_key == right_key;")
+    .set_columns(FragmentSide::primary, std::move(probe_descriptors))
+    .set_columns(FragmentSide::secondary, std::move(build_descriptors))
+    .bind("probe_key", probe_col, FragmentSide::primary)
+    .bind("build_key", build_col, FragmentSide::secondary)
+    .set_body("  return probe_key == build_key;")
     .render("row_predicate.cu");
 }
 
-// Compound equality predicate (left.a == right.a AND left.b == right.b, all INT64) on the
-// distinct-key probe kernel's dual-index ABI, for FOR-bitpacked left key columns. join3 always
-// TMA-preloads both key columns, so the left keys are decoded from the staged shared tile via
-// `decode_for_bitpack_staged_data`; the right keys come from the uncompressed, materialized
-// (dense) concatenated build.
+// Compound INT64 equality predicate with staged FOR-bitpacked probe keys.
 inline NvrtcSource make_compound_eq_predicate_source(
-  std::vector<ColumnDescriptor> left_descriptors,
-  std::vector<SizeType> left_preload_columns,
-  std::vector<ColumnDescriptor> right_descriptors,
-  SizeType left_a,
-  SizeType right_a,
-  SizeType left_b,
-  SizeType right_b)
+  std::vector<ColumnDescriptor> probe_descriptors,
+  std::vector<SizeType> probe_preload_columns,
+  std::vector<ColumnDescriptor> build_descriptors,
+  SizeType probe_a,
+  SizeType build_a,
+  SizeType probe_b,
+  SizeType build_b)
 {
   FragmentBuilder builder{FragmentKind::join_row_predicate};
   builder
     .set_columns(
-      FragmentSide::primary, std::move(left_descriptors), std::move(left_preload_columns))
-    .set_columns(FragmentSide::secondary, std::move(right_descriptors));
-  builder.bind("la_key", left_a, FragmentSide::primary)
-    .bind("ra_key", right_a, FragmentSide::secondary);
+      FragmentSide::primary, std::move(probe_descriptors), std::move(probe_preload_columns))
+    .set_columns(FragmentSide::secondary, std::move(build_descriptors));
+  builder.bind("pa_key", probe_a, FragmentSide::primary)
+    .bind("ba_key", build_a, FragmentSide::secondary);
   return builder
-    .set_body(std::format("  if (la_key != ra_key) {{ return false; }}\n"
+    .set_body(std::format("  if (pa_key != ba_key) {{ return false; }}\n"
                           "{}"
                           "{}"
-                          "  return lb_key == rb_key;",
-                          builder.declare("lb_key", left_b, FragmentSide::primary),
-                          builder.declare("rb_key", right_b, FragmentSide::secondary)))
+                          "  return pb_key == bb_key;",
+                          builder.declare("pb_key", probe_b, FragmentSide::primary),
+                          builder.declare("bb_key", build_b, FragmentSide::secondary)))
     .render("row_predicate.cu");
 }
 
@@ -1280,7 +1273,7 @@ inline NvrtcSource make_lineitem_supplier_predicate_source()
     .render("row_predicate.cu");
 }
 
-// The lineitem-orders semi-join predicate is on the legacy interleaved ABI.
+// The lineitem-orders semi-join predicate uses physical (probe, build) order.
 inline std::string const orders_f_equal_predicate_src = R"(
 #include <dbcompiler/nvrtc/row_hasher.cuh>
 #include <dbcompiler/nvrtc/string_view.cuh>
@@ -1288,18 +1281,19 @@ inline std::string const orders_f_equal_predicate_src = R"(
 
 using namespace dbcompiler;
 
-extern "C" __device__ unsigned int row_predicate(ColumnLayout const* left_cols,
-                                         void const* left_shared,
-                                         unsigned int left_local_idx, unsigned int left_global_idx,
-                                         ColumnLayout const* right_cols,
-                                         unsigned int right_row_idx) {
-  auto const* l_orderkey = static_cast<long long const*>(slot_ptr(left_cols, 0u));
-  auto const* o_orderkey = static_cast<long long const*>(slot_ptr(right_cols, 0u));
-  if (l_orderkey[left_global_idx] != o_orderkey[right_row_idx]) { return false; }
+extern "C" __device__ unsigned int row_predicate(ColumnLayout const* probe_cols,
+                                         void const* probe_shared,
+                                         unsigned int probe_local_idx,
+                                         unsigned int probe_global_idx,
+                                         ColumnLayout const* build_cols,
+                                         unsigned int build_row_idx) {
+  auto const* l_orderkey = static_cast<long long const*>(slot_ptr(build_cols, 0u));
+  auto const* o_orderkey = static_cast<long long const*>(slot_ptr(probe_cols, 0u));
+  if (l_orderkey[build_row_idx] != o_orderkey[probe_global_idx]) { return false; }
   unsigned long long const status =
-    static_cast<unsigned long long const*>(slot_ptr(right_cols, 1u))[right_row_idx];
+    static_cast<unsigned long long const*>(slot_ptr(probe_cols, 1u))[probe_global_idx];
   if (string_length(status) != 1) { return false; }
-  return string_chars(status, static_cast<char const*>(slot_ptr(right_cols, 2u)))[0] == 'F';
+  return string_chars(status, static_cast<char const*>(slot_ptr(probe_cols, 2u)))[0] == 'F';
 }
 )";
 
@@ -1317,10 +1311,10 @@ extern "C" __device__ unsigned int rle_probe_hash(long long run_value) {
 inline NvrtcSource make_exists_rle_residual_source()
 {
   return FragmentBuilder{FragmentKind::rle_probe_residual}
-    .set_columns(FragmentSide::primary, l1_candidate_descriptors())
-    .set_columns(FragmentSide::secondary, lineitem_descriptors())
-    .bind("l1_suppkey", 1, FragmentSide::primary)
-    .bind("l2_suppkey", 1, FragmentSide::secondary)
+    .set_columns(FragmentSide::primary, lineitem_descriptors())
+    .set_columns(FragmentSide::secondary, l1_candidate_descriptors())
+    .bind("l1_suppkey", 1, FragmentSide::secondary)
+    .bind("l2_suppkey", 1, FragmentSide::primary)
     .set_body("  return l1_suppkey != l2_suppkey;")
     .render("rle_probe_residual.cu");
 }
@@ -1328,17 +1322,17 @@ inline NvrtcSource make_exists_rle_residual_source()
 inline NvrtcSource make_not_exists_rle_residual_source()
 {
   FragmentBuilder builder{FragmentKind::rle_probe_residual};
-  builder.set_columns(FragmentSide::primary, l1_candidate_descriptors())
-    .set_columns(FragmentSide::secondary, lineitem_descriptors())
-    .bind("l1_suppkey", 1, FragmentSide::primary)
-    .bind("l3_suppkey", 1, FragmentSide::secondary);
+  builder.set_columns(FragmentSide::primary, lineitem_descriptors())
+    .set_columns(FragmentSide::secondary, l1_candidate_descriptors())
+    .bind("l1_suppkey", 1, FragmentSide::secondary)
+    .bind("l3_suppkey", 1, FragmentSide::primary);
   return builder
     .set_body(std::format("  if (l1_suppkey == l3_suppkey) {{ return false; }}\n"
                           "{}"
                           "{}"
                           "  return l3_receiptdate > l3_commitdate;",
-                          builder.declare("l3_commitdate", 2, FragmentSide::secondary),
-                          builder.declare("l3_receiptdate", 3, FragmentSide::secondary)))
+                          builder.declare("l3_commitdate", 2, FragmentSide::primary),
+                          builder.declare("l3_receiptdate", 3, FragmentSide::primary)))
     .render("rle_probe_residual.cu");
 }
 

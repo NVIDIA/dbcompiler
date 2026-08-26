@@ -71,8 +71,8 @@ constexpr int orderdate_hi = 8674;
 //
 // lineitem projection:
 // col 0 l_orderkey (int64, RLE encoded)
-// col 1 l_commitdate (DATE/int32)
-// col 2 l_receiptdate (DATE/int32)
+// col 1 l_commitdate (DATE/int32, FOR-bitpacked)
+// col 2 l_receiptdate (DATE/int32, FOR-bitpacked)
 
 using dbcompiler::CodecSpec;
 using dbcompiler::ColumnDescriptor;
@@ -148,8 +148,8 @@ std::vector<ColumnDescriptor> lineitem_probe_descriptors(
   std::shared_ptr<CodecSpec const> const& orderkey_spec)
 {
   return {ColumnDescriptor{.type = DataType{DataType::INT64}, .value_spec = orderkey_spec},
-          ColumnDescriptor{.type = DataType{DataType::DATE}},
-          ColumnDescriptor{.type = DataType{DataType::DATE}}};
+          ColumnDescriptor{.type = DataType{DataType::DATE}, .value_spec = for_bitpack_spec()},
+          ColumnDescriptor{.type = DataType{DataType::DATE}, .value_spec = for_bitpack_spec()}};
 }
 
 // The residual runs per candidate run-member: l_commitdate (probe col 1) < l_receiptdate (col 2).
@@ -158,9 +158,9 @@ dbcompiler::NvrtcSource make_rle_probe_residual_source(
   std::shared_ptr<CodecSpec const> const& orderkey_spec)
 {
   return FragmentBuilder{FragmentKind::rle_probe_residual}
-    .set_columns(FragmentSide::secondary, lineitem_probe_descriptors(orderkey_spec))
-    .bind("commitdate", 1, FragmentSide::secondary)
-    .bind("receiptdate", 2, FragmentSide::secondary)
+    .set_columns(FragmentSide::primary, lineitem_probe_descriptors(orderkey_spec))
+    .bind("commitdate", 1, FragmentSide::primary)
+    .bind("receiptdate", 2, FragmentSide::primary)
     .set_body("  return commitdate < receiptdate;")
     .render("rle_probe_residual.cu");
 }
@@ -300,14 +300,15 @@ int main(int argc, char** argv)
     mr,
     storage_mr);
 
-  // Load l_orderkey as RLE with LINEAR-encoded run values. The date columns remain dense for the
-  // probe's per-row predicate.
+  // Load l_orderkey as RLE with LINEAR run values and the date columns as whole-column FOR.
   dbcompiler::queries::register_and_load_tpch(
     &catalog,
     "lineitem",
     {"l_orderkey", "l_commitdate", "l_receiptdate"},
     {dbcompiler::queries::tpch_table_path(cmd_arguments->dataset_path, "lineitem.parquet")},
-    {orderkey_encoding, ColumnEncoding{}, ColumnEncoding{}},
+    {orderkey_encoding,
+     ColumnEncoding{.value_spec = for_bitpack_spec()},
+     ColumnEncoding{.value_spec = for_bitpack_spec()}},
     /*soft_row_limit=*/load_chunk_rows,
     /*identifier_type=*/DataType::INT64,
     stream,
@@ -335,7 +336,8 @@ int main(int argc, char** argv)
     make_comparator_source(groupby_key_descriptors()),
     dbcompiler::NvrtcSource{count_init_src, "aggregate_init.cu"},
     make_local_update_source(),
-    make_local_extract_source());
+    make_local_extract_source(),
+    /*use_preagg=*/true);
   dbcompiler::GlobalGroupbyCodeContainer global_code(
     make_hasher_source(partial_descriptors()),
     make_comparator_source(partial_descriptors()),

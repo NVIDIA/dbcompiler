@@ -12,6 +12,7 @@
 
 #include <dbcompiler/error.hpp>
 #include <dbcompiler/operator/project.hpp>
+#include <dbcompiler/plan/tma_preload.hpp>
 #include <dbcompiler/table/column.hpp>
 #include <dbcompiler/table/table.hpp>
 #include <dbcompiler/utilities/device.hpp>
@@ -85,7 +86,7 @@ ProjectOperator::ProjectOperator(ProjectCodeContainer const* code,
   DBCOMPILER_EXPECTS((code_ != nullptr) == !computed_column_types_.empty(),
                      "ProjectOperator: generated code and computed columns must be provided "
                      "together");
-  DBCOMPILER_EXPECTS(tile_rows_ % 128 == 0 && tile_rows_ >= project_block_size,
+  DBCOMPILER_EXPECTS(is_valid_preload_tile_rows(tile_rows_) && tile_rows_ >= project_block_size,
                      "ProjectOperator: tile_rows must be a positive multiple of 128 and >= the "
                      "kernel block size");
 

@@ -196,10 +196,10 @@ TEST_F(DistinctKeyInnerJoinTest, TmaPreloadDenseTailTile)
   EXPECT_EQ(zip_sorted(preloaded[0], preloaded[1]), expected);
 }
 
-// Preload with a non-default tile depth over more rows than one tile holds, so the grid-stride tile
-// loop spans multiple staged tiles (256-row tiles over 300 probe rows). Result must match
-// no-preload.
-TEST_F(DistinctKeyInnerJoinTest, TmaPreloadMultiTile)
+// Preload with a non-default tile depth over more rows than one tile holds, so the probe rows span
+// a tile boundary and the last tile is partial (256-row tiles over 300 probe rows). Result must
+// match no-preload.
+TEST_F(DistinctKeyInnerJoinTest, TmaPreloadAcrossTileBoundary)
 {
   std::vector<int32_t> build_keys(128), build_vals(128);
   for (int i = 0; i < 128; ++i) {
@@ -228,7 +228,7 @@ TEST_F(DistinctKeyInnerJoinTest, TmaPreloadMultiTile)
                               tile_rows);
   };
   auto const no_preload = run({}, dbcompiler::default_tma_preload_tile_rows);
-  auto const preloaded  = run({0}, 256);  // 300 rows > 256 -> spans multiple staged tiles
+  auto const preloaded  = run({0}, 256);  // 300 rows > 256 -> spans a tile boundary
   EXPECT_EQ(preloaded[0].size(), 300u);   // every probe row matches
   EXPECT_EQ(zip_sorted(preloaded[0], preloaded[1]), zip_sorted(no_preload[0], no_preload[1]));
 }
@@ -236,7 +236,7 @@ TEST_F(DistinctKeyInnerJoinTest, TmaPreloadMultiTile)
 // TMA-preload a FOR-bitpack-encoded probe key column: staging copies the packed payload and the
 // hasher/predicate decode it from the staged shared tile via read_probe_row_for_bitpack (the path
 // tpch_q9_compressed exercises on join3's l_suppkey/l_partkey). Keys span a wide range so the
-// FOR-bitpack width is several bits, and 400 rows span multiple 128-row tiles. Result must match
+// FOR-bitpack width is several bits, and 400 rows span a 256-row tile boundary. Result must match
 // the no-preload path (decode from global).
 TEST_F(DistinctKeyInnerJoinTest, TmaPreloadForBitpackColumn)
 {
@@ -273,7 +273,7 @@ TEST_F(DistinctKeyInnerJoinTest, TmaPreloadForBitpackColumn)
       tile_rows);
   };
   auto const no_preload = run({}, dbcompiler::default_tma_preload_tile_rows);
-  auto const preloaded  = run({0}, 256);  // 400 rows > 256 -> spans multiple staged tiles
+  auto const preloaded  = run({0}, 256);  // 400 rows > 256 -> spans a tile boundary
   EXPECT_EQ(zip_sorted(preloaded[0], preloaded[1]), zip_sorted(no_preload[0], no_preload[1]));
 }
 

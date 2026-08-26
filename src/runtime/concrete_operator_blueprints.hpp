@@ -102,7 +102,9 @@ class ReusableMaterializeBlueprint : public OperatorBlueprint {
 
 class FilterBlueprint : public OperatorBlueprint {
  public:
-  FilterBlueprint(NvvmSource predicate_source, std::vector<PipelineId> input_storage_dependencies);
+  FilterBlueprint(NvvmSource predicate_source,
+                  std::vector<PipelineId> input_storage_dependencies,
+                  SizeType tile_rows);
 
   [[nodiscard]] CodeContainer* code_container() override;
   [[nodiscard]] std::vector<PipelineId> execution_dependencies() const override;
@@ -111,6 +113,7 @@ class FilterBlueprint : public OperatorBlueprint {
  private:
   std::unique_ptr<FilterCodeContainer> code_;
   std::vector<PipelineId> input_storage_dependencies_;
+  SizeType tile_rows_;
 };
 
 class MaterializeBlueprint : public OperatorBlueprint {
@@ -131,7 +134,8 @@ class ProjectBlueprint : public OperatorBlueprint {
   explicit ProjectBlueprint(std::vector<SizeType> column_indices);
   ProjectBlueprint(NvvmSource source,
                    std::vector<ProjectColumn> output_columns,
-                   std::vector<DataType> computed_column_types);
+                   std::vector<DataType> computed_column_types,
+                   SizeType tile_rows);
 
   [[nodiscard]] CodeContainer* code_container() override;
   [[nodiscard]] std::unique_ptr<Operator> make_operator(RunContext const& context) const override;
@@ -140,6 +144,7 @@ class ProjectBlueprint : public OperatorBlueprint {
   std::vector<ProjectColumn> output_columns_;
   std::vector<DataType> computed_column_types_;
   std::unique_ptr<ProjectCodeContainer> code_;
+  SizeType tile_rows_;
 };
 
 class JoinBuildBlueprint : public OperatorBlueprint {
@@ -171,7 +176,8 @@ class SemiJoinBuildRightProbeBlueprint : public OperatorBlueprint {
   SemiJoinBuildRightProbeBlueprint(NvvmSource left_hasher_source,
                                    NvvmSource predicate_source,
                                    PipelineId build_pipeline_id,
-                                   std::vector<PipelineId> input_storage_dependencies);
+                                   std::vector<PipelineId> input_storage_dependencies,
+                                   SizeType tile_rows);
 
   [[nodiscard]] CodeContainer* code_container() override;
   [[nodiscard]] std::vector<PipelineId> execution_dependencies() const override;
@@ -181,6 +187,7 @@ class SemiJoinBuildRightProbeBlueprint : public OperatorBlueprint {
   PipelineId build_pipeline_id_;
   std::vector<PipelineId> input_storage_dependencies_;
   std::unique_ptr<SemiJoinBuildRightProbeCodeContainer> code_;
+  SizeType tile_rows_;
 };
 
 class AntiJoinBuildRightProbeBlueprint : public OperatorBlueprint {
@@ -188,7 +195,8 @@ class AntiJoinBuildRightProbeBlueprint : public OperatorBlueprint {
   AntiJoinBuildRightProbeBlueprint(NvvmSource left_hasher_source,
                                    NvvmSource predicate_source,
                                    PipelineId build_pipeline_id,
-                                   std::vector<PipelineId> input_storage_dependencies);
+                                   std::vector<PipelineId> input_storage_dependencies,
+                                   SizeType tile_rows);
 
   [[nodiscard]] CodeContainer* code_container() override;
   [[nodiscard]] std::vector<PipelineId> execution_dependencies() const override;
@@ -198,6 +206,7 @@ class AntiJoinBuildRightProbeBlueprint : public OperatorBlueprint {
   PipelineId build_pipeline_id_;
   std::vector<PipelineId> input_storage_dependencies_;
   std::unique_ptr<AntiJoinBuildRightProbeCodeContainer> code_;
+  SizeType tile_rows_;
 };
 
 class SemiJoinBuildLeftProbeBlueprint : public OperatorBlueprint {
@@ -205,7 +214,8 @@ class SemiJoinBuildLeftProbeBlueprint : public OperatorBlueprint {
   SemiJoinBuildLeftProbeBlueprint(NvvmSource right_hasher_source,
                                   NvvmSource predicate_source,
                                   PipelineId build_pipeline_id,
-                                  std::vector<PipelineId> input_storage_dependencies);
+                                  std::vector<PipelineId> input_storage_dependencies,
+                                  SizeType tile_rows);
 
   [[nodiscard]] CodeContainer* code_container() override;
   [[nodiscard]] bool is_pipeline_sink() const override;
@@ -216,6 +226,7 @@ class SemiJoinBuildLeftProbeBlueprint : public OperatorBlueprint {
   PipelineId build_pipeline_id_;
   std::vector<PipelineId> input_storage_dependencies_;
   std::unique_ptr<SemiJoinBuildLeftProbeCodeContainer> code_;
+  SizeType tile_rows_;
 };
 
 // Run-oriented replacement for `SemiJoinBuildLeftProbeBlueprint`, shared by semi and anti joins
@@ -283,7 +294,8 @@ class InnerJoinProbeBlueprint : public OperatorBlueprint {
                           NvvmSource predicate_source,
                           PipelineId build_pipeline_id,
                           InnerJoinStrategy strategy,
-                          std::vector<PipelineId> input_storage_dependencies);
+                          std::vector<PipelineId> input_storage_dependencies,
+                          SizeType tile_rows);
 
   [[nodiscard]] CodeContainer* code_container() override;
   [[nodiscard]] std::vector<PipelineId> execution_dependencies() const override;
@@ -295,6 +307,7 @@ class InnerJoinProbeBlueprint : public OperatorBlueprint {
   std::vector<PipelineId> input_storage_dependencies_;
   std::unique_ptr<DistinctKeyInnerJoinProbeCodeContainer> distinct_code_;
   std::unique_ptr<GenericInnerJoinProbeCodeContainer> generic_code_;
+  SizeType tile_rows_;
 };
 
 class LocalGroupbyBlueprint : public OperatorBlueprint {
@@ -302,7 +315,8 @@ class LocalGroupbyBlueprint : public OperatorBlueprint {
   LocalGroupbyBlueprint(LocalGroupbyBitcode bitcode,
                         bool use_preagg,
                         bool use_dict_preagg,
-                        std::vector<PipelineId> input_storage_dependencies);
+                        std::vector<PipelineId> input_storage_dependencies,
+                        SizeType tile_rows);
 
   [[nodiscard]] CodeContainer* code_container() override;
   [[nodiscard]] std::vector<PipelineId> execution_dependencies() const override;
@@ -315,13 +329,15 @@ class LocalGroupbyBlueprint : public OperatorBlueprint {
   std::vector<DataType> key_column_types_;
   std::vector<DataType> partial_column_types_;
   std::vector<PipelineId> input_storage_dependencies_;
+  SizeType tile_rows_;
 };
 
 class GlobalGroupbyBlueprint : public OperatorBlueprint {
  public:
   GlobalGroupbyBlueprint(GlobalGroupbyBitcode bitcode,
                          std::vector<PipelineId> input_storage_dependencies,
-                         SizeType cardinality_upper_bound = 0);
+                         SizeType cardinality_upper_bound,
+                         SizeType tile_rows);
 
   [[nodiscard]] CodeContainer* code_container() override;
   [[nodiscard]] bool is_pipeline_sink() const override;
@@ -336,12 +352,15 @@ class GlobalGroupbyBlueprint : public OperatorBlueprint {
   std::vector<DataType> final_column_types_;
   std::vector<PipelineId> input_storage_dependencies_;
   SizeType cardinality_upper_bound_;
+  SizeType tile_rows_;
   std::unique_ptr<GlobalGroupbyCodeContainer> code_;
 };
 
 class ReduceBlueprint : public OperatorBlueprint {
  public:
-  ReduceBlueprint(ReduceBitcode bitcode, std::vector<PipelineId> input_storage_dependencies);
+  ReduceBlueprint(ReduceBitcode bitcode,
+                  std::vector<PipelineId> input_storage_dependencies,
+                  SizeType tile_rows);
 
   [[nodiscard]] CodeContainer* code_container() override;
   [[nodiscard]] bool is_pipeline_sink() const override;
@@ -354,6 +373,7 @@ class ReduceBlueprint : public OperatorBlueprint {
   std::vector<DataType> output_column_types_;
   std::vector<PipelineId> input_storage_dependencies_;
   std::unique_ptr<ReduceCodeContainer> code_;
+  SizeType tile_rows_;
 };
 
 /**

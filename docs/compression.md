@@ -158,6 +158,8 @@ The generated access path currently supports plain, FOR-bitpacked, and LINEAR va
 
 A `sequential` codec has no generated read. A column may still declare and carry one, but emitting a read for it requires materialization first. A nested `delta_bitpack` leaf remains valid because its owner restores it before use.
 
+Shared-memory staging copies row-addressable payload bytes without decoding them. A column reached through a position list stages its indices; otherwise it stages fixed-width values of at most eight bytes. Nullable columns, RLE position lists, RLE or delta-bitpacked value streams, and variable-length values without a position list cannot be staged.
+
 ## Where decoding is placed
 
 For consumers expressed through `AccessClass`, lowering compares the demand with the column's current class. `materialize_if_needed` inserts a `MaterializeBlueprint` only when the current encoding does not meet that demand, then updates the descriptor to the planned result.

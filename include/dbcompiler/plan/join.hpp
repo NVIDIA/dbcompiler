@@ -15,6 +15,7 @@
 #include <dbcompiler/error.hpp>
 #include <dbcompiler/plan/base.hpp>
 #include <dbcompiler/plan/expression.hpp>
+#include <dbcompiler/plan/tma_preload.hpp>
 
 #include <memory>
 #include <string>
@@ -61,18 +62,28 @@ class EqualityJoinNode : public PlanNode {
 
   [[nodiscard]] Expression const* residual_predicate() const { return residual_predicate_.get(); }
 
+  /// Left-input TMA config, supported when the join builds from the right.
+  [[nodiscard]] TmaPreloadConfig const& left_preload() const { return left_preload_; }
+
+  /// Right-input TMA config, supported when the join builds from the left.
+  [[nodiscard]] TmaPreloadConfig const& right_preload() const { return right_preload_; }
+
  protected:
   EqualityJoinNode(std::string_view node_name,
                    std::shared_ptr<PlanNode const> left,
                    std::shared_ptr<PlanNode const> right,
                    std::vector<std::shared_ptr<Expression const>> left_keys,
                    std::vector<std::shared_ptr<Expression const>> right_keys,
-                   std::shared_ptr<Expression const> residual_predicate)
+                   std::shared_ptr<Expression const> residual_predicate,
+                   TmaPreloadConfig left_preload  = {},
+                   TmaPreloadConfig right_preload = {})
     : left_{std::move(left)},
       right_{std::move(right)},
       left_keys_{std::move(left_keys)},
       right_keys_{std::move(right_keys)},
-      residual_predicate_{std::move(residual_predicate)}
+      residual_predicate_{std::move(residual_predicate)},
+      left_preload_{std::move(left_preload)},
+      right_preload_{std::move(right_preload)}
   {
     std::string const prefix{node_name};
     if (left_ == nullptr) { throw LogicError{prefix + " left input must not be null"}; }
@@ -98,6 +109,8 @@ class EqualityJoinNode : public PlanNode {
   std::vector<std::shared_ptr<Expression const>> left_keys_;
   std::vector<std::shared_ptr<Expression const>> right_keys_;
   std::shared_ptr<Expression const> residual_predicate_;
+  TmaPreloadConfig left_preload_;
+  TmaPreloadConfig right_preload_;
 };
 
 }  // namespace dbcompiler

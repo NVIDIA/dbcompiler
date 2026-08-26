@@ -48,6 +48,7 @@ from dbcompiler.expression import (
     year,
 )
 from dbcompiler.plan import (
+    DEFAULT_PRELOAD_TILE_ROWS,
     Aggregate,
     AggregationNode,
     AntiJoinNode,
@@ -79,6 +80,7 @@ __all__ = [
     "AntiJoinNode",
     "BinaryOperator",
     "ColumnEncoding",
+    "DEFAULT_PRELOAD_TILE_ROWS",
     "CompiledQuery",
     "DataType",
     "Expression",

@@ -33,8 +33,10 @@ ProjectNode::ProjectNode(std::shared_ptr<PlanNode const> input,
 {
 }
 
-ProjectNode::ProjectNode(std::shared_ptr<PlanNode const> input, std::vector<Projection> projections)
-  : input_{std::move(input)}, projections_{std::move(projections)}
+ProjectNode::ProjectNode(std::shared_ptr<PlanNode const> input,
+                         std::vector<Projection> projections,
+                         TmaPreloadConfig preload)
+  : input_{std::move(input)}, projections_{std::move(projections)}, preload_{std::move(preload)}
 {
   DBCOMPILER_EXPECTS(input_ != nullptr, "ProjectNode input must not be null");
   DBCOMPILER_EXPECTS(!projections_.empty(), "ProjectNode must produce at least one column");
@@ -56,6 +58,8 @@ PlanNode const& ProjectNode::input() const { return *input_; }
 
 std::vector<ProjectNode::Projection> const& ProjectNode::projections() const
 { return projections_; }
+
+TmaPreloadConfig const& ProjectNode::preload() const { return preload_; }
 
 bool ProjectNode::is_index_only() const
 {

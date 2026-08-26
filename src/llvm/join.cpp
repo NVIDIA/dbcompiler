@@ -147,11 +147,12 @@ void emit_row_hash(llvm::Module& module,
 }
 
 void emit_row_predicate(llvm::Module& module,
-                        std::vector<KeyColumn> const& left_keys,
-                        std::vector<KeyColumn> const& right_keys,
+                        std::vector<KeyColumn> const& probe_keys,
+                        std::vector<KeyColumn> const& build_keys,
                         Expression const* residual_predicate,
-                        std::vector<std::optional<AccessPlan>> const& left_access_plans,
-                        std::vector<std::optional<AccessPlan>> const& right_access_plans)
+                        std::vector<std::optional<AccessPlan>> const& probe_access_plans,
+                        std::vector<std::optional<AccessPlan>> const& build_access_plans,
+                        JoinProbeSide probe_side)
 {
   llvm::LLVMContext& context        = module.getContext();
   llvm::Type* i32_type              = llvm::Type::getInt32Ty(context);
@@ -164,56 +165,60 @@ void emit_row_predicate(llvm::Module& module,
     function_type, llvm::Function::ExternalLinkage, "row_predicate", &module);
 
   llvm::Function::arg_iterator arguments = function->arg_begin();
-  llvm::Value* left_columns              = &*arguments++;
-  left_columns->setName("left_cols");
-  llvm::Value* left_shared_base = &*arguments++;
-  left_shared_base->setName("left_shared");
-  llvm::Value* left_local_idx = &*arguments++;
-  left_local_idx->setName("left_local_idx");
-  llvm::Value* left_global_idx = &*arguments++;
-  left_global_idx->setName("left_global_idx");
-  llvm::Value* right_columns = &*arguments++;
-  right_columns->setName("right_cols");
-  llvm::Value* right_row_idx = &*arguments++;
-  right_row_idx->setName("right_row_idx");
+  llvm::Value* probe_columns             = &*arguments++;
+  probe_columns->setName("probe_cols");
+  llvm::Value* probe_shared_base = &*arguments++;
+  probe_shared_base->setName("probe_shared");
+  llvm::Value* probe_local_idx = &*arguments++;
+  probe_local_idx->setName("probe_local_idx");
+  llvm::Value* probe_global_idx = &*arguments++;
+  probe_global_idx->setName("probe_global_idx");
+  llvm::Value* build_columns = &*arguments++;
+  build_columns->setName("build_cols");
+  llvm::Value* build_row_idx = &*arguments++;
+  build_row_idx->setName("build_row_idx");
 
   llvm::BasicBlock* entry = llvm::BasicBlock::Create(context, "entry", function);
   llvm::IRBuilder<> builder{entry};
-  DualIndexAccess left_access{
-    left_columns, left_shared_base, left_local_idx, left_global_idx, left_access_plans};
-  DualIndexAccess right_access{right_columns,
+  DualIndexAccess probe_access{
+    probe_columns, probe_shared_base, probe_local_idx, probe_global_idx, probe_access_plans};
+  DualIndexAccess build_access{build_columns,
                                llvm::ConstantPointerNull::get(pointer_type),
-                               right_row_idx,
-                               right_row_idx,
-                               right_access_plans};
+                               build_row_idx,
+                               build_row_idx,
+                               build_access_plans};
+  // Residual expressions still use logical left/right sides.
+  bool const probe_is_left            = probe_side == JoinProbeSide::left;
+  DualIndexAccess const& left_access  = probe_is_left ? probe_access : build_access;
+  DualIndexAccess const& right_access = probe_is_left ? build_access : probe_access;
 
-  bool const needs_no_match_block = left_keys.size() > 1 || residual_predicate != nullptr;
+  bool const needs_no_match_block = probe_keys.size() > 1 || residual_predicate != nullptr;
   llvm::BasicBlock* no_match_block =
     needs_no_match_block ? llvm::BasicBlock::Create(context, "join_no_match", function) : nullptr;
   llvm::Function* string_equal_helper = nullptr;
   llvm::Value* keys_match             = emit_short_circuit_and_terms(
     builder,
-    left_keys.size(),
+    probe_keys.size(),
     no_match_block,
     "join_next_key",
     [&](std::size_t key_idx) -> llvm::Value* {
-      KeyColumn const& left_key  = left_keys[key_idx];
-      KeyColumn const& right_key = right_keys[key_idx];
-      ColumnRefExpression const left_column{left_key.column_idx, left_key.type};
-      ColumnRefExpression const right_column{right_key.column_idx, right_key.type};
-      llvm::Value* left_value  = left_access.emit_column_data(builder, left_column);
-      llvm::Value* right_value = right_access.emit_column_data(builder, right_column);
-      if (left_key.type.type_id() != DataType::STRING) {
-        return builder.CreateICmpEQ(left_value, right_value, "key_equal");
+      KeyColumn const& probe_key = probe_keys[key_idx];
+      KeyColumn const& build_key = build_keys[key_idx];
+      ColumnRefExpression const probe_column{probe_key.column_idx, probe_key.type};
+      ColumnRefExpression const build_column{build_key.column_idx, build_key.type};
+      llvm::Value* probe_value = probe_access.emit_column_data(builder, probe_column);
+      llvm::Value* build_value = build_access.emit_column_data(builder, build_column);
+      if (probe_key.type.type_id() != DataType::STRING) {
+        return builder.CreateICmpEQ(probe_value, build_value, "key_equal");
       }
 
       if (string_equal_helper == nullptr) {
         string_equal_helper = emit_string_column_equal(module);
       }
-      llvm::Value* left_varlen  = left_access.emit_column_varlen_slot_ptr(builder, left_column);
-      llvm::Value* right_varlen = right_access.emit_column_varlen_slot_ptr(builder, right_column);
+      llvm::Value* probe_varlen = probe_access.emit_column_varlen_slot_ptr(builder, probe_column);
+      llvm::Value* build_varlen = build_access.emit_column_varlen_slot_ptr(builder, build_column);
       return builder.CreateCall(string_equal_helper,
-                                {left_value, left_varlen, right_value, right_varlen},
+                                {probe_value, probe_varlen, build_value, build_varlen},
                                 "string_key_equal");
     });
 
@@ -307,7 +312,8 @@ EqualityJoinBitcode emit_equality_join(
   Expression const* residual_predicate,
   std::vector<ColumnDescriptor> const& left_columns,
   std::vector<ColumnDescriptor> const& right_columns,
-  std::vector<SizeType> const& left_preload_columns)
+  JoinProbeSide probe_side,
+  std::vector<SizeType> const& probe_preload_columns)
 {
   DBCOMPILER_EXPECTS(!left_keys.empty(), "equality join must have at least one key");
   DBCOMPILER_EXPECTS(left_keys.size() == right_keys.size(),
@@ -320,25 +326,33 @@ EqualityJoinBitcode emit_equality_join(
                        "equality-join paired key types must match");
   }
 
+  bool const probe_is_left = probe_side == JoinProbeSide::left;
+  std::vector<SizeType> const no_preload_columns;
+  std::vector<SizeType> const& left_preload_columns =
+    probe_is_left ? probe_preload_columns : no_preload_columns;
+  std::vector<SizeType> const& right_preload_columns =
+    probe_is_left ? no_preload_columns : probe_preload_columns;
   std::vector<std::optional<AccessPlan>> const left_access_plans =
     make_access_plans(left_columns, left_preload_columns);
   std::vector<std::optional<AccessPlan>> const right_access_plans =
-    make_access_plans(right_columns, {});
+    make_access_plans(right_columns, right_preload_columns);
   NvvmSource left_hasher =
     emit_symbol_module("row_hash_left", left_preload_columns, [&](llvm::Module& module) {
       emit_row_hash(module, "row_hash_left", resolved_left_keys, left_access_plans);
     });
-  NvvmSource right_hasher = emit_symbol_module("row_hash_right", {}, [&](llvm::Module& module) {
-    emit_row_hash(module, "row_hash_right", resolved_right_keys, right_access_plans);
-  });
+  NvvmSource right_hasher =
+    emit_symbol_module("row_hash_right", right_preload_columns, [&](llvm::Module& module) {
+      emit_row_hash(module, "row_hash_right", resolved_right_keys, right_access_plans);
+    });
   NvvmSource predicate =
-    emit_symbol_module("row_predicate", left_preload_columns, [&](llvm::Module& module) {
+    emit_symbol_module("row_predicate", probe_preload_columns, [&](llvm::Module& module) {
       emit_row_predicate(module,
-                         resolved_left_keys,
-                         resolved_right_keys,
+                         probe_is_left ? resolved_left_keys : resolved_right_keys,
+                         probe_is_left ? resolved_right_keys : resolved_left_keys,
                          residual_predicate,
-                         left_access_plans,
-                         right_access_plans);
+                         probe_is_left ? left_access_plans : right_access_plans,
+                         probe_is_left ? right_access_plans : left_access_plans,
+                         probe_side);
     });
   return EqualityJoinBitcode{std::move(left_hasher), std::move(right_hasher), std::move(predicate)};
 }

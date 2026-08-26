@@ -14,6 +14,7 @@
 
 #include <dbcompiler/error.hpp>
 #include <dbcompiler/operator/filter.hpp>
+#include <dbcompiler/plan/tma_preload.hpp>
 #include <dbcompiler/table/pos_list.hpp>
 #include <dbcompiler/utilities/device.hpp>
 #include <dbcompiler/utilities/helper.hpp>
@@ -68,7 +69,7 @@ FilterOperator::FilterOperator(FilterCodeContainer const* code, SizeType tile_ro
 {
   // TMA bulk copies need 16B-aligned source offsets and 16B-sized transfers. Requiring
   // tile_rows to be a multiple of 128 makes each bitpacked tile start at a 16B boundary.
-  DBCOMPILER_EXPECTS(tile_rows_ > 0 && tile_rows_ % 128 == 0,
+  DBCOMPILER_EXPECTS(is_valid_preload_tile_rows(tile_rows_),
                      "FilterOperator: tile_rows must be a positive multiple of 128");
   // Tile >= block so no thread idles (each block filters one tile, grid-striding over its rows).
   DBCOMPILER_EXPECTS(tile_rows_ >= static_cast<SizeType>(filter_internal::block_size),

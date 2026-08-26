@@ -22,13 +22,16 @@ namespace dbcompiler {
 
 class Expression;
 
+/// Which logical input the probe kernel streams.
+enum class JoinProbeSide { left, right };
+
 /**
  * @brief Generated logical fragments consumed by equality-join build and probe operators.
  */
 struct EqualityJoinBitcode {
   NvvmSource left_hasher_source;   ///< Defines `row_hash_left`.
   NvvmSource right_hasher_source;  ///< Defines `row_hash_right`.
-  NvvmSource predicate_source;     ///< Defines 32-bit `row_predicate(left, right)`.
+  NvvmSource predicate_source;     ///< Defines 32-bit `row_predicate(probe, build)`.
 };
 
 /**
@@ -40,10 +43,8 @@ struct EqualityJoinBitcode {
  * Hashers and the predicate honor the supplied column descriptors, including position lists and
  * supported encodings. `row_predicate` returns a 32-bit zero or one at the external ABI boundary.
  *
- * `left_preload_columns` routes the logical-left hasher and the predicate's logical-left reads
- * through the staged shared-memory tile and is recorded on those two sources; the right hasher
- * always reads global memory. Pass it only for build-right joins -- the build-left probe and join
- * build kernels never stage a tile, and their containers reject sources compiled with one.
+ * `row_predicate` receives the probe side first and the build side second. `probe_side` maps those
+ * physical roles to the logical inputs; `probe_preload_columns` applies only to the probe.
  */
 [[nodiscard]] EqualityJoinBitcode emit_equality_join(
   std::vector<std::shared_ptr<Expression const>> const& left_keys,
@@ -51,7 +52,8 @@ struct EqualityJoinBitcode {
   Expression const* residual_predicate,
   std::vector<ColumnDescriptor> const& left_columns,
   std::vector<ColumnDescriptor> const& right_columns,
-  std::vector<SizeType> const& left_preload_columns = {});
+  JoinProbeSide probe_side                           = JoinProbeSide::left,
+  std::vector<SizeType> const& probe_preload_columns = {});
 
 /**
  * @brief Generated fragments consumed by a run-oriented build-left semi/anti join.

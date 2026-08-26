@@ -35,16 +35,13 @@ extern "C" __device__ uint32_t row_hash_probe(ColumnLayout const* cols,
                                               void const* shared_base,
                                               SizeType local_idx,
                                               SizeType global_idx);
-// Key equality AND any residual predicate, in logical (left, right) order. The left (probe) side
-// uses the dual-index ABI. The right (build) side is described by a `ColumnLayout` and is read at
-// the absolute build row (it is never preloaded). A row is included in the output iff this returns
-// nonzero.
-extern "C" __device__ uint32_t row_predicate(ColumnLayout const* left_cols,
-                                             void const* left_shared,
-                                             SizeType left_local_idx,
-                                             SizeType left_global_idx,
-                                             ColumnLayout const* right_cols,
-                                             SizeType right_row_idx);
+// Key equality and residual predicate in physical (probe, build) order.
+extern "C" __device__ uint32_t row_predicate(ColumnLayout const* probe_cols,
+                                             void const* probe_shared,
+                                             SizeType probe_local_idx,
+                                             SizeType probe_global_idx,
+                                             ColumnLayout const* build_cols,
+                                             SizeType build_row_idx);
 
 /**
  * @brief Probe one left chunk against a right table with unique keys, TMA-preloading probe tiles.

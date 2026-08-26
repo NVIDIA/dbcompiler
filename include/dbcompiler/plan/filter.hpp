@@ -15,6 +15,7 @@
 #include <dbcompiler/error.hpp>
 #include <dbcompiler/plan/base.hpp>
 #include <dbcompiler/plan/expression.hpp>
+#include <dbcompiler/plan/tma_preload.hpp>
 
 #include <memory>
 #include <utility>
@@ -26,8 +27,10 @@ namespace dbcompiler {
  */
 class FilterNode : public PlanNode {
  public:
-  FilterNode(std::shared_ptr<PlanNode const> input, std::shared_ptr<Expression const> predicate)
-    : input_{std::move(input)}, predicate_{std::move(predicate)}
+  FilterNode(std::shared_ptr<PlanNode const> input,
+             std::shared_ptr<Expression const> predicate,
+             TmaPreloadConfig preload = {})
+    : input_{std::move(input)}, predicate_{std::move(predicate)}, preload_{std::move(preload)}
   {
     DBCOMPILER_EXPECTS(input_ != nullptr, "FilterNode input must not be null");
     DBCOMPILER_EXPECTS(predicate_ != nullptr, "FilterNode predicate must not be null");
@@ -39,9 +42,12 @@ class FilterNode : public PlanNode {
 
   [[nodiscard]] Expression const& predicate() const { return *predicate_; }
 
+  [[nodiscard]] TmaPreloadConfig const& preload() const { return preload_; }
+
  private:
   std::shared_ptr<PlanNode const> input_;
   std::shared_ptr<Expression const> predicate_;
+  TmaPreloadConfig preload_;
 };
 
 }  // namespace dbcompiler

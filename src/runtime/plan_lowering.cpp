@@ -36,6 +36,7 @@
 #include <dbcompiler/plan/semi_join.hpp>
 #include <dbcompiler/plan/sort.hpp>
 #include <dbcompiler/plan/table_scan.hpp>
+#include <dbcompiler/plan/tma_preload.hpp>
 #include <dbcompiler/table/pos_list.hpp>
 
 #include <algorithm>
@@ -464,6 +465,68 @@ void validate_all_position_lists_composable(LoweredPlan const& plan, std::string
   }
 }
 
+void validate_tma_preload(LoweredPlan const& plan,
+                          TmaPreloadConfig const& preload,
+                          std::vector<SizeType> const& read_columns,
+                          std::string_view consumer)
+{
+  DBCOMPILER_EXPECTS(is_valid_preload_tile_rows(preload.tile_rows),
+                     "compile_plan: " + std::string{consumer} +
+                       " tile_rows must be a positive "
+                       "multiple of " +
+                       std::to_string(preload_tile_row_alignment) + ", but is " +
+                       std::to_string(preload.tile_rows));
+  for (SizeType position = 0; position < preload.columns.size(); ++position) {
+    SizeType const column_idx = preload.columns[position];
+    DBCOMPILER_EXPECTS(column_idx < plan.columns.size(),
+                       "compile_plan: " + std::string{consumer} + " cannot stage input column " +
+                         std::to_string(column_idx) +
+                         ", which is out of range of its input schema (" +
+                         std::to_string(plan.columns.size()) + " columns)");
+    std::string const refusal =
+      std::string{consumer} + " cannot stage " + describe_column(plan, column_idx);
+    DBCOMPILER_EXPECTS(
+      std::find(preload.columns.begin(), preload.columns.begin() + position, column_idx) ==
+        preload.columns.begin() + position,
+      "compile_plan: " + refusal + " twice");
+    DBCOMPILER_EXPECTS(
+      std::find(read_columns.begin(), read_columns.end(), column_idx) != read_columns.end(),
+      "compile_plan: " + refusal + ", which it does not read");
+    ColumnDescriptor const& column = plan.columns[column_idx];
+    DBCOMPILER_EXPECTS(!column.type.nullable(),
+                       "compile_plan: " + refusal +
+                         ", because it is nullable and a tile carries "
+                         "no validity mask",
+                       NotImplementedError);
+    std::string const unstageable = unstageable_reason(column);
+    DBCOMPILER_EXPECTS(unstageable.empty(),
+                       "compile_plan: " + refusal + ", which has " + unstageable,
+                       NotImplementedError);
+  }
+}
+
+void reject_tma_preload(TmaPreloadConfig const& preload,
+                        std::string_view consumer,
+                        std::string_view reason)
+{
+  DBCOMPILER_EXPECTS(preload.columns.empty(),
+                     "compile_plan: " + std::string{consumer} +
+                       " cannot stage a shared-memory tile because " + std::string{reason},
+                     NotImplementedError);
+}
+
+[[nodiscard]] std::vector<SizeType> union_columns(std::vector<SizeType> const& first,
+                                                  std::vector<SizeType> const& second)
+{
+  std::vector<SizeType> combined = first;
+  for (SizeType const column_idx : second) {
+    if (std::find(combined.begin(), combined.end(), column_idx) == combined.end()) {
+      combined.push_back(column_idx);
+    }
+  }
+  return combined;
+}
+
 /**
  * @brief Run-values encoding a run-oriented probe could read this key as, or nothing.
  *
@@ -843,10 +906,14 @@ LoweredPlan LoweringContext::lower_filter(FilterNode const& filter)
   predicate_reads.collect(&filter.predicate());
   prepare_columns_for_codegen(input, predicate_reads.column_indices(), "filter predicate");
   validate_all_position_lists_composable(input, "filter");
+  TmaPreloadConfig const& preload = filter.preload();
+  validate_tma_preload(input, preload, predicate_reads.column_indices(), "filter");
   pipeline_builder_.append(
     input.pipeline_id,
-    std::make_unique<FilterBlueprint>(emit_filter_bitcode(filter.predicate(), input.columns),
-                                      collect_provenance(input)));
+    std::make_unique<FilterBlueprint>(
+      emit_filter_bitcode(filter.predicate(), input.columns, preload.columns),
+      collect_provenance(input),
+      preload.tile_rows));
   for (ColumnDescriptor& column : input.columns) {
     column.has_pos_list  = true;
     column.pos_list_spec = plain_spec();
@@ -976,6 +1043,9 @@ LoweredPlan LoweringContext::select_columns(LoweredPlan input,
 LoweredPlan LoweringContext::lower_project(ProjectNode const& project)
 {
   if (project.is_index_only()) {
+    reject_tma_preload(project.preload(),
+                       "project",
+                       "it only selects input columns and evaluates no expression per row");
     std::vector<SizeType> column_indices;
     column_indices.reserve(project.projections().size());
     for (ProjectNode::Projection const& projection : project.projections()) {
@@ -1015,6 +1085,8 @@ LoweredPlan LoweringContext::lower_project(ProjectNode const& project)
     }
   }
   prepare_columns_for_codegen(input, expression_reads.column_indices(), "project expression");
+  TmaPreloadConfig const& preload = project.preload();
+  validate_tma_preload(input, preload, expression_reads.column_indices(), "project");
 
   std::vector<ProjectColumn> output_mappings;
   std::vector<std::shared_ptr<Expression const>> expressions;
@@ -1062,11 +1134,12 @@ LoweredPlan LoweringContext::lower_project(ProjectNode const& project)
     output_names.emplace_back();
   }
 
-  pipeline_builder_.append(
-    input.pipeline_id,
-    std::make_unique<ProjectBlueprint>(emit_project_bitcode(expressions, input.columns),
-                                       std::move(output_mappings),
-                                       std::move(computed_column_types)));
+  pipeline_builder_.append(input.pipeline_id,
+                           std::make_unique<ProjectBlueprint>(
+                             emit_project_bitcode(expressions, input.columns, preload.columns),
+                             std::move(output_mappings),
+                             std::move(computed_column_types),
+                             preload.tile_rows));
   return LoweredPlan{input.pipeline_id,
                      std::move(output_columns),
                      std::move(output_provenance),
@@ -1214,6 +1287,8 @@ LoweredPlan LoweringContext::lower_build_left_selection_join(
   char const* const join_name  = anti ? "anti join" : "semi join";
   std::string const left_name  = std::string{join_name} + " left input";
   std::string const right_name = std::string{join_name} + " right input";
+  reject_tma_preload(
+    join.left_preload(), join_name, "build_left buffers the left input instead of probing with it");
   materialize_join_keys(left, join.left_keys(), join_name, "left");
 
   // Whether the probe side takes the run-oriented path. This is decided before the probe key is
@@ -1231,17 +1306,27 @@ LoweredPlan LoweringContext::lower_build_left_selection_join(
     validate_composable_position_list(left, column_idx, left_name);
   }
 
+  TmaPreloadConfig const& preload = join.right_preload();
   BuildLeftProbeLowering probe;
   if (rle_probe.has_value()) {
+    reject_tma_preload(
+      preload, join_name, "the right input's runs are probed run by run rather than row by row");
     probe = lower_rle_probe_side(right, *rle_probe, join, left, right_name);
   } else {
-    EqualityJoinBitcode bitcode = emit_equality_join(
-      join.left_keys(), join.right_keys(), join.residual_predicate(), left.columns, right.columns);
-    probe = BuildLeftProbeLowering{
+    validate_tma_preload(right, preload, right_reads.column_indices(), right_name);
+    EqualityJoinBitcode bitcode = emit_equality_join(join.left_keys(),
+                                                     join.right_keys(),
+                                                     join.residual_predicate(),
+                                                     left.columns,
+                                                     right.columns,
+                                                     JoinProbeSide::right,
+                                                     preload.columns);
+    probe                       = BuildLeftProbeLowering{
       std::make_unique<SemiJoinBuildLeftProbeBlueprint>(std::move(bitcode.right_hasher_source),
                                                         std::move(bitcode.predicate_source),
                                                         left.pipeline_id,
-                                                        collect_provenance(right)),
+                                                        collect_provenance(right),
+                                                        preload.tile_rows),
       std::move(bitcode.left_hasher_source)};
   }
 
@@ -1310,9 +1395,19 @@ LoweredPlan LoweringContext::lower_build_right_selection_join(EqualityJoinNode c
   right_reads.collect(join.residual_predicate(), ExpressionInputSide::right);
   prepare_columns_for_codegen(right, right_reads.column_indices(), right_name);
   validate_all_position_lists_composable(left, left_name);
+  reject_tma_preload(join.right_preload(),
+                     join_name,
+                     "build_right buffers the right input instead of probing with it");
+  TmaPreloadConfig const& preload = join.left_preload();
+  validate_tma_preload(left, preload, left_reads.column_indices(), left_name);
 
-  EqualityJoinBitcode bitcode = emit_equality_join(
-    join.left_keys(), join.right_keys(), join.residual_predicate(), left.columns, right.columns);
+  EqualityJoinBitcode bitcode                    = emit_equality_join(join.left_keys(),
+                                                                      join.right_keys(),
+                                                                      join.residual_predicate(),
+                                                                      left.columns,
+                                                                      right.columns,
+                                                                      JoinProbeSide::left,
+                                                                      preload.columns);
   std::vector<PipelineId> const right_provenance = collect_provenance(right);
   pipeline_builder_.finish(
     right.pipeline_id,
@@ -1329,14 +1424,16 @@ LoweredPlan LoweringContext::lower_build_right_selection_join(EqualityJoinNode c
       std::make_unique<AntiJoinBuildRightProbeBlueprint>(std::move(bitcode.left_hasher_source),
                                                          std::move(bitcode.predicate_source),
                                                          right.pipeline_id,
-                                                         collect_provenance(left)));
+                                                         collect_provenance(left),
+                                                         preload.tile_rows));
   } else {
     pipeline_builder_.append(
       left.pipeline_id,
       std::make_unique<SemiJoinBuildRightProbeBlueprint>(std::move(bitcode.left_hasher_source),
                                                          std::move(bitcode.predicate_source),
                                                          right.pipeline_id,
-                                                         collect_provenance(left)));
+                                                         collect_provenance(left),
+                                                         preload.tile_rows));
   }
   for (ColumnDescriptor& column : left.columns) {
     column.has_pos_list  = true;
@@ -1394,12 +1491,19 @@ LoweredPlan LoweringContext::lower_inner_join(InnerJoinNode const& inner_join,
   left_reads.collect(inner_join.residual_predicate(), ExpressionInputSide::left);
   prepare_columns_for_codegen(left, left_reads.column_indices(), "inner join left input");
   validate_all_position_lists_composable(left, "inner join left input");
+  reject_tma_preload(inner_join.right_preload(),
+                     "inner join",
+                     "it always builds from the right input instead of probing with it");
+  TmaPreloadConfig const& preload = inner_join.left_preload();
+  validate_tma_preload(left, preload, left_reads.column_indices(), "inner join left input");
 
   EqualityJoinBitcode bitcode = emit_equality_join(inner_join.left_keys(),
                                                    inner_join.right_keys(),
                                                    inner_join.residual_predicate(),
                                                    left.columns,
-                                                   right.columns);
+                                                   right.columns,
+                                                   JoinProbeSide::left,
+                                                   preload.columns);
   std::vector<SizeType> output_column_indices;
   std::vector<DataType> output_column_types;
   output_column_indices = right_output_indices;
@@ -1427,7 +1531,8 @@ LoweredPlan LoweringContext::lower_inner_join(InnerJoinNode const& inner_join,
                                               std::move(bitcode.predicate_source),
                                               right.pipeline_id,
                                               inner_join.strategy(),
-                                              collect_provenance(left)));
+                                              collect_provenance(left),
+                                              preload.tile_rows));
 
   for (ColumnDescriptor& column : left.columns) {
     column.has_pos_list  = true;
@@ -1540,8 +1645,8 @@ LoweredPlan LoweringContext::lower_two_phase_groupby(AggregationNode const& aggr
                                                          aggregation.key_expressions(),
                                                          aggregation.aggregates(),
                                                          input.columns,
-                                                         {},
-                                                         {},
+                                                         tuning.mapping_preload_columns,
+                                                         tuning.aggregate_preload_columns,
                                                          tuning.hash_function);
   // The global phase consumes the local phase's output, so it groups on that table's key
   // positions rather than on the input columns the aggregation was written against.
@@ -1563,17 +1668,20 @@ LoweredPlan LoweringContext::lower_two_phase_groupby(AggregationNode const& aggr
                       global_bitcode.final_column_types.end());
   bool const use_preagg =
     tuning.strategy == AggregationNode::GroupbyStrategy::local_preagg_then_global;
-  pipeline_builder_.append(
-    input.pipeline_id,
-    std::make_unique<LocalGroupbyBlueprint>(
-      std::move(local_bitcode), use_preagg, tuning.use_dict_preagg, collect_provenance(input)));
+  pipeline_builder_.append(input.pipeline_id,
+                           std::make_unique<LocalGroupbyBlueprint>(std::move(local_bitcode),
+                                                                   use_preagg,
+                                                                   tuning.use_dict_preagg,
+                                                                   collect_provenance(input),
+                                                                   tuning.preload_tile_rows));
   // The local blueprint already keeps the original input owners alive for this entire pipeline.
   // Its partial output flows directly into the global sink, so the sink adds no second declaration.
   pipeline_builder_.finish(
     input.pipeline_id,
     std::make_unique<GlobalGroupbyBlueprint>(std::move(global_bitcode),
                                              std::vector<PipelineId>{},
-                                             resolve_groupby_cardinality_upper_bound(tuning)),
+                                             resolve_groupby_cardinality_upper_bound(tuning),
+                                             tuning.preload_tile_rows),
     /*retained_provenance=*/{});
   return LoweredPlan{input.pipeline_id,
                      plain_descriptors(output_types),
@@ -1585,12 +1693,13 @@ LoweredPlan LoweringContext::lower_global_only_groupby(AggregationNode const& ag
                                                        LoweredPlan input,
                                                        AggregationNode::Tuning const& tuning)
 {
-  GlobalGroupbyBitcode bitcode       = emit_global_groupby(aggregation.key_expressions(),
-                                                           aggregation.aggregates(),
-                                                           input.columns,
-                                                           {},
-                                                           GlobalGroupbyInputMode::fold_rows,
-                                                           tuning.hash_function);
+  GlobalGroupbyBitcode bitcode = emit_global_groupby(
+    aggregation.key_expressions(),
+    aggregation.aggregates(),
+    input.columns,
+    union_columns(tuning.mapping_preload_columns, tuning.aggregate_preload_columns),
+    GlobalGroupbyInputMode::fold_rows,
+    tuning.hash_function);
   std::vector<DataType> output_types = bitcode.key_column_types;
   output_types.insert(
     output_types.end(), bitcode.final_column_types.begin(), bitcode.final_column_types.end());
@@ -1598,19 +1707,25 @@ LoweredPlan LoweringContext::lower_global_only_groupby(AggregationNode const& ag
     input.pipeline_id,
     std::make_unique<GlobalGroupbyBlueprint>(std::move(bitcode),
                                              collect_provenance(input),
-                                             resolve_groupby_cardinality_upper_bound(tuning)),
+                                             resolve_groupby_cardinality_upper_bound(tuning),
+                                             tuning.preload_tile_rows),
     /*retained_provenance=*/{});
   return LoweredPlan{input.pipeline_id,
                      plain_descriptors(output_types),
                      empty_column_provenance(output_types.size())};
 }
 
-/// The columns an aggregation reads through its predicate, group-by keys and aggregates.
-[[nodiscard]] std::vector<SizeType> collect_aggregation_columns(AggregationNode const& aggregation)
+[[nodiscard]] std::vector<SizeType> collect_mapping_columns(AggregationNode const& aggregation)
 {
   ColumnRefCollector collector;
   collector.collect(aggregation.predicate());
   collector.collect(aggregation.key_expressions());
+  return collector.column_indices();
+}
+
+[[nodiscard]] std::vector<SizeType> collect_aggregate_columns(AggregationNode const& aggregation)
+{
+  ColumnRefCollector collector;
   for (AggregationNode::Aggregate const& aggregate : aggregation.aggregates()) {
     collector.collect(aggregate.expression_.get());
   }
@@ -1625,26 +1740,44 @@ LoweredPlan LoweringContext::lower_aggregation(AggregationNode const& aggregatio
   LoweredPlan input = ensure_open(lower(aggregation.input()));
   validate_column_refs(aggregation, input.columns);
 
+  std::vector<SizeType> const mapping_columns   = collect_mapping_columns(aggregation);
+  std::vector<SizeType> const aggregate_columns = collect_aggregate_columns(aggregation);
+  std::vector<SizeType> const aggregation_columns =
+    union_columns(mapping_columns, aggregate_columns);
+
   // Decoding is only worth an operator pass for a shape no fragment can read at a row, which is
   // why a dense FOR-bitpacked column reaches the emitter still packed.
   bool const is_reduce = aggregation.key_expressions().empty();
-  prepare_columns_for_codegen(
-    input, collect_aggregation_columns(aggregation), is_reduce ? "reduce" : "group-by");
+  prepare_columns_for_codegen(input, aggregation_columns, is_reduce ? "reduce" : "group-by");
+
+  AggregationNode::Tuning const& tuning = aggregation.tuning();
+  std::string const consumer            = is_reduce ? "reduce" : "group-by";
+  validate_tma_preload(input,
+                       TmaPreloadConfig{tuning.mapping_preload_columns, tuning.preload_tile_rows},
+                       mapping_columns,
+                       consumer + " mapping");
+  validate_tma_preload(input,
+                       TmaPreloadConfig{tuning.aggregate_preload_columns, tuning.preload_tile_rows},
+                       aggregate_columns,
+                       consumer + " aggregates");
 
   if (is_reduce) {
     ReduceBitcode bitcode =
-      emit_reduce(aggregation.predicate(), aggregation.aggregates(), input.columns);
+      emit_reduce(aggregation.predicate(),
+                  aggregation.aggregates(),
+                  input.columns,
+                  union_columns(tuning.mapping_preload_columns, tuning.aggregate_preload_columns));
     std::vector<DataType> output_types = bitcode.output_column_types;
     pipeline_builder_.finish(
       input.pipeline_id,
-      std::make_unique<ReduceBlueprint>(std::move(bitcode), collect_provenance(input)),
+      std::make_unique<ReduceBlueprint>(
+        std::move(bitcode), collect_provenance(input), tuning.preload_tile_rows),
       /*retained_provenance=*/{});
     return LoweredPlan{input.pipeline_id,
                        plain_descriptors(output_types),
                        empty_column_provenance(output_types.size())};
   }
 
-  AggregationNode::Tuning const& tuning = aggregation.tuning();
   validate_groupby_tuning(aggregation, tuning, input);
   if (tuning.strategy == AggregationNode::GroupbyStrategy::global_only) {
     return lower_global_only_groupby(aggregation, std::move(input), tuning);

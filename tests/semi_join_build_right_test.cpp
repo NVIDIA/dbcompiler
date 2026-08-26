@@ -112,7 +112,7 @@ TEST_F(SemiJoinBuildRightTest, BasicMatches)
   EXPECT_EQ(survivors, (std::vector<int32_t>{20, 40, 60}));
 }
 
-TEST_F(SemiJoinBuildRightTest, TmaPreloadMultiTileMatchesNoPreload)
+TEST_F(SemiJoinBuildRightTest, TmaPreloadAcrossTileBoundaryMatchesNoPreload)
 {
   std::vector<int32_t> right_keys(64);
   std::iota(right_keys.begin(), right_keys.end(), 0);

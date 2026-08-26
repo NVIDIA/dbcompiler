@@ -36,9 +36,7 @@ namespace dbcompiler {
 //                  unmatched left rows directly.
 //   * build-left:  build the hash map from the left table, stream the right as probe to mark a
 //                  match mask, then emit the *unmarked* left rows from a separate source operator.
-// All three fragments (`row_hash_left`, `row_hash_right`, `row_predicate`) are written once in
-// logical (left, right) order, exactly as for semi join. The semantics are NOT EXISTS: a left row
-// survives iff no right row satisfies `row_predicate`, which the operators treat as opaque.
+// Hashers keep logical side names; `row_predicate` uses physical (probe, build) order.
 //
 // build-left reuses the semi-join probe verbatim -- its mark-mask kernel and probe sink only record
 // which build (left) rows matched, which is exactly the information the anti emit needs; the anti
@@ -57,7 +55,7 @@ class AntiJoinBuildRightProbeCodeContainer : public CodeContainer {
    * kernel.
    *
    * @param[in] left_hasher Source defining `row_hash_left` (the probe side).
-   * @param[in] predicate   Source defining 32-bit `row_predicate(left, right)` (zero or nonzero).
+   * @param[in] predicate   Source defining 32-bit `row_predicate(probe, build)`.
    */
   AntiJoinBuildRightProbeCodeContainer(NvrtcSource left_hasher, NvrtcSource predicate);
 

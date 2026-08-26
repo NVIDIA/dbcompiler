@@ -39,14 +39,17 @@ enum class FragmentKind {
   reduce_aggregate_update,    ///< `void (cols, shared_base, local_idx, global_idx, aggregate)`
   groupby_aggregate_extract,  ///< `void (input_cols, input_global_idx, state, output_columns, ...)`
   row_unpack,                 ///< `void (packed_key, output_columns, output_row_idx)`
-  join_row_predicate,         ///< `unsigned int (left_cols, left_shared, left_*, right_cols, ...)`
-  rle_probe_residual,         ///< `bool (build_cols, build_row, probe_cols, probe_row)`
+  join_row_predicate,  ///< `unsigned int (probe_cols, probe_shared, probe_*, build_cols, ...)`
+  rle_probe_residual,  ///< `bool (build_cols, build_row, probe_cols, probe_row)`
 };
 
 /// Which input table a bound column belongs to. Single-table fragment kinds use `primary` only.
+/// Both kinds that pair a probe table with a build table -- `join_row_predicate` and
+/// `rle_probe_residual` -- put the probe side on `primary` and the build side on `secondary`,
+/// whichever order the kernel takes its parameters in.
 enum class FragmentSide {
-  primary,    ///< The dual-index side: `cols` / `lhs_cols` / `left_cols` / `build_cols`.
-  secondary,  ///< The global-index-only side: `rhs_cols` / `right_cols` / `probe_cols`.
+  primary,    ///< `cols` / `lhs_cols` / `probe_cols`. The only side that can read a staged tile.
+  secondary,  ///< `rhs_cols` / `build_cols`. Always read at a global row index.
 };
 
 /**

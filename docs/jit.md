@@ -30,7 +30,7 @@ The operator-facing input to code generation is a list of `ColumnDescriptor`s. A
 
 Code generation turns those descriptors, together with the preload choice, into `AccessPlan`s. An access plan is a derived implementation detail: it contains concrete `ColumnLayout` slot numbers, whether a read comes from shared or global memory, which codec to decode, and whether the row first gathers through a position list. Keeping this conversion inside code generation means callers do not reproduce layout arithmetic or accidentally compile a fragment for a different physical layout.
 
-The preload choice is made exactly once. Both backends record it on the source they produce (`NvrtcSource`/`NvvmSource::preload_columns`), the code container adopts it from its sources, and the launching operator stages its container records -- so the staged tile cannot drift from the routing compiled into the fragment.
+For plans, `compile_plan` validates each consumer's `TmaPreloadConfig` before code generation. Both backends then record the choice on the generated source (`NvrtcSource`/`NvvmSource::preload_columns`), the code container adopts it, and the operator stages the same columns.
 
 Conceptually, both backends follow the same path:
 

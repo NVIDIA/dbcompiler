@@ -114,7 +114,7 @@ TEST_F(AntiJoinBuildRightTest, BasicNonMatches)
   EXPECT_EQ(survivors, (std::vector<int32_t>{10, 30, 50, 70}));
 }
 
-TEST_F(AntiJoinBuildRightTest, TmaPreloadMultiTileMatchesNoPreload)
+TEST_F(AntiJoinBuildRightTest, TmaPreloadAcrossTileBoundaryMatchesNoPreload)
 {
   std::vector<int32_t> right_keys(64);
   std::iota(right_keys.begin(), right_keys.end(), 0);

@@ -79,6 +79,9 @@ def build_query(builder: tpch.QueryBuilder) -> tpch.Query:
             partsupp_supplier.column("ps_partkey"),
         ],
         strategy=dbc.InnerJoinStrategy.DISTINCT_RIGHT_KEYS,
+        left_preload_columns=(
+            ["l_suppkey", "l_partkey"] if builder.compression == "compressed" else None
+        ),
     )
     profit_lineitems = dbc.ProjectNode(
         lineitem_partsupp_join,

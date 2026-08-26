@@ -154,14 +154,14 @@ FragmentSpec const& fragment_spec(FragmentKind kind)
     .entry_name  = "row_predicate",
     .return_type = "unsigned int",
     .parameters =
-      "ColumnLayout const* left_cols,\n"
-      "                                         void const* left_shared,\n"
-      "                                         unsigned int left_local_idx,\n"
-      "                                         unsigned int left_global_idx,\n"
-      "                                         ColumnLayout const* right_cols,\n"
-      "                                         unsigned int right_row_idx",
-    .primary   = {"left_cols", "left_shared", "left_local_idx", "left_global_idx"},
-    .secondary = {"right_cols", nullptr, nullptr, "right_row_idx"}};
+      "ColumnLayout const* probe_cols,\n"
+      "                                         void const* probe_shared,\n"
+      "                                         unsigned int probe_local_idx,\n"
+      "                                         unsigned int probe_global_idx,\n"
+      "                                         ColumnLayout const* build_cols,\n"
+      "                                         unsigned int build_row_idx",
+    .primary   = {"probe_cols", "probe_shared", "probe_local_idx", "probe_global_idx"},
+    .secondary = {"build_cols", nullptr, nullptr, "build_row_idx"}};
 
   static constexpr FragmentSpec rle_probe_residual{
     .entry_name  = "rle_probe_residual",
@@ -171,8 +171,8 @@ FragmentSpec const& fragment_spec(FragmentKind kind)
       "                                              unsigned int build_row,\n"
       "                                              ColumnLayout const* probe_cols,\n"
       "                                              unsigned int probe_row",
-    .primary   = {"build_cols", nullptr, nullptr, "build_row"},
-    .secondary = {"probe_cols", nullptr, nullptr, "probe_row"}};
+    .primary   = {"probe_cols", nullptr, nullptr, "probe_row"},
+    .secondary = {"build_cols", nullptr, nullptr, "build_row"}};
 
   switch (kind) {
     case FragmentKind::filter_predicate: return filter_predicate;

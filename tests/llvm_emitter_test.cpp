@@ -505,9 +505,12 @@ TEST(LlvmEmitterTest, EqualityJoinAssemblyDefinesBothHashersAndPredicate)
   EXPECT_TRUE(predicate->getReturnType()->isIntegerTy(32));
 }
 
-TEST(LlvmEmitterTest, EqualityJoinRoutesPreloadedLeftColumnThroughSharedTile)
+class LlvmEmitterJoinPreloadTest : public testing::TestWithParam<dbcompiler::JoinProbeSide> {};
+
+TEST_P(LlvmEmitterJoinPreloadTest, RoutesThePreloadedProbeColumnThroughTheSharedTile)
 {
   using namespace dbcompiler;
+  JoinProbeSide const probe_side = GetParam();
   DataType const int32_type{DataType::INT32};
   std::vector<ColumnDescriptor> const left_columns{{.type = int32_type}};
   std::vector<ColumnDescriptor> const right_columns{{.type = int32_type}};
@@ -516,18 +519,26 @@ TEST(LlvmEmitterTest, EqualityJoinRoutesPreloadedLeftColumnThroughSharedTile)
   std::vector<std::shared_ptr<Expression const>> const right_keys{
     std::make_shared<ColumnRefExpression>(0u, int32_type)};
 
-  EqualityJoinBitcode const bitcode = emit_equality_join(
-    left_keys, right_keys, nullptr, left_columns, right_columns, /*left_preload_columns=*/{0u});
+  EqualityJoinBitcode const bitcode = emit_equality_join(left_keys,
+                                                         right_keys,
+                                                         nullptr,
+                                                         left_columns,
+                                                         right_columns,
+                                                         probe_side,
+                                                         /*probe_preload_columns=*/{0u});
 
+  bool const probe_is_left = probe_side == JoinProbeSide::left;
   llvm::LLVMContext hasher_context;
-  std::unique_ptr<llvm::Module> hasher_module =
-    parse_bitcode(bitcode.left_hasher_source.bitcode, hasher_context);
+  std::unique_ptr<llvm::Module> hasher_module = parse_bitcode(
+    probe_is_left ? bitcode.left_hasher_source.bitcode : bitcode.right_hasher_source.bitcode,
+    hasher_context);
   EXPECT_FALSE(llvm::verifyModule(*hasher_module, &llvm::errs()));
-  llvm::Function const* left_hasher = hasher_module->getFunction("row_hash_left");
-  ASSERT_NE(left_hasher, nullptr);
-  EXPECT_FALSE(left_hasher->getArg(1)->use_empty());  // shared_base
-  EXPECT_FALSE(left_hasher->getArg(2)->use_empty());  // local_idx
-  EXPECT_TRUE(left_hasher->getArg(3)->use_empty());   // global_idx
+  llvm::Function const* probe_hasher =
+    hasher_module->getFunction(probe_is_left ? "row_hash_left" : "row_hash_right");
+  ASSERT_NE(probe_hasher, nullptr);
+  EXPECT_FALSE(probe_hasher->getArg(1)->use_empty());  // shared_base
+  EXPECT_FALSE(probe_hasher->getArg(2)->use_empty());  // local_idx
+  EXPECT_TRUE(probe_hasher->getArg(3)->use_empty());   // global_idx
 
   llvm::LLVMContext predicate_context;
   std::unique_ptr<llvm::Module> predicate_module =
@@ -535,10 +546,15 @@ TEST(LlvmEmitterTest, EqualityJoinRoutesPreloadedLeftColumnThroughSharedTile)
   EXPECT_FALSE(llvm::verifyModule(*predicate_module, &llvm::errs()));
   llvm::Function const* predicate = predicate_module->getFunction("row_predicate");
   ASSERT_NE(predicate, nullptr);
-  EXPECT_FALSE(predicate->getArg(1)->use_empty());  // left_shared
-  EXPECT_FALSE(predicate->getArg(2)->use_empty());  // left_local_idx
-  EXPECT_TRUE(predicate->getArg(3)->use_empty());   // left_global_idx
+  EXPECT_FALSE(predicate->getArg(1)->use_empty());  // probe_shared
+  EXPECT_FALSE(predicate->getArg(2)->use_empty());  // probe_local_idx
+  EXPECT_TRUE(predicate->getArg(3)->use_empty());   // probe_global_idx
 }
+
+INSTANTIATE_TEST_SUITE_P(BothProbeSides,
+                         LlvmEmitterJoinPreloadTest,
+                         testing::Values(dbcompiler::JoinProbeSide::left,
+                                         dbcompiler::JoinProbeSide::right));
 
 TEST(LlvmEmitterTest, JoinCompoundKeysShortCircuitBeforeLoadingNextKey)
 {
@@ -615,8 +631,8 @@ TEST(LlvmEmitterTest, JoinResidualMayReadBothInputs)
   std::string text;
   llvm::raw_string_ostream stream{text};
   module->print(stream, /*AAW=*/nullptr);
-  EXPECT_NE(text.find("left_cols"), std::string::npos);
-  EXPECT_NE(text.find("right_cols"), std::string::npos);
+  EXPECT_NE(text.find("probe_cols"), std::string::npos);
+  EXPECT_NE(text.find("build_cols"), std::string::npos);
   EXPECT_NE(text.find("icmp ne i64"), std::string::npos);
 }
 

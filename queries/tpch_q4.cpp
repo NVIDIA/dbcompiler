@@ -162,18 +162,16 @@ std::string const orderkey_build_hasher_src =
 std::string const orderkey_probe_hasher_src =
   dbcompiler::queries::make_int64_join_hasher_src("row_hash_right", lineitem_descriptors(), 0u);
 
-// Match predicate in logical (left = orders, right = lineitem) order: o_orderkey == l_orderkey with
-// the EXISTS subquery's lineitem condition l_commitdate < l_receiptdate fused in, so the 600M-row
-// probe is a single pass with no separate lineitem filter or materialization.
+// Build-left makes lineitem the probe (primary side).
 dbcompiler::NvrtcSource make_orderkey_predicate_source()
 {
   return FragmentBuilder{FragmentKind::join_row_predicate}
-    .set_columns(FragmentSide::primary, orders_build_descriptors())
-    .set_columns(FragmentSide::secondary, lineitem_descriptors())
-    .bind("o_orderkey", 0, FragmentSide::primary)
-    .bind("l_orderkey", 0, FragmentSide::secondary)
-    .bind("commitdate", 1, FragmentSide::secondary)
-    .bind("receiptdate", 2, FragmentSide::secondary)
+    .set_columns(FragmentSide::primary, lineitem_descriptors())
+    .set_columns(FragmentSide::secondary, orders_build_descriptors())
+    .bind("o_orderkey", 0, FragmentSide::secondary)
+    .bind("l_orderkey", 0, FragmentSide::primary)
+    .bind("commitdate", 1, FragmentSide::primary)
+    .bind("receiptdate", 2, FragmentSide::primary)
     .set_body(R"(  if (o_orderkey != l_orderkey) { return false; }
   return commitdate < receiptdate;)")
     .render("row_predicate.cu");
@@ -339,7 +337,8 @@ int main(int argc, char** argv)
     make_comparator_source(groupby_key_descriptors()),
     dbcompiler::NvrtcSource{count_init_src, "aggregate_init.cu"},
     make_local_update_source(),
-    make_local_extract_source());
+    make_local_extract_source(),
+    /*use_preagg=*/true);
   dbcompiler::GlobalGroupbyCodeContainer global_code(
     make_hasher_source(partial_descriptors()),
     make_comparator_source(partial_descriptors()),

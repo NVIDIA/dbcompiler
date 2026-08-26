@@ -18,6 +18,7 @@
 
 #include <dbcompiler/error.hpp>
 #include <dbcompiler/operator/local_groupby.hpp>
+#include <dbcompiler/plan/tma_preload.hpp>
 #include <dbcompiler/primitive/hash_map.hpp>
 #include <dbcompiler/table/buffer.hpp>
 #include <dbcompiler/table/column.hpp>
@@ -428,7 +429,7 @@ LocalGroupbyOperator::LocalGroupbyOperator(LocalGroupbyCodeContainer const* code
   // TMA bulk copies need 16B-aligned source offsets and 16B-sized transfers. Requiring
   // tile_rows to be a multiple of 128 makes each bitpacked tile start at a 16B boundary
   // for any bit_width, while also keeping FOR decode word-aligned.
-  DBCOMPILER_EXPECTS(tile_rows_ > 0 && tile_rows_ % 128 == 0,
+  DBCOMPILER_EXPECTS(is_valid_preload_tile_rows(tile_rows_),
                      "LocalGroupbyOperator: tile_rows must be a positive multiple of 128");
   DBCOMPILER_EXPECTS(occupancy_floor_ > 0.0 && occupancy_floor_ <= 1.0,
                      "LocalGroupbyOperator: occupancy_floor must be in (0, 1]");

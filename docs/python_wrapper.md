@@ -106,6 +106,27 @@ The Python call synchronizes the session's stream before returning, so wall-cloc
 
 The distinction follows a general design rule: a setting belongs to compilation when changing it could change the generated program's code, and it belongs to execution when it only changes how a particular run uses the machine.
 
+## TMA shared-memory staging
+
+Plans can ask supported kernels to stage selected input columns in shared memory. `FilterNode` and computed `ProjectNode` use `preload_columns`; `InnerJoinNode` uses `left_preload_columns`; and `AggregationNode` separates `mapping_preload_columns` for keys and predicates from `aggregate_preload_columns` for measures.
+
+`SemiJoinNode` and `AntiJoinNode` expose both logical sides. `BUILD_RIGHT` may stage `left_preload_columns`, while `BUILD_LEFT` may stage `right_preload_columns`; columns on the build side are rejected.
+
+Column names or positions are resolved against the corresponding input schema. `tile_rows` defaults to `dbc.DEFAULT_PRELOAD_TILE_ROWS` and must be a positive multiple of 128.
+
+```python
+totals = dbc.AggregationNode(
+    input=filtered,
+    keys=[filtered.column("l_returnflag")],
+    aggregates=[dbc.sum(filtered.column("l_extendedprice"))],
+    mapping_preload_columns=["l_returnflag"],
+    aggregate_preload_columns=["l_extendedprice"],
+    tile_rows=512,
+)
+```
+
+Invalid, duplicate, unread, nullable, or non-stageable columns are rejected instead of silently ignored.
+
 ## Layering
 
 The interface has three responsibilities with deliberately narrow boundaries:

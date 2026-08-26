@@ -73,11 +73,13 @@ The kernels process the input one tile of rows at a time. Before folding a tile,
 
 Which columns are staged is fixed when the fragments are generated, and it flows from there: the emitters record the set on each fragment's source, the code container adopts it, and the operator stages exactly what its container records. The set is therefore chosen once: `emit_global_groupby` takes a single `preload_columns` and `emit_local_groupby` takes `mapping_preload_columns` and `aggregate_preload_columns` (staged per phase, see [Preaggregation](#preaggregation)).
 
-Each operator exposes knobs for the number of rows in each processing tile and, for `LocalGroupbyOperator`, an `occupancy_floor` (an absolute SM occupancy target clamped to what the kernel can achieve) that trades resident blocks for a larger staged tile and cardinality threshold. Currently, variable-length (string) and nullable columns cannot be staged and are always read from global memory.
+A plan supplies these sets through `AggregationNode::Tuning::mapping_preload_columns` and `aggregate_preload_columns`. Two-phase group-by stages them in their separate local kernels; keyless reduce and global-only group-by stage their union because one kernel reads both sets.
+
+Each operator exposes knobs for the number of rows in each processing tile and, for `LocalGroupbyOperator`, an `occupancy_floor` (an absolute SM occupancy target clamped to what the kernel can achieve) that trades resident blocks for a larger staged tile and cardinality threshold. Plans set the tile size with `AggregationNode::Tuning::preload_tile_rows`, a positive multiple of 128.
 
 ### Compression
 
-Staging is independent of how a column is encoded. The kernel copies a column's packed bytes and never decodes, and the JIT-fragments decode as they read.
+The kernel copies packed bytes and JIT fragments decode them while reading. Only the row-addressable shapes listed in [Compression](compression.md) can be staged.
 
 ### Representative rows
 

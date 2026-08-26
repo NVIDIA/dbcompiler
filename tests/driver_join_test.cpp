@@ -24,6 +24,7 @@
 #include <dbcompiler/plan/semi_join.hpp>
 #include <dbcompiler/plan/sort.hpp>
 #include <dbcompiler/plan/table_scan.hpp>
+#include <dbcompiler/plan/tma_preload.hpp>
 #include <dbcompiler/runtime/driver.hpp>
 #include <dbcompiler/table/table.hpp>
 #include <dbcompiler/types.hpp>
@@ -167,7 +168,8 @@ TEST_F(DriverJoinTest, ExecutesBuildRightSemiJoin)
                                    std::vector<std::shared_ptr<Expression const>>{inputs.left_key},
                                    std::vector<std::shared_ptr<Expression const>>{inputs.right_key},
                                    inputs.residual_predicate,
-                                   JoinBuildStrategy::build_right);
+                                   JoinBuildStrategy::build_right,
+                                   TmaPreloadConfig{{1}, 256});
   SortNode const plan{join, {{.column_idx = 0}}};
 
   std::unique_ptr<Table> result = execute_sorted(plan, catalog);
@@ -358,7 +360,9 @@ TEST_F(DriverJoinTest, ExecutesBuildLeftSemiJoinWithCrossInputResidual)
                                    std::vector<std::shared_ptr<Expression const>>{left_order},
                                    std::vector<std::shared_ptr<Expression const>>{right_order},
                                    residual,
-                                   JoinBuildStrategy::build_left);
+                                   JoinBuildStrategy::build_left,
+                                   TmaPreloadConfig{},
+                                   TmaPreloadConfig{{0, 1}, 256});
   SortNode const plan{join, {{.column_idx = 0}}};
 
   std::unique_ptr<Table> result = execute_sorted(plan, catalog);

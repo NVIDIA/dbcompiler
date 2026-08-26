@@ -35,13 +35,15 @@ class InnerJoinNode : public EqualityJoinNode {
                 std::vector<std::shared_ptr<Expression const>> left_keys,
                 std::vector<std::shared_ptr<Expression const>> right_keys,
                 std::shared_ptr<Expression const> residual_predicate = nullptr,
-                InnerJoinStrategy strategy                           = InnerJoinStrategy::generic)
+                InnerJoinStrategy strategy                           = InnerJoinStrategy::generic,
+                TmaPreloadConfig left_preload                        = {})
     : EqualityJoinNode{"InnerJoinNode",
                        std::move(left),
                        std::move(right),
                        std::move(left_keys),
                        std::move(right_keys),
-                       std::move(residual_predicate)},
+                       std::move(residual_predicate),
+                       std::move(left_preload)},
       strategy_{strategy}
   {
   }

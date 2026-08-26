@@ -35,6 +35,7 @@
 #include <dbcompiler/plan/semi_join.hpp>
 #include <dbcompiler/plan/sort.hpp>
 #include <dbcompiler/plan/table_scan.hpp>
+#include <dbcompiler/plan/tma_preload.hpp>
 #include <dbcompiler/runtime/driver.hpp>
 #include <dbcompiler/runtime/thp_host_memory_resource.hpp>
 #include <dbcompiler/table/cudf_conversion.hpp>
@@ -115,6 +116,10 @@ std::vector<std::shared_ptr<dbcompiler::Expression const>> unwrap_expressions(
   }
   return core_expressions;
 }
+
+dbcompiler::TmaPreloadConfig make_preload_config(std::vector<SizeType> preload_columns,
+                                                 SizeType tile_rows)
+{ return dbcompiler::TmaPreloadConfig{std::move(preload_columns), tile_rows}; }
 
 /**
  * @brief Converts a Python schema to catalog entries, requiring the GIL.
@@ -347,6 +352,9 @@ nb::object export_arrow_device(PyTable& self,
 NB_MODULE(_native, m)
 {
   m.doc() = "DBCompiler core bindings; use the pure-Python `dbcompiler` package instead.";
+
+  m.attr("default_preload_tile_rows")  = dbcompiler::default_preload_tile_rows;
+  m.attr("preload_tile_row_alignment") = dbcompiler::preload_tile_row_alignment;
 
   // Map dbcompiler::NotImplementedError to Python's built-in NotImplementedError so unsupported
   // plan shapes are distinguishable from other failures. Every other dbcompiler exception
@@ -598,11 +606,19 @@ NB_MODULE(_native, m)
 
   m.def(
     "filter_node",
-    [](PyPlanNode const& input, PyExpression const& predicate) {
-      return PyPlanNode{std::make_shared<dbcompiler::FilterNode>(input.node, predicate.expression)};
+    [](PyPlanNode const& input,
+       PyExpression const& predicate,
+       std::vector<SizeType> preload_columns,
+       SizeType tile_rows) {
+      return PyPlanNode{std::make_shared<dbcompiler::FilterNode>(
+        input.node,
+        predicate.expression,
+        make_preload_config(std::move(preload_columns), tile_rows))};
     },
     "input"_a,
-    "predicate"_a);
+    "predicate"_a,
+    "preload_columns"_a = std::vector<SizeType>{},
+    "tile_rows"_a       = dbcompiler::default_preload_tile_rows);
 
   m.def(
     "semi_join_node",
@@ -611,21 +627,29 @@ NB_MODULE(_native, m)
        std::vector<PyExpression> const& left_keys,
        std::vector<PyExpression> const& right_keys,
        std::optional<PyExpression> const& residual_predicate,
-       dbcompiler::JoinBuildStrategy build_strategy) {
+       dbcompiler::JoinBuildStrategy build_strategy,
+       std::vector<SizeType> left_preload_columns,
+       std::vector<SizeType> right_preload_columns,
+       SizeType tile_rows) {
       return PyPlanNode{std::make_shared<dbcompiler::SemiJoinNode>(
         left.node,
         right.node,
         unwrap_expressions(left_keys),
         unwrap_expressions(right_keys),
         residual_predicate ? residual_predicate->expression : nullptr,
-        build_strategy)};
+        build_strategy,
+        make_preload_config(std::move(left_preload_columns), tile_rows),
+        make_preload_config(std::move(right_preload_columns), tile_rows))};
     },
     "left"_a,
     "right"_a,
     "left_keys"_a,
     "right_keys"_a,
     "residual_predicate"_a.none() = nb::none(),
-    "build_strategy"_a            = dbcompiler::JoinBuildStrategy::build_left);
+    "build_strategy"_a            = dbcompiler::JoinBuildStrategy::build_left,
+    "left_preload_columns"_a      = std::vector<SizeType>{},
+    "right_preload_columns"_a     = std::vector<SizeType>{},
+    "tile_rows"_a                 = dbcompiler::default_preload_tile_rows);
 
   m.def(
     "anti_join_node",
@@ -634,21 +658,29 @@ NB_MODULE(_native, m)
        std::vector<PyExpression> const& left_keys,
        std::vector<PyExpression> const& right_keys,
        std::optional<PyExpression> const& residual_predicate,
-       dbcompiler::JoinBuildStrategy build_strategy) {
+       dbcompiler::JoinBuildStrategy build_strategy,
+       std::vector<SizeType> left_preload_columns,
+       std::vector<SizeType> right_preload_columns,
+       SizeType tile_rows) {
       return PyPlanNode{std::make_shared<dbcompiler::AntiJoinNode>(
         left.node,
         right.node,
         unwrap_expressions(left_keys),
         unwrap_expressions(right_keys),
         residual_predicate ? residual_predicate->expression : nullptr,
-        build_strategy)};
+        build_strategy,
+        make_preload_config(std::move(left_preload_columns), tile_rows),
+        make_preload_config(std::move(right_preload_columns), tile_rows))};
     },
     "left"_a,
     "right"_a,
     "left_keys"_a,
     "right_keys"_a,
     "residual_predicate"_a.none() = nb::none(),
-    "build_strategy"_a            = dbcompiler::JoinBuildStrategy::build_right);
+    "build_strategy"_a            = dbcompiler::JoinBuildStrategy::build_right,
+    "left_preload_columns"_a      = std::vector<SizeType>{},
+    "right_preload_columns"_a     = std::vector<SizeType>{},
+    "tile_rows"_a                 = dbcompiler::default_preload_tile_rows);
 
   m.def(
     "inner_join_node",
@@ -657,21 +689,26 @@ NB_MODULE(_native, m)
        std::vector<PyExpression> const& left_keys,
        std::vector<PyExpression> const& right_keys,
        std::optional<PyExpression> const& residual_predicate,
-       dbcompiler::InnerJoinStrategy strategy) {
+       dbcompiler::InnerJoinStrategy strategy,
+       std::vector<SizeType> left_preload_columns,
+       SizeType tile_rows) {
       return PyPlanNode{std::make_shared<dbcompiler::InnerJoinNode>(
         left.node,
         right.node,
         unwrap_expressions(left_keys),
         unwrap_expressions(right_keys),
         residual_predicate ? residual_predicate->expression : nullptr,
-        strategy)};
+        strategy,
+        make_preload_config(std::move(left_preload_columns), tile_rows))};
     },
     "left"_a,
     "right"_a,
     "left_keys"_a,
     "right_keys"_a,
     "residual_predicate"_a.none() = nb::none(),
-    "strategy"_a                  = dbcompiler::InnerJoinStrategy::generic);
+    "strategy"_a                  = dbcompiler::InnerJoinStrategy::generic,
+    "left_preload_columns"_a      = std::vector<SizeType>{},
+    "tile_rows"_a                 = dbcompiler::default_preload_tile_rows);
 
   m.def(
     "materialize_node",
@@ -692,7 +729,9 @@ NB_MODULE(_native, m)
   m.def(
     "project_node",
     [](PyPlanNode const& input,
-       std::vector<std::variant<dbcompiler::SizeType, PyExpression>> const& projections) {
+       std::vector<std::variant<dbcompiler::SizeType, PyExpression>> const& projections,
+       std::vector<SizeType> preload_columns,
+       SizeType tile_rows) {
       std::vector<dbcompiler::ProjectNode::Projection> core_projections;
       core_projections.reserve(projections.size());
       for (std::variant<dbcompiler::SizeType, PyExpression> const& projection : projections) {
@@ -703,11 +742,15 @@ NB_MODULE(_native, m)
           core_projections.emplace_back(std::get<PyExpression>(projection).expression);
         }
       }
-      return PyPlanNode{
-        std::make_shared<dbcompiler::ProjectNode>(input.node, std::move(core_projections))};
+      return PyPlanNode{std::make_shared<dbcompiler::ProjectNode>(
+        input.node,
+        std::move(core_projections),
+        make_preload_config(std::move(preload_columns), tile_rows))};
     },
     "input"_a,
-    "projections"_a);
+    "projections"_a,
+    "preload_columns"_a = std::vector<SizeType>{},
+    "tile_rows"_a       = dbcompiler::default_preload_tile_rows);
 
   m.def(
     "aggregation_node",
@@ -718,7 +761,10 @@ NB_MODULE(_native, m)
        dbcompiler::AggregationNode::GroupbyStrategy strategy,
        bool use_dict_preagg,
        dbcompiler::AggregationNode::HashFunction hash_function,
-       std::optional<std::string> cardinality_upper_bound_table) {
+       std::optional<std::string> cardinality_upper_bound_table,
+       std::vector<SizeType> mapping_preload_columns,
+       std::vector<SizeType> aggregate_preload_columns,
+       SizeType tile_rows) {
       std::vector<dbcompiler::AggregationNode::Aggregate> core_aggregates;
       core_aggregates.reserve(aggregates.size());
       for (PyAggregate const& aggregate : aggregates) {
@@ -734,12 +780,15 @@ NB_MODULE(_native, m)
       tuning.use_dict_preagg               = use_dict_preagg;
       tuning.hash_function                 = hash_function;
       tuning.cardinality_upper_bound_table = std::move(cardinality_upper_bound_table);
+      tuning.mapping_preload_columns       = std::move(mapping_preload_columns);
+      tuning.aggregate_preload_columns     = std::move(aggregate_preload_columns);
+      tuning.preload_tile_rows             = tile_rows;
       return PyPlanNode{
         std::make_shared<dbcompiler::AggregationNode>(input.node,
                                                       predicate ? predicate->expression : nullptr,
                                                       std::move(core_aggregates),
                                                       std::move(core_keys),
-                                                      tuning)};
+                                                      std::move(tuning))};
     },
     "input"_a,
     "predicate"_a.none(),
@@ -748,7 +797,10 @@ NB_MODULE(_native, m)
     "strategy"_a        = dbcompiler::AggregationNode::GroupbyStrategy::local_preagg_then_global,
     "use_dict_preagg"_a = false,
     "hash_function"_a   = dbcompiler::AggregationNode::HashFunction::xxhash32,
-    "cardinality_upper_bound_table"_a.none() = nb::none());
+    "cardinality_upper_bound_table"_a.none() = nb::none(),
+    "mapping_preload_columns"_a              = std::vector<SizeType>{},
+    "aggregate_preload_columns"_a            = std::vector<SizeType>{},
+    "tile_rows"_a                            = dbcompiler::default_preload_tile_rows);
 
   m.def(
     "sort_node",

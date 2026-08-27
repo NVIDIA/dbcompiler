@@ -25,16 +25,20 @@ namespace dbcompiler {
  * @brief A `device_async_resource_ref`-compatible memory resource that allocates host memory
  * backed by transparent huge pages (THP) and makes it device-accessible.
  *
- * Each allocation is allocated at the huge-page size alignment and advised with
- * `madvise(MADV_HUGEPAGE)`. The pages are populated from the CPU so they reside in host memory.
- * Devices that access pageable memory through host page tables (ATS) use the allocation directly;
- * other devices pin and map it with `cudaHostRegister`.
+ * Each allocation is allocated at the huge-page size alignment, strictly bound to CPU-bearing NUMA
+ * nodes, and advised with `madvise(MADV_HUGEPAGE)`. The pages are then populated from the CPU. If
+ * the CPU-bearing nodes cannot supply the allocation, population fails instead of spilling onto a
+ * GPU-memory NUMA node. Devices that access pageable memory through host page tables (ATS) use the
+ * allocation directly; other devices pin and map it with `cudaHostRegister`.
  *
  * The huge-page size is auto-detected from the kernel's THP PMD size (2 MiB on a 4 KB-granule
  * kernel, 512 MiB on a 64 KB-granule kernel) unless overridden. If THP does not back the allocation
  * with huge pages, the allocation prints a warning but proceeds on base pages, which are
  * device-accessible and correct, just with more TLB pressure. Hard failures (allocation, CUDA
  * capability detection, registration when required, or a broken UVA assumption) still throw.
+ *
+ * Allocation throws `SystemError` if CPU NUMA topology cannot be read, the strict NUMA policy
+ * cannot be applied, or the bound host pages cannot be populated.
  *
  * This resource requires Unified Virtual Addressing (UVA) so that allocations are valid on the
  * device at the same address as on the host.

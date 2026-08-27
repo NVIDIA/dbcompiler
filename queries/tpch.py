@@ -124,12 +124,16 @@ def _encoding_policies() -> dict[str, dict[str, str | ColumnEncodingPolicy]]:
             "l_shipdate": "for_bitpack",
             "l_commitdate": "for_bitpack",
             "l_receiptdate": "for_bitpack",
+            "l_shipinstruct": "dict(for_bitpack)",
+            "l_shipmode": "dict(for_bitpack)",
         },
         "orders": {
             "o_orderkey": "linear",
             "o_custkey": "for_bitpack",
             "o_totalprice": "for_bitpack",
             "o_orderdate": "for_bitpack",
+            "o_orderpriority": "dict(for_bitpack)",
+            "o_shippriority": "for_bitpack",
         },
         "customer": {
             "c_custkey": "linear",
@@ -748,9 +752,7 @@ def run_query(
 
     if result is None:
         raise RuntimeError("query execution produced no result")
-    dataframe = result.to_cudf(query.output_columns)
-    if query.limit is not None:
-        dataframe = dataframe.head(query.limit)
+    dataframe = result.to_cudf(query.output_columns, row_limit=query.limit)
     dataframe = dataframe.to_pandas()
 
     num_mismatches = compare_to_reference(dataframe, reference_path)

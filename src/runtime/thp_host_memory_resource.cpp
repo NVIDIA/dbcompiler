@@ -17,7 +17,9 @@
 
 #include <cuda_runtime.h>
 
+#include <linux/mempolicy.h>
 #include <sys/mman.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 
 // MADV_POPULATE_WRITE (Linux 5.14+) prefaults the region's page tables. The conda toolchain builds
@@ -29,6 +31,8 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <charconv>
+#include <climits>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -36,10 +40,172 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <string>
+#include <string_view>
+#include <system_error>
+#include <utility>
+#include <vector>
 
 namespace dbcompiler {
 namespace {
+
+struct CpuNumaTopology {
+  // Physical IDs of NUMA nodes that contain CPUs and report nonzero memory.
+  std::vector<std::size_t> node_ids;
+  // Total memory reported by the nodes in node_ids, in bytes.
+  std::size_t memory_bytes = 0;
+  // Number of bits needed to cover every possible NUMA node, i.e. one plus the highest possible
+  // node ID.
+  // Note that storing the actual node count would be incorrect because IDs can be sparse. For IDs
+  // {0, 3}, the count is 2, but the mask requires 4 bits.
+  unsigned long node_mask_bit_count = 0;
+};
+
+struct CpuNumaBinding {
+  // Bit mask of CPU-bearing NUMA nodes on which this process may allocate memory.
+  std::vector<unsigned long> node_mask;
+  // Same as `node_mask_bit_count` in `CpuNumaTopology`.
+  unsigned long node_mask_bit_count;
+};
+
+// Parses a path of the form "/sys/devices/system/node/node<ID>" and writes its decimal ID to
+// `node_id`. Return true if the filename matches that form.
+bool parse_numa_node_id(std::filesystem::path const& path, std::size_t& node_id)
+{
+  std::string const name            = path.filename().string();
+  constexpr std::string_view prefix = "node";
+  if (!name.starts_with(prefix)) { return false; }
+
+  char const* const first = name.data() + prefix.size();
+  char const* const last  = name.data() + name.size();
+  auto const [end, error] = std::from_chars(first, last, node_id);
+  return error == std::errc{} && end == last;
+}
+
+// Returns one plus the highest NUMA node ID the kernel considers possible, or 0 if
+// /sys/devices/system/node/possible cannot be read. The kernel rejects get_mempolicy calls whose
+// maxnode is smaller than this value (its nr_node_ids), and possible nodes include offline ones,
+// e.g. GPU memory nodes on GH200 before the driver onlines their memory.
+unsigned long possible_numa_node_bit_count()
+{
+  std::ifstream possible_file{"/sys/devices/system/node/possible"};
+  std::string range_list;
+  std::getline(possible_file, range_list);
+
+  // The file holds an ascending range list such as "0-8", so the last number parsed is the
+  // highest possible node ID.
+  unsigned long highest_node_id = 0;
+  bool parsed_any               = false;
+  char const* cursor            = range_list.data();
+  char const* const last        = range_list.data() + range_list.size();
+  while (cursor != last) {
+    unsigned long node_id   = 0;
+    auto const [end, error] = std::from_chars(cursor, last, node_id);
+    if (error == std::errc{}) {
+      highest_node_id = std::max(highest_node_id, node_id);
+      parsed_any      = true;
+      cursor          = end;
+    } else {
+      ++cursor;
+    }
+  }
+  return parsed_any ? highest_node_id + 1 : 0;
+}
+
+// Returns the physical IDs and total memory of NUMA nodes that have CPUs.
+CpuNumaTopology cpu_numa_topology()
+{
+  namespace fs = std::filesystem;
+  std::error_code ec;
+  fs::path const node_root{"/sys/devices/system/node"};
+  if (!fs::is_directory(node_root, ec)) { return {}; }
+
+  CpuNumaTopology topology;
+  for (auto const& entry : fs::directory_iterator{node_root, ec}) {
+    std::size_t node_id = 0;
+    if (!parse_numa_node_id(entry.path(), node_id)) { continue; }
+    DBCOMPILER_EXPECTS(node_id < std::numeric_limits<unsigned long>::max(),
+                       "THPHostMemoryResource: NUMA node ID exceeds the supported mask range",
+                       SystemError);
+    // Track the highest node seen in sysfs as a fallback in case the "possible" file is absent.
+    // Sysfs only lists online nodes, so this alone may undercount. We use
+    // `possible_numa_node_bit_count` below.
+    topology.node_mask_bit_count =
+      std::max(topology.node_mask_bit_count, static_cast<unsigned long>(node_id + 1));
+
+    // Only include entries with a non-empty cpulist.
+    std::ifstream cpulist_file{entry.path() / "cpulist"};
+    std::string cpulist;
+    std::getline(cpulist_file, cpulist);
+    if (cpulist.empty()) { continue; }
+
+    std::ifstream meminfo_file{entry.path() / "meminfo"};
+    std::string line;
+    while (std::getline(meminfo_file, line)) {
+      unsigned long kb = 0;
+      // Per-node line format: "Node 0 MemTotal:       493539248 kB".
+      if (std::sscanf(line.c_str(), "Node %*d MemTotal: %lu kB", &kb) == 1) {
+        if (kb > 0) {
+          topology.node_ids.push_back(node_id);
+          topology.memory_bytes += static_cast<std::size_t>(kb) * 1024;
+        }
+        break;
+      }
+    }
+  }
+  DBCOMPILER_EXPECTS(!ec, "THPHostMemoryResource: cannot enumerate NUMA nodes", SystemError);
+
+  // The /sys/devices/system/node/node<ID> directories scanned above exist only for online nodes,
+  // but get_mempolicy demands a maxnode covering every *possible* node, so widen the bit count to
+  // the possible range. Otherwise, on machines whose highest possible node is offline, every
+  // get_mempolicy call would fail with EINVAL.
+  topology.node_mask_bit_count =
+    std::max(topology.node_mask_bit_count, possible_numa_node_bit_count());
+  return topology;
+}
+
+CpuNumaBinding allowed_cpu_numa_binding()
+{
+  CpuNumaTopology const topology = cpu_numa_topology();
+  DBCOMPILER_EXPECTS(topology.node_mask_bit_count > 0 && !topology.node_ids.empty(),
+                     "THPHostMemoryResource: cannot find a CPU-bearing NUMA node",
+                     SystemError);
+
+  // First, we discover all NUMA nodes permitted by the process and store in `allowed_node_mask`,
+  // and it may include GPU HBM on nodes like GH200.
+  constexpr std::size_t bits_per_mask_word = sizeof(unsigned long) * CHAR_BIT;
+  std::size_t const num_mask_words =
+    divide_round_up(static_cast<std::size_t>(topology.node_mask_bit_count), bits_per_mask_word);
+  std::vector<unsigned long> allowed_node_mask(num_mask_words, 0);
+  long const allowed_status = ::syscall(SYS_get_mempolicy,
+                                        nullptr,
+                                        allowed_node_mask.data(),
+                                        topology.node_mask_bit_count,
+                                        nullptr,
+                                        MPOL_F_MEMS_ALLOWED);
+  if (allowed_status != 0) {
+    throw SystemError{
+      std::string{"THPHostMemoryResource: get_mempolicy(MPOL_F_MEMS_ALLOWED) failed: "} +
+      std::strerror(errno)};
+  }
+
+  // Next, we intersects `allowed_node_mask` with `topology.node_ids` to get the CPU-bearing NUMA
+  // nodes.
+  std::vector<unsigned long> cpu_node_mask(num_mask_words, 0);
+  bool has_allowed_cpu_node = false;
+  for (std::size_t const node_id : topology.node_ids) {
+    std::size_t const word_idx = node_id / bits_per_mask_word;
+    unsigned long const bit    = 1UL << (node_id % bits_per_mask_word);
+    if ((allowed_node_mask[word_idx] & bit) == 0) { continue; }
+    cpu_node_mask[word_idx] |= bit;
+    has_allowed_cpu_node = true;
+  }
+  DBCOMPILER_EXPECTS(has_allowed_cpu_node,
+                     "THPHostMemoryResource: no CPU-bearing NUMA node is allowed by this process",
+                     SystemError);
+  return {std::move(cpu_node_mask), topology.node_mask_bit_count};
+}
 
 // Reads the kernel's THP PMD huge-page size in bytes. Throws if it cannot be read, which means
 // transparent huge pages are not available.
@@ -109,39 +275,6 @@ std::size_t anon_huge_pages_for(void const* ptr, std::size_t size)
   return anon_huge_pages;
 }
 
-// Total memory of the NUMA nodes that have CPUs, or 0 when the NUMA sysfs is absent so the caller
-// can fall back to the system-wide total. A coherent GPU's memory appears as a CPU-less node, so
-// summing only CPU-bearing nodes is what separates host RAM from device memory.
-std::size_t cpu_numa_memory_bytes()
-{
-  namespace fs = std::filesystem;
-  std::error_code ec;
-  fs::path const node_root{"/sys/devices/system/node"};
-  if (!fs::is_directory(node_root, ec)) { return 0; }
-
-  std::size_t total_kb = 0;
-  for (auto const& entry : fs::directory_iterator{node_root, ec}) {
-    if (entry.path().filename().string().rfind("node", 0) != 0) { continue; }
-
-    std::ifstream cpulist_file{entry.path() / "cpulist"};
-    std::string cpulist;
-    std::getline(cpulist_file, cpulist);
-    if (cpulist.empty()) { continue; }
-
-    std::ifstream meminfo_file{entry.path() / "meminfo"};
-    std::string line;
-    while (std::getline(meminfo_file, line)) {
-      unsigned long kb = 0;
-      // Per-node line format: "Node 0 MemTotal:       493539248 kB".
-      if (std::sscanf(line.c_str(), "Node %*d MemTotal: %lu kB", &kb) == 1) {
-        total_kb += kb;
-        break;
-      }
-    }
-  }
-  return total_kb * 1024;
-}
-
 }  // namespace
 
 THPHostMemoryResource::THPHostMemoryResource() : THPHostMemoryResource{detect_thp_pmd_size()} {}
@@ -160,19 +293,45 @@ void* THPHostMemoryResource::do_allocate(std::size_t bytes, rmm::cuda_stream_vie
 {
   if (bytes == 0) { return nullptr; }
 
+  CpuNumaBinding const binding = allowed_cpu_numa_binding();
+
   // aligned_alloc requires the size to be a multiple of the alignment, and THP needs whole-page
   // regions, so round the request up to a multiple of the huge-page size.
   std::size_t const size = align_up(bytes, huge_page_size_);
   void* ptr              = std::aligned_alloc(huge_page_size_, size);
   DBCOMPILER_EXPECTS(ptr != nullptr, "THPHostMemoryResource: aligned_alloc failed", SystemError);
 
-  // Mark the region eligible for THP, then fault it in under that advice so the pages are filled in
-  // now.
+  // Bind the untouched mapping to CPU-bearing nodes. MPOL_BIND is strict: if those nodes cannot
+  // supply the pages, population fails instead of falling back to a GPU-memory NUMA node.
+  // STATIC_NODES keeps the physical node IDs from being remapped if the cpuset changes.
+  long const bind_status = ::syscall(SYS_mbind,
+                                     ptr,
+                                     size,
+                                     MPOL_BIND | MPOL_F_STATIC_NODES,
+                                     binding.node_mask.data(),
+                                     binding.node_mask_bit_count,
+                                     0UL);
+  if (bind_status != 0) {
+    int const bind_errno = errno;
+    std::free(ptr);
+    throw SystemError{std::string{"THPHostMemoryResource: mbind(MPOL_BIND) failed: "} +
+                      std::strerror(bind_errno)};
+  }
+
+  // Mark the bound region eligible for THP, then fault it in under that advice so the pages are
+  // filled in now.
   // MADV_POPULATE_WRITE requires Linux 5.14 / glibc 2.35.
-  if (::madvise(ptr, size, MADV_HUGEPAGE) != 0 || ::madvise(ptr, size, MADV_POPULATE_WRITE) != 0) {
+  if (::madvise(ptr, size, MADV_HUGEPAGE) != 0) {
     int const advise_errno = errno;
     std::free(ptr);
-    throw SystemError{std::string{"THPHostMemoryResource: madvise failed: "} +
+    throw SystemError{std::string{"THPHostMemoryResource: MADV_HUGEPAGE failed: "} +
+                      std::strerror(advise_errno)};
+  }
+  if (::madvise(ptr, size, MADV_POPULATE_WRITE) != 0) {
+    int const advise_errno = errno;
+    std::free(ptr);
+    throw SystemError{std::string{"THPHostMemoryResource: MADV_POPULATE_WRITE failed under "
+                                  "CPU NUMA binding: "} +
                       std::strerror(advise_errno)};
   }
 
@@ -261,7 +420,10 @@ std::size_t host_memory_pool_size(std::size_t allocation_alignment)
     return requested / allocation_alignment * allocation_alignment;
   }
 
-  std::size_t host_bytes = cpu_numa_memory_bytes();
+  // A coherent GPU's memory appears as a CPU-less NUMA node, so summing only CPU-bearing nodes
+  // separates host RAM from device memory. Fall back to the system-wide total when NUMA sysfs is
+  // absent.
+  std::size_t host_bytes = cpu_numa_topology().memory_bytes;
   if (host_bytes == 0) {
     long const num_pages = sysconf(_SC_PHYS_PAGES);
     long const page_size = sysconf(_SC_PAGE_SIZE);

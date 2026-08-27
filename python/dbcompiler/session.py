@@ -61,8 +61,16 @@ class Table:
     def is_valid(self) -> bool:
         return self._core.is_valid
 
-    def to_cudf(self, column_names: Sequence[str] | None = None):
+    def to_cudf(
+        self,
+        column_names: Sequence[str] | None = None,
+        *,
+        row_limit: int | None = None,
+    ):
         """Converts to a ``cudf.DataFrame`` (zero-copy via the Arrow C device interface).
+
+        When ``row_limit`` is provided, only that many leading logical rows are materialized and
+        exported.
 
         One-shot: the underlying device buffers are moved out, so the handle is consumed and
         further use raises.
@@ -74,7 +82,15 @@ class Table:
             column_names = [f"column{column_idx}" for column_idx in range(self.num_columns)]
         else:
             column_names = list(column_names)
-        capsules = self._core._arrow_device_capsules(self._session._core, column_names)
+        if isinstance(row_limit, bool) or (
+            row_limit is not None and not isinstance(row_limit, int)
+        ):
+            raise TypeError("row_limit must be a non-negative integer or None")
+        if row_limit is not None and row_limit < 0:
+            raise ValueError("row_limit must be a non-negative integer or None")
+        capsules = self._core._arrow_device_capsules(
+            self._session._core, column_names, row_limit
+        )
         table = pylibcudf.Table.from_arrow(_ArrowDeviceArrayCapsules(*capsules))
         return cudf.DataFrame.from_pylibcudf(table, metadata={"columns": column_names})
 

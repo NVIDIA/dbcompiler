@@ -24,6 +24,8 @@
 #include <rmm/device_buffer.hpp>
 #include <rmm/resource_ref.hpp>
 
+#include <numeric>
+
 namespace dbcompiler {
 
 DataType cudf_type_to_dbcompiler(cudf::data_type cudf_type, bool nullable)
@@ -204,13 +206,48 @@ std::unique_ptr<Table> from_cudf(std::unique_ptr<cudf::table> cudf_table,
 
 std::unique_ptr<cudf::table> to_cudf(std::unique_ptr<Table> table,
                                      rmm::cuda_stream_view stream,
-                                     rmm::device_async_resource_ref mr)
+                                     rmm::device_async_resource_ref mr,
+                                     std::optional<SizeType> row_limit)
 {
   DBCOMPILER_EXPECTS(table != nullptr, "to_cudf: table must not be null");
+
+  std::unique_ptr<Table> source_table;
+  if (row_limit.has_value() && *row_limit < table->num_rows()) {
+    // A row view slices dense buffers and plain position lists in place, so only a column whose
+    // data or position list carries a codec needs resolving before the slice. Leaving sliceable
+    // columns untouched keeps a small limit from gathering every row of a large result. The
+    // bounded view below is what pays the per-row conversion cost.
+    for (SizeType col_idx = 0; col_idx < table->num_columns(); ++col_idx) {
+      Column* const column = table->column(col_idx);
+      bool const view_sliceable =
+        !column->is_data_compressed() &&
+        (column->pos_list() == nullptr || !column->pos_list()->is_compressed());
+      if (!view_sliceable) { column->materialize(stream, mr, AccessClass::plain); }
+    }
+
+    std::vector<SizeType> projection(table->num_columns());
+    std::iota(projection.begin(), projection.end(), SizeType{0});
+    source_table = std::move(table);
+    table        = source_table->view(SizeType{0}, *row_limit, projection);
+
+    // The view's materialization reads these buffers asynchronously. Retarget their eventual
+    // deallocation to the same stream so the source remains valid through those reads.
+    for (SizeType col_idx = 0; col_idx < source_table->num_columns(); ++col_idx) {
+      source_table->column(col_idx)->set_stream(stream);
+    }
+  }
+
   // cuDF takes ownership of raw buffers, so every column has to be resolved all the way down to a
   // dense, directly indexed one. This is a no-op for a column that already is.
   for (SizeType col_idx = 0; col_idx < table->num_columns(); ++col_idx) {
-    table->column(col_idx)->materialize(stream, mr, AccessClass::plain);
+    Column* const column = table->column(col_idx);
+    if (source_table != nullptr && column->type().type_id() == DataType::STRING) {
+      // A row view shares its source's complete varlen buffer. Compact it now so a small limit does
+      // not copy or scan the characters belonging to rows outside the slice.
+      column->gather_varlen(stream, mr);
+    } else {
+      column->materialize(stream, mr, AccessClass::plain);
+    }
   }
 
   auto const num_rows = table->num_rows();

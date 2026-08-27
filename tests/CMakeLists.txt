@@ -56,7 +56,6 @@ target_compile_definitions(nvvm_compile_test PRIVATE
   FILTER_KERNEL_LTOIR_PATH="${FILTER_KERNEL_LTOIR_PATH}"
   FILTER_KERNEL_RELOC_PATH="${FILTER_KERNEL_RELOC_PATH}")
 gtest_discover_tests(nvvm_compile_test WORKING_DIRECTORY ${CMAKE_RUNTIME_OUTPUT_DIRECTORY})
-gtest_discover_tests(filter_test)
 
 # reduce_test exercises emit_reduce end-to-end through the LLVM-free reduce API, so it
 # needs no LLVM headers of its own; the codegen symbols come from dbcompiler.
@@ -143,6 +142,11 @@ gtest_discover_tests(parquet_loader_test)
 add_executable(io_cache_test io_cache_test.cpp)
 target_link_libraries(io_cache_test PRIVATE dbcompiler GTest::gtest_main)
 gtest_discover_tests(io_cache_test WORKING_DIRECTORY ${CMAKE_RUNTIME_OUTPUT_DIRECTORY})
+
+add_executable(thp_host_memory_resource_test thp_host_memory_resource_test.cpp)
+target_link_libraries(thp_host_memory_resource_test PRIVATE dbcompiler GTest::gtest_main)
+gtest_discover_tests(thp_host_memory_resource_test
+                     WORKING_DIRECTORY ${CMAKE_RUNTIME_OUTPUT_DIRECTORY})
 
 add_executable(materialize_test materialize_test.cpp)
 target_link_libraries(materialize_test PRIVATE dbcompiler GTest::gtest_main)

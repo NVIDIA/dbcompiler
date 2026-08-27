@@ -303,10 +303,12 @@ struct PyCompiledQuery {
  * cudf::to_arrow_device. Returns the (ArrowSchema, ArrowDeviceArray) capsule pair mandated by the
  * `__arrow_c_device_array__` protocol; ownership of both structs transfers to the capsules, whose
  * destructors call the embedded release callbacks if a consumer has not already taken the data.
+ * When `row_limit` is present, only that many leading logical rows are converted.
  */
 nb::object export_arrow_device(PyTable& self,
                                Session& session,
-                               std::vector<std::string> const& column_names)
+                               std::vector<std::string> const& column_names,
+                               std::optional<SizeType> row_limit)
 {
   self.require_valid();
   DBCOMPILER_EXPECTS(column_names.size() == self.table->num_columns(),
@@ -317,7 +319,7 @@ nb::object export_arrow_device(PyTable& self,
   {
     nb::gil_scoped_release release;
     std::unique_ptr<cudf::table> cudf_table =
-      dbcompiler::to_cudf(std::move(self.table), session.stream(), session.mr());
+      dbcompiler::to_cudf(std::move(self.table), session.stream(), session.mr(), row_limit);
 
     std::vector<cudf::column_metadata> metadata;
     metadata.reserve(column_names.size());
@@ -847,7 +849,11 @@ NB_MODULE(_native, m)
     .def_prop_ro("num_rows", &PyTable::num_rows)
     .def_prop_ro("num_columns", &PyTable::num_columns)
     .def_prop_ro("is_valid", [](PyTable const& self) { return self.table != nullptr; })
-    .def("_arrow_device_capsules", &export_arrow_device, "session"_a, "column_names"_a);
+    .def("_arrow_device_capsules",
+         &export_arrow_device,
+         "session"_a,
+         "column_names"_a,
+         "row_limit"_a.none() = nb::none());
 
   nb::class_<PyCompiledQuery>(m, "CompiledQuery")
     .def(

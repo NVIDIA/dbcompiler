@@ -686,7 +686,9 @@ TEST_F(FilterTest, DecimalCastUpscalesIntegerAndDownscalesTowardZero)
   integer_filter.execute(std::move(integer_input), integer_result, stream(), mr());
 
   ASSERT_NE(integer_result, nullptr);
-  EXPECT_EQ(get_pos_list(integer_result->column(0), stream()), (std::vector<SizeType>{2u, 3u}));
+  std::vector<SizeType> integer_positions = get_pos_list(integer_result->column(0), stream());
+  std::sort(integer_positions.begin(), integer_positions.end());
+  EXPECT_EQ(integer_positions, (std::vector<SizeType>{2u, 3u}));
 
   auto decimal =
     std::make_shared<ColumnRefExpression>(0u, DataType{DataType::DECIMAL64, /*scale=*/4});

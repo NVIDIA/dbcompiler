@@ -24,6 +24,7 @@
 #include <rmm/resource_ref.hpp>
 
 #include <memory>
+#include <optional>
 
 namespace dbcompiler {
 
@@ -135,10 +136,12 @@ std::unique_ptr<Table> from_cudf(std::unique_ptr<cudf::table> cudf_table,
  * @param[in] table  The dbcompiler Table to convert (ownership is taken)
  * @param[in] stream CUDA stream for kernel launches and allocations
  * @param[in] mr     Device memory resource for allocations
+ * @param[in] row_limit Optional maximum number of leading rows to convert
  * @return A new cudf table
  */
 std::unique_ptr<cudf::table> to_cudf(std::unique_ptr<Table> table,
                                      rmm::cuda_stream_view stream,
-                                     rmm::device_async_resource_ref mr);
+                                     rmm::device_async_resource_ref mr,
+                                     std::optional<SizeType> row_limit = std::nullopt);
 
 }  // namespace dbcompiler

@@ -922,3 +922,77 @@ TEST_F(CudfConversionTest, ToCudfMaterializesPositionList)
   EXPECT_EQ(host_data[0], 1);
   EXPECT_EQ(host_data[1], 3);
 }
+
+TEST_F(CudfConversionTest, ToCudfSlicesPositionListBeforeStringExport)
+{
+  std::vector<std::string> const strings = {
+    "zero long payload", "one long payload", "two long payload", "three long payload"};
+  std::unique_ptr<dbcompiler::Column> column =
+    dbcompiler::test::make_string_column(strings, stream, mr());
+
+  std::vector<SizeType> const indices = {3, 1, 2, 0};
+  column->reindex(dbcompiler::test::make_pos_list(indices, stream, mr()));
+
+  std::vector<std::unique_ptr<dbcompiler::Column>> columns;
+  columns.push_back(std::move(column));
+  auto table =
+    std::make_unique<dbcompiler::Table>(static_cast<SizeType>(indices.size()), std::move(columns));
+
+  constexpr SizeType row_limit = 2;
+  std::unique_ptr<cudf::table> cudf_table =
+    dbcompiler::to_cudf(std::move(table), stream, mr(), row_limit);
+  cudf::column_view const column_view = cudf_table->view().column(0);
+  ASSERT_EQ(column_view.size(), static_cast<cudf::size_type>(row_limit));
+
+  cudf::strings_column_view const strings_view(column_view);
+  cudf::column_view const offsets_view = strings_view.offsets();
+  std::vector<int32_t> host_offsets(row_limit + 1);
+  DBCOMPILER_CUDA_TRY(cudaMemcpy(host_offsets.data(),
+                                 offsets_view.head<int32_t>(),
+                                 host_offsets.size() * sizeof(int32_t),
+                                 cudaMemcpyDeviceToHost));
+  std::vector<char> host_chars(static_cast<std::size_t>(host_offsets.back()));
+  DBCOMPILER_CUDA_TRY(cudaMemcpy(host_chars.data(),
+                                 strings_view.chars_begin(stream),
+                                 host_chars.size(),
+                                 cudaMemcpyDeviceToHost));
+
+  for (SizeType row_idx = 0; row_idx < row_limit; ++row_idx) {
+    std::string const actual(host_chars.data() + host_offsets[row_idx],
+                             host_offsets[row_idx + 1] - host_offsets[row_idx]);
+    EXPECT_EQ(actual, strings[indices[row_idx]]) << "row " << row_idx;
+  }
+}
+
+TEST_F(CudfConversionTest, ToCudfSlicesPositionListForLimitedFixedWidthExport)
+{
+  std::vector<int32_t> data    = {10, dbcompiler::int32_null_sentinel, 30, 40, 50};
+  std::vector<int8_t> validity = {1, 0, 1, 1, 1};
+  std::unique_ptr<dbcompiler::Column> column =
+    make_nullable_column(DataType{DataType::INT32, true}, data, validity, stream);
+
+  // Reorder the rows to {50, null, 10, 30, 40} through a position list. The limited conversion
+  // slices that list in place instead of gathering the full column first, so the exported prefix
+  // must still follow the position-list order, including the null in the middle.
+  std::vector<SizeType> const indices = {4, 1, 0, 2, 3};
+  column->reindex(dbcompiler::test::make_pos_list(indices, stream, mr()));
+
+  std::vector<std::unique_ptr<dbcompiler::Column>> columns;
+  columns.push_back(std::move(column));
+  auto table =
+    std::make_unique<dbcompiler::Table>(static_cast<SizeType>(indices.size()), std::move(columns));
+
+  constexpr SizeType row_limit = 3;
+  std::unique_ptr<cudf::table> cudf_table =
+    dbcompiler::to_cudf(std::move(table), stream, mr(), row_limit);
+  cudf::column_view const column_view = cudf_table->view().column(0);
+  ASSERT_EQ(column_view.size(), static_cast<cudf::size_type>(row_limit));
+  EXPECT_EQ(column_view.null_count(), 1);
+
+  std::vector<int32_t> host_data(row_limit);
+  DBCOMPILER_CUDA_TRY(cudaMemcpy(
+    host_data.data(), column_view.head(), row_limit * sizeof(int32_t), cudaMemcpyDeviceToHost));
+  EXPECT_EQ(host_data[0], 50);
+  EXPECT_EQ(host_data[1], dbcompiler::int32_null_sentinel);
+  EXPECT_EQ(host_data[2], 10);
+}

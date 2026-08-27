@@ -11,8 +11,8 @@
  */
 
 #include <dbcompiler/compression/compression.hpp>
+#include <dbcompiler/compression/decode.hpp>
 #include <dbcompiler/compression/delta_bitpack.hpp>
-#include <dbcompiler/compression/for_bitpack.hpp>
 #include <dbcompiler/error.hpp>
 #include <dbcompiler/primitive/gather.cuh>
 #include <dbcompiler/table/column.hpp>
@@ -81,18 +81,9 @@ void PositionList::decode_indices(rmm::cuda_stream_view stream, rmm::device_asyn
 {
   CodecKind const kind = data_.spec().kind();
   if (kind == CodecKind::plain) { return; }
-  DBCOMPILER_EXPECTS(kind == CodecKind::delta_bitpack || kind == CodecKind::for_bitpack,
-                     "PositionList::decode_indices: no decode restores a " +
-                       data_.spec().serialize() + " index stream",
-                     NotImplementedError);
   Buffer indices{};
   if (count_ > 0) {
-    indices =
-      kind == CodecKind::delta_bitpack
-        ? decode_delta_bitpack<SizeType>(
-            data_.slot(0).buffer.data(), data_.slot(0).metadata.delta_bitpack, count_, stream, mr)
-        : decode_for_bitpack<SizeType>(
-            data_.slot(0).buffer.data(), data_.slot(0).metadata.packed, count_, stream, mr);
+    indices = decode_full_stream<SizeType>(kind, data_.slot(0), count_, stream, mr);
   }
   data_.set_stream(stream);
   data_.replace_subtree(0, std::move(indices));
@@ -113,14 +104,6 @@ std::shared_ptr<PositionList> PositionList::from_encoded(EncodedSequence indices
   return std::shared_ptr<PositionList>(new PositionList(std::move(indices), count));
 }
 
-// Sole statement of which codecs the switch below composes, so the gate and the switch cannot come
-// to disagree about it.
-bool supports_position_list_composition(CodecKind codec)
-{
-  return codec == CodecKind::plain || codec == CodecKind::for_bitpack ||
-         codec == CodecKind::delta_bitpack;
-}
-
 std::shared_ptr<PositionList> compose_pos_list(PositionList const* existing,
                                                PositionList const* map,
                                                rmm::cuda_stream_view stream,
@@ -136,10 +119,6 @@ std::shared_ptr<PositionList> compose_pos_list(PositionList const* existing,
   rmm::device_uvector<SizeType> output(num_elements, stream, mr);
 
   CodecKind const codec = existing->spec().kind();
-  DBCOMPILER_EXPECTS(
-    supports_position_list_composition(codec),
-    "compose_pos_list: cannot compose a " + existing->spec().serialize() + " position list",
-    NotImplementedError);
   switch (codec) {
     case CodecKind::plain:
       detail::launch_gather<SizeType>(
@@ -156,13 +135,11 @@ std::shared_ptr<PositionList> compose_pos_list(PositionList const* existing,
                                                             stream);
       break;
     }
-    case CodecKind::delta_bitpack: {
+    case CodecKind::delta_bitpack:
+    case CodecKind::linear: {
       if (num_elements == 0) { break; }
-      Buffer decoded = decode_delta_bitpack<SizeType>(existing->raw_data(),
-                                                      existing->metadata().delta_bitpack,
-                                                      static_cast<SizeType>(existing->size()),
-                                                      stream,
-                                                      mr);
+      Buffer decoded = decode_full_stream<SizeType>(
+        codec, existing->sequence().slot(0), existing->size(), stream, mr);
       detail::launch_gather<SizeType>(static_cast<SizeType const*>(decoded.data()),
                                       map->indices(),
                                       output.data(),

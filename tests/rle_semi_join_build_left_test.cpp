@@ -285,7 +285,7 @@ TEST_F(RleSemiJoinBuildLeftTest, PackedRunValuesAndRunEndsProbeTheSameAsPlainOne
   ASSERT_EQ(probe_key->data_spec().serialize(), "rle(for_bitpack,delta_bitpack)");
 
   dbcompiler::MaterializeOperator prepare_probe_key(
-    /*preload_columns=*/{},
+    /*relocation_requests=*/{},
     /*materialize_requests=*/dbcompiler::build_materialize_requests(
       {probe_key_column_idx}, dbcompiler::AccessClass::searchable));
   std::unique_ptr<Table> prepared_probe_input;

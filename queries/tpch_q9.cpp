@@ -698,20 +698,20 @@ int main(int argc, char** argv)
       // After scan: p_partkey(0), p_name(1).
       std::unique_ptr<Operator> scan =
         dbcompiler::queries::make_tpch_scan(&catalog, "part", {0u, 1u}, memory_resources.staging);
-      MaterializeOperator part_name_preload(
-        /*preload_columns=*/{{.column_idx = 1u,
-                              .buffers    = dbcompiler::data_buffer | dbcompiler::varlen_buffer}},
+      MaterializeOperator relocate_part_name(
+        /*relocation_requests=*/
+        {{.column_idx = 1u, .buffers = dbcompiler::data_buffer | dbcompiler::varlen_buffer}},
         /*materialize_requests=*/{});
       // After filter p_name like '%green%': p_partkey(0), p_name(1).
       FilterOperator filter(&part_filter_code);
       // After project: p_partkey(0).
       ProjectOperator project({0u});
       MaterializeOperator materialize(
-        /*preload_columns=*/{},
+        /*relocation_requests=*/{},
         /*materialize_requests=*/dbcompiler::build_materialize_requests(
           {0u}, dbcompiler::AccessClass::plain));
       Operator* pipeline[] = {
-        scan.get(), &part_name_preload, &filter, &project, &materialize, &build_part};
+        scan.get(), &relocate_part_name, &filter, &project, &materialize, &build_part};
       // Build a hash map keyed by p_partkey.
       dbcompiler::queries::execute_pipeline(pipeline, cmd_arguments->num_threads, stream, mr);
     }
@@ -723,7 +723,7 @@ int main(int argc, char** argv)
       std::unique_ptr<Operator> scan = dbcompiler::queries::make_tpch_scan(
         &catalog, "supplier", {0u, 1u}, memory_resources.staging);
       MaterializeOperator materialize(
-        /*preload_columns=*/{},
+        /*relocation_requests=*/{},
         /*materialize_requests=*/dbcompiler::build_materialize_requests(
           {0u, 1u}, dbcompiler::AccessClass::plain));
       Operator* pipeline[] = {scan.get(), &materialize, &build_supplier};
@@ -745,7 +745,7 @@ int main(int argc, char** argv)
       // After join2: ps_suppkey(0), ps_partkey(1), ps_supplycost(2), s_nationkey(3).
       DistinctKeyInnerJoinProbeOperator join2(&join2_code, &build_supplier);
       MaterializeOperator materialize(
-        /*preload_columns=*/{},
+        /*relocation_requests=*/{},
         /*materialize_requests=*/dbcompiler::build_materialize_requests(
           {0u, 1u, 2u, 3u}, dbcompiler::AccessClass::plain));
       Operator* pipeline[] = {scan.get(), &join1, &join2, &materialize, &build_join2};
@@ -775,7 +775,7 @@ int main(int argc, char** argv)
       // ps_supplycost(4), s_nationkey(5). The dead compound key l_suppkey/l_partkey is dropped.
       ProjectOperator project({2u, 3u, 4u, 5u, 6u, 7u});
       MaterializeOperator materialize(
-        /*preload_columns=*/{},
+        /*relocation_requests=*/{},
         /*materialize_requests=*/dbcompiler::build_materialize_requests(
           {0u}, dbcompiler::AccessClass::plain));
       Operator* pipeline[] = {scan.get(), &join3, &project, &materialize, &build_join3};
@@ -798,7 +798,7 @@ int main(int argc, char** argv)
       // l_quantity(4), ps_supplycost(5), n_name(6). The dead s_nationkey (col 6) is dropped.
       ProjectOperator project({0u, 1u, 2u, 3u, 4u, 5u, 7u});
       MaterializeOperator materialize(
-        /*preload_columns=*/{},
+        /*relocation_requests=*/{},
         /*materialize_requests=*/dbcompiler::build_materialize_requests(
           {1u, 6u}, dbcompiler::AccessClass::plain));
       // After local_groupby: nation(0), o_year(1), partial_sum_profit(2).

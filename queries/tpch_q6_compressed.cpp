@@ -206,7 +206,7 @@ int main(int argc, char** argv)
 
   std::unique_ptr<dbcompiler::Table> result;
   auto const exec_ms =
-    dbcompiler::queries::time_runs(/*num_runs=*/5, /*query_id=*/"TPC-H Q6 FOR-bitpack", [&] {
+    dbcompiler::queries::time_runs(/*num_runs=*/5, /*query_id=*/"TPC-H Q6 compressed", [&] {
       // 3. Scan / reduce pipeline.
       dbcompiler::TableScanOperator scan(&catalog, "lineitem", {0u, 1u, 2u, 3u});
       dbcompiler::ReduceOperator reduce(&code,
@@ -222,7 +222,7 @@ int main(int argc, char** argv)
     });
 
   dbcompiler::queries::write_table_to_parquet(
-    std::move(result), "tpch_q6_for_bitpack.parquet", {"revenue"}, stream, mr);
+    std::move(result), "tpch_q6_compressed.parquet", {"revenue"}, stream, mr);
   dbcompiler::queries::report_run_timings(to_ms(jit_end - jit_start), exec_ms);
 
   return 0;

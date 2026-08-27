@@ -52,6 +52,9 @@ void validate_column_encoding(ColumnEncoding const& encoding, std::string_view c
   DBCOMPILER_EXPECTS(
     encoding.has_pos_list || encoding.pos_list_spec->is_plain(),
     "position-list encoding declared on a column that has no position list" + suffix);
+  DBCOMPILER_EXPECTS(!encoding.has_pos_list || encoding.pos_list_spec->num_nodes() == 1,
+                     "a position list must use a single-node encoding" + suffix,
+                     NotImplementedError);
 }
 
 }  // namespace dbcompiler

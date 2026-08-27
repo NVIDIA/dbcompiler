@@ -464,10 +464,10 @@ int main(int argc, char** argv)
     // Columns: ["l_returnflag", "l_linestatus", "l_quantity", "l_extendedprice", "l_discount",
     // "l_tax", "l_shipdate"]
     dbcompiler::TableScanOperator scan(&catalog, "lineitem", {0u, 1u, 2u, 3u, 4u, 5u, 6u});
-    dbcompiler::MaterializeOperator preload_keys_and_quantity_dictionary(
-      /*preload_columns=*/{{.column_idx = 0u, .buffers = dbcompiler::all_buffers},
-                           {.column_idx = 1u, .buffers = dbcompiler::all_buffers},
-                           {.column_idx = 2u, .buffers = dbcompiler::dictionary_buffers}},
+    dbcompiler::MaterializeOperator relocate_keys_and_quantity_dictionary(
+      /*relocation_requests=*/{{.column_idx = 0u, .buffers = dbcompiler::all_buffers},
+                               {.column_idx = 1u, .buffers = dbcompiler::all_buffers},
+                               {.column_idx = 2u, .buffers = dbcompiler::dictionary_buffers}},
       /*materialize_requests=*/{});
     dbcompiler::LocalGroupbyOperator local_groupby(&local_code,
                                                    sizeof(int64_t) * 6,
@@ -477,7 +477,7 @@ int main(int argc, char** argv)
     dbcompiler::GlobalGroupbyOperator global_groupby(
       &global_code, sizeof(int64_t) * 6, {0u, 1u}, key_column_types, final_agg_column_types);
     dbcompiler::Operator* pipeline_ops[] = {
-      &scan, &preload_keys_and_quantity_dictionary, &local_groupby, &global_groupby};
+      &scan, &relocate_keys_and_quantity_dictionary, &local_groupby, &global_groupby};
     dbcompiler::execute_single_thread(pipeline_ops, stream, mr);
 
     dbcompiler::ResultEmitter emit_groupby(&global_groupby, dbcompiler::ResultEmission::transfer);

@@ -739,25 +739,21 @@ TEST_F(ParquetLoaderTest, DeltaBitpackAppliesWhereverTheCatalogAsksForIt)
   };
 
   std::vector<int64_t> round_tripped;
-  load_and_check({"a", DataType{DataType::INT64}, dbcompiler::delta_bitpack_spec()},
-                 [&](dbcompiler::Column const* column, SizeType num_rows) {
-                   ASSERT_EQ(column->data_spec().kind(), dbcompiler::CodecKind::delta_bitpack);
-                   dbcompiler::Buffer const decoded =
-                     dbcompiler::decode_delta_bitpack(column->data(),
-                                                      column->data_metadata().delta_bitpack,
-                                                      column->type(),
-                                                      num_rows,
-                                                      stream(),
-                                                      mr());
-                   std::vector<int64_t> chunk(num_rows);
-                   DBCOMPILER_CUDA_TRY(cudaMemcpyAsync(chunk.data(),
-                                                       decoded.data(),
-                                                       chunk.size() * sizeof(int64_t),
-                                                       cudaMemcpyDeviceToHost,
-                                                       stream().value()));
-                   stream().synchronize();
-                   round_tripped.insert(round_tripped.end(), chunk.begin(), chunk.end());
-                 });
+  load_and_check(
+    {"a", DataType{DataType::INT64}, dbcompiler::delta_bitpack_spec()},
+    [&](dbcompiler::Column const* column, SizeType num_rows) {
+      ASSERT_EQ(column->data_spec().kind(), dbcompiler::CodecKind::delta_bitpack);
+      dbcompiler::Buffer const decoded = dbcompiler::decode_delta_bitpack<int64_t>(
+        column->data(), column->data_metadata().delta_bitpack, num_rows, stream(), mr());
+      std::vector<int64_t> chunk(num_rows);
+      DBCOMPILER_CUDA_TRY(cudaMemcpyAsync(chunk.data(),
+                                          decoded.data(),
+                                          chunk.size() * sizeof(int64_t),
+                                          cudaMemcpyDeviceToHost,
+                                          stream().value()));
+      stream().synchronize();
+      round_tripped.insert(round_tripped.end(), chunk.begin(), chunk.end());
+    });
   EXPECT_EQ(round_tripped, input_values);
 
   load_and_check({"a",

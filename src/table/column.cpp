@@ -10,6 +10,7 @@
  * its affiliates is strictly prohibited.
  */
 
+#include <dbcompiler/compression/compression.hpp>
 #include <dbcompiler/compression/decode.hpp>
 #include <dbcompiler/compression/delta_bitpack.hpp>
 #include <dbcompiler/compression/linear.hpp>
@@ -267,15 +268,10 @@ void Column::decode_rle_run_ends(rmm::cuda_stream_view stream, rmm::device_async
                      "Column::decode_rle_run_ends: an RLE tree with a cascade under its run values "
                      "is not supported",
                      NotImplementedError);
-  SizeType const count              = data_.slot(rle_node_offset).metadata.rle.num_runs + 1;
-  EncodedSlot const& run_ends       = data_.slot(rle_run_ends_offset);
-  DeltaBitpackMetadata const params = run_ends.metadata.delta_bitpack;
-  DBCOMPILER_EXPECTS(
-    run_ends.buffer.size() >= delta_bitpack_payload_bytes(count, params.bit_width),
-    "Column::decode_rle_run_ends: the payload is smaller than the run count needs");
-
+  SizeType const count        = data_.slot(rle_node_offset).metadata.rle.num_runs + 1;
+  EncodedSlot const& run_ends = data_.slot(rle_run_ends_offset);
   Buffer boundaries =
-    decode_delta_bitpack<SizeType>(run_ends.buffer.data(), params, count, stream, mr);
+    decode_full_stream<SizeType>(node.run_ends->kind(), run_ends, count, stream, mr);
   // The decode still reads the payload on `stream`; order its release after that.
   data_.set_stream(stream);
   data_.replace_subtree(rle_run_ends_offset, std::move(boundaries));
@@ -293,10 +289,6 @@ void Column::decode_rle_run_values(rmm::cuda_stream_view stream, rmm::device_asy
 
   SizeType const count          = data_.slot(rle_node_offset).metadata.rle.num_runs;
   EncodedSlot const& run_values = data_.slot(rle_run_values_offset);
-  DBCOMPILER_EXPECTS(supports_full_stream_decode(node.run_values->kind()),
-                     "Column::decode_rle_run_values: no whole-stream decoder restores " +
-                       node.run_values->serialize(),
-                     NotImplementedError);
   Buffer values = decode_full_stream(node.run_values->kind(), run_values, type_, count, stream, mr);
   // The decode still reads the payload on `stream`; order its release after that.
   data_.set_stream(stream);

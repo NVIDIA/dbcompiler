@@ -20,16 +20,17 @@
 
 namespace dbcompiler {
 
-MaterializeOperator::MaterializeOperator(std::vector<PreloadSpec> preload_columns,
+MaterializeOperator::MaterializeOperator(std::vector<BufferRelocationRequest> relocation_requests,
                                          std::vector<MaterializeRequest> materialize_requests,
                                          std::vector<SizeType> gather_varlen_columns)
-  : preload_columns_{std::move(preload_columns)},
+  : relocation_requests_{std::move(relocation_requests)},
     materialize_requests_{std::move(materialize_requests)},
     gather_varlen_columns_{std::move(gather_varlen_columns)}
 {
-  for (PreloadSpec const& spec : preload_columns_) {
-    DBCOMPILER_EXPECTS(spec.buffers != 0,
-                       "MaterializeOperator: preload spec must select at least one buffer");
+  for (BufferRelocationRequest const& request : relocation_requests_) {
+    DBCOMPILER_EXPECTS(
+      request.buffers != 0,
+      "MaterializeOperator: buffer relocation request must select at least one buffer");
   }
   for (SizeType const column_idx : gather_varlen_columns_) {
     // Varlen gathering requires directly indexed plain StringView data.
@@ -54,11 +55,12 @@ OperatorState MaterializeOperator::execute(std::unique_ptr<Table> input,
 
   SizeType const num_columns = input->num_columns();
 
-  // Preload first: stage the selected buffers of each requested column into `mr`.
-  for (PreloadSpec const& spec : preload_columns_) {
-    DBCOMPILER_EXPECTS(spec.column_idx < num_columns,
-                       "MaterializeOperator: preload column index out of range for input chunk");
-    input->column(spec.column_idx)->relocate(stream, mr, spec.buffers);
+  // Relocate selected buffers into `mr` before any materialization allocates new buffers there.
+  for (BufferRelocationRequest const& request : relocation_requests_) {
+    DBCOMPILER_EXPECTS(
+      request.column_idx < num_columns,
+      "MaterializeOperator: buffer relocation column index out of range for input chunk");
+    input->column(request.column_idx)->relocate(stream, mr, request.buffers);
   }
 
   // Then rewrite each requested column just far enough for its own consumer, allocating from `mr`.

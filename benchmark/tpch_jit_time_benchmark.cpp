@@ -11,7 +11,7 @@
  */
 
 // Multi-query JIT-compilation microbenchmark: compiles the code containers of the compressed TPC-H
-// variants -- Q1 compressed, Q4 compressed, Q6 FOR-bitpack, Q9 compressed, and Q21 compressed -- in
+// variants -- Q1 compressed, Q4 compressed, Q6 compressed, Q9 compressed, and Q21 compressed -- in
 // ONE compile_in_parallel batch (fragment sources in tpch_jit_containers.hpp) and prints the
 // JitTimings breakdown per container, modeling a scheduler that JIT-compiles several queries at
 // once. No table data is loaded and no kernels are launched, so it needs no dataset argument.
@@ -56,7 +56,7 @@ int main(int argc, char** argv)
 
   std::vector<NamedContainer> containers = tpch_jit::make_q1_compressed_containers();
   for (auto* make_query_containers : {&tpch_jit::make_q4_compressed_containers,
-                                      &tpch_jit::make_q6_for_bitpack_containers,
+                                      &tpch_jit::make_q6_compressed_containers,
                                       &tpch_jit::make_q9_compressed_containers,
                                       &tpch_jit::make_q21_compressed_containers}) {
     std::vector<NamedContainer> query_containers = (*make_query_containers)();

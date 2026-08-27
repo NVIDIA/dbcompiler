@@ -553,7 +553,7 @@ int main(int argc, char** argv)
           &catalog, "nation", {0u, 1u}, memory_resources.staging);
         FilterOperator filter(&nation_filter_code);
         MaterializeOperator materialize(
-          /*preload_columns=*/{},
+          /*relocation_requests=*/{},
           /*materialize_requests=*/
           dbcompiler::build_materialize_requests({0u}, dbcompiler::AccessClass::plain));
         Operator* pipeline[] = {scan.get(), &filter, &materialize, &build_nation};
@@ -565,7 +565,7 @@ int main(int argc, char** argv)
           &catalog, "supplier", {0u, 1u, 2u}, memory_resources.staging);
         DistinctKeyInnerJoinProbeOperator join(&supplier_nation_probe_code, &build_nation);
         MaterializeOperator materialize(
-          /*preload_columns=*/{},
+          /*relocation_requests=*/{},
           /*materialize_requests=*/
           dbcompiler::build_materialize_requests({0u, 1u}, dbcompiler::AccessClass::plain));
         Operator* pipeline[] = {scan.get(), &join, &materialize, build_supplier.get()};
@@ -580,7 +580,7 @@ int main(int argc, char** argv)
         DistinctKeyInnerJoinProbeOperator supplier_join(&lineitem_supplier_probe_code,
                                                         build_supplier.get());
         MaterializeOperator l1_materialize(
-          /*preload_columns=*/{},
+          /*relocation_requests=*/{},
           /*materialize_requests=*/dbcompiler::build_materialize_requests(
             {0u, 1u}, dbcompiler::AccessClass::plain));
         Operator* pipeline[] = {scan.get(), &supplier_join, &l1_materialize, &build_l1_anti};
@@ -600,7 +600,7 @@ int main(int argc, char** argv)
       {
         AntiJoinBuildLeftEmitOperator emit(&build_l1_anti, &not_exists_probe);
         MaterializeOperator materialize(
-          /*preload_columns=*/{},
+          /*relocation_requests=*/{},
           /*materialize_requests=*/
           dbcompiler::build_materialize_requests({0u}, dbcompiler::AccessClass::plain));
         Operator* pipeline[] = {&emit, &materialize, &build_orders_semi};
@@ -618,7 +618,7 @@ int main(int argc, char** argv)
       {
         SemiJoinBuildLeftEmitOperator emit(&build_orders_semi, &orders_semi_probe);
         MaterializeOperator materialize(
-          /*preload_columns=*/{},
+          /*relocation_requests=*/{},
           /*materialize_requests=*/
           dbcompiler::build_materialize_requests({0u, 1u}, dbcompiler::AccessClass::plain));
         Operator* pipeline[] = {&emit, &materialize, &build_l1_semi};
@@ -641,7 +641,7 @@ int main(int argc, char** argv)
       {
         SemiJoinBuildLeftEmitOperator emit(&build_l1_semi, &exists_probe);
         MaterializeOperator materialize(
-          /*preload_columns=*/{},
+          /*relocation_requests=*/{},
           /*materialize_requests=*/
           dbcompiler::build_materialize_requests({0u}, dbcompiler::AccessClass::plain));
         LocalGroupbyOperator local_groupby(&local_code,

@@ -302,22 +302,4 @@ template Buffer decode_delta_bitpack<SizeType>(void const*,
                                                rmm::cuda_stream_view,
                                                rmm::device_async_resource_ref);
 
-Buffer decode_delta_bitpack(void const* payload,
-                            DeltaBitpackMetadata metadata,
-                            DataType type,
-                            SizeType count,
-                            rmm::cuda_stream_view stream,
-                            rmm::device_async_resource_ref mr)
-{
-  switch (type.type_id()) {
-    case DataType::INT32:
-    case DataType::DATE: return decode_delta_bitpack<int32_t>(payload, metadata, count, stream, mr);
-    case DataType::INT64:
-    case DataType::DECIMAL64:
-      return decode_delta_bitpack<int64_t>(payload, metadata, count, stream, mr);
-    default:
-      throw NotImplementedError{"decode_delta_bitpack: this column type is not delta-bitpacked"};
-  }
-}
-
 }  // namespace dbcompiler

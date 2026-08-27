@@ -437,34 +437,6 @@ void validate_nullable_encoding_read(LoweredPlan const& plan,
            : AccessClass::plain;
 }
 
-/**
- * @brief Rejects a column whose position list the row-selecting consumer cannot fold into.
- *
- * `compose_pos_list()` reads the existing codes to rewrite them, and only some codecs have such a
- * read. Checking here rather than at composition time lets the refusal name the query's column
- * instead of a buffer.
- */
-void validate_composable_position_list(LoweredPlan const& plan,
-                                       SizeType column_idx,
-                                       std::string_view consumer)
-{
-  ColumnDescriptor const& column = plan.columns[column_idx];
-  if (!column.has_pos_list) { return; }
-  DBCOMPILER_EXPECTS(supports_position_list_composition(column.pos_list_spec->kind()),
-                     "compile_plan: " + std::string{consumer} + " cannot compose the " +
-                       column.pos_list_spec->serialize() + " position list of " +
-                       describe_column(plan, column_idx),
-                     NotImplementedError);
-}
-
-/// Checks every column, for a consumer that layers a position list over its whole input.
-void validate_all_position_lists_composable(LoweredPlan const& plan, std::string_view consumer)
-{
-  for (SizeType column_idx = 0; column_idx < plan.columns.size(); ++column_idx) {
-    validate_composable_position_list(plan, column_idx, consumer);
-  }
-}
-
 void validate_tma_preload(LoweredPlan const& plan,
                           TmaPreloadConfig const& preload,
                           std::vector<SizeType> const& read_columns,
@@ -905,7 +877,6 @@ LoweredPlan LoweringContext::lower_filter(FilterNode const& filter)
   ColumnRefCollector predicate_reads;
   predicate_reads.collect(&filter.predicate());
   prepare_columns_for_codegen(input, predicate_reads.column_indices(), "filter predicate");
-  validate_all_position_lists_composable(input, "filter");
   TmaPreloadConfig const& preload = filter.preload();
   validate_tma_preload(input, preload, predicate_reads.column_indices(), "filter");
   pipeline_builder_.append(
@@ -1302,9 +1273,6 @@ LoweredPlan LoweringContext::lower_build_left_selection_join(
   ColumnRefCollector left_reads;
   left_reads.collect(join.residual_predicate(), ExpressionInputSide::left);
   prepare_columns_for_codegen(left, left_reads.column_indices(), left_name);
-  for (SizeType const column_idx : output_column_indices) {
-    validate_composable_position_list(left, column_idx, left_name);
-  }
 
   TmaPreloadConfig const& preload = join.right_preload();
   BuildLeftProbeLowering probe;
@@ -1394,7 +1362,6 @@ LoweredPlan LoweringContext::lower_build_right_selection_join(EqualityJoinNode c
   ColumnRefCollector right_reads;
   right_reads.collect(join.residual_predicate(), ExpressionInputSide::right);
   prepare_columns_for_codegen(right, right_reads.column_indices(), right_name);
-  validate_all_position_lists_composable(left, left_name);
   reject_tma_preload(join.right_preload(),
                      join_name,
                      "build_right buffers the right input instead of probing with it");
@@ -1490,7 +1457,6 @@ LoweredPlan LoweringContext::lower_inner_join(InnerJoinNode const& inner_join,
   left_reads.collect(inner_join.left_keys());
   left_reads.collect(inner_join.residual_predicate(), ExpressionInputSide::left);
   prepare_columns_for_codegen(left, left_reads.column_indices(), "inner join left input");
-  validate_all_position_lists_composable(left, "inner join left input");
   reject_tma_preload(inner_join.right_preload(),
                      "inner join",
                      "it always builds from the right input instead of probing with it");

@@ -127,7 +127,10 @@ MaterializeBlueprint::MaterializeBlueprint(std::vector<MaterializeRequest> mater
 }
 
 std::unique_ptr<Operator> MaterializeBlueprint::make_operator(RunContext const& /* context */) const
-{ return std::make_unique<MaterializeOperator>(std::vector<PreloadSpec>{}, materialize_requests_); }
+{
+  return std::make_unique<MaterializeOperator>(std::vector<BufferRelocationRequest>{},
+                                               materialize_requests_);
+}
 
 std::vector<PipelineId> MaterializeBlueprint::execution_dependencies() const
 { return input_storage_dependencies_; }

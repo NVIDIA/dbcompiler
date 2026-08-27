@@ -12,7 +12,6 @@
 
 #include <dbcompiler/compression/compression.hpp>
 #include <dbcompiler/compression/decode.hpp>
-#include <dbcompiler/compression/delta_bitpack.hpp>
 #include <dbcompiler/compression/materialization_plan.hpp>
 #include <dbcompiler/error.hpp>
 #include <dbcompiler/primitive/gather.cuh>
@@ -68,16 +67,12 @@ void Column::decode_value_stream(rmm::cuda_stream_view stream, rmm::device_async
                      "Column::materialize: no whole-stream decode restores a " +
                        data_.spec().serialize() + " value stream",
                      NotImplementedError);
-  DeltaBitpackMetadata const params = data_.slot(0).metadata.delta_bitpack;
-  SizeType const count              = params.num_values;
+  SizeType const count = data_.slot(0).metadata.delta_bitpack.num_values;
   DBCOMPILER_EXPECTS(count > 0,
                      "Column::materialize: the delta-bitpacked encoding records no element count");
-  DBCOMPILER_EXPECTS(
-    data_.slot(0).buffer.size() >= delta_bitpack_payload_bytes(count, params.bit_width),
-    "Column::materialize: the delta-bitpacked payload is smaller than the elements it records");
 
   Buffer values =
-    decode_delta_bitpack(data_.slot(0).buffer.data(), params, type_, count, stream, mr);
+    decode_full_stream(CodecKind::delta_bitpack, data_.slot(0), type_, count, stream, mr);
   // The decode still reads the payload on `stream`; order its release after that.
   data_.set_stream(stream);
   data_.replace_subtree(0, std::move(values));
@@ -88,17 +83,16 @@ void Column::decode_and_gather_to_plain(rmm::cuda_stream_view stream,
 {
   // With no position list to gather through, decode the whole stream to produce a plain buffer.
   if (pos_list_ == nullptr) {
+    if (num_rows_ == 0 || data_.spec().is_plain()) { return; }
     CodecKind const dense_kind = data_.spec().kind();
-    if (num_rows_ > 0 && supports_full_stream_decode(dense_kind)) {
-      Buffer values = decode_full_stream(dense_kind, data_.slot(0), type_, num_rows_, stream, mr);
-      data_.set_stream(stream);
-      data_.replace_subtree(0, std::move(values));
-    }
     // RLE must first be mapped to a run-index position list before it can be gathered.
-    DBCOMPILER_EXPECTS(num_rows_ == 0 || data_.spec().kind() != CodecKind::rle,
+    DBCOMPILER_EXPECTS(dense_kind != CodecKind::rle,
                        "Column::materialize: cannot gather runs without first rewriting them into "
                        "a position list",
                        NotImplementedError);
+    Buffer values = decode_full_stream(dense_kind, data_.slot(0), type_, num_rows_, stream, mr);
+    data_.set_stream(stream);
+    data_.replace_subtree(0, std::move(values));
     return;
   }
 

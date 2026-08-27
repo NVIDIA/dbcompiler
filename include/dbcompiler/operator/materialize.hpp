@@ -26,10 +26,10 @@
 namespace dbcompiler {
 
 /**
- * @brief Names one column of the input chunk to preload and which of its buffers to relocate.
+ * @brief Requests relocation of selected buffers from one input column.
  */
-struct PreloadSpec {
-  SizeType column_idx;  ///< Index of the column to preload.
+struct BufferRelocationRequest {
+  SizeType column_idx;  ///< Index of the column whose buffers are relocated.
   BufferMask buffers;   ///< Buffers to relocate; must select at least one buffer.
 };
 
@@ -52,14 +52,13 @@ struct MaterializeRequest {
 }
 
 /**
- * @brief A streaming operator that stages and/or materializes selected columns of each chunk.
+ * @brief A streaming operator that relocates and/or materializes selected columns of each chunk.
  *
  * `execute()` runs three phases over the chunk, in order:
  *
- *  1. Preload: for each entry in the preload set, the selected buffers of the named column are
- *     relocated into the memory resource `mr`. Residency is tracked per buffer, so only buffers
- *     that live outside `mr` are copied and a buffer already resident there passes through
- *     untouched.
+ *  1. Relocate: for each relocation request, the selected buffers of the named column are moved
+ *     into the memory resource `mr`. Residency is tracked per buffer, so only buffers that live
+ *     outside `mr` are copied and a buffer already resident there passes through untouched.
  *  2. Resolve: `Column::materialize()` rewrites each requested column until it reaches that
  *     column's target access class. The resulting buffers are allocated from `mr`.
  *  3. Gather varlen: selected resolved STRING columns compact their referenced long-string bytes
@@ -67,9 +66,9 @@ struct MaterializeRequest {
  *     resolving StringView words alone leaves their varlen buffer unchanged.
  *
  * A column may appear in multiple sets; the varlen set must be a subset of the materialize set, and
- * only a column materialized to `plain` can be gathered. Because preload runs first, a column that
- * is both preloaded and materialized is gathered from its device-resident copy; every new buffer is
- * allocated from `mr`. Columns absent from all three sets pass through unchanged.
+ * only a column materialized to `plain` can be gathered. Because relocation runs first, a column
+ * that is both relocated and materialized is gathered from its device-resident copy; every new
+ * buffer is allocated from `mr`. Columns absent from all three sets pass through unchanged.
  *
  * This trades a copy/gather now for cheaper repeated access later -- for example a join key read
  * once per build row and again on every probe match, or a groupby key hashed and compared many
@@ -78,25 +77,26 @@ struct MaterializeRequest {
 class MaterializeOperator : public Operator {
  public:
   /**
-   * @brief Constructs a materialize operator with separate preload, materialize, and varlen sets.
+   * @brief Constructs a materialize operator with separate relocation, materialize, and varlen
+   * sets.
    *
-   * @param[in] preload_columns Columns to relocate into the execution memory resource before the
-   *                            materialize pass.
+   * @param[in] relocation_requests Column buffers to relocate into the execution memory resource
+   *                                before the materialize pass.
    * @param[in] materialize_requests Columns to rewrite and the target each one's consumer needs.
    * @param[in] gather_varlen_columns Subset of the `plain` targets in `materialize_requests` whose
    *                                  STRING storage must become self-contained.
    */
-  explicit MaterializeOperator(std::vector<PreloadSpec> preload_columns,
+  explicit MaterializeOperator(std::vector<BufferRelocationRequest> relocation_requests,
                                std::vector<MaterializeRequest> materialize_requests,
                                std::vector<SizeType> gather_varlen_columns = {});
 
   /**
-   * @brief Preloads, resolves, then gathers varlen for the configured columns in place.
+   * @brief Relocates, resolves, then gathers varlen for the configured columns in place.
    *
    * @param[in]  input  The input table (consumed by the call).
-   * @param[out] output The input table with the configured columns preloaded and/or materialized.
+   * @param[out] output The input table with the configured columns relocated and/or materialized.
    * @param[in]  stream CUDA stream on which the copies and gather kernels are launched.
-   * @param[in]  mr     Device memory resource used for the preloaded and materialized buffers.
+   * @param[in]  mr     Device memory resource used for relocated and materialized buffers.
    *
    * @return Always returns OperatorState::finished.
    */
@@ -106,7 +106,7 @@ class MaterializeOperator : public Operator {
                         rmm::device_async_resource_ref mr) override;
 
  private:
-  std::vector<PreloadSpec> preload_columns_;
+  std::vector<BufferRelocationRequest> relocation_requests_;
   std::vector<MaterializeRequest> materialize_requests_;
   std::vector<SizeType> gather_varlen_columns_;
 };

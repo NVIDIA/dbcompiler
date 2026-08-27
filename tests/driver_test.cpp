@@ -1106,46 +1106,32 @@ TEST_F(DriverEncodingContractTest, ReadingANullableEncodedColumnIsRefusedDuringL
   }
 }
 
-TEST_F(DriverEncodingContractTest, AShapeNoConsumerCanUseIsRefusedByNameAtCompileTime)
+TEST_F(DriverEncodingContractTest, WholeStreamDecodableCodesCanBeComposedAtCompileTime)
 {
-  // The column and the consumer are the only actionable part of such a refusal, so both are
-  // expected in the message.
-  auto expect_refusal_naming =
-    [](PlanNode const& plan, Catalog const& catalog, std::string_view consumer) {
-      try {
-        (void)compile_plan(plan, catalog);
-        FAIL() << "a shape " << consumer << " cannot use should not compile";
-      } catch (NotImplementedError const& error) {
-        std::string const message{error.what()};
-        EXPECT_NE(message.find("store"), std::string::npos) << message;
-        EXPECT_NE(message.find(consumer), std::string::npos) << message;
-      }
-    };
+  auto expect_filter_compiles = [](std::shared_ptr<CodecSpec const> codes_spec) {
+    Catalog catalog;
+    catalog.register_table("sales",
+                           {{"region", DataType{DataType::INT32}},
+                            {"store",
+                             DataType{DataType::INT32},
+                             {plain_spec(), /*has_pos_list=*/true, std::move(codes_spec)}}});
+    auto scan =
+      std::make_shared<TableScanNode>("sales", std::vector<std::string>{"region", "store"});
+    auto region   = std::make_shared<ColumnRefExpression>(0u, DataType{DataType::INT32});
+    auto filtered = std::make_shared<FilterNode>(
+      scan,
+      std::make_shared<BinaryExpression>(
+        BinaryOperator::LESS, region, std::make_shared<LiteralExpression>(int32_t{10})));
+    AggregationNode const plan{filtered,
+                               /*predicate=*/nullptr,
+                               {{nullptr, AggregationNode::AggregateFunction::COUNT}},
+                               {},
+                               AggregationNode::Tuning{}};
+    EXPECT_NO_THROW((void)compile_plan(plan, catalog));
+  };
 
-  // Grouped 16-bit codes hold a whole group behind one row, which no gather unpacks, so no rewrite
-  // reaches the dense buffers the sort needs.
-  Catalog grouped_codes;
-  grouped_codes.register_table("sales",
-                               {{"store",
-                                 DataType{DataType::INT32},
-                                 {plain_spec(), /*has_pos_list=*/true, linear_spec()}}});
-  SortNode const sorted{std::make_shared<TableScanNode>("sales", std::vector<std::string>{"store"}),
-                        {{.column_idx = 0}}};
-  expect_refusal_naming(sorted, grouped_codes, "sort");
-
-  // LINEAR codes are computed from the row rather than stored, so the filter has nothing to fold
-  // its row map into.
-  Catalog linear_codes;
-  linear_codes.register_table(
-    "sales",
-    {{"region", DataType{DataType::INT32}},
-     {"store", DataType{DataType::INT32}, {plain_spec(), /*has_pos_list=*/true, linear_spec()}}});
-  auto region = std::make_shared<ColumnRefExpression>(0u, DataType{DataType::INT32});
-  FilterNode const filtered{
-    std::make_shared<TableScanNode>("sales", std::vector<std::string>{"region", "store"}),
-    std::make_shared<BinaryExpression>(
-      BinaryOperator::LESS, region, std::make_shared<LiteralExpression>(int32_t{10}))};
-  expect_refusal_naming(filtered, linear_codes, "filter");
+  expect_filter_compiles(linear_spec());
+  expect_filter_compiles(linear_spec());
 }
 
 TEST_F(DriverTest, RejectsStagingHintsItCannotHonor)

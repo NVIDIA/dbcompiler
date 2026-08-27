@@ -26,13 +26,6 @@ namespace dbcompiler {
 
 namespace {
 
-/// Whether a stream's encoding is one the backends can emit a read for.
-bool is_emittable_codec(CodecSpec const& spec)
-{
-  return spec.kind() == CodecKind::plain || spec.kind() == CodecKind::for_bitpack ||
-         spec.kind() == CodecKind::linear;
-}
-
 /**
  * @brief Names the part of a column's shape no generated read covers, empty when one does.
  *
@@ -41,11 +34,8 @@ bool is_emittable_codec(CodecSpec const& spec)
  */
 std::string unreadable_stream(ColumnDescriptor const& descriptor)
 {
-  if (!is_emittable_codec(*descriptor.value_spec)) {
+  if (descriptor.value_spec->access_class() > AccessClass::random) {
     return "a " + descriptor.value_spec->serialize() + " value stream";
-  }
-  if (!is_emittable_codec(*descriptor.pos_list_spec)) {
-    return "a " + descriptor.pos_list_spec->serialize() + " position list";
   }
   if (!descriptor.has_pos_list) { return {}; }
 
@@ -54,8 +44,7 @@ std::string unreadable_stream(ColumnDescriptor const& descriptor)
   if (!descriptor.value_spec->is_plain()) {
     return "a " + descriptor.value_spec->serialize() + " value stream behind a position list";
   }
-
-  if (descriptor.pos_list_spec->kind() == CodecKind::linear) {
+  if (descriptor.pos_list_spec->access_class() > AccessClass::random) {
     return "a " + descriptor.pos_list_spec->serialize() + " position list to gather through";
   }
   return {};

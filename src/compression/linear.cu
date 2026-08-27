@@ -285,22 +285,7 @@ template Buffer decode_linear<int32_t>(
   void const*, LinearMetadata, SizeType, rmm::cuda_stream_view, rmm::device_async_resource_ref);
 template Buffer decode_linear<int64_t>(
   void const*, LinearMetadata, SizeType, rmm::cuda_stream_view, rmm::device_async_resource_ref);
-
-Buffer decode_linear(void const* payload,
-                     LinearMetadata metadata,
-                     DataType type,
-                     SizeType num_rows,
-                     rmm::cuda_stream_view stream,
-                     rmm::device_async_resource_ref mr)
-{
-  switch (type.type_id()) {
-    case DataType::INT32:
-    case DataType::DATE: return decode_linear<int32_t>(payload, metadata, num_rows, stream, mr);
-    case DataType::INT64:
-    case DataType::DECIMAL64:
-      return decode_linear<int64_t>(payload, metadata, num_rows, stream, mr);
-    default: throw NotImplementedError{"decode_linear: this column type is not LINEAR-encoded"};
-  }
-}
+template Buffer decode_linear<SizeType>(
+  void const*, LinearMetadata, SizeType, rmm::cuda_stream_view, rmm::device_async_resource_ref);
 
 }  // namespace dbcompiler

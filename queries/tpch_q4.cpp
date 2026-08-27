@@ -364,7 +364,7 @@ int main(int argc, char** argv)
     // access. The build buffers the chunk by value, so the materialized key buffer lives through
     // probe and emit.
     dbcompiler::MaterializeOperator orders_key_materialize(
-      /*preload_columns=*/{},
+      /*relocation_requests=*/{},
       /*materialize_requests=*/
       dbcompiler::build_materialize_requests({0u}, dbcompiler::AccessClass::plain));
     dbcompiler::JoinBuildMultiChunkOperator build(
@@ -398,7 +398,7 @@ int main(int argc, char** argv)
       // chunk, so the local groupby hashes and compares it densely. The gathered StringView words
       // keep referencing the build chunk's varlen, which outlives this pipeline.
       dbcompiler::MaterializeOperator groupby_key_materialize(
-        /*preload_columns=*/{},
+        /*relocation_requests=*/{},
         /*materialize_requests=*/
         dbcompiler::build_materialize_requests({0u}, dbcompiler::AccessClass::plain));
       dbcompiler::LocalGroupbyOperator local_groupby(

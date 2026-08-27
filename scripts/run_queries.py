@@ -34,8 +34,7 @@ import polars as pl
 
 
 # Matches any query binary that starts with ``tpch_q<N>``, with an optional variant suffix
-# such as ``_compressed`` or ``_for_bitpack`` (e.g. ``tpch_q6``, ``tpch_q1_compressed``,
-# ``tpch_q6_for_bitpack``).
+# (e.g. ``tpch_q6`` or ``tpch_q6_compressed``).
 # Captures the TPC-H query number so the reference file ``q<NN>.parquet`` can be found; all
 # variants of a query share the same reference.
 query_binary_re = re.compile(r"^tpch_q(\d+)(_\w+)?$")

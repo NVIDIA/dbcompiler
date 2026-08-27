@@ -154,7 +154,7 @@ Slot existence depends on the schema and codec shape, not on incidental runtime 
 
 `FragmentBuilder` uses the same routing core to generate typed, decode-aware CUDA reads for runtime fragments. Query code binds a column by logical column index and works with a named local; it does not hard-code layout slots, casts, preload routing, or bit-unpacking calls. LLVM's `DualIndexAccess` consumes the equivalent `AccessPlan`, so both code-generation paths agree with the layout builder.
 
-The generated access path currently supports plain, FOR-bitpacked, and LINEAR value leaves for direct reads, plus plain values gathered through a plain or FOR-bitpacked position list. A position list using `linear` codes is refused because no encoder produces one. RLE is handled by run-oriented kernels or by materialization rather than by the generic reader.
+The generated access path currently supports plain, FOR-bitpacked, and LINEAR leaves for direct reads, including when those leaves hold a position list. The Parquet loader only produces plain, FOR-bitpacked, or delta-bitpacked position lists; manually constructed LINEAR position lists remain readable. RLE is handled by run-oriented kernels or by materialization rather than by the generic reader.
 
 A `sequential` codec has no generated read. A column may still declare and carry one, but emitting a read for it requires materialization first. A nested `delta_bitpack` leaf remains valid because its owner restores it before use.
 
@@ -195,5 +195,5 @@ The data model is more general than the combinations currently executed:
 - Generic generated reads support plain, FOR-bitpacked, and LINEAR values, plus dictionary-style gathers into plain values. Neither RLE nor `delta_bitpack` is decoded by the generic reader.
 - RLE encoding produces `rle(plain,plain)` and refuses a column it cannot shrink. Materialization supports non-nullable `INT64` with plain, FOR-bitpacked, LINEAR, or delta-bitpacked run values, and plain or delta-bitpacked run ends. Nested children are not supported.
 - `delta_bitpack` is restored whole before use rather than read in place, and only where a consumer needs the elements.
-- Position-list gathers read plain or FOR-bitpacked codes directly. Materialization restores compressed FOR or delta-bitpacked codes to plain before decoding encoded values behind them. This decode-gather path does not support nullable columns.
+- Generated position-list gathers read any random-access code stream directly. Final materialization gathers compressed indices directly only for FOR_BITPACK; it restores other codecs first, and also restores any compressed indices before decode-gathering encoded values behind them. This decode-gather path does not support nullable columns.
 - Some assembly paths construct descriptors explicitly; all emitters still use descriptors and the shared access resolver.

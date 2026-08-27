@@ -21,6 +21,7 @@
 
 namespace {
 
+using dbcompiler::CodecSpec;
 using dbcompiler::ColumnDescriptor;
 using dbcompiler::DataType;
 using dbcompiler::for_bitpack_spec;
@@ -139,6 +140,23 @@ TEST(FragmentBuilderTest, BitpackedPositionListDecodesTheIndex)
                         "preload_slot_ptr(cols, shared_base, 1u), 1u, local_idx));"),
             std::string::npos)
     << source;
+}
+
+TEST(FragmentBuilderTest, LinearPositionListsDecodeTheIndex)
+{
+  auto const render = [](std::shared_ptr<CodecSpec const> codes_spec) {
+    ColumnDescriptor descriptor = int64_column();
+    descriptor.has_pos_list     = true;
+    descriptor.pos_list_spec    = std::move(codes_spec);
+    return render_filter(descriptor, {0});
+  };
+
+  std::string const linear = render(linear_spec());
+  EXPECT_NE(linear.find("decode_linear_slot_i32("
+                        "cols, preload_slot_ptr(cols, shared_base, 1u), 1u, "
+                        "local_idx, global_idx)"),
+            std::string::npos)
+    << linear;
 }
 
 TEST(FragmentBuilderTest, AColumnsSlotDependsOnEveryColumnBeforeIt)
@@ -384,6 +402,11 @@ TEST(FragmentBuilderTest, MalformedDescriptorsAreRejectedEvenWhenUnread)
   descriptor.pos_list_spec    = for_bitpack_spec();  // but has_pos_list is false
   FragmentBuilder builder{FragmentKind::filter_predicate};
   EXPECT_THROW(builder.set_columns(FragmentSide::primary, {descriptor}), dbcompiler::LogicError);
+
+  descriptor.has_pos_list  = true;
+  descriptor.pos_list_spec = rle_spec(plain_spec(), plain_spec());
+  EXPECT_THROW(builder.set_columns(FragmentSide::primary, {descriptor}),
+               dbcompiler::NotImplementedError);
 }
 
 TEST(FragmentBuilderTest, ReadingANullableColumnIsRefused)

@@ -80,6 +80,17 @@ struct AccessPlan {
 void validate_column_descriptors(std::vector<ColumnDescriptor> const& descriptors,
                                  std::vector<SizeType> const& preload_columns);
 
+/**
+ * @brief Whether the backends can emit a read of a column in this shape.
+ *
+ * Supported shapes are a dense random-access value stream, or plain values reached through a
+ * random-access position list.
+ *
+ * Answering without throwing is what lets plan lowering decide to decode a column instead of
+ * refusing it, where it has somewhere to put the decode.
+ *
+ * @param[in] descriptor Description of the column. Need not be well formed.
+ */
 [[nodiscard]] bool is_directly_readable(ColumnDescriptor const& descriptor);
 
 /**

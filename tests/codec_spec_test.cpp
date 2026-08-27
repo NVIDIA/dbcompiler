@@ -30,6 +30,7 @@ using dbcompiler::ColumnEncoding;
 using dbcompiler::DataType;
 using dbcompiler::delta_bitpack_spec;
 using dbcompiler::for_bitpack_spec;
+using dbcompiler::linear_spec;
 using dbcompiler::MaterializationAction;
 using dbcompiler::MaterializationPlan;
 using dbcompiler::parse_codec_spec;
@@ -274,6 +275,16 @@ TEST(MaterializationPlanTest, EachTargetPredictsTheCheapestShapeThatReachesIt)
   EXPECT_EQ(
     plan_materialization(int64, plain_values_behind_codes, AccessClass::plain, "test").actions,
     std::vector{MaterializationAction::materialize_to_plain});
+  // Generated readers can address grouped or LINEAR codes in place. The final plain gather cannot,
+  // so only that target first restores them to a dense position list.
+  for (std::shared_ptr<CodecSpec const> const& codes : {for_bitpack_spec(), linear_spec()}) {
+    ColumnEncoding const random_codes{plain_spec(), true, codes};
+    EXPECT_TRUE(
+      plan_materialization(int64, random_codes, AccessClass::random, "test").actions.empty());
+    EXPECT_EQ(plan_materialization(int64, random_codes, AccessClass::plain, "test").actions,
+              (std::vector{MaterializationAction::decode_position_list,
+                           MaterializationAction::materialize_to_plain}));
+  }
 
   // A delta stream behind a position list is restored whole before the remaining gather.
   ColumnEncoding const reindexed_deltas{delta_bitpack_spec(), true, plain_spec()};
@@ -297,12 +308,13 @@ TEST(MaterializationPlanTest, EachTargetPredictsTheCheapestShapeThatReachesIt)
 TEST(MaterializationPlanTest, RewritesThatDoNotExistAreRejectedBeforeAnythingRuns)
 {
   DataType const int64{DataType::INT64};
-  // Naming each row's run reads the existing indices at arbitrary offsets, so packed codes come
-  // dense first; grouped ones have no such decode and are rejected outright.
+  // Naming each row's run reads the existing indices at arbitrary offsets, so grouped codes are
+  // decoded to dense indices first.
   ColumnEncoding const runs_behind_groups{
     rle_spec(plain_spec(), plain_spec()), true, linear_spec()};
-  EXPECT_THROW((void)plan_materialization(int64, runs_behind_groups, AccessClass::random, "test"),
-               dbcompiler::NotImplementedError);
+  EXPECT_EQ(plan_materialization(int64, runs_behind_groups, AccessClass::random, "test").actions,
+            (std::vector{MaterializationAction::decode_position_list,
+                         MaterializationAction::map_rows_to_runs}));
   // The fused decode-gather writes values without their validity, so a nullable column behind a
   // position list cannot be resolved at all while its values are still encoded.
   ColumnEncoding const dictionary{for_bitpack_spec(), true, plain_spec()};

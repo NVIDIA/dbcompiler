@@ -153,11 +153,10 @@ class PositionList {
   /**
    * @brief Restores the indices to something that can be gathered through, if they are not already.
    *
-   * A position list is a map read at arbitrary offsets. A delta-bitpacked stream, whose element is
-   * the sum of everything before it, cannot serve one at all; a FOR-bitpacked one can, but only
-   * where the reader unpacks codes itself, which the run search and the fused decode-gather do not.
-   * This is the decode both are restored by, done once and in place: the logical indices are
-   * unchanged, so every column sharing this list sees the restored form.
+   * Sequential codecs must be restored before indexing. Random-access codecs can stay compressed
+   * for generated reads, but precompiled consumers may still request this normalization when they
+   * do not decode that index format themselves. The logical indices are unchanged, so every column
+   * sharing this list sees the restored form.
    *
    * Dense indices are left as they are.
    *
@@ -189,9 +188,6 @@ class PositionList {
   EncodedSequence data_;
   SizeType count_ = 0;
 };
-
-/// Whether `compose_pos_list` supports an existing position list with this codec.
-[[nodiscard]] bool supports_position_list_composition(CodecKind codec);
 
 /**
  * @brief Composes two position lists as `output[i] = existing[map[i]]`.

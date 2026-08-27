@@ -120,30 +120,4 @@ template <typename T>
                                           rmm::cuda_stream_view stream,
                                           rmm::device_async_resource_ref mr);
 
-/**
- * @brief Decodes a delta-bitpacked payload using a runtime element type.
- *
- * INT32 and DATE payloads are decoded as `int32_t`; INT64 and DECIMAL64 payloads are decoded as
- * `int64_t`. Use the templated overload for `SizeType` streams.
- *
- * @throw NotImplementedError if `type` is not one the codec encodes.
- * @throw LogicError if `payload` is null, `count` is zero, or `metadata.bit_width` exceeds the
- *        selected element width.
- *
- * @param[in] payload  Device pointer to the encoded payload.
- * @param[in] metadata Base value and field width recorded by the encoder.
- * @param[in] type     Runtime type of the encoded elements.
- * @param[in] count    Number of encoded elements; must be positive.
- * @param[in] stream   CUDA stream used for decoding.
- * @param[in] mr       Device memory resource used for the output and temporary storage.
- *
- * @return An owning buffer containing the decoded elements and tail padding.
- */
-[[nodiscard]] Buffer decode_delta_bitpack(void const* payload,
-                                          DeltaBitpackMetadata metadata,
-                                          DataType type,
-                                          SizeType count,
-                                          rmm::cuda_stream_view stream,
-                                          rmm::device_async_resource_ref mr);
-
 }  // namespace dbcompiler

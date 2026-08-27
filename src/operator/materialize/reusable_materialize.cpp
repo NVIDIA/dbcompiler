@@ -37,7 +37,7 @@ namespace {
 ReusableMaterializeSinkOperator::ReusableMaterializeSinkOperator(
   SizeType num_columns, std::vector<SizeType> string_columns)
   : num_columns_{num_columns},
-    materializer_{std::vector<PreloadSpec>{},
+    materializer_{std::vector<BufferRelocationRequest>{},
                   build_materialize_requests(column_indices(num_columns), AccessClass::plain),
                   std::move(string_columns)}
 {

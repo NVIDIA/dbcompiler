@@ -15,7 +15,7 @@
 // Shared pieces for the multi-query JIT-compilation microbenchmark: timing-table printing helpers,
 // the INT64 join-key hasher source builders copied from queries/helper.cpp, and per-query
 // code-container factories mirroring the compressed query binaries (tpch_q1_compressed,
-// tpch_q4_compressed, tpch_q6_for_bitpack, tpch_q9_compressed, tpch_q21_compressed). Container
+// tpch_q4_compressed, tpch_q6_compressed, tpch_q9_compressed, tpch_q21_compressed). Container
 // names are prefixed with their query (e.g. "q21c/global_groupby"). Descriptor-based fragments are
 // built through `FragmentBuilder` from the same descriptors the query files declare.
 
@@ -603,11 +603,11 @@ inline std::vector<NamedContainer> make_q4_compressed_containers()
 }
 
 // ------------------------------------------------------------------------------------------
-// TPC-H Q6 FOR-bitpack fragments (from queries/tpch_q6_for_bitpack.cpp). All four lineitem
+// TPC-H Q6 compressed fragments (from queries/tpch_q6_compressed.cpp). All four lineitem
 // columns are FOR-bitpacked; the filter and update decode staged or global packed data.
 // ------------------------------------------------------------------------------------------
 
-namespace q6_for_bitpack {
+namespace q6_compressed {
 
 using dbcompiler::ColumnDescriptor;
 using dbcompiler::DataType;
@@ -686,14 +686,13 @@ extern "C" __device__ void aggregate_extract(void const* state, void* const* out
 }
 )";
 
-}  // namespace q6_for_bitpack
+}  // namespace q6_compressed
 
-/// Constructs the Q6 FOR-bitpack container with the same sources as
-/// queries/tpch_q6_for_bitpack.cpp.
-inline std::vector<NamedContainer> make_q6_for_bitpack_containers()
+/// Constructs the compressed Q6 container with the same sources as queries/tpch_q6_compressed.cpp.
+inline std::vector<NamedContainer> make_q6_compressed_containers()
 {
   using dbcompiler::NvrtcSource;
-  namespace q6c = q6_for_bitpack;
+  namespace q6c = q6_compressed;
   std::vector<NamedContainer> containers;
   containers.push_back({"q6c/reduce",
                         std::make_unique<dbcompiler::ReduceCodeContainer>(

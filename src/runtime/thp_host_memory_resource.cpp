@@ -65,8 +65,9 @@ struct CpuNumaTopology {
 struct CpuNumaBinding {
   // Bit mask of CPU-bearing NUMA nodes on which this process may allocate memory.
   std::vector<unsigned long> node_mask;
-  // Same as `node_mask_bit_count` in `CpuNumaTopology`.
-  unsigned long node_mask_bit_count;
+  // Value to pass as the NUMA syscalls' maxnode argument. Linux consumes one fewer bit than
+  // maxnode advertises, so this is one greater than the actual node-mask bit count.
+  unsigned long syscall_maxnode;
 };
 
 // Parses a path of the form "/sys/devices/system/node/node<ID>" and writes its decimal ID to
@@ -84,9 +85,8 @@ bool parse_numa_node_id(std::filesystem::path const& path, std::size_t& node_id)
 }
 
 // Returns one plus the highest NUMA node ID the kernel considers possible, or 0 if
-// /sys/devices/system/node/possible cannot be read. The kernel rejects get_mempolicy calls whose
-// maxnode is smaller than this value (its nr_node_ids), and possible nodes include offline ones,
-// e.g. GPU memory nodes on GH200 before the driver onlines their memory.
+// /sys/devices/system/node/possible cannot be read. Possible nodes include offline ones, e.g. GPU
+// memory nodes on GH200 before the driver onlines their memory.
 unsigned long possible_numa_node_bit_count()
 {
   std::ifstream possible_file{"/sys/devices/system/node/possible"};
@@ -157,9 +157,8 @@ CpuNumaTopology cpu_numa_topology()
   DBCOMPILER_EXPECTS(!ec, "THPHostMemoryResource: cannot enumerate NUMA nodes", SystemError);
 
   // The /sys/devices/system/node/node<ID> directories scanned above exist only for online nodes,
-  // but get_mempolicy demands a maxnode covering every *possible* node, so widen the bit count to
-  // the possible range. Otherwise, on machines whose highest possible node is offline, every
-  // get_mempolicy call would fail with EINVAL.
+  // so widen the bit count to cover every *possible* node. Otherwise, a mask may omit an offline
+  // node that the kernel still includes in its NUMA node range.
   topology.node_mask_bit_count =
     std::max(topology.node_mask_bit_count, possible_numa_node_bit_count());
   return topology;
@@ -171,17 +170,23 @@ CpuNumaBinding allowed_cpu_numa_binding()
   DBCOMPILER_EXPECTS(topology.node_mask_bit_count > 0 && !topology.node_ids.empty(),
                      "THPHostMemoryResource: cannot find a CPU-bearing NUMA node",
                      SystemError);
+  DBCOMPILER_EXPECTS(topology.node_mask_bit_count < std::numeric_limits<unsigned long>::max(),
+                     "THPHostMemoryResource: NUMA node mask exceeds the syscall range",
+                     SystemError);
 
   // First, we discover all NUMA nodes permitted by the process and store in `allowed_node_mask`,
   // and it may include GPU HBM on nodes like GH200.
+  // Linux's NUMA syscall ABI decrements maxnode before consuming the mask. Passing one more than
+  // the real bit count is therefore required to include its last bit (and is what libnuma does).
+  unsigned long const syscall_maxnode      = topology.node_mask_bit_count + 1;
   constexpr std::size_t bits_per_mask_word = sizeof(unsigned long) * CHAR_BIT;
   std::size_t const num_mask_words =
-    divide_round_up(static_cast<std::size_t>(topology.node_mask_bit_count), bits_per_mask_word);
+    divide_round_up(static_cast<std::size_t>(syscall_maxnode), bits_per_mask_word);
   std::vector<unsigned long> allowed_node_mask(num_mask_words, 0);
   long const allowed_status = ::syscall(SYS_get_mempolicy,
                                         nullptr,
                                         allowed_node_mask.data(),
-                                        topology.node_mask_bit_count,
+                                        syscall_maxnode,
                                         nullptr,
                                         MPOL_F_MEMS_ALLOWED);
   if (allowed_status != 0) {
@@ -204,7 +209,7 @@ CpuNumaBinding allowed_cpu_numa_binding()
   DBCOMPILER_EXPECTS(has_allowed_cpu_node,
                      "THPHostMemoryResource: no CPU-bearing NUMA node is allowed by this process",
                      SystemError);
-  return {std::move(cpu_node_mask), topology.node_mask_bit_count};
+  return {std::move(cpu_node_mask), syscall_maxnode};
 }
 
 // Reads the kernel's THP PMD huge-page size in bytes. Throws if it cannot be read, which means
@@ -309,7 +314,7 @@ void* THPHostMemoryResource::do_allocate(std::size_t bytes, rmm::cuda_stream_vie
                                      size,
                                      MPOL_BIND | MPOL_F_STATIC_NODES,
                                      binding.node_mask.data(),
-                                     binding.node_mask_bit_count,
+                                     binding.syscall_maxnode,
                                      0UL);
   if (bind_status != 0) {
     int const bind_errno = errno;

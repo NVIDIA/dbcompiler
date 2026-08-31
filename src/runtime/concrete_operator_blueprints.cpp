@@ -424,6 +424,43 @@ std::unique_ptr<Operator> InnerJoinProbeBlueprint::make_operator(RunContext cons
   return std::make_unique<GenericInnerJoinProbeOperator>(generic_code_.get(), build, tile_rows_);
 }
 
+RleDistinctKeyInnerJoinProbeBlueprint::RleDistinctKeyInnerJoinProbeBlueprint(
+  NvvmSource hash_source,
+  NvvmSource residual_source,
+  CodecKind run_values_codec,
+  SizeType build_key_column_idx,
+  SizeType probe_key_column_idx,
+  bool has_residual,
+  PipelineId build_pipeline_id,
+  std::vector<PipelineId> input_storage_dependencies)
+  : build_key_column_idx_{build_key_column_idx},
+    probe_key_column_idx_{probe_key_column_idx},
+    has_residual_{has_residual},
+    build_pipeline_id_{build_pipeline_id},
+    input_storage_dependencies_{std::move(input_storage_dependencies)},
+    code_{std::make_unique<RleDistinctKeyInnerJoinProbeCodeContainer>(
+      std::move(hash_source), std::move(residual_source), run_values_codec)}
+{
+}
+
+CodeContainer* RleDistinctKeyInnerJoinProbeBlueprint::code_container() { return code_.get(); }
+
+std::vector<PipelineId> RleDistinctKeyInnerJoinProbeBlueprint::execution_dependencies() const
+{ return merge_dependencies({build_pipeline_id_}, input_storage_dependencies_); }
+
+std::unique_ptr<Operator> RleDistinctKeyInnerJoinProbeBlueprint::make_operator(
+  RunContext const& context) const
+{
+  DBCOMPILER_EXPECTS(build_pipeline_id_ < context.pipeline_endpoints.size(),
+                     "RleDistinctKeyInnerJoinProbeBlueprint: build pipeline has not executed yet");
+  JoinBuildConcatenateOperator const* const build =
+    dynamic_cast<JoinBuildConcatenateOperator*>(context.pipeline_endpoints[build_pipeline_id_]);
+  DBCOMPILER_EXPECTS(build != nullptr,
+                     "RleDistinctKeyInnerJoinProbeBlueprint: build endpoint has the wrong type");
+  return std::make_unique<RleDistinctKeyInnerJoinProbeOperator>(
+    code_.get(), build, build_key_column_idx_, probe_key_column_idx_, has_residual_);
+}
+
 LocalGroupbyBlueprint::LocalGroupbyBlueprint(LocalGroupbyBitcode bitcode,
                                              bool use_preagg,
                                              bool use_dict_preagg,

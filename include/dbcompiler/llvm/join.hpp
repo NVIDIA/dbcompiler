@@ -56,29 +56,46 @@ struct EqualityJoinBitcode {
   std::vector<SizeType> const& probe_preload_columns = {});
 
 /**
- * @brief Generated fragments consumed by a run-oriented build-left semi/anti join.
+ * @brief Generated fragments consumed by a join whose probe side is read as RLE runs.
  */
-struct RleSemiJoinBitcode {
-  NvvmSource build_hasher_source;  ///< Defines `row_hash_left` over the build input.
+struct RleJoinBitcode {
+  NvvmSource build_hasher_source;  ///< Defines the build input's logical row hasher.
   NvvmSource probe_hash_source;    ///< Defines `rle_probe_hash(int64)`.
-  NvvmSource residual_source;      ///< Defines 32-bit `rle_probe_residual(build, probe)`.
+  NvvmSource residual_source;  ///< Defines 32-bit `rle_probe_residual(build, probe, probe_key)`.
 };
 
 /**
- * @brief Emits the fragments of a run-oriented build-left semi or anti join.
+ * @brief Emits RLE semi/anti join fragments for a logical-left build and logical-right probe.
  *
- * The probe walks runs rather than rows, so it hashes a run's value once and `rle_probe_hash` takes
- * that INT64 value by argument instead of reading a column. Both hashers come from here so that the
- * one the build fills its table with and the one the probe looks up with cannot drift apart: they
- * have to agree for the Bloom filter and slot chain to mean the same thing.
+ * `build_hasher_source` defines `row_hash_left`.
  *
  * @param[in] build_key          Build-side key, a bare reference to a non-nullable INT64 column.
  * @param[in] probe_key          Probe-side key, in the same form.
- * @param[in] residual_predicate Non-key match condition, or null for a pure semi/anti join.
+ * @param[in] residual_predicate Match condition beyond key equality, or null for a pure semi/anti
+ *                               join. Probe-key references read the current run value.
  * @param[in] build_columns      Descriptors of the build (logical left) input.
  * @param[in] probe_columns      Descriptors of the probe (logical right) input.
  */
-[[nodiscard]] RleSemiJoinBitcode emit_rle_semi_join(
+[[nodiscard]] RleJoinBitcode emit_rle_semi_join(std::shared_ptr<Expression const> const& build_key,
+                                                std::shared_ptr<Expression const> const& probe_key,
+                                                Expression const* residual_predicate,
+                                                std::vector<ColumnDescriptor> const& build_columns,
+                                                std::vector<ColumnDescriptor> const& probe_columns);
+
+/**
+ * @brief Emits RLE distinct-key inner join fragments for a logical-right build and logical-left
+ * probe.
+ *
+ * `build_hasher_source` defines `row_hash_right`; residual references retain their logical sides.
+ *
+ * @param[in] build_key          Build-side key, a bare reference to a non-nullable INT64 column.
+ * @param[in] probe_key          Probe-side key, in the same form.
+ * @param[in] residual_predicate Match condition beyond key equality, or null when the join has
+ *                               none. Probe-key references read the current run value.
+ * @param[in] build_columns      Descriptors of the build (logical right) input.
+ * @param[in] probe_columns      Descriptors of the probe (logical left) input.
+ */
+[[nodiscard]] RleJoinBitcode emit_rle_distinct_inner_join(
   std::shared_ptr<Expression const> const& build_key,
   std::shared_ptr<Expression const> const& probe_key,
   Expression const* residual_predicate,

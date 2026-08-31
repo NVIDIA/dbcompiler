@@ -57,8 +57,8 @@ namespace dbcompiler {
  * The two probe-side fragments are linked with the precompiled run-oriented probe kernel and
  * define its query-specific seams:
  *   * `rle_probe_hash`     hashes one int64 run/key value; must agree with the build-side hasher.
- *   * `rle_probe_residual` the non-key match condition for one (build row, probe row) pair, as a
- *                          32-bit zero or nonzero; nonzero for a pure semi join with no extra
+ *   * `rle_probe_residual` the match condition for one (build row, probe row, probe key) tuple, as
+ *                          a 32-bit zero or nonzero; nonzero for a pure semi join with no extra
  *                          condition.
  *
  * The probe kernel is precompiled once per run-values encoding it can read, and the container links
@@ -74,7 +74,7 @@ class RleSemiJoinBuildLeftProbeCodeContainer : public CodeContainer {
    *
    * @param[in] hash             Source defining `rle_probe_hash(long long)`.
    * @param[in] residual         Source defining `rle_probe_residual(build_cols, build_row,
-   *                             probe_cols, probe_row)`.
+   *                             probe_cols, probe_row, probe_key)`.
    * @param[in] run_values_codec Encoding of the probe key's run values.
    */
   RleSemiJoinBuildLeftProbeCodeContainer(NvrtcSource hash,

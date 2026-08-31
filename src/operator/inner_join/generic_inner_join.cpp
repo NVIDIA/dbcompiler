@@ -14,12 +14,12 @@
 #include "../join_common/routing_shim.hpp"
 #include "../preload_columns.hpp"
 #include "helper.hpp"
+#include "probe_output.hpp"
 
 #include <dbcompiler/error.hpp>
 #include <dbcompiler/operator/inner_join.hpp>
 #include <dbcompiler/plan/tma_preload.hpp>
 #include <dbcompiler/table/column.hpp>
-#include <dbcompiler/table/pos_list.hpp>
 #include <dbcompiler/utilities/device.hpp>
 #include <dbcompiler/utilities/helper.hpp>
 
@@ -221,43 +221,8 @@ OperatorState GenericInnerJoinProbeOperator::execute(std::unique_ptr<Table> inpu
     }
   }
 
-  // Assemble output in logical left-then-right order: the probe (left) columns over the input chunk
-  // through out_probe_indices, followed by the build (right) output columns over a non-owning view
-  // of the concatenated build through out_build_indices.
-  auto left_table = compose_table_pos_list(
-    std::move(input), PositionList::from_device_uvector(std::move(probe_indices)), stream, mr);
-
-  std::vector<std::unique_ptr<Column>> output_columns;
-  output_columns.reserve(left_table->num_columns() + build_->build_output_column_indices().size());
-  for (auto& column : left_table->release()) {
-    output_columns.push_back(std::move(column));
-  }
-
-  // Append the build (right) output columns named by `build_output_column_indices`.
-  std::vector<SizeType> const& build_output_indices = build_->build_output_column_indices();
-  if (!build_output_indices.empty()) {
-    Table const* concatenated_build = build_->concatenated_build();
-    if (concatenated_build->num_columns() == 0) {
-      // The build stream was empty: no chunk ever arrived, so the concatenated build carries no
-      // schema and projecting the absent build columns via view() would throw, so emit the
-      // build-side output columns empty, typed from the build operator's declared output types.
-      for (DataType const type : build_->build_output_column_types()) {
-        output_columns.push_back(std::make_unique<Column>(type, /*num_rows=*/0, Buffer{}));
-      }
-    } else {
-      auto build_view = concatenated_build->view(build_output_indices);
-      auto right_table =
-        compose_table_pos_list(std::move(build_view),
-                               PositionList::from_device_uvector(std::move(build_indices)),
-                               stream,
-                               mr);
-      for (auto& column : right_table->release()) {
-        output_columns.push_back(std::move(column));
-      }
-    }
-  }
-
-  output = std::make_unique<Table>(total_matches, std::move(output_columns));
+  output = inner_join::compose_probe_output(
+    std::move(input), std::move(probe_indices), std::move(build_indices), *build_, stream, mr);
   return OperatorState::finished;
 }
 

@@ -170,7 +170,8 @@ FragmentSpec const& fragment_spec(FragmentKind kind)
       "ColumnLayout const* build_cols,\n"
       "                                              unsigned int build_row,\n"
       "                                              ColumnLayout const* probe_cols,\n"
-      "                                              unsigned int probe_row",
+      "                                              unsigned int probe_row,\n"
+      "                                              long long probe_key",
     .primary   = {"probe_cols", nullptr, nullptr, "probe_row"},
     .secondary = {"build_cols", nullptr, nullptr, "build_row"}};
 

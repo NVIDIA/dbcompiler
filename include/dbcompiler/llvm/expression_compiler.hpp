@@ -22,6 +22,7 @@
 #include <llvm/IR/IRBuilder.h>
 #include <llvm/IR/Value.h>
 
+#include <optional>
 #include <string>
 
 namespace dbcompiler {
@@ -61,12 +62,32 @@ class ExpressionCompiler : public ExpressionVisitor {
                      DualIndexAccess const& right_access);
 
   /**
+   * @brief Constructs a join-expression compiler with one column supplied as an existing SSA value.
+   *
+   * References matching `override_side` and `override_column_idx` use `override_value` instead of
+   * loading from either input. This lets a run-oriented join expose its current probe key to a
+   * residual while the physical key column remains RLE encoded.
+   */
+  ExpressionCompiler(llvm::IRBuilder<>& builder,
+                     DualIndexAccess const& left_access,
+                     DualIndexAccess const& right_access,
+                     ExpressionInputSide override_side,
+                     SizeType override_column_idx,
+                     llvm::Value* override_value);
+
+  /**
    * @brief Walks `expr` and emits the corresponding IR. Returns the SSA value of the expression's
    * result.
    */
   [[nodiscard]] llvm::Value* compile(Expression const& expr);
 
  private:
+  struct ColumnValueOverride {
+    ExpressionInputSide side;
+    SizeType column_idx;
+    llvm::Value* value;
+  };
+
   struct StringOperand {
     llvm::Value* word                = nullptr;
     llvm::Value* varlen_slot_ptr     = nullptr;
@@ -80,6 +101,7 @@ class ExpressionCompiler : public ExpressionVisitor {
   void visit(IfThenElseExpression const& node) override;
   void visit(UnaryExpression const& node) override;
 
+  [[nodiscard]] llvm::Value* overridden_column_value(ColumnRefExpression const& node) const;
   [[nodiscard]] DualIndexAccess const& resolve_access(ColumnRefExpression const& node) const;
   [[nodiscard]] StringOperand compile_string_operand(Expression const& expression);
   [[nodiscard]] llvm::Value* emit_string_equal(BinaryExpression const& node);
@@ -93,7 +115,8 @@ class ExpressionCompiler : public ExpressionVisitor {
   DualIndexAccess const* default_access_ = nullptr;
   DualIndexAccess const* left_access_    = nullptr;
   DualIndexAccess const* right_access_   = nullptr;
-  llvm::Value* result_                   = nullptr;
+  std::optional<ColumnValueOverride> column_value_override_;
+  llvm::Value* result_ = nullptr;
 };
 
 }  // namespace dbcompiler

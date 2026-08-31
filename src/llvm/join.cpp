@@ -256,7 +256,7 @@ void emit_rle_probe_hash(llvm::Module& module)
 
   llvm::BasicBlock* entry = llvm::BasicBlock::Create(context, "entry", function);
   llvm::IRBuilder<> builder{entry};
-  // The run value is the key itself, already widened to the i64 the left hasher's column load
+  // The run value is the key itself, already widened to the i64 the build hasher's column load
   // produces, so the same hash of the same bits comes out.
   builder.CreateRet(
     emit_xxhash32_value(builder, context, run_value, llvm::ConstantInt::get(i32_type, 0)));
@@ -265,13 +265,16 @@ void emit_rle_probe_hash(llvm::Module& module)
 void emit_rle_probe_residual(llvm::Module& module,
                              Expression const* residual_predicate,
                              std::vector<std::optional<AccessPlan>> const& build_access_plans,
-                             std::vector<std::optional<AccessPlan>> const& probe_access_plans)
+                             std::vector<std::optional<AccessPlan>> const& probe_access_plans,
+                             JoinProbeSide probe_side,
+                             SizeType probe_key_column_idx)
 {
   llvm::LLVMContext& context        = module.getContext();
   llvm::Type* i32_type              = llvm::Type::getInt32Ty(context);
+  llvm::Type* i64_type              = llvm::Type::getInt64Ty(context);
   llvm::PointerType* pointer_type   = llvm::PointerType::get(context, /*AddrSpace=*/0);
   llvm::FunctionType* function_type = llvm::FunctionType::get(
-    i32_type, {pointer_type, i32_type, pointer_type, i32_type}, /*isVarArg=*/false);
+    i32_type, {pointer_type, i32_type, pointer_type, i32_type, i64_type}, /*isVarArg=*/false);
   llvm::Function* function = llvm::Function::Create(
     function_type, llvm::Function::ExternalLinkage, "rle_probe_residual", &module);
 
@@ -284,6 +287,8 @@ void emit_rle_probe_residual(llvm::Module& module,
   probe_columns->setName("probe_cols");
   llvm::Value* probe_row = &*arguments++;
   probe_row->setName("probe_row");
+  llvm::Value* probe_key = &*arguments++;
+  probe_key->setName("probe_key");
 
   llvm::BasicBlock* entry = llvm::BasicBlock::Create(context, "entry", function);
   llvm::IRBuilder<> builder{entry};
@@ -292,16 +297,71 @@ void emit_rle_probe_residual(llvm::Module& module,
     return;
   }
   DBCOMPILER_EXPECTS(residual_predicate->type().type_id() == DataType::BOOL,
-                     "RLE semi-join residual predicate must have BOOL type");
+                     "run-oriented join residual predicate must have BOOL type");
   // Neither side stages a shared-memory tile, so each side's row index serves as both indices.
   llvm::Constant* no_shared_base = llvm::ConstantPointerNull::get(pointer_type);
   DualIndexAccess build_access{
     build_columns, no_shared_base, build_row, build_row, build_access_plans};
   DualIndexAccess probe_access{
     probe_columns, no_shared_base, probe_row, probe_row, probe_access_plans};
-  ExpressionCompiler compiler{builder, build_access, probe_access};
+  // Residual expressions still use logical left/right sides, which the two build layouts swap.
+  bool const probe_is_left            = probe_side == JoinProbeSide::left;
+  DualIndexAccess const& left_access  = probe_is_left ? probe_access : build_access;
+  DualIndexAccess const& right_access = probe_is_left ? build_access : probe_access;
+  ExpressionCompiler compiler{
+    builder,
+    left_access,
+    right_access,
+    probe_is_left ? ExpressionInputSide::left : ExpressionInputSide::right,
+    probe_key_column_idx,
+    probe_key};
   llvm::Value* residual_matches = compiler.compile(*residual_predicate);
   builder.CreateRet(builder.CreateZExt(residual_matches, i32_type, "residual_result"));
+}
+
+// Emits the three fragments every run-oriented probe links, with `probe_side` naming which logical
+// input the runs come from. The build hasher takes the symbol of the side it hashes so that the
+// build sink, which is told its own side, finds it.
+RleJoinBitcode emit_rle_join(std::shared_ptr<Expression const> const& build_key,
+                             std::shared_ptr<Expression const> const& probe_key,
+                             Expression const* residual_predicate,
+                             std::vector<ColumnDescriptor> const& build_columns,
+                             std::vector<ColumnDescriptor> const& probe_columns,
+                             JoinProbeSide probe_side)
+{
+  bool const probe_is_left              = probe_side == JoinProbeSide::left;
+  char const* const build_side_name     = probe_is_left ? "right" : "left";
+  char const* const probe_side_name     = probe_is_left ? "left" : "right";
+  char const* const build_hasher_symbol = probe_is_left ? "row_hash_right" : "row_hash_left";
+
+  std::vector<KeyColumn> const resolved_build_key =
+    resolve_keys({build_key}, build_columns, build_side_name);
+  std::vector<KeyColumn> const resolved_probe_key =
+    resolve_keys({probe_key}, probe_columns, probe_side_name);
+  DBCOMPILER_EXPECTS(resolved_build_key.front().type == resolved_probe_key.front().type,
+                     "equality-join paired key types must match");
+  DBCOMPILER_EXPECTS(resolved_build_key.front().type.type_id() == DataType::INT64,
+                     "a run-oriented probe reads only an INT64 key",
+                     NotImplementedError);
+
+  std::vector<std::optional<AccessPlan>> const build_access_plans =
+    make_access_plans(build_columns, {});
+  std::vector<std::optional<AccessPlan>> const probe_access_plans =
+    make_access_plans(probe_columns, {});
+  NvvmSource build_hasher = emit_symbol_module(build_hasher_symbol, {}, [&](llvm::Module& module) {
+    emit_row_hash(module, build_hasher_symbol, resolved_build_key, build_access_plans);
+  });
+  NvvmSource probe_hash   = emit_symbol_module(
+    "rle_probe_hash", {}, [](llvm::Module& module) { emit_rle_probe_hash(module); });
+  NvvmSource residual = emit_symbol_module("rle_probe_residual", {}, [&](llvm::Module& module) {
+    emit_rle_probe_residual(module,
+                            residual_predicate,
+                            build_access_plans,
+                            probe_access_plans,
+                            probe_side,
+                            resolved_probe_key.front().column_idx);
+  });
+  return RleJoinBitcode{std::move(build_hasher), std::move(probe_hash), std::move(residual)};
 }
 
 }  // namespace
@@ -357,35 +417,24 @@ EqualityJoinBitcode emit_equality_join(
   return EqualityJoinBitcode{std::move(left_hasher), std::move(right_hasher), std::move(predicate)};
 }
 
-RleSemiJoinBitcode emit_rle_semi_join(std::shared_ptr<Expression const> const& build_key,
-                                      std::shared_ptr<Expression const> const& probe_key,
-                                      Expression const* residual_predicate,
-                                      std::vector<ColumnDescriptor> const& build_columns,
-                                      std::vector<ColumnDescriptor> const& probe_columns)
+RleJoinBitcode emit_rle_semi_join(std::shared_ptr<Expression const> const& build_key,
+                                  std::shared_ptr<Expression const> const& probe_key,
+                                  Expression const* residual_predicate,
+                                  std::vector<ColumnDescriptor> const& build_columns,
+                                  std::vector<ColumnDescriptor> const& probe_columns)
 {
-  std::vector<KeyColumn> const resolved_build_key =
-    resolve_keys({build_key}, build_columns, "left");
-  std::vector<KeyColumn> const resolved_probe_key =
-    resolve_keys({probe_key}, probe_columns, "right");
-  DBCOMPILER_EXPECTS(resolved_build_key.front().type == resolved_probe_key.front().type,
-                     "equality-join paired key types must match");
-  DBCOMPILER_EXPECTS(resolved_build_key.front().type.type_id() == DataType::INT64,
-                     "a run-oriented semi join reads only an INT64 key",
-                     NotImplementedError);
+  return emit_rle_join(
+    build_key, probe_key, residual_predicate, build_columns, probe_columns, JoinProbeSide::right);
+}
 
-  std::vector<std::optional<AccessPlan>> const build_access_plans =
-    make_access_plans(build_columns, {});
-  std::vector<std::optional<AccessPlan>> const probe_access_plans =
-    make_access_plans(probe_columns, {});
-  NvvmSource build_hasher = emit_symbol_module("row_hash_left", {}, [&](llvm::Module& module) {
-    emit_row_hash(module, "row_hash_left", resolved_build_key, build_access_plans);
-  });
-  NvvmSource probe_hash   = emit_symbol_module(
-    "rle_probe_hash", {}, [](llvm::Module& module) { emit_rle_probe_hash(module); });
-  NvvmSource residual = emit_symbol_module("rle_probe_residual", {}, [&](llvm::Module& module) {
-    emit_rle_probe_residual(module, residual_predicate, build_access_plans, probe_access_plans);
-  });
-  return RleSemiJoinBitcode{std::move(build_hasher), std::move(probe_hash), std::move(residual)};
+RleJoinBitcode emit_rle_distinct_inner_join(std::shared_ptr<Expression const> const& build_key,
+                                            std::shared_ptr<Expression const> const& probe_key,
+                                            Expression const* residual_predicate,
+                                            std::vector<ColumnDescriptor> const& build_columns,
+                                            std::vector<ColumnDescriptor> const& probe_columns)
+{
+  return emit_rle_join(
+    build_key, probe_key, residual_predicate, build_columns, probe_columns, JoinProbeSide::left);
 }
 
 }  // namespace dbcompiler

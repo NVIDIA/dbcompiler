@@ -80,11 +80,12 @@ using namespace dbcompiler;
 extern "C" __device__ unsigned int rle_probe_residual(ColumnLayout const* build_cols,
                                                       unsigned int build_row,
                                                       ColumnLayout const* probe_cols,
-                                                      unsigned int probe_row) {
+                                                      unsigned int probe_row,
+                                                      long long probe_key) {
   long long const build_value =
     decode_for_bitpack_slot_i64(build_cols, slot_ptr(build_cols, 0u), 0u, build_row);
   auto const* probe_thresholds = static_cast<long long const*>(slot_ptr(probe_cols, 0u));
-  return build_value > probe_thresholds[probe_row] ? 1u : 0u;
+  return build_value > probe_thresholds[probe_row] && probe_key > 0 ? 1u : 0u;
 }
 )";
 

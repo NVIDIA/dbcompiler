@@ -482,10 +482,16 @@ class DriverRleJoinTest : public DriverJoinTest {
       std::make_shared<ColumnRefExpression>(1, int64_type)};
     std::vector<std::shared_ptr<Expression const>> right_keys{
       std::make_shared<ColumnRefExpression>(1, int64_type)};
-    std::shared_ptr<Expression const> residual = std::make_shared<BinaryExpression>(
+    std::shared_ptr<Expression const> suppliers_differ = std::make_shared<BinaryExpression>(
       BinaryOperator::NOT_EQUAL,
       std::make_shared<ColumnRefExpression>(0, int64_type, ExpressionInputSide::left),
       std::make_shared<ColumnRefExpression>(0, int64_type, ExpressionInputSide::right));
+    std::shared_ptr<Expression const> probe_key_at_least_two = std::make_shared<BinaryExpression>(
+      BinaryOperator::GREATER_EQUAL,
+      std::make_shared<ColumnRefExpression>(1, int64_type, ExpressionInputSide::right),
+      std::make_shared<LiteralExpression>(LiteralExpression::int64(2)));
+    std::shared_ptr<Expression const> residual = std::make_shared<BinaryExpression>(
+      BinaryOperator::LOGICAL_AND, probe_key_at_least_two, suppliers_differ);
     return std::make_shared<SemiJoinNode>(
       left, right, left_keys, right_keys, residual, JoinBuildStrategy::build_left);
   }
@@ -497,10 +503,57 @@ TEST_F(DriverRleJoinTest, ExecutesRunOrientedSemiJoin)
   SortNode const plan{make_rle_join(), {{.column_idx = 0}}};
 
   std::unique_ptr<Table> result = execute_sorted(plan, catalog);
-  ASSERT_EQ(result->num_rows(), 3);
-  EXPECT_EQ(read_column<int64_t>(result->column(0), 3, stream()),
-            (std::vector<int64_t>{10, 20, 30}));
-  EXPECT_EQ(read_column<int64_t>(result->column(1), 3, stream()), (std::vector<int64_t>{1, 2, 3}));
+  ASSERT_EQ(result->num_rows(), 2);
+  EXPECT_EQ(read_column<int64_t>(result->column(0), 2, stream()), (std::vector<int64_t>{20, 30}));
+  EXPECT_EQ(read_column<int64_t>(result->column(1), 2, stream()), (std::vector<int64_t>{2, 3}));
+}
+
+// The user asks for nothing beyond "the right key is unique": lowering sees that the left key is a
+// whole-column RLE column and picks the run-oriented probe on its own. The key's run ends arrive
+// delta-bitpacked, so the choice also depends on lowering restoring them to plain (the `searchable`
+// materialization) while leaving the run values encoded.
+TEST_F(DriverRleJoinTest, ExecutesRunOrientedDistinctKeyInnerJoin)
+{
+  Catalog catalog = make_rle_catalog();
+  DataType const int64_type{DataType::INT64};
+  std::shared_ptr<TableScanNode> left = std::make_shared<TableScanNode>(
+    "lineitem_alias", std::vector<std::string>{"supplier_key", "order_key"});
+  std::shared_ptr<TableScanNode> right = std::make_shared<TableScanNode>(
+    "candidate", std::vector<std::string>{"supplier_key", "order_key"});
+  // Keeps only keys 2 and above, then only rows whose supplier differs from the matched
+  // candidate's.
+  std::shared_ptr<Expression const> suppliers_differ = std::make_shared<BinaryExpression>(
+    BinaryOperator::NOT_EQUAL,
+    std::make_shared<ColumnRefExpression>(0, int64_type, ExpressionInputSide::left),
+    std::make_shared<ColumnRefExpression>(0, int64_type, ExpressionInputSide::right));
+  std::shared_ptr<Expression const> probe_key_at_least_two = std::make_shared<BinaryExpression>(
+    BinaryOperator::GREATER_EQUAL,
+    std::make_shared<ColumnRefExpression>(1, int64_type, ExpressionInputSide::left),
+    std::make_shared<LiteralExpression>(LiteralExpression::int64(2)));
+  std::shared_ptr<Expression const> residual = std::make_shared<BinaryExpression>(
+    BinaryOperator::LOGICAL_AND, probe_key_at_least_two, suppliers_differ);
+  std::shared_ptr<InnerJoinNode> join =
+    std::make_shared<InnerJoinNode>(left,
+                                    right,
+                                    std::vector<std::shared_ptr<Expression const>>{
+                                      std::make_shared<ColumnRefExpression>(1, int64_type)},
+                                    std::vector<std::shared_ptr<Expression const>>{
+                                      std::make_shared<ColumnRefExpression>(1, int64_type)},
+                                    residual,
+                                    InnerJoinStrategy::distinct_right_keys);
+  SortNode const plan{join, {{.column_idx = 0}}};
+
+  std::unique_ptr<Table> result = execute_sorted(plan, catalog);
+  // Run 1 is rejected by the key predicate, run 5 has no candidate, and run 3 loses the five rows
+  // whose supplier equals the candidate's.
+  ASSERT_EQ(result->num_rows(), 7);
+  std::vector<int64_t> const expected_lineitem_suppliers{21, 21, 21, 21, 21, 21, 31};
+  std::vector<int64_t> const expected_order_keys{2, 2, 2, 2, 2, 2, 3};
+  std::vector<int64_t> const expected_candidate_suppliers{20, 20, 20, 20, 20, 20, 30};
+  EXPECT_EQ(read_column<int64_t>(result->column(0), 7, stream()), expected_lineitem_suppliers);
+  EXPECT_EQ(read_column<int64_t>(result->column(1), 7, stream()), expected_order_keys);
+  EXPECT_EQ(read_column<int64_t>(result->column(2), 7, stream()), expected_candidate_suppliers);
+  EXPECT_EQ(read_column<int64_t>(result->column(3), 7, stream()), expected_order_keys);
 }
 
 TEST_F(DriverJoinTest, ReusesMaterializedCandidateRowsForGroupedMinAndFinalJoin)

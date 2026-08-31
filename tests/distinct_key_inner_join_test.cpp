@@ -15,12 +15,14 @@
 #include <dbcompiler/error.hpp>
 #include <dbcompiler/operator/inner_join.hpp>
 #include <dbcompiler/operator/join_build.hpp>
+#include <dbcompiler/operator/rle_inner_join.hpp>
 #include <dbcompiler/table/column.hpp>
 #include <dbcompiler/types.hpp>
 
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <cstdint>
 #include <memory>
 #include <utility>
 #include <vector>
@@ -38,6 +40,8 @@ using dbcompiler::JoinBuildConcatenateOperator;
 using dbcompiler::JoinBuildSide;
 using dbcompiler::NvrtcSource;
 using dbcompiler::OperatorState;
+using dbcompiler::RleDistinctKeyInnerJoinProbeCodeContainer;
+using dbcompiler::RleDistinctKeyInnerJoinProbeOperator;
 using dbcompiler::SizeType;
 using dbcompiler::Table;
 
@@ -653,6 +657,127 @@ TEST_F(DistinctKeyInnerJoinTest, BloomFilterResidualPredicate)
                                            mr(),
                                            /*enable_bloom_filter=*/true);
   EXPECT_EQ(zip_sorted(gathered[0], gathered[1]), (std::vector<Int32Pair>{{100, 10}, {102, 20}}));
+}
+
+// ---- Run-oriented probe over an RLE-encoded probe key ----
+// The same distinct-key inner join with the probe key consumed as runs. The build hasher and
+// `rle_probe_hash` have to agree on the hash of a key, so both xxhash32 the int64 value.
+
+constexpr char rle_build_hasher_source[] = R"(
+#include <dbcompiler/nvrtc/row_hasher.cuh>
+#include <dbcompiler/nvrtc/table.cuh>
+
+using namespace dbcompiler;
+
+extern "C" __device__ unsigned int row_hash_right(ColumnLayout const* cols,
+                                                 void const* shared_base,
+                                                 unsigned int local_idx,
+                                                 unsigned int global_idx) {
+  auto const* keys = static_cast<unsigned long long const*>(slot_ptr(cols, 0u));
+  return xxhash32(keys[global_idx], 0u);
+}
+)";
+
+constexpr char rle_probe_hash_source[] = R"(
+#include <dbcompiler/nvrtc/row_hasher.cuh>
+
+using namespace dbcompiler;
+
+extern "C" __device__ unsigned int rle_probe_hash(long long run_value) {
+  return xxhash32(static_cast<unsigned long long>(run_value), 0u);
+}
+)";
+
+/// Stands in for a query with no residual: the operator is told there is none, so the kernel takes
+/// the whole-run output path and never calls this.
+constexpr char rle_no_residual_source[] = R"(
+#include <dbcompiler/nvrtc/table.cuh>
+
+using namespace dbcompiler;
+
+extern "C" __device__ unsigned int rle_probe_residual(ColumnLayout const* build_cols,
+                                                      unsigned int build_row,
+                                                      ColumnLayout const* probe_cols,
+                                                      unsigned int probe_row,
+                                                      long long probe_key) {
+  return 1u;
+}
+)";
+
+// Runs long enough that a run is clearly not a row, and few enough that one warp reads them all.
+constexpr SizeType rle_rows_per_run = 8;
+
+/// Drives the run-oriented probe over a build table of `(key, value)` rows and one probe chunk of
+/// `(id, RLE key)` rows, where the probe keys are `rle_rows_per_run`-row runs of `run_keys` and the
+/// ids number the probe rows from 0. Returns the emitted `(probe id, build value)` pairs sorted.
+std::vector<Int32Pair> run_rle_distinct_inner(std::vector<int64_t> const& build_keys,
+                                              std::vector<int32_t> const& build_values,
+                                              std::vector<int64_t> const& run_keys,
+                                              rmm::cuda_stream_view stream,
+                                              rmm::device_async_resource_ref mr)
+{
+  JoinBuildCodeContainer build_code(NvrtcSource{rle_build_hasher_source, "row_hash_right.cu"},
+                                    JoinBuildSide::right);
+  build_code.compile();
+  JoinBuildConcatenateOperator build(
+    &build_code, /*build_output_column_indices=*/{1}, int32_type());
+  std::vector<std::unique_ptr<Column>> build_columns;
+  build_columns.push_back(dbcompiler::test::make_int64_column(build_keys, stream));
+  build_columns.push_back(dbcompiler::test::make_int32_column(build_values, stream));
+  std::unique_ptr<Table> ignored;
+  build.execute(dbcompiler::test::make_table(std::move(build_columns)), ignored, stream, mr);
+  build.finalize(stream, mr);
+
+  std::vector<int64_t> probe_keys;
+  std::vector<int32_t> probe_ids;
+  for (int64_t const run_key : run_keys) {
+    for (SizeType row_in_run = 0; row_in_run < rle_rows_per_run; ++row_in_run) {
+      probe_ids.push_back(static_cast<int32_t>(probe_keys.size()));
+      probe_keys.push_back(run_key);
+    }
+  }
+  std::vector<std::unique_ptr<Column>> probe_columns;
+  probe_columns.push_back(dbcompiler::test::make_int32_column(probe_ids, stream));
+  probe_columns.push_back(dbcompiler::test::make_rle_int64_column(probe_keys, stream, mr));
+
+  RleDistinctKeyInnerJoinProbeCodeContainer probe_code(
+    NvrtcSource{rle_probe_hash_source, "rle_probe_hash.cu"},
+    NvrtcSource{rle_no_residual_source, "rle_probe_residual.cu"},
+    dbcompiler::CodecKind::plain);
+  probe_code.compile();
+  RleDistinctKeyInnerJoinProbeOperator probe(&probe_code,
+                                             &build,
+                                             /*build_key_column_idx=*/0,
+                                             /*probe_key_column_idx=*/1,
+                                             /*has_residual=*/false);
+
+  std::unique_ptr<Table> output;
+  EXPECT_EQ(
+    probe.execute(dbcompiler::test::make_table(std::move(probe_columns)), output, stream, mr),
+    OperatorState::finished);
+  // Output columns are the probe's, then the build's projection: [probe id, probe key, build val].
+  return zip_sorted(join::gather_pos_list_column<int32_t>(output->column(0), stream),
+                    join::gather_pos_list_column<int32_t>(output->column(2), stream));
+}
+
+// Without a residual a matched run is emitted whole: every one of its rows pairs with the single
+// build row the run's one hash-table lookup found. A run whose key is not in the build contributes
+// nothing.
+TEST_F(DistinctKeyInnerJoinTest, RleProbeExpandsMatchedRunsIntoRowPairs)
+{
+  std::vector<int32_t> const matched_build_values{5, 12, 100};
+  auto const pairs = run_rle_distinct_inner(/*build_keys=*/{1, 2, 3},
+                                            /*build_values=*/matched_build_values,
+                                            /*run_keys=*/{1, 2, 3, 9},
+                                            stream(),
+                                            mr());
+
+  std::vector<Int32Pair> expected;
+  int32_t const num_matched_rows = 3 * static_cast<int32_t>(rle_rows_per_run);
+  for (int32_t probe_id = 0; probe_id < num_matched_rows; ++probe_id) {
+    expected.emplace_back(probe_id, matched_build_values[probe_id / rle_rows_per_run]);
+  }
+  EXPECT_EQ(pairs, expected);
 }
 
 // An empty build allocates no filter (total_build_rows == 0); probes must all miss.

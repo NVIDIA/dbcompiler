@@ -115,10 +115,35 @@ ExpressionCompiler::ExpressionCompiler(llvm::IRBuilder<>& builder,
 {
 }
 
+ExpressionCompiler::ExpressionCompiler(llvm::IRBuilder<>& builder,
+                                       DualIndexAccess const& left_access,
+                                       DualIndexAccess const& right_access,
+                                       ExpressionInputSide override_side,
+                                       SizeType override_column_idx,
+                                       llvm::Value* override_value)
+  : builder_{builder},
+    left_access_{&left_access},
+    right_access_{&right_access},
+    column_value_override_{ColumnValueOverride{override_side, override_column_idx, override_value}}
+{
+  DBCOMPILER_EXPECTS(override_side != ExpressionInputSide::unscoped,
+                     "join column value override must select left or right");
+  DBCOMPILER_EXPECTS(override_value != nullptr, "join column value override must not be null");
+}
+
 llvm::Value* ExpressionCompiler::compile(Expression const& expr)
 {
   expr.accept(*this);
   return result_;
+}
+
+llvm::Value* ExpressionCompiler::overridden_column_value(ColumnRefExpression const& node) const
+{
+  if (!column_value_override_.has_value() || node.input_side() != column_value_override_->side ||
+      node.column_idx() != column_value_override_->column_idx) {
+    return nullptr;
+  }
+  return column_value_override_->value;
 }
 
 void ExpressionCompiler::visit(LiteralExpression const& node)
@@ -170,7 +195,8 @@ DualIndexAccess const& ExpressionCompiler::resolve_access(ColumnRefExpression co
 
 void ExpressionCompiler::visit(ColumnRefExpression const& node)
 {
-  result_ = resolve_access(node).emit_column_data(builder_, node);
+  result_ = overridden_column_value(node);
+  if (result_ == nullptr) { result_ = resolve_access(node).emit_column_data(builder_, node); }
   // BOOL columns use one byte in tables, while conditions use i1 inside generated fragments.
   if (node.type().type_id() == DataType::BOOL) {
     result_ = builder_.CreateICmpNE(
@@ -815,8 +841,12 @@ void ExpressionCompiler::visit(UnaryExpression const& node)
     throw NotImplementedError{"IS NULL / IS NOT NULL is only supported on column references"};
   }
 
-  // The access strategy computes "row is valid (not null)"; IS NULL inverts it.
-  auto* is_valid = resolve_access(*column_ref).emit_column_validity(builder_, *column_ref);
+  // The scalar override is a non-nullable key value. Otherwise the access strategy computes
+  // whether the current row is valid (not null).
+  llvm::Value* is_valid =
+    overridden_column_value(*column_ref) != nullptr
+      ? llvm::ConstantInt::getTrue(builder_.getContext())
+      : resolve_access(*column_ref).emit_column_validity(builder_, *column_ref);
   switch (node.op()) {
     case UnaryOperator::IS_NOT_NULL: result_ = is_valid; break;
     case UnaryOperator::IS_NULL: result_ = builder_.CreateNot(is_valid, "is_null"); break;

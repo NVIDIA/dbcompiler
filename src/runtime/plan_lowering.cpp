@@ -169,6 +169,12 @@ class ColumnRefCollector : public RecursiveExpressionVisitor {
 
   [[nodiscard]] std::vector<SizeType> const& column_indices() const { return column_indices_; }
 
+  void exclude(SizeType column_idx)
+  {
+    column_indices_.erase(std::remove(column_indices_.begin(), column_indices_.end(), column_idx),
+                          column_indices_.end());
+  }
+
  private:
   ExpressionInputSide side_ = ExpressionInputSide::unscoped;
   std::vector<SizeType> column_indices_;
@@ -699,9 +705,15 @@ class LoweringContext {
                              char const* side);
   void normalize_inner_build_columns(LoweredPlan& right);
   [[nodiscard]] static std::optional<RleProbePlan> choose_rle_probe_plan(
-    EqualityJoinNode const& join, LoweredPlan const& right, char const* join_name);
+    EqualityJoinNode const& join,
+    LoweredPlan const& probe,
+    JoinProbeSide probe_side,
+    char const* join_name);
+  void prepare_rle_probe_key(LoweredPlan& probe,
+                             RleProbePlan const& rle_probe_plan,
+                             std::string_view probe_name);
   [[nodiscard]] BuildLeftProbeLowering lower_rle_probe_side(LoweredPlan& right,
-                                                            RleProbePlan const& rle_probe,
+                                                            RleProbePlan const& rle_probe_plan,
                                                             EqualityJoinNode const& join,
                                                             LoweredPlan const& left,
                                                             std::string_view right_name);
@@ -1192,52 +1204,68 @@ void LoweringContext::normalize_inner_build_columns(LoweredPlan& right)
 }
 
 std::optional<RleProbePlan> LoweringContext::choose_rle_probe_plan(EqualityJoinNode const& join,
-                                                                   LoweredPlan const& right,
+                                                                   LoweredPlan const& probe,
+                                                                   JoinProbeSide probe_side,
                                                                    char const* join_name)
 {
-  if (join.right_keys().size() != 1) { return std::nullopt; }
-  SizeType const probe_key_idx = key_column_index(join.right_keys().front(), join_name, "right");
+  bool const probe_is_left = probe_side == JoinProbeSide::left;
+  std::vector<std::shared_ptr<Expression const>> const& probe_keys =
+    probe_is_left ? join.left_keys() : join.right_keys();
+  std::vector<std::shared_ptr<Expression const>> const& build_keys =
+    probe_is_left ? join.right_keys() : join.left_keys();
+  // One run value stands for one key, so a composite key has nothing to hash per run.
+  if (probe_keys.size() != 1) { return std::nullopt; }
+  char const* const probe_side_name = probe_is_left ? "left" : "right";
+  char const* const build_side_name = probe_is_left ? "right" : "left";
+  SizeType const probe_key_idx = key_column_index(probe_keys.front(), join_name, probe_side_name);
   std::optional<CodecKind> const run_values_codec =
-    rle_probe_run_values_codec(right.columns[probe_key_idx]);
+    rle_probe_run_values_codec(probe.columns[probe_key_idx]);
   if (!run_values_codec.has_value()) { return std::nullopt; }
-  return RleProbePlan{key_column_index(join.left_keys().front(), join_name, "left"),
+  return RleProbePlan{key_column_index(build_keys.front(), join_name, build_side_name),
                       probe_key_idx,
                       *run_values_codec};
 }
 
-BuildLeftProbeLowering LoweringContext::lower_rle_probe_side(LoweredPlan& right,
-                                                             RleProbePlan const& rle_probe,
-                                                             EqualityJoinNode const& join,
-                                                             LoweredPlan const& left,
-                                                             std::string_view right_name)
+void LoweringContext::prepare_rle_probe_key(LoweredPlan& probe,
+                                            RleProbePlan const& rle_probe_plan,
+                                            std::string_view probe_name)
 {
   // The runs have to stand before the probe runs, and nothing weaker than `searchable` restores
   // boundaries the kernel reads as a dense array.
   materialize_if_needed(
-    right, {MaterializeRequest{rle_probe.probe_key_idx, AccessClass::searchable}}, right_name);
+    probe, {MaterializeRequest{rle_probe_plan.probe_key_idx, AccessClass::searchable}}, probe_name);
 
   // The kernel is compiled for one run-values encoding, so the shape lowering predicted has to be
   // the shape it asks for.
-  ColumnDescriptor const& key = right.columns[rle_probe.probe_key_idx];
+  ColumnDescriptor const& key = probe.columns[rle_probe_plan.probe_key_idx];
   DBCOMPILER_EXPECTS(!key.has_pos_list && key.value_spec->kind() == CodecKind::rle,
                      "compile_plan: the run-oriented probe key lost its runs while being prepared");
   RleSpec const& runs = std::get<RleSpec>(key.value_spec->node());
   DBCOMPILER_EXPECTS(
-    runs.run_ends->is_plain() && runs.run_values->kind() == rle_probe.run_values_codec,
+    runs.run_ends->is_plain() && runs.run_values->kind() == rle_probe_plan.run_values_codec,
     "compile_plan: the run-oriented probe key was prepared into a shape no probe "
     "kernel was compiled for");
+}
 
-  RleSemiJoinBitcode bitcode = emit_rle_semi_join(join.left_keys().front(),
-                                                  join.right_keys().front(),
-                                                  join.residual_predicate(),
-                                                  left.columns,
-                                                  right.columns);
+BuildLeftProbeLowering LoweringContext::lower_rle_probe_side(LoweredPlan& right,
+                                                             RleProbePlan const& rle_probe_plan,
+                                                             EqualityJoinNode const& join,
+                                                             LoweredPlan const& left,
+                                                             std::string_view right_name)
+{
+  prepare_rle_probe_key(right, rle_probe_plan, right_name);
+
+  RleJoinBitcode bitcode = emit_rle_semi_join(join.left_keys().front(),
+                                              join.right_keys().front(),
+                                              join.residual_predicate(),
+                                              left.columns,
+                                              right.columns);
   return BuildLeftProbeLowering{
     std::make_unique<RleSemiJoinBuildLeftProbeBlueprint>(std::move(bitcode.probe_hash_source),
                                                          std::move(bitcode.residual_source),
-                                                         rle_probe.run_values_codec,
-                                                         rle_probe.build_key_idx,
-                                                         rle_probe.probe_key_idx,
+                                                         rle_probe_plan.run_values_codec,
+                                                         rle_probe_plan.build_key_idx,
+                                                         rle_probe_plan.probe_key_idx,
                                                          left.pipeline_id,
                                                          collect_provenance(right)),
     std::move(bitcode.build_hasher_source)};
@@ -1264,11 +1292,17 @@ LoweredPlan LoweringContext::lower_build_left_selection_join(
 
   // Whether the probe side takes the run-oriented path. This is decided before the probe key is
   // prepared for a row-by-row read, because that preparation is what would decode the runs away.
-  std::optional<RleProbePlan> const rle_probe = choose_rle_probe_plan(join, right, join_name);
+  std::optional<RleProbePlan> const rle_probe_plan =
+    choose_rle_probe_plan(join, right, JoinProbeSide::right, join_name);
 
   ColumnRefCollector right_reads;
-  if (!rle_probe.has_value()) { right_reads.collect(join.right_keys()); }
   right_reads.collect(join.residual_predicate(), ExpressionInputSide::right);
+  if (rle_probe_plan.has_value()) {
+    // The run-oriented residual receives this key as the current run value, so it must remain RLE.
+    right_reads.exclude(rle_probe_plan->probe_key_idx);
+  } else {
+    right_reads.collect(join.right_keys());
+  }
   prepare_columns_for_codegen(right, right_reads.column_indices(), right_name);
   ColumnRefCollector left_reads;
   left_reads.collect(join.residual_predicate(), ExpressionInputSide::left);
@@ -1276,10 +1310,10 @@ LoweredPlan LoweringContext::lower_build_left_selection_join(
 
   TmaPreloadConfig const& preload = join.right_preload();
   BuildLeftProbeLowering probe;
-  if (rle_probe.has_value()) {
+  if (rle_probe_plan.has_value()) {
     reject_tma_preload(
       preload, join_name, "the right input's runs are probed run by run rather than row by row");
-    probe = lower_rle_probe_side(right, *rle_probe, join, left, right_name);
+    probe = lower_rle_probe_side(right, *rle_probe_plan, join, left, right_name);
   } else {
     validate_tma_preload(right, preload, right_reads.column_indices(), right_name);
     EqualityJoinBitcode bitcode = emit_equality_join(join.left_keys(),
@@ -1453,23 +1487,64 @@ LoweredPlan LoweringContext::lower_inner_join(InnerJoinNode const& inner_join,
   // `concatenate` cannot decode codecs, so normalize every encoded build column and update the
   // descriptors to the dense layout the sink produces.
   normalize_inner_build_columns(right);
-  ColumnRefCollector left_reads;
-  left_reads.collect(inner_join.left_keys());
-  left_reads.collect(inner_join.residual_predicate(), ExpressionInputSide::left);
-  prepare_columns_for_codegen(left, left_reads.column_indices(), "inner join left input");
+
   reject_tma_preload(inner_join.right_preload(),
                      "inner join",
                      "it always builds from the right input instead of probing with it");
   TmaPreloadConfig const& preload = inner_join.left_preload();
-  validate_tma_preload(left, preload, left_reads.column_indices(), "inner join left input");
 
-  EqualityJoinBitcode bitcode = emit_equality_join(inner_join.left_keys(),
-                                                   inner_join.right_keys(),
-                                                   inner_join.residual_predicate(),
-                                                   left.columns,
-                                                   right.columns,
-                                                   JoinProbeSide::left,
-                                                   preload.columns);
+  std::optional<RleProbePlan> const rle_probe_plan =
+    inner_join.strategy() == InnerJoinStrategy::distinct_right_keys && preload.columns.empty()
+      ? choose_rle_probe_plan(inner_join, left, JoinProbeSide::left, "inner join")
+      : std::nullopt;
+
+  ColumnRefCollector left_reads;
+  left_reads.collect(inner_join.residual_predicate(), ExpressionInputSide::left);
+  if (rle_probe_plan.has_value()) {
+    // The run-oriented residual receives this key as the current run value, so it must remain RLE.
+    left_reads.exclude(rle_probe_plan->probe_key_idx);
+  } else {
+    left_reads.collect(inner_join.left_keys());
+  }
+  prepare_columns_for_codegen(left, left_reads.column_indices(), "inner join left input");
+
+  NvvmSource build_hasher_source;
+  std::unique_ptr<OperatorBlueprint> probe_blueprint;
+  if (rle_probe_plan.has_value()) {
+    prepare_rle_probe_key(left, *rle_probe_plan, "inner join left input");
+    RleJoinBitcode bitcode = emit_rle_distinct_inner_join(inner_join.right_keys().front(),
+                                                          inner_join.left_keys().front(),
+                                                          inner_join.residual_predicate(),
+                                                          right.columns,
+                                                          left.columns);
+    build_hasher_source    = std::move(bitcode.build_hasher_source);
+    probe_blueprint        = std::make_unique<RleDistinctKeyInnerJoinProbeBlueprint>(
+      std::move(bitcode.probe_hash_source),
+      std::move(bitcode.residual_source),
+      rle_probe_plan->run_values_codec,
+      rle_probe_plan->build_key_idx,
+      rle_probe_plan->probe_key_idx,
+      inner_join.residual_predicate() != nullptr,
+      right.pipeline_id,
+      collect_provenance(left));
+  } else {
+    validate_tma_preload(left, preload, left_reads.column_indices(), "inner join left input");
+    EqualityJoinBitcode bitcode = emit_equality_join(inner_join.left_keys(),
+                                                     inner_join.right_keys(),
+                                                     inner_join.residual_predicate(),
+                                                     left.columns,
+                                                     right.columns,
+                                                     JoinProbeSide::left,
+                                                     preload.columns);
+    build_hasher_source         = std::move(bitcode.right_hasher_source);
+    probe_blueprint =
+      std::make_unique<InnerJoinProbeBlueprint>(std::move(bitcode.left_hasher_source),
+                                                std::move(bitcode.predicate_source),
+                                                right.pipeline_id,
+                                                inner_join.strategy(),
+                                                collect_provenance(left),
+                                                preload.tile_rows);
+  }
   std::vector<SizeType> output_column_indices;
   std::vector<DataType> output_column_types;
   output_column_indices = right_output_indices;
@@ -1483,7 +1558,7 @@ LoweredPlan LoweringContext::lower_inner_join(InnerJoinNode const& inner_join,
   std::vector<PipelineId> const right_provenance = collect_provenance(right);
   pipeline_builder_.finish(
     right.pipeline_id,
-    std::make_unique<JoinBuildBlueprint>(std::move(bitcode.right_hasher_source),
+    std::make_unique<JoinBuildBlueprint>(std::move(build_hasher_source),
                                          JoinBuildSide::right,
                                          JoinBuildBlueprint::Layout::concatenate,
                                          std::move(output_column_indices),
@@ -1491,14 +1566,7 @@ LoweredPlan LoweringContext::lower_inner_join(InnerJoinNode const& inner_join,
                                          right_provenance),
     /*retained_provenance=*/{});
 
-  pipeline_builder_.append(
-    left.pipeline_id,
-    std::make_unique<InnerJoinProbeBlueprint>(std::move(bitcode.left_hasher_source),
-                                              std::move(bitcode.predicate_source),
-                                              right.pipeline_id,
-                                              inner_join.strategy(),
-                                              collect_provenance(left),
-                                              preload.tile_rows));
+  pipeline_builder_.append(left.pipeline_id, std::move(probe_blueprint));
 
   for (ColumnDescriptor& column : left.columns) {
     column.has_pos_list  = true;

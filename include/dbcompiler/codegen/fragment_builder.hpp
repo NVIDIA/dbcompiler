@@ -40,7 +40,7 @@ enum class FragmentKind {
   groupby_aggregate_extract,  ///< `void (input_cols, input_global_idx, state, output_columns, ...)`
   row_unpack,                 ///< `void (packed_key, output_columns, output_row_idx)`
   join_row_predicate,  ///< `unsigned int (probe_cols, probe_shared, probe_*, build_cols, ...)`
-  rle_probe_residual,  ///< `bool (build_cols, build_row, probe_cols, probe_row)`
+  rle_probe_residual,  ///< `bool (build_cols, build_row, probe_cols, probe_row, probe_key)`
 };
 
 /// Which input table a bound column belongs to. Single-table fragment kinds use `primary` only.

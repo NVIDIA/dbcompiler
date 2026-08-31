@@ -28,6 +28,7 @@
 #include <dbcompiler/operator/reduce.hpp>
 #include <dbcompiler/operator/result_emitter.hpp>
 #include <dbcompiler/operator/reusable_materialize.hpp>
+#include <dbcompiler/operator/rle_inner_join.hpp>
 #include <dbcompiler/operator/rle_semi_join.hpp>
 #include <dbcompiler/operator/semi_join.hpp>
 #include <dbcompiler/operator/sort.hpp>
@@ -308,6 +309,47 @@ class InnerJoinProbeBlueprint : public OperatorBlueprint {
   std::unique_ptr<DistinctKeyInnerJoinProbeCodeContainer> distinct_code_;
   std::unique_ptr<GenericInnerJoinProbeCodeContainer> generic_code_;
   SizeType tile_rows_;
+};
+
+/**
+ * @brief The distinct-key inner join probe for a whole-column RLE probe key.
+ *
+ * Lowering picks this over `InnerJoinProbeBlueprint` when the probe key's encoding lets the runs be
+ * read directly. The join semantics and output schema are identical; only the probe's traversal
+ * differs.
+ */
+class RleDistinctKeyInnerJoinProbeBlueprint : public OperatorBlueprint {
+ public:
+  /**
+   * @param[in] hash_source           Bitcode defining `rle_probe_hash`.
+   * @param[in] residual_source       Bitcode defining `rle_probe_residual`.
+   * @param[in] run_values_codec      Encoding of the probe key's run values, which selects the
+   *                                  kernel.
+   * @param[in] build_key_column_idx  Index of the join key in the concatenated build table.
+   * @param[in] probe_key_column_idx  Index of the RLE join key in the probe input.
+   * @param[in] has_residual          Whether the join has a residual predicate, which decides
+   *                                  whether the probe tests rows or emits whole runs.
+   */
+  RleDistinctKeyInnerJoinProbeBlueprint(NvvmSource hash_source,
+                                        NvvmSource residual_source,
+                                        CodecKind run_values_codec,
+                                        SizeType build_key_column_idx,
+                                        SizeType probe_key_column_idx,
+                                        bool has_residual,
+                                        PipelineId build_pipeline_id,
+                                        std::vector<PipelineId> input_storage_dependencies);
+
+  [[nodiscard]] CodeContainer* code_container() override;
+  [[nodiscard]] std::vector<PipelineId> execution_dependencies() const override;
+  [[nodiscard]] std::unique_ptr<Operator> make_operator(RunContext const& context) const override;
+
+ private:
+  SizeType build_key_column_idx_;
+  SizeType probe_key_column_idx_;
+  bool has_residual_;
+  PipelineId build_pipeline_id_;
+  std::vector<PipelineId> input_storage_dependencies_;
+  std::unique_ptr<RleDistinctKeyInnerJoinProbeCodeContainer> code_;
 };
 
 class LocalGroupbyBlueprint : public OperatorBlueprint {

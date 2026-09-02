@@ -21,6 +21,7 @@
 #include <cub/device/device_run_length_encode.cuh>
 #include <cub/device/device_scan.cuh>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -60,6 +61,57 @@ __global__ void rle_gather_run_index_kernel(SizeType const* run_ends,
   }
 
   out[output_idx] = static_cast<SizeType>(lo);
+}
+
+constexpr int decode_block_size = 128;
+
+/// Most runs one decode block takes on, which bounds the shared-memory window it searches.
+constexpr SizeType decode_max_runs_per_block = rle_runs_per_warp;
+
+/// Rows a decode block aims to cover, which is what its run count is derived from.
+constexpr SizeType decode_target_rows_per_block = 4 * decode_block_size;
+
+// One block per tile of `runs_per_block` runs. A tile covers exactly the rows
+// [run_ends[first_run], run_ends[first_run + tile_runs]), so the block stages that window of
+// boundaries and values into shared memory once, and each thread then binary-searches the window
+// for every row it writes.
+template <typename T>
+__global__ void rle_decode_kernel(SizeType const* __restrict__ run_ends,
+                                  T const* __restrict__ run_values,
+                                  SizeType num_runs,
+                                  SizeType runs_per_block,
+                                  T* __restrict__ out)
+{
+  // One more boundary than runs: the tile's last run needs its exclusive end.
+  __shared__ SizeType tile_run_ends[decode_max_runs_per_block + 1];
+  __shared__ T tile_run_values[decode_max_runs_per_block];
+
+  SizeType const first_run = blockIdx.x * runs_per_block;
+  if (first_run >= num_runs) { return; }
+  SizeType const runs_left = num_runs - first_run;
+  SizeType const tile_runs = runs_left < runs_per_block ? runs_left : runs_per_block;
+
+  for (SizeType run_idx = threadIdx.x; run_idx <= tile_runs; run_idx += blockDim.x) {
+    tile_run_ends[run_idx] = run_ends[first_run + run_idx];
+    if (run_idx < tile_runs) { tile_run_values[run_idx] = run_values[first_run + run_idx]; }
+  }
+  __syncthreads();
+
+  SizeType const row_end = tile_run_ends[tile_runs];
+  for (SizeType row = tile_run_ends[0] + threadIdx.x; row < row_end; row += blockDim.x) {
+    // Invariant: tile_run_ends[lo] <= row < tile_run_ends[hi], so `lo` converges to row's run.
+    SizeType lo = 0;
+    SizeType hi = tile_runs;
+    while (hi - lo > 1) {
+      SizeType const mid = lo + (hi - lo) / 2;
+      if (tile_run_ends[mid] <= row) {
+        lo = mid;
+      } else {
+        hi = mid;
+      }
+    }
+    out[row] = tile_run_values[lo];
+  }
 }
 
 }  // namespace
@@ -156,7 +208,9 @@ EncodedSequence encode_rle(T const* d_values,
   std::vector<EncodedSlot> slots;
   slots.reserve(3);
   slots.push_back(EncodedSlot{
-    Buffer{}, CompressionMetadata{.rle = {.num_runs = static_cast<unsigned int>(num_runs)}}});
+    Buffer{},
+    CompressionMetadata{.rle = {.num_runs          = static_cast<unsigned int>(num_runs),
+                                .num_physical_rows = static_cast<unsigned int>(num_rows)}}});
   slots.push_back(EncodedSlot{Buffer{std::move(run_values)}, CompressionMetadata{}});
   slots.push_back(EncodedSlot{Buffer{std::move(run_ends)}, CompressionMetadata{}});
   return EncodedSequence{rle_spec(plain_spec(), plain_spec()), std::move(slots)};
@@ -186,5 +240,40 @@ rmm::device_uvector<SizeType> gather_rle_run_indices(SizeType const* run_ends,
 
   return out;
 }
+
+template <typename T>
+Buffer decode_rle(SizeType const* run_ends,
+                  T const* run_values,
+                  SizeType num_runs,
+                  SizeType num_rows,
+                  rmm::cuda_stream_view stream,
+                  rmm::device_async_resource_ref mr)
+{
+  DBCOMPILER_EXPECTS(run_ends != nullptr && run_values != nullptr,
+                     "decode_rle: both run streams must be present");
+  DBCOMPILER_EXPECTS(num_rows > 0, "decode_rle: num_rows must be positive");
+  // A run covers at least one row, so a run count above the row count describes different data.
+  DBCOMPILER_EXPECTS(num_runs > 0 && num_runs <= num_rows,
+                     "decode_rle: the run count does not describe num_rows rows");
+
+  auto expanded = std::make_unique<rmm::device_buffer>(
+    static_cast<std::size_t>(num_rows) * sizeof(T), stream, mr);
+  SizeType const mean_run_length = num_rows / num_runs;
+  SizeType const runs_per_block  = std::clamp(
+    decode_target_rows_per_block / mean_run_length, SizeType{1}, decode_max_runs_per_block);
+  SizeType const grid = divide_round_up(num_runs, runs_per_block);
+  rle_decode_kernel<T><<<grid, decode_block_size, 0, stream.value()>>>(
+    run_ends, run_values, num_runs, runs_per_block, static_cast<T*>(expanded->data()));
+  DBCOMPILER_CUDA_TRY(cudaGetLastError());
+
+  return Buffer{std::move(expanded)};
+}
+
+template Buffer decode_rle<int64_t>(SizeType const*,
+                                    int64_t const*,
+                                    SizeType,
+                                    SizeType,
+                                    rmm::cuda_stream_view,
+                                    rmm::device_async_resource_ref);
 
 }  // namespace dbcompiler

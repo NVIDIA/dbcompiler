@@ -13,6 +13,7 @@
 #include <dbcompiler/compression/compression.hpp>
 #include <dbcompiler/compression/decode.hpp>
 #include <dbcompiler/compression/materialization_plan.hpp>
+#include <dbcompiler/compression/rle.hpp>
 #include <dbcompiler/error.hpp>
 #include <dbcompiler/primitive/gather.cuh>
 #include <dbcompiler/table/column.hpp>
@@ -27,6 +28,7 @@
 #include <cstdint>
 #include <memory>
 #include <utility>
+#include <variant>
 
 namespace dbcompiler {
 
@@ -54,11 +56,60 @@ void Column::materialize(rmm::cuda_stream_view stream,
         break;
       case MaterializationAction::map_rows_to_runs: decode_rle_to_pos_list(stream, mr); break;
       case MaterializationAction::decode_value_stream: decode_value_stream(stream, mr); break;
+      case MaterializationAction::materialize_rle_for_random_access:
+        materialize_rle_for_random_access(stream, mr);
+        break;
       case MaterializationAction::materialize_to_plain:
         decode_and_gather_to_plain(stream, mr);
         break;
     }
   }
+}
+
+void Column::materialize_rle_for_random_access(rmm::cuda_stream_view stream,
+                                               rmm::device_async_resource_ref mr)
+{
+  DBCOMPILER_EXPECTS(data_.spec().kind() == CodecKind::rle,
+                     "Column::materialize_rle_for_random_access: column is not RLE-encoded");
+  DBCOMPILER_EXPECTS(pos_list_ != nullptr,
+                     "Column::materialize_rle_for_random_access: the choice it makes is between "
+                     "the rows a position list names and all of them");
+  DBCOMPILER_EXPECTS(
+    type_.type_id() == DataType::INT64,
+    "Column::materialize_rle_for_random_access: decoding runs supports only INT64 columns",
+    NotImplementedError);
+
+  // `num_rows_` counts named rows; RLE metadata records all physical rows. Use 64-bit arithmetic
+  // because the percentage products can exceed 32 bits.
+  std::uint64_t const named_rows = num_rows_;
+  std::uint64_t const all_rows   = data_.slot(rle_node_offset).metadata.rle.num_physical_rows;
+
+  // Both paths require plain run values, which costs one value per run.
+  decode_rle_run_values(stream, mr, AccessClass::plain);
+
+  if (named_rows * 100 < all_rows * rle_full_decode_row_share_percent) {
+    // Map only the named rows to their runs.
+    decode_rle_to_pos_list(stream, mr);
+    return;
+  }
+
+  // Decode all physical rows and preserve the existing physical-row position list.
+  RleSpec const& node = std::get<RleSpec>(data_.spec().node());
+  DBCOMPILER_EXPECTS(node.run_values->is_plain() && node.run_ends->is_plain(),
+                     "Column::materialize_rle_for_random_access: both run streams must be plain");
+
+  RleMetadata const runs = data_.slot(rle_node_offset).metadata.rle;
+  Buffer values          = decode_rle<int64_t>(
+    static_cast<SizeType const*>(data_.slot(rle_run_ends_offset).buffer.data()),
+    static_cast<int64_t const*>(data_.slot(rle_run_values_offset).buffer.data()),
+    runs.num_runs,
+    runs.num_physical_rows,
+    stream,
+    mr);
+
+  // Release the run streams after the asynchronous decode.
+  data_.set_stream(stream);
+  data_ = EncodedSequence{std::move(values)};
 }
 
 void Column::decode_value_stream(rmm::cuda_stream_view stream, rmm::device_async_resource_ref mr)

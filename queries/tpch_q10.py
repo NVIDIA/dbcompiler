@@ -44,19 +44,28 @@ def build_query(builder: tpch.QueryBuilder) -> tpch.Query:
         "lineitem",
         ["l_orderkey", "l_returnflag", "l_extendedprice", "l_discount"],
     )
-    returned_lineitems = dbc.FilterNode(
-        lineitem_scan,
-        lineitem_scan.column("l_returnflag") == dbc.lit_string("R"),
+    returnflag_predicate = (
+        lineitem_scan.column("l_returnflag") == dbc.lit_string("R")
     )
-    returned_lineitems = dbc.ProjectNode(
-        returned_lineitems, ["l_orderkey", "l_extendedprice", "l_discount"]
-    )
+    if (
+        builder.compression == "compressed"
+        and builder.probe_filter_mode == "residual"
+    ):
+        lineitem_probe = lineitem_scan
+        probe_residual = returnflag_predicate
+    else:
+        lineitem_probe = dbc.FilterNode(lineitem_scan, returnflag_predicate)
+        lineitem_probe = dbc.ProjectNode(
+            lineitem_probe, ["l_orderkey", "l_extendedprice", "l_discount"]
+        )
+        probe_residual = None
 
     lineitem_orders_join = dbc.InnerJoinNode(
-        left=returned_lineitems,
+        left=lineitem_probe,
         right=qualifying_orders,
-        left_keys=[returned_lineitems.column("l_orderkey")],
+        left_keys=[lineitem_probe.column("l_orderkey")],
         right_keys=[qualifying_orders.column("o_orderkey")],
+        residual_predicate=probe_residual,
         strategy=dbc.InnerJoinStrategy.DISTINCT_RIGHT_KEYS,
     )
     revenue_rows = dbc.ProjectNode(

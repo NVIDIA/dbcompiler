@@ -34,7 +34,8 @@ enum class MaterializationAction {
   decode_position_list,  ///< Decode position-list indices so they can be read at any row.
   map_rows_to_runs,      ///< Map each logical row to its RLE run.
   decode_value_stream,   ///< Decode the whole value stream, keeping any position list over it.
-  materialize_to_plain,  ///< Decode and gather the column into one dense plain buffer.
+  materialize_rle_for_random_access,  ///< Resolve RLE values for position-list reads adaptively.
+  materialize_to_plain,               ///< Decode and gather the column into one dense plain buffer.
 };
 
 /// @brief The rewrites that carry a column to an access class, and the encoding they leave behind.

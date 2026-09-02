@@ -165,6 +165,20 @@ MaterializationPlan plan_materialization(DataType type,
     if (reaches_target()) { return plan; }
   }
 
+  // Generated reads cannot decode RLE values through a position list. Resolve them at runtime by
+  // either mapping named rows to runs or decoding the full column, based on the named-row share.
+  if (plan.result.value_spec->kind() == CodecKind::rle && plan.result.has_pos_list &&
+      target == AccessClass::random &&
+      !std::get<RleSpec>(plan.result.value_spec->node()).run_values->is_plain()) {
+    DBCOMPILER_EXPECTS(type.type_id() == DataType::INT64,
+                       "materialize: resolving run values for a gather supports only INT64, not " +
+                         describe(encoding, context),
+                       NotImplementedError);
+    plan.result = ColumnEncoding{plain_spec(), /*has_pos_list=*/true, plain_spec()};
+    plan.actions.push_back(MaterializationAction::materialize_rle_for_random_access);
+    return plan;
+  }
+
   // Turning the RLE node into indirection: each row names its run in a new position list, and the
   // run values keep their codec because nothing has gathered them yet. A column with no position
   // list of its own comes out naming its own rows in order.

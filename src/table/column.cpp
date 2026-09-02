@@ -111,7 +111,10 @@ void validate_rle_structure(DataType type,
                      NotImplementedError);
   if (num_rows == 0) { return; }
 
-  SizeType const num_runs = data.slot(rle_node_offset).metadata.rle.num_runs;
+  RleMetadata const& node_metadata = data.slot(rle_node_offset).metadata.rle;
+  SizeType const num_runs          = node_metadata.num_runs;
+  DBCOMPILER_EXPECTS(node_metadata.num_physical_rows >= num_runs,
+                     "an RLE node must record the row count its runs cover");
   validate_leaf_payload(*runs.run_values, data.slot(rle_run_values_offset), elem_size, num_runs);
 
   SizeType const num_boundaries = num_runs + 1;
@@ -277,12 +280,14 @@ void Column::decode_rle_run_ends(rmm::cuda_stream_view stream, rmm::device_async
   data_.replace_subtree(rle_run_ends_offset, std::move(boundaries));
 }
 
-void Column::decode_rle_run_values(rmm::cuda_stream_view stream, rmm::device_async_resource_ref mr)
+void Column::decode_rle_run_values(rmm::cuda_stream_view stream,
+                                   rmm::device_async_resource_ref mr,
+                                   AccessClass readable_at)
 {
   DBCOMPILER_EXPECTS(data_.spec().kind() == CodecKind::rle,
                      "Column::decode_rle_run_values: column is not RLE-encoded");
   RleSpec const& node = std::get<RleSpec>(data_.spec().node());
-  if (node.run_values->access_class() <= AccessClass::random) { return; }
+  if (node.run_values->access_class() <= readable_at) { return; }
   DBCOMPILER_EXPECTS(node.run_values->num_nodes() == 1,
                      "Column::decode_rle_run_values: a run-values cascade cannot be restored",
                      NotImplementedError);

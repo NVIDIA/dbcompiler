@@ -40,6 +40,7 @@ reference_relative_tolerance = Decimal("0.01")
 reference_absolute_tolerance = Decimal("0.01")
 supported_input_locations = ("device", "host", "cache", "file")
 supported_compressions = ("plain", "compressed")
+supported_probe_filter_modes = ("filter", "residual")
 
 # Cache columns need to be read for the all rows. If columns are only used after a selective
 # operation, copying the entire column could cost more than reading the surviving rows. These
@@ -371,13 +372,16 @@ class QueryBuilder:
     def __init__(
         self,
         compression: str = "plain",
+        probe_filter_mode: str = "filter",
         enable_device_cache: bool = False,
         cache_exclusions: Mapping[str, Collection[str]] | None = None,
     ):
-        """Configure compression and which projected columns use the device cache.
+        """Configure compression, probe filtering, and projected-column device caching.
 
         Args:
             compression: Encoding mode for registered input columns.
+            probe_filter_mode: Whether eligible probe-only predicates use a separate filter or a
+                join residual.
             enable_device_cache: Whether to cache projected scan columns on the device.
             cache_exclusions: Projected columns to leave uncached, grouped by table name.
         """
@@ -385,7 +389,15 @@ class QueryBuilder:
             raise ValueError(
                 f"unsupported compression {compression!r}; choose one of {supported_compressions}"
             )
+        if probe_filter_mode not in supported_probe_filter_modes:
+            raise ValueError(
+                f"unsupported probe filter mode {probe_filter_mode!r}; "
+                f"choose one of {supported_probe_filter_modes}"
+            )
+        if compression != "compressed" and probe_filter_mode != "filter":
+            raise ValueError("residual probe filter mode requires compressed input")
         self.compression = compression
+        self.probe_filter_mode = probe_filter_mode
         self._inputs: dict[str, QueryInput] = {}
         self._device_cache_enabled = enable_device_cache
         self._cache_exclusions = {
@@ -489,11 +501,13 @@ class QueryBuilder:
 def make_query_builder(
     query_number: int,
     compression: str = "plain",
+    probe_filter_mode: str = "filter",
     enable_device_cache: bool = False,
 ) -> QueryBuilder:
     """Build a query with its selective cache policy."""
     return QueryBuilder(
         compression=compression,
+        probe_filter_mode=probe_filter_mode,
         enable_device_cache=enable_device_cache,
         cache_exclusions=selective_cache_exclusions.get(query_number),
     )
@@ -613,6 +627,15 @@ def parse_cmd_arguments(argv: Sequence[str] | None = None) -> argparse.Namespace
         choices=supported_compressions,
         default="plain",
         help="Register tables dense, or with the canonical schema's encoding per column",
+    )
+    parser.add_argument(
+        "--probe-filter",
+        choices=supported_probe_filter_modes,
+        default="filter",
+        help=(
+            "For eligible compressed probes, evaluate probe-only predicates in a separate filter "
+            "or as a join residual (default: filter)"
+        ),
     )
     parser.add_argument(
         "--num-threads",
@@ -751,6 +774,7 @@ def run_query(
     num_runs: int = 5,
     input_location: str = "device",
     compression: str = "plain",
+    probe_filter_mode: str = "filter",
     num_threads: int = 1,
     soft_row_limit: int = default_soft_row_limit,
 ) -> int:
@@ -770,6 +794,8 @@ def run_query(
             cache across executions, or ``"file"`` to stream NVComp-Parquet during execution.
         compression: ``"plain"`` to register every column dense, or ``"compressed"`` to register
             each with the encoding the canonical schema gives it.
+        probe_filter_mode: For eligible compressed RLE probes, evaluate a probe-only predicate in a
+            separate filter or as the join residual.
         num_threads: Number of worker threads driving each query pipeline.
         soft_row_limit: Soft upper bound on rows per catalog partition during in-memory loading.
 
@@ -798,6 +824,13 @@ def run_query(
         raise ValueError(
             f"unsupported compression {compression!r}; choose one of {supported_compressions}"
         )
+    if probe_filter_mode not in supported_probe_filter_modes:
+        raise ValueError(
+            f"unsupported probe filter mode {probe_filter_mode!r}; "
+            f"choose one of {supported_probe_filter_modes}"
+        )
+    if compression != "compressed" and probe_filter_mode != "filter":
+        raise ValueError("residual probe filter mode requires compressed input")
     if num_threads < 1:
         raise ValueError("num_threads must be at least 1")
     if soft_row_limit < 1:
@@ -817,6 +850,7 @@ def run_query(
         make_query_builder(
             query_number,
             compression=compression,
+            probe_filter_mode=probe_filter_mode,
             enable_device_cache=device_cache_enabled,
         )
     )
@@ -874,6 +908,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         num_runs=args.num_runs,
         input_location=args.input_location,
         compression=args.compression,
+        probe_filter_mode=args.probe_filter,
         num_threads=args.num_threads,
         soft_row_limit=args.soft_row_limit,
     )

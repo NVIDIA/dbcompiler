@@ -305,6 +305,56 @@ TEST(MaterializationPlanTest, EachTargetPredictsTheCheapestShapeThatReachesIt)
     plain_spec());
 }
 
+TEST(MaterializationPlanTest, EncodedRunValuesBehindCodesAreResolvedByOneRuntimeChoice)
+{
+  DataType const int64{DataType::INT64};
+  auto plan_for = [&int64](ColumnEncoding const& encoding, AccessClass target) {
+    return plan_materialization(int64, encoding, target, "test");
+  };
+
+  // A filter left a position list over an RLE column whose run values are LINEAR. Naming each row's
+  // run would leave those values encoded behind a position list, which no generated read covers, so
+  // reaching a readable shape used to mean going all the way to a compact plain buffer.
+  ColumnEncoding const linear_runs_behind_codes{
+    rle_spec(linear_spec(), plain_spec()), true, plain_spec()};
+  MaterializationPlan const adaptive = plan_for(linear_runs_behind_codes, AccessClass::random);
+  EXPECT_EQ(adaptive.actions,
+            std::vector{MaterializationAction::materialize_rle_for_random_access});
+  EXPECT_EQ(adaptive.result, (ColumnEncoding{plain_spec(), true, plain_spec()}));
+  // FOR-bitpacked run values are in the same position: readable at a run index, but not behind one.
+  EXPECT_EQ(
+    plan_for({rle_spec(for_bitpack_spec(), plain_spec()), true, plain_spec()}, AccessClass::random)
+      .actions,
+    std::vector{MaterializationAction::materialize_rle_for_random_access});
+
+  // Plain run values need none of this: the generated read follows the run-index position list
+  // straight to them, so naming each row's run is the whole rewrite onto the same shape.
+  MaterializationPlan const peeled =
+    plan_for({rle_spec(plain_spec(), plain_spec()), true, plain_spec()}, AccessClass::random);
+  EXPECT_EQ(peeled.actions, std::vector{MaterializationAction::map_rows_to_runs});
+  EXPECT_EQ(peeled.result, adaptive.result);
+  // Nor does a column with no position list, where there is no share of named rows to weigh.
+  EXPECT_EQ(
+    plan_for({rle_spec(linear_spec(), plain_spec()), false, plain_spec()}, AccessClass::random)
+      .actions,
+    std::vector{MaterializationAction::map_rows_to_runs});
+
+  // Only a gather at a row is the runtime's to decide. A compact plain buffer still means one value
+  // per logical row with no indirection left, reached the way it always was.
+  EXPECT_EQ(plan_for(linear_runs_behind_codes, AccessClass::plain).actions,
+            (std::vector{MaterializationAction::map_rows_to_runs,
+                         MaterializationAction::materialize_to_plain}));
+
+  // Whatever both branches would need regardless still comes first, which is what makes the plain
+  // position list predicted above true of the branch that keeps the one the column came with.
+  EXPECT_EQ(plan_for({rle_spec(linear_spec(), delta_bitpack_spec()), true, for_bitpack_spec()},
+                     AccessClass::random)
+              .actions,
+            (std::vector{MaterializationAction::decode_run_ends,
+                         MaterializationAction::decode_position_list,
+                         MaterializationAction::materialize_rle_for_random_access}));
+}
+
 TEST(MaterializationPlanTest, RewritesThatDoNotExistAreRejectedBeforeAnythingRuns)
 {
   DataType const int64{DataType::INT64};

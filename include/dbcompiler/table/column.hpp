@@ -412,13 +412,34 @@ class Column {
   /**
    * @brief Restores this RLE column's run values in place, leaving the runs standing.
    *
-   * This is the rewrite for run values that cannot be read at a run index, and it decodes only the
-   * one value per run rather than turning the whole column into indirection.
+   * This is the rewrite for run values a reader cannot take as they are, and it decodes only the
+   * one value per run rather than turning the whole column into indirection. What "cannot take"
+   * means is the reader's to say: a search that lands on one run wants them at `random`, while a
+   * whole-column expand wants them `plain` so its single sweep does not also decode.
+   *
+   * @param[in] readable_at Weakest access class at which the caller can still read a run value.
    *
    * @throw LogicError if the column is not RLE or its payload is too small for the run count.
    * @throw NotImplementedError if the run-values codec has no whole-stream decode here.
    */
-  void decode_rle_run_values(rmm::cuda_stream_view stream, rmm::device_async_resource_ref mr);
+  void decode_rle_run_values(rmm::cuda_stream_view stream,
+                             rmm::device_async_resource_ref mr,
+                             AccessClass readable_at = AccessClass::random);
+
+  /**
+   * @brief Resolves an RLE column's encoded run values for a reader that names the rows it reads.
+   *
+   * Restores the run values, which is one value per run, and then leaves them behind a plain
+   * position list one of two ways, chosen by how large a share of the physical rows the position
+   * list names. Below `rle_full_decode_row_share_percent` the values stay one per run and a new
+   * position list names the run each named row falls in; at or above it every run is expanded into
+   * a value per physical row, which the position list the column already had still names.
+   *
+   * @throw LogicError if the column is not RLE or has no position list.
+   * @throw NotImplementedError if the column is not INT64 or a run stream cannot be restored.
+   */
+  void materialize_rle_for_random_access(rmm::cuda_stream_view stream,
+                                         rmm::device_async_resource_ref mr);
 
   /**
    * @brief Restores the whole value stream, leaving any position list over it in place.

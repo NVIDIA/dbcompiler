@@ -92,13 +92,17 @@ The RLE encoder currently supports non-nullable `INT64` columns. It always produ
 
 | Pre-order offset | Node | Payload | Metadata |
 |---|---|---|---|
-| 0 | RLE root | none | number of runs |
+| 0 | RLE root | none | number of runs, and the number of rows those runs cover |
 | 1 | run values | one `INT64` value per run, plain, FOR-bitpacked, LINEAR, or delta-bitpacked | the leaf's codec parameters |
 | 2 | run ends | `num_runs + 1` boundaries, plain `SizeType` or delta-bitpacked | the leaf's codec parameters |
 
 The final run-end entry is the total row count, which acts as a sentinel for binary search. The two leaf buffers are separate allocations, so the streams can be addressed and moved independently.
 
+The root's metadata repeats that row count on the host, because a caller weighing a whole-column decode needs it before any launch and `Column::num_rows()` reports the rows a position list names rather than the rows the runs cover.
+
 Generic generated column reads do not directly decode RLE. Run-oriented operators consume its three slots explicitly. Materialization restores run ends when needed for search and restores run values that cannot be read by run index while preserving the runs.
+
+`decode_rle()` is the other way out of an RLE tree: it writes each run's value across the rows the run covers, in a single pass with no index array in between. Both run streams have to be plain, because the pass does not decode as it goes.
 
 ### Dictionary representation
 
@@ -114,10 +118,20 @@ The dictionary values are currently plain. The codes may be plain, FOR-bitpacked
 2. Restore run values that no read reaches at a run index, leaving the runs standing.
 3. Restore a value stream that cannot be read at a row at all, leaving any position list over it.
 4. Restore an encoded position list when required by the resulting value access.
-5. Map rows to RLE runs, preserving the run-values encoding.
-6. Decode and gather into a dense plain value stream.
+5. Resolve encoded RLE run values for a reader that gathers at a row, choosing how at runtime.
+6. Map rows to RLE runs, preserving the run-values encoding.
+7. Decode and gather into a dense plain value stream.
 
 Lowering plans before code generation because kernels need the exact result shape, and runtime applies the same plan.
+
+### The one choice left to the runtime
+
+Step 5 is the only action whose work the plan does not fix. It applies to an RLE column with a position list whose run values are still encoded and whose consumer gathers at a row — the shape a filter over an `rle(linear,plain)` column leaves for a general join's probe key. Those values have to become plain, because no generated read both follows a position list and decodes what it lands on. Making them plain costs one value per run, which both paths pay before they diverge; which way is cheaper from there depends on the share of the rows the position list names, and only the runtime knows that:
+
+- **Below `rle_full_decode_row_share_percent`**: the values stay one per run and a new position list names the run each named row falls in. Cost scales with the rows named.
+- **At or above it**: every run is decoded into a value per physical row, and the position list the column already had still names those rows. Cost scales with the rows the runs cover.
+
+Both leave plain values behind a plain position list, so the plan predicts one shape and one compiled kernel reads either, even though one of the two position lists names runs and the other physical rows. The threshold sits above the crossover the RLE decode benchmark measures, because that crossover weighs only the decode: decoding every row also widens what the consumer then reads from one value per run to one per physical row.
 
 ## From schema to device memory
 

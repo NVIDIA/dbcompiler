@@ -58,6 +58,7 @@ static_assert(offsetof(CompressionMetadata, packed.min_val) == 0,
 static_assert(offsetof(CompressionMetadata, packed.bit_width) == 8,
               "the mirror reads packed.bit_width as {i64, i32, i32, i64} field 1");
 
+// DELTA_BITPACK shares the reference and bit-width offsets of fixed-width metadata.
 static_assert(offsetof(CompressionMetadata, delta_bitpack.base_value_bits) == 0,
               "delta_bitpack.base_value_bits must cover the mirror's field 0");
 static_assert(offsetof(CompressionMetadata, delta_bitpack.bit_width) ==
@@ -67,9 +68,13 @@ static_assert(offsetof(CompressionMetadata, delta_bitpack.num_values) ==
                 offsetof(CompressionMetadata, linear.slope),
               "delta_bitpack.num_values must sit in the mirror's field 3");
 
-// LINEAR is what makes the union 24 bytes rather than 16: its first three fields join the aliases
-// above so that a reader taught only the fixed-width variants still sizes the payload right and
-// still sees a flat bitstream, and only `slope` occupies the trailing i64.
+// RLE's two counts share field 0, with the run count in the half read by probe kernels.
+static_assert(offsetof(CompressionMetadata, rle.num_runs) == 0,
+              "the probe kernels read rle.num_runs as field 0's low half");
+static_assert(offsetof(CompressionMetadata, rle.num_physical_rows) == 4,
+              "rle.num_physical_rows must sit in field 0's high half");
+
+// LINEAR shares the reference and bit-width offsets. Its slope occupies the trailing i64.
 static_assert(offsetof(CompressionMetadata, linear.intercept) ==
                 offsetof(CompressionMetadata, packed.min_val),
               "linear.intercept must cover the mirror's field 0");

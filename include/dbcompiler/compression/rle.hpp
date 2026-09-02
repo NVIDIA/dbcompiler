@@ -59,6 +59,10 @@ constexpr SizeType rle_runs_per_warp = rle_warp_size * rle_items_per_thread;
 constexpr int rle_probe_warps_per_block = 4;
 constexpr int rle_probe_block_size      = rle_warp_size * rle_probe_warps_per_block;
 
+// Minimum share of physical rows a consumer must name before decoding the full RLE column is
+// preferred over searching run boundaries for each named row.
+constexpr SizeType rle_full_decode_row_share_percent = 40;
+
 /**
  * @brief Encodes a device-resident fixed-width column into a whole-column RLE tree on the device.
  *
@@ -73,7 +77,8 @@ constexpr int rle_probe_block_size      = rle_warp_size * rle_probe_warps_per_bl
  * @param[in] mr        Device memory resource for the payloads and scratch.
  *
  * @return An owning `rle(plain,plain)` sequence: the interior node carrying
- *         `CompressionMetadata{.rle = {num_runs}}` and an empty buffer, then the two payloads.
+ *         `CompressionMetadata{.rle = {num_runs, num_rows}}` and an empty buffer, then the two
+ *         payloads.
  *
  * @throw NotImplementedError if the data is so run-poor that the encoded streams would not be
  *        smaller than the dense layout (a dense fallback is not implemented yet).
@@ -106,5 +111,28 @@ rmm::device_uvector<SizeType> gather_rle_run_indices(SizeType const* run_ends,
                                                      SizeType count,
                                                      rmm::cuda_stream_view stream,
                                                      rmm::device_async_resource_ref mr);
+
+/**
+ * @brief Decodes plain RLE streams into one dense value per row.
+ *
+ * Repeats `run_values[i]` over rows `[run_ends[i], run_ends[i + 1])`. Both input streams must be
+ * plain.
+ *
+ * @param[in] run_ends   Run boundaries: `SizeType[num_runs + 1]`.
+ * @param[in] run_values One value per run: `T[num_runs]`.
+ * @param[in] num_runs   Number of runs.
+ * @param[in] num_rows   Number of decoded rows.
+ * @param[in] stream     CUDA stream for all work.
+ * @param[in] mr         Device memory resource for the output.
+ *
+ * @return Owning buffer holding `num_rows` values of type `T`.
+ */
+template <typename T>
+[[nodiscard]] Buffer decode_rle(SizeType const* run_ends,
+                                T const* run_values,
+                                SizeType num_runs,
+                                SizeType num_rows,
+                                rmm::cuda_stream_view stream,
+                                rmm::device_async_resource_ref mr);
 
 }  // namespace dbcompiler

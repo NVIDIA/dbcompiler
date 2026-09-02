@@ -63,22 +63,28 @@ def build_query(builder: tpch.QueryBuilder) -> tpch.Query:
             "l_discount",
         ],
     )
-    qualifying_lineitems = dbc.FilterNode(
-        lineitem_scan,
-        (
-            lineitem_scan.column("l_shipdate")
-            >= dbc.lit_date(datetime.date(1995, 1, 1))
-        )
-        & (
-            lineitem_scan.column("l_shipdate")
-            <= dbc.lit_date(datetime.date(1996, 12, 31))
-        ),
+    shipdate_predicate = (
+        lineitem_scan.column("l_shipdate")
+        >= dbc.lit_date(datetime.date(1995, 1, 1))
+    ) & (
+        lineitem_scan.column("l_shipdate")
+        <= dbc.lit_date(datetime.date(1996, 12, 31))
     )
+    if (
+        builder.compression == "compressed"
+        and builder.probe_filter_mode == "residual"
+    ):
+        lineitem_probe = lineitem_scan
+        probe_residual = shipdate_predicate
+    else:
+        lineitem_probe = dbc.FilterNode(lineitem_scan, shipdate_predicate)
+        probe_residual = None
     lineitem_orders_join = dbc.InnerJoinNode(
-        left=qualifying_lineitems,
+        left=lineitem_probe,
         right=orders_customer,
-        left_keys=[qualifying_lineitems.column("l_orderkey")],
+        left_keys=[lineitem_probe.column("l_orderkey")],
         right_keys=[orders_customer.column("o_orderkey")],
+        residual_predicate=probe_residual,
         strategy=dbc.InnerJoinStrategy.DISTINCT_RIGHT_KEYS,
     )
     shipping_rows = dbc.ProjectNode(

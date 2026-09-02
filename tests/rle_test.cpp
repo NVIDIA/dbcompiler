@@ -104,6 +104,62 @@ EncodedSequence encode(std::vector<int64_t> const& values,
   return encoded;
 }
 
+/// Builds `num_runs` runs of `run_length` equal rows each. Run values are neither the run index nor
+/// the row index, so a decode that confused any of the three would show up in the values.
+std::vector<int64_t> make_runs(SizeType num_runs, SizeType run_length)
+{
+  std::vector<int64_t> values;
+  values.reserve(static_cast<std::size_t>(num_runs) * run_length);
+  for (SizeType run_idx = 0; run_idx < num_runs; ++run_idx) {
+    values.insert(values.end(), run_length, static_cast<int64_t>(100 + 3 * run_idx));
+  }
+  return values;
+}
+
+/// Builds an owning dense position list, which outlives the buffer the host indices came from.
+std::shared_ptr<PositionList> make_pos_list(std::vector<SizeType> const& rows,
+                                            rmm::cuda_stream_view stream,
+                                            rmm::device_async_resource_ref mr)
+{
+  rmm::device_uvector<SizeType> indices(rows.size(), stream, mr);
+  DBCOMPILER_CUDA_TRY(cudaMemcpyAsync(indices.data(),
+                                      rows.data(),
+                                      rows.size() * sizeof(SizeType),
+                                      cudaMemcpyHostToDevice,
+                                      stream.value()));
+  stream.synchronize();
+  return PositionList::from_device_uvector(std::move(indices));
+}
+
+/// The first `count` rows, i.e. a position list that names a prefix of a column.
+std::vector<SizeType> first_rows(SizeType count)
+{
+  std::vector<SizeType> rows(count);
+  for (SizeType row_idx = 0; row_idx < count; ++row_idx) {
+    rows[row_idx] = row_idx;
+  }
+  return rows;
+}
+
+/// Values a column's stream holds, which is what tells the two materialization branches apart.
+std::size_t stored_values(Column const& column)
+{ return column.data_sequence().slot(0).buffer.size() / sizeof(int64_t); }
+
+/// Reads the values a column stands for, following its position list the way generated code would.
+std::vector<int64_t> resolved_values(Column const& column, rmm::cuda_stream_view stream)
+{
+  std::vector<int64_t> const values =
+    read_back<int64_t>(column.data(), stored_values(column), stream);
+  std::vector<SizeType> const indices =
+    read_back<SizeType>(column.pos_list()->indices(), column.num_rows(), stream);
+
+  std::vector<int64_t> resolved(indices.size());
+  for (std::size_t row_idx = 0; row_idx < indices.size(); ++row_idx) {
+    resolved[row_idx] = values.at(indices[row_idx]);
+  }
+  return resolved;
+}
+
 TEST_F(RleTest, EncodingProducesTwoStreamsUnderOneInteriorNode)
 {
   // Four runs: 7x5 | 9x3 | 4x4 | 9x8. Run values repeat across runs; only adjacency makes a run.
@@ -113,8 +169,11 @@ TEST_F(RleTest, EncodingProducesTwoStreamsUnderOneInteriorNode)
   EXPECT_EQ(encoded.spec().serialize(), "rle(plain,plain)");
   EXPECT_EQ(encoded.num_slots(), 3u);
 
-  // The interior node carries the run count and no payload of its own.
+  // The interior node carries the two counts and no payload of its own. The row count repeats the
+  // trailing boundary below, which is the only other place it survives once a position list narrows
+  // the column's own row count.
   EXPECT_EQ(encoded.slot(dbcompiler::rle_node_offset).metadata.rle.num_runs, 4u);
+  EXPECT_EQ(encoded.slot(dbcompiler::rle_node_offset).metadata.rle.num_physical_rows, 20u);
   EXPECT_TRUE(encoded.slot(dbcompiler::rle_node_offset).buffer.empty());
 
   // One value per run, in run order.
@@ -170,6 +229,87 @@ TEST_F(RleTest, GatherMapsEachRowToTheRunContainingIt)
 
   EXPECT_EQ(read_back<SizeType>(run_indices.data(), rows.size(), stream()),
             (std::vector<SizeType>{0, 0, 1, 1, 2, 2, 3, 3}));
+}
+
+TEST_F(RleTest, DecodingRleWritesEachRunsValueAcrossItsRows)
+{
+  // A block takes on as many runs as fit its row budget, so the run length is what decides how the
+  // work is tiled. These three span it: many runs to a block with the last tile short, one run
+  // covering more rows than a block aims for, and a run per row so tiles hold the most runs they
+  // can. The last also puts more rows in a block than it has threads.
+  for (auto const& [num_runs, run_length] :
+       std::vector<std::pair<SizeType, SizeType>>{{300, 4}, {4, 3000}, {513, 1}}) {
+    // Built rather than encoded: one row per run is exactly what `encode_rle` refuses as too
+    // run-poor to be worth encoding, yet a decode still has to handle it.
+    std::vector<int64_t> const expected = make_runs(num_runs, run_length);
+    std::vector<int64_t> run_values(num_runs);
+    std::vector<SizeType> run_ends(num_runs + 1);
+    for (SizeType run_idx = 0; run_idx < num_runs; ++run_idx) {
+      run_values[run_idx] = expected[static_cast<std::size_t>(run_idx) * run_length];
+      run_ends[run_idx]   = run_idx * run_length;
+    }
+    run_ends.back() = static_cast<SizeType>(expected.size());
+
+    std::unique_ptr<rmm::device_buffer> device_values =
+      dbcompiler::test::copy_host_to_device(run_values, stream());
+    std::unique_ptr<rmm::device_buffer> device_run_ends =
+      dbcompiler::test::copy_host_to_device(run_ends, stream());
+    dbcompiler::Buffer const decoded =
+      dbcompiler::decode_rle<int64_t>(static_cast<SizeType const*>(device_run_ends->data()),
+                                      static_cast<int64_t const*>(device_values->data()),
+                                      num_runs,
+                                      run_ends.back(),
+                                      stream(),
+                                      mr());
+
+    EXPECT_EQ(read_back<int64_t>(decoded.data(), expected.size(), stream()), expected)
+      << num_runs << " runs of " << run_length;
+  }
+}
+
+TEST_F(RleTest, MaterializingForAGatherMeetsAtTheThresholdAndAgreesOnTheValues)
+{
+  // 50 runs of four rows whose run values stay encoded, behind a position list naming a prefix of
+  // the rows: the shape a filter leaves, and the one case the runtime decides for itself because no
+  // generated read both follows a position list and decodes what it lands on. 40% of 200 rows is
+  // 80, so 79 named rows search the boundaries and 80 decode every row.
+  std::vector<int64_t> const physical = make_runs(50, 4);
+  std::shared_ptr<PositionList> named_by_the_filter;
+
+  auto materialize_for_gather = [&](SizeType named) {
+    auto column = std::make_unique<Column>(
+      DataType{DataType::INT64},
+      static_cast<SizeType>(physical.size()),
+      encode(physical, stream(), mr(), /*delta_run_ends=*/false, /*packed_run_values=*/true));
+    named_by_the_filter = make_pos_list(first_rows(named), stream(), mr());
+    column->reindex(named_by_the_filter);
+
+    dbcompiler::MaterializationPlan const plan = dbcompiler::plan_materialization(
+      column->type(), column->encoding(), AccessClass::random, "RleTest");
+    EXPECT_EQ(plan.actions,
+              std::vector{dbcompiler::MaterializationAction::materialize_rle_for_random_access});
+    column->materialize(stream(), mr(), AccessClass::random);
+    stream().synchronize();
+    // Generated code is compiled against the planned shape before either branch has been chosen,
+    // so whichever one ran has to have landed on it.
+    EXPECT_EQ(column->encoding(), plan.result);
+    return column;
+  };
+
+  // Below the threshold the values stay one per run, behind a position list naming those runs.
+  std::unique_ptr<Column> searched = materialize_for_gather(79);
+  EXPECT_EQ(stored_values(*searched), 50u);
+  EXPECT_EQ(resolved_values(*searched, stream()),
+            std::vector<int64_t>(physical.begin(), physical.begin() + 79));
+
+  // At it every run is decoded into a value per physical row, which the position list the column
+  // came with already names, so that list carries through untouched.
+  std::unique_ptr<Column> decoded = materialize_for_gather(80);
+  EXPECT_EQ(decoded->pos_list(), named_by_the_filter);
+  EXPECT_EQ(stored_values(*decoded), physical.size());
+  EXPECT_EQ(read_back<int64_t>(decoded->data(), physical.size(), stream()), physical);
+  EXPECT_EQ(resolved_values(*decoded, stream()),
+            std::vector<int64_t>(physical.begin(), physical.begin() + 80));
 }
 
 TEST_F(RleTest, PeelingRefusesATreeWhoseOwnStreamsAreEncoded)

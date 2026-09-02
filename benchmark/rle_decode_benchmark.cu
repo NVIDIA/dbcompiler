@@ -61,6 +61,7 @@ the gather first becomes slower than full decode) is reported per ordering and p
 #include <dbcompiler/table/table.hpp>
 #include <dbcompiler/types.hpp>
 #include <dbcompiler/utilities/helper.hpp>
+#include <dbcompiler/utilities/memory.hpp>
 #include <dbcompiler/utilities/parquet_loader.hpp>
 
 #include <rmm/cuda_stream_view.hpp>
@@ -68,8 +69,6 @@ the gather first becomes slower than full decode) is reported per ordering and p
 #include <rmm/device_scalar.hpp>
 #include <rmm/device_uvector.hpp>
 #include <rmm/exec_policy.hpp>
-#include <rmm/mr/cuda_memory_resource.hpp>
-#include <rmm/mr/pool_memory_resource.hpp>
 #include <rmm/resource_ref.hpp>
 
 #include <cub/block/block_scan.cuh>
@@ -774,14 +773,13 @@ int main(int argc, char** argv)
   DBCOMPILER_CUDA_TRY(cudaFree(nullptr));
 
   rmm::cuda_stream_view stream = rmm::cuda_stream_default;
-  rmm::mr::cuda_memory_resource cuda_mr;
-  std::size_t free_bytes  = 0;
-  std::size_t total_bytes = 0;
+  std::size_t free_bytes       = 0;
+  std::size_t total_bytes      = 0;
   DBCOMPILER_CUDA_TRY(cudaMemGetInfo(&free_bytes, &total_bytes));
   constexpr std::size_t pool_alignment = 256;
   std::size_t const pool_size          = dbcompiler::align_up(
     dbcompiler::divide_round_up(total_bytes * 9, std::size_t{10}), pool_alignment);
-  rmm::mr::pool_memory_resource<rmm::mr::cuda_memory_resource> pool_mr{&cuda_mr, pool_size};
+  dbcompiler::CappedCudaAsyncMemoryResource pool_mr{pool_size};
   rmm::device_async_resource_ref mr{&pool_mr};
 
   using dbcompiler::DataType;

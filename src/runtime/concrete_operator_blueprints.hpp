@@ -18,6 +18,7 @@
 #include <dbcompiler/llvm/reduce.hpp>
 #include <dbcompiler/ltoir_module.hpp>
 #include <dbcompiler/operator/anti_join.hpp>
+#include <dbcompiler/operator/cached_table_scan.hpp>
 #include <dbcompiler/operator/filter.hpp>
 #include <dbcompiler/operator/global_groupby.hpp>
 #include <dbcompiler/operator/inner_join.hpp>
@@ -42,20 +43,45 @@
 namespace dbcompiler {
 
 /**
- * @brief Reads a table's columns and feeds them into the pipeline.
- *
- * Alone among the operators here it needs no generated code, because reading stored columns is the
- * same work whatever the query asks of them afterwards.
+ * @brief Reads a table's columns from in-memory catalog and feeds them into the pipeline.
  */
 class TableScanBlueprint : public OperatorBlueprint {
  public:
-  TableScanBlueprint(std::string table_name, std::vector<SizeType> projection);
+  /**
+   * @brief Constructs a blueprint for scanning a catalog table.
+   *
+   * `cached_buffers` is empty when caching is disabled. Otherwise, it contains one buffer mask for
+   * each output position in `projection`. A zero mask leaves that column uncached.
+   *
+   * @param[in] table_name     Name of the table to scan.
+   * @param[in] projection     Catalog column indices to emit, in output order.
+   * @param[in] cached_buffers Buffers to request from the device cache for each output column.
+   */
+  TableScanBlueprint(std::string table_name,
+                     std::vector<SizeType> projection,
+                     std::vector<BufferMask> cached_buffers = {});
+
+  /**
+   * @brief Extends selected cached-buffer lifetimes to at least `release_class`.
+   *
+   * Buffers that already have a longer lifetime remain unchanged.
+   *
+   * @param[in] column_idx    Output position in `projection`.
+   * @param[in] buffers       Cached buffers whose lifetimes to extend.
+   * @param[in] release_class Minimum required lifetime for the selected buffers.
+   *
+   * @throw LogicError if `buffers` includes a buffer not cached for `column_idx`.
+   */
+  void promote_cached_buffers(SizeType column_idx,
+                              BufferMask buffers,
+                              CachedBufferReleaseClass release_class);
 
   [[nodiscard]] std::unique_ptr<Operator> make_operator(RunContext const& context) const override;
 
  private:
   std::string table_name_;
   std::vector<SizeType> projection_;
+  std::vector<CachedBufferReleasePolicy> cached_buffer_policies_;
 };
 
 /**
@@ -108,6 +134,8 @@ class FilterBlueprint : public OperatorBlueprint {
                   SizeType tile_rows);
 
   [[nodiscard]] CodeContainer* code_container() override;
+  [[nodiscard]] InputRetention input_retention(SizeType /*input_column_idx*/) const override
+  { return InputRetention::none; }
   [[nodiscard]] std::vector<PipelineId> execution_dependencies() const override;
   [[nodiscard]] std::unique_ptr<Operator> make_operator(RunContext const& context) const override;
 
@@ -123,6 +151,8 @@ class MaterializeBlueprint : public OperatorBlueprint {
                        std::vector<PipelineId> input_storage_dependencies);
 
   [[nodiscard]] std::unique_ptr<Operator> make_operator(RunContext const& context) const override;
+  [[nodiscard]] InputRetention input_retention(SizeType /*input_column_idx*/) const override
+  { return InputRetention::none; }
   [[nodiscard]] std::vector<PipelineId> execution_dependencies() const override;
 
  private:
@@ -139,6 +169,8 @@ class ProjectBlueprint : public OperatorBlueprint {
                    SizeType tile_rows);
 
   [[nodiscard]] CodeContainer* code_container() override;
+  [[nodiscard]] InputRetention input_retention(SizeType /*input_column_idx*/) const override
+  { return InputRetention::none; }
   [[nodiscard]] std::unique_ptr<Operator> make_operator(RunContext const& context) const override;
 
  private:
@@ -181,6 +213,8 @@ class SemiJoinBuildRightProbeBlueprint : public OperatorBlueprint {
                                    SizeType tile_rows);
 
   [[nodiscard]] CodeContainer* code_container() override;
+  [[nodiscard]] InputRetention input_retention(SizeType /*input_column_idx*/) const override
+  { return InputRetention::none; }
   [[nodiscard]] std::vector<PipelineId> execution_dependencies() const override;
   [[nodiscard]] std::unique_ptr<Operator> make_operator(RunContext const& context) const override;
 
@@ -200,6 +234,8 @@ class AntiJoinBuildRightProbeBlueprint : public OperatorBlueprint {
                                    SizeType tile_rows);
 
   [[nodiscard]] CodeContainer* code_container() override;
+  [[nodiscard]] InputRetention input_retention(SizeType /*input_column_idx*/) const override
+  { return InputRetention::none; }
   [[nodiscard]] std::vector<PipelineId> execution_dependencies() const override;
   [[nodiscard]] std::unique_ptr<Operator> make_operator(RunContext const& context) const override;
 
@@ -219,6 +255,8 @@ class SemiJoinBuildLeftProbeBlueprint : public OperatorBlueprint {
                                   SizeType tile_rows);
 
   [[nodiscard]] CodeContainer* code_container() override;
+  [[nodiscard]] InputRetention input_retention(SizeType /*input_column_idx*/) const override
+  { return InputRetention::none; }
   [[nodiscard]] bool is_pipeline_sink() const override;
   [[nodiscard]] std::vector<PipelineId> execution_dependencies() const override;
   [[nodiscard]] std::unique_ptr<Operator> make_operator(RunContext const& context) const override;
@@ -253,6 +291,8 @@ class RleSemiJoinBuildLeftProbeBlueprint : public OperatorBlueprint {
                                      std::vector<PipelineId> input_storage_dependencies);
 
   [[nodiscard]] CodeContainer* code_container() override;
+  [[nodiscard]] InputRetention input_retention(SizeType /*input_column_idx*/) const override
+  { return InputRetention::none; }
   [[nodiscard]] bool is_pipeline_sink() const override;
   [[nodiscard]] std::vector<PipelineId> execution_dependencies() const override;
   [[nodiscard]] std::unique_ptr<Operator> make_operator(RunContext const& context) const override;
@@ -299,6 +339,8 @@ class InnerJoinProbeBlueprint : public OperatorBlueprint {
                           SizeType tile_rows);
 
   [[nodiscard]] CodeContainer* code_container() override;
+  [[nodiscard]] InputRetention input_retention(SizeType /*input_column_idx*/) const override
+  { return InputRetention::none; }
   [[nodiscard]] std::vector<PipelineId> execution_dependencies() const override;
   [[nodiscard]] std::unique_ptr<Operator> make_operator(RunContext const& context) const override;
 
@@ -340,6 +382,8 @@ class RleDistinctKeyInnerJoinProbeBlueprint : public OperatorBlueprint {
                                         std::vector<PipelineId> input_storage_dependencies);
 
   [[nodiscard]] CodeContainer* code_container() override;
+  [[nodiscard]] InputRetention input_retention(SizeType /*input_column_idx*/) const override
+  { return InputRetention::none; }
   [[nodiscard]] std::vector<PipelineId> execution_dependencies() const override;
   [[nodiscard]] std::unique_ptr<Operator> make_operator(RunContext const& context) const override;
 
@@ -361,6 +405,8 @@ class LocalGroupbyBlueprint : public OperatorBlueprint {
                         SizeType tile_rows);
 
   [[nodiscard]] CodeContainer* code_container() override;
+  [[nodiscard]] InputRetention input_retention(SizeType /*input_column_idx*/) const override
+  { return InputRetention::none; }
   [[nodiscard]] std::vector<PipelineId> execution_dependencies() const override;
   [[nodiscard]] std::unique_ptr<Operator> make_operator(RunContext const& context) const override;
 
@@ -405,6 +451,8 @@ class ReduceBlueprint : public OperatorBlueprint {
                   SizeType tile_rows);
 
   [[nodiscard]] CodeContainer* code_container() override;
+  [[nodiscard]] InputRetention input_retention(SizeType /*input_column_idx*/) const override
+  { return InputRetention::none; }
   [[nodiscard]] bool is_pipeline_sink() const override;
   [[nodiscard]] bool is_result_sink() const override;
   [[nodiscard]] std::vector<PipelineId> execution_dependencies() const override;

@@ -47,6 +47,7 @@ class QueryExecution {
       catalog_{catalog},
       num_threads_{options.num_threads},
       staging_mr_{options.staging_mr},
+      input_cache_{options.input_cache},
       stream_{stream},
       mr_{mr},
       slots_(pipelines.size()),
@@ -55,6 +56,9 @@ class QueryExecution {
   {
     DBCOMPILER_EXPECTS(!pipelines_.empty(), "QueryExecution requires at least one pipeline");
     DBCOMPILER_EXPECTS(num_threads_ > 0, "QueryExecution requires at least one worker thread");
+    DBCOMPILER_EXPECTS(input_cache_ == nullptr || input_cache_->is_bound_to(mr_),
+                       "QueryExecution requires the input cache and execution to use the same "
+                       "device memory resource");
   }
 
   [[nodiscard]] std::unique_ptr<Table> run()
@@ -85,6 +89,8 @@ class QueryExecution {
     // Owns operator instances created from blueprints. After execution, only the sink/endpoint is
     // retained.
     std::vector<std::unique_ptr<Operator>> operators;
+    // Pins held while endpoint storage may still be borrowed.
+    CachedColumnPinSet escaping_cache_pins;
     // Records that the pipeline has run and prevents duplicate execution.
     bool completed{false};
     // Records that its retained endpoint has been destroyed after all dependencies are gone.
@@ -101,7 +107,13 @@ class QueryExecution {
                        "CompiledQuery: pipeline executed more than once in one run");
 
     // Creates operator instances from the pipeline's blueprints.
-    RunContext const context{&catalog_, staging_mr_, pipeline_endpoints_, stream_, mr_};
+    RunContext const context{&catalog_,
+                             staging_mr_,
+                             pipeline_endpoints_,
+                             stream_,
+                             mr_,
+                             input_cache_,
+                             &slot.escaping_cache_pins};
     slot.operators.reserve(pipeline.operators.size());
     std::vector<Operator*> pipeline_operators;
     pipeline_operators.reserve(pipeline.operators.size());
@@ -116,8 +128,8 @@ class QueryExecution {
       execute_single_thread(pipeline_operators, stream_, mr_);
     }
 
-    // Only the sink may own state used after this pipeline. Destroy sources and streaming
-    // operators now, before releasing the endpoint and provenance references they borrowed.
+    // All operators have finalized. Destroy sources and streaming operators now. Cached scans
+    // release their pipeline-retained pins here. Only the sink may still own live state.
     std::unique_ptr<Operator> endpoint = std::move(slot.operators.back());
     slot.operators.clear();
     slot.operators.push_back(std::move(endpoint));
@@ -158,6 +170,7 @@ class QueryExecution {
         // that becomes releasable as a consequence.
         pipeline_endpoints_[pipeline_id] = nullptr;
         slot.operators.clear();
+        slot.escaping_cache_pins.clear();
         slot.released = true;
         lifetime_.release_retained_dependencies(pipeline_id);
         released_pipeline = true;
@@ -169,6 +182,7 @@ class QueryExecution {
   Catalog const& catalog_;
   SizeType num_threads_;
   std::optional<rmm::host_device_async_resource_ref> staging_mr_;
+  DeviceInputCache* input_cache_;
   rmm::cuda_stream_view stream_;
   rmm::device_async_resource_ref mr_;
   std::vector<PipelineSlot> slots_;

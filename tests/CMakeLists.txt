@@ -148,6 +148,12 @@ target_link_libraries(thp_host_memory_resource_test PRIVATE dbcompiler GTest::gt
 gtest_discover_tests(thp_host_memory_resource_test
                      WORKING_DIRECTORY ${CMAKE_RUNTIME_OUTPUT_DIRECTORY})
 
+# End-to-end tests of the device input cache: eviction, pinning, fallback, and cached scans driven
+# through compile_plan against host-resident input.
+add_executable(device_input_cache_test device_input_cache_test.cpp)
+target_link_libraries(device_input_cache_test PRIVATE dbcompiler GTest::gtest_main)
+gtest_discover_tests(device_input_cache_test WORKING_DIRECTORY ${CMAKE_RUNTIME_OUTPUT_DIRECTORY})
+
 add_executable(materialize_test materialize_test.cpp)
 target_link_libraries(materialize_test PRIVATE dbcompiler GTest::gtest_main)
 gtest_discover_tests(materialize_test)

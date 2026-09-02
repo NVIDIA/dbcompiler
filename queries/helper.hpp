@@ -18,10 +18,10 @@
 #include <dbcompiler/runtime/execute.hpp>
 #include <dbcompiler/runtime/thp_host_memory_resource.hpp>
 #include <dbcompiler/table/table.hpp>
+#include <dbcompiler/utilities/memory.hpp>
 #include <dbcompiler/utilities/nvtx.hpp>
 
 #include <rmm/cuda_stream_view.hpp>
-#include <rmm/mr/cuda_memory_resource.hpp>
 #include <rmm/mr/pinned_host_memory_resource.hpp>
 #include <rmm/mr/pool_memory_resource.hpp>
 #include <rmm/resource_ref.hpp>
@@ -107,10 +107,12 @@ struct CmdArguments {
  */
 [[nodiscard]] std::size_t device_memory_pool_size();
 
+using DevicePool = CappedCudaAsyncMemoryResource;
+
 /**
  * @brief Owns the memory resources a query uses and exposes its scratch/storage references.
  *
- * Always holds the device pool , used for all transient load scratch, compression temporaries, and
+ * Always holds the device pool, used for all transient load scratch, compression temporaries, and
  * query execution. When host input storage is requested it additionally holds the THP-backed host
  * pool that the loaded input table is staged into.
  *
@@ -118,8 +120,7 @@ struct CmdArguments {
  * table buffers.
  */
 struct MemoryResources {
-  std::unique_ptr<rmm::mr::cuda_memory_resource> cuda_mr;
-  std::unique_ptr<rmm::mr::pool_memory_resource<rmm::mr::cuda_memory_resource>> device_pool;
+  std::unique_ptr<DevicePool> device_pool;
   /// Host THP resource and its non-growing pool. Both null unless host input storage was requested.
   std::unique_ptr<THPHostMemoryResource> host_mr;
   std::unique_ptr<rmm::mr::pool_memory_resource<THPHostMemoryResource>> host_pool;
@@ -127,7 +128,7 @@ struct MemoryResources {
   /// unless file input was requested.
   std::unique_ptr<rmm::mr::pinned_host_memory_resource> pinned_mr;
   std::unique_ptr<rmm::mr::pool_memory_resource<rmm::mr::pinned_host_memory_resource>> pinned_pool;
-  /// Device pool for transient load scratch, compression temporaries, and all query execution.
+  /// Device resource for load scratch, compression, and query execution.
   rmm::device_async_resource_ref scratch;
   /// Load target for the persistent table buffers, equals `scratch` for device input, the host THP
   /// pool for host input.
@@ -139,7 +140,9 @@ struct MemoryResources {
 /**
  * @brief Builds the device memory pool and, for host input, the host memory pool.
  *
- * @param[in] input_location Where the loaded input table is stored: device (default) or host.
+ * Installs the device pool as the current device resource.
+ *
+ * @param[in] input_location Where the input table is stored: device, host, or file.
  *
  * @return Owned memory resources.
  */

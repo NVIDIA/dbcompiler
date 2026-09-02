@@ -27,17 +27,59 @@ import numbers
 import pathlib
 import sys
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
 from decimal import Decimal
 
 import dbcompiler as dbc
+import nvtx
 
 default_soft_row_limit = 200_000_000
+default_device_cache_percent_of_pool = 80
 reference_relative_tolerance = Decimal("0.01")
 reference_absolute_tolerance = Decimal("0.01")
-supported_input_locations = ("device", "host", "file")
+supported_input_locations = ("device", "host", "cache", "file")
 supported_compressions = ("plain", "compressed")
+
+# Cache columns need to be read for the all rows. If columns are only used after a selective
+# operation, copying the entire column could cost more than reading the surviving rows. These
+# exclusions use TPC-H's fixed data distribution and a 3% selectivity threshold.
+selective_cache_exclusions: dict[int, dict[str, frozenset[str]]] = {
+    2: {"partsupp": frozenset(("ps_suppkey", "ps_supplycost"))},
+    3: {
+        "lineitem": frozenset(("l_extendedprice", "l_discount")),
+        "orders": frozenset(("o_shippriority",)),
+    },
+    5: {"lineitem": frozenset(("l_extendedprice", "l_discount"))},
+    6: {"lineitem": frozenset(("l_extendedprice",))},
+    7: {
+        "lineitem": frozenset(("l_suppkey", "l_extendedprice", "l_discount"))
+    },
+    8: {
+        "lineitem": frozenset(
+            ("l_orderkey", "l_suppkey", "l_extendedprice", "l_discount")
+        )
+    },
+    10: {"lineitem": frozenset(("l_extendedprice", "l_discount"))},
+    12: {
+        "lineitem": frozenset(("l_orderkey",)),
+        "orders": frozenset(("o_orderpriority",)),
+    },
+    14: {
+        "lineitem": frozenset(("l_partkey", "l_extendedprice", "l_discount"))
+    },
+    17: {"lineitem": frozenset(("l_quantity", "l_extendedprice"))},
+    18: {
+        "orders": frozenset(("o_custkey", "o_orderdate", "o_totalprice")),
+        "customer": frozenset(("c_name",)),
+    },
+    19: {"lineitem": frozenset(("l_extendedprice", "l_discount"))},
+    20: {
+        "lineitem": frozenset(("l_suppkey", "l_quantity")),
+        "partsupp": frozenset(("ps_suppkey", "ps_availqty")),
+    },
+    21: {"orders": frozenset(("o_orderstatus",))},
+}
 
 
 @dataclass(frozen=True)
@@ -326,13 +368,30 @@ class Query:
 class QueryBuilder:
     """Build query scans while recording the inputs that must be registered before compilation."""
 
-    def __init__(self, compression: str = "plain"):
+    def __init__(
+        self,
+        compression: str = "plain",
+        enable_device_cache: bool = False,
+        cache_exclusions: Mapping[str, Collection[str]] | None = None,
+    ):
+        """Configure compression and which projected columns use the device cache.
+
+        Args:
+            compression: Encoding mode for registered input columns.
+            enable_device_cache: Whether to cache projected scan columns on the device.
+            cache_exclusions: Projected columns to leave uncached, grouped by table name.
+        """
         if compression not in supported_compressions:
             raise ValueError(
                 f"unsupported compression {compression!r}; choose one of {supported_compressions}"
             )
         self.compression = compression
         self._inputs: dict[str, QueryInput] = {}
+        self._device_cache_enabled = enable_device_cache
+        self._cache_exclusions = {
+            table_name: frozenset(column_names)
+            for table_name, column_names in (cache_exclusions or {}).items()
+        }
 
     def scan(
         self,
@@ -363,9 +422,16 @@ class QueryBuilder:
             raise ValueError(f"TPC-H scan of {table_name!r} must project at least one column")
 
         projected_columns = tuple(resolve_columns(table_name, projected_names, identifier_type))
+        excluded_columns = self._cache_exclusions.get(table_name, frozenset())
+        cached_columns = tuple(
+            column_name
+            for column_name in projected_names
+            if column_name not in excluded_columns
+        )
         scan = dbc.TableScanNode(
             table_name,
             [(column_name, column.data_type) for column_name, column in projected_columns],
+            cached_columns=cached_columns if self._device_cache_enabled else (),
         )
         existing_input = self._inputs.get(table_name)
         if existing_input is None:
@@ -418,6 +484,19 @@ class QueryBuilder:
         if limit is not None and limit < 1:
             raise ValueError("TPC-H query limit must be a positive integer or None")
         return Query(plan, tuple(self._inputs.values()), limit)
+
+
+def make_query_builder(
+    query_number: int,
+    compression: str = "plain",
+    enable_device_cache: bool = False,
+) -> QueryBuilder:
+    """Build a query with its selective cache policy."""
+    return QueryBuilder(
+        compression=compression,
+        enable_device_cache=enable_device_cache,
+        cache_exclusions=selective_cache_exclusions.get(query_number),
+    )
 
 
 QueryFactory = Callable[[QueryBuilder], Query]
@@ -524,7 +603,10 @@ def parse_cmd_arguments(argv: Sequence[str] | None = None) -> argparse.Namespace
         "--input-location",
         choices=supported_input_locations,
         default="device",
-        help="Load standard Parquet into device or host memory, or stream NVComp-Parquet files",
+        help=(
+            "Load standard Parquet into device or host memory, load it into host memory with a "
+            "device cache, or stream NVComp-Parquet files"
+        ),
     )
     parser.add_argument(
         "--compression",
@@ -544,7 +626,7 @@ def parse_cmd_arguments(argv: Sequence[str] | None = None) -> argparse.Namespace
         type=_positive_int,
         default=default_soft_row_limit,
         help=(
-            "Soft upper bound on rows per catalog partition when loading into device memory; "
+            "Soft upper bound on rows per in-memory catalog partition; "
             "the in-memory scan emits one partition per chunk (default: 200000000)"
         ),
     )
@@ -635,7 +717,8 @@ def _prepare_query_inputs(
     """Register every table scanned by the query.
 
     Loaded tables use the encoding for their device or host residency. File-backed scans produce
-    dense columns and therefore only support a plain schema.
+    dense columns and therefore only support a plain schema. Cache mode loads into host memory and
+    the scan applies the cache later.
     """
     if input_location == "file" and compression == "compressed":
         raise ValueError(
@@ -651,12 +734,13 @@ def _prepare_query_inputs(
                 [str(parquet_path)],
             )
         else:
+            residency = "host" if input_location == "cache" else input_location
             session.load_parquet(
                 query_input.table_name,
                 [str(parquet_path)],
-                schema=query_input.schema(compression, residency=input_location),
+                schema=query_input.schema(compression, residency=residency),
                 soft_row_limit=soft_row_limit,
-                residency=input_location,
+                residency=residency,
             )
 
 
@@ -682,8 +766,8 @@ def run_query(
         reference_dir: Directory containing results named ``q<NN>.parquet``.
         num_runs: Number of timed query executions.
         input_location: ``"device"`` or ``"host"`` to load standard Parquet into that memory,
-            which also selects each column's encoding for that residency, or ``"file"`` to stream
-            NVComp-Parquet during execution.
+            ``"cache"`` to load it into host memory and keep projected scan columns in the device
+            cache across executions, or ``"file"`` to stream NVComp-Parquet during execution.
         compression: ``"plain"`` to register every column dense, or ``"compressed"`` to register
             each with the encoding the canonical schema gives it.
         num_threads: Number of worker threads driving each query pipeline.
@@ -724,8 +808,18 @@ def run_query(
         print(f"no reference file at {reference_path}", file=sys.stderr)
         return 1
 
-    session = dbc.Session()
-    query = factories[query_number](QueryBuilder(compression))
+    device_cache_enabled = input_location == "cache"
+    device_cache_percent_of_pool = (
+        default_device_cache_percent_of_pool if device_cache_enabled else 0
+    )
+    session = dbc.Session(device_cache_percent_of_pool=device_cache_percent_of_pool)
+    query = factories[query_number](
+        make_query_builder(
+            query_number,
+            compression=compression,
+            enable_device_cache=device_cache_enabled,
+        )
+    )
     _prepare_query_inputs(
         session,
         query,
@@ -741,14 +835,22 @@ def run_query(
 
     exec_ms: list[float] = []
     result: dbc.Table | None = None
-    for _run_idx in range(num_runs):
+    run_range_name = f"Run TPC-H Q{query_number}"
+    for run_idx in range(num_runs):
         run_start = time.perf_counter()
-        result = compiled.execute(num_threads=num_threads)
+        with nvtx.annotate(
+            run_range_name,
+            domain="DBCompiler",
+            payload=run_idx + 1,
+        ):
+            result = compiled.execute(num_threads=num_threads)
         exec_ms.append(1e3 * (time.perf_counter() - run_start))
 
     print(f"jit_ms={jit_ms:.3f}")
     print("exec_ms=" + ",".join(f"{sample:.3f}" for sample in exec_ms))
     print(f"exec_ms_min={min(exec_ms):.3f}")
+    if device_cache_enabled:
+        print(f"cache_stats={session.cache_stats()}")
 
     if result is None:
         raise RuntimeError("query execution produced no result")

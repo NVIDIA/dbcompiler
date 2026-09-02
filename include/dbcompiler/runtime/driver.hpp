@@ -14,6 +14,7 @@
 
 #include <dbcompiler/catalog.hpp>
 #include <dbcompiler/plan/base.hpp>
+#include <dbcompiler/runtime/device_input_cache.hpp>
 #include <dbcompiler/table/table.hpp>
 #include <dbcompiler/types.hpp>
 
@@ -39,6 +40,13 @@ struct ExecuteOptions {
   SizeType num_threads = 1;
   /// Pinned host resource used to stage file-backed data before copying it to the device.
   std::optional<rmm::host_device_async_resource_ref> staging_mr;
+  /**
+   * @brief Optional device input cache.
+   *
+   * It must be bound to the `mr` passed to `execute`, outlive the run, and be destroyed before the
+   * memory resource.
+   */
+  DeviceInputCache* input_cache = nullptr;
 };
 
 /**

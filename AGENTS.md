@@ -8,6 +8,8 @@
 
 # Workflow
 
+- Activate the `dbcompiler` conda environment before formatting, configuring, compiling, or running tests.
+- Configuring, compiling, and testing require a visible NVIDIA GPU. The sandbox may hide GPU devices. When that happens, request permission to rerun the relevant command outside the sandbox.
 - After changing C/C++/CUDA source files, use clang-format with the style specified in the `.clang-format` file in the project root.
 - Check if we can use helper functions in `include/dbcompiler/utilities` to simplify the implementation.
 - If a feature is left unimplemented on purpose, fail loudly by throwing `NotImplementedError`.

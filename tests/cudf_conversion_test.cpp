@@ -17,6 +17,7 @@
 #include <dbcompiler/table/cudf_conversion.hpp>
 #include <dbcompiler/table/table.hpp>
 #include <dbcompiler/types.hpp>
+#include <dbcompiler/utilities/memory.hpp>
 
 #include <cudf/column/column.hpp>
 #include <cudf/column/column_factories.hpp>
@@ -27,9 +28,7 @@
 
 #include <rmm/cuda_stream_view.hpp>
 #include <rmm/device_buffer.hpp>
-#include <rmm/mr/cuda_memory_resource.hpp>
 #include <rmm/mr/per_device_resource.hpp>
-#include <rmm/mr/pool_memory_resource.hpp>
 
 #include <cuda_runtime.h>
 
@@ -803,8 +802,7 @@ TEST_F(CudfConversionTest, FromCudfZeroesLongStringPadding)
   // be zeroed so JIT code performing wide aligned loads sees deterministic bytes
   // (see docs/strings.md "Varlen buffer alignment"). To detect missing zero-fill regardless of
   // allocator zero-init behavior, use a local pool resource pre-stained with 0xFF.
-  rmm::mr::cuda_memory_resource cuda_mr;
-  rmm::mr::pool_memory_resource<rmm::mr::cuda_memory_resource> pool_mr(&cuda_mr, 1 << 20);
+  dbcompiler::CappedCudaAsyncMemoryResource pool_mr{1 << 20};
   {
     rmm::device_buffer scratch(1 << 16, stream, &pool_mr);
     DBCOMPILER_CUDA_TRY(cudaMemsetAsync(scratch.data(), 0xFF, scratch.size(), stream.value()));
@@ -863,8 +861,7 @@ TEST_F(CudfConversionTest, FromCudfZeroesPaddingAtMaxStringLength)
   // Lengths 65533, 65534, 65535 all align up to 65536. If the padding loop bound narrows
   // aligned_len to unsigned short it wraps to 0 and the tail bytes are left uninitialized.
   // Use the largest case (length 65535, 1 padding byte at slot index 65535).
-  rmm::mr::cuda_memory_resource cuda_mr;
-  rmm::mr::pool_memory_resource<rmm::mr::cuda_memory_resource> pool_mr(&cuda_mr, 1 << 22);
+  dbcompiler::CappedCudaAsyncMemoryResource pool_mr{1 << 22};
   {
     // Pre-stain a slab large enough for a 65536-byte varlen so the reused slot starts with 0xFF.
     rmm::device_buffer scratch(1 << 17, stream, &pool_mr);

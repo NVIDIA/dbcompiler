@@ -13,13 +13,95 @@
 #include <dbcompiler/error.hpp>
 #include <dbcompiler/utilities/memory.hpp>
 
+#include <rmm/cuda_device.hpp>
+#include <rmm/detail/error.hpp>
+#include <rmm/detail/runtime_capabilities.hpp>
 #include <rmm/device_buffer.hpp>
+#include <rmm/mr/cuda_async_view_memory_resource.hpp>
 
 #include <cub/device/device_memcpy.cuh>
 
+#include <cstddef>
 #include <cstdint>
+#include <memory>
 
 namespace dbcompiler {
+
+namespace {
+
+/**
+ * @brief RAII wrapper for a CUDA memory pool.
+ */
+class CudaPoolHandle {
+ public:
+  explicit CudaPoolHandle(std::size_t pool_bytes)
+  {
+    DBCOMPILER_EXPECTS(pool_bytes > 0, "CappedCudaAsyncMemoryResource: pool size must be positive");
+    RMM_EXPECTS(rmm::detail::runtime_async_alloc::is_supported(),
+                "CUDA stream-ordered memory pools are not supported");
+
+    cudaMemPoolProps pool_properties{};
+    pool_properties.allocType     = cudaMemAllocationTypePinned;
+    pool_properties.location.type = cudaMemLocationTypeDevice;
+    pool_properties.location.id   = rmm::get_current_cuda_device().value();
+    pool_properties.maxSize       = pool_bytes;
+    if (rmm::detail::hwdecompress::is_supported()) {
+      pool_properties.usage = cudaMemPoolCreateUsageHwDecompress;
+    }
+    DBCOMPILER_CUDA_TRY(cudaMemPoolCreate(&handle_, &pool_properties));
+  }
+
+  ~CudaPoolHandle() { RMM_ASSERT_CUDA_SUCCESS_SAFE_SHUTDOWN(cudaMemPoolDestroy(handle_)); }
+  CudaPoolHandle(CudaPoolHandle const&)            = delete;
+  CudaPoolHandle& operator=(CudaPoolHandle const&) = delete;
+
+  [[nodiscard]] cudaMemPool_t get() const noexcept { return handle_; }
+
+ private:
+  cudaMemPool_t handle_{};
+};
+
+}  // namespace
+
+struct CappedCudaAsyncMemoryResource::Impl {
+  explicit Impl(std::size_t pool_bytes) : pool(pool_bytes), resource(pool.get())
+  {
+    std::uint64_t release_threshold = pool_bytes;
+    DBCOMPILER_CUDA_TRY(
+      cudaMemPoolSetAttribute(pool.get(), cudaMemPoolAttrReleaseThreshold, &release_threshold));
+
+    // Prime (prewarm) the memory pool by allocating and immediately releasing the entire requested
+    // pool capacity. Because the release threshold is also pool_bytes, the backing memory remains
+    // reserved and reusable.
+    void* const initial_allocation = resource.allocate(rmm::cuda_stream_default, pool_bytes);
+    resource.deallocate(rmm::cuda_stream_default, initial_allocation, pool_bytes);
+  }
+
+  CudaPoolHandle pool;
+  rmm::mr::cuda_async_view_memory_resource resource;
+};
+
+CappedCudaAsyncMemoryResource::CappedCudaAsyncMemoryResource(std::size_t pool_bytes)
+  : impl_(std::make_unique<Impl>(pool_bytes))
+{
+}
+
+CappedCudaAsyncMemoryResource::~CappedCudaAsyncMemoryResource() = default;
+
+void* CappedCudaAsyncMemoryResource::do_allocate(std::size_t bytes, rmm::cuda_stream_view stream)
+{ return impl_->resource.allocate(stream, bytes); }
+
+void CappedCudaAsyncMemoryResource::do_deallocate(void* ptr,
+                                                  std::size_t bytes,
+                                                  rmm::cuda_stream_view stream) noexcept
+{ impl_->resource.deallocate(stream, ptr, bytes); }
+
+bool CappedCudaAsyncMemoryResource::do_is_equal(
+  rmm::mr::device_memory_resource const& other) const noexcept
+{
+  auto const* other_resource = dynamic_cast<CappedCudaAsyncMemoryResource const*>(&other);
+  return other_resource != nullptr && impl_->pool.get() == other_resource->impl_->pool.get();
+}
 
 void batched_memcpy(std::vector<DeviceByteCopy> const& copies,
                     rmm::cuda_stream_view stream,

@@ -126,18 +126,40 @@ class CompiledQuery:
 
 
 class Session:
-    """Owns the engine state: CUDA/JIT initialization, the RMM device pool, and the catalog.
+    """Owns CUDA/JIT state, the device memory pool, the input cache, and the catalog.
 
-    Construction reserves ``pool_percent_of_free_memory`` (default 50%) of the free device memory
-    as an RMM pool that grows on demand; the headroom is left for other allocators in the process,
-    such as cudf Python's. All tables, intermediates, and results are allocated from this pool, so
-    the session must outlive every :class:`Table` handle and DataFrame view derived from it.
+    Compiled queries and result-table handles retain their session automatically. Keep the session
+    alive until every cudf DataFrame exported from its results has been released.
     """
 
     __slots__ = ("_core",)
 
-    def __init__(self, pool_percent_of_free_memory: int = 50):
-        self._core = dbcompiler._native.Session(pool_percent_of_free_memory)
+    def __init__(
+        self,
+        pool_percent_of_free_memory: int = 90,
+        device_cache_percent_of_pool: int = 80,
+    ):
+        """Configure the device-memory pool and input-cache budget.
+
+        Args:
+            pool_percent_of_free_memory: Percentage of currently free device memory assigned to the
+                session pool. The default leaves 10% for external allocators such as cudf.
+            device_cache_percent_of_pool: Percentage of the session pool available to input buffers
+                cached for :class:`~dbcompiler.plan.TableScanNode`. Set to 0 to disable caching.
+                Pinned entries cannot be evicted, so this value must leave enough pool capacity for
+                query scratch.
+        """
+        self._core = dbcompiler._native.Session(
+            pool_percent_of_free_memory, device_cache_percent_of_pool
+        )
+
+    def cache_stats(self) -> dict[str, int]:
+        """Counters for the device input cache.
+
+        ``hits``, ``misses``, ``evictions``, and ``fallbacks`` are cumulative.
+        ``resident_bytes`` and ``num_entries`` report current occupancy.
+        """
+        return self._core.cache_stats()
 
     def register_table(self, table_name: str, schema: Iterable[SchemaEntry]) -> None:
         """Declares a table from :data:`SchemaEntry` columns."""

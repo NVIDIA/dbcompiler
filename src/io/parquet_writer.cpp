@@ -67,9 +67,7 @@
 #include <rmm/cuda_stream.hpp>
 #include <rmm/device_buffer.hpp>
 #include <rmm/device_uvector.hpp>
-#include <rmm/mr/cuda_memory_resource.hpp>
 #include <rmm/mr/per_device_resource.hpp>
-#include <rmm/mr/pool_memory_resource.hpp>
 #include <rmm/resource_ref.hpp>
 
 #include <cuda_runtime.h>
@@ -1091,9 +1089,8 @@ int main(int argc, char** argv)
   }
 
   // Device pool for the cuDF reads and the compression scratch.
-  rmm::mr::cuda_memory_resource cuda_mr{};
-  rmm::mr::pool_memory_resource<rmm::mr::cuda_memory_resource> pool_mr{
-    &cuda_mr, rmm::percent_of_free_device_memory(90)};
+  std::size_t const pool_bytes = rmm::percent_of_free_device_memory(90);
+  dbcompiler::CappedCudaAsyncMemoryResource pool_mr{pool_bytes};
   rmm::mr::set_current_device_resource(&pool_mr);
   rmm::mr::set_current_device_resource_ref(pool_mr);
   rmm::device_async_resource_ref const mr{pool_mr};

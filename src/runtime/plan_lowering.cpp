@@ -227,6 +227,23 @@ void resolve_projection(TableScanNode const& scan,
   }
 }
 
+[[nodiscard]] std::vector<BufferMask> resolve_cached_buffers(TableScanNode const& scan)
+{
+  if (scan.cached_columns().empty()) { return {}; }
+
+  std::vector<std::string> const& column_names = scan.column_names();
+  std::vector<BufferMask> resolved(column_names.size(), static_cast<BufferMask>(0));
+  for (TableScanNode::CachedColumn const& cached : scan.cached_columns()) {
+    auto const name_it = std::find(column_names.begin(), column_names.end(), cached.name);
+    DBCOMPILER_EXPECTS(name_it != column_names.end(),
+                       "compile_plan: cached column '" + cached.name +
+                         "' is not scanned by the table scan that declares it");
+    SizeType const column_idx = static_cast<SizeType>(std::distance(column_names.begin(), name_it));
+    resolved[column_idx]      = cached.buffers;
+  }
+  return resolved;
+}
+
 /**
  * @brief Assembles physical pipelines and validates their dependency metadata.
  *
@@ -367,14 +384,23 @@ class PhysicalPipelineBuilder {
   std::vector<bool> complete_;
 };
 
+/// Cached scan buffers still reachable.
+struct CachedBufferOrigin {
+  TableScanBlueprint* scan_blueprint;
+  SizeType column_idx;
+  BufferMask buffers;
+};
+
 struct LoweredPlan {
   PipelineId pipeline_id;
   std::vector<ColumnDescriptor> columns;
-  /// Per-column pipeline endpoints whose storage is referenced in place.
+  /// For each column, which pipeline owns the storage or cache pins referenced by this column?
   std::vector<std::vector<PipelineId>> column_provenance;
   /// Scanned name of each column, carried only so errors can name the column a query wrote. Empty
   /// for a computed column, and empty as a whole where no name reached this point.
   std::vector<std::string> column_names;
+  /// Per-column cache provenance. An empty outer vector means none.
+  std::vector<std::vector<CachedBufferOrigin>> cached_buffer_provenance;
 };
 
 struct ReusableMaterialization {
@@ -535,6 +561,65 @@ void reject_tma_preload(TmaPreloadConfig const& preload,
 [[nodiscard]] std::vector<std::vector<PipelineId>> empty_column_provenance(SizeType num_columns)
 { return std::vector<std::vector<PipelineId>>(num_columns); }
 
+[[nodiscard]] BufferMask intersect_buffer_masks(BufferMask lhs, BufferMask rhs)
+{ return static_cast<BufferMask>(static_cast<std::uint8_t>(lhs) & static_cast<std::uint8_t>(rhs)); }
+
+[[nodiscard]] BufferMask subtract_buffer_masks(BufferMask lhs, BufferMask rhs)
+{
+  return static_cast<BufferMask>(static_cast<std::uint8_t>(lhs) &
+                                 static_cast<std::uint8_t>(~static_cast<std::uint8_t>(rhs)));
+}
+
+/// Keeps only the buffers selected by `retained_buffers`.
+void retain_cached_buffers(std::vector<CachedBufferOrigin>& origins, BufferMask retained_buffers)
+{
+  for (CachedBufferOrigin& origin : origins) {
+    origin.buffers = intersect_buffer_masks(origin.buffers, retained_buffers);
+  }
+  std::erase_if(origins, [](CachedBufferOrigin const& origin) { return origin.buffers == 0; });
+}
+
+void remove_cached_buffers(std::vector<CachedBufferOrigin>& origins, BufferMask removed_buffers)
+{
+  for (CachedBufferOrigin& origin : origins) {
+    origin.buffers = subtract_buffer_masks(origin.buffers, removed_buffers);
+  }
+  std::erase_if(origins, [](CachedBufferOrigin const& origin) { return origin.buffers == 0; });
+}
+
+/// Propagates a required lifetime back to every originating cached scan.
+void promote_cached_buffers(std::vector<CachedBufferOrigin> const& origins,
+                            CachedBufferReleaseClass release_class)
+{
+  for (CachedBufferOrigin const& origin : origins) {
+    origin.scan_blueprint->promote_cached_buffers(origin.column_idx, origin.buffers, release_class);
+  }
+}
+
+void promote_cached_buffers(LoweredPlan const& plan, CachedBufferReleaseClass release_class)
+{
+  if (plan.cached_buffer_provenance.empty()) { return; }
+  DBCOMPILER_EXPECTS(plan.cached_buffer_provenance.size() == plan.columns.size(),
+                     "compile_plan: cached buffer provenance must parallel the physical schema");
+  for (std::vector<CachedBufferOrigin> const& origins : plan.cached_buffer_provenance) {
+    promote_cached_buffers(origins, release_class);
+  }
+}
+
+/// Applies a blueprint's retention policy to cached input buffers.
+void observe_input_retention(LoweredPlan const& input, OperatorBlueprint const& blueprint)
+{
+  if (input.cached_buffer_provenance.empty()) { return; }
+  DBCOMPILER_EXPECTS(input.cached_buffer_provenance.size() == input.columns.size(),
+                     "compile_plan: cached buffer provenance must parallel the physical schema");
+  for (SizeType column_idx = 0; column_idx < input.columns.size(); ++column_idx) {
+    if (blueprint.input_retention(column_idx) == InputRetention::until_finalize) {
+      promote_cached_buffers(input.cached_buffer_provenance[column_idx],
+                             CachedBufferReleaseClass::pipeline_retained);
+    }
+  }
+}
+
 [[nodiscard]] std::vector<PipelineId> collect_provenance(LoweredPlan const& plan)
 {
   DBCOMPILER_EXPECTS(plan.column_provenance.size() == plan.columns.size(),
@@ -550,6 +635,28 @@ void reject_tma_preload(TmaPreloadConfig const& preload,
   return dependencies;
 }
 
+/**
+ * @brief Collects input-storage dependencies on earlier pipelines.
+ *
+ * Does not include the current pipeline itself. Including itself as a dependency would create a
+ * cycle causing it to never be freed.
+ */
+[[nodiscard]] std::vector<PipelineId> collect_input_dependencies(LoweredPlan const& plan)
+{
+  std::vector<PipelineId> dependencies = collect_provenance(plan);
+  std::erase(dependencies, plan.pipeline_id);
+  return dependencies;
+}
+
+/// Whether a column borrows storage owned by a pipeline other than the current pipeline.
+[[nodiscard]] bool borrows_foreign_storage(LoweredPlan const& plan, SizeType column_idx)
+{
+  std::vector<PipelineId> const& owners = plan.column_provenance[column_idx];
+  return std::any_of(owners.begin(), owners.end(), [&plan](PipelineId const owner) {
+    return owner != plan.pipeline_id;
+  });
+}
+
 /// Updates descriptors to the shape `Column::materialize()` actually leaves behind.
 void update_materialized_descriptors(LoweredPlan& plan,
                                      std::vector<MaterializeRequest> const& requests,
@@ -557,6 +664,9 @@ void update_materialized_descriptors(LoweredPlan& plan,
 {
   DBCOMPILER_EXPECTS(plan.column_provenance.size() == plan.columns.size(),
                      "compile_plan: column provenance must parallel the physical schema");
+  DBCOMPILER_EXPECTS(plan.cached_buffer_provenance.empty() ||
+                       plan.cached_buffer_provenance.size() == plan.columns.size(),
+                     "compile_plan: cached buffer provenance must parallel the physical schema");
   for (MaterializeRequest const& request : requests) {
     ColumnDescriptor& column         = plan.columns[request.column_idx];
     ColumnDescriptor const rewritten = predict_materialized_shape(
@@ -572,6 +682,17 @@ void update_materialized_descriptors(LoweredPlan& plan,
     bool const is_string = column.type.type_id() == DataType::STRING;
     if ((gathered_to_dense || decoded_dense_values) && !is_string) {
       plan.column_provenance[request.column_idx].clear();
+    }
+    if ((gathered_to_dense || decoded_dense_values) && !plan.cached_buffer_provenance.empty()) {
+      std::vector<CachedBufferOrigin>& cached_origins =
+        plan.cached_buffer_provenance[request.column_idx];
+      if (is_string) {
+        // String materialization preserves varlen bytes until an explicit gather. All other buffers
+        // are cleared.
+        retain_cached_buffers(cached_origins, varlen_buffer);
+      } else {
+        cached_origins.clear();
+      }
     }
     column = rewritten;
   }
@@ -657,8 +778,6 @@ class LoweringContext {
   [[nodiscard]] std::vector<Pipeline> release_pipelines();
 
  private:
-  // General recursion, validation, and pipeline-boundary helpers.
-
   // ensure_open() guarantees that the returned LoweredPlan points to a pipeline that can accept
   // more operator blueprints.
   // If its pipeline is still open, it returns unchanged.
@@ -666,19 +785,37 @@ class LoweringContext {
   // a ResultEmitter.
   // It preserves the output schema and column provenance, changing only pipeline_id.
   [[nodiscard]] LoweredPlan ensure_open(LoweredPlan input);
+
+  // append_operator() adds a non-sink operator blueprint to the current open physical pipeline.
+  void append_operator(LoweredPlan const& input, std::unique_ptr<OperatorBlueprint> blueprint);
+
+  // finish_pipeline() appends a sink as the pipeline’s final operator and marks that physical
+  // pipeline complete.
+  // `retained_provenance` is the earlier pipeline storage that the completed sink endpoint
+  // continues to borrow.
+  void finish_pipeline(LoweredPlan const& input,
+                       std::unique_ptr<OperatorBlueprint> sink,
+                       std::vector<PipelineId> retained_provenance);
+
   static void validate_expression(Expression const& expression,
                                   std::vector<ColumnDescriptor> const& input_columns);
   static void validate_column_refs(AggregationNode const& aggregation,
                                    std::vector<ColumnDescriptor> const& input_columns);
 
-  // Scan, filtering, materialization, and projection lowering.
   [[nodiscard]] LoweredPlan lower_table_scan(TableScanNode const& scan);
   void materialize_if_needed(LoweredPlan& input,
                              std::vector<MaterializeRequest> const& requests,
                              std::string_view consumer);
+
+  // prepare_columns_for_codegen() ensures selected columns have physical layouts that generated
+  // row-at-a-time code can read by:
+  // - Keep or transform it for O(1) random access when codegen supports that shape.
+  // - Otherwise fully materialize it to plain storage.
+  // The transformation is done by inserting MaterializeBlueprint.
   void prepare_columns_for_codegen(LoweredPlan& input,
                                    std::vector<SizeType> const& column_indices,
                                    std::string_view consumer);
+
   [[nodiscard]] LoweredPlan lower_filter(FilterNode const& filter);
   [[nodiscard]] LoweredPlan lower_materialize(MaterializeNode const& materialize);
   [[nodiscard]] LoweredPlan replay_reusable(ReusableMaterialization const& reusable);
@@ -688,6 +825,8 @@ class LoweringContext {
                                   SizeType num_input_columns);
   [[nodiscard]] static bool is_identity_projection(std::vector<SizeType> const& column_indices,
                                                    SizeType num_input_columns);
+  // select_columns() constructs and returns a new LoweredPlan metadata based on the input metadata,
+  // and a column projection. It preserves the same pipeline_id.
   [[nodiscard]] static LoweredPlan select_columns(LoweredPlan input,
                                                   std::vector<SizeType> const& column_indices);
   [[nodiscard]] LoweredPlan lower_project(ProjectNode const& project);
@@ -792,12 +931,29 @@ std::vector<Pipeline> LoweringContext::release_pipelines()
 LoweredPlan LoweringContext::ensure_open(LoweredPlan input)
 {
   if (pipeline_builder_.is_complete(input.pipeline_id)) {
+    // Endpoint results extend the lifetime of any cached buffers they still reference.
+    promote_cached_buffers(input, CachedBufferReleaseClass::escaping);
     // Transferring the result removes it from the direct input endpoint, but its columns may still
     // borrow buffers from older endpoints. Keep those owners through the continuation pipeline.
     input.pipeline_id =
       pipeline_builder_.continue_from_result(input.pipeline_id, collect_provenance(input));
   }
   return input;
+}
+
+void LoweringContext::append_operator(LoweredPlan const& input,
+                                      std::unique_ptr<OperatorBlueprint> blueprint)
+{
+  observe_input_retention(input, *blueprint);
+  pipeline_builder_.append(input.pipeline_id, std::move(blueprint));
+}
+
+void LoweringContext::finish_pipeline(LoweredPlan const& input,
+                                      std::unique_ptr<OperatorBlueprint> sink,
+                                      std::vector<PipelineId> retained_provenance)
+{
+  observe_input_retention(input, *sink);
+  pipeline_builder_.finish(input.pipeline_id, std::move(sink), std::move(retained_provenance));
 }
 
 void LoweringContext::validate_expression(Expression const& expression,
@@ -827,13 +983,35 @@ LoweredPlan LoweringContext::lower_table_scan(TableScanNode const& scan)
   std::vector<SizeType> projection;
   std::vector<ColumnDescriptor> projected_columns;
   resolve_projection(scan, catalog_.get_schema(scan.table_name()), projection, projected_columns);
-  PipelineId const pipeline_id = pipeline_builder_.start(
-    std::make_unique<TableScanBlueprint>(scan.table_name(), std::move(projection)));
-  SizeType const num_columns = projected_columns.size();
+  std::vector<BufferMask> const cached_buffers = resolve_cached_buffers(scan);
+  DBCOMPILER_EXPECTS(
+    cached_buffers.empty() || !catalog_.is_file_backed(scan.table_name()),
+    "compile_plan: cannot cache input columns in device memory of the file-backed table '" +
+      scan.table_name() + "'; the streaming parquet scan has no catalog partitions to cache",
+    NotImplementedError);
+  std::unique_ptr<TableScanBlueprint> scan_blueprint =
+    std::make_unique<TableScanBlueprint>(scan.table_name(), std::move(projection), cached_buffers);
+  TableScanBlueprint* const scan_blueprint_ptr = scan_blueprint.get();
+  PipelineId const pipeline_id                 = pipeline_builder_.start(std::move(scan_blueprint));
+
+  // Record the scan pipeline as owner so downstream borrowers extend the cache-pin lifetime.
+  SizeType const num_columns                      = projected_columns.size();
+  std::vector<std::vector<PipelineId>> provenance = empty_column_provenance(num_columns);
+  std::vector<std::vector<CachedBufferOrigin>> cached_buffer_provenance;
+  if (!cached_buffers.empty()) { cached_buffer_provenance.resize(num_columns); }
+  for (SizeType column_idx = 0; column_idx < cached_buffers.size(); ++column_idx) {
+    BufferMask const buffers = cached_buffers[column_idx];
+    if (buffers == static_cast<BufferMask>(0)) { continue; }
+
+    provenance[column_idx].push_back(pipeline_id);
+    cached_buffer_provenance[column_idx].push_back(
+      CachedBufferOrigin{scan_blueprint_ptr, column_idx, buffers});
+  }
   return LoweredPlan{pipeline_id,
                      std::move(projected_columns),
-                     empty_column_provenance(num_columns),
-                     scan.column_names()};
+                     std::move(provenance),
+                     scan.column_names(),
+                     std::move(cached_buffer_provenance)};
 }
 
 void LoweringContext::materialize_if_needed(LoweredPlan& input,
@@ -860,8 +1038,8 @@ void LoweringContext::materialize_if_needed(LoweredPlan& input,
   if (required.empty()) { return; }
   // Record the current owners before updating output provenance. Materialization may detach the
   // output columns, but the gather still reads the original buffers during this pipeline.
-  pipeline_builder_.append(
-    input.pipeline_id, std::make_unique<MaterializeBlueprint>(required, collect_provenance(input)));
+  append_operator(
+    input, std::make_unique<MaterializeBlueprint>(required, collect_input_dependencies(input)));
   update_materialized_descriptors(input, required, consumer);
 }
 
@@ -891,15 +1069,21 @@ LoweredPlan LoweringContext::lower_filter(FilterNode const& filter)
   prepare_columns_for_codegen(input, predicate_reads.column_indices(), "filter predicate");
   TmaPreloadConfig const& preload = filter.preload();
   validate_tma_preload(input, preload, predicate_reads.column_indices(), "filter");
-  pipeline_builder_.append(
-    input.pipeline_id,
-    std::make_unique<FilterBlueprint>(
-      emit_filter_bitcode(filter.predicate(), input.columns, preload.columns),
-      collect_provenance(input),
-      preload.tile_rows));
+  append_operator(input,
+                  std::make_unique<FilterBlueprint>(
+                    emit_filter_bitcode(filter.predicate(), input.columns, preload.columns),
+                    collect_input_dependencies(input),
+                    preload.tile_rows));
   for (ColumnDescriptor& column : input.columns) {
     column.has_pos_list  = true;
     column.pos_list_spec = plain_spec();
+  }
+  if (!input.cached_buffer_provenance.empty()) {
+    for (std::vector<CachedBufferOrigin>& origins : input.cached_buffer_provenance) {
+      // The filter creates a new plain position list for its output, so the previous cached
+      // position list is no longer reachable.
+      remove_cached_buffers(origins, pos_list_buffer);
+    }
   }
   return input;
 }
@@ -946,33 +1130,47 @@ LoweredPlan LoweringContext::lower_reusable_materialize(
   }
   // Record the current owners before materialization detaches the output columns, because the
   // gather still reads the original buffers during this pipeline.
-  std::vector<PipelineId> source_provenance = collect_provenance(input);
+  std::vector<PipelineId> source_provenance = collect_input_dependencies(input);
   update_materialized_descriptors(input, materialize_requests, "reusable materialization");
 
-  // Reusable materialization must store chunks that later pipelines can safely borrow after the
-  // input pipeline is destroyed. Resolving a string column only gathers fixed-width StringView
-  // words; long strings still reference bytes in the original variable-length buffer. The
-  // string-column indices tell MaterializeOperator which columns need the additional
-  // `gather_varlen`.
+  // The reusable sink stores chunks that later pipelines borrow. Detach those chunks from storage
+  // owned by earlier pipelines so those owners can be released after this pipeline completes.
+  // Columns are gathered by the ReusableMaterializeSinkOperator through an internal
+  // MaterializeOperator.
+  // Resolving a string column only gathers fixed-width StringView words; long
+  // strings still reference bytes in the original variable-length buffer. The string-column indices
+  // tell MaterializeOperator which columns need the additional `gather_varlen`.
   std::vector<SizeType> string_columns;
   for (SizeType column_idx = 0; column_idx < input.columns.size(); ++column_idx) {
     if (input.columns[column_idx].type.type_id() == DataType::STRING) {
       string_columns.push_back(column_idx);
       continue;
     }
-    DBCOMPILER_EXPECTS(input.column_provenance[column_idx].empty(),
+    // Replays retain this pipeline's endpoint, but not storage owned by an earlier pipeline.
+    DBCOMPILER_EXPECTS(!borrows_foreign_storage(input, column_idx),
                        "compile_plan: reusable materialization cannot store " +
                          describe_column(input, column_idx) +
                          ", which still borrows the buffers of an earlier pipeline",
                        NotImplementedError);
   }
 
+  // Gathered strings no longer borrow cached varlen bytes. Other cached buffers cross the pipeline
+  // boundary through the reusable endpoint.
+  // Note that this is not a contradiction with empty `retained_provenance` in `finish_pipeline`.
+  // Empty retained_provenance: the sink borrows no storage from earlier pipelines.
+  // escaping promotion: the sink still borrows cached storage pinned by its own pipeline slot.
+  if (!input.cached_buffer_provenance.empty()) {
+    for (SizeType const string_column_idx : string_columns) {
+      input.cached_buffer_provenance[string_column_idx].clear();
+    }
+  }
+  promote_cached_buffers(input, CachedBufferReleaseClass::escaping);
+
   PipelineId const sink_pipeline_id = input.pipeline_id;
-  pipeline_builder_.finish(
-    sink_pipeline_id,
-    std::make_unique<ReusableMaterializeBlueprint>(
-      input.columns.size(), std::move(string_columns), std::move(source_provenance)),
-    /*retained_provenance=*/{});
+  finish_pipeline(input,
+                  std::make_unique<ReusableMaterializeBlueprint>(
+                    input.columns.size(), std::move(string_columns), std::move(source_provenance)),
+                  /*retained_provenance=*/{});
   ReusableMaterialization materialization{
     sink_pipeline_id, std::move(input.columns), std::move(input.column_names)};
   auto const [materialization_it, did_insert] =
@@ -1009,18 +1207,29 @@ LoweredPlan LoweringContext::select_columns(LoweredPlan input,
   validate_projection(column_indices, input.columns.size());
   DBCOMPILER_EXPECTS(input.column_provenance.size() == input.columns.size(),
                      "compile_plan: column provenance must parallel the physical schema");
+  DBCOMPILER_EXPECTS(input.cached_buffer_provenance.empty() ||
+                       input.cached_buffer_provenance.size() == input.columns.size(),
+                     "compile_plan: cached buffer provenance must parallel the physical schema");
   std::vector<ColumnDescriptor> output_columns;
   std::vector<std::vector<PipelineId>> output_provenance;
+  std::vector<std::vector<CachedBufferOrigin>> output_cached_buffer_provenance;
   output_columns.reserve(column_indices.size());
   output_provenance.reserve(column_indices.size());
+  if (!input.cached_buffer_provenance.empty()) {
+    output_cached_buffer_provenance.reserve(column_indices.size());
+  }
   for (SizeType const column_idx : column_indices) {
     output_columns.push_back(input.columns[column_idx]);
     output_provenance.push_back(input.column_provenance[column_idx]);
+    if (!input.cached_buffer_provenance.empty()) {
+      output_cached_buffer_provenance.push_back(input.cached_buffer_provenance[column_idx]);
+    }
   }
   return LoweredPlan{input.pipeline_id,
                      std::move(output_columns),
                      std::move(output_provenance),
-                     select_column_names(input.column_names, column_indices)};
+                     select_column_names(input.column_names, column_indices),
+                     std::move(output_cached_buffer_provenance)};
 }
 
 LoweredPlan LoweringContext::lower_project(ProjectNode const& project)
@@ -1036,8 +1245,8 @@ LoweredPlan LoweringContext::lower_project(ProjectNode const& project)
     }
 
     // These join lowerings could use lower(project.input()) for correctness, but that would lower
-    // the join as though every logical output column were required and discard columns afterward.
-    // Keep pushing index-only projects into joins; expressions need the complete logical schema.
+    // the join as though every logical output column were required, which means the join build sink
+    // would retain unused output columns in the endpoint.
     if (InnerJoinNode const* inner_join = dynamic_cast<InnerJoinNode const*>(&project.input())) {
       return lower_inner_join(*inner_join, &column_indices);
     }
@@ -1052,13 +1261,16 @@ LoweredPlan LoweringContext::lower_project(ProjectNode const& project)
 
     LoweredPlan input = ensure_open(lower(project.input()));
     validate_projection(column_indices, input.columns.size());
-    pipeline_builder_.append(input.pipeline_id, std::make_unique<ProjectBlueprint>(column_indices));
+    append_operator(input, std::make_unique<ProjectBlueprint>(column_indices));
     return select_columns(std::move(input), column_indices);
   }
 
   LoweredPlan input = ensure_open(lower(project.input()));
   DBCOMPILER_EXPECTS(input.column_provenance.size() == input.columns.size(),
                      "compile_plan: column provenance must parallel the physical schema");
+  DBCOMPILER_EXPECTS(input.cached_buffer_provenance.empty() ||
+                       input.cached_buffer_provenance.size() == input.columns.size(),
+                     "compile_plan: cached buffer provenance must parallel the physical schema");
 
   ColumnRefCollector expression_reads;
   for (ProjectNode::Projection const& projection : project.projections()) {
@@ -1076,12 +1288,14 @@ LoweredPlan LoweringContext::lower_project(ProjectNode const& project)
   std::vector<DataType> computed_column_types;
   std::vector<ColumnDescriptor> output_columns;
   std::vector<std::vector<PipelineId>> output_provenance;
+  std::vector<std::vector<CachedBufferOrigin>> output_cached_buffer_provenance;
   std::vector<std::string> output_names;
   output_mappings.reserve(project.projections().size());
   output_columns.reserve(project.projections().size());
   output_provenance.reserve(project.projections().size());
   output_names.reserve(project.projections().size());
 
+  output_cached_buffer_provenance.reserve(project.projections().size());
   for (ProjectNode::Projection const& projection : project.projections()) {
     if (SizeType const* input_column_idx = std::get_if<SizeType>(&projection)) {
       validate_projection({*input_column_idx}, input.columns.size());
@@ -1089,6 +1303,12 @@ LoweredPlan LoweringContext::lower_project(ProjectNode const& project)
         ProjectColumn{ProjectColumn::Source::input_column, *input_column_idx});
       output_columns.push_back(input.columns[*input_column_idx]);
       output_provenance.push_back(input.column_provenance[*input_column_idx]);
+      if (input.cached_buffer_provenance.empty()) {
+        output_cached_buffer_provenance.emplace_back();
+      } else {
+        output_cached_buffer_provenance.push_back(
+          input.cached_buffer_provenance[*input_column_idx]);
+      }
       output_names.push_back(*input_column_idx < input.column_names.size()
                                ? input.column_names[*input_column_idx]
                                : std::string{});
@@ -1114,19 +1334,21 @@ LoweredPlan LoweringContext::lower_project(ProjectNode const& project)
     computed_column_types.push_back(output_type);
     output_columns.push_back(ColumnDescriptor{output_type});
     output_provenance.emplace_back();
+    output_cached_buffer_provenance.emplace_back();
     output_names.emplace_back();
   }
 
-  pipeline_builder_.append(input.pipeline_id,
-                           std::make_unique<ProjectBlueprint>(
-                             emit_project_bitcode(expressions, input.columns, preload.columns),
-                             std::move(output_mappings),
-                             std::move(computed_column_types),
-                             preload.tile_rows));
+  append_operator(input,
+                  std::make_unique<ProjectBlueprint>(
+                    emit_project_bitcode(expressions, input.columns, preload.columns),
+                    std::move(output_mappings),
+                    std::move(computed_column_types),
+                    preload.tile_rows));
   return LoweredPlan{input.pipeline_id,
                      std::move(output_columns),
                      std::move(output_provenance),
-                     std::move(output_names)};
+                     std::move(output_names),
+                     std::move(output_cached_buffer_provenance)};
 }
 
 SizeType LoweringContext::key_column_index(std::shared_ptr<Expression const> const& key,
@@ -1267,7 +1489,7 @@ BuildLeftProbeLowering LoweringContext::lower_rle_probe_side(LoweredPlan& right,
                                                          rle_probe_plan.build_key_idx,
                                                          rle_probe_plan.probe_key_idx,
                                                          left.pipeline_id,
-                                                         collect_provenance(right)),
+                                                         collect_input_dependencies(right)),
     std::move(bitcode.build_hasher_source)};
 }
 
@@ -1327,7 +1549,7 @@ LoweredPlan LoweringContext::lower_build_left_selection_join(
       std::make_unique<SemiJoinBuildLeftProbeBlueprint>(std::move(bitcode.right_hasher_source),
                                                         std::move(bitcode.predicate_source),
                                                         left.pipeline_id,
-                                                        collect_provenance(right),
+                                                        collect_input_dependencies(right),
                                                         preload.tile_rows),
       std::move(bitcode.left_hasher_source)};
   }
@@ -1341,20 +1563,19 @@ LoweredPlan LoweringContext::lower_build_left_selection_join(
   std::vector<std::string> output_names =
     select_column_names(left.column_names, output_column_indices);
 
-  // Borrowed rows require their owners during hash-table construction and remain referenced by the
-  // completed build sink. The same IDs therefore have execution and retained-provenance lifetimes.
-  std::vector<PipelineId> const left_provenance = collect_provenance(left);
-  pipeline_builder_.finish(
-    left.pipeline_id,
-    std::make_unique<JoinBuildBlueprint>(std::move(probe.build_hasher_source),
-                                         JoinBuildSide::left,
-                                         JoinBuildBlueprint::Layout::multi_chunk,
-                                         std::move(output_column_indices),
-                                         std::move(output_column_types),
-                                         left_provenance),
-    /*retained_provenance=*/left_provenance);
-  pipeline_builder_.finish(
-    right.pipeline_id, std::move(probe.probe_blueprint), /*retained_provenance=*/{});
+  // The completed build sink retains borrowed rows, so their storage owners and cache pins must
+  // remain until the endpoint is released.
+  promote_cached_buffers(left, CachedBufferReleaseClass::escaping);
+  std::vector<PipelineId> const left_provenance = collect_input_dependencies(left);
+  finish_pipeline(left,
+                  std::make_unique<JoinBuildBlueprint>(std::move(probe.build_hasher_source),
+                                                       JoinBuildSide::left,
+                                                       JoinBuildBlueprint::Layout::multi_chunk,
+                                                       std::move(output_column_indices),
+                                                       std::move(output_column_types),
+                                                       left_provenance),
+                  /*retained_provenance=*/left_provenance);
+  finish_pipeline(right, std::move(probe.probe_blueprint), /*retained_provenance=*/{});
 
   std::unique_ptr<OperatorBlueprint> emit_blueprint;
   if (anti) {
@@ -1409,36 +1630,45 @@ LoweredPlan LoweringContext::lower_build_right_selection_join(EqualityJoinNode c
                                                                       right.columns,
                                                                       JoinProbeSide::left,
                                                                       preload.columns);
-  std::vector<PipelineId> const right_provenance = collect_provenance(right);
-  pipeline_builder_.finish(
-    right.pipeline_id,
-    std::make_unique<JoinBuildBlueprint>(std::move(bitcode.right_hasher_source),
-                                         JoinBuildSide::right,
-                                         JoinBuildBlueprint::Layout::multi_chunk,
-                                         std::vector<SizeType>{},
-                                         std::vector<DataType>{},
-                                         right_provenance),
-    /*retained_provenance=*/right_provenance);
+  std::vector<PipelineId> const right_provenance = collect_input_dependencies(right);
+  // The build endpoint retains its input rows for probing.
+  promote_cached_buffers(right, CachedBufferReleaseClass::escaping);
+  finish_pipeline(right,
+                  std::make_unique<JoinBuildBlueprint>(std::move(bitcode.right_hasher_source),
+                                                       JoinBuildSide::right,
+                                                       JoinBuildBlueprint::Layout::multi_chunk,
+                                                       std::vector<SizeType>{},
+                                                       std::vector<DataType>{},
+                                                       right_provenance),
+                  /*retained_provenance=*/right_provenance);
   if (anti) {
-    pipeline_builder_.append(
-      left.pipeline_id,
+    append_operator(
+      left,
       std::make_unique<AntiJoinBuildRightProbeBlueprint>(std::move(bitcode.left_hasher_source),
                                                          std::move(bitcode.predicate_source),
                                                          right.pipeline_id,
-                                                         collect_provenance(left),
+                                                         collect_input_dependencies(left),
                                                          preload.tile_rows));
   } else {
-    pipeline_builder_.append(
-      left.pipeline_id,
+    append_operator(
+      left,
       std::make_unique<SemiJoinBuildRightProbeBlueprint>(std::move(bitcode.left_hasher_source),
                                                          std::move(bitcode.predicate_source),
                                                          right.pipeline_id,
-                                                         collect_provenance(left),
+                                                         collect_input_dependencies(left),
                                                          preload.tile_rows));
   }
   for (ColumnDescriptor& column : left.columns) {
     column.has_pos_list  = true;
     column.pos_list_spec = plain_spec();
+  }
+  if (!left.cached_buffer_provenance.empty()) {
+    for (std::vector<CachedBufferOrigin>& origins : left.cached_buffer_provenance) {
+      // The probe creates a new selection position list and composes it with any existing position
+      // list. The old cached position list is read during composition, but the output column
+      // references only the newly composed, owning position list afterward.
+      remove_cached_buffers(origins, pos_list_buffer);
+    }
   }
   return left;
 }
@@ -1526,7 +1756,7 @@ LoweredPlan LoweringContext::lower_inner_join(InnerJoinNode const& inner_join,
       rle_probe_plan->probe_key_idx,
       inner_join.residual_predicate() != nullptr,
       right.pipeline_id,
-      collect_provenance(left));
+      collect_input_dependencies(left));
   } else {
     validate_tma_preload(left, preload, left_reads.column_indices(), "inner join left input");
     EqualityJoinBitcode bitcode = emit_equality_join(inner_join.left_keys(),
@@ -1542,7 +1772,7 @@ LoweredPlan LoweringContext::lower_inner_join(InnerJoinNode const& inner_join,
                                                 std::move(bitcode.predicate_source),
                                                 right.pipeline_id,
                                                 inner_join.strategy(),
-                                                collect_provenance(left),
+                                                collect_input_dependencies(left),
                                                 preload.tile_rows);
   }
   std::vector<SizeType> output_column_indices;
@@ -1555,22 +1785,26 @@ LoweredPlan LoweringContext::lower_inner_join(InnerJoinNode const& inner_join,
   // The upstream storage owners are execution dependencies: they must live while the sink buffers
   // borrowed chunks and while its finalize concatenates them. No retained provenance is needed: the
   // concatenated build table owns every buffer.
-  std::vector<PipelineId> const right_provenance = collect_provenance(right);
-  pipeline_builder_.finish(
-    right.pipeline_id,
-    std::make_unique<JoinBuildBlueprint>(std::move(build_hasher_source),
-                                         JoinBuildSide::right,
-                                         JoinBuildBlueprint::Layout::concatenate,
-                                         std::move(output_column_indices),
-                                         std::move(output_column_types),
-                                         right_provenance),
-    /*retained_provenance=*/{});
+  std::vector<PipelineId> const right_provenance = collect_input_dependencies(right);
+  finish_pipeline(right,
+                  std::make_unique<JoinBuildBlueprint>(std::move(build_hasher_source),
+                                                       JoinBuildSide::right,
+                                                       JoinBuildBlueprint::Layout::concatenate,
+                                                       std::move(output_column_indices),
+                                                       std::move(output_column_types),
+                                                       right_provenance),
+                  /*retained_provenance=*/{});
 
-  pipeline_builder_.append(left.pipeline_id, std::move(probe_blueprint));
+  append_operator(left, std::move(probe_blueprint));
 
   for (ColumnDescriptor& column : left.columns) {
     column.has_pos_list  = true;
     column.pos_list_spec = plain_spec();
+  }
+  if (!left.cached_buffer_provenance.empty()) {
+    for (std::vector<CachedBufferOrigin>& origins : left.cached_buffer_provenance) {
+      remove_cached_buffers(origins, pos_list_buffer);
+    }
   }
   std::vector<ColumnDescriptor> physical_columns = std::move(left.columns);
   physical_columns.reserve(num_left_columns + right_output_indices.size());
@@ -1584,6 +1818,16 @@ LoweredPlan LoweringContext::lower_inner_join(InnerJoinNode const& inner_join,
   output_provenance.insert(output_provenance.end(),
                            right_output_indices.size(),
                            std::vector<PipelineId>{right.pipeline_id});
+  std::vector<std::vector<CachedBufferOrigin>> output_cached_buffer_provenance;
+  if (!left.cached_buffer_provenance.empty()) {
+    output_cached_buffer_provenance = std::move(left.cached_buffer_provenance);
+    // For JoinBuildBlueprint::Layout::concatenate, the build sink copies selected right-side
+    // columns into a new concatenated table that owns all its buffers. Therefore, right-side join
+    // outputs reference the build pipeline’s owning table, not the original cached scan buffers.
+    output_cached_buffer_provenance.insert(output_cached_buffer_provenance.end(),
+                                           right_output_indices.size(),
+                                           std::vector<CachedBufferOrigin>{});
+  }
   std::vector<std::string> output_names = std::move(left.column_names);
   output_names.resize(num_left_columns);
   std::vector<std::string> const right_names =
@@ -1593,7 +1837,8 @@ LoweredPlan LoweringContext::lower_inner_join(InnerJoinNode const& inner_join,
   LoweredPlan physical_output{left.pipeline_id,
                               std::move(physical_columns),
                               std::move(output_provenance),
-                              std::move(output_names)};
+                              std::move(output_names),
+                              std::move(output_cached_buffer_provenance)};
 
   std::vector<SizeType> physical_projection;
   physical_projection.reserve(logical_projection.size());
@@ -1614,8 +1859,7 @@ LoweredPlan LoweringContext::lower_inner_join(InnerJoinNode const& inner_join,
   if (is_identity_projection(physical_projection, physical_output.columns.size())) {
     return physical_output;
   }
-  pipeline_builder_.append(physical_output.pipeline_id,
-                           std::make_unique<ProjectBlueprint>(physical_projection));
+  append_operator(physical_output, std::make_unique<ProjectBlueprint>(physical_projection));
   return select_columns(std::move(physical_output), physical_projection);
 }
 
@@ -1689,6 +1933,22 @@ LoweredPlan LoweringContext::lower_two_phase_groupby(AggregationNode const& aggr
   // partial columns.
   LocalOutputInterface const local_output =
     describe_local_output(local_bitcode.key_column_types, local_bitcode.partial_column_types);
+  std::vector<std::vector<CachedBufferOrigin>> local_cached_buffer_provenance;
+  if (!input.cached_buffer_provenance.empty()) {
+    local_cached_buffer_provenance.resize(local_output.columns.size());
+    for (SizeType key_output_idx = 0; key_output_idx < local_bitcode.key_column_types.size();
+         ++key_output_idx) {
+      if (local_bitcode.key_column_types[key_output_idx].type_id() != DataType::STRING) {
+        continue;
+      }
+      SizeType const input_column_idx = local_bitcode.key_input_column_indices[key_output_idx];
+      DBCOMPILER_EXPECTS(input_column_idx < input.cached_buffer_provenance.size(),
+                         "compile_plan: local string key has no backing input column");
+      local_cached_buffer_provenance[key_output_idx] =
+        input.cached_buffer_provenance[input_column_idx];
+      retain_cached_buffers(local_cached_buffer_provenance[key_output_idx], varlen_buffer);
+    }
+  }
   GlobalGroupbyBitcode global_bitcode = emit_global_groupby(local_output.keys,
                                                             aggregation.aggregates(),
                                                             local_output.columns,
@@ -1702,21 +1962,29 @@ LoweredPlan LoweringContext::lower_two_phase_groupby(AggregationNode const& aggr
                       global_bitcode.final_column_types.end());
   bool const use_preagg =
     tuning.strategy == AggregationNode::GroupbyStrategy::local_preagg_then_global;
-  pipeline_builder_.append(input.pipeline_id,
-                           std::make_unique<LocalGroupbyBlueprint>(std::move(local_bitcode),
-                                                                   use_preagg,
-                                                                   tuning.use_dict_preagg,
-                                                                   collect_provenance(input),
-                                                                   tuning.preload_tile_rows));
-  // The local blueprint already keeps the original input owners alive for this entire pipeline.
-  // Its partial output flows directly into the global sink, so the sink adds no second declaration.
-  pipeline_builder_.finish(
-    input.pipeline_id,
+  append_operator(input,
+                  std::make_unique<LocalGroupbyBlueprint>(std::move(local_bitcode),
+                                                          use_preagg,
+                                                          tuning.use_dict_preagg,
+                                                          collect_input_dependencies(input),
+                                                          tuning.preload_tile_rows));
+  // Local and global groupby run in the same pipeline. The local blueprint already records the
+  // original input owners as pipeline execution dependencies, so this synthetic local output does
+  // not need to redeclare normal provenance. Cached varlen provenance remains for pin promotion.
+  LoweredPlan const local_output_plan{input.pipeline_id,
+                                      local_output.columns,
+                                      empty_column_provenance(local_output.columns.size()),
+                                      {},
+                                      std::move(local_cached_buffer_provenance)};
+  finish_pipeline(
+    local_output_plan,
     std::make_unique<GlobalGroupbyBlueprint>(std::move(global_bitcode),
                                              std::vector<PipelineId>{},
                                              resolve_groupby_cardinality_upper_bound(tuning),
                                              tuning.preload_tile_rows),
     /*retained_provenance=*/{});
+  // The global groupby output is self-contained: its finalize gathers long-string key bytes into a
+  // buffer it owns, so no result column references cached varlen bytes.
   return LoweredPlan{input.pipeline_id,
                      plain_descriptors(output_types),
                      empty_column_provenance(output_types.size())};
@@ -1737,10 +2005,10 @@ LoweredPlan LoweringContext::lower_global_only_groupby(AggregationNode const& ag
   std::vector<DataType> output_types = bitcode.key_column_types;
   output_types.insert(
     output_types.end(), bitcode.final_column_types.begin(), bitcode.final_column_types.end());
-  pipeline_builder_.finish(
-    input.pipeline_id,
+  finish_pipeline(
+    input,
     std::make_unique<GlobalGroupbyBlueprint>(std::move(bitcode),
-                                             collect_provenance(input),
+                                             collect_input_dependencies(input),
                                              resolve_groupby_cardinality_upper_bound(tuning),
                                              tuning.preload_tile_rows),
     /*retained_provenance=*/{});
@@ -1802,10 +2070,10 @@ LoweredPlan LoweringContext::lower_aggregation(AggregationNode const& aggregatio
                   input.columns,
                   union_columns(tuning.mapping_preload_columns, tuning.aggregate_preload_columns));
     std::vector<DataType> output_types = bitcode.output_column_types;
-    pipeline_builder_.finish(
-      input.pipeline_id,
+    finish_pipeline(
+      input,
       std::make_unique<ReduceBlueprint>(
-        std::move(bitcode), collect_provenance(input), tuning.preload_tile_rows),
+        std::move(bitcode), collect_input_dependencies(input), tuning.preload_tile_rows),
       /*retained_provenance=*/{});
     return LoweredPlan{input.pipeline_id,
                        plain_descriptors(output_types),
@@ -1831,7 +2099,7 @@ LoweredPlan LoweringContext::lower_sort(SortNode const& sort)
     materialize_requests.push_back(MaterializeRequest{column_idx, AccessClass::plain});
   }
   materialize_if_needed(input, materialize_requests, "sort");
-  std::vector<PipelineId> const input_provenance = collect_provenance(input);
+  std::vector<PipelineId> const input_provenance = collect_input_dependencies(input);
   std::vector<SortKey> keys;
   keys.reserve(sort.keys().size());
   for (SortNode::Key const& key : sort.keys()) {
@@ -1846,8 +2114,8 @@ LoweredPlan LoweringContext::lower_sort(SortNode const& sort)
   // result is safe to hand to the caller after the input pipelines are torn down. The input owners
   // only need to live until sort finalization reads the buffered chunks, which the execution
   // dependencies provide.
-  pipeline_builder_.finish(
-    input.pipeline_id,
+  finish_pipeline(
+    input,
     std::make_unique<PrecompiledGlobalSortBlueprint>(std::move(keys), input_provenance),
     /*retained_provenance=*/{});
   for (SizeType column_idx = 0; column_idx < input.columns.size(); ++column_idx) {
@@ -1856,6 +2124,7 @@ LoweredPlan LoweringContext::lower_sort(SortNode const& sort)
     column.pos_list_spec     = plain_spec();
     input.column_provenance[column_idx].clear();
   }
+  input.cached_buffer_provenance.clear();
   return input;
 }
 
@@ -1867,6 +2136,7 @@ std::vector<Pipeline> PlanLowering::lower(PlanNode const& root) const
 {
   LoweringContext lowering{catalog_};
   LoweredPlan const output = lowering.lower(root);
+  promote_cached_buffers(output, CachedBufferReleaseClass::escaping);
   DBCOMPILER_EXPECTS(collect_provenance(output).empty(),
                      "compile_plan: the final result still references operator-owned storage");
   return lowering.release_pipelines();

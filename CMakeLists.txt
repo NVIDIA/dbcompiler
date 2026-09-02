@@ -191,6 +191,7 @@ add_library(dbcompiler
   src/operator/sort/precompiled_sort.cu
   src/operator/sort/sort.cpp
   src/operator/sort/sort_helper.cu
+  src/operator/table_scan/cached_table_scan.cpp
   src/operator/table_scan/table_scan.cpp
   src/plan/aggregate.cpp
   src/plan/project.cpp
@@ -225,6 +226,7 @@ add_library(dbcompiler
   src/table/column.cpp
   src/table/column_materialization.cu
   src/table/cudf_conversion.cpp
+  src/runtime/device_input_cache.cpp
   src/table/pos_list.cu
   src/table/string_conversion.cu
   src/table/table.cpp

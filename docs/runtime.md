@@ -41,6 +41,8 @@ A compiled pipeline can depend on an earlier pipeline for either of two duration
 
 The same owner can appear in both categories. A join-build sink that receives borrowed rows reads those rows while building its hash table, then keeps the rows in its buffered chunks. Its execution dependency ends when the build pipeline completes; its retained provenance dependency remains with the completed build endpoint. The runtime therefore counts the categories separately rather than removing an ID that occurs in both lists.
 
+A cached scan buffer is owned by the scan pipeline's per-run pin set. Lowering therefore records the scan pipeline as the buffer's storage owner. Self-dependencies are omitted because a pipeline retains its own state; downstream borrowers receive a normal dependency on the scan, keeping the pin alive until the last borrower is gone.
+
 Each operator blueprint reports the earlier endpoints and storage owners it may use while its pipeline is constructed, executed, or finalized. Lowering obtains storage owners from the per-column provenance carried beside each `ColumnDescriptor`, and the physical builder deduplicates the union of those declarations for the pipeline. If the terminal sink keeps borrowed storage, lowering also records the owners as retained provenance. All dependencies are determined during lowering and must refer to completed pipelines with smaller IDs; execution changes only the corresponding counters.
 
 ## Deterministic destruction at pipeline boundaries
@@ -54,6 +56,8 @@ All lifetime decisions occur after the pipeline driver's execution and finalizat
 ## Escaping results are always self-contained
 
 Any table that leaves a run — returned to a C++ caller or handed to the Python wrapper — must depend on nothing but the catalog, or nothing at all. Sinks that materialize their output, such as global group-by, satisfy this directly. Global sort needs special handling because concatenating multiple chunks creates owning buffers while the single-chunk path can pass its input through unchanged. Lowering records every operator-owned input buffer as an execution dependency of the sort pipeline so it remains valid through finalization, and configures the single-chunk path to gather those columns. STRING columns also gather their variable-length bytes and rewrite their views. Compilation clears provenance only after both runtime paths are known to produce independent output and rejects any root whose final per-column provenance is non-empty.
+
+Cached input follows the same final-result rule. Its provenance names the scan pipeline, so a result cannot escape while it still points into the cache. Sinks clear that dependency when they gather independent output.
 
 This invariant is what keeps the Python story sane. A Python result handle pins only the session (catalog and memory pool), never engine internals; the alternative — result handles co-owning execution state — would let a forgotten Python variable silently pin a multi-gigabyte hash table until garbage collection happens to run. Inside a run, materializing a fixed-width column can end a provenance dependency, trading one copy now for releasing a large build table sooner. STRING is deliberately conservative: resolving its fixed-width StringView words changes layout but keeps the whole-column dependency until an operator explicitly gathers varlen too. Per-buffer provenance could release the data owner more precisely, but is not required for correctness.
 

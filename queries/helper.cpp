@@ -24,7 +24,6 @@
 #include <cudf/table/table.hpp>
 #include <cudf/table/table_view.hpp>
 
-#include <rmm/mr/cuda_memory_resource.hpp>
 #include <rmm/mr/pool_memory_resource.hpp>
 
 #include <cuda_runtime.h>
@@ -130,9 +129,9 @@ MemoryResources make_query_mr(InputLocation input_location)
   // registration.
   DBCOMPILER_CUDA_TRY(cudaFree(nullptr));
 
-  auto cuda_mr     = std::make_unique<rmm::mr::cuda_memory_resource>();
-  auto device_pool = std::make_unique<rmm::mr::pool_memory_resource<rmm::mr::cuda_memory_resource>>(
-    cuda_mr.get(), device_memory_pool_size());
+  std::size_t const pool_bytes = device_memory_pool_size();
+  auto device_pool             = std::make_unique<DevicePool>(pool_bytes);
+
   rmm::mr::set_current_device_resource_ref(*device_pool);
   rmm::device_async_resource_ref const scratch{*device_pool};
 
@@ -168,8 +167,7 @@ MemoryResources make_query_mr(InputLocation input_location)
     }
   }
 
-  return MemoryResources{std::move(cuda_mr),
-                         std::move(device_pool),
+  return MemoryResources{std::move(device_pool),
                          std::move(host_mr),
                          std::move(host_pool),
                          std::move(pinned_mr),

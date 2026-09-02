@@ -366,6 +366,16 @@ class Column {
   void set_stream(rmm::cuda_stream_view stream);
 
   /**
+   * @brief Makes selected owning buffers deallocate on `stream`.
+   *
+   * Non-owning buffers are unaffected.
+   *
+   * @param[in] stream  CUDA stream on which selected owning storage will be deallocated.
+   * @param[in] buffers Buffer groups to retarget.
+   */
+  void set_stream(rmm::cuda_stream_view stream, BufferMask buffers);
+
+  /**
    * @brief Transfers the column's buffers out as `ColumnContents`.
    *
    * After this call the column is in a moved-from state. Each `Buffer` is forwarded as-is:

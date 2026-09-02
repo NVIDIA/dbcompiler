@@ -36,11 +36,13 @@
 #include <dbcompiler/plan/sort.hpp>
 #include <dbcompiler/plan/table_scan.hpp>
 #include <dbcompiler/plan/tma_preload.hpp>
+#include <dbcompiler/runtime/device_input_cache.hpp>
 #include <dbcompiler/runtime/driver.hpp>
 #include <dbcompiler/runtime/thp_host_memory_resource.hpp>
 #include <dbcompiler/table/cudf_conversion.hpp>
 #include <dbcompiler/table/table.hpp>
 #include <dbcompiler/types.hpp>
+#include <dbcompiler/utilities/memory.hpp>
 #include <dbcompiler/utilities/parquet_loader.hpp>
 
 #include <cudf/interop.hpp>
@@ -48,7 +50,7 @@
 
 #include <rmm/cuda_device.hpp>
 #include <rmm/cuda_stream_view.hpp>
-#include <rmm/mr/cuda_memory_resource.hpp>
+#include <rmm/mr/failure_callback_resource_adaptor.hpp>
 #include <rmm/mr/pinned_host_memory_resource.hpp>
 #include <rmm/mr/pool_memory_resource.hpp>
 #include <rmm/resource_ref.hpp>
@@ -151,12 +153,33 @@ dbcompiler::TmaPreloadConfig make_preload_config(std::vector<SizeType> preload_c
  */
 class Session {
  public:
-  explicit Session(int32_t pool_percent_of_free_memory)
+  using DevicePool                  = dbcompiler::CappedCudaAsyncMemoryResource;
+  using CacheEvictingDeviceResource = rmm::mr::failure_callback_resource_adaptor<DevicePool>;
+
+  Session(int32_t pool_percent_of_free_memory, int32_t device_cache_percent_of_pool)
   {
     DBCOMPILER_CUDA_TRY(cudaFree(nullptr));
     dbcompiler::initialize_jit_compiler();
-    pool_mr_ = std::make_unique<rmm::mr::pool_memory_resource<rmm::mr::cuda_memory_resource>>(
-      &cuda_mr_, rmm::percent_of_free_device_memory(pool_percent_of_free_memory));
+    DBCOMPILER_EXPECTS(device_cache_percent_of_pool >= 0 && device_cache_percent_of_pool <= 100,
+                       "Session: device_cache_percent_of_pool must be between 0 and 100");
+    std::size_t const pool_bytes = rmm::percent_of_free_device_memory(pool_percent_of_free_memory);
+    // Independent cache evictions can fragment a free-list pool. A capped CUDA async pool
+    // retains freed memory for reuse while limiting the session's device-memory consumption.
+    pool_mr_ = std::make_unique<DevicePool>(pool_bytes);
+
+    // Construct the cache before the adaptor that calls it.
+    // A zero percentage disables access through `input_cache()`. Note that a zero cache budget
+    // otherwise means unlimited.
+    device_cache_enabled_ = device_cache_percent_of_pool > 0;
+    dbcompiler::DeviceInputCacheConfig cache_config;
+    cache_config.budget_bytes =
+      pool_bytes / 100 * static_cast<std::size_t>(device_cache_percent_of_pool);
+    // Reclaim in batches to avoid repeated allocator failure callbacks.
+    cache_config.minimum_failure_eviction_bytes = pool_bytes / 5;
+    input_cache_ = std::make_unique<dbcompiler::DeviceInputCache>(cache_config);
+    device_mr_   = std::make_unique<CacheEvictingDeviceResource>(
+      pool_mr_.get(), &dbcompiler::evict_on_allocation_failure, input_cache_.get());
+    input_cache_->bind_memory_resource(*device_mr_);
   }
 
   void register_table(std::string const& table_name,
@@ -209,7 +232,14 @@ class Session {
 
   [[nodiscard]] rmm::cuda_stream_view stream() const { return rmm::cuda_stream_default; }
 
-  [[nodiscard]] rmm::device_async_resource_ref mr() { return *pool_mr_; }
+  /// All allocations use the adaptor so it can evict unpinned cached buffers.
+  [[nodiscard]] rmm::device_async_resource_ref mr() { return *device_mr_; }
+
+  [[nodiscard]] dbcompiler::DeviceInputCache* input_cache()
+  { return device_cache_enabled_ ? input_cache_.get() : nullptr; }
+
+  [[nodiscard]] dbcompiler::DeviceInputCacheStats cache_stats() const
+  { return input_cache_->stats(); }
 
   // When executing a scan over a file-backed table, ParquetScanOperator uses it for pinned host
   // staging buffers.
@@ -257,8 +287,8 @@ class Session {
     staging_mr_.emplace(*pinned_pool_);
   }
 
-  rmm::mr::cuda_memory_resource cuda_mr_;
-  std::unique_ptr<rmm::mr::pool_memory_resource<rmm::mr::cuda_memory_resource>> pool_mr_;
+  std::unique_ptr<DevicePool> pool_mr_;
+  std::unique_ptr<CacheEvictingDeviceResource> device_mr_;
   // Both null until a host-resident table is loaded; the pool then outlives the tables in it.
   std::unique_ptr<dbcompiler::THPHostMemoryResource> host_mr_;
   std::unique_ptr<rmm::mr::pool_memory_resource<dbcompiler::THPHostMemoryResource>> host_pool_;
@@ -269,6 +299,9 @@ class Session {
   std::unique_ptr<rmm::mr::pool_memory_resource<rmm::mr::pinned_host_memory_resource>> pinned_pool_;
   std::optional<rmm::host_device_async_resource_ref> staging_mr_;
   dbcompiler::Catalog catalog_;
+  // Destroy first because entries allocate through `device_mr_` and borrow from `catalog_`.
+  std::unique_ptr<dbcompiler::DeviceInputCache> input_cache_;
+  bool device_cache_enabled_ = false;
 };
 
 /// Result-table handle. `table` becomes null once the handle is consumed by the Arrow export.
@@ -602,8 +635,18 @@ NB_MODULE(_native, m)
          "nulls_first"_a = false);
 
   m.def("table_scan_node",
-        [](std::string const& table_name, std::vector<std::string> const& column_names) {
-          return PyPlanNode{std::make_shared<dbcompiler::TableScanNode>(table_name, column_names)};
+        [](std::string const& table_name,
+           std::vector<std::string> const& column_names,
+           std::vector<std::string> const& cached_columns) {
+          std::vector<dbcompiler::TableScanNode::CachedColumn> cached;
+          cached.reserve(cached_columns.size());
+          for (std::string const& column_name : cached_columns) {
+            // Python exposes whole-column cache hints, which is the default. It doesn't use the
+            // buffer masks C++ provides.
+            cached.push_back(dbcompiler::TableScanNode::CachedColumn{column_name});
+          }
+          return PyPlanNode{std::make_shared<dbcompiler::TableScanNode>(
+            table_name, column_names, std::move(cached))};
         });
 
   m.def(
@@ -814,7 +857,21 @@ NB_MODULE(_native, m)
 
   // ----------------------------------------------------------------------------- Session / query
   nb::class_<Session>(m, "Session")
-    .def(nb::init<int32_t>(), "pool_percent_of_free_memory"_a = 50)
+    .def(nb::init<int32_t, int32_t>(),
+         "pool_percent_of_free_memory"_a  = 90,
+         "device_cache_percent_of_pool"_a = 80)
+    .def("cache_stats",
+         [](Session& self) {
+           dbcompiler::DeviceInputCacheStats const stats = self.cache_stats();
+           nb::dict result;
+           result["hits"]           = stats.hits;
+           result["misses"]         = stats.misses;
+           result["evictions"]      = stats.evictions;
+           result["fallbacks"]      = stats.fallbacks;
+           result["resident_bytes"] = stats.resident_bytes;
+           result["num_entries"]    = stats.num_entries;
+           return result;
+         })
     .def(
       "register_table",
       [](Session& self, std::string const& table_name, nb::sequence const& schema) {
@@ -862,6 +919,7 @@ NB_MODULE(_native, m)
         dbcompiler::ExecuteOptions options;
         options.num_threads = num_threads;
         options.staging_mr  = session.staging_mr();
+        options.input_cache = session.input_cache();
         std::unique_ptr<dbcompiler::Table> result =
           self.query.execute(session.catalog(), session.stream(), session.mr(), options);
         session.stream().synchronize();

@@ -124,14 +124,37 @@ class PlanNode:
 class TableScanNode(PlanNode):
     """Scan of a catalog table with a typed, ordered column projection."""
 
-    __slots__ = ("table_name",)
+    __slots__ = ("table_name", "cached_columns")
 
-    def __init__(self, table_name: str, schema: Sequence[tuple[str, object]]):
+    def __init__(
+        self,
+        table_name: str,
+        schema: Sequence[tuple[str, object]],
+        cached_columns: Sequence[str] = (),
+    ):
+        """Construct a scan of selected columns from a catalog table.
+
+        Caching is a performance hint. If no device cache is configured or a buffer cannot be
+        admitted, the scan reads that buffer from its existing storage.
+
+        Args:
+            table_name: Name of the catalog table to scan.
+            schema: Ordered ``(name, data_type)`` pairs for the columns to project.
+            cached_columns: Duplicate-free subset of projected column names to prefer in the device
+                cache.
+
+        Raises:
+            RuntimeError: If ``table_name`` or ``schema`` is empty, projected names are not unique,
+                or ``cached_columns`` is not a duplicate-free subset of projected names.
+        """
         projected_schema = tuple(schema)
         column_names = [column_name for column_name, _data_type in projected_schema]
         self.table_name = table_name
+        self.cached_columns = tuple(cached_columns)
         super().__init__(
-            dbcompiler._native.table_scan_node(table_name, column_names),
+            dbcompiler._native.table_scan_node(
+                table_name, column_names, list(self.cached_columns)
+            ),
             [
                 OutputColumn(column_name, data_type)
                 for column_name, data_type in projected_schema

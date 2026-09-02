@@ -396,12 +396,14 @@ void Column::relocate(rmm::cuda_stream_view stream,
   }
 }
 
-void Column::set_stream(rmm::cuda_stream_view stream)
+void Column::set_stream(rmm::cuda_stream_view stream) { set_stream(stream, all_buffers); }
+
+void Column::set_stream(rmm::cuda_stream_view stream, BufferMask buffers)
 {
-  data_.set_stream(stream);
-  varlen_.set_stream(stream);
-  validity_.set_stream(stream);
-  if (pos_list_ != nullptr) { pos_list_->set_stream(stream); }
+  if ((buffers & data_buffer) != 0) { data_.set_stream(stream); }
+  if ((buffers & varlen_buffer) != 0) { varlen_.set_stream(stream); }
+  if ((buffers & validity_buffer) != 0) { validity_.set_stream(stream); }
+  if ((buffers & pos_list_buffer) != 0 && pos_list_ != nullptr) { pos_list_->set_stream(stream); }
 }
 
 ColumnContents Column::release()

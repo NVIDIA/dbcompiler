@@ -13,6 +13,7 @@
 #pragma once
 
 #include <dbcompiler/operator/base.hpp>
+#include <dbcompiler/runtime/device_input_cache.hpp>
 #include <dbcompiler/table/table.hpp>
 #include <dbcompiler/types.hpp>
 
@@ -56,7 +57,14 @@ struct RunContext {
   rmm::cuda_stream_view stream;
   /// Memory resource for device allocations the operator makes at construction.
   rmm::device_async_resource_ref mr;
+  /// Optional device-memory input cache. It must be bound to `mr`.
+  DeviceInputCache* input_cache;
+  /// Cache pins keeping buffers referenced by retained endpoint storage alive.
+  CachedColumnPinSet* escaping_cache_pins;
 };
+
+/// How long an operator may retain an input column's buffers.
+enum class InputRetention { none, until_finalize };
 
 /**
  * @brief How to build one operator, described once and reused by every run.
@@ -122,6 +130,14 @@ class OperatorBlueprint {
    * @return Pipeline IDs required through completion of the containing pipeline.
    */
   [[nodiscard]] virtual std::vector<PipelineId> execution_dependencies() const { return {}; }
+
+  /**
+   * @brief Returns how long this operator may retain one input column's buffers.
+   *
+   * The conservative default is `until_finalize`; stateless operators override it with `none`.
+   */
+  [[nodiscard]] virtual InputRetention input_retention(SizeType /*input_column_idx*/) const
+  { return InputRetention::until_finalize; }
 
   /**
    * @brief Builds a fresh operator for one run.

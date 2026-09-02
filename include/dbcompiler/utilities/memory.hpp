@@ -16,13 +16,45 @@
 
 #include <rmm/cuda_stream_view.hpp>
 #include <rmm/device_uvector.hpp>
+#include <rmm/mr/device_memory_resource.hpp>
 #include <rmm/resource_ref.hpp>
+
+#include <cuda_runtime_api.h>
 
 #include <cstddef>
 #include <memory>
 #include <vector>
 
 namespace dbcompiler {
+
+/**
+ * @brief CUDA stream-ordered memory resource capped at `pool_bytes`.
+ *
+ * The same pool_bytes value is used for all of the pool's initial, release-threshold, and maximum
+ * sizes. CUDA may round the maximum to its internal allocation granularity.
+ *
+ * @param[in] pool_bytes Requested initial, release-threshold, and maximum pool size in bytes.
+ */
+class CappedCudaAsyncMemoryResource final : public rmm::mr::device_memory_resource {
+ public:
+  explicit CappedCudaAsyncMemoryResource(std::size_t pool_bytes);
+  ~CappedCudaAsyncMemoryResource() override;
+  CappedCudaAsyncMemoryResource(CappedCudaAsyncMemoryResource const&)            = delete;
+  CappedCudaAsyncMemoryResource& operator=(CappedCudaAsyncMemoryResource const&) = delete;
+  CappedCudaAsyncMemoryResource(CappedCudaAsyncMemoryResource&&)                 = delete;
+  CappedCudaAsyncMemoryResource& operator=(CappedCudaAsyncMemoryResource&&)      = delete;
+
+ private:
+  struct Impl;
+
+  void* do_allocate(std::size_t bytes, rmm::cuda_stream_view stream) override;
+  void do_deallocate(void* ptr, std::size_t bytes, rmm::cuda_stream_view stream) noexcept override;
+  [[nodiscard]] bool do_is_equal(
+    rmm::mr::device_memory_resource const& other) const noexcept override;
+
+  // PImpl pattern to hide the concrete pool owner from the public interface.
+  std::unique_ptr<Impl> impl_;
+};
 
 /// One device-to-device byte copy performed by `batched_memcpy`.
 struct DeviceByteCopy {

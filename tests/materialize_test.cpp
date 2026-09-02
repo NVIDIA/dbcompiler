@@ -17,12 +17,11 @@
 #include <dbcompiler/operator/materialize.hpp>
 #include <dbcompiler/operator/result_emitter.hpp>
 #include <dbcompiler/operator/reusable_materialize.hpp>
+#include <dbcompiler/utilities/memory.hpp>
 
 #include <rmm/cuda_stream.hpp>
 #include <rmm/device_buffer.hpp>
-#include <rmm/mr/cuda_memory_resource.hpp>
 #include <rmm/mr/device_memory_resource.hpp>
-#include <rmm/mr/pool_memory_resource.hpp>
 
 #include <cuda_runtime.h>
 
@@ -54,13 +53,12 @@ using dbcompiler::test::read_strings;
 using dbcompiler::test::read_validity;
 using dbcompiler::test::single_col_table;
 
-// Provides a second device memory resource (a distinct pool) so tests can move a column between
-// resources and observe per-buffer residency change. A fresh pool object compares unequal to the
-// current device resource, which is what `Column::relocate`'s per-buffer skip keys off of.
+// Provides a second device memory resource (a distinct async pool) so tests can move a column
+// between resources and observe per-buffer residency change. A fresh pool object compares unequal
+// to the current device resource, which is what `Column::relocate`'s per-buffer skip keys off of.
 class MaterializeOperatorTest : public dbcompiler::test::TestWithRmm {
  protected:
-  rmm::mr::cuda_memory_resource cuda_mr_{};
-  rmm::mr::pool_memory_resource<rmm::mr::cuda_memory_resource> pool_{&cuda_mr_, 1u << 20};
+  CappedCudaAsyncMemoryResource pool_{1u << 20};
 
   rmm::device_async_resource_ref pool_ref() { return pool_; }
 };
@@ -175,7 +173,7 @@ TEST_F(MaterializeOperatorTest, RelocateDictionaryBuffersLeavesPositionListInPla
 // allocation stream, where the deallocation could race with the still-pending copy.
 TEST_F(MaterializeOperatorTest, RelocateReleasesReplacedStorageOnCopyStream)
 {
-  DeallocationRecordingResource recording_mr{&cuda_mr_};
+  DeallocationRecordingResource recording_mr{&pool_};
   rmm::cuda_stream allocation_stream;
 
   std::vector<int32_t> const values = {3, 1, 4, 1, 5, 9, 2, 6};
@@ -199,7 +197,7 @@ TEST_F(MaterializeOperatorTest, RelocateReleasesReplacedStorageOnCopyStream)
 // replacing the position list during `relocate` must release the old indices on the copy stream.
 TEST_F(MaterializeOperatorTest, RelocateReleasesReplacedPositionListOnCopyStream)
 {
-  DeallocationRecordingResource recording_mr{&cuda_mr_};
+  DeallocationRecordingResource recording_mr{&pool_};
   rmm::cuda_stream allocation_stream;
 
   std::unique_ptr<Column> column = make_int32_column({1, 2, 3, 4}, stream());

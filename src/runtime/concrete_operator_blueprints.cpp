@@ -18,6 +18,8 @@
 #include <dbcompiler/operator/parquet_scan.hpp>
 #endif
 
+#include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <utility>
 #include <vector>
@@ -40,9 +42,62 @@ namespace {
 
 }  // namespace
 
-TableScanBlueprint::TableScanBlueprint(std::string table_name, std::vector<SizeType> projection)
+TableScanBlueprint::TableScanBlueprint(std::string table_name,
+                                       std::vector<SizeType> projection,
+                                       std::vector<BufferMask> cached_buffers)
   : table_name_{std::move(table_name)}, projection_{std::move(projection)}
 {
+  if (cached_buffers.empty()) { return; }
+
+  DBCOMPILER_EXPECTS(cached_buffers.size() == projection_.size(),
+                     "TableScanBlueprint: cached buffers must parallel the projection");
+
+  cached_buffer_policies_.resize(cached_buffers.size());
+  std::uint8_t const supported_bits = static_cast<std::uint8_t>(all_buffers);
+  for (SizeType column_idx = 0; column_idx < cached_buffers.size(); ++column_idx) {
+    std::uint8_t const cached_bits = static_cast<std::uint8_t>(cached_buffers[column_idx]);
+    DBCOMPILER_EXPECTS((cached_bits & static_cast<std::uint8_t>(~supported_bits)) == 0,
+                       "TableScanBlueprint: cached buffer mask contains an unsupported buffer");
+
+    for (std::size_t buffer_idx = 0; buffer_idx < column_buffer_kinds.size(); ++buffer_idx) {
+      if ((cached_buffers[column_idx] & column_buffer_kinds[buffer_idx]) != 0) {
+        // We start with the streaming. During plan lowering, cached-buffer provenance is tracked
+        // and promoted when longer ownership is discovered
+        cached_buffer_policies_[column_idx][buffer_idx] = CachedBufferReleaseClass::streaming;
+      }
+    }
+  }
+}
+
+void TableScanBlueprint::promote_cached_buffers(SizeType column_idx,
+                                                BufferMask buffers,
+                                                CachedBufferReleaseClass release_class)
+{
+  DBCOMPILER_EXPECTS(column_idx < cached_buffer_policies_.size(),
+                     "TableScanBlueprint: release classification named an uncached column");
+
+  CachedBufferReleasePolicy& release_policy = cached_buffer_policies_[column_idx];
+  std::uint8_t const requested_bits         = static_cast<std::uint8_t>(buffers);
+  std::uint8_t found_bits                   = 0;
+  for (std::size_t buffer_idx = 0; buffer_idx < column_buffer_kinds.size(); ++buffer_idx) {
+    BufferMask const buffer = column_buffer_kinds[buffer_idx];
+    if ((buffers & buffer) != 0 && release_policy[buffer_idx].has_value()) {
+      found_bits |= static_cast<std::uint8_t>(buffer);
+    }
+  }
+
+  DBCOMPILER_EXPECTS(found_bits == requested_bits,
+                     "TableScanBlueprint: release classification named uncached buffers");
+
+  for (std::size_t buffer_idx = 0; buffer_idx < column_buffer_kinds.size(); ++buffer_idx) {
+    BufferMask const buffer = column_buffer_kinds[buffer_idx];
+    if ((buffers & buffer) == 0) { continue; }
+
+    std::optional<CachedBufferReleaseClass>& current_class = release_policy[buffer_idx];
+    if (static_cast<std::uint8_t>(*current_class) < static_cast<std::uint8_t>(release_class)) {
+      current_class = release_class;
+    }
+  }
 }
 
 std::unique_ptr<Operator> TableScanBlueprint::make_operator(RunContext const& context) const
@@ -58,6 +113,14 @@ std::unique_ptr<Operator> TableScanBlueprint::make_operator(RunContext const& co
       "TableScanBlueprint: this build does not include the NVCOMP-parquet streaming scan; "
       "reconfigure with -DDBCOMPILER_ENABLE_PARQUET=ON"};
 #endif
+  }
+  if (context.input_cache != nullptr && !cached_buffer_policies_.empty()) {
+    return std::make_unique<CachedTableScanOperator>(context.catalog,
+                                                     table_name_,
+                                                     projection_,
+                                                     cached_buffer_policies_,
+                                                     context.input_cache,
+                                                     context.escaping_cache_pins);
   }
   return std::make_unique<TableScanOperator>(context.catalog, table_name_, projection_);
 }

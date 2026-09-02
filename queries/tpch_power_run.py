@@ -96,7 +96,9 @@ def _build_queries() -> dict[int, tpch.Query]:
         raise RuntimeError(f"TPC-H workload has no factories for queries {missing_queries}")
     return {
         query_number: factories[query_number](
-            tpch.make_query_builder(query_number, enable_device_cache=True)
+            tpch.make_query_builder(
+                query_number, compression="compressed", enable_device_cache=True
+            )
         )
         for query_number in workload_query_numbers
     }

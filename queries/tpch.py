@@ -372,7 +372,7 @@ class QueryBuilder:
     def __init__(
         self,
         compression: str = "plain",
-        probe_filter_mode: str = "filter",
+        probe_filter_mode: str | None = None,
         enable_device_cache: bool = False,
         cache_exclusions: Mapping[str, Collection[str]] | None = None,
     ):
@@ -381,7 +381,7 @@ class QueryBuilder:
         Args:
             compression: Encoding mode for registered input columns.
             probe_filter_mode: Whether eligible probe-only predicates use a separate filter or a
-                join residual.
+                join residual. Defaults to a residual for compressed input and a filter otherwise.
             enable_device_cache: Whether to cache projected scan columns on the device.
             cache_exclusions: Projected columns to leave uncached, grouped by table name.
         """
@@ -389,6 +389,8 @@ class QueryBuilder:
             raise ValueError(
                 f"unsupported compression {compression!r}; choose one of {supported_compressions}"
             )
+        if probe_filter_mode is None:
+            probe_filter_mode = "residual" if compression == "compressed" else "filter"
         if probe_filter_mode not in supported_probe_filter_modes:
             raise ValueError(
                 f"unsupported probe filter mode {probe_filter_mode!r}; "
@@ -501,7 +503,7 @@ class QueryBuilder:
 def make_query_builder(
     query_number: int,
     compression: str = "plain",
-    probe_filter_mode: str = "filter",
+    probe_filter_mode: str | None = None,
     enable_device_cache: bool = False,
 ) -> QueryBuilder:
     """Build a query with its selective cache policy."""
@@ -631,10 +633,10 @@ def parse_cmd_arguments(argv: Sequence[str] | None = None) -> argparse.Namespace
     parser.add_argument(
         "--probe-filter",
         choices=supported_probe_filter_modes,
-        default="filter",
+        default=None,
         help=(
             "For eligible compressed probes, evaluate probe-only predicates in a separate filter "
-            "or as a join residual (default: filter)"
+            "or as a join residual (default: residual with compressed input, filter otherwise)"
         ),
     )
     parser.add_argument(
@@ -774,7 +776,7 @@ def run_query(
     num_runs: int = 5,
     input_location: str = "device",
     compression: str = "plain",
-    probe_filter_mode: str = "filter",
+    probe_filter_mode: str | None = None,
     num_threads: int = 1,
     soft_row_limit: int = default_soft_row_limit,
 ) -> int:
@@ -795,7 +797,8 @@ def run_query(
         compression: ``"plain"`` to register every column dense, or ``"compressed"`` to register
             each with the encoding the canonical schema gives it.
         probe_filter_mode: For eligible compressed RLE probes, evaluate a probe-only predicate in a
-            separate filter or as the join residual.
+            separate filter or as the join residual. Defaults to a residual for compressed input
+            and a filter otherwise.
         num_threads: Number of worker threads driving each query pipeline.
         soft_row_limit: Soft upper bound on rows per catalog partition during in-memory loading.
 
@@ -824,6 +827,8 @@ def run_query(
         raise ValueError(
             f"unsupported compression {compression!r}; choose one of {supported_compressions}"
         )
+    if probe_filter_mode is None:
+        probe_filter_mode = "residual" if compression == "compressed" else "filter"
     if probe_filter_mode not in supported_probe_filter_modes:
         raise ValueError(
             f"unsupported probe filter mode {probe_filter_mode!r}; "

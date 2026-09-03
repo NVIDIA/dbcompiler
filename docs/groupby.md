@@ -1,6 +1,6 @@
 # Groupby Operators
 
-`LocalGroupbyOperator` groups one input chunk and emits a partial table. `GlobalGroupbyOperator` stores one or more chunks and merges them during `finalize()`. Either groupby operator can be used directly, but a typical pipeline is `LocalGroupbyOperator -> GlobalGroupbyOperator` for low-cardinality groupby, and `GlobalGroupbyOperator` for high cardinality groupby.
+`LocalGroupbyOperator` groups one input chunk and emits a partial table. `GlobalGroupbyOperator` merges one or more chunks into one device-wide hash table and extracts the final groups in `finalize()`. Either groupby operator can be used directly, but a typical pipeline is `LocalGroupbyOperator -> GlobalGroupbyOperator` for low-cardinality groupby, and `GlobalGroupbyOperator` for high cardinality groupby.
 
 Both operators are driven by stub fragments supplied by the caller. The fragments use a dual-index column-addressing ABI (see [TMA Preload](#tma-preload)): each receives a `ColumnLayout const* cols` descriptor, a `shared_base` tile pointer, and two row indices, `local_idx` for the row's position in the staged shared tile and `global_idx` for its absolute position in the column. A preloaded column is read from the tile at `local_idx`. Every other column is read from global memory at `global_idx`. The representative rows are not preloaded.
 
@@ -54,6 +54,10 @@ For fixed-width keys the mapping is still required so the API has one consistent
 ## Partial Aggregates
 
 `LocalGroupbyOperator` does not impose a final aggregate representation, but emits a partial schema that `GlobalGroupbyOperator` can consume. For example, AVG should usually be represented as `(sum, count)` in the local output, then the global update fragment merges those partials and the global extract fragment computes the final average.
+
+## Packed Keys
+
+When every key column is fixed-width and the keys together fit in 64 bits, the code generator emits `row_pack`, which packs a row's key into one `uint64_t`, and `row_unpack`, which writes it back into the output key columns. `GlobalGroupbyCodeContainer` then links the key/value-together kernels, where each slot stores the packed key followed by its aggregate state. A probe compares 64-bit keys instead of calling `row_equal` against a representative row, so this saves a random access, and extraction unpacks the slot's key instead of reading the input. Since no stored chunk is read again, this layout allows us to release chunks as soon as they are accumulated, which is more memory-efficient.
 
 ## Preaggregation
 

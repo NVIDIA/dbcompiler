@@ -60,6 +60,7 @@ the gather first becomes slower than full decode) is reported per ordering and p
 #include <dbcompiler/table/column.hpp>
 #include <dbcompiler/table/table.hpp>
 #include <dbcompiler/types.hpp>
+#include <dbcompiler/utilities/cuda_event.hpp>
 #include <dbcompiler/utilities/helper.hpp>
 #include <dbcompiler/utilities/memory.hpp>
 #include <dbcompiler/utilities/parquet_loader.hpp>
@@ -620,10 +621,8 @@ std::unique_ptr<rmm::device_buffer> offset_gather(SizeType const* run_offsets,
 template <typename Fn>
 double time_op_min_ms(int warmup, int reps, rmm::cuda_stream_view stream, Fn&& op)
 {
-  cudaEvent_t start = nullptr;
-  cudaEvent_t stop  = nullptr;
-  DBCOMPILER_CUDA_TRY(cudaEventCreate(&start));
-  DBCOMPILER_CUDA_TRY(cudaEventCreate(&stop));
+  dbcompiler::CudaEvent start{cudaEventDefault};
+  dbcompiler::CudaEvent stop{cudaEventDefault};
 
   for (int warmup_idx = 0; warmup_idx < warmup; ++warmup_idx) {
     op();
@@ -632,17 +631,12 @@ double time_op_min_ms(int warmup, int reps, rmm::cuda_stream_view stream, Fn&& o
 
   double best_ms = std::numeric_limits<double>::infinity();
   for (int rep_idx = 0; rep_idx < reps; ++rep_idx) {
-    DBCOMPILER_CUDA_TRY(cudaEventRecord(start, stream.value()));
+    start.record(stream);
     op();
-    DBCOMPILER_CUDA_TRY(cudaEventRecord(stop, stream.value()));
-    DBCOMPILER_CUDA_TRY(cudaEventSynchronize(stop));
-    float elapsed_ms = 0.0f;
-    DBCOMPILER_CUDA_TRY(cudaEventElapsedTime(&elapsed_ms, start, stop));
-    best_ms = std::min(best_ms, static_cast<double>(elapsed_ms));
+    stop.record(stream);
+    stop.synchronize();
+    best_ms = std::min(best_ms, static_cast<double>(dbcompiler::elapsed_ms(start, stop)));
   }
-
-  DBCOMPILER_CUDA_TRY(cudaEventDestroy(start));
-  DBCOMPILER_CUDA_TRY(cudaEventDestroy(stop));
   return best_ms;
 }
 

@@ -231,6 +231,7 @@ add_library(dbcompiler
   src/table/string_conversion.cu
   src/table/table.cpp
   src/types.cpp
+  src/utilities/cuda_event.cpp
   src/utilities/device.cpp
   src/utilities/memory.cu
   src/utilities/parse.cpp

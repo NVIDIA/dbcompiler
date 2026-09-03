@@ -30,6 +30,9 @@
 #include <dbcompiler/table/table.hpp>
 #include <dbcompiler/types.hpp>
 
+#include <rmm/cuda_stream.hpp>
+#include <rmm/cuda_stream_view.hpp>
+
 #include <cuda_runtime.h>
 
 #include <gtest/gtest.h>
@@ -213,6 +216,7 @@ class LlvmGroupbyTest : public dbcompiler::test::TestWithRmm {
                                     global_bitcode.key_input_column_indices,
                                     global_bitcode.key_column_types,
                                     global_bitcode.final_column_types,
+                                    /*cardinality_upper_bound=*/0,
                                     /*tile_rows=*/128);
 
     for (auto& chunk : chunks) {
@@ -234,13 +238,17 @@ class LlvmGroupbyTest : public dbcompiler::test::TestWithRmm {
     return result;
   }
 
-  // Runs SUM(col1) GROUP BY col0 with no local phase at all: raw chunks are handed straight to one
-  // GlobalGroupbyOperator, which merges them in finalize(). Unlike the chain above, the emitted
-  // fragments address the raw input's own columns and fold raw measures rather than partials. The
-  // accumulate stages `global_preload` columns of the raw input. Returns key -> sum.
+  // Runs SUM(col1) GROUP BY col0 with no local phase: raw chunks go straight to one
+  // GlobalGroupbyOperator, whose emitted fragments address the raw input's own columns and fold raw
+  // measures rather than partials. The accumulate stages `global_preload` columns. The INT32 key
+  // packs into the slots, so a nonzero `cardinality_upper_bound` selects eager accumulation. With
+  // `alternate_streams`, every other chunk is submitted on a second stream that is not synchronized
+  // before finalize(). Returns key -> sum.
   std::map<int32_t, int64_t> run_global_only_sum(
     std::vector<std::unique_ptr<dbcompiler::Table>> chunks,
-    std::vector<dbcompiler::SizeType> global_preload)
+    std::vector<dbcompiler::SizeType> global_preload,
+    dbcompiler::SizeType cardinality_upper_bound = 0,
+    bool alternate_streams                       = false)
   {
     using namespace dbcompiler;
     auto key_expr = std::make_shared<ColumnRefExpression>(0u, DataType{DataType::INT32});
@@ -260,12 +268,20 @@ class LlvmGroupbyTest : public dbcompiler::test::TestWithRmm {
                              bitcode.key_input_column_indices,
                              bitcode.key_column_types,
                              bitcode.final_column_types,
-                             /*cardinality_upper_bound=*/0,
+                             cardinality_upper_bound,
                              /*tile_rows=*/128);
 
-    for (auto& chunk : chunks) {
+    // The chunks were uploaded on the fixture stream, which a non-blocking second stream does not
+    // wait for.
+    rmm::cuda_stream second_stream;
+    if (alternate_streams) { stream().synchronize(); }
+    for (std::size_t chunk_idx = 0; chunk_idx < chunks.size(); ++chunk_idx) {
       std::unique_ptr<Table> ignored;
-      op.execute(std::move(chunk), ignored, stream(), mr());
+      bool const use_second_stream = alternate_streams && chunk_idx % 2 == 1;
+      op.execute(std::move(chunks[chunk_idx]),
+                 ignored,
+                 use_second_stream ? second_stream.view() : stream(),
+                 mr());
     }
     op.finalize(stream(), mr());
     auto result_table = op.release_result();
@@ -310,6 +326,7 @@ class LlvmGroupbyTest : public dbcompiler::test::TestWithRmm {
                              bitcode.key_input_column_indices,
                              bitcode.key_column_types,
                              bitcode.final_column_types,
+                             /*cardinality_upper_bound=*/0,
                              /*tile_rows=*/128);
 
     for (std::unique_ptr<Table>& chunk : chunks) {
@@ -735,6 +752,46 @@ TEST_F(LlvmGroupbyTest, GlobalOnlyChainPreloaded)
     make_recurring_key_chunks(/*num_rows=*/3 * 128, /*num_groups=*/200, /*num_chunks=*/3);
 
   auto const result = run_global_only_sum(std::move(chunks), /*global_preload=*/{0u, 1u});
+  EXPECT_EQ(result, expected);
+}
+
+// With a cardinality bound the packed-key global groupby accumulates each chunk in execute() and
+// drops it. Keys recur across chunks, so later chunks must find groups inserted by earlier ones.
+TEST_F(LlvmGroupbyTest, GlobalOnlyEagerAccumulation)
+{
+  constexpr int32_t num_groups = 11;
+  auto [chunks, expected] =
+    make_recurring_key_chunks(/*num_rows=*/2 * 128 + 19, num_groups, /*num_chunks=*/3);
+
+  auto const result = run_global_only_sum(
+    std::move(chunks), /*global_preload=*/{}, /*cardinality_upper_bound=*/num_groups);
+  EXPECT_EQ(result, expected);
+}
+
+// A loose bound, as with a foreign key bounded by the primary table's row count, and staged
+// columns.
+TEST_F(LlvmGroupbyTest, GlobalOnlyEagerAccumulationPreloadedLooseBound)
+{
+  auto [chunks, expected] =
+    make_recurring_key_chunks(/*num_rows=*/3 * 128, /*num_groups=*/200, /*num_chunks=*/3);
+
+  auto const result = run_global_only_sum(
+    std::move(chunks), /*global_preload=*/{0u, 1u}, /*cardinality_upper_bound=*/1000);
+  EXPECT_EQ(result, expected);
+}
+
+// Chunks on two streams share one table: the second stream must see the initialized slots, and
+// finalize() must wait for both streams' accumulate kernels.
+TEST_F(LlvmGroupbyTest, GlobalOnlyEagerAccumulationAcrossStreams)
+{
+  constexpr int32_t num_groups = 200;
+  auto [chunks, expected] =
+    make_recurring_key_chunks(/*num_rows=*/3 * 128, num_groups, /*num_chunks=*/4);
+
+  auto const result = run_global_only_sum(std::move(chunks),
+                                          /*global_preload=*/{0u},
+                                          /*cardinality_upper_bound=*/num_groups,
+                                          /*alternate_streams=*/true);
   EXPECT_EQ(result, expected);
 }
 

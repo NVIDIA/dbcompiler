@@ -14,6 +14,7 @@
 #include <dbcompiler/operator/base.hpp>
 #include <dbcompiler/runtime/execute.hpp>
 #include <dbcompiler/table/table.hpp>
+#include <dbcompiler/utilities/cuda_event.hpp>
 #include <dbcompiler/utilities/nvtx.hpp>
 
 #include <rmm/cuda_stream.hpp>
@@ -217,18 +218,13 @@ void execute_multi_thread(std::span<Operator* const> pipeline,
 
   // Order the workers' streams after the work already enqueued on `stream` (e.g. operator
   // construction-time kernels) without synchronizing the host.
-  cudaEvent_t upstream_ready = nullptr;
-  DBCOMPILER_CUDA_TRY(cudaEventCreateWithFlags(&upstream_ready, cudaEventDisableTiming));
-  DBCOMPILER_CUDA_TRY(cudaEventRecord(upstream_ready, stream.value()));
+  CudaEvent upstream_ready;
+  upstream_ready.record(stream);
 
   std::vector<rmm::cuda_stream_view> worker_streams = acquire_worker_streams(num_threads);
   for (rmm::cuda_stream_view worker_stream : worker_streams) {
-    DBCOMPILER_CUDA_TRY(
-      cudaStreamWaitEvent(worker_stream.value(), upstream_ready, cudaEventWaitDefault));
+    upstream_ready.stream_wait(worker_stream);
   }
-  // Safe before the enqueued waits complete: CUDA defers the actual release until the event is
-  // consumed. Destroying here keeps the throw path below free of cleanup plumbing.
-  DBCOMPILER_CUDA_TRY(cudaEventDestroy(upstream_ready));
 
   worker_team().run(num_threads, [&](SizeType worker_idx) {
     // Pooled threads persist across calls, so bind the caller's device on every dispatch.

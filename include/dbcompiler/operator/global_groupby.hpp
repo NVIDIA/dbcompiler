@@ -23,6 +23,7 @@
 
 #include <cuda.h>
 
+#include <cstdint>
 #include <memory>
 #include <mutex>
 #include <vector>
@@ -153,10 +154,20 @@ class GlobalGroupbyCodeContainer : public CodeContainer {
 /**
  * @brief Sink operator that merges one or more grouped or raw chunks into final groups.
  *
- * execute() stores input chunks for finalize(). finalize() builds one hash table over all
- * accumulated chunks, extracts the final result table, and makes it available via
- * release_result(). execute() is thread-safe; callers must ensure no execute() call is in
- * flight when finalize() starts.
+ * Chunks arrive through execute(); finalize() produces the grouped table that release_result()
+ * returns. There are two modes:
+ *
+ * - Eager: with packed keys (`code->key_value_together()`) and a nonzero
+ *   `cardinality_upper_bound`, the bound sizes the hash table, so each execute() call folds its
+ *   chunk into the table and drops it. The slots hold the keys, so no chunk is read again, and
+ *   finalize() only extracts.
+ * - Deferred: otherwise execute() stores the chunks and finalize() builds the table, accumulates
+ *   them, and extracts. The table is sized from the total row count, and slots point at
+ *   representative rows in the stored chunks.
+ *
+ * execute() is thread-safe across worker threads on distinct streams. No execute() call may be in
+ * flight when finalize() starts; finalize() orders its own work behind every stream's accumulate
+ * kernels.
  *
  * `key_input_column_indices[i]` identifies the input column that backs output key column `i`, or
  * is `no_key_input_column` for a derived fixed-width key. An ordinary mapped input column's
@@ -176,11 +187,13 @@ class GlobalGroupbyOperator : public Operator, public ResultSink {
    * @param[in] key_column_types         Schema of the output key columns.
    * @param[in] output_agg_column_types  Schema of the aggregate output columns.
    * @param[in] cardinality_upper_bound  Upper bound on the number of distinct groups across all
-   *                                     input chunks. Zero uses the total input row count.
+   *                                     input chunks. Zero uses the total input row count, which
+   *                                     must then fit SizeType. Nonzero with packed keys selects
+   *                                     eager accumulation.
    * @param[in] tile_rows                Rows per processing tile. Must be a positive multiple of
    *                                     128.
    * @pre If nonzero, `cardinality_upper_bound` is no smaller than the number of distinct groups
-   *      across all input chunks. Violating this precondition may prevent `finalize()` from
+   *      across all input chunks. Violating this precondition may prevent accumulation from
    *      completing.
    */
   GlobalGroupbyOperator(GlobalGroupbyCodeContainer const* code,
@@ -191,17 +204,20 @@ class GlobalGroupbyOperator : public Operator, public ResultSink {
                         SizeType cardinality_upper_bound = 0,
                         SizeType tile_rows               = 1024);
 
+  ~GlobalGroupbyOperator() override;
+
   /**
-   * @brief Stores one input chunk for merging during finalize().
+   * @brief Accepts one input chunk.
    *
-   * `output` is set to nullptr. Empty and null chunks are ignored during finalize(). Safe to call
-   * concurrently from multiple worker threads on distinct streams. Throws if finalize() has
-   * already been called.
+   * Eager mode folds the chunk into the hash table on `stream` and releases it; deferred mode
+   * stores it for finalize(). Empty and null chunks are ignored. Safe to call concurrently from
+   * multiple worker threads on distinct streams. Throws if finalize() has already been called, or
+   * if the bound's hash-table capacity exceeds SizeType.
    *
    * @param[in]  input  Grouped or raw input table; consumed by the call.
    * @param[out] output Always set to nullptr; results are exposed via finalize().
-   * @param[in]  stream Unused by execute(); accepted for Operator interface compatibility.
-   * @param[in]  mr     Unused by execute(); accepted for Operator interface compatibility.
+   * @param[in]  stream Stream for eager accumulation; unused in deferred mode.
+   * @param[in]  mr     Memory resource for the hash table in eager mode; unused in deferred mode.
    * @return Always returns OperatorState::finished.
    */
   OperatorState execute(std::unique_ptr<Table> input,
@@ -210,11 +226,11 @@ class GlobalGroupbyOperator : public Operator, public ResultSink {
                         rmm::device_async_resource_ref mr) override;
 
   /**
-   * @brief Merges all stored chunks and materializes the final grouped table.
+   * @brief Completes the grouping and materializes the final grouped table.
    *
-   * Builds one hash table over all non-empty chunks, accumulates rows into it, extracts the final
-   * result table, and stores that table for release_result(). Single-use: further execute() or
-   * finalize() calls throw. The caller must ensure no execute() calls are in flight.
+   * Deferred mode builds the hash table and accumulates the stored chunks first; eager mode has
+   * already done that. Both then extract the result table for release_result(). Single-use:
+   * further execute() or finalize() calls throw. No execute() call may be in flight.
    *
    * @throws LogicError if hash-table capacity arithmetic overflows.
    *
@@ -232,7 +248,31 @@ class GlobalGroupbyOperator : public Operator, public ResultSink {
   [[nodiscard]] std::unique_ptr<Table> release_result() override;
 
  private:
+  struct HashTable;
+
   [[nodiscard]] SizeType num_key_columns() const;
+  /// Number of slots for the bound, or for `total_rows` when the bound is zero.
+  [[nodiscard]] SizeType hash_table_capacity(std::uint64_t total_rows) const;
+  /// Allocates the slots and initializes every aggregate state on `stream`.
+  [[nodiscard]] std::unique_ptr<HashTable> make_hash_table(SizeType capacity,
+                                                           rmm::cuda_stream_view stream,
+                                                           rmm::device_async_resource_ref mr) const;
+  /// Launches the accumulate kernel for one chunk. `chunk_layouts` lets the kernel read the
+  /// representative rows of earlier chunks and is unused with packed keys.
+  void accumulate_chunk(Table const& chunk,
+                        uint16_t chunk_idx,
+                        ColumnLayoutResult& layout,
+                        ColumnLayout const* chunk_layouts,
+                        HashTable& table,
+                        rmm::cuda_stream_view stream) const;
+  /// Writes one output row per occupied slot into a new table of `output_cardinality` rows.
+  [[nodiscard]] std::unique_ptr<Table> extract_groups(HashTable const& table,
+                                                      SizeType output_cardinality,
+                                                      ColumnLayout const* chunk_layouts,
+                                                      rmm::cuda_stream_view stream,
+                                                      rmm::device_async_resource_ref mr) const;
+  void finalize_eager(rmm::cuda_stream_view stream, rmm::device_async_resource_ref mr);
+  void finalize_deferred(rmm::cuda_stream_view stream, rmm::device_async_resource_ref mr);
 
   GlobalGroupbyCodeContainer const* code_;
   SizeType agg_state_size_;
@@ -241,11 +281,13 @@ class GlobalGroupbyOperator : public Operator, public ResultSink {
   std::vector<DataType> output_agg_column_types_;
   SizeType cardinality_upper_bound_;
   SizeType tile_rows_;
-  std::mutex chunks_mutex_;
-  std::vector<std::unique_ptr<Table>> chunks_;
+  std::mutex state_mutex_;  ///< Guards chunks_, the creation of table_, and finalized_.
+  std::vector<std::unique_ptr<Table>> chunks_;  ///< Deferred mode: chunks awaiting finalize().
+  std::unique_ptr<HashTable> table_;  ///< Eager mode: created by the first non-empty chunk.
   bool finalized_{false};
   std::unique_ptr<Table> result_;
   bool kv_together_{false};
+  bool accumulate_eagerly_{false};
 };
 
 }  // namespace dbcompiler

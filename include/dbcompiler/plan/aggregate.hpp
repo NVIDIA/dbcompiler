@@ -69,7 +69,9 @@ class AggregationNode : public PlanNode {
     /// No local phase: raw chunks accumulate straight into one device-wide hash table. Suits a
     /// high group count, where a local phase emits close to one row per input row and so buys
     /// little for the hash build and materialization it costs. In exchange, every raw chunk stays
-    /// resident until the merge so it could have higher memory pressure.
+    /// resident until the merge, so memory pressure can be higher. Setting
+    /// `cardinality_upper_bound_table` avoids this for packed keys: each chunk is then folded in
+    /// and dropped as it arrives.
     global_only,
   };
 
@@ -114,7 +116,8 @@ class AggregationNode : public PlanNode {
      * table's current row count and passes it to the global group-by hash table. The caller must
      * guarantee that the table has at least as many rows as the aggregation has distinct groups.
      * This is helpful when we group by on a foreign key, so we know the upper bound is the number
-     * of rows of the primary key table.
+     * of rows of the primary key table. It also lets a `global_only` group-by over packed keys
+     * accumulate chunks as they arrive instead of holding them all until the merge.
      */
     std::optional<std::string> cardinality_upper_bound_table;
     /// Columns staged while evaluating the predicate and locating or comparing group keys.

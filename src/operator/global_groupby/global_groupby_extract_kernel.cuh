@@ -59,9 +59,11 @@ extern "C" __global__ void global_groupby_extract_kernel(hash_map::Slot const* s
   SizeType const slot_storage_capacity = capacity;
 #endif
 
-  for (SizeType base_slot_idx = blockIdx.x * blockDim.x; base_slot_idx < slot_storage_capacity;
-       base_slot_idx += gridDim.x * blockDim.x) {
-    SizeType const slot_idx = base_slot_idx + threadIdx.x;
+  std::size_t const grid_stride = static_cast<std::size_t>(gridDim.x) * blockDim.x;
+  for (std::size_t base_slot_idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x;
+       base_slot_idx < slot_storage_capacity;
+       base_slot_idx += grid_stride) {
+    std::size_t const slot_idx = base_slot_idx + threadIdx.x;
 
     bool is_occupied = false;
     hash_map::Slot slot{};

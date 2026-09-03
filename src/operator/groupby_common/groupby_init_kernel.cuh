@@ -34,10 +34,12 @@ extern "C" __global__ void groupby_init_kernel(void* slot_storage,
   slot_stride = agg_state_size;
 #endif
 
-  auto* slot_bytes = static_cast<std::byte*>(slot_storage);
-  for (SizeType slot_idx = blockIdx.x * blockDim.x + threadIdx.x; slot_idx < capacity;
-       slot_idx += gridDim.x * blockDim.x) {
-    std::byte* slot_base = slot_bytes + static_cast<std::size_t>(slot_idx) * slot_stride;
+  auto* slot_bytes              = static_cast<std::byte*>(slot_storage);
+  std::size_t const grid_stride = static_cast<std::size_t>(gridDim.x) * blockDim.x;
+  for (std::size_t slot_idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+       slot_idx < capacity;
+       slot_idx += grid_stride) {
+    std::byte* slot_base = slot_bytes + slot_idx * slot_stride;
 #if KV_TOGETHER
     *reinterpret_cast<uint64_t*>(slot_base) = packed_key_sentinel;
     aggregate_init(slot_base + sizeof(uint64_t));

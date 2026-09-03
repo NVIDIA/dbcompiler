@@ -12,6 +12,7 @@
 
 #include <dbcompiler/error.hpp>
 #include <dbcompiler/runtime/device_input_cache.hpp>
+#include <dbcompiler/utilities/cuda_event.hpp>
 
 #include <cuda_runtime.h>
 
@@ -32,8 +33,8 @@ namespace detail {
  * reuse `release_event`.
  */
 struct ReaderStreamState {
-  cudaStream_t stream       = nullptr;
-  cudaEvent_t release_event = nullptr;
+  cudaStream_t stream = nullptr;
+  CudaEvent release_event;
 };
 
 /**
@@ -50,22 +51,12 @@ struct DeviceInputCacheEntry {
   bool ready                = false;
   int pin_count             = 0;  ///< Positive entries cannot be evicted.
   cudaStream_t copy_stream  = nullptr;
-  cudaEvent_t ready_event   = nullptr;  ///< Signals completion of the copy.
+  CudaEvent ready_event;  ///< Signals completion of the copy.
   /// Stream selected for deallocation by the last released handle.
   cudaStream_t deallocation_stream = nullptr;
   /// One release event per reader stream.
   std::vector<ReaderStreamState> reader_streams;
   std::list<DeviceInputCacheEntry*>::iterator lru_pos;  ///< Valid after `ready`.
-
-  ~DeviceInputCacheEntry()
-  {
-    // CUDA retains destroyed events until pending waits finish, so destroying an event does not
-    // cancel waits already enqueued on it.
-    if (ready_event != nullptr) { static_cast<void>(cudaEventDestroy(ready_event)); }
-    for (ReaderStreamState const& reader_stream : reader_streams) {
-      static_cast<void>(cudaEventDestroy(reader_stream.release_event));
-    }
-  }
 };
 
 std::size_t DeviceInputCacheKeyHash::operator()(DeviceInputCacheKey const& key) const noexcept
@@ -153,14 +144,7 @@ void register_reader_stream(detail::DeviceInputCacheEntry& entry, cudaStream_t s
   if (reader_stream != entry.reader_streams.end()) { return; }
 
   // No state for this stream yet. Create a new event for this stream.
-  cudaEvent_t release_event = nullptr;
-  DBCOMPILER_CUDA_TRY(cudaEventCreateWithFlags(&release_event, cudaEventDisableTiming));
-  try {
-    entry.reader_streams.push_back(detail::ReaderStreamState{stream, release_event});
-  } catch (...) {
-    static_cast<void>(cudaEventDestroy(release_event));
-    throw;
-  }
+  entry.reader_streams.push_back(detail::ReaderStreamState{stream, CudaEvent{}});
 }
 
 }  // namespace
@@ -217,7 +201,7 @@ DeviceInputCache::~DeviceInputCache()
   for (auto const& key_and_entry : entries_) {
     detail::DeviceInputCacheEntry const& entry = *key_and_entry.second;
     for (detail::ReaderStreamState const& reader_stream : entry.reader_streams) {
-      static_cast<void>(cudaEventSynchronize(reader_stream.release_event));
+      static_cast<void>(cudaEventSynchronize(reader_stream.release_event.get()));
     }
   }
 }
@@ -262,7 +246,7 @@ CachedDeviceColumnHandle DeviceInputCache::get_or_copy(Table const* partition,
       ++hits_;
       lru_.splice(lru_.end(), lru_, entry.lru_pos);
       bool const copied_elsewhere   = entry.copy_stream != stream.value();
-      cudaEvent_t const ready_event = entry.ready_event;
+      cudaEvent_t const ready_event = entry.ready_event.get();
       // Acquire the handle before waiting so an exception still releases the pin.
       // For example, if cudaStreamWaitEvent() returns an error, DBCOMPILER_CUDA_TRY throws. Stack
       // unwinding then destroys the local handle, which decrements the pin_count. Without
@@ -304,13 +288,10 @@ CachedDeviceColumnHandle DeviceInputCache::get_or_copy(Table const* partition,
   lock.unlock();
 
   try {
-    // This caller owns the entry until `ready` is published. Store the event there immediately so
-    // failure paths destroy it.
-    DBCOMPILER_CUDA_TRY(cudaEventCreateWithFlags(&entry->ready_event, cudaEventDisableTiming));
     std::unique_ptr<Column> shadow = source->view();
     shadow->relocate(stream, mr, buffer);
     // Record after relocation so other streams wait for the completed copy.
-    DBCOMPILER_CUDA_TRY(cudaEventRecord(entry->ready_event, stream.value()));
+    entry->ready_event.record(stream);
     entry->shadow = std::move(shadow);
     register_reader_stream(*entry, stream.value());
 
@@ -370,7 +351,7 @@ void DeviceInputCache::release_pin(detail::DeviceInputCacheEntry* entry,
     [stream](detail::ReaderStreamState const& item) { return item.stream == stream.value(); });
   // reset() cannot throw, so synchronize if the release event cannot be recorded.
   if (reader_stream == entry->reader_streams.end() ||
-      cudaEventRecord(reader_stream->release_event, stream.value()) != cudaSuccess) {
+      cudaEventRecord(reader_stream->release_event.get(), stream.value()) != cudaSuccess) {
     static_cast<void>(cudaStreamSynchronize(stream.value()));
   }
   --entry->pin_count;
@@ -386,8 +367,7 @@ void DeviceInputCache::destroy_entry(detail::DeviceInputCacheEntry* entry)
   // Order deallocation after every reader stream without synchronizing the host.
   for (detail::ReaderStreamState const& reader_stream : entry->reader_streams) {
     if (reader_stream.stream == entry->deallocation_stream) { continue; }
-    DBCOMPILER_CUDA_TRY(cudaStreamWaitEvent(
-      entry->deallocation_stream, reader_stream.release_event, cudaEventWaitDefault));
+    reader_stream.release_event.stream_wait(entry->deallocation_stream);
   }
   lru_.erase(entry->lru_pos);
   resident_bytes_ -= entry->charged_bytes;

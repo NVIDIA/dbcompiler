@@ -22,6 +22,7 @@
 #include <dbcompiler/table/buffer.hpp>
 #include <dbcompiler/table/column.hpp>
 #include <dbcompiler/table/table.hpp>
+#include <dbcompiler/utilities/cuda_event.hpp>
 #include <dbcompiler/utilities/device.hpp>
 #include <dbcompiler/utilities/helper.hpp>
 #include <dbcompiler/utilities/memory.hpp>
@@ -37,6 +38,7 @@
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -188,6 +190,68 @@ std::vector<SizeType> const& GlobalGroupbyCodeContainer::preload_columns() const
 
 bool GlobalGroupbyCodeContainer::key_value_together() const { return kv_together_; }
 
+namespace {
+
+/// Bytes per slot in the packed key/value layout.
+[[nodiscard]] std::size_t packed_slot_size(SizeType agg_state_size)
+{
+  // sizeof(hash_map::Slot) contains the entire key.
+  // agg_state_size is the size of the aggregate state.
+  return sizeof(hash_map::Slot) +
+         align_up(static_cast<std::size_t>(agg_state_size), sizeof(hash_map::Slot));
+}
+
+/// Makes every owned buffer of `chunk` deallocate on `stream`, so the chunk can be dropped right
+/// after a kernel on `stream` that reads it.
+void order_release_after(Table& chunk, rmm::cuda_stream_view stream)
+{
+  for (SizeType col_idx = 0; col_idx < chunk.num_columns(); ++col_idx) {
+    chunk.column(col_idx)->set_stream(stream);
+  }
+}
+
+}  // namespace
+
+// The open-addressed hash table every chunk accumulates into
+struct GlobalGroupbyOperator::HashTable {
+  HashTable(SizeType capacity_arg, rmm::cuda_stream_view stream, rmm::device_async_resource_ref mr)
+    : capacity{capacity_arg}, cardinality{0, stream, mr}
+  {
+  }
+
+  // A table dropped without finalize(), because a worker threw and the query is unwinding, may
+  // still be read by accumulate kernels on other streams while its buffers deallocate on the stream
+  // that created it. Wait for those kernels on the host first. Errors are ignored because a
+  // destructor must not throw.
+  ~HashTable()
+  {
+    for (CudaEvent const& accumulated_chunk : accumulated) {
+      static_cast<void>(cudaEventSynchronize(accumulated_chunk.get()));
+    }
+  }
+
+  /// Number of slots. The packed key/value layout reserves one more than this value for the
+  /// all-ones key.
+  SizeType capacity;
+  /// Hash map slots. `null` for the packed key/value layout, whose keys live in `slot_storage`.
+  std::unique_ptr<rmm::device_uvector<hash_map::Slot>> slots;
+  /// Aggregate states alone, or packed keys followed by their aggregate state.
+  std::unique_ptr<rmm::device_buffer> slot_storage;
+  /// Number of distinct groups inserted so far.
+  rmm::device_scalar<SizeType> cardinality;
+  /// Eager mode: recorded after the slots are initialized; other streams wait on it before
+  /// accumulating.
+  CudaEvent initialized;
+  /// Eager mode: one per accumulated chunk, recorded after its kernel launch. finalize() waits on
+  /// all of them. Per chunk rather than per stream, because a per-thread default stream is one
+  /// handle value on every host thread.
+  /// We use a deque instead of a vector because we release the mutex before recording that event.
+  /// Other threads may append more events meanwhile. A growing std::vector can reallocate and
+  /// invalidate accumulated. std::deque::emplace_back() preserves pointers and references to
+  /// existing elements, so the pointer remains valid.
+  std::deque<CudaEvent> accumulated;
+};
+
 GlobalGroupbyOperator::GlobalGroupbyOperator(GlobalGroupbyCodeContainer const* code,
                                              SizeType agg_state_size,
                                              std::vector<SizeType> key_input_column_indices,
@@ -202,7 +266,8 @@ GlobalGroupbyOperator::GlobalGroupbyOperator(GlobalGroupbyCodeContainer const* c
     output_agg_column_types_{std::move(output_agg_column_types)},
     cardinality_upper_bound_{cardinality_upper_bound},
     tile_rows_{tile_rows},
-    kv_together_{code != nullptr && code->key_value_together()}
+    kv_together_{code != nullptr && code->key_value_together()},
+    accumulate_eagerly_{kv_together_ && cardinality_upper_bound != 0}
 {
   DBCOMPILER_EXPECTS(code_ != nullptr, "GlobalGroupbyOperator: code must not be null");
   DBCOMPILER_EXPECTS(agg_state_size_ > 0, "GlobalGroupbyOperator: agg_state_size must be positive");
@@ -211,20 +276,30 @@ GlobalGroupbyOperator::GlobalGroupbyOperator(GlobalGroupbyCodeContainer const* c
                      "count");
   DBCOMPILER_EXPECTS(is_valid_preload_tile_rows(tile_rows_),
                      "GlobalGroupbyOperator: tile_rows must be a positive multiple of 128");
+  // Dropping a chunk once accumulated relies on no varlen gather reading it later, which holds
+  // because packed keys are fixed-width. The code generator guarantees this; a STRING key here is a
+  // wiring mistake.
+  if (kv_together_) {
+    bool const has_string_key =
+      std::any_of(key_column_types_.begin(), key_column_types_.end(), [](DataType const& type) {
+        return type.type_id() == DataType::STRING;
+      });
+    DBCOMPILER_EXPECTS(!has_string_key,
+                       "GlobalGroupbyOperator: packed keys cannot include STRING columns");
+  }
 }
+
+GlobalGroupbyOperator::~GlobalGroupbyOperator() = default;
 
 SizeType GlobalGroupbyOperator::num_key_columns() const
 { return static_cast<SizeType>(key_column_types_.size()); }
 
 OperatorState GlobalGroupbyOperator::execute(std::unique_ptr<Table> input,
                                              std::unique_ptr<Table>& output,
-                                             [[maybe_unused]] rmm::cuda_stream_view stream,
-                                             [[maybe_unused]] rmm::device_async_resource_ref mr)
+                                             rmm::cuda_stream_view stream,
+                                             rmm::device_async_resource_ref mr)
 {
-  // GlobalGroupby defers all device work to finalize(); execute() only validates the chunk's key
-  // mapping and buffers it. stream and mr are unused here because no kernels run yet, and output
-  // is always null since the grouped result is produced by finalize() and released by
-  // release_result().
+  // execute() never emits a table. finalize() produces the result.
   output = nullptr;
 
   if (input != nullptr) {
@@ -232,69 +307,70 @@ OperatorState GlobalGroupbyOperator::execute(std::unique_ptr<Table> input,
       key_input_column_indices_, key_column_types_, *input, "GlobalGroupbyOperator");
   }
 
-  // execute() may run concurrently on multiple worker threads, so the chunk list and the
-  // finalized_ check are guarded by the mutex.
-  std::lock_guard<std::mutex> lock(chunks_mutex_);
-  DBCOMPILER_EXPECTS(!finalized_, "GlobalGroupbyOperator::execute called after finalize()");
-  if (input != nullptr) { chunks_.push_back(std::move(input)); }
+  // execute() may run concurrently on multiple worker threads, so the mutex guards the chunk list,
+  // the table creation, and the finalized_ check.
+  CudaEvent* accumulated = nullptr;
+  {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    DBCOMPILER_EXPECTS(!finalized_, "GlobalGroupbyOperator::execute called after finalize()");
+    if (!accumulate_eagerly_) {
+      if (input != nullptr) { chunks_.push_back(std::move(input)); }
+      return OperatorState::finished;
+    }
+    if (input == nullptr || input->num_rows() == 0) { return OperatorState::finished; }
+
+    // In the eager mode, the first chunk creates the table. Chunks on other streams must wait for
+    // its initialization. The wait is a no-op on the creating stream.
+    if (table_ == nullptr) {
+      table_ = make_hash_table(hash_table_capacity(/*total_rows=*/0), stream, mr);
+      table_->initialized.record(stream);
+    }
+    table_->initialized.stream_wait(stream);
+    // Creates and stores the completion marker before launching for exception safety.
+    accumulated = &table_->accumulated.emplace_back();
+  }
+
+  // Nothing reads the chunk after the kernel below, but that kernel does, so the chunk's buffers
+  // must deallocate on `stream` rather than on the stream that produced them.
+  order_release_after(*input, stream);
+
+  // No lock for the launch: the table pointer never changes after creation, and the kernel updates
+  // the slots with device-scope atomics, so concurrent launches from other streams are safe.
+  ColumnLayoutResult layout = input->column_layout(code_->preload_columns(), tile_rows_, stream);
+  accumulate_chunk(*input, /*chunk_idx=*/0, layout, /*chunk_layouts=*/nullptr, *table_, stream);
+
+  // Without a recorded marker nothing could wait for the kernel, so if recording fails, wait for
+  // the kernel here before reporting the error.
+  cudaError_t const record_error = cudaEventRecord(accumulated->get(), stream.value());
+  if (record_error != cudaSuccess) {
+    static_cast<void>(cudaStreamSynchronize(stream.value()));
+    DBCOMPILER_CUDA_TRY(record_error);
+  }
   return OperatorState::finished;
 }
 
-void GlobalGroupbyOperator::finalize(rmm::cuda_stream_view stream,
-                                     rmm::device_async_resource_ref mr)
+SizeType GlobalGroupbyOperator::hash_table_capacity(std::uint64_t total_rows) const
 {
-  // finalize() does the actual grouping: it builds one open-addressed hash table sized for the
-  // combined row count of every buffered chunk, accumulates all chunks into it, then extracts one
-  // output row per surviving group.
-
-  // Take the buffered chunks under the lock and drop empty/null ones.
-  std::vector<std::unique_ptr<Table>> valid_chunks;
-  {
-    std::lock_guard<std::mutex> lock(chunks_mutex_);
-    DBCOMPILER_EXPECTS(!finalized_, "GlobalGroupbyOperator::finalize already called");
-    for (auto& chunk : chunks_) {
-      if (chunk && chunk->num_rows() > 0) { valid_chunks.push_back(std::move(chunk)); }
-    }
-    chunks_.clear();
+  // Size the table at ~2x the bound, or 2x the total row count when there is no bound, which keeps
+  // the load factor at or below 50%. The total must fit SizeType only when no cardinality bound is
+  // supplied, because then total_rows determines the hash-table capacity, which is represented by
+  // SizeType. With an explicit smaller cardinality bound, the combined input can exceed SizeType
+  // while the table still fits.
+  if (cardinality_upper_bound_ == 0) {
+    DBCOMPILER_EXPECTS(total_rows <= std::numeric_limits<SizeType>::max(),
+                       "GlobalGroupbyOperator total row count overflows SizeType; pass a "
+                       "cardinality_upper_bound smaller than the input row count");
   }
-
-  // All empty: produce an empty table carrying the output schema.
-  if (valid_chunks.empty()) {
-    result_ =
-      groupby::make_output_table(key_column_types_, output_agg_column_types_, 0, stream, mr);
-    finalized_ = true;
-    return;
-  }
-
-  // Each Slot records its group's representative row as (chunk_idx, row_idx) with chunk_idx packed
-  // into a uint16, so at most 65535 chunks can be distinguished.
-  DBCOMPILER_EXPECTS(valid_chunks.size() <= std::numeric_limits<uint16_t>::max(),
-                     "GlobalGroupbyOperator supports at most 65535 chunks",
-                     NotImplementedError);
-
-  // The shared table is sized from the combined row count, so guard the running sum against
-  // SizeType overflow.
-  SizeType total_rows = 0;
-  for (auto const& chunk : valid_chunks) {
-    DBCOMPILER_EXPECTS(total_rows <= std::numeric_limits<SizeType>::max() - chunk->num_rows(),
-                       "GlobalGroupbyOperator total row count overflows SizeType");
-    total_rows += chunk->num_rows();
-  }
-
-  // Size the open-addressed table at ~2x the selected cardinality upper bound. A zero bound uses
-  // the total row count, which guarantees a load factor no greater than 50%. Compute and align in
-  // 64 bits so an oversized user bound fails before narrowing to SizeType.
   SizeType const cardinality_upper_bound =
-    cardinality_upper_bound_ == 0 ? total_rows : cardinality_upper_bound_;
+    cardinality_upper_bound_ == 0 ? static_cast<SizeType>(total_rows) : cardinality_upper_bound_;
   constexpr std::uint64_t capacity_multiplier = 2;
   std::uint64_t const requested_capacity =
     static_cast<std::uint64_t>(cardinality_upper_bound) * capacity_multiplier;
 
+  // Align the capacity to whole 32-byte sectors so the kernels' in-sector probing wraps cleanly.
   constexpr std::size_t sector_bytes = 32;
   std::size_t const slot_size =
-    sizeof(hash_map::Slot) +
-    (kv_together_ ? align_up(static_cast<std::size_t>(agg_state_size_), sizeof(hash_map::Slot))
-                  : 0u);
+    kv_together_ ? packed_slot_size(agg_state_size_) : sizeof(hash_map::Slot);
   SizeType const capacity_alignment =
     sector_bytes % slot_size == 0 ? static_cast<SizeType>(sector_bytes / slot_size) : 1u;
   std::uint64_t const aligned_capacity =
@@ -303,23 +379,28 @@ void GlobalGroupbyOperator::finalize(rmm::cuda_stream_view stream,
     static_cast<std::uint64_t>(std::numeric_limits<SizeType>::max()) - (kv_together_ ? 1u : 0u);
   DBCOMPILER_EXPECTS(aligned_capacity > 0 && aligned_capacity <= max_capacity,
                      "GlobalGroupbyOperator hash-map capacity exceeds SizeType");
-  SizeType const capacity = static_cast<SizeType>(aligned_capacity);
+  return static_cast<SizeType>(aligned_capacity);
+}
 
-  std::unique_ptr<rmm::device_uvector<hash_map::Slot>> slots = nullptr;
-  if (!kv_together_) { slots = hash_map::alloc_init_hash_map(capacity, stream, mr); }
-  std::unique_ptr<rmm::device_buffer> slot_storage;
+std::unique_ptr<GlobalGroupbyOperator::HashTable> GlobalGroupbyOperator::make_hash_table(
+  SizeType capacity, rmm::cuda_stream_view stream, rmm::device_async_resource_ref mr) const
+{
+  auto table = std::make_unique<HashTable>(capacity, stream, mr);
   if (kv_together_) {
-    std::size_t const packed_slot_stride = slot_size;
+    // Keys and states share one slot array, with one extra slot for the all-ones key that would
+    // otherwise be indistinguishable from an empty slot.
+    std::size_t const slot_size          = packed_slot_size(agg_state_size_);
     SizeType const slot_storage_capacity = capacity + 1;
     DBCOMPILER_EXPECTS(static_cast<std::size_t>(slot_storage_capacity) <=
-                         std::numeric_limits<std::size_t>::max() / packed_slot_stride,
+                         std::numeric_limits<std::size_t>::max() / slot_size,
                        "GlobalGroupbyOperator packed hash-map allocation size overflows size_t");
-    slot_storage = std::make_unique<rmm::device_buffer>(
-      static_cast<std::size_t>(slot_storage_capacity) * packed_slot_stride, stream, mr);
+    table->slot_storage = std::make_unique<rmm::device_buffer>(
+      static_cast<std::size_t>(slot_storage_capacity) * slot_size, stream, mr);
 
     SizeType const grid_size =
-      divide_round_up(slot_storage_capacity, global_groupby_internal::block_size);
-    void* slot_storage_ptr             = slot_storage->data();
+      std::min(divide_round_up(slot_storage_capacity, global_groupby_internal::block_size),
+               global_groupby_internal::max_grid_size);
+    void* slot_storage_ptr             = table->slot_storage->data();
     SizeType slot_storage_capacity_arg = slot_storage_capacity;
     SizeType state_size_arg            = agg_state_size_;
     void* args[] = {&slot_storage_ptr, &slot_storage_capacity_arg, &state_size_arg};
@@ -335,10 +416,208 @@ void GlobalGroupbyOperator::finalize(rmm::cuda_stream_view stream,
                                      args,
                                      nullptr));
   } else {
-    slot_storage =
+    table->slots = hash_map::alloc_init_hash_map(capacity, stream, mr);
+    table->slot_storage =
       groupby::alloc_init_agg_states(code_->init_kernel(), capacity, agg_state_size_, stream, mr);
   }
-  rmm::device_scalar<SizeType> cardinality(0, stream, mr);
+  return table;
+}
+
+void GlobalGroupbyOperator::accumulate_chunk(Table const& chunk,
+                                             uint16_t chunk_idx,
+                                             ColumnLayoutResult& layout,
+                                             ColumnLayout const* chunk_layouts,
+                                             HashTable& table,
+                                             rmm::cuda_stream_view stream) const
+{
+  // The accumulate kernel's dynamic shared-memory opt-in is set once at compilation; here we only
+  // validate that this chunk's tile fits within it.
+  if (layout.tile_buffer_bytes > 0) {
+    int const smem_optin = max_shared_memory_per_block_optin();
+    DBCOMPILER_EXPECTS(layout.tile_buffer_bytes <= static_cast<std::size_t>(smem_optin),
+                       "GlobalGroupbyOperator: preload tile exceeds the per-block shared-memory "
+                       "limit; stage fewer/narrower columns or use a smaller tile_rows",
+                       NotImplementedError);
+  }
+
+  // chunk_idx tags each new slot with the chunk holding its representative row, and `chunk_layouts`
+  // lets the kernel read representatives from other chunks. The packed-key kernel ignores both.
+  SizeType const chunk_rows = chunk.num_rows();
+  SizeType const grid_size =
+    std::min(divide_round_up(chunk_rows, tile_rows_), global_groupby_internal::max_grid_size);
+  ColumnLayout const* chunk_layouts_ptr = chunk_layouts;
+  uint16_t chunk_idx_arg                = chunk_idx;
+  SizeType num_rows_arg                 = chunk_rows;
+  SizeType tile_rows_arg                = tile_rows_;
+  hash_map::Slot* slots_ptr             = table.slots ? table.slots->data() : nullptr;
+  SizeType capacity_arg                 = table.capacity;
+  void* slot_storage_ptr                = table.slot_storage->data();
+  SizeType state_size_arg               = agg_state_size_;
+  SizeType* cardinality_ptr             = table.cardinality.data();
+  void* args[]                          = {&layout.cols,
+                                           &chunk_layouts_ptr,
+                                           &chunk_idx_arg,
+                                           &num_rows_arg,
+                                           &tile_rows_arg,
+                                           &slots_ptr,
+                                           &capacity_arg,
+                                           &slot_storage_ptr,
+                                           &state_size_arg,
+                                           &cardinality_ptr};
+  DBCOMPILER_CU_TRY(cuLaunchKernel(code_->accumulate_kernel(),
+                                   grid_size,
+                                   1,
+                                   1,
+                                   global_groupby_internal::block_size,
+                                   1,
+                                   1,
+                                   static_cast<unsigned int>(layout.tile_buffer_bytes),
+                                   stream.value(),
+                                   args,
+                                   nullptr));
+}
+
+std::unique_ptr<Table> GlobalGroupbyOperator::extract_groups(
+  HashTable const& table,
+  SizeType output_cardinality,
+  ColumnLayout const* chunk_layouts,
+  rmm::cuda_stream_view stream,
+  rmm::device_async_resource_ref mr) const
+{
+  // One output row per occupied slot. The kernel block-scans occupied slots to assign compact row
+  // indices, then writes each group's key (unpacked from the slot, or read from its representative
+  // row) and aggregates.
+  auto output = groupby::make_output_table(
+    key_column_types_, output_agg_column_types_, output_cardinality, stream, mr);
+  auto const output_cols_owner = output->mutable_column_layout(stream, mr);
+  void* const* output_cols     = output_cols_owner->data();
+  rmm::device_scalar<SizeType> output_count(0, stream, mr);
+  SizeType const slot_storage_capacity = kv_together_ ? table.capacity + 1 : table.capacity;
+
+  SizeType const grid_size =
+    std::min(divide_round_up(slot_storage_capacity, global_groupby_internal::block_size),
+             global_groupby_internal::max_grid_size);
+  hash_map::Slot const* slots_ptr       = table.slots ? table.slots->data() : nullptr;
+  SizeType capacity_arg                 = table.capacity;
+  void const* slot_storage_ptr          = table.slot_storage->data();
+  SizeType state_size_arg               = agg_state_size_;
+  ColumnLayout const* chunk_layouts_ptr = chunk_layouts;
+  SizeType* output_count_ptr            = output_count.data();
+  void* args[]                          = {&slots_ptr,
+                                           &capacity_arg,
+                                           &slot_storage_ptr,
+                                           &state_size_arg,
+                                           &chunk_layouts_ptr,
+                                           &output_cols,
+                                           &output_count_ptr};
+  DBCOMPILER_CU_TRY(cuLaunchKernel(code_->extract_kernel(),
+                                   grid_size,
+                                   1,
+                                   1,
+                                   global_groupby_internal::block_size,
+                                   1,
+                                   1,
+                                   0,
+                                   stream.value(),
+                                   args,
+                                   nullptr));
+
+#ifndef NDEBUG
+  // The extract kernel must emit exactly the group count the accumulate phase reported.
+  SizeType const debug_count = output_count.value(stream);
+  assert(debug_count == output_cardinality);
+#endif
+  return output;
+}
+
+void GlobalGroupbyOperator::finalize(rmm::cuda_stream_view stream,
+                                     rmm::device_async_resource_ref mr)
+{
+  if (accumulate_eagerly_) {
+    finalize_eager(stream, mr);
+  } else {
+    finalize_deferred(stream, mr);
+  }
+}
+
+void GlobalGroupbyOperator::finalize_eager(rmm::cuda_stream_view stream,
+                                           rmm::device_async_resource_ref mr)
+{
+  // The chunks were accumulated in execute(); only the extract is left.
+  std::unique_ptr<HashTable> table;
+  {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    DBCOMPILER_EXPECTS(!finalized_, "GlobalGroupbyOperator::finalize already called");
+    finalized_ = true;
+    table      = std::move(table_);
+  }
+
+  // No non-empty chunk arrived: produce an empty table carrying the output schema.
+  if (table == nullptr) {
+    result_ =
+      groupby::make_output_table(key_column_types_, output_agg_column_types_, 0, stream, mr);
+    return;
+  }
+
+  // Accumulate launches may still be queued on other streams; order the extract behind all of
+  // them.
+  for (CudaEvent const& accumulated : table->accumulated) {
+    accumulated.stream_wait(stream);
+  }
+
+  // An empty result short-circuits the rest. Reading the count synchronizes `stream`, so dropping
+  // the table on return is safe.
+  SizeType const output_cardinality = table->cardinality.value(stream);
+  if (output_cardinality == 0) {
+    result_ =
+      groupby::make_output_table(key_column_types_, output_agg_column_types_, 0, stream, mr);
+    return;
+  }
+
+  std::unique_ptr<Table> output =
+    extract_groups(*table, output_cardinality, /*chunk_layouts=*/nullptr, stream, mr);
+
+  // The hash table may have been created on another stream, so finish reading it on `stream` before
+  // it goes out of scope.
+  stream.synchronize();
+  result_ = std::move(output);
+}
+
+void GlobalGroupbyOperator::finalize_deferred(rmm::cuda_stream_view stream,
+                                              rmm::device_async_resource_ref mr)
+{
+  // Build one hash table over every buffered chunk, accumulate them all, then extract.
+
+  // Take the buffered chunks under the lock and drop empty/null ones.
+  std::vector<std::unique_ptr<Table>> valid_chunks;
+  {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    DBCOMPILER_EXPECTS(!finalized_, "GlobalGroupbyOperator::finalize already called");
+    finalized_ = true;
+    for (auto& chunk : chunks_) {
+      if (chunk && chunk->num_rows() > 0) { valid_chunks.push_back(std::move(chunk)); }
+    }
+    chunks_.clear();
+  }
+
+  // All empty: produce an empty table carrying the output schema.
+  if (valid_chunks.empty()) {
+    result_ =
+      groupby::make_output_table(key_column_types_, output_agg_column_types_, 0, stream, mr);
+    return;
+  }
+
+  // Each Slot records its group's representative row as (chunk_idx, row_idx) with chunk_idx packed
+  // into a uint16, so at most 65535 chunks can be distinguished.
+  DBCOMPILER_EXPECTS(valid_chunks.size() <= std::numeric_limits<uint16_t>::max(),
+                     "GlobalGroupbyOperator supports at most 65535 chunks",
+                     NotImplementedError);
+
+  std::uint64_t total_rows = 0;
+  for (auto const& chunk : valid_chunks) {
+    total_rows += chunk->num_rows();
+  }
+  std::unique_ptr<HashTable> table = make_hash_table(hash_table_capacity(total_rows), stream, mr);
 
   uint16_t const num_chunks = static_cast<uint16_t>(valid_chunks.size());
 
@@ -351,120 +630,43 @@ void GlobalGroupbyOperator::finalize(rmm::cuda_stream_view stream,
   // chunk's layout.
   std::vector<ColumnLayoutResult> host_layouts(num_chunks);
   std::vector<ColumnLayout> host_layout_descriptors(num_chunks);
-  std::size_t max_tile_buffer_bytes = 0;
   for (uint16_t chunk_idx = 0; chunk_idx < num_chunks; ++chunk_idx) {
     host_layouts[chunk_idx] =
       valid_chunks[chunk_idx]->column_layout(code_->preload_columns(), tile_rows_, stream);
     host_layout_descriptors[chunk_idx] = host_layouts[chunk_idx].cols;
-    max_tile_buffer_bytes =
-      std::max(max_tile_buffer_bytes, host_layouts[chunk_idx].tile_buffer_bytes);
   }
   auto chunk_layouts_device = copy_to_device(host_layout_descriptors, stream, mr);
 
-  // The accumulate kernel's dynamic shared-memory opt-in is set once at construction; here we only
-  // validate that the largest chunk's tile fits within it (per-launch sizes below are <= this).
-  if (max_tile_buffer_bytes > 0) {
-    int const smem_optin = max_shared_memory_per_block_optin();
-    DBCOMPILER_EXPECTS(max_tile_buffer_bytes <= static_cast<std::size_t>(smem_optin),
-                       "GlobalGroupbyOperator: preload tile exceeds the per-block shared-memory "
-                       "limit; stage fewer/narrower columns or use a smaller tile_rows",
-                       NotImplementedError);
+  // Accumulate every chunk into the shared table.
+  for (uint16_t chunk_idx = 0; chunk_idx < num_chunks; ++chunk_idx) {
+    accumulate_chunk(*valid_chunks[chunk_idx],
+                     chunk_idx,
+                     host_layouts[chunk_idx],
+                     chunk_layouts_device->data(),
+                     *table,
+                     stream);
   }
 
-  // Accumulate every chunk into the shared table. The accumulate kernel runs once per chunk and is
-  // tagged with chunk_idx, so each new slot records which chunk its representative row lives in.
-  for (uint16_t chunk_idx = 0; chunk_idx < num_chunks; ++chunk_idx) {
-    SizeType const chunk_rows = valid_chunks[chunk_idx]->num_rows();
-    SizeType const grid_size =
-      std::min(divide_round_up(chunk_rows, tile_rows_), global_groupby_internal::max_grid_size);
-
-    ColumnLayout const* chunk_layouts_ptr = chunk_layouts_device->data();
-    uint16_t chunk_idx_arg                = chunk_idx;
-    SizeType num_rows_arg                 = chunk_rows;
-    SizeType tile_rows_arg                = tile_rows_;
-    hash_map::Slot* slots_ptr             = kv_together_ ? nullptr : slots->data();
-    SizeType capacity_arg                 = capacity;
-    void* slot_storage_ptr                = slot_storage->data();
-    SizeType state_size_arg               = agg_state_size_;
-    SizeType* cardinality_ptr             = cardinality.data();
-    void* args[]                          = {&host_layout_descriptors[chunk_idx],
-                                             &chunk_layouts_ptr,
-                                             &chunk_idx_arg,
-                                             &num_rows_arg,
-                                             &tile_rows_arg,
-                                             &slots_ptr,
-                                             &capacity_arg,
-                                             &slot_storage_ptr,
-                                             &state_size_arg,
-                                             &cardinality_ptr};
-    DBCOMPILER_CU_TRY(
-      cuLaunchKernel(code_->accumulate_kernel(),
-                     grid_size,
-                     1,
-                     1,
-                     global_groupby_internal::block_size,
-                     1,
-                     1,
-                     static_cast<unsigned int>(host_layouts[chunk_idx].tile_buffer_bytes),
-                     stream.value(),
-                     args,
-                     nullptr));
+  // With packed keys nothing reads the chunks after accumulation, so release them before allocating
+  // the output to be memory efficient. The kernels still read them on `stream`, so the release is
+  // ordered after them.
+  if (kv_together_) {
+    for (auto& chunk : valid_chunks) {
+      order_release_after(*chunk, stream);
+    }
+    valid_chunks.clear();
   }
 
   // Number of distinct groups found across all chunks; an empty result short-circuits the rest.
-  SizeType const output_cardinality = cardinality.value(stream);
+  SizeType const output_cardinality = table->cardinality.value(stream);
   if (output_cardinality == 0) {
     result_ =
       groupby::make_output_table(key_column_types_, output_agg_column_types_, 0, stream, mr);
-    finalized_ = true;
     return;
   }
 
-  // Extract one row per occupied slot into a table sized to the exact group count. The kernel
-  // block-scans occupied slots to assign compact output row indices, then calls aggregate_extract
-  // with each slot's representative (chunk, row) to write the key and aggregate columns.
-  auto output = groupby::make_output_table(
-    key_column_types_, output_agg_column_types_, output_cardinality, stream, mr);
-  auto const output_cols_owner = output->mutable_column_layout(stream, mr);
-  void* const* output_cols     = output_cols_owner->data();
-  rmm::device_scalar<SizeType> output_count(0, stream, mr);
-  SizeType const slot_storage_capacity = kv_together_ ? capacity + 1 : capacity;
-
-  {
-    SizeType const grid_size =
-      std::min(divide_round_up(slot_storage_capacity, global_groupby_internal::block_size),
-               global_groupby_internal::max_grid_size);
-    hash_map::Slot const* slots_ptr       = kv_together_ ? nullptr : slots->data();
-    SizeType capacity_arg                 = capacity;
-    void const* slot_storage_ptr          = slot_storage->data();
-    SizeType state_size_arg               = agg_state_size_;
-    ColumnLayout const* chunk_layouts_ptr = chunk_layouts_device->data();
-    SizeType* output_count_ptr            = output_count.data();
-    void* args[]                          = {&slots_ptr,
-                                             &capacity_arg,
-                                             &slot_storage_ptr,
-                                             &state_size_arg,
-                                             &chunk_layouts_ptr,
-                                             &output_cols,
-                                             &output_count_ptr};
-    DBCOMPILER_CU_TRY(cuLaunchKernel(code_->extract_kernel(),
-                                     grid_size,
-                                     1,
-                                     1,
-                                     global_groupby_internal::block_size,
-                                     1,
-                                     1,
-                                     0,
-                                     stream.value(),
-                                     args,
-                                     nullptr));
-  }
-
-#ifndef NDEBUG
-  // The extract kernel must emit exactly the group count the accumulate phase reported.
-  SizeType const debug_count = output_count.value(stream);
-  assert(debug_count == output_cardinality);
-#endif
+  std::unique_ptr<Table> output =
+    extract_groups(*table, output_cardinality, chunk_layouts_device->data(), stream, mr);
 
   // For STRING keys, aggregate_extract cannot emit a finalized StringView: a group's
   // representative row may come from any stored chunk, each chunk has its own varlen buffer, and
@@ -504,8 +706,7 @@ void GlobalGroupbyOperator::finalize(rmm::cuda_stream_view stream,
   }
 
   stream.synchronize();
-  result_    = std::move(output);
-  finalized_ = true;
+  result_ = std::move(output);
 }
 
 std::unique_ptr<Table> GlobalGroupbyOperator::release_result()

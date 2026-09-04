@@ -48,7 +48,6 @@
 #include <cudf/interop.hpp>
 #include <cudf/table/table.hpp>
 
-#include <rmm/cuda_device.hpp>
 #include <rmm/cuda_stream_view.hpp>
 #include <rmm/mr/failure_callback_resource_adaptor.hpp>
 #include <rmm/mr/pinned_host_memory_resource.hpp>
@@ -156,13 +155,14 @@ class Session {
   using DevicePool                  = dbcompiler::CappedCudaAsyncMemoryResource;
   using CacheEvictingDeviceResource = rmm::mr::failure_callback_resource_adaptor<DevicePool>;
 
-  Session(int32_t pool_percent_of_free_memory, int32_t device_cache_percent_of_pool)
+  Session(int32_t pool_percent_of_total_memory, int32_t device_cache_percent_of_pool)
   {
     DBCOMPILER_CUDA_TRY(cudaFree(nullptr));
     dbcompiler::initialize_jit_compiler();
     DBCOMPILER_EXPECTS(device_cache_percent_of_pool >= 0 && device_cache_percent_of_pool <= 100,
                        "Session: device_cache_percent_of_pool must be between 0 and 100");
-    std::size_t const pool_bytes = rmm::percent_of_free_device_memory(pool_percent_of_free_memory);
+    std::size_t const pool_bytes =
+      dbcompiler::percent_of_total_device_memory(pool_percent_of_total_memory);
     // Independent cache evictions can fragment a free-list pool. A capped CUDA async pool
     // retains freed memory for reuse while limiting the session's device-memory consumption.
     pool_mr_ = std::make_unique<DevicePool>(pool_bytes);
@@ -858,7 +858,7 @@ NB_MODULE(_native, m)
   // ----------------------------------------------------------------------------- Session / query
   nb::class_<Session>(m, "Session")
     .def(nb::init<int32_t, int32_t>(),
-         "pool_percent_of_free_memory"_a  = 90,
+         "pool_percent_of_total_memory"_a = 90,
          "device_cache_percent_of_pool"_a = 80)
     .def("cache_stats",
          [](Session& self) {

@@ -46,7 +46,7 @@ frame = result.to_cudf(plan.result_column_names)
 
 `Session` owns the states for the lifetime of a query: the catalog schema and data, JIT initialization, the CUDA stream, and the device memory resource. Making that state explicit avoids process-wide catalogs and hidden allocator choices, and it gives every compiled query and result a clear owner.
 
-A session reserves an RMM device pool when it is created. By default, the initial pool uses 50% of free device memory and can grow as needed.
+A session reserves a capped RMM device pool when it is created. By default, the pool uses 90% of total device memory and leaves 10% for external allocators.
 
 Tables have separate registration and loading concepts because compilation needs a schema, not data. `register_table()` is enough to make a plan type-checkable, so an application may compile after registering a schema but before loading its data. `load_parquet()` is the convenience path for the in-memory benchmarks that optionally registers a schema and then populates the table in the catalog. A build configured with `DBCOMPILER_ENABLE_PARQUET=ON` also provides `register_file_table()`: it validates NVCOMP-Parquet metadata but leaves the data on disk, and every execution streams one row group at a time through pinned host staging into device consumption. In the snippet above, `load_parquet()` first registers status and price in the session catalog, then loads their data.
 

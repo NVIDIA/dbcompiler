@@ -1089,7 +1089,7 @@ int main(int argc, char** argv)
   }
 
   // Device pool for the cuDF reads and the compression scratch.
-  std::size_t const pool_bytes = rmm::percent_of_free_device_memory(90);
+  std::size_t const pool_bytes = dbcompiler::percent_of_total_device_memory(90);
   dbcompiler::CappedCudaAsyncMemoryResource pool_mr{pool_bytes};
   rmm::mr::set_current_device_resource(&pool_mr);
   rmm::mr::set_current_device_resource_ref(pool_mr);

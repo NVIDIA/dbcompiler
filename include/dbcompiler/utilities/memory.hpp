@@ -28,6 +28,19 @@
 namespace dbcompiler {
 
 /**
+ * @brief Returns a percentage of the current device's total memory.
+ *
+ * The result is rounded down to RMM's CUDA allocation alignment. Using total memory keeps
+ * reclaimable operating-system allocations, such as Linux page cache in NUMA-exposed GH200 HBM,
+ * from reducing a fixed pool's capacity.
+ *
+ * @param[in] percent Percentage of total memory. Must be in `(0, 100]`.
+ * @return Requested number of bytes, rounded down to the CUDA allocation alignment.
+ * @throws LogicError if `percent` is outside `(0, 100]`.
+ */
+[[nodiscard]] std::size_t percent_of_total_device_memory(int percent);
+
+/**
  * @brief CUDA stream-ordered memory resource capped at `pool_bytes`.
  *
  * The same pool_bytes value is used for all of the pool's initial, release-threshold, and maximum

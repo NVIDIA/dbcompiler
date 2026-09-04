@@ -13,6 +13,7 @@
 #include <dbcompiler/error.hpp>
 #include <dbcompiler/utilities/memory.hpp>
 
+#include <rmm/aligned.hpp>
 #include <rmm/cuda_device.hpp>
 #include <rmm/detail/error.hpp>
 #include <rmm/detail/runtime_capabilities.hpp>
@@ -24,6 +25,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <utility>
 
 namespace dbcompiler {
 
@@ -62,6 +64,19 @@ class CudaPoolHandle {
 };
 
 }  // namespace
+
+std::size_t percent_of_total_device_memory(int percent)
+{
+  DBCOMPILER_EXPECTS(percent > 0 && percent <= 100,
+                     "percent_of_total_device_memory: percent must be in (0, 100]");
+
+  std::pair<std::size_t, std::size_t> const device_memory = rmm::available_device_memory();
+  std::size_t const total_bytes                           = device_memory.second;
+  std::size_t const requested_bytes =
+    (total_bytes / 100) * static_cast<std::size_t>(percent) +
+    ((total_bytes % 100) * static_cast<std::size_t>(percent)) / 100;
+  return rmm::align_down(requested_bytes, rmm::CUDA_ALLOCATION_ALIGNMENT);
+}
 
 struct CappedCudaAsyncMemoryResource::Impl {
   explicit Impl(std::size_t pool_bytes) : pool(pool_bytes), resource(pool.get())

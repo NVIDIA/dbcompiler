@@ -32,6 +32,8 @@
 #include <dbcompiler/types.hpp>
 #include <dbcompiler/utilities/memory.hpp>
 
+#include <rmm/aligned.hpp>
+#include <rmm/cuda_device.hpp>
 #include <rmm/cuda_stream.hpp>
 #include <rmm/device_buffer.hpp>
 #include <rmm/mr/failure_callback_resource_adaptor.hpp>
@@ -49,6 +51,7 @@
 #include <numeric>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -62,6 +65,22 @@ using LimitedDevicePool     = rmm::mr::limiting_resource_adaptor<DevicePool>;
 using CacheEvictingResource = rmm::mr::failure_callback_resource_adaptor<LimitedDevicePool>;
 
 constexpr std::size_t mebibyte = std::size_t{1} << 20;
+
+TEST(PercentOfTotalDeviceMemoryTest, UsesTotalDeviceMemory)
+{
+  std::pair<std::size_t, std::size_t> const device_memory = rmm::available_device_memory();
+  std::size_t const total_bytes                           = device_memory.second;
+  std::size_t const expected_bytes                        = rmm::align_down(
+    (total_bytes / 100) * 90 + ((total_bytes % 100) * 90) / 100, rmm::CUDA_ALLOCATION_ALIGNMENT);
+
+  EXPECT_EQ(percent_of_total_device_memory(90), expected_bytes);
+}
+
+TEST(PercentOfTotalDeviceMemoryTest, RejectsInvalidPercentages)
+{
+  EXPECT_THROW(static_cast<void>(percent_of_total_device_memory(0)), LogicError);
+  EXPECT_THROW(static_cast<void>(percent_of_total_device_memory(101)), LogicError);
+}
 
 TEST(CappedCudaAsyncMemoryResourceTest, EnforcesRequestedCap)
 {

@@ -136,21 +136,21 @@ class Session:
 
     def __init__(
         self,
-        pool_percent_of_free_memory: int = 90,
+        pool_percent_of_total_memory: int = 90,
         device_cache_percent_of_pool: int = 80,
     ):
         """Configure the device-memory pool and input-cache budget.
 
         Args:
-            pool_percent_of_free_memory: Percentage of currently free device memory assigned to the
-                session pool. The default leaves 10% for external allocators such as cudf.
+            pool_percent_of_total_memory: Percentage of total device memory assigned to the session
+                pool. The default leaves 10% for external allocators such as cudf.
             device_cache_percent_of_pool: Percentage of the session pool available to input buffers
                 cached for :class:`~dbcompiler.plan.TableScanNode`. Set to 0 to disable caching.
                 Pinned entries cannot be evicted, so this value must leave enough pool capacity for
                 query scratch.
         """
         self._core = dbcompiler._native.Session(
-            pool_percent_of_free_memory, device_cache_percent_of_pool
+            pool_percent_of_total_memory, device_cache_percent_of_pool
         )
 
     def cache_stats(self) -> dict[str, int]:

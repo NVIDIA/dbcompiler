@@ -28,7 +28,7 @@ import dbcompiler as dbc
 import tpch
 
 
-workload_query_numbers = (1, 2, 3, 4, 5, 6, 7, 8, 9, 12, 14, 15, 17, 19, 20, 21)
+workload_query_numbers = (1, 2, 3, 4, 5, 6, 7, 8, 9, 12, 14, 15, 17, 18, 19, 20, 21)
 default_num_rounds = 4
 cache_counter_names = ("hits", "misses", "evictions", "fallbacks")
 

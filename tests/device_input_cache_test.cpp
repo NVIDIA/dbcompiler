@@ -842,8 +842,14 @@ TEST_F(QueryPoolTest, CachedLongStringKeysMatchUncachedResults)
   };
 
   auto read_region_sums = [&](Table& result) {
-    result.column(0)->materialize(stream(), mr(), AccessClass::plain);
-    result.column(1)->materialize(stream(), mr(), AccessClass::plain);
+    result.column(0)->materialize(stream(),
+                                  mr(),
+                                  dbcompiler::MaterializationTarget{dbcompiler::AccessClass::plain,
+                                                                    dbcompiler::RowLayout::dense});
+    result.column(1)->materialize(stream(),
+                                  mr(),
+                                  dbcompiler::MaterializationTarget{dbcompiler::AccessClass::plain,
+                                                                    dbcompiler::RowLayout::dense});
     std::vector<std::string> const keys =
       read_strings(result.column(0), result.num_rows(), stream(), mr());
     std::vector<std::int64_t> const sums =
@@ -938,8 +944,14 @@ TEST_F(QueryPoolTest, CachedStringsRetainedAcrossPipelinesMatchUncachedResults)
   };
 
   auto read_priority_counts = [&](Table& result) {
-    result.column(0)->materialize(stream(), mr(), AccessClass::plain);
-    result.column(1)->materialize(stream(), mr(), AccessClass::plain);
+    result.column(0)->materialize(stream(),
+                                  mr(),
+                                  dbcompiler::MaterializationTarget{dbcompiler::AccessClass::plain,
+                                                                    dbcompiler::RowLayout::dense});
+    result.column(1)->materialize(stream(),
+                                  mr(),
+                                  dbcompiler::MaterializationTarget{dbcompiler::AccessClass::plain,
+                                                                    dbcompiler::RowLayout::dense});
     std::vector<std::string> const keys =
       read_strings(result.column(0), result.num_rows(), stream(), mr());
     std::vector<std::int64_t> const counts =

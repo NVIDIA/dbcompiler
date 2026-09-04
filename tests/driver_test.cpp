@@ -507,8 +507,14 @@ TEST_F(DriverTest, ExecutesBuildLeftSemiJoinThroughPhysicalPipelines)
     stream().synchronize();
     ASSERT_NE(result, nullptr);
     ASSERT_EQ(result->num_rows(), 2);
-    result->column(0)->materialize(stream(), mr(), AccessClass::plain);
-    result->column(1)->materialize(stream(), mr(), AccessClass::plain);
+    result->column(0)->materialize(stream(),
+                                   mr(),
+                                   dbcompiler::MaterializationTarget{dbcompiler::AccessClass::plain,
+                                                                     dbcompiler::RowLayout::dense});
+    result->column(1)->materialize(stream(),
+                                   mr(),
+                                   dbcompiler::MaterializationTarget{dbcompiler::AccessClass::plain,
+                                                                     dbcompiler::RowLayout::dense});
     EXPECT_EQ(read_strings(result->column(0), 2, stream(), mr()),
               (std::vector<std::string>{"1-URGENT", "2-HIGH"}));
     EXPECT_EQ(read_column<int64_t>(result->column(1), 2, stream()), (std::vector<int64_t>{2, 1}));
@@ -525,7 +531,11 @@ TEST_F(DriverTest, ExecutesBuildLeftSemiJoinThroughPhysicalPipelines)
   ASSERT_NE(direct_result, nullptr);
   ASSERT_EQ(direct_result->num_rows(), 3);
   for (SizeType column_idx = 0; column_idx < direct_result->num_columns(); ++column_idx) {
-    direct_result->column(column_idx)->materialize(stream(), mr(), AccessClass::plain);
+    direct_result->column(column_idx)
+      ->materialize(stream(),
+                    mr(),
+                    dbcompiler::MaterializationTarget{dbcompiler::AccessClass::plain,
+                                                      dbcompiler::RowLayout::dense});
   }
   EXPECT_EQ(read_column<int64_t>(direct_result->column(0), 3, stream()),
             (std::vector<int64_t>{1, 3, 6}));

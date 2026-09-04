@@ -84,18 +84,31 @@ void gather_fixed_width(void const* src,
                         std::size_t width,
                         rmm::cuda_stream_view stream)
 {
+  detail::PlainPositionReader const positions{indices};
   switch (width) {
     case 1:
-      detail::launch_gather<uint8_t>(
-        static_cast<uint8_t const*>(src), indices, static_cast<uint8_t*>(dst), num_rows, stream);
+      detail::launch_gather<std::uint8_t>(
+        detail::PlainValueReader<std::uint8_t>{static_cast<std::uint8_t const*>(src)},
+        positions,
+        static_cast<std::uint8_t*>(dst),
+        num_rows,
+        stream);
       break;
     case 4:
-      detail::launch_gather<uint32_t>(
-        static_cast<uint32_t const*>(src), indices, static_cast<uint32_t*>(dst), num_rows, stream);
+      detail::launch_gather<std::uint32_t>(
+        detail::PlainValueReader<std::uint32_t>{static_cast<std::uint32_t const*>(src)},
+        positions,
+        static_cast<std::uint32_t*>(dst),
+        num_rows,
+        stream);
       break;
     case 8:
-      detail::launch_gather<uint64_t>(
-        static_cast<uint64_t const*>(src), indices, static_cast<uint64_t*>(dst), num_rows, stream);
+      detail::launch_gather<std::uint64_t>(
+        detail::PlainValueReader<std::uint64_t>{static_cast<std::uint64_t const*>(src)},
+        positions,
+        static_cast<std::uint64_t*>(dst),
+        num_rows,
+        stream);
       break;
     default:
       throw NotImplementedError{
@@ -181,11 +194,13 @@ std::unique_ptr<Column> materialize_column(std::vector<Column const*> const& chu
       validity_dst = static_cast<uint8_t*>(output_validity->data()) + data_offset;
       if (chunk->has_validity_mask()) {
         if (has_pos_list) {
-          detail::launch_gather<uint8_t>(static_cast<uint8_t const*>(chunk->validity()),
-                                         indices,
-                                         validity_dst,
-                                         chunk_rows,
-                                         stream);
+          detail::launch_gather<std::uint8_t>(
+            detail::PlainValueReader<std::uint8_t>{
+              static_cast<std::uint8_t const*>(chunk->validity())},
+            detail::PlainPositionReader{indices},
+            validity_dst,
+            chunk_rows,
+            stream);
         } else {
           DBCOMPILER_CUDA_TRY(cudaMemcpyAsync(validity_dst,
                                               chunk->validity(),

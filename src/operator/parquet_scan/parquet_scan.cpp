@@ -596,7 +596,9 @@ std::unique_ptr<Column> ParquetScanOperator::decode_column(SizeType row_group_id
 
   // This first version exposes the same dense scan contract for both layouts. Future execution
   // paths can omit this gather and consume the dictionary values and codes directly.
-  if (has_dictionary) { column->materialize(stream, mr, AccessClass::plain); }
+  if (has_dictionary) {
+    column->materialize(stream, mr, MaterializationTarget{AccessClass::plain, RowLayout::dense});
+  }
 
   return column;
 }

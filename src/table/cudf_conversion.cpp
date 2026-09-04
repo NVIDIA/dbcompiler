@@ -222,7 +222,10 @@ std::unique_ptr<cudf::table> to_cudf(std::unique_ptr<Table> table,
       bool const view_sliceable =
         !column->is_data_compressed() &&
         (column->pos_list() == nullptr || !column->pos_list()->is_compressed());
-      if (!view_sliceable) { column->materialize(stream, mr, AccessClass::plain); }
+      if (!view_sliceable) {
+        column->materialize(
+          stream, mr, MaterializationTarget{AccessClass::plain, RowLayout::dense});
+      }
     }
 
     std::vector<SizeType> projection(table->num_columns());
@@ -246,7 +249,7 @@ std::unique_ptr<cudf::table> to_cudf(std::unique_ptr<Table> table,
       // not copy or scan the characters belonging to rows outside the slice.
       column->gather_varlen(stream, mr);
     } else {
-      column->materialize(stream, mr, AccessClass::plain);
+      column->materialize(stream, mr, MaterializationTarget{AccessClass::plain, RowLayout::dense});
     }
   }
 

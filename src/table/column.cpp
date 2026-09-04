@@ -300,39 +300,6 @@ void Column::decode_rle_run_values(rmm::cuda_stream_view stream,
   data_.replace_subtree(rle_run_values_offset, std::move(values));
 }
 
-void Column::decode_rle_to_pos_list(rmm::cuda_stream_view stream, rmm::device_async_resource_ref mr)
-{
-  DBCOMPILER_EXPECTS(data_.spec().kind() == CodecKind::rle,
-                     "Column::decode_rle_to_pos_list: column is not RLE-encoded");
-  DBCOMPILER_EXPECTS(type_.type_id() == DataType::INT64,
-                     "Column::decode_rle_to_pos_list: RLE decode supports only INT64 columns",
-                     NotImplementedError);
-  // The binary search below lands on an arbitrary boundary, so delta-bitpacked ones are restored
-  // first. This is the column's first use of them, and afterwards it is an ordinary RLE tree.
-  decode_rle_run_ends(stream, mr);
-
-  unsigned int const num_runs = data_.slot(rle_node_offset).metadata.rle.num_runs;
-
-  // Map each logical row to its run; null row indices represent the dense identity mapping.
-  SizeType const* const row_indices = pos_list_ == nullptr ? nullptr : pos_list_->indices();
-  auto run_index_pos_list           = PositionList::from_device_uvector(gather_rle_run_indices(
-    static_cast<SizeType const*>(data_.slot(rle_run_ends_offset).buffer.data()),
-    num_runs,
-    row_indices,
-    num_rows_,
-    stream,
-    mr));
-
-  // Peel the run values out without copying them, preserving their codec for the later gather. The
-  // gather above still reads the boundaries on `stream`, so order their release after it first.
-  data_.set_stream(stream);
-  data_ = data_.release_subtree(rle_run_values_offset);
-
-  // The gather above still reads the old indices too; order their release after it as well.
-  if (pos_list_ != nullptr) { pos_list_->set_stream(stream); }
-  pos_list_ = std::move(run_index_pos_list);
-}
-
 void Column::reindex(std::shared_ptr<PositionList> pos_list)
 {
   DBCOMPILER_EXPECTS(pos_list != nullptr, "reindex: pos_list must not be null");

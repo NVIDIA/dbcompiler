@@ -13,6 +13,7 @@
 #include "test_utils.hpp"
 
 #include <dbcompiler/compression/codec_spec.hpp>
+#include <dbcompiler/compression/linear.hpp>
 #include <dbcompiler/compression/materialization_plan.hpp>
 #include <dbcompiler/compression/rle.hpp>
 #include <dbcompiler/compression/for_bitpack.hpp>
@@ -269,47 +270,88 @@ TEST_F(RleTest, DecodingRleWritesEachRunsValueAcrossItsRows)
 
 TEST_F(RleTest, MaterializingForAGatherMeetsAtTheThresholdAndAgreesOnTheValues)
 {
-  // 50 runs of four rows whose run values stay encoded, behind a position list naming a prefix of
-  // the rows: the shape a filter leaves, and the one case the runtime decides for itself because no
-  // generated read both follows a position list and decodes what it lands on. 40% of 200 rows is
-  // 80, so 79 named rows search the boundaries and 80 decode every row.
+  // 50 runs of four rows behind a position list naming a prefix of the rows: the shape a filter
+  // leaves. The strategy depends only on selectivity, whether run values are plain or encoded. 40%
+  // of 200 rows is 80, so 79 named rows search the boundaries and 80 decode every row.
   std::vector<int64_t> const physical = make_runs(50, 4);
-  std::shared_ptr<PositionList> named_by_the_filter;
 
-  auto materialize_for_gather = [&](SizeType named) {
-    auto column = std::make_unique<Column>(
-      DataType{DataType::INT64},
-      static_cast<SizeType>(physical.size()),
-      encode(physical, stream(), mr(), /*delta_run_ends=*/false, /*packed_run_values=*/true));
-    named_by_the_filter = make_pos_list(first_rows(named), stream(), mr());
-    column->reindex(named_by_the_filter);
+  for (bool const packed_run_values : {false, true}) {
+    std::shared_ptr<PositionList> named_by_the_filter;
+    auto materialize_for_gather = [&](SizeType named) {
+      auto column = std::make_unique<Column>(DataType{DataType::INT64},
+                                             static_cast<SizeType>(physical.size()),
+                                             encode(physical,
+                                                    stream(),
+                                                    mr(),
+                                                    /*delta_run_ends=*/false,
+                                                    /*packed_run_values=*/packed_run_values));
+      named_by_the_filter = make_pos_list(first_rows(named), stream(), mr());
+      column->reindex(named_by_the_filter);
 
-    dbcompiler::MaterializationPlan const plan = dbcompiler::plan_materialization(
-      column->type(), column->encoding(), AccessClass::random, "RleTest");
-    EXPECT_EQ(plan.actions,
-              std::vector{dbcompiler::MaterializationAction::materialize_rle_for_random_access});
-    column->materialize(stream(), mr(), AccessClass::random);
-    stream().synchronize();
-    // Generated code is compiled against the planned shape before either branch has been chosen,
-    // so whichever one ran has to have landed on it.
-    EXPECT_EQ(column->encoding(), plan.result);
-    return column;
-  };
+      dbcompiler::MaterializationPlan const plan = dbcompiler::plan_materialization(
+        column->type(),
+        column->encoding(),
+        dbcompiler::MaterializationTarget{dbcompiler::AccessClass::random,
+                                          dbcompiler::RowLayout::positioned},
+        "RleTest");
+      column->materialize(stream(),
+                          mr(),
+                          dbcompiler::MaterializationTarget{dbcompiler::AccessClass::random,
+                                                            dbcompiler::RowLayout::positioned});
+      stream().synchronize();
+      // Generated code is compiled against the planned shape before either branch has been chosen,
+      // so whichever one ran has to have landed on it.
+      EXPECT_EQ(column->encoding(), plan.result);
+      return column;
+    };
 
-  // Below the threshold the values stay one per run, behind a position list naming those runs.
-  std::unique_ptr<Column> searched = materialize_for_gather(79);
-  EXPECT_EQ(stored_values(*searched), 50u);
-  EXPECT_EQ(resolved_values(*searched, stream()),
-            std::vector<int64_t>(physical.begin(), physical.begin() + 79));
+    // Below the threshold the values stay one per run, behind a position list naming those runs.
+    std::unique_ptr<Column> searched = materialize_for_gather(79);
+    EXPECT_EQ(stored_values(*searched), 50u);
+    EXPECT_EQ(resolved_values(*searched, stream()),
+              std::vector<int64_t>(physical.begin(), physical.begin() + 79));
 
-  // At it every run is decoded into a value per physical row, which the position list the column
-  // came with already names, so that list carries through untouched.
-  std::unique_ptr<Column> decoded = materialize_for_gather(80);
-  EXPECT_EQ(decoded->pos_list(), named_by_the_filter);
-  EXPECT_EQ(stored_values(*decoded), physical.size());
-  EXPECT_EQ(read_back<int64_t>(decoded->data(), physical.size(), stream()), physical);
-  EXPECT_EQ(resolved_values(*decoded, stream()),
-            std::vector<int64_t>(physical.begin(), physical.begin() + 80));
+    // At it every run is decoded into a value per physical row, which the position list the column
+    // came with already names, so that list carries through untouched.
+    std::unique_ptr<Column> decoded = materialize_for_gather(80);
+    EXPECT_EQ(decoded->pos_list(), named_by_the_filter);
+    EXPECT_EQ(stored_values(*decoded), physical.size());
+    EXPECT_EQ(read_back<int64_t>(decoded->data(), physical.size(), stream()), physical);
+    EXPECT_EQ(resolved_values(*decoded, stream()),
+              std::vector<int64_t>(physical.begin(), physical.begin() + 80));
+  }
+}
+
+TEST_F(RleTest, WholeLinearRleUsesDirectDecodeForRandomAccess)
+{
+  // This is the Q18 shape: no filter position list and LINEAR run values.
+  std::vector<int64_t> const physical = make_runs(50, 4);
+
+  EncodedSequence encoded = encode(physical, stream(), mr());
+  SizeType const num_runs = encoded.slot(dbcompiler::rle_node_offset).metadata.rle.num_runs;
+  encoded.replace_subtree(
+    dbcompiler::rle_run_values_offset,
+    dbcompiler::encode_linear(
+      static_cast<int64_t const*>(encoded.slot(dbcompiler::rle_run_values_offset).buffer.data()),
+      num_runs,
+      stream(),
+      mr()));
+  auto column = std::make_unique<Column>(
+    DataType{DataType::INT64}, static_cast<SizeType>(physical.size()), std::move(encoded));
+  dbcompiler::MaterializationTarget const target{dbcompiler::AccessClass::random,
+                                                 dbcompiler::RowLayout::dense};
+
+  dbcompiler::MaterializationPlan const plan =
+    dbcompiler::plan_materialization(column->type(), column->encoding(), target, "RleTest");
+  EXPECT_EQ(plan.result, dbcompiler::ColumnEncoding{});
+
+  column->materialize(stream(), mr(), target);
+  stream().synchronize();
+
+  EXPECT_EQ(column->encoding(), plan.result);
+  EXPECT_EQ(column->pos_list(), nullptr);
+  EXPECT_EQ(stored_values(*column), physical.size());
+  EXPECT_EQ(read_back<int64_t>(column->data(), physical.size(), stream()), physical);
 }
 
 TEST_F(RleTest, PeelingRefusesATreeWhoseOwnStreamsAreEncoded)
@@ -348,8 +390,12 @@ TEST_F(RleTest, PeelingRefusesATreeWhoseOwnStreamsAreEncoded)
   column->reindex(PositionList::borrow(
     static_cast<SizeType const*>(device_rows->data()), static_cast<SizeType>(rows.size()), mr()));
 
-  EXPECT_THROW(column->materialize(stream(), mr(), AccessClass::random),
-               dbcompiler::NotImplementedError);
+  EXPECT_THROW(
+    column->materialize(stream(),
+                        mr(),
+                        dbcompiler::MaterializationTarget{dbcompiler::AccessClass::random,
+                                                          dbcompiler::RowLayout::positioned}),
+    dbcompiler::NotImplementedError);
 }
 
 TEST_F(RleTest, DeltaBitpackedBoundariesRestoreToThePlainOnes)
@@ -375,7 +421,10 @@ TEST_F(RleTest, DeltaBitpackedBoundariesRestoreToThePlainOnes)
   EXPECT_EQ(params.bit_width, 4u);
 
   void const* const run_values = encoded.slot(dbcompiler::rle_run_values_offset).buffer.data();
-  column->materialize(stream(), mr(), AccessClass::searchable);
+  column->materialize(stream(),
+                      mr(),
+                      dbcompiler::MaterializationTarget{dbcompiler::AccessClass::searchable,
+                                                        dbcompiler::RowLayout::dense});
   stream().synchronize();
 
   // What comes back is an ordinary RLE tree, boundaries and all, and its sibling stream never
@@ -397,9 +446,12 @@ TEST_F(RleTest, SequentialRunValuesAreRestoredWhereTheyAreRatherThanUnrolledPerR
     encode(
       values, stream(), mr(), /*delta_run_ends=*/false, /*packed_run_values=*/false, true));
   ASSERT_EQ(column->data_spec().serialize(), "rle(delta_bitpack,plain)");
-  ASSERT_EQ(column->access_class(), AccessClass::sequential);
+  ASSERT_EQ(column->codec_access_class(), AccessClass::sequential);
 
-  column->materialize(stream(), mr(), AccessClass::searchable);
+  column->materialize(stream(),
+                      mr(),
+                      dbcompiler::MaterializationTarget{dbcompiler::AccessClass::searchable,
+                                                        dbcompiler::RowLayout::dense});
   stream().synchronize();
 
   EXPECT_EQ(column->data_spec().serialize(), "rle(plain,plain)");
@@ -410,34 +462,43 @@ TEST_F(RleTest, SequentialRunValuesAreRestoredWhereTheyAreRatherThanUnrolledPerR
     (std::vector<int64_t>{7, 9, 4, 9}));
 }
 
-TEST_F(RleTest, AColumnWithPackedRleStreamsMaterializesLikeAnyOther)
+TEST_F(RleTest, DenseGatherAgreesOnBothSidesOfTheThreshold)
 {
-  // The Q21 path: both child streams stay packed until the first thing that needs a run, which for
-  // a reindexed column is the binary search inside the peel. Whichever codec each child carries,
-  // the rows that come out are the same.
+  // Seven of 20 rows take the Q21-like binary-search path; eight reach the 40% threshold and take
+  // the direct-decode path. Both must gather the same named values into a dense result.
   std::vector<int64_t> const values = {7, 7, 7, 7, 7, 9, 9, 9, 4, 4, 4, 4, 9, 9, 9, 9, 9, 9, 9, 9};
-  auto column = std::make_unique<Column>(DataType{DataType::INT64},
-                                         static_cast<SizeType>(values.size()),
-                                         encode(values,
-                                                stream(),
-                                                mr(),
-                                                /*delta_run_ends=*/true,
-                                                /*packed_run_values=*/true));
+  std::vector<SizeType> const rows  = {0, 4, 5, 7, 8, 11, 12, 19};
 
-  std::vector<SizeType> const rows = {0, 4, 5, 7, 8, 11, 12, 19};
-  std::unique_ptr<rmm::device_buffer> device_rows =
-    dbcompiler::test::copy_host_to_device(rows, stream());
-  stream().synchronize();
-  column->reindex(PositionList::borrow(
-    static_cast<SizeType const*>(device_rows->data()), static_cast<SizeType>(rows.size()), mr()));
+  for (SizeType const named_rows : {SizeType{7}, SizeType{8}}) {
+    auto column = std::make_unique<Column>(DataType{DataType::INT64},
+                                           static_cast<SizeType>(values.size()),
+                                           encode(values,
+                                                  stream(),
+                                                  mr(),
+                                                  /*delta_run_ends=*/true,
+                                                  /*packed_run_values=*/true));
+    std::vector<SizeType> const selected_rows(rows.begin(), rows.begin() + named_rows);
+    std::unique_ptr<rmm::device_buffer> device_rows =
+      dbcompiler::test::copy_host_to_device(selected_rows, stream());
+    stream().synchronize();
+    column->reindex(
+      PositionList::borrow(static_cast<SizeType const*>(device_rows->data()), named_rows, mr()));
 
-  column->materialize(stream(), mr(), AccessClass::plain);
-  stream().synchronize();
+    column->materialize(stream(),
+                        mr(),
+                        dbcompiler::MaterializationTarget{dbcompiler::AccessClass::plain,
+                                                          dbcompiler::RowLayout::dense});
+    stream().synchronize();
 
-  EXPECT_TRUE(column->data_spec().is_plain());
-  EXPECT_EQ(column->pos_list(), nullptr);
-  EXPECT_EQ(read_back<int64_t>(column->data(), rows.size(), stream()),
-            (std::vector<int64_t>{7, 7, 9, 9, 4, 4, 9, 9}));
+    std::vector<int64_t> expected;
+    expected.reserve(named_rows);
+    for (SizeType const row : selected_rows) {
+      expected.push_back(values[row]);
+    }
+    EXPECT_TRUE(column->data_spec().is_plain());
+    EXPECT_EQ(column->pos_list(), nullptr);
+    EXPECT_EQ(read_back<int64_t>(column->data(), named_rows, stream()), expected);
+  }
 }
 
 TEST_F(RleTest, APositionListCannotCarryAMultiNodeEncoding)
@@ -471,7 +532,10 @@ TEST_F(RleTest, PeelingRunValuesOutMovesTheirBufferRatherThanCopyingIt)
   column->reindex(PositionList::borrow(
     static_cast<SizeType const*>(device_rows->data()), static_cast<SizeType>(rows.size()), mr()));
 
-  column->materialize(stream(), mr(), AccessClass::random);
+  column->materialize(stream(),
+                      mr(),
+                      dbcompiler::MaterializationTarget{dbcompiler::AccessClass::random,
+                                                        dbcompiler::RowLayout::positioned});
   stream().synchronize();
 
   EXPECT_TRUE(column->data_spec().is_plain());
@@ -480,7 +544,10 @@ TEST_F(RleTest, PeelingRunValuesOutMovesTheirBufferRatherThanCopyingIt)
   EXPECT_TRUE(column->owns_data());
 
   // The position list now indexes runs, so resolving it reproduces the original values.
-  column->materialize(stream(), mr(), AccessClass::plain);
+  column->materialize(stream(),
+                      mr(),
+                      dbcompiler::MaterializationTarget{dbcompiler::AccessClass::plain,
+                                                        dbcompiler::RowLayout::dense});
   stream().synchronize();
   EXPECT_EQ(column->pos_list(), nullptr);
   EXPECT_EQ(read_back<int64_t>(column->data(), values.size(), stream()), values);
@@ -494,7 +561,7 @@ TEST_F(RleTest, PeelingRunValuesOutMovesTheirBufferRatherThanCopyingIt)
  * built, so a plan that disagrees with the rewrite is a kernel reading a buffer that is not there.
  */
 class RleTargetTest : public dbcompiler::test::TestWithRmm,
-                      public testing::WithParamInterface<AccessClass> {};
+                      public testing::WithParamInterface<dbcompiler::MaterializationTarget> {};
 
 TEST_P(RleTargetTest, ThePredictedShapeIsTheShapeMaterializeLeavesBehind)
 {
@@ -518,16 +585,23 @@ TEST_P(RleTargetTest, ThePredictedShapeIsTheShapeMaterializeLeavesBehind)
   EXPECT_EQ(column->encoding(), plan.result);
 
   // Whatever the stopping point rewrote, the rows the column stands for are still the same ones.
-  column->materialize(stream(), mr(), AccessClass::plain);
+  column->materialize(stream(),
+                      mr(),
+                      dbcompiler::MaterializationTarget{dbcompiler::AccessClass::plain,
+                                                        dbcompiler::RowLayout::dense});
   stream().synchronize();
   EXPECT_EQ(read_back<int64_t>(column->data(), rows.size(), stream()),
             (std::vector<int64_t>{7, 7, 9, 9, 4, 4, 9, 9}));
 }
 
-INSTANTIATE_TEST_SUITE_P(EveryStoppingPoint,
-                         RleTargetTest,
-                         testing::Values(AccessClass::searchable,
-                                         AccessClass::random,
-                                         AccessClass::plain));
+INSTANTIATE_TEST_SUITE_P(
+  EveryStoppingPoint,
+  RleTargetTest,
+  testing::Values(dbcompiler::MaterializationTarget{dbcompiler::AccessClass::searchable,
+                                                    dbcompiler::RowLayout::positioned},
+                  dbcompiler::MaterializationTarget{dbcompiler::AccessClass::random,
+                                                    dbcompiler::RowLayout::positioned},
+                  dbcompiler::MaterializationTarget{dbcompiler::AccessClass::plain,
+                                                    dbcompiler::RowLayout::dense}));
 
 }  // namespace

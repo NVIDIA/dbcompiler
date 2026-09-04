@@ -38,7 +38,9 @@ MaterializeOperator::MaterializeOperator(std::vector<BufferRelocationRequest> re
       std::any_of(materialize_requests_.begin(),
                   materialize_requests_.end(),
                   [column_idx](MaterializeRequest const& request) {
-                    return request.column_idx == column_idx && request.target == AccessClass::plain;
+                    return request.column_idx == column_idx &&
+                           request.target.codec_access == AccessClass::plain &&
+                           request.target.row_layout == RowLayout::dense;
                   });
     DBCOMPILER_EXPECTS(
       has_plain_request,

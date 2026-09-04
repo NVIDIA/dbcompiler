@@ -64,9 +64,9 @@ EncodedSequence encode_linear(T const* d_values,
 /**
  * @brief Decodes a LINEAR payload into a dense device buffer.
  *
- * Every row is decoded from its own row index, so this needs no index stream. Prefer
- * `launch_gather_decode_linear_data` when a position list already selects the rows worth decoding;
- * this is for a dense column, where there is no position list to gather through.
+ * Every row is decoded from its own row index, so this needs no index stream. When a position list
+ * already selects the rows worth decoding, prefer the fused gather-and-decode path; this is for a
+ * dense column, where there is no position list to gather through.
  *
  * `T` must match the type used during encoding. Decoding is enqueued on `stream` without
  * synchronization, so the payload must stay valid until that work completes.

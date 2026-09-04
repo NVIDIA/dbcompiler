@@ -32,74 +32,233 @@
 
 namespace dbcompiler {
 
+namespace {
+
+template <typename T, typename PositionReader>
+void dispatch_gather_by_value_codec(CodecKind value_kind,
+                                    void const* values,
+                                    CompressionMetadata metadata,
+                                    PositionReader positions,
+                                    T* output,
+                                    SizeType num_rows,
+                                    rmm::cuda_stream_view stream)
+{
+  switch (value_kind) {
+    case CodecKind::plain:
+      detail::launch_gather<T>(detail::PlainValueReader<T>{static_cast<T const*>(values)},
+                               positions,
+                               output,
+                               num_rows,
+                               stream);
+      return;
+    case CodecKind::for_bitpack:
+      detail::launch_gather<T>(detail::ForBitpackValueReader<T>{values, metadata.packed},
+                               positions,
+                               output,
+                               num_rows,
+                               stream);
+      return;
+    case CodecKind::linear:
+      detail::launch_gather<T>(
+        detail::LinearValueReader<T>{values, metadata.linear}, positions, output, num_rows, stream);
+      return;
+    case CodecKind::delta_bitpack:
+    case CodecKind::rle: throw LogicError{"gather: value codec was not prepared for random access"};
+  }
+  throw LogicError{"gather: unhandled value codec"};
+}
+
+template <typename PositionReader>
+void dispatch_gather_by_width(CodecKind value_kind,
+                              void const* values,
+                              CompressionMetadata metadata,
+                              std::size_t width,
+                              PositionReader positions,
+                              void* output,
+                              SizeType num_rows,
+                              rmm::cuda_stream_view stream)
+{
+  if (width == 1) {
+    DBCOMPILER_EXPECTS(value_kind == CodecKind::plain,
+                       "gather: encoded one-byte values are unsupported",
+                       NotImplementedError);
+    dispatch_gather_by_value_codec(value_kind,
+                                   values,
+                                   metadata,
+                                   positions,
+                                   static_cast<std::uint8_t*>(output),
+                                   num_rows,
+                                   stream);
+    return;
+  }
+  if (width == 4) {
+    dispatch_gather_by_value_codec(value_kind,
+                                   values,
+                                   metadata,
+                                   positions,
+                                   static_cast<std::uint32_t*>(output),
+                                   num_rows,
+                                   stream);
+    return;
+  }
+  if (width == 8) {
+    dispatch_gather_by_value_codec(value_kind,
+                                   values,
+                                   metadata,
+                                   positions,
+                                   static_cast<std::uint64_t*>(output),
+                                   num_rows,
+                                   stream);
+    return;
+  }
+  throw NotImplementedError{"gather: unsupported fixed-width element size"};
+}
+
+enum class RleStrategy {
+  binary_search,
+  direct_decode,
+};
+
+[[nodiscard]] RleStrategy select_rle_strategy(bool positioned,
+                                              RowLayout target_layout,
+                                              std::uint64_t named_rows,
+                                              std::uint64_t physical_rows)
+{
+  DBCOMPILER_EXPECTS(positioned || target_layout == RowLayout::dense,
+                     "RLE materialization cannot create a position list");
+  if (!positioned) { return RleStrategy::direct_decode; }
+
+  bool const prefer_binary_search =
+    named_rows * 100 < physical_rows * rle_direct_decode_row_share_percent;
+  return prefer_binary_search ? RleStrategy::binary_search : RleStrategy::direct_decode;
+}
+
+}  // namespace
+
 ColumnEncoding Column::encoding() const
 {
   if (pos_list_ == nullptr) { return ColumnEncoding{data_.spec_ptr()}; }
   return ColumnEncoding{data_.spec_ptr(), /*has_pos_list=*/true, pos_list_->sequence().spec_ptr()};
 }
 
-AccessClass Column::access_class() const { return encoding().access_class(); }
+AccessClass Column::codec_access_class() const { return encoding().codec_access_class(); }
 
 void Column::materialize(rmm::cuda_stream_view stream,
                          rmm::device_async_resource_ref mr,
-                         AccessClass target)
+                         MaterializationTarget target)
 {
   // Execute the same plan lowering used to predict the resulting encoding.
   MaterializationPlan const plan =
     plan_materialization(type_, encoding(), target, "Column::materialize");
-  for (MaterializationAction const action : plan.actions) {
+  if (!plan.codec_recipe.empty()) { execute_codec_recipe(stream, mr, target, plan.codec_recipe); }
+  if (plan.gather_to_dense) { gather_to_dense(stream, mr); }
+  if (plan.codec_recipe.empty() && !plan.gather_to_dense) { return; }
+
+  if (encoding() != plan.result) {
+    throw LogicError{"Column::materialize produced " + encoding().describe() + ", expected " +
+                     plan.result.describe()};
+  }
+}
+
+void Column::execute_codec_recipe(rmm::cuda_stream_view stream,
+                                  rmm::device_async_resource_ref mr,
+                                  MaterializationTarget target,
+                                  std::span<CodecAccessAction const> recipe)
+{
+  DBCOMPILER_EXPECTS(!recipe.empty(), "Column::execute_codec_recipe requires a nonempty recipe");
+
+  for (CodecAccessAction const action : recipe) {
     switch (action) {
-      case MaterializationAction::decode_run_ends: decode_rle_run_ends(stream, mr); break;
-      case MaterializationAction::decode_run_values: decode_rle_run_values(stream, mr); break;
-      case MaterializationAction::decode_position_list:
-        pos_list_->decode_indices(stream, mr);
-        break;
-      case MaterializationAction::map_rows_to_runs: decode_rle_to_pos_list(stream, mr); break;
-      case MaterializationAction::decode_value_stream: decode_value_stream(stream, mr); break;
-      case MaterializationAction::materialize_rle_for_random_access:
-        materialize_rle_for_random_access(stream, mr);
-        break;
-      case MaterializationAction::materialize_to_plain:
-        decode_and_gather_to_plain(stream, mr);
+      case CodecAccessAction::decode_run_ends: decode_rle_run_ends(stream, mr); break;
+      case CodecAccessAction::decode_run_values: decode_rle_run_values(stream, mr); break;
+      case CodecAccessAction::decode_position_list: pos_list_->decode_indices(stream, mr); break;
+      case CodecAccessAction::decode_value_stream: decode_value_stream(stream, mr); break;
+      case CodecAccessAction::dispatch_rle_strategy:
+        dispatch_rle_strategy(stream, mr, target);
         break;
     }
   }
 }
 
-void Column::materialize_rle_for_random_access(rmm::cuda_stream_view stream,
-                                               rmm::device_async_resource_ref mr)
+void Column::dispatch_rle_strategy(rmm::cuda_stream_view stream,
+                                   rmm::device_async_resource_ref mr,
+                                   MaterializationTarget target)
 {
   DBCOMPILER_EXPECTS(data_.spec().kind() == CodecKind::rle,
-                     "Column::materialize_rle_for_random_access: column is not RLE-encoded");
-  DBCOMPILER_EXPECTS(pos_list_ != nullptr,
-                     "Column::materialize_rle_for_random_access: the choice it makes is between "
-                     "the rows a position list names and all of them");
-  DBCOMPILER_EXPECTS(
-    type_.type_id() == DataType::INT64,
-    "Column::materialize_rle_for_random_access: decoding runs supports only INT64 columns",
-    NotImplementedError);
+                     "Column::dispatch_rle_strategy: column is not RLE-encoded");
+  DBCOMPILER_EXPECTS(type_.type_id() == DataType::INT64,
+                     "Column::dispatch_rle_strategy: decoding runs supports only INT64 columns",
+                     NotImplementedError);
 
-  // `num_rows_` counts named rows; RLE metadata records all physical rows. Use 64-bit arithmetic
-  // because the percentage products can exceed 32 bits.
-  std::uint64_t const named_rows = num_rows_;
-  std::uint64_t const all_rows   = data_.slot(rle_node_offset).metadata.rle.num_physical_rows;
+  bool const positioned  = pos_list_ != nullptr;
+  RleMetadata const runs = data_.slot(rle_node_offset).metadata.rle;
+  RleStrategy const strategy =
+    select_rle_strategy(positioned, target.row_layout, num_rows_, runs.num_physical_rows);
 
-  // Both paths require plain run values, which costs one value per run.
-  decode_rle_run_values(stream, mr, AccessClass::plain);
-
-  if (named_rows * 100 < all_rows * rle_full_decode_row_share_percent) {
-    // Map only the named rows to their runs.
-    decode_rle_to_pos_list(stream, mr);
+  if (strategy == RleStrategy::binary_search) {
+    if (target.row_layout == RowLayout::positioned) {
+      decode_rle_run_values(stream, mr, AccessClass::plain);
+    }
+    binary_search_rle(stream, mr);
     return;
   }
 
-  // Decode all physical rows and preserve the existing physical-row position list.
+  direct_decode_rle(stream, mr);
+}
+
+void Column::binary_search_rle(rmm::cuda_stream_view stream, rmm::device_async_resource_ref mr)
+{
+  DBCOMPILER_EXPECTS(data_.spec().kind() == CodecKind::rle,
+                     "Column::binary_search_rle: column is not RLE-encoded");
+  DBCOMPILER_EXPECTS(type_.type_id() == DataType::INT64,
+                     "Column::binary_search_rle: RLE decode supports only INT64 columns",
+                     NotImplementedError);
+  DBCOMPILER_EXPECTS(pos_list_ != nullptr,
+                     "Column::binary_search_rle requires an existing position list");
+  if (pos_list_->is_compressed()) { pos_list_->decode_indices(stream, mr); }
+  // The binary search below lands on an arbitrary boundary, so delta-bitpacked ones are restored
+  // first. This is the column's first use of them, and afterwards it is an ordinary RLE tree.
+  decode_rle_run_ends(stream, mr);
+
+  unsigned int const num_runs = data_.slot(rle_node_offset).metadata.rle.num_runs;
+
+  // Map each selected row to its run.
+  SizeType const* const row_indices = pos_list_->indices();
+  auto run_index_pos_list           = PositionList::from_device_uvector(gather_rle_run_indices(
+    static_cast<SizeType const*>(data_.slot(rle_run_ends_offset).buffer.data()),
+    num_runs,
+    row_indices,
+    num_rows_,
+    stream,
+    mr));
+
+  // Peel the run values out without copying them, preserving their codec for the later gather. The
+  // gather above still reads the boundaries on `stream`, so order their release after it first.
+  data_.set_stream(stream);
+  data_ = data_.release_subtree(rle_run_values_offset);
+
+  // The gather above still reads the old indices too; order their release after it as well.
+  pos_list_->set_stream(stream);
+  pos_list_ = std::move(run_index_pos_list);
+}
+
+void Column::direct_decode_rle(rmm::cuda_stream_view stream, rmm::device_async_resource_ref mr)
+{
+  DBCOMPILER_EXPECTS(data_.spec().kind() == CodecKind::rle,
+                     "Column::direct_decode_rle: column is not RLE-encoded");
+  DBCOMPILER_EXPECTS(type_.type_id() == DataType::INT64,
+                     "Column::direct_decode_rle: decoding runs supports only INT64 columns",
+                     NotImplementedError);
+
+  RleMetadata const runs       = data_.slot(rle_node_offset).metadata.rle;
+  RleSpec const& original_node = std::get<RleSpec>(data_.spec().node());
+  if (!original_node.run_ends->is_plain()) { decode_rle_run_ends(stream, mr); }
+  decode_rle_run_values(stream, mr, AccessClass::plain);
   RleSpec const& node = std::get<RleSpec>(data_.spec().node());
   DBCOMPILER_EXPECTS(node.run_values->is_plain() && node.run_ends->is_plain(),
-                     "Column::materialize_rle_for_random_access: both run streams must be plain");
+                     "Column::direct_decode_rle: both run streams must be plain");
 
-  RleMetadata const runs = data_.slot(rle_node_offset).metadata.rle;
-  Buffer values          = decode_rle<int64_t>(
+  Buffer values = decode_rle<int64_t>(
     static_cast<SizeType const*>(data_.slot(rle_run_ends_offset).buffer.data()),
     static_cast<int64_t const*>(data_.slot(rle_run_values_offset).buffer.data()),
     runs.num_runs,
@@ -114,154 +273,73 @@ void Column::materialize_rle_for_random_access(rmm::cuda_stream_view stream,
 
 void Column::decode_value_stream(rmm::cuda_stream_view stream, rmm::device_async_resource_ref mr)
 {
-  DBCOMPILER_EXPECTS(data_.spec().kind() == CodecKind::delta_bitpack,
-                     "Column::materialize: no whole-stream decode restores a " +
-                       data_.spec().serialize() + " value stream",
+  DBCOMPILER_EXPECTS(data_.spec().num_nodes() == 1 && !data_.spec().is_plain(),
+                     "Column::materialize: whole-stream decode requires one encoded leaf",
                      NotImplementedError);
-  SizeType const count = data_.slot(0).metadata.delta_bitpack.num_values;
-  DBCOMPILER_EXPECTS(count > 0,
-                     "Column::materialize: the delta-bitpacked encoding records no element count");
+  CodecKind const kind = data_.spec().kind();
+  SizeType const count =
+    kind == CodecKind::delta_bitpack ? data_.slot(0).metadata.delta_bitpack.num_values : num_rows_;
+  DBCOMPILER_EXPECTS(count > 0, "Column::materialize: the encoding records no element count");
+  DBCOMPILER_EXPECTS(
+    kind == CodecKind::delta_bitpack || pos_list_ == nullptr,
+    "Column::materialize: cannot decode a whole value stream whose physical length is hidden "
+    "behind a position list",
+    NotImplementedError);
 
-  Buffer values =
-    decode_full_stream(CodecKind::delta_bitpack, data_.slot(0), type_, count, stream, mr);
+  Buffer values = decode_full_stream(kind, data_.slot(0), type_, count, stream, mr);
   // The decode still reads the payload on `stream`; order its release after that.
   data_.set_stream(stream);
   data_.replace_subtree(0, std::move(values));
 }
 
-void Column::decode_and_gather_to_plain(rmm::cuda_stream_view stream,
-                                        rmm::device_async_resource_ref mr)
+void Column::gather_to_dense(rmm::cuda_stream_view stream, rmm::device_async_resource_ref mr)
 {
-  // With no position list to gather through, decode the whole stream to produce a plain buffer.
-  if (pos_list_ == nullptr) {
-    if (num_rows_ == 0 || data_.spec().is_plain()) { return; }
-    CodecKind const dense_kind = data_.spec().kind();
-    // RLE must first be mapped to a run-index position list before it can be gathered.
-    DBCOMPILER_EXPECTS(dense_kind != CodecKind::rle,
-                       "Column::materialize: cannot gather runs without first rewriting them into "
-                       "a position list",
-                       NotImplementedError);
-    Buffer values = decode_full_stream(dense_kind, data_.slot(0), type_, num_rows_, stream, mr);
-    data_.set_stream(stream);
-    data_.replace_subtree(0, std::move(values));
-    return;
-  }
+  DBCOMPILER_EXPECTS(pos_list_ != nullptr,
+                     "Column::gather_to_dense requires a position-list-backed column");
+  DBCOMPILER_EXPECTS(
+    data_.spec().num_nodes() == 1 && data_.spec().access_class() <= AccessClass::random,
+    "Column::gather_to_dense requires a prepared random-access value stream");
+  DBCOMPILER_EXPECTS(
+    pos_list_->spec().num_nodes() == 1 && pos_list_->spec().access_class() <= AccessClass::random,
+    "Column::gather_to_dense requires a prepared random-access position list");
 
-  bool const compressed = pos_list_->is_compressed();
+  CodecKind const value_kind           = data_.spec().kind();
+  CompressionMetadata const value_meta = data_.slot(0).metadata;
+  std::size_t const width              = fixed_element_size(type_.type_id());
+  auto data_storage =
+    std::make_unique<rmm::device_buffer>(static_cast<std::size_t>(num_rows_) * width, stream, mr);
+  Buffer materialized_validity{};
 
-  // Resolve a FOR-bitpacked blob -- whole-column or grouped -- by decode-gathering just the rows
-  // the position list names.
-  CodecKind const data_kind = data_.spec().kind();
-  if (data_kind == CodecKind::for_bitpack || data_kind == CodecKind::linear) {
-    DBCOMPILER_EXPECTS(!compressed,
-                       "Column::materialize: gathering from a FOR-bitpacked data buffer requires "
-                       "a dense (uncompressed) position list",
-                       NotImplementedError);
-    DBCOMPILER_EXPECTS(validity_.empty(),
-                       "Column::materialize: a FOR-bitpacked column must not carry a validity mask",
-                       NotImplementedError);
-    std::size_t const width = fixed_element_size(type_.type_id());
-    DBCOMPILER_EXPECTS(width == 4 || width == 8,
-                       "Column::materialize: FOR-bitpack decode supports only 4-byte and 8-byte "
-                       "elements",
-                       NotImplementedError);
-    CompressionMetadata const data_meta = data_.slot(0).metadata;
-    auto data_storage =
-      std::make_unique<rmm::device_buffer>(static_cast<std::size_t>(num_rows_) * width, stream, mr);
-    auto decode_gather = [&](auto* output) {
-      if (data_kind == CodecKind::linear) {
-        detail::launch_gather_decode_linear_data(
-          data(), data_meta.linear, pos_list_->indices(), output, num_rows_, stream);
-      } else {
-        detail::launch_gather_decode_bitpacked_data(data(),
-                                                    data_meta.packed.min_val,
-                                                    data_meta.packed.bit_width,
-                                                    pos_list_->indices(),
-                                                    output,
-                                                    num_rows_,
-                                                    stream);
-      }
-    };
-    if (width == 4) {
-      decode_gather(static_cast<int32_t*>(data_storage->data()));
-    } else {
-      decode_gather(static_cast<int64_t*>(data_storage->data()));
-    }
-    // Retarget the old buffers' deallocation onto `stream` to order it after the pending gather.
-    data_.set_stream(stream);
-    pos_list_->set_stream(stream);
-    data_     = EncodedSequence{Buffer{std::move(data_storage)}};
-    pos_list_ = nullptr;
-    return;
-  }
-
-  CompressionMetadata index_meta{};
-  void const* bitpacked_indices = nullptr;
-  if (compressed) {
-    DBCOMPILER_EXPECTS(pos_list_->spec().kind() == CodecKind::for_bitpack,
-                       "Column::materialize: only FOR_BITPACK compressed position lists are "
-                       "supported",
-                       NotImplementedError);
-    DBCOMPILER_EXPECTS(data_.spec().is_plain(),
-                       "Column::materialize: gathering through a compressed position list requires "
-                       "an uncompressed data buffer",
-                       NotImplementedError);
-    index_meta        = pos_list_->metadata();
-    bitpacked_indices = pos_list_->raw_data();
-  }
-
-  SizeType const* indices = compressed ? nullptr : pos_list_->indices();
-  std::size_t const width = fixed_element_size(type_.type_id());
-
-  // Gathers `num_rows_` logical rows of element type deduced from the buffer pointers.
-  auto gather_rows = [&](auto const* input, auto* output) {
-    if (compressed) {
-      detail::launch_gather_bitpacked_indices(input,
-                                              bitpacked_indices,
-                                              index_meta.packed.min_val,
-                                              index_meta.packed.bit_width,
-                                              output,
-                                              num_rows_,
-                                              stream);
-    } else {
-      detail::launch_gather(input, indices, output, num_rows_, stream);
+  auto launch = [&](auto positions) {
+    dispatch_gather_by_width(
+      value_kind, data(), value_meta, width, positions, data_storage->data(), num_rows_, stream);
+    if (!validity_.empty()) {
+      auto validity_storage =
+        std::make_unique<rmm::device_buffer>(static_cast<std::size_t>(num_rows_), stream, mr);
+      detail::launch_gather<std::uint8_t>(
+        detail::PlainValueReader<std::uint8_t>{static_cast<std::uint8_t const*>(validity_.data())},
+        positions,
+        static_cast<std::uint8_t*>(validity_storage->data()),
+        num_rows_,
+        stream);
+      materialized_validity = std::move(validity_storage);
     }
   };
 
-  // Gather the fixed-width data through the position list into a fresh owning buffer. For a string
-  // column this gathers the 8-byte StringView words; their offsets into `varlen_` stay valid, so
-  // the varlen buffer is left untouched (no copy or rebase).
-  auto data_storage =
-    std::make_unique<rmm::device_buffer>(static_cast<std::size_t>(num_rows_) * width, stream, mr);
-  switch (width) {
-    case 1:
-      gather_rows(static_cast<uint8_t const*>(data()), static_cast<uint8_t*>(data_storage->data()));
+  CodecKind const position_kind           = pos_list_->spec().kind();
+  CompressionMetadata const position_meta = pos_list_->metadata();
+  switch (position_kind) {
+    case CodecKind::plain: launch(detail::PlainPositionReader{pos_list_->indices()}); break;
+    case CodecKind::for_bitpack:
+      launch(detail::ForBitpackPositionReader{pos_list_->raw_data(), position_meta.packed});
       break;
-    case 4:
-      gather_rows(static_cast<uint32_t const*>(data()),
-                  static_cast<uint32_t*>(data_storage->data()));
+    case CodecKind::linear:
+      launch(detail::LinearPositionReader{pos_list_->raw_data(), position_meta.linear});
       break;
-    case 8:
-      gather_rows(static_cast<uint64_t const*>(data()),
-                  static_cast<uint64_t*>(data_storage->data()));
-      break;
-    default:
-      throw NotImplementedError{
-        "Column::materialize: unsupported fixed-width element size for position-list gather"};
+    case CodecKind::delta_bitpack:
+    case CodecKind::rle: throw LogicError{"gather: position codec was not prepared"};
   }
 
-  // Validity is one byte per row. Under a position list it covers the physical entries, so gather
-  // it through the same indices to bring it down to one byte per logical row.
-  Buffer materialized_validity{};
-  if (!validity_.empty()) {
-    auto validity_storage =
-      std::make_unique<rmm::device_buffer>(static_cast<std::size_t>(num_rows_), stream, mr);
-    gather_rows(static_cast<uint8_t const*>(validity_.data()),
-                static_cast<uint8_t*>(validity_storage->data()));
-    materialized_validity = std::move(validity_storage);
-  }
-
-  // Retarget the old buffers' deallocation onto `stream` to order it after the pending gathers.
   data_.set_stream(stream);
   validity_.set_stream(stream);
   pos_list_->set_stream(stream);
@@ -284,7 +362,7 @@ void Column::gather_varlen(rmm::cuda_stream_view stream, rmm::device_async_resou
   // Anything else -- no position list, a compressed one, or encoded words -- resolves via
   // materialize() and then compacts densely.
   if (!fused_shape) {
-    materialize(stream, mr, AccessClass::plain);
+    materialize(stream, mr, MaterializationTarget{AccessClass::plain, RowLayout::dense});
     gather_varlen_dense(stream, mr);
     return;
   }
@@ -297,11 +375,12 @@ void Column::gather_varlen(rmm::cuda_stream_view stream, rmm::device_async_resou
   if (!validity_.empty()) {
     auto validity_storage =
       std::make_unique<rmm::device_buffer>(static_cast<std::size_t>(num_rows_), stream, mr);
-    detail::launch_gather(static_cast<uint8_t const*>(validity_.data()),
-                          indices,
-                          static_cast<uint8_t*>(validity_storage->data()),
-                          num_rows_,
-                          stream);
+    detail::launch_gather<std::uint8_t>(
+      detail::PlainValueReader<std::uint8_t>{static_cast<std::uint8_t const*>(validity_.data())},
+      detail::PlainPositionReader{indices},
+      static_cast<std::uint8_t*>(validity_storage->data()),
+      num_rows_,
+      stream);
     materialized_validity = Buffer{std::move(validity_storage)};
   }
 

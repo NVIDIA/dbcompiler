@@ -33,15 +33,15 @@ struct BufferRelocationRequest {
   BufferMask buffers;   ///< Buffers to relocate; must select at least one buffer.
 };
 
-/// @brief Identifies a column and the access class it must provide after materialization.
+/// @brief Identifies a column and both requirements it must meet after materialization.
 struct MaterializeRequest {
-  SizeType column_idx;  ///< Index of the column to rewrite.
-  AccessClass target;   ///< Weakest access class the column's consumer can work with.
+  SizeType column_idx;           ///< Index of the column to rewrite.
+  MaterializationTarget target;  ///< Required codec access and row layout.
 };
 
 /// @brief Builds materialization requests with the same target for each named column.
 [[nodiscard]] inline std::vector<MaterializeRequest> build_materialize_requests(
-  std::vector<SizeType> const& column_indices, AccessClass target)
+  std::vector<SizeType> const& column_indices, MaterializationTarget target)
 {
   std::vector<MaterializeRequest> requests;
   requests.reserve(column_indices.size());
@@ -60,13 +60,14 @@ struct MaterializeRequest {
  *     into the memory resource `mr`. Residency is tracked per buffer, so only buffers that live
  *     outside `mr` are copied and a buffer already resident there passes through untouched.
  *  2. Resolve: `Column::materialize()` rewrites each requested column until it reaches that
- *     column's target access class. The resulting buffers are allocated from `mr`.
+ *     column's codec-access and row-layout target. The resulting buffers are allocated from `mr`.
  *  3. Gather varlen: selected resolved STRING columns compact their referenced long-string bytes
  *     into owning storage and rewrite their offsets. This is an explicit ownership operation;
  *     resolving StringView words alone leaves their varlen buffer unchanged.
  *
  * A column may appear in multiple sets; the varlen set must be a subset of the materialize set, and
- * only a column materialized to `plain` can be gathered. Because relocation runs first, a column
+ * only a column materialized to dense plain values can be gathered. Because relocation runs first,
+ * a column
  * that is both relocated and materialized is gathered from its device-resident copy; every new
  * buffer is allocated from `mr`. Columns absent from all three sets pass through unchanged.
  *
@@ -83,8 +84,9 @@ class MaterializeOperator : public Operator {
    * @param[in] relocation_requests Column buffers to relocate into the execution memory resource
    *                                before the materialize pass.
    * @param[in] materialize_requests Columns to rewrite and the target each one's consumer needs.
-   * @param[in] gather_varlen_columns Subset of the `plain` targets in `materialize_requests` whose
-   *                                  STRING storage must become self-contained.
+   * @param[in] gather_varlen_columns Subset of the plain-dense targets in
+   *                                  `materialize_requests` whose STRING storage must become
+   *                                  self-contained.
    */
   explicit MaterializeOperator(std::vector<BufferRelocationRequest> relocation_requests,
                                std::vector<MaterializeRequest> materialize_requests,

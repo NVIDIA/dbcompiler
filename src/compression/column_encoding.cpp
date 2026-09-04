@@ -22,10 +22,16 @@ namespace dbcompiler {
 bool ColumnEncoding::is_encoded() const
 { return has_pos_list || !value_spec->is_plain() || !pos_list_spec->is_plain(); }
 
-AccessClass ColumnEncoding::access_class() const
+AccessClass ColumnEncoding::codec_access_class() const
 {
   if (!has_pos_list) { return value_spec->access_class(); }
-  return std::max({AccessClass::random, pos_list_spec->access_class(), value_spec->access_class()});
+  return std::max(pos_list_spec->access_class(), value_spec->access_class());
+}
+
+bool ColumnEncoding::satisfies(MaterializationTarget target) const
+{
+  bool const layout_satisfied = (target.row_layout == RowLayout::positioned) == has_pos_list;
+  return codec_access_class() <= target.codec_access && layout_satisfied;
 }
 
 std::string ColumnEncoding::describe() const

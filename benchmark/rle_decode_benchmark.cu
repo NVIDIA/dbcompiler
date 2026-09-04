@@ -707,7 +707,11 @@ bool verify_decode(int64_t const* full_decoded,
 
   rmm::device_uvector<int64_t> full_sample(sample_count, stream, mr);
   dbcompiler::detail::launch_gather<int64_t>(
-    full_decoded, d_sample_rows.data(), full_sample.data(), sample_count, stream);
+    dbcompiler::detail::PlainValueReader<int64_t>{full_decoded},
+    dbcompiler::detail::PlainPositionReader{d_sample_rows.data()},
+    full_sample.data(),
+    sample_count,
+    stream);
   DBCOMPILER_CUDA_TRY(cudaGetLastError());
 
   std::vector<int64_t> host_gathered(sample_count);

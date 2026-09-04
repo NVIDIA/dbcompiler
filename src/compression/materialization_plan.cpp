@@ -25,37 +25,6 @@ namespace {
 [[nodiscard]] std::string describe(ColumnEncoding const& encoding, std::string_view context)
 { return encoding.describe() + " (" + std::string{context} + ")"; }
 
-/**
- * @brief Returns whether the codes have to be dense before the remaining rewrites can run.
- *
- * Four reasons, in order: sequential codes cannot be indexed; the run search needs dense
- * boundaries; no kernel both decodes indices and encoded values; or the final plain gather only
- * decodes contiguous FOR-bitpacked indices itself.
- */
-[[nodiscard]] bool needs_dense_position_list(ColumnEncoding const& encoding, AccessClass target)
-{
-  if (encoding.pos_list_spec->access_class() > AccessClass::random) { return true; }
-  if (encoding.value_spec->kind() == CodecKind::rle) { return true; }
-  if (target != AccessClass::plain) { return false; }
-  return !encoding.value_spec->is_plain() ||
-         (!encoding.pos_list_spec->is_plain() &&
-          encoding.pos_list_spec->kind() != CodecKind::for_bitpack);
-}
-
-/**
- * @brief Returns the run-values subtree an RLE node hands over when it becomes indirection.
- *
- * The values are peeled out with their codec intact, so what was `rle(x, ends)` under a row
- * position list becomes `x` under a run-index position list.
- */
-[[nodiscard]] std::shared_ptr<CodecSpec const> run_values_of(
-  std::shared_ptr<CodecSpec const> const& spec)
-{
-  // Pre-order numbers the run values immediately after the RLE node itself.
-  return CodecSpec::subtree(spec, spec->preorder_offset() + 1);
-}
-
-/// Returns `spec` with its RLE run ends replaced by the plain ones a decode restores them to.
 [[nodiscard]] std::shared_ptr<CodecSpec const> restore_run_ends(
   std::shared_ptr<CodecSpec const> const& spec,
   ColumnEncoding const& encoding,
@@ -66,8 +35,6 @@ namespace {
                      "materialize: no decode restores the " + rle.run_ends->serialize() +
                        " run boundaries of " + describe(encoding, context),
                      NotImplementedError);
-  // The run-ends decode addresses the boundary slot by a fixed offset, which only names it while
-  // the run values occupy a single node.
   DBCOMPILER_EXPECTS(rle.run_values->num_nodes() == 1,
                      "materialize: cannot restore the run boundaries of " +
                        describe(encoding, context) + ", whose run values are themselves a cascade",
@@ -75,7 +42,6 @@ namespace {
   return CodecSpec::replace_subtree(spec, rle.run_ends->preorder_offset(), plain_spec());
 }
 
-/// Returns `spec` with its RLE run values replaced by the plain ones a decode restores them to.
 [[nodiscard]] std::shared_ptr<CodecSpec const> restore_run_values(
   std::shared_ptr<CodecSpec const> const& spec,
   ColumnEncoding const& encoding,
@@ -89,116 +55,165 @@ namespace {
   return CodecSpec::replace_subtree(spec, rle.run_values->preorder_offset(), plain_spec());
 }
 
-/// @brief Validates that the remaining encoding can be materialized to one plain buffer.
-void validate_materialize_to_plain(DataType type,
-                                   ColumnEncoding const& encoding,
-                                   std::string_view context)
+void plan_rle_access(DataType type,
+                     ColumnEncoding const& encoding,
+                     MaterializationTarget target,
+                     std::string_view context,
+                     MaterializationPlan& plan)
 {
-  if (!encoding.has_pos_list) { return; }
-  DBCOMPILER_EXPECTS(encoding.value_spec->access_class() <= AccessClass::random,
-                     "materialize: no gather reads the " + encoding.value_spec->serialize() +
-                       " values of " + describe(encoding, context) +
-                       " at the rows its position list names",
-                     NotImplementedError);
-  // Unpacking an index and decoding a value are fused into the same pass over the rows, and no
-  // kernel does both at once.
-  DBCOMPILER_EXPECTS(encoding.pos_list_spec->is_plain() || encoding.value_spec->is_plain(),
-                     "materialize: cannot gather the " + encoding.value_spec->serialize() +
-                       " values of " + describe(encoding, context) +
-                       " through its compressed position list",
-                     NotImplementedError);
-  // The fused decode-gather writes values without their validity, so a nullable column can only be
-  // resolved where the gather alone carries the mask across.
-  DBCOMPILER_EXPECTS(encoding.value_spec->is_plain() || !type.nullable(),
-                     "materialize: cannot decode-gather the nullable " +
-                       encoding.value_spec->serialize() + " value stream of " +
+  RleSpec const& initial_runs = std::get<RleSpec>(plan.result.value_spec->node());
+  if (!initial_runs.run_ends->is_plain()) {
+    plan.result.value_spec = restore_run_ends(plan.result.value_spec, encoding, context);
+    plan.codec_recipe.push_back(CodecAccessAction::decode_run_ends);
+    if (plan.result.satisfies(target)) { return; }
+  }
+
+  RleSpec const& runs = std::get<RleSpec>(plan.result.value_spec->node());
+  if (runs.run_values->access_class() > AccessClass::random) {
+    plan.result.value_spec = restore_run_values(plan.result.value_spec, encoding, context);
+    plan.codec_recipe.push_back(CodecAccessAction::decode_run_values);
+    if (plan.result.satisfies(target)) { return; }
+  }
+
+  if (plan.result.has_pos_list && !plan.result.pos_list_spec->is_plain()) {
+    plan.result.pos_list_spec = plain_spec();
+    plan.codec_recipe.push_back(CodecAccessAction::decode_position_list);
+    if (plan.result.satisfies(target)) { return; }
+  }
+
+  DBCOMPILER_EXPECTS(
+    type.type_id() == DataType::INT64,
+    "materialize: resolving RLE supports only INT64, not " + describe(encoding, context),
+    NotImplementedError);
+  plan.result = plan.result.has_pos_list
+                  ? ColumnEncoding{plain_spec(), /*has_pos_list=*/true, plain_spec()}
+                  : ColumnEncoding{};
+  plan.codec_recipe.push_back(CodecAccessAction::dispatch_rle_strategy);
+}
+
+void plan_value_stream_access(ColumnEncoding const& encoding,
+                              MaterializationTarget target,
+                              std::string_view context,
+                              MaterializationPlan& plan)
+{
+  if (!plan.result.has_pos_list) {
+    DBCOMPILER_EXPECTS(
+      plan.result.value_spec->num_nodes() == 1,
+      "materialize: no whole-stream decode restores " + describe(encoding, context),
+      NotImplementedError);
+    plan.result = ColumnEncoding{};
+    plan.codec_recipe.push_back(CodecAccessAction::decode_value_stream);
+    return;
+  }
+
+  if (plan.result.value_spec->num_nodes() == 1 &&
+      plan.result.value_spec->access_class() > AccessClass::random) {
+    plan.result.value_spec = plain_spec();
+    plan.codec_recipe.push_back(CodecAccessAction::decode_value_stream);
+    if (plan.result.satisfies(target)) { return; }
+  }
+
+  if (!plan.result.pos_list_spec->is_plain() &&
+      plan.result.pos_list_spec->access_class() > target.codec_access) {
+    plan.result.pos_list_spec = plain_spec();
+    plan.codec_recipe.push_back(CodecAccessAction::decode_position_list);
+    if (plan.result.satisfies(target)) { return; }
+  }
+
+  DBCOMPILER_EXPECTS(plan.result.value_spec->access_class() <= target.codec_access,
+                     "materialize: no whole-stream decode preserves the position list over " +
                        describe(encoding, context),
                      NotImplementedError);
+}
+
+void plan_codec_access(DataType type,
+                       ColumnEncoding const& encoding,
+                       MaterializationTarget target,
+                       std::string_view context,
+                       MaterializationPlan& plan)
+{
+  if (encoding.value_spec->kind() == CodecKind::rle) {
+    plan_rle_access(type, encoding, target, context, plan);
+  } else {
+    plan_value_stream_access(encoding, target, context, plan);
+  }
+}
+
+void plan_gather_to_dense(DataType type,
+                          ColumnEncoding const& encoding,
+                          std::string_view context,
+                          MaterializationPlan& plan)
+{
+  DBCOMPILER_EXPECTS(encoding.has_pos_list, "materialize: a dense gather requires a position list");
+  DBCOMPILER_EXPECTS(
+    encoding.pos_list_spec->num_nodes() == 1 && encoding.pos_list_spec->kind() != CodecKind::rle,
+    "materialize: no gather reads the " + encoding.pos_list_spec->serialize() +
+      " position list of " + describe(encoding, context),
+    NotImplementedError);
+  bool const rle_values = encoding.value_spec->kind() == CodecKind::rle;
+  if (rle_values) {
+    DBCOMPILER_EXPECTS(type.type_id() == DataType::INT64 && !type.nullable(),
+                       "materialize: resolving RLE supports only non-nullable INT64, not " +
+                         describe(encoding, context),
+                       NotImplementedError);
+    RleSpec const& runs = std::get<RleSpec>(encoding.value_spec->node());
+    DBCOMPILER_EXPECTS(
+      runs.run_values->num_nodes() == 1,
+      "materialize: no gather reads nested RLE run values in " + describe(encoding, context),
+      NotImplementedError);
+    DBCOMPILER_EXPECTS(
+      runs.run_ends->is_plain() || runs.run_ends->kind() == CodecKind::delta_bitpack,
+      "materialize: no gather restores " + runs.run_ends->serialize() + " run boundaries in " +
+        describe(encoding, context),
+      NotImplementedError);
+    if (!runs.run_ends->is_plain()) {
+      plan.codec_recipe.push_back(CodecAccessAction::decode_run_ends);
+    }
+    if (runs.run_values->access_class() > AccessClass::random) {
+      plan.codec_recipe.push_back(CodecAccessAction::decode_run_values);
+    }
+  } else {
+    DBCOMPILER_EXPECTS(
+      encoding.value_spec->num_nodes() == 1,
+      "materialize: no gather reads the value tree of " + describe(encoding, context),
+      NotImplementedError);
+    DBCOMPILER_EXPECTS(
+      encoding.value_spec->is_plain() || !type.nullable(),
+      "materialize: encoded nullable values are unsupported in " + describe(encoding, context),
+      NotImplementedError);
+    if (encoding.value_spec->access_class() > AccessClass::random) {
+      plan.codec_recipe.push_back(CodecAccessAction::decode_value_stream);
+    }
+  }
+  if (encoding.pos_list_spec->access_class() > AccessClass::random) {
+    plan.codec_recipe.push_back(CodecAccessAction::decode_position_list);
+  }
+  if (rle_values) { plan.codec_recipe.push_back(CodecAccessAction::dispatch_rle_strategy); }
+  plan.result          = ColumnEncoding{};
+  plan.gather_to_dense = true;
 }
 
 }  // namespace
 
 MaterializationPlan plan_materialization(DataType type,
                                          ColumnEncoding const& encoding,
-                                         AccessClass target,
+                                         MaterializationTarget target,
                                          std::string_view context)
 {
-  MaterializationPlan plan{encoding, {}};
-  auto const reaches_target = [&plan, target] { return plan.result.access_class() <= target; };
-  if (reaches_target()) { return plan; }
+  MaterializationPlan plan{encoding, {}, false};
+  if (plan.result.satisfies(target)) { return plan; }
 
-  // Restoring the boundaries is what makes the run holding a row findable, because the search reads
-  // them as a dense array.
-  if (plan.result.value_spec->kind() == CodecKind::rle &&
-      !std::get<RleSpec>(plan.result.value_spec->node()).run_ends->is_plain()) {
-    plan.result.value_spec = restore_run_ends(plan.result.value_spec, encoding, context);
-    plan.actions.push_back(MaterializationAction::decode_run_ends);
-    if (reaches_target()) { return plan; }
-  }
-
-  // Run values no kernel reads at a run index are restored where they are, which keeps the runs
-  // standing rather than paying for the whole-column rewrite below.
-  if (plan.result.value_spec->kind() == CodecKind::rle) {
-    RleSpec const& runs = std::get<RleSpec>(plan.result.value_spec->node());
-    if (runs.run_values->access_class() > AccessClass::random) {
-      plan.result.value_spec = restore_run_values(plan.result.value_spec, encoding, context);
-      plan.actions.push_back(MaterializationAction::decode_run_values);
-      if (reaches_target()) { return plan; }
-    }
-  }
-
-  // Restore value streams that cannot be decoded at an arbitrary index before anything indexes
-  // them.
-  if (plan.result.value_spec->num_nodes() == 1 &&
-      plan.result.value_spec->access_class() > AccessClass::random) {
-    plan.result.value_spec = plain_spec();
-    plan.actions.push_back(MaterializationAction::decode_value_stream);
-    if (reaches_target()) { return plan; }
-  }
-
-  // With the value stream in its final shape, the codes can be restored knowing what will read
-  // them.
-  if (plan.result.has_pos_list && !plan.result.pos_list_spec->is_plain() &&
-      needs_dense_position_list(plan.result, target)) {
-    plan.result.pos_list_spec = plain_spec();
-    plan.actions.push_back(MaterializationAction::decode_position_list);
-    if (reaches_target()) { return plan; }
-  }
-
-  // Generated reads cannot decode RLE values through a position list. Resolve them at runtime by
-  // either mapping named rows to runs or decoding the full column, based on the named-row share.
-  if (plan.result.value_spec->kind() == CodecKind::rle && plan.result.has_pos_list &&
-      target == AccessClass::random &&
-      !std::get<RleSpec>(plan.result.value_spec->node()).run_values->is_plain()) {
-    DBCOMPILER_EXPECTS(type.type_id() == DataType::INT64,
-                       "materialize: resolving run values for a gather supports only INT64, not " +
-                         describe(encoding, context),
-                       NotImplementedError);
-    plan.result = ColumnEncoding{plain_spec(), /*has_pos_list=*/true, plain_spec()};
-    plan.actions.push_back(MaterializationAction::materialize_rle_for_random_access);
+  bool const target_positioned = target.row_layout == RowLayout::positioned;
+  if (plan.result.has_pos_list == target_positioned) {
+    plan_codec_access(type, encoding, target, context, plan);
     return plan;
   }
 
-  // Turning the RLE node into indirection: each row names its run in a new position list, and the
-  // run values keep their codec because nothing has gathered them yet. A column with no position
-  // list of its own comes out naming its own rows in order.
-  if (plan.result.value_spec->kind() == CodecKind::rle) {
-    DBCOMPILER_EXPECTS(
-      type.type_id() == DataType::INT64,
-      "materialize: rewriting runs into a position list supports only INT64, not " +
-        describe(encoding, context),
-      NotImplementedError);
-    plan.result.value_spec    = run_values_of(plan.result.value_spec);
-    plan.result.has_pos_list  = true;
-    plan.result.pos_list_spec = plain_spec();
-    plan.actions.push_back(MaterializationAction::map_rows_to_runs);
-    if (reaches_target()) { return plan; }
-  }
-
-  // Nothing cheaper reached the target, so every stream is gathered into one plain buffer.
-  validate_materialize_to_plain(type, plan.result, context);
-  plan.result = ColumnEncoding{};
-  plan.actions.push_back(MaterializationAction::materialize_to_plain);
+  DBCOMPILER_EXPECTS(plan.result.has_pos_list,
+                     "materialize: cannot create a position list for " + encoding.describe() +
+                       " (" + std::string{context} + ")",
+                     NotImplementedError);
+  plan_gather_to_dense(type, encoding, context, plan);
   return plan;
 }
 

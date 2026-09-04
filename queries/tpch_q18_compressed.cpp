@@ -364,7 +364,9 @@ int main(int argc, char** argv)
       MaterializeOperator materialize(
         /*relocation_requests=*/{},
         /*materialize_requests=*/dbcompiler::build_materialize_requests(
-          {0u, 1u}, dbcompiler::AccessClass::plain));
+          {0u, 1u},
+          dbcompiler::MaterializationTarget{dbcompiler::AccessClass::plain,
+                                            dbcompiler::RowLayout::dense}));
       Operator* build_pipeline[] = {&emit, &filter, &materialize, &qualified_orders_build};
       dbcompiler::execute_single_thread(build_pipeline, stream, mr);
     }
@@ -377,13 +379,17 @@ int main(int argc, char** argv)
       MaterializeOperator orders_materialize(
         /*relocation_requests=*/{},
         /*materialize_requests=*/dbcompiler::build_materialize_requests(
-          {0u, 1u, 2u, 3u, 4u}, dbcompiler::AccessClass::plain));
+          {0u, 1u, 2u, 3u, 4u},
+          dbcompiler::MaterializationTarget{dbcompiler::AccessClass::plain,
+                                            dbcompiler::RowLayout::dense}));
       DistinctKeyInnerJoinProbeOperator customer_join(&orders_customer_code, customer_build.get());
       ProjectOperator reorder({5u, 1u, 0u, 2u, 3u, 4u});
       MaterializeOperator materialize_result(
         /*relocation_requests=*/{},
         /*materialize_requests=*/dbcompiler::build_materialize_requests(
-          {0u, 1u, 2u, 3u, 4u, 5u}, dbcompiler::AccessClass::plain));
+          {0u, 1u, 2u, 3u, 4u, 5u},
+          dbcompiler::MaterializationTarget{dbcompiler::AccessClass::plain,
+                                            dbcompiler::RowLayout::dense}));
       dbcompiler::PrecompiledGlobalSortOperator sort(
         {{.column_idx = 4u, .ascending = false}, {.column_idx = 3u}});
       Operator* pipeline[] = {scan.get(),

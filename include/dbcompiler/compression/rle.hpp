@@ -59,9 +59,9 @@ constexpr SizeType rle_runs_per_warp = rle_warp_size * rle_items_per_thread;
 constexpr int rle_probe_warps_per_block = 4;
 constexpr int rle_probe_block_size      = rle_warp_size * rle_probe_warps_per_block;
 
-// Minimum share of physical rows a consumer must name before decoding the full RLE column is
-// preferred over searching run boundaries for each named row.
-constexpr SizeType rle_full_decode_row_share_percent = 40;
+// Minimum share of physical rows a random-access consumer must name before directly expanding all
+// RLE rows is preferred over searching run boundaries for each named row.
+constexpr SizeType rle_direct_decode_row_share_percent = 40;
 
 /**
  * @brief Encodes a device-resident fixed-width column into a whole-column RLE tree on the device.

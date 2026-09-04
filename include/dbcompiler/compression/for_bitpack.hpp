@@ -52,9 +52,9 @@ EncodedSequence encode_for_bitpack(T const* d_values,
 /**
  * @brief Decodes a whole-column FOR + bit-packing payload into a dense device buffer.
  *
- * Use `launch_gather_decode_bitpacked_data` instead when a position list selects the rows to
- * decode. `T` must match the encoded type. Work is asynchronous, so `payload` must remain valid
- * until the stream reaches the decode.
+ * When a position list selects the rows to decode, prefer the fused gather-and-decode path. `T`
+ * must match the encoded type. Work is asynchronous, so `payload` must remain valid until the
+ * stream reaches the decode.
  *
  * @throw LogicError if `payload` is null, `num_rows` is zero, or `metadata.bit_width` exceeds the
  *        width of `T`.

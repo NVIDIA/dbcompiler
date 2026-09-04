@@ -364,7 +364,10 @@ int main(int argc, char** argv)
       dbcompiler::MaterializeOperator orders_key_materialize(
         /*relocation_requests=*/{},
         /*materialize_requests=*/
-        dbcompiler::build_materialize_requests({0u}, dbcompiler::AccessClass::plain));
+        dbcompiler::build_materialize_requests(
+          {0u},
+          dbcompiler::MaterializationTarget{dbcompiler::AccessClass::plain,
+                                            dbcompiler::RowLayout::dense}));
       dbcompiler::JoinBuildMultiChunkOperator build(
         &build_code,
         /*build_output_column_indices=*/{2u},
@@ -388,7 +391,10 @@ int main(int argc, char** argv)
         dbcompiler::MaterializeOperator probe_key_materialize(
           /*relocation_requests=*/{},
           /*materialize_requests=*/
-          dbcompiler::build_materialize_requests({0u}, dbcompiler::AccessClass::searchable));
+          dbcompiler::build_materialize_requests(
+            {0u},
+            dbcompiler::MaterializationTarget{dbcompiler::AccessClass::searchable,
+                                              dbcompiler::RowLayout::dense}));
         dbcompiler::Operator* probe_pipeline[] = {
           &lineitem_scan, &probe_key_materialize, &rle_probe};
         dbcompiler::execute_single_thread(probe_pipeline, stream, mr);
@@ -405,7 +411,10 @@ int main(int argc, char** argv)
         dbcompiler::MaterializeOperator groupby_key_materialize(
           /*relocation_requests=*/{},
           /*materialize_requests=*/
-          dbcompiler::build_materialize_requests({0u}, dbcompiler::AccessClass::plain));
+          dbcompiler::build_materialize_requests(
+            {0u},
+            dbcompiler::MaterializationTarget{dbcompiler::AccessClass::plain,
+                                              dbcompiler::RowLayout::dense}));
         dbcompiler::LocalGroupbyOperator local_groupby(
           &local_code, count_state_size, {0u}, key_column_types, agg_column_types);
         dbcompiler::Operator* groupby_pipeline[] = {

@@ -643,7 +643,10 @@ int main(int argc, char** argv)
         MaterializeOperator materialize(
           /*relocation_requests=*/{},
           /*materialize_requests=*/
-          dbcompiler::build_materialize_requests({0u}, dbcompiler::AccessClass::plain));
+          dbcompiler::build_materialize_requests(
+            {0u},
+            dbcompiler::MaterializationTarget{dbcompiler::AccessClass::plain,
+                                              dbcompiler::RowLayout::dense}));
         Operator* pipeline[] = {&scan, &filter, &materialize, &build_nation};
         dbcompiler::execute_single_thread(pipeline, stream, mr);
       }
@@ -654,7 +657,10 @@ int main(int argc, char** argv)
         MaterializeOperator materialize(
           /*relocation_requests=*/{},
           /*materialize_requests=*/
-          dbcompiler::build_materialize_requests({0u, 1u, 2u}, dbcompiler::AccessClass::plain));
+          dbcompiler::build_materialize_requests(
+            {0u, 1u, 2u},
+            dbcompiler::MaterializationTarget{dbcompiler::AccessClass::plain,
+                                              dbcompiler::RowLayout::dense}));
         Operator* pipeline[] = {&scan, &join, &materialize, build_supplier.get()};
         dbcompiler::execute_single_thread(pipeline, stream, mr);
       }
@@ -670,7 +676,9 @@ int main(int argc, char** argv)
         MaterializeOperator l1_materialize(
           /*relocation_requests=*/{},
           /*materialize_requests=*/dbcompiler::build_materialize_requests(
-            {0u, 1u}, dbcompiler::AccessClass::plain));
+            {0u, 1u},
+            dbcompiler::MaterializationTarget{dbcompiler::AccessClass::plain,
+                                              dbcompiler::RowLayout::dense}));
         Operator* pipeline[] = {&scan, &supplier_join, &l1_materialize, &build_l1_anti};
         dbcompiler::execute_single_thread(pipeline, stream, mr);
       }
@@ -684,7 +692,10 @@ int main(int argc, char** argv)
         MaterializeOperator prepare_probe_key(
           /*relocation_requests=*/{},
           /*materialize_requests=*/
-          dbcompiler::build_materialize_requests({0u}, dbcompiler::AccessClass::searchable));
+          dbcompiler::build_materialize_requests(
+            {0u},
+            dbcompiler::MaterializationTarget{dbcompiler::AccessClass::searchable,
+                                              dbcompiler::RowLayout::dense}));
         Operator* pipeline[] = {&scan, &prepare_probe_key, &not_exists_probe};
         dbcompiler::execute_single_thread(pipeline, stream, mr);
       }
@@ -695,7 +706,10 @@ int main(int argc, char** argv)
         MaterializeOperator materialize(
           /*relocation_requests=*/{},
           /*materialize_requests=*/
-          dbcompiler::build_materialize_requests({0u}, dbcompiler::AccessClass::plain));
+          dbcompiler::build_materialize_requests(
+            {0u},
+            dbcompiler::MaterializationTarget{dbcompiler::AccessClass::plain,
+                                              dbcompiler::RowLayout::dense}));
         Operator* pipeline[] = {&emit, &materialize, &build_orders_semi};
         dbcompiler::execute_single_thread(pipeline, stream, mr);
       }
@@ -712,7 +726,10 @@ int main(int argc, char** argv)
         MaterializeOperator materialize(
           /*relocation_requests=*/{},
           /*materialize_requests=*/
-          dbcompiler::build_materialize_requests({0u, 1u}, dbcompiler::AccessClass::plain));
+          dbcompiler::build_materialize_requests(
+            {0u, 1u},
+            dbcompiler::MaterializationTarget{dbcompiler::AccessClass::plain,
+                                              dbcompiler::RowLayout::dense}));
         Operator* pipeline[] = {&emit, &materialize, &build_l1_semi};
         dbcompiler::execute_single_thread(pipeline, stream, mr);
       }
@@ -723,7 +740,10 @@ int main(int argc, char** argv)
         MaterializeOperator prepare_probe_key(
           /*relocation_requests=*/{},
           /*materialize_requests=*/
-          dbcompiler::build_materialize_requests({0u}, dbcompiler::AccessClass::searchable));
+          dbcompiler::build_materialize_requests(
+            {0u},
+            dbcompiler::MaterializationTarget{dbcompiler::AccessClass::searchable,
+                                              dbcompiler::RowLayout::dense}));
         Operator* pipeline[] = {&scan, &prepare_probe_key, &exists_probe};
         dbcompiler::execute_single_thread(pipeline, stream, mr);
       }
@@ -739,7 +759,10 @@ int main(int argc, char** argv)
         MaterializeOperator materialize(
           /*relocation_requests=*/{},
           /*materialize_requests=*/
-          dbcompiler::build_materialize_requests({0u}, dbcompiler::AccessClass::plain));
+          dbcompiler::build_materialize_requests(
+            {0u},
+            dbcompiler::MaterializationTarget{dbcompiler::AccessClass::plain,
+                                              dbcompiler::RowLayout::dense}));
         LocalGroupbyOperator local_groupby(&local_code,
                                            count_state_size,
                                            {0u},

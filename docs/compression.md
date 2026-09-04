@@ -39,14 +39,14 @@ RLE children are named because their roles are different. `run_values` holds one
 
 Specs are immutable and shared. Data-dependent facts such as a reference value, bit width, or run count do not belong in the spec, so columns with the same codec shape can use the same generated kernel. `CodecSpec::serialize()` provides a canonical name for the shape, such as `rle(plain,plain)`.
 
-Each spec also computes an `AccessClass`, from cheapest to most expensive:
+Each codec spec computes an `AccessClass`, from cheapest to most expensive:
 
 - `plain` means a bare indexed load suffices. Only a plain leaf is plain.
 - `random` means a row can be reached in constant time, but with decode arithmetic. FOR and LINEAR leaves are random-access.
 - `searchable` means a row can be reached with a search. RLE is searchable when its run ends are random-access and reaching its run values is no more expensive than a search.
 - `sequential` means the preceding values must be processed before an arbitrary row can be reached.
 
-The classification composes through the tree, and a column adds one layer on top of it: a position list is an indirection, so `ColumnEncoding::access_class()` reports at best `random` for a column carrying one. Decoding is then placed by comparing what a consumer needs against what a column has.
+The classification composes through codec trees and across the value and position-list streams: `ColumnEncoding::codec_access_class()` reports the more expensive codec access of the two. Merely having a plain position list does not change that class, because indirection is a row-layout property rather than compression. `MaterializationTarget` therefore carries two independent requirements: `codec_access` says which encoded streams the consumer can read, while `row_layout` names the exact output shape. A `positioned` result has a position list and a `dense` result does not.
 
 ### `EncodedSequence`: the runtime instance
 
@@ -112,26 +112,63 @@ The dictionary values are currently plain. The codes may be plain, FOR-bitpacked
 
 ## Materializing to a target
 
-`Column::materialize(stream, mr, target)` applies only the rewrites needed to reach `target`. `plan_materialization(type, encoding, target, context)` supplies both the actions and their result, so lowering and runtime use the same plan:
+`Column::materialize(stream, mr, target)` applies only the rewrite needed to meet both dimensions of `target`. `plan_materialization(type, encoding, target, context)` supplies the exact result, an ordered codec recipe, and whether a dense gather follows:
 
-1. Restore run ends for binary search.
-2. Restore run values that no read reaches at a run index, leaving the runs standing.
-3. Restore a value stream that cannot be read at a row at all, leaving any position list over it.
-4. Restore an encoded position list when required by the resulting value access.
-5. Resolve encoded RLE run values for a reader that gathers at a row, choosing how at runtime.
-6. Map rows to RLE runs, preserving the run-values encoding.
-7. Decode and gather into a dense plain value stream.
+1. The planner builds an ordered codec-preparation recipe. `execute_codec_recipe` runs those steps, including the runtime RLE strategy where needed.
+2. A positioned-to-dense change executes its preparation recipe first, then `gather_to_dense` only gathers the prepared random-access streams into plain dense values.
+3. A dense-to-positioned change is rejected because materialization does not create position lists.
 
 Lowering plans before code generation because kernels need the exact result shape, and runtime applies the same plan.
 
-### The one choice left to the runtime
+### Planner and runtime flow
 
-Step 5 is the only action whose work the plan does not fix. It applies to an RLE column with a position list whose run values are still encoded and whose consumer gathers at a row — the shape a filter over an `rle(linear,plain)` column leaves for a general join's probe key. Those values have to become plain, because no generated read both follows a position list and decodes what it lands on. Making them plain costs one value per run, which both paths pay before they diverge; which way is cheaper from there depends on the share of the rows the position list names, and only the runtime knows that:
+```text
+Column::materialize(target)
+│
+├─ plan_materialization
+│  ├─ target already satisfied ───────────────→ return unchanged
+│  ├─ current and target layouts match
+│  │  └─ plan_codec_access
+│  │     ├─ RLE tree ─────────────────────────→ plan_rle_access
+│  │     └─ ordinary value stream ────────────→ plan_value_stream_access
+│  ├─ positioned → dense ─────────────────────→ plan_gather_to_dense
+│  └─ dense → positioned ─────────────────────→ reject
+│
+├─ MaterializationPlan
+│  ├─ codec_recipe
+│  ├─ gather_to_dense
+│  └─ result
+│
+├─ execute_codec_recipe
+│  ├─ decode_run_ends ────────────────────────→ decode_rle_run_ends
+│  ├─ decode_run_values ──────────────────────→ decode_rle_run_values
+│  ├─ decode_position_list ───────────────────→ PositionList::decode_indices
+│  ├─ decode_value_stream ────────────────────→ Column::decode_value_stream
+│  └─ dispatch_rle_strategy
+│     ├─ no position list ─────────────────────→ direct_decode_rle
+│     └─ position list
+│        ├─ named rows below 40% ──────────────→ binary_search_rle
+│        └─ named rows at or above 40% ────────→ direct_decode_rle
+│
+├─ gather_to_dense == true ───────────────────→ Column::gather_to_dense
+└─ verify encoding() == plan.result
+```
 
-- **Below `rle_full_decode_row_share_percent`**: the values stay one per run and a new position list names the run each named row falls in. Cost scales with the rows named.
-- **At or above it**: every run is decoded into a value per physical row, and the position list the column already had still names those rows. Cost scales with the rows the runs cover.
+### RLE materialization
 
-Both leave plain values behind a plain position list, so the plan predicts one shape and one compiled kernel reads either, even though one of the two position lists names runs and the other physical rows. The threshold sits above the crossover the RLE decode benchmark measures, because that crossover weighs only the decode: decoding every row also widens what the consumer then reads from one value per run to one per physical row.
+When codec access or a layout change requires removing RLE, runtime uses `dispatch_rle_strategy`, followed by `gather_to_dense` when a positioned column must become dense:
+
+- **Whole column, random or plain dense target**: restore one plain value per run and call `decode_rle()` directly. A whole column names 100% of the physical rows, so building a full-length run-index position list first adds work and indirection without preserving any selectivity. This is the Q18 groupby-key path.
+- **Random or plain positioned target**: the input must already have a position list. Run values become plain if needed, then the runtime selectivity choice applies independently of their original codec: below `rle_direct_decode_row_share_percent`, map only named rows to runs; at or above it, directly decode all physical rows and preserve the existing position list. Both choices leave plain values behind a plain position list, so code generation sees one stable shape. The filtered case is used by Q3, Q7, and Q10.
+- **Position list, dense layout required**: `dispatch_rle_strategy` uses the same selectivity threshold before the gather. Below it, the binary-search path maps only named rows to runs and the gather reads those runs into one dense buffer. At or above it, the direct path expands all physical rows and the gather reads the named rows through the original position list. The highly selective Q21 path uses binary search.
+
+The 40% threshold applies whenever `dispatch_rle_strategy` runs on an RLE column with a position list, regardless of the target layout or run-values codec. The dense direct path performs an additional gather after expansion, so this shared threshold is provisional and should be retuned from benchmark results.
+
+### Dense gather
+
+`gather_to_dense` is the only positioned-to-dense operation. The materialization planner records both the codec-preparation recipe and the final gather, and runtime executes them in that order.
+
+The gather composes one value reader with one position reader. Plain, FOR-bitpacked, and LINEAR readers can be combined in one kernel. Its inputs are already random-access: the recipe restores sequential codecs and resolves RLE by binary search or direct decode before the gather starts.
 
 ## From schema to device memory
 
@@ -176,13 +213,13 @@ Shared-memory staging copies row-addressable payload bytes without decoding them
 
 ## Where decoding is placed
 
-For consumers expressed through `AccessClass`, lowering compares the demand with the column's current class. `materialize_if_needed` inserts a `MaterializeBlueprint` only when the current encoding does not meet that demand, then updates the descriptor to the planned result.
+For each consumer, lowering compares both fields of its `MaterializationTarget` with the current column. `materialize_if_needed` inserts a `MaterializeBlueprint` only when either the codec-access or row-layout requirement is unmet, then updates the descriptor to the planned result.
 
-- Generated expressions ask for `random`, escalating to `plain` when `is_directly_readable` rejects the planned shape.
-- Consumers of raw buffers ask for `plain`; sort may retain a dense position list, and an RLE semi-join asks for `searchable`.
+- Generated expressions ask for `random` codec access with the input's exact current layout, escalating to dense plain values when `is_directly_readable` rejects the planned shape.
+- Consumers of raw buffers ask for dense plain values. Sort keeps an existing position list only when its values are already plain and merely decodes the position-list codec; otherwise it asks for dense plain values. An RLE semi-join asks for searchable codecs with dense layout because its run-oriented input has no position list.
 - Row-selecting operators preserve carried value encodings but require each retained position list to support composition.
 
-A column-reference collector limits generated-expression demands to referenced columns, so columns merely carried through those operators keep their encoding. An explicit `MaterializeNode` still requests `plain`.
+A column-reference collector limits generated-expression demands to referenced columns, so columns merely carried through those operators keep their encoding. An explicit `MaterializeNode` requests dense plain values.
 
 ## The run-oriented semi/anti join
 
@@ -196,7 +233,7 @@ Consider an `INT64` column with one million rows and 40,000 runs. The RLE encode
 
 If this is the first column in a table, those nodes occupy layout slots 0, 1, and 2. A following plain `INT64` column begins at slot 3; no fixed per-column stride is involved. A run-oriented kernel reads the run count from slot 0, values from slot 1, and boundaries from slot 2.
 
-If a filter later selects rows from the RLE column, its position list names rows in the original one-million-row space. Materialization searches slot 2 to convert those rows to run indices, releases the subtree at pre-order offset 1 as a standalone plain value sequence, and gathers the selected values through the new run-index position list. The run-values payload is reused rather than copied during the subtree peel.
+If a filter later selects rows from the RLE column, its position list names rows in the original one-million-row space. The binary-search strategy searches slot 2 to convert those rows to run indices and releases the subtree at pre-order offset 1 as a standalone value sequence. A dense target then gathers through the new run-index position list. The run-values payload is reused rather than copied during the subtree peel.
 
 ## Current implementation boundaries
 
@@ -204,10 +241,10 @@ The data model is more general than the combinations currently executed:
 
 - Value specs can represent nested codec trees, but ingest currently produces only plain leaves, the FOR leaf, `linear`, `delta_bitpack`, and RLE whose run values are plain, `for_bitpack`, `linear`, or `delta_bitpack` and whose run ends are plain or `delta_bitpack`.
 - Dictionary encoding is supported outside the value tree as plain distinct values plus a plain, FOR-bitpacked or delta-bitpacked position list of codes.
-- Position lists are encoded sequences but are restricted to one node; plain, FOR-bitpacked and delta-bitpacked indices are supported and can be restored to plain.
+- Position lists are encoded sequences but are restricted to one node; plain, FOR-bitpacked, LINEAR, and delta-bitpacked indices are supported and encoded indices can be restored to plain.
 - Varlen heaps and validity masks are plain buffers.
 - Generic generated reads support plain, FOR-bitpacked, and LINEAR values, plus dictionary-style gathers into plain values. Neither RLE nor `delta_bitpack` is decoded by the generic reader.
 - RLE encoding produces `rle(plain,plain)` and refuses a column it cannot shrink. Materialization supports non-nullable `INT64` with plain, FOR-bitpacked, LINEAR, or delta-bitpacked run values, and plain or delta-bitpacked run ends. Nested children are not supported.
 - `delta_bitpack` is restored whole before use rather than read in place, and only where a consumer needs the elements.
-- Generated position-list gathers read any random-access code stream directly. Final materialization gathers compressed indices directly only for FOR_BITPACK; it restores other codecs first, and also restores any compressed indices before decode-gathering encoded values behind them. This decode-gather path does not support nullable columns.
+- Generated and final position-list gathers read plain, FOR-bitpacked, or LINEAR indices directly. Sequential indices are restored first.
 - Some assembly paths construct descriptors explicitly; all emitters still use descriptors and the shared access resolver.

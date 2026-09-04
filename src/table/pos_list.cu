@@ -121,18 +121,20 @@ std::shared_ptr<PositionList> compose_pos_list(PositionList const* existing,
   CodecKind const codec = existing->spec().kind();
   switch (codec) {
     case CodecKind::plain:
-      detail::launch_gather<SizeType>(
-        existing->indices(), map->indices(), output.data(), num_elements, stream);
+      detail::launch_gather<SizeType>(detail::PlainValueReader<SizeType>{existing->indices()},
+                                      detail::PlainPositionReader{map->indices()},
+                                      output.data(),
+                                      num_elements,
+                                      stream);
       break;
     case CodecKind::for_bitpack: {
       FixedWidthMetadata const packed = existing->metadata().packed;
-      detail::launch_gather_decode_bitpacked_data<SizeType>(existing->raw_data(),
-                                                            packed.min_val,
-                                                            packed.bit_width,
-                                                            map->indices(),
-                                                            output.data(),
-                                                            num_elements,
-                                                            stream);
+      detail::launch_gather<SizeType>(
+        detail::ForBitpackValueReader<SizeType>{existing->raw_data(), packed},
+        detail::PlainPositionReader{map->indices()},
+        output.data(),
+        num_elements,
+        stream);
       break;
     }
     case CodecKind::delta_bitpack:
@@ -140,11 +142,12 @@ std::shared_ptr<PositionList> compose_pos_list(PositionList const* existing,
       if (num_elements == 0) { break; }
       Buffer decoded = decode_full_stream<SizeType>(
         codec, existing->sequence().slot(0), existing->size(), stream, mr);
-      detail::launch_gather<SizeType>(static_cast<SizeType const*>(decoded.data()),
-                                      map->indices(),
-                                      output.data(),
-                                      num_elements,
-                                      stream);
+      detail::launch_gather<SizeType>(
+        detail::PlainValueReader<SizeType>{static_cast<SizeType const*>(decoded.data())},
+        detail::PlainPositionReader{map->indices()},
+        output.data(),
+        num_elements,
+        stream);
       decoded.set_stream(stream);
       break;
     }

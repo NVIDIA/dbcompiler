@@ -389,7 +389,10 @@ TEST_F(SortTest, PrecompiledGlobalSortSingleChunkResultIsSelfContained)
   // reference, so the unselected string's bytes are left behind.
   EXPECT_LT(result->column(0)->varlen_size(), source_varlen_size);
   source.reset();
-  result->column(0)->materialize(stream(), mr(), AccessClass::plain);
+  result->column(0)->materialize(stream(),
+                                 mr(),
+                                 dbcompiler::MaterializationTarget{dbcompiler::AccessClass::plain,
+                                                                   dbcompiler::RowLayout::dense});
   EXPECT_EQ(read_strings(result->column(0), 2u, stream(), mr()),
             (std::vector<std::string>{"apple-long-value", "zebra-long-value"}));
 }
@@ -426,7 +429,10 @@ TEST_F(SortTest, PrecompiledGlobalSortCompactsMultiChunkVarlen)
   EXPECT_LT(result->column(0)->varlen_size(), concatenated_varlen_size);
   first_source.reset();
   second_source.reset();
-  result->column(0)->materialize(stream(), mr(), AccessClass::plain);
+  result->column(0)->materialize(stream(),
+                                 mr(),
+                                 dbcompiler::MaterializationTarget{dbcompiler::AccessClass::plain,
+                                                                   dbcompiler::RowLayout::dense});
   EXPECT_EQ(read_strings(result->column(0), 2u, stream(), mr()),
             (std::vector<std::string>{"apple-long-value", "zebra-long-value"}));
 }

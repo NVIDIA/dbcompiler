@@ -288,7 +288,9 @@ TEST_F(RleSemiJoinBuildLeftTest, PackedRunValuesAndRunEndsProbeTheSameAsPlainOne
   dbcompiler::MaterializeOperator prepare_probe_key(
     /*relocation_requests=*/{},
     /*materialize_requests=*/dbcompiler::build_materialize_requests(
-      {probe_key_column_idx}, dbcompiler::AccessClass::searchable));
+      {probe_key_column_idx},
+      dbcompiler::MaterializationTarget{dbcompiler::AccessClass::searchable,
+                                        dbcompiler::RowLayout::dense}));
   std::unique_ptr<Table> prepared_probe_input;
   EXPECT_EQ(prepare_probe_key.execute(std::move(probe_input), prepared_probe_input, stream(), mr()),
             OperatorState::finished);

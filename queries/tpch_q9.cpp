@@ -709,7 +709,9 @@ int main(int argc, char** argv)
       MaterializeOperator materialize(
         /*relocation_requests=*/{},
         /*materialize_requests=*/dbcompiler::build_materialize_requests(
-          {0u}, dbcompiler::AccessClass::plain));
+          {0u},
+          dbcompiler::MaterializationTarget{dbcompiler::AccessClass::plain,
+                                            dbcompiler::RowLayout::dense}));
       Operator* pipeline[] = {
         scan.get(), &relocate_part_name, &filter, &project, &materialize, &build_part};
       // Build a hash map keyed by p_partkey.
@@ -725,7 +727,9 @@ int main(int argc, char** argv)
       MaterializeOperator materialize(
         /*relocation_requests=*/{},
         /*materialize_requests=*/dbcompiler::build_materialize_requests(
-          {0u, 1u}, dbcompiler::AccessClass::plain));
+          {0u, 1u},
+          dbcompiler::MaterializationTarget{dbcompiler::AccessClass::plain,
+                                            dbcompiler::RowLayout::dense}));
       Operator* pipeline[] = {scan.get(), &materialize, &build_supplier};
       // Build a hash map keyed by s_suppkey.
       dbcompiler::queries::execute_pipeline(pipeline, cmd_arguments->num_threads, stream, mr);
@@ -747,7 +751,9 @@ int main(int argc, char** argv)
       MaterializeOperator materialize(
         /*relocation_requests=*/{},
         /*materialize_requests=*/dbcompiler::build_materialize_requests(
-          {0u, 1u, 2u, 3u}, dbcompiler::AccessClass::plain));
+          {0u, 1u, 2u, 3u},
+          dbcompiler::MaterializationTarget{dbcompiler::AccessClass::plain,
+                                            dbcompiler::RowLayout::dense}));
       Operator* pipeline[] = {scan.get(), &join1, &join2, &materialize, &build_join2};
       // Build a hash map keyed by (ps_suppkey, ps_partkey).
       dbcompiler::queries::execute_pipeline(pipeline, cmd_arguments->num_threads, stream, mr);
@@ -777,7 +783,9 @@ int main(int argc, char** argv)
       MaterializeOperator materialize(
         /*relocation_requests=*/{},
         /*materialize_requests=*/dbcompiler::build_materialize_requests(
-          {0u}, dbcompiler::AccessClass::plain));
+          {0u},
+          dbcompiler::MaterializationTarget{dbcompiler::AccessClass::plain,
+                                            dbcompiler::RowLayout::dense}));
       Operator* pipeline[] = {scan.get(), &join3, &project, &materialize, &build_join3};
       dbcompiler::queries::execute_pipeline(pipeline, cmd_arguments->num_threads, stream, mr);
     }
@@ -800,7 +808,9 @@ int main(int argc, char** argv)
       MaterializeOperator materialize(
         /*relocation_requests=*/{},
         /*materialize_requests=*/dbcompiler::build_materialize_requests(
-          {1u, 6u}, dbcompiler::AccessClass::plain));
+          {1u, 6u},
+          dbcompiler::MaterializationTarget{dbcompiler::AccessClass::plain,
+                                            dbcompiler::RowLayout::dense}));
       // After local_groupby: nation(0), o_year(1), partial_sum_profit(2).
       LocalGroupbyOperator local_groupby(
         &local_code, sum_state_size, {6u, 0u}, key_column_types, agg_column_types);

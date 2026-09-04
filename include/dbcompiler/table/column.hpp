@@ -25,8 +25,11 @@
 
 #include <cstdint>
 #include <memory>
+#include <span>
 
 namespace dbcompiler {
+
+enum class CodecAccessAction;
 
 /**
  * @brief Selects which of a column's buffers an operation applies to.
@@ -293,30 +296,31 @@ class Column {
    */
   void reindex(std::shared_ptr<PositionList> pos_list);
 
-  /// @brief Returns how cheaply this column currently serves the value at an arbitrary row.
-  [[nodiscard]] AccessClass access_class() const;
+  /// @brief Returns the most expensive access class among this column's encoded streams.
+  [[nodiscard]] AccessClass codec_access_class() const;
 
   /**
-   * @brief Rewrites the column in place until it is at least as cheap to read as `target`.
+   * @brief Rewrites the column in place until it meets both dimensions of `target`.
    *
    * `plan_materialization` decides which rewrites the target needs, and this runs them. A column
    * already that cheap is left untouched, so asking for the weakest class a consumer accepts never
    * costs more than that consumer needs. Generated code is compiled against the shape that same
    * plan predicts, which is what keeps a kernel and the chunk it reads in agreement.
    *
-   * Reaching `plain` removes any position list. A STRING column keeps its variable-length buffer;
-   * use `gather_varlen` when it must own that storage.
+   * `target.row_layout` is exact: `positioned` finishes with a position list and `dense` finishes
+   * without one. A STRING column keeps its variable-length buffer; use `gather_varlen` when it must
+   * own that storage.
    *
    * @throw NotImplementedError if no rewrite reaches `target` for this column's shape, or if the
    *        rewrite it needs is one the decode and gather kernels do not cover.
    *
    * @param[in] stream CUDA stream used for allocation and the decode and gather kernels.
    * @param[in] mr     Device memory resource used to allocate the rewritten buffers.
-   * @param[in] target Weakest access class the consumer can work with.
+   * @param[in] target Codec-access and row-layout requirements of the consumer.
    */
   void materialize(rmm::cuda_stream_view stream,
                    rmm::device_async_resource_ref mr,
-                   AccessClass target);
+                   MaterializationTarget target);
 
   /**
    * @brief Turns the STRING column into a directly indexed, self-contained one.
@@ -388,16 +392,6 @@ class Column {
 
  private:
   /**
-   * @brief Turns an RLE column's runs into indirection: a position list naming each row's run,
-   *        over the run values left where they are. The dense gather is deferred to a later
-   *        `materialize` and no values are moved. RLE INT64 columns only for now.
-   *
-   * A column that already has a position list keeps addressing the same logical rows; one without
-   * comes out naming its own rows in order.
-   */
-  void decode_rle_to_pos_list(rmm::cuda_stream_view stream, rmm::device_async_resource_ref mr);
-
-  /**
    * @brief Ensures this RLE column's run boundaries are plain.
    *
    * Plain boundaries are unchanged. Delta-bitpacked boundaries are replaced with their decoded
@@ -427,19 +421,39 @@ class Column {
                              AccessClass readable_at = AccessClass::random);
 
   /**
-   * @brief Resolves an RLE column's encoded run values for a reader that names the rows it reads.
+   * @brief Executes ordered codec-preparation steps from a materialization plan.
    *
-   * Restores the run values, which is one value per run, and then leaves them behind a plain
-   * position list one of two ways, chosen by how large a share of the physical rows the position
-   * list names. Below `rle_full_decode_row_share_percent` the values stay one per run and a new
-   * position list names the run each named row falls in; at or above it every run is expanded into
-   * a value per physical row, which the position list the column already had still names.
+   * Preparation may preserve the current layout or make a following dense gather possible.
+   */
+  void execute_codec_recipe(rmm::cuda_stream_view stream,
+                            rmm::device_async_resource_ref mr,
+                            MaterializationTarget target,
+                            std::span<CodecAccessAction const> recipe);
+
+  /**
+   * @brief Applies the selected RLE strategy while preserving the current row layout.
    *
-   * @throw LogicError if the column is not RLE or has no position list.
+   * @throw LogicError if the column is not RLE.
    * @throw NotImplementedError if the column is not INT64 or a run stream cannot be restored.
    */
-  void materialize_rle_for_random_access(rmm::cuda_stream_view stream,
-                                         rmm::device_async_resource_ref mr);
+  void dispatch_rle_strategy(rmm::cuda_stream_view stream,
+                             rmm::device_async_resource_ref mr,
+                             MaterializationTarget target);
+
+  /**
+   * @brief Replaces an RLE column's row position list with a run-index position list.
+   *
+   * Binary-searches the run boundaries for every named row. The run values stay in place. Requires
+   * an existing position list and an INT64 column.
+   */
+  void binary_search_rle(rmm::cuda_stream_view stream, rmm::device_async_resource_ref mr);
+
+  /**
+   * @brief Expands every physical RLE row into a plain value stream.
+   *
+   * Any position list remains in place over the expanded values.
+   */
+  void direct_decode_rle(rmm::cuda_stream_view stream, rmm::device_async_resource_ref mr);
 
   /**
    * @brief Restores the whole value stream, leaving any position list over it in place.
@@ -453,8 +467,8 @@ class Column {
    */
   void decode_value_stream(rmm::cuda_stream_view stream, rmm::device_async_resource_ref mr);
 
-  /// Decodes and gathers the column into a directly indexed plain value stream.
-  void decode_and_gather_to_plain(rmm::cuda_stream_view stream, rmm::device_async_resource_ref mr);
+  /// Gathers prepared random-access value and position streams into dense plain values.
+  void gather_to_dense(rmm::cuda_stream_view stream, rmm::device_async_resource_ref mr);
 
   // Copies borrowed StringView and validity buffers when needed, compacts the referenced
   // long-string bytes into an owning varlen buffer, and rewrites their offsets in place.

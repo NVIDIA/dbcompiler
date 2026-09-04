@@ -77,7 +77,7 @@ enum class CodecKind {
  * when its class is less than or equal to the demanded class.
  */
 enum class AccessClass {
-  plain,       ///< A bare indexed load, i.e. a plain leaf reached without indirection.
+  plain,       ///< A bare indexed load from a plain codec leaf.
   random,      ///< O(1) with decode arithmetic, e.g. a FOR-bitpacked or LINEAR leaf.
   searchable,  ///< O(log n), e.g. RLE resolved by binary search over its run ends.
   sequential,  ///< Neither; the row's value cannot be reached without reading what precedes it.
@@ -92,8 +92,7 @@ enum class AccessClass {
 class CodecSpec {
  public:
   /// A codec node and its child specs, if any.
-  using Node = std::
-    variant<PlainSpec, ForBitpackSpec, RleSpec, DeltaBitpackSpec, LinearSpec>;
+  using Node = std::variant<PlainSpec, ForBitpackSpec, RleSpec, DeltaBitpackSpec, LinearSpec>;
 
   /**
    * @brief Constructs the root of a tree, numbering it and its descendants from zero.

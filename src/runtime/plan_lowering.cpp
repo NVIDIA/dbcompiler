@@ -453,7 +453,7 @@ void validate_nullable_encoding_read(LoweredPlan const& plan,
 
 /// Predicts the descriptor produced by materializing a column to `target`.
 [[nodiscard]] ColumnDescriptor predict_materialized_shape(ColumnDescriptor const& column,
-                                                          AccessClass target,
+                                                          MaterializationTarget target,
                                                           std::string_view consumer)
 {
   return make_column_descriptor(
@@ -461,12 +461,14 @@ void validate_nullable_encoding_read(LoweredPlan const& plan,
 }
 
 /// Demand of a consumer whose generated code reads the column at the current row.
-[[nodiscard]] AccessClass codegen_read_target(ColumnDescriptor const& column,
-                                              std::string_view consumer)
+[[nodiscard]] MaterializationTarget codegen_read_target(ColumnDescriptor const& column,
+                                                        std::string_view consumer)
 {
-  return is_directly_readable(predict_materialized_shape(column, AccessClass::random, consumer))
-           ? AccessClass::random
-           : AccessClass::plain;
+  MaterializationTarget const random_target{
+    AccessClass::random, column.has_pos_list ? RowLayout::positioned : RowLayout::dense};
+  return is_directly_readable(predict_materialized_shape(column, random_target, consumer))
+           ? random_target
+           : MaterializationTarget{AccessClass::plain, RowLayout::dense};
 }
 
 void validate_tma_preload(LoweredPlan const& plan,
@@ -1024,7 +1026,7 @@ void LoweringContext::materialize_if_needed(LoweredPlan& input,
                        "compile_plan: materialization request names a column outside the input "
                        "schema");
     validate_nullable_encoding_read(input, request.column_idx, consumer);
-    if (input.columns[request.column_idx].encoding().access_class() <= request.target) { continue; }
+    if (input.columns[request.column_idx].encoding().satisfies(request.target)) { continue; }
     auto const existing =
       std::find_if(required.begin(), required.end(), [&request](MaterializeRequest const& pending) {
         return pending.column_idx == request.column_idx;
@@ -1032,7 +1034,10 @@ void LoweringContext::materialize_if_needed(LoweredPlan& input,
     if (existing == required.end()) {
       required.push_back(request);
     } else {
-      existing->target = std::min(existing->target, request.target);
+      existing->target.codec_access =
+        std::min(existing->target.codec_access, request.target.codec_access);
+      DBCOMPILER_EXPECTS(existing->target.row_layout == request.target.row_layout,
+                         "compile_plan: one materialization cannot produce two exact row layouts");
     }
   }
   if (required.empty()) { return; }
@@ -1099,7 +1104,8 @@ LoweredPlan LoweringContext::lower_materialize(MaterializeNode const& materializ
   }
   materialize_if_needed(
     input,
-    build_materialize_requests(materialize.column_indices(), AccessClass::plain),
+    build_materialize_requests(materialize.column_indices(),
+                               MaterializationTarget{AccessClass::plain, RowLayout::dense}),
     "materialization");
   return input;
 }
@@ -1126,7 +1132,8 @@ LoweredPlan LoweringContext::lower_reusable_materialize(
   std::vector<MaterializeRequest> materialize_requests;
   materialize_requests.reserve(input.columns.size());
   for (SizeType column_idx = 0; column_idx < input.columns.size(); ++column_idx) {
-    materialize_requests.push_back(MaterializeRequest{column_idx, AccessClass::plain});
+    materialize_requests.push_back(
+      MaterializeRequest{column_idx, MaterializationTarget{AccessClass::plain, RowLayout::dense}});
   }
   // Record the current owners before materialization detaches the output columns, because the
   // gather still reads the original buffers during this pipeline.
@@ -1393,7 +1400,8 @@ void LoweringContext::materialize_join_keys(
     key_columns.push_back(key_column_index(key, join_name, side));
   }
   materialize_if_needed(input,
-                        build_materialize_requests(key_columns, AccessClass::plain),
+                        build_materialize_requests(
+                          key_columns, MaterializationTarget{AccessClass::plain, RowLayout::dense}),
                         std::string{join_name} + " " + side + " build key");
 }
 
@@ -1413,7 +1421,10 @@ void LoweringContext::normalize_inner_build_columns(LoweredPlan& right)
     }
   }
   materialize_if_needed(
-    right, build_materialize_requests(decode_columns, AccessClass::plain), "inner join build");
+    right,
+    build_materialize_requests(decode_columns,
+                               MaterializationTarget{AccessClass::plain, RowLayout::dense}),
+    "inner join build");
 
   // The generated code addresses the concatenated table, not the buffered chunks, so every
   // descriptor drops its position list to match the shape the kernels will see. Provenance is
@@ -1455,7 +1466,10 @@ void LoweringContext::prepare_rle_probe_key(LoweredPlan& probe,
   // The runs have to stand before the probe runs, and nothing weaker than `searchable` restores
   // boundaries the kernel reads as a dense array.
   materialize_if_needed(
-    probe, {MaterializeRequest{rle_probe_plan.probe_key_idx, AccessClass::searchable}}, probe_name);
+    probe,
+    {MaterializeRequest{rle_probe_plan.probe_key_idx,
+                        MaterializationTarget{AccessClass::searchable, RowLayout::dense}}},
+    probe_name);
 
   // The kernel is compiled for one run-values encoding, so the shape lowering predicted has to be
   // the shape it asks for.
@@ -2096,7 +2110,11 @@ LoweredPlan LoweringContext::lower_sort(SortNode const& sort)
   for (SizeType column_idx = 0; column_idx < input.columns.size(); ++column_idx) {
     ColumnDescriptor const& column = input.columns[column_idx];
     if (column.value_spec->is_plain() && column.pos_list_spec->is_plain()) { continue; }
-    materialize_requests.push_back(MaterializeRequest{column_idx, AccessClass::plain});
+    MaterializationTarget const target =
+      column.has_pos_list && column.value_spec->is_plain()
+        ? MaterializationTarget{AccessClass::plain, RowLayout::positioned}
+        : MaterializationTarget{AccessClass::plain, RowLayout::dense};
+    materialize_requests.push_back(MaterializeRequest{column_idx, target});
   }
   materialize_if_needed(input, materialize_requests, "sort");
   std::vector<PipelineId> const input_provenance = collect_input_dependencies(input);

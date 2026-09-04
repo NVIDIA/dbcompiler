@@ -88,7 +88,10 @@ TEST_F(TableViewTest, CompressedPositionListMaterializeDecodes)
   ASSERT_NE(column->pos_list(), nullptr);
   ASSERT_TRUE(column->pos_list()->is_compressed());
 
-  column->materialize(stream(), mr(), AccessClass::plain);
+  column->materialize(stream(),
+                      mr(),
+                      dbcompiler::MaterializationTarget{dbcompiler::AccessClass::plain,
+                                                        dbcompiler::RowLayout::dense});
 
   EXPECT_EQ(column->pos_list(), nullptr);
   EXPECT_EQ(read_int32_column(column.get(), 8u, stream()),
@@ -101,7 +104,10 @@ TEST_F(TableViewTest, CompressedPositionListMaterializeConstantCodes)
   // return the single referenced dictionary entry for every row.
   auto column = make_dict_for_bitpack_int32_column({7, 8, 9}, {2u, 2u, 2u, 2u}, stream(), mr());
 
-  column->materialize(stream(), mr(), AccessClass::plain);
+  column->materialize(stream(),
+                      mr(),
+                      dbcompiler::MaterializationTarget{dbcompiler::AccessClass::plain,
+                                                        dbcompiler::RowLayout::dense});
 
   EXPECT_EQ(column->pos_list(), nullptr);
   EXPECT_EQ(read_int32_column(column.get(), 4u, stream()), (std::vector<int32_t>{9, 9, 9, 9}));
@@ -132,7 +138,11 @@ TEST_F(TableViewTest, ComposingFoldsCompressedCodesIntoADenseList)
     ASSERT_NE(composed->column(0)->pos_list(), nullptr);
     EXPECT_FALSE(composed->column(0)->pos_list()->is_compressed());
 
-    composed->column(0)->materialize(stream(), mr(), AccessClass::plain);
+    composed->column(0)->materialize(
+      stream(),
+      mr(),
+      dbcompiler::MaterializationTarget{dbcompiler::AccessClass::plain,
+                                        dbcompiler::RowLayout::dense});
     EXPECT_EQ(read_int32_column(composed->column(0), 2u, stream()), (std::vector<int32_t>{8, 6}));
   }
 }
@@ -290,7 +300,10 @@ TEST_F(TableViewTest, RowSliceWithPositionListBorrowsSlicedPositionList)
   EXPECT_EQ(view->column(0)->pos_list()->indices(), pos_list->indices() + 1);
   EXPECT_FALSE(view->column(0)->pos_list()->owns());
 
-  view->column(0)->materialize(stream(), mr(), AccessClass::plain);
+  view->column(0)->materialize(stream(),
+                               mr(),
+                               dbcompiler::MaterializationTarget{dbcompiler::AccessClass::plain,
+                                                                 dbcompiler::RowLayout::dense});
   EXPECT_EQ(read_int32_column(view->column(0), 2u, stream()), (std::vector<int32_t>{2, 4}));
 }
 

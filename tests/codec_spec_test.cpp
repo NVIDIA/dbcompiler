@@ -24,6 +24,7 @@
 namespace {
 
 using dbcompiler::AccessClass;
+using dbcompiler::CodecAccessAction;
 using dbcompiler::CodecKind;
 using dbcompiler::CodecSpec;
 using dbcompiler::ColumnEncoding;
@@ -31,13 +32,14 @@ using dbcompiler::DataType;
 using dbcompiler::delta_bitpack_spec;
 using dbcompiler::for_bitpack_spec;
 using dbcompiler::linear_spec;
-using dbcompiler::MaterializationAction;
 using dbcompiler::MaterializationPlan;
+using dbcompiler::MaterializationTarget;
 using dbcompiler::parse_codec_spec;
 using dbcompiler::plain_spec;
 using dbcompiler::plan_materialization;
 using dbcompiler::rle_spec;
 using dbcompiler::RleSpec;
+using dbcompiler::RowLayout;
 
 /// The children of an RLE node, which is the only interior node there is.
 RleSpec const& rle_children(CodecSpec const& spec) { return std::get<RleSpec>(spec.node()); }
@@ -190,16 +192,36 @@ TEST(CodecSpecTest, RleIsSequentialWhenItsRunEndsAreNotRandomAccess)
   EXPECT_EQ(spec->access_class(), AccessClass::sequential);
 }
 
-TEST(MaterializationPlanTest, APositionListIsAnEncodingLayerOfItsOwn)
+TEST(MaterializationPlanTest, CodecAccessAndRowLayoutAreIndependent)
 {
-  // A bare load only stays one where nothing indirects.
-  EXPECT_EQ(ColumnEncoding{}.access_class(), AccessClass::plain);
-  EXPECT_EQ((ColumnEncoding{plain_spec(), true, plain_spec()}.access_class()), AccessClass::random);
-  // The column is no cheaper than either layer it reads through.
-  EXPECT_EQ((ColumnEncoding{plain_spec(), true, delta_bitpack_spec()}.access_class()),
+  ColumnEncoding const positioned_plain{plain_spec(), true, plain_spec()};
+  EXPECT_EQ(ColumnEncoding{}.codec_access_class(), AccessClass::plain);
+  EXPECT_EQ(positioned_plain.codec_access_class(), AccessClass::plain);
+  EXPECT_TRUE(
+    positioned_plain.satisfies(MaterializationTarget{AccessClass::plain, RowLayout::positioned}));
+  EXPECT_TRUE(
+    positioned_plain.satisfies(MaterializationTarget{AccessClass::random, RowLayout::positioned}));
+  EXPECT_FALSE(
+    positioned_plain.satisfies(MaterializationTarget{AccessClass::plain, RowLayout::dense}));
+  EXPECT_FALSE(
+    ColumnEncoding{}.satisfies(MaterializationTarget{AccessClass::plain, RowLayout::positioned}));
+  MaterializationPlan const unchanged =
+    plan_materialization(DataType{DataType::INT64},
+                         positioned_plain,
+                         MaterializationTarget{AccessClass::plain, RowLayout::positioned},
+                         "test");
+  EXPECT_TRUE(unchanged.codec_recipe.empty());
+  EXPECT_FALSE(unchanged.gather_to_dense);
+  EXPECT_TRUE(plan_materialization(DataType{DataType::INT64},
+                                   positioned_plain,
+                                   MaterializationTarget{AccessClass::plain, RowLayout::dense},
+                                   "test")
+                .gather_to_dense);
+  // Compression in either stream still contributes to the codec-access dimension.
+  EXPECT_EQ((ColumnEncoding{plain_spec(), true, delta_bitpack_spec()}.codec_access_class()),
             AccessClass::sequential);
   EXPECT_EQ(
-    (ColumnEncoding{rle_spec(plain_spec(), plain_spec()), true, plain_spec()}.access_class()),
+    (ColumnEncoding{rle_spec(plain_spec(), plain_spec()), true, plain_spec()}.codec_access_class()),
     AccessClass::searchable);
 }
 
@@ -210,167 +232,196 @@ TEST(MaterializationPlanTest, EachTargetPredictsTheCheapestShapeThatReachesIt)
   // themselves delta-bitpacked, so nothing can be read at a row at all.
   ColumnEncoding const packed_runs{
     rle_spec(plain_spec(), delta_bitpack_spec()), true, plain_spec()};
-  ASSERT_EQ(packed_runs.access_class(), AccessClass::sequential);
+  ASSERT_EQ(packed_runs.codec_access_class(), AccessClass::sequential);
 
   // Restoring just the boundaries buys the binary search and touches nothing else.
   MaterializationPlan const searchable =
-    plan_materialization(int64, packed_runs, AccessClass::searchable, "test");
+    plan_materialization(int64,
+                         packed_runs,
+                         MaterializationTarget{AccessClass::searchable, RowLayout::positioned},
+                         "test");
   EXPECT_EQ(searchable.result.value_spec->serialize(), "rle(plain,plain)");
   EXPECT_TRUE(searchable.result.has_pos_list);
-  EXPECT_EQ(searchable.actions, std::vector{MaterializationAction::decode_run_ends});
+  EXPECT_EQ(searchable.codec_recipe, std::vector{CodecAccessAction::decode_run_ends});
 
-  // Reaching an arbitrary row turns the RLE node into indirection; the run values do not move.
-  MaterializationPlan const random =
-    plan_materialization(int64, packed_runs, AccessClass::random, "test");
+  // Reaching an arbitrary row enters the shared RLE resolver. Both of its runtime strategies leave
+  // plain values behind a plain position list for a column that was already filtered.
+  MaterializationPlan const random = plan_materialization(
+    int64, packed_runs, MaterializationTarget{AccessClass::random, RowLayout::positioned}, "test");
   EXPECT_EQ(random.result.value_spec->serialize(), "plain");
   EXPECT_TRUE(random.result.has_pos_list);
   EXPECT_EQ(
-    random.actions,
-    (std::vector{MaterializationAction::decode_run_ends, MaterializationAction::map_rows_to_runs}));
+    random.codec_recipe,
+    (std::vector{CodecAccessAction::decode_run_ends, CodecAccessAction::dispatch_rle_strategy}));
 
-  // Only `plain` gathers, which is what drops the indirection.
-  MaterializationPlan const plain =
-    plan_materialization(int64, packed_runs, AccessClass::plain, "test");
+  // Dense output prepares its codecs first, then performs one gather.
+  MaterializationPlan const plain = plan_materialization(
+    int64, packed_runs, MaterializationTarget{AccessClass::plain, RowLayout::dense}, "test");
   EXPECT_EQ(plain.result.value_spec->serialize(), "plain");
   EXPECT_FALSE(plain.result.has_pos_list);
-  EXPECT_EQ(plain.actions,
-            (std::vector{MaterializationAction::decode_run_ends,
-                         MaterializationAction::map_rows_to_runs,
-                         MaterializationAction::materialize_to_plain}));
+  EXPECT_EQ(
+    plain.codec_recipe,
+    (std::vector{CodecAccessAction::decode_run_ends, CodecAccessAction::dispatch_rle_strategy}));
+  EXPECT_TRUE(plain.gather_to_dense);
 
-  // A column with no position list of its own gains one from the same rewrite, because a row's run
-  // has to be named somewhere.
+  // A whole RLE column resolves directly to dense plain instead of constructing one run index per
+  // row.
   ColumnEncoding const dense_runs{rle_spec(for_bitpack_spec(), plain_spec()), false, plain_spec()};
-  ColumnEncoding const peeled =
-    plan_materialization(int64, dense_runs, AccessClass::random, "test").result;
-  EXPECT_EQ(peeled.value_spec->serialize(), "for_bitpack");
-  EXPECT_TRUE(peeled.has_pos_list);
+  ColumnEncoding const resolved =
+    plan_materialization(
+      int64, dense_runs, MaterializationTarget{AccessClass::random, RowLayout::dense}, "test")
+      .result;
+  EXPECT_EQ(resolved, ColumnEncoding{});
   EXPECT_TRUE(
-    plan_materialization(int64, dense_runs, AccessClass::searchable, "test").actions.empty());
+    plan_materialization(
+      int64, dense_runs, MaterializationTarget{AccessClass::searchable, RowLayout::dense}, "test")
+      .codec_recipe.empty());
 
   // Run values that cannot be read at a run index are restored where they are, which is `num_runs`
   // values rather than the whole-column rewrite the boundaries would otherwise force.
   ColumnEncoding const packed_values_in_runs{
     rle_spec(delta_bitpack_spec(), plain_spec()), false, plain_spec()};
   MaterializationPlan const runs_kept =
-    plan_materialization(int64, packed_values_in_runs, AccessClass::searchable, "test");
+    plan_materialization(int64,
+                         packed_values_in_runs,
+                         MaterializationTarget{AccessClass::searchable, RowLayout::dense},
+                         "test");
   EXPECT_EQ(runs_kept.result.value_spec->serialize(), "rle(plain,plain)");
   EXPECT_FALSE(runs_kept.result.has_pos_list);
-  EXPECT_EQ(runs_kept.actions, std::vector{MaterializationAction::decode_run_values});
+  EXPECT_EQ(runs_kept.codec_recipe, std::vector{CodecAccessAction::decode_run_values});
 
-  // Both layers compressed: the codes come dense first, then the step that reads them at an
-  // arbitrary offset runs against a shape it can address.
+  // Gather directly composes random-access codecs in both streams.
   ColumnEncoding const packed_values_behind_codes{for_bitpack_spec(), true, for_bitpack_spec()};
-  EXPECT_EQ(
-    plan_materialization(int64, packed_values_behind_codes, AccessClass::plain, "test").actions,
-    (std::vector{MaterializationAction::decode_position_list,
-                 MaterializationAction::materialize_to_plain}));
+  EXPECT_TRUE(plan_materialization(int64,
+                                   packed_values_behind_codes,
+                                   MaterializationTarget{AccessClass::plain, RowLayout::dense},
+                                   "test")
+                .gather_to_dense);
   ColumnEncoding const runs_behind_codes{
     rle_spec(plain_spec(), plain_spec()), true, for_bitpack_spec()};
-  EXPECT_EQ(plan_materialization(int64, runs_behind_codes, AccessClass::random, "test").actions,
-            (std::vector{MaterializationAction::decode_position_list,
-                         MaterializationAction::map_rows_to_runs}));
-  // Plain values are gathered through packed codes in one pass, so those codes stay as they are.
-  ColumnEncoding const plain_values_behind_codes{plain_spec(), true, for_bitpack_spec()};
-  EXPECT_EQ(
-    plan_materialization(int64, plain_values_behind_codes, AccessClass::plain, "test").actions,
-    std::vector{MaterializationAction::materialize_to_plain});
-  // Generated readers can address grouped or LINEAR codes in place. The final plain gather cannot,
-  // so only that target first restores them to a dense position list.
+  MaterializationPlan const coded_runs =
+    plan_materialization(int64,
+                         runs_behind_codes,
+                         MaterializationTarget{AccessClass::random, RowLayout::positioned},
+                         "test");
+  EXPECT_EQ(coded_runs.codec_recipe,
+            (std::vector{CodecAccessAction::decode_position_list,
+                         CodecAccessAction::dispatch_rle_strategy}));
+
+  // Gather can compose FOR-bitpacked or LINEAR codes with its value reader.
   for (std::shared_ptr<CodecSpec const> const& codes : {for_bitpack_spec(), linear_spec()}) {
     ColumnEncoding const random_codes{plain_spec(), true, codes};
     EXPECT_TRUE(
-      plan_materialization(int64, random_codes, AccessClass::random, "test").actions.empty());
-    EXPECT_EQ(plan_materialization(int64, random_codes, AccessClass::plain, "test").actions,
-              (std::vector{MaterializationAction::decode_position_list,
-                           MaterializationAction::materialize_to_plain}));
+      plan_materialization(int64,
+                           random_codes,
+                           MaterializationTarget{AccessClass::random, RowLayout::positioned},
+                           "test")
+        .codec_recipe.empty());
+    EXPECT_TRUE(
+      plan_materialization(
+        int64, random_codes, MaterializationTarget{AccessClass::plain, RowLayout::dense}, "test")
+        .gather_to_dense);
+    EXPECT_FALSE(
+      plan_materialization(int64,
+                           random_codes,
+                           MaterializationTarget{AccessClass::plain, RowLayout::positioned},
+                           "test")
+        .codec_recipe.empty());
   }
 
   // A delta stream behind a position list is restored whole before the remaining gather.
   ColumnEncoding const reindexed_deltas{delta_bitpack_spec(), true, plain_spec()};
-  EXPECT_EQ(plan_materialization(int64, reindexed_deltas, AccessClass::random, "test").actions,
-            std::vector{MaterializationAction::decode_value_stream});
-  EXPECT_EQ(plan_materialization(int64, reindexed_deltas, AccessClass::plain, "test").actions,
-            (std::vector{MaterializationAction::decode_value_stream,
-                         MaterializationAction::materialize_to_plain}));
+  MaterializationPlan const delta_values =
+    plan_materialization(int64,
+                         reindexed_deltas,
+                         MaterializationTarget{AccessClass::random, RowLayout::positioned},
+                         "test");
+  EXPECT_EQ(delta_values.codec_recipe, std::vector{CodecAccessAction::decode_value_stream});
+  MaterializationPlan const gathered_deltas = plan_materialization(
+    int64, reindexed_deltas, MaterializationTarget{AccessClass::plain, RowLayout::dense}, "test");
+  EXPECT_EQ(gathered_deltas.codec_recipe, std::vector{CodecAccessAction::decode_value_stream});
+  EXPECT_TRUE(gathered_deltas.gather_to_dense);
 
   // A column that already meets its target is left exactly as it is, and with nothing to run.
   ColumnEncoding const packed_values{for_bitpack_spec(), false, plain_spec()};
-  MaterializationPlan const untouched =
-    plan_materialization(int64, packed_values, AccessClass::random, "test");
+  MaterializationPlan const untouched = plan_materialization(
+    int64, packed_values, MaterializationTarget{AccessClass::random, RowLayout::dense}, "test");
   EXPECT_EQ(untouched.result.value_spec, for_bitpack_spec());
-  EXPECT_TRUE(untouched.actions.empty());
+  EXPECT_TRUE(untouched.codec_recipe.empty());
+  EXPECT_FALSE(untouched.gather_to_dense);
   EXPECT_EQ(
-    plan_materialization(int64, packed_values, AccessClass::plain, "test").result.value_spec,
+    plan_materialization(
+      int64, packed_values, MaterializationTarget{AccessClass::plain, RowLayout::dense}, "test")
+      .result.value_spec,
     plain_spec());
 }
 
-TEST(MaterializationPlanTest, EncodedRunValuesBehindCodesAreResolvedByOneRuntimeChoice)
+TEST(MaterializationPlanTest, RleRecipesPrepareStreamsBeforeRuntimeDispatch)
 {
   DataType const int64{DataType::INT64};
-  auto plan_for = [&int64](ColumnEncoding const& encoding, AccessClass target) {
+  auto plan_for = [&int64](ColumnEncoding const& encoding, MaterializationTarget target) {
     return plan_materialization(int64, encoding, target, "test");
   };
 
-  // A filter left a position list over an RLE column whose run values are LINEAR. Naming each row's
-  // run would leave those values encoded behind a position list, which no generated read covers, so
-  // reaching a readable shape used to mean going all the way to a compact plain buffer.
+  // A filtered RLE column always reaches the same predicted random-access shape. Runtime chooses
+  // between mapping its named rows to runs and expanding all runs.
   ColumnEncoding const linear_runs_behind_codes{
     rle_spec(linear_spec(), plain_spec()), true, plain_spec()};
-  MaterializationPlan const adaptive = plan_for(linear_runs_behind_codes, AccessClass::random);
-  EXPECT_EQ(adaptive.actions,
-            std::vector{MaterializationAction::materialize_rle_for_random_access});
+  MaterializationPlan const adaptive = plan_for(
+    linear_runs_behind_codes, MaterializationTarget{AccessClass::random, RowLayout::positioned});
+  EXPECT_EQ(adaptive.codec_recipe, std::vector{CodecAccessAction::dispatch_rle_strategy});
   EXPECT_EQ(adaptive.result, (ColumnEncoding{plain_spec(), true, plain_spec()}));
-  // FOR-bitpacked run values are in the same position: readable at a run index, but not behind one.
-  EXPECT_EQ(
-    plan_for({rle_spec(for_bitpack_spec(), plain_spec()), true, plain_spec()}, AccessClass::random)
-      .actions,
-    std::vector{MaterializationAction::materialize_rle_for_random_access});
 
-  // Plain run values need none of this: the generated read follows the run-index position list
-  // straight to them, so naming each row's run is the whole rewrite onto the same shape.
-  MaterializationPlan const peeled =
-    plan_for({rle_spec(plain_spec(), plain_spec()), true, plain_spec()}, AccessClass::random);
-  EXPECT_EQ(peeled.actions, std::vector{MaterializationAction::map_rows_to_runs});
-  EXPECT_EQ(peeled.result, adaptive.result);
-  // Nor does a column with no position list, where there is no share of named rows to weigh.
-  EXPECT_EQ(
-    plan_for({rle_spec(linear_spec(), plain_spec()), false, plain_spec()}, AccessClass::random)
-      .actions,
-    std::vector{MaterializationAction::map_rows_to_runs});
+  MaterializationPlan const plain_runs =
+    plan_for({rle_spec(plain_spec(), plain_spec()), true, plain_spec()},
+             MaterializationTarget{AccessClass::random, RowLayout::positioned});
+  EXPECT_EQ(plain_runs.codec_recipe, std::vector{CodecAccessAction::dispatch_rle_strategy});
+  EXPECT_EQ(plain_runs.result, adaptive.result);
 
-  // Only a gather at a row is the runtime's to decide. A compact plain buffer still means one value
-  // per logical row with no indirection left, reached the way it always was.
-  EXPECT_EQ(plan_for(linear_runs_behind_codes, AccessClass::plain).actions,
-            (std::vector{MaterializationAction::map_rows_to_runs,
-                         MaterializationAction::materialize_to_plain}));
+  MaterializationPlan const prepared_gather =
+    plan_for({rle_spec(linear_spec(), delta_bitpack_spec()), true, delta_bitpack_spec()},
+             MaterializationTarget{AccessClass::plain, RowLayout::dense});
+  EXPECT_EQ(prepared_gather.codec_recipe,
+            (std::vector{CodecAccessAction::decode_run_ends,
+                         CodecAccessAction::decode_position_list,
+                         CodecAccessAction::dispatch_rle_strategy}));
+  EXPECT_TRUE(prepared_gather.gather_to_dense);
 
-  // Whatever both branches would need regardless still comes first, which is what makes the plain
-  // position list predicted above true of the branch that keeps the one the column came with.
-  EXPECT_EQ(plan_for({rle_spec(linear_spec(), delta_bitpack_spec()), true, for_bitpack_spec()},
-                     AccessClass::random)
-              .actions,
-            (std::vector{MaterializationAction::decode_run_ends,
-                         MaterializationAction::decode_position_list,
-                         MaterializationAction::materialize_rle_for_random_access}));
+  // Streams both runtime strategies need to address are still restored before the shared action.
+  EXPECT_EQ(plan_for({rle_spec(linear_spec(), delta_bitpack_spec()), true, linear_spec()},
+                     MaterializationTarget{AccessClass::random, RowLayout::positioned})
+              .codec_recipe,
+            (std::vector{CodecAccessAction::decode_run_ends,
+                         CodecAccessAction::decode_position_list,
+                         CodecAccessAction::dispatch_rle_strategy}));
 }
 
 TEST(MaterializationPlanTest, RewritesThatDoNotExistAreRejectedBeforeAnythingRuns)
 {
   DataType const int64{DataType::INT64};
-  // Naming each row's run reads the existing indices at arbitrary offsets, so grouped codes are
-  // decoded to dense indices first.
-  ColumnEncoding const runs_behind_groups{
-    rle_spec(plain_spec(), plain_spec()), true, linear_spec()};
-  EXPECT_EQ(plan_materialization(int64, runs_behind_groups, AccessClass::random, "test").actions,
-            (std::vector{MaterializationAction::decode_position_list,
-                         MaterializationAction::map_rows_to_runs}));
-  // The fused decode-gather writes values without their validity, so a nullable column behind a
-  // position list cannot be resolved at all while its values are still encoded.
+  // Materialization never creates a position list.
+  EXPECT_THROW(
+    (void)plan_materialization(int64,
+                               ColumnEncoding{},
+                               MaterializationTarget{AccessClass::plain, RowLayout::positioned},
+                               "test"),
+    dbcompiler::NotImplementedError);
+  // A random value codec behind a position list cannot be restored while retaining that list,
+  // because its metadata does not carry the physical value count.
+  EXPECT_THROW(
+    (void)plan_materialization(int64,
+                               {for_bitpack_spec(), true, plain_spec()},
+                               MaterializationTarget{AccessClass::plain, RowLayout::positioned},
+                               "test"),
+    dbcompiler::NotImplementedError);
+
+  // Encoded nullable values are not a supported column representation.
   ColumnEncoding const dictionary{for_bitpack_spec(), true, plain_spec()};
   EXPECT_THROW(
-    (void)plan_materialization(
-      DataType{DataType::INT64, /*nullable=*/true}, dictionary, AccessClass::plain, "test"),
+    (void)plan_materialization(DataType{DataType::INT64, /*nullable=*/true},
+                               dictionary,
+                               MaterializationTarget{AccessClass::plain, RowLayout::dense},
+                               "test"),
     dbcompiler::NotImplementedError);
 }
 

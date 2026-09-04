@@ -266,8 +266,11 @@ TEST_F(MaterializeOperatorTest, RelocateThenResolveYieldsDenseValuesInExecuteRes
     single_col_table(make_dict_for_bitpack_int32_column(dictionary, codes, stream(), mr()));
   ASSERT_NE(input->column(0)->pos_list(), nullptr);
 
-  MaterializeOperator op(/*relocation_requests=*/{{.column_idx = 0u, .buffers = all_buffers}},
-                         /*materialize_requests=*/{{0u, AccessClass::plain}});
+  MaterializeOperator op(
+    /*relocation_requests=*/{{.column_idx = 0u, .buffers = all_buffers}},
+    /*materialize_requests=*/{{0u,
+                               dbcompiler::MaterializationTarget{dbcompiler::AccessClass::plain,
+                                                                 dbcompiler::RowLayout::dense}}});
   std::unique_ptr<Table> output;
   ASSERT_EQ(op.execute(std::move(input), output, stream(), pool_ref()), OperatorState::finished);
   stream().synchronize();
@@ -314,7 +317,9 @@ TEST_F(MaterializeOperatorTest, RelocateDictionaryThenResolveYieldsDenseValues)
 
   MaterializeOperator op(
     /*relocation_requests=*/{{.column_idx = 0u, .buffers = dictionary_buffers}},
-    /*materialize_requests=*/{{0u, AccessClass::plain}});
+    /*materialize_requests=*/{{0u,
+                               dbcompiler::MaterializationTarget{dbcompiler::AccessClass::plain,
+                                                                 dbcompiler::RowLayout::dense}}});
   std::unique_ptr<Table> output;
   ASSERT_EQ(op.execute(std::move(input), output, stream(), pool_ref()), OperatorState::finished);
   stream().synchronize();
@@ -336,8 +341,11 @@ TEST_F(MaterializeOperatorTest, ResolveOnlyMaterializesIntoExecuteResource)
   std::unique_ptr<Table> input =
     single_col_table(make_dict_for_bitpack_int32_column(dictionary, codes, stream(), mr()));
 
-  MaterializeOperator op(/*relocation_requests=*/{},
-                         /*materialize_requests=*/{{0u, AccessClass::plain}});
+  MaterializeOperator op(
+    /*relocation_requests=*/{},
+    /*materialize_requests=*/{{0u,
+                               dbcompiler::MaterializationTarget{dbcompiler::AccessClass::plain,
+                                                                 dbcompiler::RowLayout::dense}}});
   std::unique_ptr<Table> output;
   ASSERT_EQ(op.execute(std::move(input), output, stream(), pool_ref()), OperatorState::finished);
   stream().synchronize();
@@ -356,8 +364,11 @@ TEST_F(MaterializeOperatorTest, ResolveStringLeavesVarlenBorrowedUnlessGatherIsE
   selected_view->reindex(dbcompiler::test::make_pos_list({1u}, stream(), mr()));
 
   std::unique_ptr<Table> input = single_col_table(std::move(selected_view));
-  MaterializeOperator op(/*relocation_requests=*/{},
-                         /*materialize_requests=*/{{0u, AccessClass::plain}});
+  MaterializeOperator op(
+    /*relocation_requests=*/{},
+    /*materialize_requests=*/{{0u,
+                               dbcompiler::MaterializationTarget{dbcompiler::AccessClass::plain,
+                                                                 dbcompiler::RowLayout::dense}}});
   std::unique_ptr<Table> output;
   ASSERT_EQ(op.execute(std::move(input), output, stream(), pool_ref()), OperatorState::finished);
   stream().synchronize();
@@ -391,7 +402,10 @@ TEST_F(MaterializeOperatorTest, ExplicitVarlenGatherMakesBorrowedStringSelfConta
 
   std::unique_ptr<Table> input = single_col_table(std::move(selected_view));
   MaterializeOperator op(/*relocation_requests=*/{},
-                         /*materialize_requests=*/{{0u, AccessClass::plain}},
+                         /*materialize_requests=*/
+                         {{0u,
+                           dbcompiler::MaterializationTarget{dbcompiler::AccessClass::plain,
+                                                             dbcompiler::RowLayout::dense}}},
                          /*gather_varlen_columns=*/{0u});
   std::unique_ptr<Table> output;
   ASSERT_EQ(op.execute(std::move(input), output, stream(), pool_ref()), OperatorState::finished);
@@ -426,7 +440,10 @@ TEST_F(MaterializeOperatorTest, ExplicitVarlenGatherCopiesDenseBorrowedStringBuf
 
   std::unique_ptr<Table> input = single_col_table(std::move(dense_view));
   MaterializeOperator op(/*relocation_requests=*/{},
-                         /*materialize_requests=*/{{0u, AccessClass::plain}},
+                         /*materialize_requests=*/
+                         {{0u,
+                           dbcompiler::MaterializationTarget{dbcompiler::AccessClass::plain,
+                                                             dbcompiler::RowLayout::dense}}},
                          /*gather_varlen_columns=*/{0u});
   std::unique_ptr<Table> output;
   ASSERT_EQ(op.execute(std::move(input), output, stream(), pool_ref()), OperatorState::finished);
@@ -451,8 +468,11 @@ TEST_F(MaterializeOperatorTest, ResolveRestoresASequentialLeafWhereverItSits)
   ASSERT_EQ(value_input->column(0)->data_spec().kind(), CodecKind::delta_bitpack);
   ASSERT_EQ(value_input->column(0)->pos_list(), nullptr);
 
-  MaterializeOperator op(/*relocation_requests=*/{},
-                         /*materialize_requests=*/{{0u, AccessClass::plain}});
+  MaterializeOperator op(
+    /*relocation_requests=*/{},
+    /*materialize_requests=*/{{0u,
+                               dbcompiler::MaterializationTarget{dbcompiler::AccessClass::plain,
+                                                                 dbcompiler::RowLayout::dense}}});
   std::unique_ptr<Table> value_output;
   ASSERT_EQ(op.execute(std::move(value_input), value_output, stream(), pool_ref()),
             OperatorState::finished);
@@ -524,7 +544,10 @@ TEST_F(MaterializeOperatorTest, ResolveRestoresForBitpackedAndLinearPositionList
                                                               Buffer{},
                                                               Buffer{},
                                                               std::move(pos_list));
-    column->materialize(stream(), mr(), AccessClass::plain);
+    column->materialize(stream(),
+                        mr(),
+                        dbcompiler::MaterializationTarget{dbcompiler::AccessClass::plain,
+                                                          dbcompiler::RowLayout::dense});
     stream().synchronize();
 
     EXPECT_EQ(column->pos_list(), nullptr);
@@ -554,8 +577,11 @@ TEST_F(MaterializeOperatorTest, ResolveHandlesACompressedStreamBehindCompressedC
   ASSERT_EQ(column->data_spec().kind(), CodecKind::for_bitpack);
   ASSERT_EQ(column->pos_list()->spec().kind(), CodecKind::for_bitpack);
 
-  MaterializeOperator op(/*relocation_requests=*/{},
-                         /*materialize_requests=*/{{0u, AccessClass::plain}});
+  MaterializeOperator op(
+    /*relocation_requests=*/{},
+    /*materialize_requests=*/{{0u,
+                               dbcompiler::MaterializationTarget{dbcompiler::AccessClass::plain,
+                                                                 dbcompiler::RowLayout::dense}}});
   std::unique_ptr<Table> output;
   ASSERT_EQ(op.execute(single_col_table(std::move(column)), output, stream(), pool_ref()),
             OperatorState::finished);
@@ -567,6 +593,29 @@ TEST_F(MaterializeOperatorTest, ResolveHandlesACompressedStreamBehindCompressedC
             (std::vector<int32_t>{250, 100, 220, 250}));
 }
 
+TEST_F(MaterializeOperatorTest, ResolveGathersLinearValuesThroughForBitpackedPositions)
+{
+  std::vector<int64_t> const values    = {100, 101, 102, 104, 104, 108, 110, 111};
+  std::vector<int32_t> const positions = {7, 0, 5, 2};
+  std::unique_ptr<rmm::device_buffer> device_positions =
+    dbcompiler::test::copy_host_to_device(positions, stream());
+  EncodedSequence encoded_positions =
+    encode_for_bitpack<int32_t>(static_cast<int32_t const*>(device_positions->data()),
+                                    static_cast<SizeType>(positions.size()),
+                                    stream(),
+                                    mr());
+  std::unique_ptr<Column> linear_values = make_linear_int64_column(values, stream(), mr());
+  linear_values->reindex(PositionList::from_encoded(std::move(encoded_positions),
+                                                    static_cast<SizeType>(positions.size())));
+  linear_values->materialize(stream(),
+                             mr(),
+                             dbcompiler::MaterializationTarget{dbcompiler::AccessClass::plain,
+                                                               dbcompiler::RowLayout::dense});
+  stream().synchronize();
+  EXPECT_EQ(read_int64_column(linear_values.get(), 4u, stream()),
+            (std::vector<int64_t>{111, 100, 108, 102}));
+}
+
 // A dense LINEAR column has no position list to decode through, so resolve decodes it whole.
 TEST_F(MaterializeOperatorTest, ResolveDecodesADenseLinearValueStream)
 {
@@ -575,8 +624,11 @@ TEST_F(MaterializeOperatorTest, ResolveDecodesADenseLinearValueStream)
   ASSERT_EQ(input->column(0)->data_spec().kind(), CodecKind::linear);
   ASSERT_EQ(input->column(0)->pos_list(), nullptr);
 
-  MaterializeOperator op(/*relocation_requests=*/{},
-                         /*materialize_requests=*/{{0u, AccessClass::plain}});
+  MaterializeOperator op(
+    /*relocation_requests=*/{},
+    /*materialize_requests=*/{{0u,
+                               dbcompiler::MaterializationTarget{dbcompiler::AccessClass::plain,
+                                                                 dbcompiler::RowLayout::dense}}});
   std::unique_ptr<Table> output;
   ASSERT_EQ(op.execute(std::move(input), output, stream(), pool_ref()), OperatorState::finished);
   stream().synchronize();

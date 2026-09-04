@@ -1105,7 +1105,10 @@ TEST_F(FilterTest, BitpackedColumnGlobalDecodeAndMaterialize)
   }
 
   // Materialize gather-decodes the bitpacked data at the (unsorted) pos-list order.
-  result->column(0)->materialize(stream(), mr(), AccessClass::plain);
+  result->column(0)->materialize(stream(),
+                                 mr(),
+                                 dbcompiler::MaterializationTarget{dbcompiler::AccessClass::plain,
+                                                                   dbcompiler::RowLayout::dense});
   EXPECT_EQ(result->column(0)->pos_list(), nullptr);
   auto const values = dbcompiler::test::read_int32_column(result->column(0), 1000u, stream());
   for (size_t output_idx = 0; output_idx < values.size(); ++output_idx) {

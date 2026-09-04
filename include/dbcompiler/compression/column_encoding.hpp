@@ -21,24 +21,42 @@
 namespace dbcompiler {
 
 /**
+ * @brief Exact physical row layout a materialization must produce.
+ *
+ * This is independent of codec access: a plain value stream behind a plain position list has no
+ * compression to decode, but it is still positioned rather than dense.
+ */
+enum class RowLayout {
+  positioned,  ///< A position list maps every logical row to a physical value.
+  dense,       ///< Values are contiguous in logical-row order, with no position list.
+};
+
+/**
+ * @brief Independent codec-access and row-layout requirements for one consumer.
+ */
+struct MaterializationTarget {
+  AccessClass codec_access;  ///< Most expensive codec access the consumer supports.
+  RowLayout row_layout;      ///< Exact row layout the materialization must produce.
+};
+
+/**
  * @brief How one column's data is laid out, apart from its element type.
  *
  * This is the shape a column is declared with in the catalog, the shape the loader produces, and
  * the shape a plan-time `ColumnDescriptor` carries, so the three cannot describe a column
- * differently. Dictionary encoding is spelled as `has_pos_list`: the value stream holds the
- * distinct values and rows reach them through a position list of codes, whose own encoding is
- * `pos_list_spec`. That composition is why there is no dictionary codec and no
- * dictionary-plus-bitpacking codec -- "dictionary with FOR-bitpacked codes" is two independent
- * fields rather than a third enumerator.
+ * differently. Rows may reach values through a position list after selection or dictionary
+ * encoding; the indices have their own `pos_list_spec`. For a dictionary, the value stream holds
+ * the distinct values and the position list holds its codes. That composition is why there is no
+ * dictionary codec and no dictionary-plus-bitpacking codec -- "dictionary with FOR-bitpacked
+ * codes" is two independent fields rather than a third enumerator.
  *
  * Both specs are non-null: an unencoded stream carries the shared plain spec, so a consumer can
  * always ask a spec its shape without first asking whether there is one.
  */
 struct ColumnEncoding {
-  /// Encoding of the value stream; the dictionary's distinct values when `has_pos_list`.
+  /// Encoding of the value stream; the dictionary's distinct values for dictionary indirection.
   std::shared_ptr<CodecSpec const> value_spec = plain_spec();
-  /// Rows reach their value through a position list of codes, i.e. the column is
-  /// dictionary-encoded.
+  /// Whether logical rows reach physical values through a position list.
   bool has_pos_list = false;
   /// Encoding of the codes; meaningful only when `has_pos_list`.
   std::shared_ptr<CodecSpec const> pos_list_spec = plain_spec();
@@ -46,8 +64,11 @@ struct ColumnEncoding {
   /// @brief Returns whether the column is anything other than a dense, unencoded one.
   [[nodiscard]] bool is_encoded() const;
 
-  /// @brief Returns the access class for reading a value at an arbitrary row.
-  [[nodiscard]] AccessClass access_class() const;
+  /// @brief Returns the most expensive access class among the encoded streams.
+  [[nodiscard]] AccessClass codec_access_class() const;
+
+  /// @brief Returns whether this encoding meets both dimensions of `target`.
+  [[nodiscard]] bool satisfies(MaterializationTarget target) const;
 
   /**
    * @brief Returns a human-readable description of the shape, for error messages.

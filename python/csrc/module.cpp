@@ -64,7 +64,6 @@
 #include <nanobind/stl/variant.h>
 #include <nanobind/stl/vector.h>
 
-#include <cstdint>
 #include <memory>
 #include <optional>
 #include <string>
@@ -194,6 +193,27 @@ class Session {
     ensure_staging_mr();
 #endif
     catalog_.register_file_table(table_name, std::move(schema), parquet_paths);
+  }
+
+  void unregister_table(std::string const& table_name)
+  {
+    DBCOMPILER_EXPECTS(catalog_.has_table(table_name),
+                       "Session::unregister_table: table name is not registered");
+    std::vector<dbcompiler::Table const*> partitions;
+    if (!catalog_.is_file_backed(table_name)) {
+      std::vector<std::unique_ptr<dbcompiler::Table const>> const& table_partitions =
+        catalog_.get_partitions(table_name);
+      partitions.reserve(table_partitions.size());
+      for (std::unique_ptr<dbcompiler::Table const> const& partition : table_partitions) {
+        partitions.push_back(partition.get());
+      }
+    }
+
+    stream().synchronize();
+    DBCOMPILER_EXPECTS(
+      input_cache_->invalidate_partitions(partitions),
+      "Session::unregister_table: input-cache entries for the table are still in use");
+    catalog_.unregister_table(table_name);
   }
 
   void load_parquet(std::string const& table_name,
@@ -879,6 +899,10 @@ NB_MODULE(_native, m)
       },
       "table_name"_a,
       "schema"_a)
+    .def("unregister_table",
+         &Session::unregister_table,
+         "table_name"_a,
+         nb::call_guard<nb::gil_scoped_release>())
     // The schema is converted while the GIL is still held; only the file-metadata pass releases it.
     .def(
       "register_file_table",
@@ -900,7 +924,29 @@ NB_MODULE(_native, m)
          "soft_row_limit"_a,
          "residency"_a = "device",
          nb::call_guard<nb::gil_scoped_release>())
-    .def("table_schema", &Session::table_schema, "table_name"_a);
+    .def("table_schema", &Session::table_schema, "table_name"_a)
+    .def(
+      "table_storage_stats",
+      [](Session const& self, std::string const& table_name) {
+        dbcompiler::CatalogTableStorageStats const stats = self.catalog().storage_stats(table_name);
+        nb::list columns;
+        for (dbcompiler::CatalogColumnStorageStats const& column : stats.columns) {
+          nb::dict column_result;
+          column_result["name"]                = column.name;
+          column_result["value_bytes"]         = column.value_bytes;
+          column_result["varlen_bytes"]        = column.varlen_bytes;
+          column_result["position_list_bytes"] = column.position_list_bytes;
+          column_result["validity_bytes"]      = column.validity_bytes;
+          column_result["total_bytes"]         = column.total_bytes();
+          columns.append(std::move(column_result));
+        }
+        nb::dict result;
+        result["num_rows"]       = stats.num_rows;
+        result["num_partitions"] = stats.num_partitions;
+        result["columns"]        = std::move(columns);
+        return result;
+      },
+      "table_name"_a);
 
   nb::class_<PyTable>(m, "Table")
     .def_prop_ro("num_rows", &PyTable::num_rows)

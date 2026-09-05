@@ -25,6 +25,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <unordered_map>
 #include <vector>
 
@@ -151,14 +152,16 @@ struct DeviceInputCacheStats {
  *
  * Each entry is keyed by partition, column, and buffer kind. Its shadow column owns the selected
  * device copy and borrows its other buffers from the immutable catalog partition. Bind one memory
- * resource before using the cache. The partition and memory resource must outlive the cache.
+ * resource before using the cache. The memory resource must outlive the cache.
  *
  * Pins prevent eviction. The byte budget and allocation-failure callback evict unpinned entries in
  * LRU order. If the cache budget rejects a copy or its device-memory allocation fails,
  * `get_or_copy` returns an empty handle so the caller can use the original buffer, usually
  * host-resident through zero-copy.
  *
- * Concurrent requests share one copy. CUDA events order readers that use a different stream.
+ * Concurrent requests share one copy. CUDA events order readers that use a different stream. A
+ * partition must remain alive until its entries have been removed with `invalidate_partitions` or
+ * the cache itself is destroyed.
  */
 class DeviceInputCache {
  public:
@@ -188,7 +191,7 @@ class DeviceInputCache {
    * result is empty if the buffer is already resides there, would exceed the cache budget, cannot
    * be allocated, or no storage exists for the selected buffer kind.
    *
-   * @param[in] partition  Catalog partition holding the column. Must outlive this cache.
+   * @param[in] partition  Catalog partition holding the column. Must outlive its cache entries.
    * @param[in] column_idx Index of the column within `partition`.
    * @param[in] buffer     One buffer kind to make device-resident.
    * @param[in] stream     CUDA stream used for the copies.
@@ -214,6 +217,21 @@ class DeviceInputCache {
    * @return `true` if at least one entry was destroyed and the allocation should be retried.
    */
   [[nodiscard]] bool handle_allocation_failure(std::size_t bytes);
+
+  /**
+   * @brief Destroys cache entries that refer to any of the given catalog partitions.
+   *
+   * Entries for other partitions are left unchanged. If a matching entry is pinned or still being
+   * populated, this returns false without destroying any matching entry. The caller must keep every
+   * partition alive until this returns true.
+   *
+   * @param[in] partitions Catalog partitions whose entries must be invalidated.
+   *
+   * @return `true` if every matching entry was destroyed, or `false` if one could not be destroyed.
+   *
+   * @throw LogicError if `partitions` contains a null pointer.
+   */
+  [[nodiscard]] bool invalidate_partitions(std::span<Table const* const> partitions);
 
   /// Destroys every unpinned entry. Pinned entries are left alone.
   void clear();

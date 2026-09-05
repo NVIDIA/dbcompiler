@@ -22,3 +22,4 @@
 - Prefer concrete and easy-to-understand language. Avoid unexplained jargon.
 - Explain intent and non-obvious design decisions. Avoid narrating self-explanatory code.
 - In public headers, document observable behavior rather than internal implementation.
+- Prefer complete sentences over joining clauses with semicolons.

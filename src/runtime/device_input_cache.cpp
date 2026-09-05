@@ -21,6 +21,7 @@
 #include <functional>
 #include <memory>
 #include <new>
+#include <unordered_set>
 #include <utility>
 
 namespace dbcompiler {
@@ -322,6 +323,32 @@ bool DeviceInputCache::handle_allocation_failure(std::size_t bytes)
 {
   std::lock_guard<std::mutex> const lock(mutex_);
   return evict_at_least(std::max(bytes, config_.minimum_failure_eviction_bytes));
+}
+
+bool DeviceInputCache::invalidate_partitions(std::span<Table const* const> partitions)
+{
+  DBCOMPILER_EXPECTS(
+    std::all_of(partitions.begin(),
+                partitions.end(),
+                [](Table const* partition) { return partition != nullptr; }),
+    "DeviceInputCache::invalidate_partitions: partitions must not contain null pointers");
+  if (partitions.empty()) { return true; }
+
+  std::unordered_set<Table const*> const partitions_to_invalidate{partitions.begin(),
+                                                                  partitions.end()};
+  std::lock_guard<std::mutex> const lock(mutex_);
+  std::vector<detail::DeviceInputCacheEntry*> matching_entries;
+  for (auto const& key_and_entry : entries_) {
+    detail::DeviceInputCacheEntry* const entry = key_and_entry.second.get();
+    if (!partitions_to_invalidate.contains(entry->key.partition)) { continue; }
+    if (!entry->ready || entry->pin_count > 0) { return false; }
+    matching_entries.push_back(entry);
+  }
+
+  for (detail::DeviceInputCacheEntry* const entry : matching_entries) {
+    destroy_entry(entry);
+  }
+  return true;
 }
 
 void DeviceInputCache::clear()

@@ -28,6 +28,7 @@
 namespace {
 
 using dbcompiler::CatalogColumnSchema;
+using dbcompiler::CatalogTableStorageStats;
 using dbcompiler::Column;
 using dbcompiler::DataType;
 using dbcompiler::Table;
@@ -68,6 +69,13 @@ TEST_F(CatalogTest, RegisterWithoutAppendHasEmptyPartitions)
   EXPECT_EQ(read_schema[0].type, DataType{DataType::INT32});
   EXPECT_EQ(read_schema[1].name, "b");
   EXPECT_EQ(read_schema[1].type, DataType{DataType::INT64});
+
+  CatalogTableStorageStats const stats = catalog.storage_stats("t");
+  EXPECT_EQ(stats.num_rows, 0u);
+  EXPECT_EQ(stats.num_partitions, 0u);
+  ASSERT_EQ(stats.columns.size(), 2u);
+  EXPECT_EQ(stats.columns[0].total_bytes(), 0u);
+  EXPECT_EQ(stats.columns[1].total_bytes(), 0u);
 }
 
 TEST_F(CatalogTest, AppendSinglePartition)
@@ -100,12 +108,89 @@ TEST_F(CatalogTest, AppendMultiplePartitionsPreservesOrder)
   EXPECT_EQ(read_int32_column(partitions[2]->column(0), 3, stream())[0], 1000);
 }
 
+TEST_F(CatalogTest, StorageStatsAggregateAllPartitions)
+{
+  dbcompiler::Catalog catalog;
+  catalog.register_table("t", {{"a", DataType{DataType::INT32}}});
+  catalog.append_partition("t", make_int32_partition(0, 5, stream()));
+  catalog.append_partition("t", make_int32_partition(100, 7, stream()));
+
+  CatalogTableStorageStats const stats = catalog.storage_stats("t");
+  EXPECT_EQ(stats.num_rows, 12u);
+  EXPECT_EQ(stats.num_partitions, 2u);
+  ASSERT_EQ(stats.columns.size(), 1u);
+  EXPECT_EQ(stats.columns[0].name, "a");
+  EXPECT_EQ(stats.columns[0].value_bytes, 12 * sizeof(int32_t));
+  EXPECT_EQ(stats.columns[0].varlen_bytes, 0u);
+  EXPECT_EQ(stats.columns[0].position_list_bytes, 0u);
+  EXPECT_EQ(stats.columns[0].validity_bytes, 0u);
+  EXPECT_EQ(stats.columns[0].total_bytes(), 12 * sizeof(int32_t));
+}
+
+TEST_F(CatalogTest, StorageStatsIncludeNestedValueAndPositionListSlots)
+{
+  dbcompiler::Catalog catalog;
+  catalog.register_table(
+    "t",
+    {{"rle",
+      DataType{DataType::INT64},
+      {dbcompiler::rle_spec(dbcompiler::plain_spec(), dbcompiler::plain_spec())}},
+     {"dictionary",
+      DataType{DataType::INT32},
+      {dbcompiler::plain_spec(),
+       /*has_pos_list=*/true,
+       dbcompiler::for_bitpack_spec()}}});
+
+  std::unique_ptr<Column> rle_column =
+    dbcompiler::test::make_rle_int64_column(std::vector<int64_t>(128, 7), stream(), mr());
+  ASSERT_EQ(rle_column->data_size(), 0u);
+  std::uint64_t const expected_rle_bytes = rle_column->data_sequence().slot(1).buffer.size() +
+                                           rle_column->data_sequence().slot(2).buffer.size();
+
+  std::vector<dbcompiler::SizeType> dictionary_codes(128);
+  for (std::size_t row_idx = 0; row_idx < dictionary_codes.size(); ++row_idx) {
+    dictionary_codes[row_idx] = static_cast<dbcompiler::SizeType>(row_idx % 2);
+  }
+  std::unique_ptr<Column> dictionary_column = dbcompiler::test::make_dict_int32_column(
+    {10, 20}, dictionary_codes, /*bitpack_codes=*/true, stream(), mr());
+  std::uint64_t const expected_dictionary_values = dictionary_column->data_size();
+  ASSERT_NE(dictionary_column->pos_list(), nullptr);
+  std::uint64_t const expected_dictionary_codes =
+    dictionary_column->pos_list()->sequence().slot(0).buffer.size();
+
+  std::vector<std::unique_ptr<Column>> columns;
+  columns.push_back(std::move(rle_column));
+  columns.push_back(std::move(dictionary_column));
+  catalog.append_partition("t", std::make_unique<Table>(128, std::move(columns)));
+
+  CatalogTableStorageStats const stats = catalog.storage_stats("t");
+  ASSERT_EQ(stats.columns.size(), 2u);
+  EXPECT_EQ(stats.columns[0].value_bytes, expected_rle_bytes);
+  EXPECT_EQ(stats.columns[0].total_bytes(), expected_rle_bytes);
+  EXPECT_EQ(stats.columns[1].value_bytes, expected_dictionary_values);
+  EXPECT_EQ(stats.columns[1].position_list_bytes, expected_dictionary_codes);
+  EXPECT_EQ(stats.columns[1].total_bytes(), expected_dictionary_values + expected_dictionary_codes);
+}
+
 TEST_F(CatalogTest, RegisterTwiceThrows)
 {
   dbcompiler::Catalog catalog;
   catalog.register_table("t", {{"a", DataType{DataType::INT32}}});
   EXPECT_THROW(catalog.register_table("t", {{"b", DataType{DataType::INT64}}}),
                dbcompiler::LogicError);
+}
+
+TEST_F(CatalogTest, UnregisterReleasesNameForReuse)
+{
+  dbcompiler::Catalog catalog;
+  catalog.register_table("t", {{"a", DataType{DataType::INT32}}});
+  catalog.append_partition("t", make_int32_partition(0, 4, stream()));
+
+  catalog.unregister_table("t");
+  EXPECT_FALSE(catalog.has_table("t"));
+  catalog.register_table("t", {{"b", DataType{DataType::INT64}}});
+  ASSERT_EQ(catalog.get_schema("t").size(), 1u);
+  EXPECT_EQ(catalog.get_schema("t")[0].name, "b");
 }
 
 TEST_F(CatalogTest, RegisterCodesEncodingWithoutADictionaryThrows)
@@ -257,6 +342,8 @@ TEST_F(CatalogTest, QueriesForMissingTableThrow)
   EXPECT_THROW((void)catalog.get_schema("missing"), dbcompiler::LogicError);
   EXPECT_THROW((void)catalog.get_partitions("missing"), dbcompiler::LogicError);
   EXPECT_THROW((void)catalog.num_rows("missing"), dbcompiler::LogicError);
+  EXPECT_THROW((void)catalog.storage_stats("missing"), dbcompiler::LogicError);
+  EXPECT_THROW(catalog.unregister_table("missing"), dbcompiler::LogicError);
 }
 
 }  // namespace

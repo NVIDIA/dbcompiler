@@ -41,6 +41,38 @@ struct CatalogColumnSchema {
 };
 
 /**
+ * @brief Memory usage attributed to one in-memory catalog column.
+ *
+ * Value bytes include every payload slot in the value codec tree. Position-list bytes likewise
+ * include every slot in the position-list codec tree. The counts include decoder-required padding
+ * but not allocator rounding.
+ */
+struct CatalogColumnStorageStats {
+  std::string name;
+  std::uint64_t value_bytes         = 0;
+  std::uint64_t varlen_bytes        = 0;
+  std::uint64_t position_list_bytes = 0;
+  std::uint64_t validity_bytes      = 0;
+
+  /// @brief Returns all payload bytes attributed to this column.
+  [[nodiscard]] std::uint64_t total_bytes() const
+  { return value_bytes + varlen_bytes + position_list_bytes + validity_bytes; }
+};
+
+/**
+ * @brief Retained payload statistics for one in-memory catalog table.
+ *
+ * A buffer shared by multiple columns is attributed to every column that references it. Loaded
+ * input columns do not share buffers, so summing `columns[i].total_bytes()` gives their retained
+ * table size.
+ */
+struct CatalogTableStorageStats {
+  std::uint64_t num_rows       = 0;
+  std::uint64_t num_partitions = 0;
+  std::vector<CatalogColumnStorageStats> columns;
+};
+
+/**
  * @brief Registry of input tables.
  *
  * A table is backed either by memory or by files. In-memory tables are declared up front with
@@ -99,6 +131,20 @@ class Catalog {
                            std::vector<std::string> file_paths);
 
   /**
+   * @brief Removes a registered table and releases the storage it owns.
+   *
+   * References returned by this catalog and non-owning table views over the table become invalid.
+   * The caller must ensure they and asynchronous work over the table are no longer in use. A query
+   * compiled against a removed schema must be recompiled before it executes against a changed
+   * replacement schema.
+   *
+   * @param[in] table_name Table name.
+   *
+   * @throw LogicError if `table_name` is not registered.
+   */
+  void unregister_table(std::string const& table_name);
+
+  /**
    * @brief Appends a device-resident partition under the given table name.
    *
    * The partition's column count, and every column's `DataType` and `ColumnEncoding`, must match
@@ -141,6 +187,17 @@ class Catalog {
    *        row count, or the total row count exceeds `uint64_t`.
    */
   [[nodiscard]] std::uint64_t num_rows(std::string const& table_name) const;
+
+  /**
+   * @brief Returns the memory usage of an in-memory table and each of its columns.
+   *
+   * The result includes all currently registered partitions. An empty registered table reports
+   * zero rows and bytes while still returning one column entry per schema field.
+   *
+   * @throw LogicError if `table_name` is not registered, is file-backed, or a counter overflows
+   *        `uint64_t`.
+   */
+  [[nodiscard]] CatalogTableStorageStats storage_stats(std::string const& table_name) const;
 
   /**
    * @brief Returns whether the table registered under `table_name` is file-backed.

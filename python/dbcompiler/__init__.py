@@ -71,7 +71,14 @@ from dbcompiler.plan import (
     min,
     sum,
 )
-from dbcompiler.session import CompiledQuery, SchemaEntry, Session, Table
+from dbcompiler.session import (
+    ColumnStorageStats,
+    CompiledQuery,
+    SchemaEntry,
+    Session,
+    Table,
+    TableStorageStats,
+)
 
 __all__ = [
     "Aggregate",
@@ -80,6 +87,7 @@ __all__ = [
     "AntiJoinNode",
     "BinaryOperator",
     "ColumnEncoding",
+    "ColumnStorageStats",
     "DEFAULT_PRELOAD_TILE_ROWS",
     "CompiledQuery",
     "DataType",
@@ -101,6 +109,7 @@ __all__ = [
     "SortKey",
     "SortNode",
     "Table",
+    "TableStorageStats",
     "TableScanNode",
     "TypeId",
     "UnaryOperator",

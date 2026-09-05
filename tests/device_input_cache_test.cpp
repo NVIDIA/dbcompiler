@@ -633,6 +633,78 @@ TEST_F(TinyPoolTest, PinnedEntriesSurviveEvictionPressure)
   EXPECT_EQ(stats.resident_bytes, entry_bytes);
 }
 
+TEST_F(TinyPoolTest, InvalidatePartitionsPreservesUnrelatedEntries)
+{
+  std::vector<std::int64_t> values(entry_rows);
+  std::iota(values.begin(), values.end(), 0);
+  catalog_ = std::make_unique<Catalog>();
+  catalog_->register_table("removed", {{"value", DataType{DataType::INT64}}});
+  catalog_->register_table("retained", {{"value", DataType{DataType::INT64}}});
+  {
+    std::vector<std::unique_ptr<Column>> columns;
+    columns.push_back(make_host_int64_column(values));
+    catalog_->append_partition("removed", dbcompiler::test::make_table(std::move(columns)));
+  }
+  {
+    std::vector<std::unique_ptr<Column>> columns;
+    columns.push_back(make_host_int64_column(values));
+    catalog_->append_partition("retained", dbcompiler::test::make_table(std::move(columns)));
+  }
+
+  Table const* const removed  = partition("removed", 0);
+  Table const* const retained = partition("retained", 0);
+  CachedDeviceColumnHandle const retained_handle =
+    cache().get_or_copy(retained, 0, data_buffer, stream());
+  ASSERT_TRUE(retained_handle);
+  {
+    CachedDeviceColumnHandle const removed_handle =
+      cache().get_or_copy(removed, 0, data_buffer, stream());
+    ASSERT_TRUE(removed_handle);
+  }
+  ASSERT_EQ(cache().stats().num_entries, 2u);
+
+  std::vector<Table const*> const partitions_to_invalidate{removed};
+  EXPECT_TRUE(cache().invalidate_partitions(partitions_to_invalidate));
+
+  DeviceInputCacheStats stats = cache().stats();
+  EXPECT_EQ(stats.evictions, 1u);
+  EXPECT_EQ(stats.num_entries, 1u);
+  EXPECT_EQ(stats.resident_bytes, entry_bytes);
+
+  CachedDeviceColumnHandle const retained_hit =
+    cache().get_or_copy(retained, 0, data_buffer, stream());
+  ASSERT_TRUE(retained_hit);
+  stats = cache().stats();
+  EXPECT_EQ(stats.hits, 1u);
+  EXPECT_EQ(stats.misses, 2u);
+}
+
+TEST_F(TinyPoolTest, InvalidatePartitionsDoesNothingWhenAMatchingEntryIsPinned)
+{
+  make_half_pool_catalog();
+  Table const* const sales        = partition("sales", 0);
+  CachedDeviceColumnHandle pinned = cache().get_or_copy(sales, 0, data_buffer, stream());
+  ASSERT_TRUE(pinned);
+  {
+    CachedDeviceColumnHandle const unpinned_after_scope =
+      cache().get_or_copy(sales, 1, data_buffer, stream());
+    ASSERT_TRUE(unpinned_after_scope);
+  }
+  ASSERT_EQ(cache().stats().num_entries, 2u);
+
+  std::vector<Table const*> const partitions_to_invalidate{sales};
+  EXPECT_FALSE(cache().invalidate_partitions(partitions_to_invalidate));
+  DeviceInputCacheStats stats = cache().stats();
+  EXPECT_EQ(stats.evictions, 0u);
+  EXPECT_EQ(stats.num_entries, 2u);
+
+  pinned.reset();
+  EXPECT_TRUE(cache().invalidate_partitions(partitions_to_invalidate));
+  stats = cache().stats();
+  EXPECT_EQ(stats.evictions, 2u);
+  EXPECT_EQ(stats.num_entries, 0u);
+}
+
 TEST_F(TinyPoolTest, CopyIsNotSatisfiableWhenNothingIsEvictable)
 {
   make_half_pool_catalog();

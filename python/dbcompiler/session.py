@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterable, Sequence
+from typing import TypedDict
 
 import dbcompiler._native
 from dbcompiler.plan import PlanNode
@@ -21,6 +22,25 @@ _default_soft_row_limit = 200_000_000
 
 SchemaEntry = tuple[str, object] | tuple[str, object, object]
 """``(name, DataType)`` for a dense column, or ``(name, DataType, ColumnEncoding)``."""
+
+
+class ColumnStorageStats(TypedDict):
+    """Retained payload sizes for one in-memory catalog column."""
+
+    name: str
+    value_bytes: int
+    varlen_bytes: int
+    position_list_bytes: int
+    validity_bytes: int
+    total_bytes: int
+
+
+class TableStorageStats(TypedDict):
+    """Retained payload sizes for one in-memory catalog table."""
+
+    num_rows: int
+    num_partitions: int
+    columns: list[ColumnStorageStats]
 
 
 class _ArrowDeviceArrayCapsules:
@@ -96,7 +116,11 @@ class Table:
 
 
 class CompiledQuery:
-    """A plan lowered to JIT-compiled GPU code; ``execute`` can be called any number of times."""
+    """A plan lowered to JIT-compiled GPU code; ``execute`` can be called any number of times.
+
+    Referenced tables may be removed and re-registered with different data, but their schemas must
+    match those used for compilation.
+    """
 
     __slots__ = ("_session", "_core")
 
@@ -165,6 +189,15 @@ class Session:
         """Declares a table from :data:`SchemaEntry` columns."""
         self._core.register_table(table_name, list(schema))
 
+    def unregister_table(self, table_name: str) -> None:
+        """Removes a table and releases its catalog storage.
+
+        Do not call this while a query is executing or while a result that borrows the table is
+        alive. The operation synchronizes the session stream and invalidates the table's input-cache
+        entries. Entries for other tables remain cached.
+        """
+        self._core.unregister_table(table_name)
+
     def register_file_table(
         self,
         table_name: str,
@@ -208,6 +241,15 @@ class Session:
     def table_schema(self, table_name: str) -> list[tuple[str, object, object]]:
         """Returns ``(name, DataType, ColumnEncoding)`` triples, as :meth:`register_table` takes."""
         return self._core.table_schema(table_name)
+
+    def table_storage_stats(self, table_name: str) -> TableStorageStats:
+        """Returns retained payload bytes for an in-memory table and each column.
+
+        Value and position-list sizes include every payload slot in their codec trees and any
+        decoder-required padding. Allocator rounding is excluded. A shared buffer is attributed
+        to each column referencing it.
+        """
+        return self._core.table_storage_stats(table_name)
 
     def compile(self, plan: PlanNode) -> CompiledQuery:
         """Lowers ``plan`` to JIT-compiled GPU code (see ``compile_plan`` in the C++ driver)."""

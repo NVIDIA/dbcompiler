@@ -33,6 +33,7 @@
 #include <dbcompiler/plan/project.hpp>
 #include <dbcompiler/plan/reusable_materialize.hpp>
 #include <dbcompiler/plan/semi_join.hpp>
+#include <dbcompiler/plan/singleton_join.hpp>
 #include <dbcompiler/plan/sort.hpp>
 #include <dbcompiler/plan/table_scan.hpp>
 #include <dbcompiler/plan/tma_preload.hpp>
@@ -550,6 +551,11 @@ NB_MODULE(_native, m)
         &dbcompiler::UnaryExpression::result_type,
         "op"_a,
         "child_type"_a);
+  m.def("substring_expression_result_type",
+        &dbcompiler::SubstringExpression::result_type,
+        "child_type"_a,
+        "start"_a,
+        "length"_a);
 
   nb::class_<PyExpression>(m, "Expression").def_prop_ro("data_type", [](PyExpression const& self) {
     return self.expression->type();
@@ -601,6 +607,10 @@ NB_MODULE(_native, m)
         });
   m.def("unary_expression", [](dbcompiler::UnaryOperator op, PyExpression const& child) {
     return PyExpression{std::make_shared<dbcompiler::UnaryExpression>(op, child.expression)};
+  });
+  m.def("substring_expression", [](PyExpression const& child, int32_t start, int32_t length) {
+    return PyExpression{
+      std::make_shared<dbcompiler::SubstringExpression>(child.expression, start, length)};
   });
 
   // ---------------------------------------------------------------------------------- Plan nodes
@@ -746,6 +756,25 @@ NB_MODULE(_native, m)
     "left_preload_columns"_a      = std::vector<SizeType>{},
     "right_preload_columns"_a     = std::vector<SizeType>{},
     "tile_rows"_a                 = dbcompiler::default_preload_tile_rows);
+
+  m.def(
+    "singleton_join_node",
+    [](PyPlanNode const& left,
+       PyPlanNode const& right,
+       PyExpression const& predicate,
+       std::vector<SizeType> left_preload_columns,
+       SizeType tile_rows) {
+      return PyPlanNode{std::make_shared<dbcompiler::SingletonJoinNode>(
+        left.node,
+        right.node,
+        predicate.expression,
+        make_preload_config(std::move(left_preload_columns), tile_rows))};
+    },
+    "left"_a,
+    "right"_a,
+    "predicate"_a,
+    "left_preload_columns"_a = std::vector<SizeType>{},
+    "tile_rows"_a            = dbcompiler::default_preload_tile_rows);
 
   m.def(
     "inner_join_node",

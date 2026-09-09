@@ -263,7 +263,9 @@ if reference_is_complete "${reference_dir}"; then
 else
   echo "Generating TPC-H reference results at ${reference_dir}..."
   "${mamba_executable}" run --name "${environment_name}" \
-    python "${script_dir}/gen_tpch_reference.py" "${dataset_dir}" --output-dir "${reference_dir}"
+    python "${script_dir}/gen_tpch_reference.py" "${dataset_dir}" \
+    --output-dir "${reference_dir}" \
+    --scale-factor "${scale_factor}"
 
   reference_is_complete "${reference_dir}" ||
     fail "reference generation finished without producing all 22 query results"

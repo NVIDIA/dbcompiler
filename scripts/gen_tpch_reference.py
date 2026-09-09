@@ -5,12 +5,16 @@ Loads the eight TPC-H tables from a directory of parquet files (one file per
 table, e.g. ``lineitem.parquet``) and runs the official query texts shipped in
 DuckDB's ``tpch`` extension. Each result is written to both CSV and Parquet so
 it can be diffed against GPU implementations.
+
+Q11 is the one query whose text depends on the scale factor: its FRACTION substitution parameter
+is 0.0001 / SF, but DuckDB ships the SF1 value. Pass ``--scale-factor`` so Q11 uses the right one.
 """
 
 from __future__ import annotations
 
 import argparse
 import sys
+from decimal import Decimal
 from pathlib import Path
 
 import duckdb
@@ -28,6 +32,52 @@ tpch_tables = (
 )
 
 all_query_ids = tuple(range(1, 23))
+
+# TPC-H Q11 with two deliberate changes to the DuckDB text. FRACTION follows the specification
+# (0.0001 / SF) instead of DuckDB's hard-coded SF1 value, which yields an empty result at SF100.
+# Compare value * (10000 * SF) > total to avoid a rounded reciprocal whose many decimal digits
+# can overflow DuckDB's decimal multiplication or change the strict comparison at the threshold.
+# The ORDER BY adds ps_partkey as a tie-break because the official ordering by value alone leaves
+# rows with equal values in unspecified order, and the GPU runner compares results positionally.
+q11_query_template = """
+SELECT
+    ps_partkey,
+    sum(ps_supplycost * ps_availqty) AS value
+FROM
+    partsupp,
+    supplier,
+    nation
+WHERE
+    ps_suppkey = s_suppkey
+    AND s_nationkey = n_nationkey
+    AND n_name = 'GERMANY'
+GROUP BY
+    ps_partkey
+HAVING
+    sum(ps_supplycost * ps_availqty) * {inverse_fraction} > (
+        SELECT
+            sum(ps_supplycost * ps_availqty)
+        FROM
+            partsupp,
+            supplier,
+            nation
+        WHERE
+            ps_suppkey = s_suppkey
+            AND s_nationkey = n_nationkey
+            AND n_name = 'GERMANY')
+ORDER BY
+    value DESC,
+    ps_partkey DESC
+"""
+
+
+def q11_query_text(scale_factor: float) -> str:
+    """Return Q11 with the HAVING comparison scaled by 10000 * scale_factor."""
+    decimal_scale_factor = Decimal(str(scale_factor))
+    if not decimal_scale_factor.is_finite() or decimal_scale_factor <= 0:
+        raise ValueError("scale_factor must be finite and positive")
+    inverse_fraction = (decimal_scale_factor * 10_000).normalize()
+    return q11_query_template.format(inverse_fraction=format(inverse_fraction, "f"))
 
 
 def escape_sql_string(value: str) -> str:
@@ -83,6 +133,12 @@ def main() -> int:
         default=None,
         help="Queries to run, e.g. '4,6' or '1-5,7'. Default: all 22.",
     )
+    parser.add_argument(
+        "--scale-factor",
+        type=float,
+        required=True,
+        help="TPC-H scale factor of the dataset; only Q11's FRACTION depends on it",
+    )
     args = parser.parse_args()
 
     if not args.dataset_dir.is_dir():
@@ -119,7 +175,9 @@ def main() -> int:
     }
 
     for query_id in query_ids:
-        query_text = queries[query_id].rstrip().rstrip(";")
+        query_text = (
+            q11_query_text(args.scale_factor) if query_id == 11 else queries[query_id]
+        ).strip().rstrip(";")
         csv_path = (args.output_dir / f"q{query_id:02d}.csv").resolve()
         parquet_path = (args.output_dir / f"q{query_id:02d}.parquet").resolve()
 

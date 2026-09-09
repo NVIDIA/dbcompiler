@@ -30,6 +30,7 @@ class BinaryExpression;
 class CastExpression;
 class IfThenElseExpression;
 class UnaryExpression;
+class SubstringExpression;
 
 /**
  * @brief ExpressionVisitor interface for traversing expression ASTs.
@@ -46,6 +47,7 @@ class ExpressionVisitor {
   virtual void visit(CastExpression const&)       = 0;
   virtual void visit(IfThenElseExpression const&) = 0;
   virtual void visit(UnaryExpression const&)      = 0;
+  virtual void visit(SubstringExpression const&)  = 0;
 };
 
 /**
@@ -583,6 +585,87 @@ class UnaryExpression : public Expression {
   std::shared_ptr<Expression const> child_;
 };
 
+/// Strings of at most this many bytes are stored inline in their 8-byte StringView word. Longer
+/// strings keep their bytes in the column's variable-length buffer. See docs/strings.md.
+inline constexpr int32_t string_inline_max_bytes = 6;
+
+/**
+ * @brief Up to `length` bytes of a STRING expression, starting at a one-based position.
+ *
+ * This is SQL's `substring(text from start for length)`, with `start` and `length` fixed when the
+ * plan is built. A start past the end of the string yields the empty string, and a length that
+ * reaches past the end is clipped. The engine stores strings as bytes and counts bytes here; it has
+ * no notion of multi-byte characters.
+ *
+ * Results with length <= string_inline_max_bytes can be compared directly. Longer results currently
+ * require materialization by a computed projection and cannot be compared directly.
+ */
+class SubstringExpression : public Expression {
+ public:
+  /**
+   * @brief Constructs a substring of `child`.
+   *
+   * @param[in] child  Non-nullable STRING expression to take bytes from.
+   * @param[in] start  One-based position of the first byte, at least 1.
+   * @param[in] length Maximum number of bytes, at least 0 and at most the longest string the
+   *                   engine stores.
+   *
+   * @throw LogicError if `child` is null, not STRING, or the bounds are out of range.
+   * @throw NotImplementedError if `child` is nullable.
+   */
+  SubstringExpression(std::shared_ptr<Expression const> child, int32_t start, int32_t length)
+    : Expression{
+        result_type(detail::checked_expression_child(child, "SubstringExpression child").type(),
+                    start,
+                    length)},
+      child_{std::move(child)},
+      start_{start},
+      length_{length}
+  {
+  }
+
+  [[nodiscard]] Expression const& child() const { return *child_; }
+
+  /// One-based position of the first byte.
+  [[nodiscard]] int32_t start() const { return start_; }
+
+  /// Maximum number of bytes in the result.
+  [[nodiscard]] int32_t length() const { return length_; }
+
+  /// Whether every possible result fits inline, so the value never needs variable-length storage.
+  [[nodiscard]] bool result_always_inline() const { return length_ <= string_inline_max_bytes; }
+
+  void accept(ExpressionVisitor& visitor) const override { visitor.visit(*this); }
+
+  /**
+   * @brief Type-checks a substring and returns its result type, which is always STRING.
+   *
+   * @throw LogicError if `child_type` is not STRING, `start` is below 1, or `length` is negative
+   *        or exceeds the engine's maximum string length.
+   * @throw NotImplementedError if `child_type` is nullable.
+   */
+  [[nodiscard]] static DataType result_type(DataType child_type, int32_t start, int32_t length)
+  {
+    DBCOMPILER_EXPECTS(child_type.type_id() == DataType::STRING,
+                       "SubstringExpression requires a STRING operand");
+    DBCOMPILER_EXPECTS(!child_type.nullable(),
+                       "SubstringExpression does not support a nullable operand",
+                       NotImplementedError);
+    DBCOMPILER_EXPECTS(start >= 1, "SubstringExpression start is one-based and must be at least 1");
+    DBCOMPILER_EXPECTS(length >= 0 && length <= max_string_bytes,
+                       "SubstringExpression length must be between 0 and 65535");
+    return DataType{DataType::STRING};
+  }
+
+ private:
+  /// The StringView word stores the length in 16 bits.
+  static constexpr int32_t max_string_bytes = 65535;
+
+  std::shared_ptr<Expression const> child_;
+  int32_t start_;
+  int32_t length_;
+};
+
 /**
  * @brief Adapter for visitors that recognize selected expression node shapes.
  *
@@ -601,6 +684,7 @@ class NoOpExpressionVisitor : public ExpressionVisitor {
   void visit(CastExpression const&) override {}
   void visit(IfThenElseExpression const&) override {}
   void visit(UnaryExpression const&) override {}
+  void visit(SubstringExpression const&) override {}
 };
 
 /**
@@ -635,6 +719,8 @@ class RecursiveExpressionVisitor : public ExpressionVisitor {
   }
 
   void visit(UnaryExpression const& unary) override { unary.child().accept(*this); }
+
+  void visit(SubstringExpression const& substring) override { substring.child().accept(*this); }
 };
 
 }  // namespace dbcompiler

@@ -111,7 +111,8 @@ class Column {
    * @brief Creates an owning column with freshly allocated, uninitialized device buffers.
    *
    * The fixed-width data buffer is sized for `num_rows` entries. If `type` is nullable, the
-   * validity buffer is also materialized with one byte per row.
+   * validity buffer is also materialized with one byte per row. A STRING column gets its 8-byte
+   * StringView words and no varlen buffer, so it is complete only while every value fits inline.
    *
    * @param[in] type     Element data type.
    * @param[in] num_rows Number of rows to allocate.

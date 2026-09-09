@@ -25,12 +25,15 @@
 #include <cstdint>
 #include <memory>
 #include <numeric>
+#include <optional>
 #include <utility>
 #include <vector>
 
 namespace {
 
 using dbcompiler::Column;
+using dbcompiler::ComputedColumnPlan;
+using dbcompiler::MovedInputColumn;
 using dbcompiler::OperatorState;
 using dbcompiler::ProjectCodeContainer;
 using dbcompiler::ProjectColumn;
@@ -140,11 +143,11 @@ TEST_F(ProjectOperatorTest, InterleavesMovedAndComputedColumns)
   code.compile();
 
   std::vector<ProjectColumn> const output_columns{
-    {ProjectColumn::Source::input_column, 2u},
-    {ProjectColumn::Source::computed_column, 0u},
-    {ProjectColumn::Source::input_column, 0u},
+    MovedInputColumn{2u},
+    ComputedColumnPlan{int32_type, ComputedColumnPlan::Kind::fixed_width, std::nullopt},
+    MovedInputColumn{0u},
   };
-  ProjectOperator op{&code, output_columns, {int32_type}};
+  ProjectOperator op{&code, output_columns};
   std::unique_ptr<Table> output;
   OperatorState const state = op.execute(std::move(table), output, stream(), mr());
 
@@ -182,8 +185,9 @@ TEST_F(ProjectOperatorTest, ComputesFromPositionListBackedInput)
   ProjectCodeContainer code{emit_project_bitcode({doubled_value}, input_columns)};
   code.compile();
 
-  std::vector<ProjectColumn> const output_columns{{ProjectColumn::Source::computed_column, 0u}};
-  ProjectOperator project{&code, output_columns, {int32_type}};
+  std::vector<ProjectColumn> const output_columns{
+    ComputedColumnPlan{int32_type, ComputedColumnPlan::Kind::fixed_width, std::nullopt}};
+  ProjectOperator project{&code, output_columns};
   std::unique_ptr<Table> output;
   OperatorState const state = project.execute(std::move(table), output, stream(), mr());
 
@@ -218,8 +222,9 @@ TEST_F(ProjectOperatorTest, TmaPreloadComputedExpressionAcrossMultipleTiles)
     ProjectCodeContainer code{emit_project_bitcode({sum}, input_columns, preload_columns)};
     code.compile();
 
-    std::vector<ProjectColumn> const output_columns{{ProjectColumn::Source::computed_column, 0u}};
-    ProjectOperator project{&code, output_columns, {int32_type}, tile_rows};
+    std::vector<ProjectColumn> const output_columns{
+      ComputedColumnPlan{int32_type, ComputedColumnPlan::Kind::fixed_width, std::nullopt}};
+    ProjectOperator project{&code, output_columns, tile_rows};
     std::unique_ptr<Table> output;
     OperatorState const state = project.execute(std::move(table), output, stream(), mr());
     EXPECT_EQ(state, OperatorState::finished);

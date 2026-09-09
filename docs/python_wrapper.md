@@ -84,7 +84,7 @@ Python operators such as `+`, `<=`, `&`, and `|` construct expression nodes. The
 
 Literal helpers make storage semantics visible.
 - A plain Python integer used in an expression becomes an `INT32` literal. `lit_int64()`, `lit_date()`, and `lit_decimal64()` select meanings that Python's `int` type cannot express on its own. In particular, a decimal literal takes a raw integer and a scale, matching DBCompiler's fixed-point representation and avoiding an implicit floating-point conversion.
-- Python strings become typed `STRING` literals. String expressions support `==`, `!=`, and literal search methods including `part.column("p_name").contains("green")`, `.starts_with("forest")`, and `.ends_with("BRASS")`.
+- Python strings become typed `STRING` literals. String expressions support `==`, `!=`, and literal search methods including `part.column("p_name").contains("green")`, `.starts_with("forest")`, and `.ends_with("BRASS")`. `.substring(start, length)` returns up to `length` bytes from the one-based `start`, as in SQL.
 - `cast_decimal64(expression, scale)` converts non-nullable INT32 or INT64 from scale zero and rescales non-nullable DECIMAL64.
 - `if_then_else(condition, then_value, else_value)` lazily selects one of two matching non-nullable fixed-width expressions.
 
@@ -108,7 +108,7 @@ The distinction follows a general design rule: a setting belongs to compilation 
 
 ## TMA shared-memory staging
 
-Plans can ask supported kernels to stage selected input columns in shared memory. `FilterNode` and computed `ProjectNode` use `preload_columns`; `InnerJoinNode` uses `left_preload_columns`; and `AggregationNode` separates `mapping_preload_columns` for keys and predicates from `aggregate_preload_columns` for measures.
+Plans can ask supported kernels to stage selected input columns in shared memory. `FilterNode` and computed `ProjectNode` use `preload_columns`; `InnerJoinNode` and `SingletonJoinNode` use `left_preload_columns`; and `AggregationNode` separates `mapping_preload_columns` for keys and predicates from `aggregate_preload_columns` for measures.
 
 `SemiJoinNode` and `AntiJoinNode` expose both logical sides. `BUILD_RIGHT` may stage `left_preload_columns`, while `BUILD_LEFT` may stage `right_preload_columns`; columns on the build side are rejected.
 

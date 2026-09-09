@@ -32,6 +32,7 @@ class CountingVisitor : public dbcompiler::RecursiveExpressionVisitor {
   int cast_count        = 0;
   int conditional_count = 0;
   int unary_op_count    = 0;
+  int substring_count   = 0;
 
   void visit(dbcompiler::LiteralExpression const&) override { ++literal_count; }
   void visit(dbcompiler::ColumnRefExpression const&) override { ++column_ref_count; }
@@ -53,6 +54,11 @@ class CountingVisitor : public dbcompiler::RecursiveExpressionVisitor {
   void visit(dbcompiler::UnaryExpression const& node) override
   {
     ++unary_op_count;
+    dbcompiler::RecursiveExpressionVisitor::visit(node);
+  }
+  void visit(dbcompiler::SubstringExpression const& node) override
+  {
+    ++substring_count;
     dbcompiler::RecursiveExpressionVisitor::visit(node);
   }
 };
@@ -207,6 +213,45 @@ TEST(ExpressionTest, StringEqualityAndLiteralSearchAreBoolean)
     dbcompiler::BinaryExpression(dbcompiler::BinaryOperator::STARTS_WITH, column, column),
     dbcompiler::NotImplementedError);
   EXPECT_THROW(dbcompiler::BinaryExpression(dbcompiler::BinaryOperator::ENDS_WITH, column, column),
+               dbcompiler::NotImplementedError);
+}
+
+TEST(ExpressionTest, SubstringExpressionIsAStringWithFixedBounds)
+{
+  auto text = std::make_shared<dbcompiler::ColumnRefExpression>(
+    0u, dbcompiler::DataType{dbcompiler::DataType::STRING});
+  dbcompiler::SubstringExpression country_code{text, 1, 2};
+  EXPECT_EQ(country_code.type(), dbcompiler::DataType{dbcompiler::DataType::STRING});
+  EXPECT_EQ(country_code.start(), 1);
+  EXPECT_EQ(country_code.length(), 2);
+  EXPECT_TRUE(country_code.result_always_inline());
+  EXPECT_EQ(&country_code.child(), text.get());
+
+  dbcompiler::SubstringExpression long_tail{text, 3, 10};
+  EXPECT_FALSE(long_tail.result_always_inline());
+  EXPECT_TRUE(dbcompiler::SubstringExpression(text, 100, 6).result_always_inline());
+
+  CountingVisitor visitor;
+  long_tail.accept(visitor);
+  EXPECT_EQ(visitor.substring_count, 1);
+  EXPECT_EQ(visitor.column_ref_count, 1);
+}
+
+TEST(ExpressionTest, SubstringExpressionRejectsBadOperandsAndBounds)
+{
+  auto text = std::make_shared<dbcompiler::ColumnRefExpression>(
+    0u, dbcompiler::DataType{dbcompiler::DataType::STRING});
+  auto number = std::make_shared<dbcompiler::ColumnRefExpression>(
+    0u, dbcompiler::DataType{dbcompiler::DataType::INT32});
+  auto nullable_text = std::make_shared<dbcompiler::ColumnRefExpression>(
+    0u, dbcompiler::DataType{dbcompiler::DataType::STRING, /*nullable=*/true});
+
+  EXPECT_THROW(dbcompiler::SubstringExpression(text, 0, 2), dbcompiler::LogicError);
+  EXPECT_THROW(dbcompiler::SubstringExpression(text, 1, -1), dbcompiler::LogicError);
+  EXPECT_THROW(dbcompiler::SubstringExpression(text, 1, 65536), dbcompiler::LogicError);
+  EXPECT_THROW(dbcompiler::SubstringExpression(number, 1, 2), dbcompiler::LogicError);
+  EXPECT_THROW(dbcompiler::SubstringExpression(nullptr, 1, 2), dbcompiler::LogicError);
+  EXPECT_THROW(dbcompiler::SubstringExpression(nullable_text, 1, 2),
                dbcompiler::NotImplementedError);
 }
 

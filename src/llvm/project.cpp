@@ -14,6 +14,7 @@
 #include "types.hpp"
 
 #include <dbcompiler/codegen/access_plan.hpp>
+#include <dbcompiler/codegen/slot_map.hpp>
 #include <dbcompiler/error.hpp>
 #include <dbcompiler/llvm/column_access.hpp>
 #include <dbcompiler/llvm/expression_compiler.hpp>
@@ -40,10 +41,6 @@ llvm::Type* project_storage_type(llvm::LLVMContext& context, DataType type)
 {
   DBCOMPILER_EXPECTS(
     !type.nullable(), "project expressions cannot produce nullable columns", NotImplementedError);
-  DBCOMPILER_EXPECTS(type.type_id() != DataType::STRING,
-                     "project expressions cannot produce STRING columns; select an input index "
-                     "to preserve a STRING column",
-                     NotImplementedError);
   return type.type_id() == DataType::BOOL ? llvm::Type::getInt8Ty(context)
                                           : fixed_width_llvm_type(context, type);
 }
@@ -84,9 +81,19 @@ void generate_project_row(llvm::Module& module,
   llvm::IRBuilder<> builder{entry};
   DualIndexAccess access{columns, shared_base, local_idx, global_idx, access_plans};
 
+  // `output_columns` is the computed table's writable layout, indexed by slot rather than by
+  // column: a STRING result owns a varlen slot next to its words, so later columns' slots shift.
+  // Assign slots from the same descriptors the operator's table will have so both agree.
+  std::vector<ColumnDescriptor> computed_descriptors;
+  computed_descriptors.reserve(expressions.size());
+  for (std::shared_ptr<Expression const> const& expression : expressions) {
+    DBCOMPILER_EXPECTS(expression != nullptr, "project expressions must not be null");
+    computed_descriptors.push_back(ColumnDescriptor{expression->type()});
+  }
+  SlotMap const output_slots = make_slot_map(computed_descriptors);
+
   for (SizeType expression_idx = 0; expression_idx < expressions.size(); ++expression_idx) {
     std::shared_ptr<Expression const> const& expression = expressions[expression_idx];
-    DBCOMPILER_EXPECTS(expression != nullptr, "project expressions must not be null");
     llvm::Type* storage_type = project_storage_type(context, expression->type());
     ExpressionCompiler compiler{builder, access};
     llvm::Value* value = compiler.compile(*expression);
@@ -94,11 +101,11 @@ void generate_project_row(llvm::Module& module,
       value = builder.CreateZExt(value, storage_type, "project_bool_value");
     }
 
-    llvm::Value* output_slot =
-      builder.CreateInBoundsGEP(pointer_type,
-                                output_columns,
-                                llvm::ConstantInt::get(i32_type, expression_idx),
-                                "project_output_slot");
+    llvm::Value* output_slot = builder.CreateInBoundsGEP(
+      pointer_type,
+      output_columns,
+      llvm::ConstantInt::get(i32_type, output_slots.columns[expression_idx].data),
+      "project_output_slot");
     llvm::Value* output_column =
       builder.CreateLoad(pointer_type, output_slot, "project_output_column");
     llvm::Value* output_element =

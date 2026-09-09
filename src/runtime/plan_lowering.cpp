@@ -34,6 +34,7 @@
 #include <dbcompiler/plan/project.hpp>
 #include <dbcompiler/plan/reusable_materialize.hpp>
 #include <dbcompiler/plan/semi_join.hpp>
+#include <dbcompiler/plan/singleton_join.hpp>
 #include <dbcompiler/plan/sort.hpp>
 #include <dbcompiler/plan/table_scan.hpp>
 #include <dbcompiler/plan/tma_preload.hpp>
@@ -179,6 +180,42 @@ class ColumnRefCollector : public RecursiveExpressionVisitor {
   ExpressionInputSide side_ = ExpressionInputSide::unscoped;
   std::vector<SizeType> column_indices_;
 };
+
+/**
+ * @brief Decides how a project produces one computed column.
+ *
+ * A non-STRING result is a fixed-width column the row kernel completes. A STRING result must be a
+ * column reference or a chain of substrings over one: it is an inline string when a substring in
+ * the chain bounds every value to the inline capacity, and otherwise a view string that points into
+ * that column's bytes until the operator copies them.
+ *
+ * @throw NotImplementedError for a nullable result or any other STRING-valued expression shape.
+ */
+[[nodiscard]] ComputedColumnPlan classify_computed_column(Expression const& expression)
+{
+  DataType const type = expression.type();
+  DBCOMPILER_EXPECTS(!type.nullable(),
+                     "compile_plan: project expressions cannot produce nullable columns",
+                     NotImplementedError);
+  if (type.type_id() != DataType::STRING) {
+    return ComputedColumnPlan{type, ComputedColumnPlan::Kind::fixed_width, std::nullopt};
+  }
+  Expression const* node = &expression;
+  bool always_inline     = false;
+  while (SubstringExpression const* substring = dynamic_cast<SubstringExpression const*>(node)) {
+    always_inline = always_inline || substring->result_always_inline();
+    node          = &substring->child();
+  }
+  ColumnRefExpression const* column = dynamic_cast<ColumnRefExpression const*>(node);
+  DBCOMPILER_EXPECTS(column != nullptr && column->type().type_id() == DataType::STRING,
+                     "compile_plan: a computed STRING projection must be a substring of an input "
+                     "STRING column",
+                     NotImplementedError);
+  if (always_inline) {
+    return ComputedColumnPlan{type, ComputedColumnPlan::Kind::inline_string, std::nullopt};
+  }
+  return ComputedColumnPlan{type, ComputedColumnPlan::Kind::view_string, column->column_idx()};
+}
 
 /**
  * @brief Describes columns an operator writes out as plain, un-indirected buffers.
@@ -844,7 +881,7 @@ class LoweringContext {
                              std::vector<std::shared_ptr<Expression const>> const& keys,
                              char const* join_name,
                              char const* side);
-  void normalize_inner_build_columns(LoweredPlan& right);
+  void normalize_concatenated_build_columns(LoweredPlan& right, std::string_view consumer);
   [[nodiscard]] static std::optional<RleProbePlan> choose_rle_probe_plan(
     EqualityJoinNode const& join,
     LoweredPlan const& probe,
@@ -869,6 +906,7 @@ class LoweringContext {
   [[nodiscard]] LoweredPlan lower_inner_join(
     InnerJoinNode const& inner_join,
     std::vector<SizeType> const* projected_column_indices = nullptr);
+  [[nodiscard]] LoweredPlan lower_singleton_join(SingletonJoinNode const& join);
 
   // Aggregation and sort lowering.
   static void validate_groupby_tuning(AggregationNode const& aggregation,
@@ -919,6 +957,9 @@ LoweredPlan LoweringContext::lower(PlanNode const& node)
   }
   if (InnerJoinNode const* inner_join = dynamic_cast<InnerJoinNode const*>(&node)) {
     return lower_inner_join(*inner_join);
+  }
+  if (SingletonJoinNode const* singleton_join = dynamic_cast<SingletonJoinNode const*>(&node)) {
+    return lower_singleton_join(*singleton_join);
   }
   if (AggregationNode const* aggregation = dynamic_cast<AggregationNode const*>(&node)) {
     return lower_aggregation(*aggregation);
@@ -1290,14 +1331,13 @@ LoweredPlan LoweringContext::lower_project(ProjectNode const& project)
   TmaPreloadConfig const& preload = project.preload();
   validate_tma_preload(input, preload, expression_reads.column_indices(), "project");
 
-  std::vector<ProjectColumn> output_mappings;
+  std::vector<ProjectColumn> project_columns;
   std::vector<std::shared_ptr<Expression const>> expressions;
-  std::vector<DataType> computed_column_types;
   std::vector<ColumnDescriptor> output_columns;
   std::vector<std::vector<PipelineId>> output_provenance;
   std::vector<std::vector<CachedBufferOrigin>> output_cached_buffer_provenance;
   std::vector<std::string> output_names;
-  output_mappings.reserve(project.projections().size());
+  project_columns.reserve(project.projections().size());
   output_columns.reserve(project.projections().size());
   output_provenance.reserve(project.projections().size());
   output_names.reserve(project.projections().size());
@@ -1306,8 +1346,7 @@ LoweredPlan LoweringContext::lower_project(ProjectNode const& project)
   for (ProjectNode::Projection const& projection : project.projections()) {
     if (SizeType const* input_column_idx = std::get_if<SizeType>(&projection)) {
       validate_projection({*input_column_idx}, input.columns.size());
-      output_mappings.push_back(
-        ProjectColumn{ProjectColumn::Source::input_column, *input_column_idx});
+      project_columns.push_back(MovedInputColumn{*input_column_idx});
       output_columns.push_back(input.columns[*input_column_idx]);
       output_provenance.push_back(input.column_provenance[*input_column_idx]);
       if (input.cached_buffer_provenance.empty()) {
@@ -1324,22 +1363,11 @@ LoweredPlan LoweringContext::lower_project(ProjectNode const& project)
 
     std::shared_ptr<Expression const> const& expression =
       std::get<std::shared_ptr<Expression const>>(projection);
-    DataType const output_type = expression->type();
-    DBCOMPILER_EXPECTS(!output_type.nullable(),
-                       "compile_plan: project expressions cannot produce nullable columns",
-                       NotImplementedError);
-    DBCOMPILER_EXPECTS(
-      output_type.type_id() != DataType::STRING,
-      "compile_plan: project expressions cannot produce STRING columns; select an input index "
-      "to preserve a STRING column",
-      NotImplementedError);
-
-    SizeType const computed_column_idx = static_cast<SizeType>(expressions.size());
-    output_mappings.push_back(
-      ProjectColumn{ProjectColumn::Source::computed_column, computed_column_idx});
+    // A computed column owns its bytes: the operator copies out-of-line string results from the
+    // source column after evaluating them, so no provenance is recorded for it.
+    project_columns.push_back(classify_computed_column(*expression));
     expressions.push_back(expression);
-    computed_column_types.push_back(output_type);
-    output_columns.push_back(ColumnDescriptor{output_type});
+    output_columns.push_back(ColumnDescriptor{expression->type()});
     output_provenance.emplace_back();
     output_cached_buffer_provenance.emplace_back();
     output_names.emplace_back();
@@ -1348,8 +1376,7 @@ LoweredPlan LoweringContext::lower_project(ProjectNode const& project)
   append_operator(input,
                   std::make_unique<ProjectBlueprint>(
                     emit_project_bitcode(expressions, input.columns, preload.columns),
-                    std::move(output_mappings),
-                    std::move(computed_column_types),
+                    std::move(project_columns),
                     preload.tile_rows));
   return LoweredPlan{input.pipeline_id,
                      std::move(output_columns),
@@ -1405,7 +1432,8 @@ void LoweringContext::materialize_join_keys(
                         std::string{join_name} + " " + side + " build key");
 }
 
-void LoweringContext::normalize_inner_build_columns(LoweredPlan& right)
+void LoweringContext::normalize_concatenated_build_columns(LoweredPlan& right,
+                                                           std::string_view consumer)
 {
   // The build sink merges its buffered chunks with `concatenate`. Each column in the output is
   // dense, plain, and owning.
@@ -1424,7 +1452,7 @@ void LoweringContext::normalize_inner_build_columns(LoweredPlan& right)
     right,
     build_materialize_requests(decode_columns,
                                MaterializationTarget{AccessClass::plain, RowLayout::dense}),
-    "inner join build");
+    consumer);
 
   // The generated code addresses the concatenated table, not the buffered chunks, so every
   // descriptor drops its position list to match the shape the kernels will see. Provenance is
@@ -1703,6 +1731,54 @@ LoweredPlan LoweringContext::lower_anti_join(AntiJoinNode const& anti_join)
   return lower_build_left_selection_join(anti_join, /*anti=*/true);
 }
 
+LoweredPlan LoweringContext::lower_singleton_join(SingletonJoinNode const& join)
+{
+  // The builder assigns execution order from pipeline IDs, so lower the right (build) side first.
+  LoweredPlan right = ensure_open(lower(join.right()));
+  LoweredPlan left  = ensure_open(lower(join.left()));
+  {
+    std::vector<DataType> const left_types  = column_types(left.columns);
+    std::vector<DataType> const right_types = column_types(right.columns);
+    JoinColumnRefValidator validator{left_types, right_types};
+    join.predicate().accept(validator);
+  }
+  std::string const left_name = "singleton join left input";
+  ColumnRefCollector left_reads;
+  left_reads.collect(&join.predicate(), ExpressionInputSide::left);
+  prepare_columns_for_codegen(left, left_reads.column_indices(), left_name);
+  // The sink rebuilds the row with `concatenate`, which cannot decode codecs, so decode every
+  // encoded right column ahead of it and describe the dense layout the predicate will read.
+  normalize_concatenated_build_columns(right, "singleton join build");
+  TmaPreloadConfig const& preload = join.left_preload();
+  validate_tma_preload(left, preload, left_reads.column_indices(), left_name);
+
+  NvvmSource predicate =
+    emit_singleton_join_predicate(join.predicate(), left.columns, right.columns, preload.columns);
+  // The upstream storage owners are execution dependencies: they must live while the sink buffers
+  // borrowed chunks and while its finalize rebuilds them. No retained provenance is needed: the
+  // rebuilt row owns every buffer.
+  finish_pipeline(right,
+                  std::make_unique<SingletonBuildBlueprint>(collect_input_dependencies(right)),
+                  /*retained_provenance=*/{});
+  append_operator(left,
+                  std::make_unique<SingletonJoinProbeBlueprint>(std::move(predicate),
+                                                                right.pipeline_id,
+                                                                collect_input_dependencies(left),
+                                                                preload.tile_rows));
+  for (ColumnDescriptor& column : left.columns) {
+    column.has_pos_list  = true;
+    column.pos_list_spec = plain_spec();
+  }
+  if (!left.cached_buffer_provenance.empty()) {
+    for (std::vector<CachedBufferOrigin>& origins : left.cached_buffer_provenance) {
+      // The probe creates a new selection position list and composes it with any existing position
+      // list, after which the output references only the newly composed, owning position list.
+      remove_cached_buffers(origins, pos_list_buffer);
+    }
+  }
+  return left;
+}
+
 LoweredPlan LoweringContext::lower_inner_join(InnerJoinNode const& inner_join,
                                               std::vector<SizeType> const* projected_column_indices)
 {
@@ -1730,7 +1806,7 @@ LoweredPlan LoweringContext::lower_inner_join(InnerJoinNode const& inner_join,
   }
   // `concatenate` cannot decode codecs, so normalize every encoded build column and update the
   // descriptors to the dense layout the sink produces.
-  normalize_inner_build_columns(right);
+  normalize_concatenated_build_columns(right, "inner join build");
 
   reject_tma_preload(inner_join.right_preload(),
                      "inner join",

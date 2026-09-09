@@ -192,6 +192,18 @@ void emit_row_predicate(llvm::Module& module,
   DualIndexAccess const& left_access  = probe_is_left ? probe_access : build_access;
   DualIndexAccess const& right_access = probe_is_left ? build_access : probe_access;
 
+  // A singleton join has no keys, so the residual alone decides the match.
+  if (probe_keys.empty()) {
+    DBCOMPILER_EXPECTS(residual_predicate != nullptr,
+                       "a join predicate without keys must have a residual predicate");
+    DBCOMPILER_EXPECTS(residual_predicate->type().type_id() == DataType::BOOL,
+                       "singleton-join predicate must have BOOL type");
+    ExpressionCompiler compiler{builder, left_access, right_access};
+    llvm::Value* matches = compiler.compile(*residual_predicate);
+    builder.CreateRet(builder.CreateZExt(matches, i32_type, "predicate_result"));
+    return;
+  }
+
   bool const needs_no_match_block = probe_keys.size() > 1 || residual_predicate != nullptr;
   llvm::BasicBlock* no_match_block =
     needs_no_match_block ? llvm::BasicBlock::Create(context, "join_no_match", function) : nullptr;
@@ -415,6 +427,28 @@ EqualityJoinBitcode emit_equality_join(
                          probe_side);
     });
   return EqualityJoinBitcode{std::move(left_hasher), std::move(right_hasher), std::move(predicate)};
+}
+
+NvvmSource emit_singleton_join_predicate(Expression const& predicate,
+                                         std::vector<ColumnDescriptor> const& left_columns,
+                                         std::vector<ColumnDescriptor> const& right_columns,
+                                         std::vector<SizeType> const& left_preload_columns)
+{
+  DBCOMPILER_EXPECTS(predicate.type().type_id() == DataType::BOOL,
+                     "singleton-join predicate must have BOOL type");
+  std::vector<std::optional<AccessPlan>> const left_access_plans =
+    make_access_plans(left_columns, left_preload_columns);
+  std::vector<std::optional<AccessPlan>> const right_access_plans =
+    make_access_plans(right_columns, /*preload_columns=*/{});
+  return emit_symbol_module("row_predicate", left_preload_columns, [&](llvm::Module& module) {
+    emit_row_predicate(module,
+                       /*probe_keys=*/{},
+                       /*build_keys=*/{},
+                       &predicate,
+                       left_access_plans,
+                       right_access_plans,
+                       JoinProbeSide::left);
+  });
 }
 
 RleJoinBitcode emit_rle_semi_join(std::shared_ptr<Expression const> const& build_key,

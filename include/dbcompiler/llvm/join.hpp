@@ -56,6 +56,19 @@ struct EqualityJoinBitcode {
   std::vector<SizeType> const& probe_preload_columns = {});
 
 /**
+ * @brief Emits the match predicate of a singleton join.
+ *
+ * The result defines `row_predicate(probe, build)` without any key comparison: it evaluates
+ * `predicate` over the probe (left) row and the one build (right) row. Side-scoped references read
+ * either input; unscoped references are rejected.
+ */
+[[nodiscard]] NvvmSource emit_singleton_join_predicate(
+  Expression const& predicate,
+  std::vector<ColumnDescriptor> const& left_columns,
+  std::vector<ColumnDescriptor> const& right_columns,
+  std::vector<SizeType> const& left_preload_columns = {});
+
+/**
  * @brief Generated fragments consumed by a join whose probe side is read as RLE runs.
  */
 struct RleJoinBitcode {

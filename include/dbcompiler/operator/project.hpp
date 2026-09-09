@@ -23,6 +23,8 @@
 #include <cuda.h>
 
 #include <memory>
+#include <optional>
+#include <variant>
 #include <vector>
 
 namespace dbcompiler {
@@ -31,20 +33,39 @@ namespace dbcompiler {
 inline constexpr SizeType project_default_tma_preload_tile_rows = 1024;
 
 /**
- * @brief Identifies where one physical project output comes from.
- *
- * `input_column` moves an existing input column. `computed_column` moves a dense column written by
- * the project's generated row function. The index addresses the corresponding source collection.
+ * @brief An input column that a project passes through to its output unchanged.
  */
-struct ProjectColumn {
-  enum class Source { input_column, computed_column };
-
-  Source source;
-  // column_idx is meaningful for input_column and computed_column:
-  // - input_column: index into the input table’s columns.
-  // - computed_column: index into computed_column_types and the computed result table.
-  SizeType column_idx;
+struct MovedInputColumn {
+  SizeType input_column_idx;
 };
+
+/**
+ * @brief How a project produces one computed output column and what that column still needs after
+ * the row kernel has run.
+ *
+ * Lowering decides the kind from the expression's type and shape. A fixed-width result is complete
+ * once the row kernel has written it. So is an inline string, whose values can never exceed the
+ * inline capacity of the StringView word. A view string contains words pointing into the source
+ * column's bytes, and the operator then copies those bytes into a new buffer in a seperate kernel.
+ */
+struct ComputedColumnPlan {
+  enum class Kind { fixed_width, inline_string, view_string };
+
+  DataType type;
+  Kind kind;
+  /// Input column whose varlen buffer a view string's words point into. Set only for
+  /// `view_string`.
+  std::optional<SizeType> view_source;
+};
+
+/**
+ * @brief One output position of a project: an input column moved through, or a column computed
+ * here.
+ *
+ * Note that the codegen uses the computed column index numbered by their order among the computed
+ * entries, not including the moved input columns.
+ */
+using ProjectColumn = std::variant<MovedInputColumn, ComputedColumnPlan>;
 
 /**
  * @brief Compiled expression-project code ready for execution.
@@ -97,20 +118,18 @@ class ProjectOperator : public Operator {
   /**
    * @brief Constructs a generalized project.
    *
-   * @param[in] code                  Compiled row-evaluation code. Must be non-null exactly when
-   *                                  `computed_column_types` is non-empty and must outlive this
-   *                                  operator.
-   * @param[in] output_columns        Source of each result column, in output order.
-   * @param[in] computed_column_types Types of dense expression results, in computed-column order.
-   * @param[in] tile_rows             Input rows staged per tile. Must be a positive multiple of
-   *                                  128 and at least the kernel block size.
+   * @param[in] code           Compiled row-evaluation code. Must be non-null exactly when
+   *                           `output_columns` has a computed entry and must outlive this operator.
+   * @param[in] output_columns What fills each result column, in output order.
+   * @param[in] tile_rows      Input rows staged per tile. Must be a positive multiple of 128 and
+   *                           at least the kernel block size.
    *
-   * @throw LogicError if mappings are duplicated, out of range, or inconsistent with `code`.
-   * @throw NotImplementedError for nullable or STRING computed columns.
+   * @throw LogicError if a moved input column is repeated, a plan's kind does not match its type,
+   *        or `code` is inconsistent with the presence of computed columns.
+   * @throw NotImplementedError for nullable computed columns.
    */
   ProjectOperator(ProjectCodeContainer const* code,
                   std::vector<ProjectColumn> output_columns,
-                  std::vector<DataType> computed_column_types,
                   SizeType tile_rows = project_default_tma_preload_tile_rows);
 
   /**
@@ -126,7 +145,8 @@ class ProjectOperator : public Operator {
  private:
   ProjectCodeContainer const* code_;
   std::vector<ProjectColumn> output_columns_;
-  std::vector<DataType> computed_column_types_;
+  /// The computed entries of `output_columns_` in order, the schema of the computed table.
+  std::vector<ComputedColumnPlan> computed_columns_;
   SizeType tile_rows_{project_default_tma_preload_tile_rows};
 };
 

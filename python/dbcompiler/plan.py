@@ -575,6 +575,50 @@ class InnerJoinNode(PlanNode):
         )
 
 
+class SingletonJoinNode(PlanNode):
+    """Keep left rows whose predicate holds against the single right row.
+
+    The right input supplies the scalar and must produce exactly one row, which the plan must
+    guarantee. ``predicate`` may reference columns from both inputs; every right-side reference
+    reads the one right row. The output schema is the left schema. Execution fails if the right
+    input produces any other number of rows.
+
+    ``left_preload_columns`` names left-input columns to stage in the probe kernel.
+    """
+
+    __slots__ = ()
+
+    def __init__(
+        self,
+        left: PlanNode,
+        right: PlanNode,
+        predicate: Expression,
+        left_preload_columns: Iterable[str | int] | None = None,
+        tile_rows: int = DEFAULT_PRELOAD_TILE_ROWS,
+    ):
+        if left is right:
+            raise ValueError(
+                "singleton-join left and right inputs must be different PlanNode objects"
+            )
+        predicate_builder = _NativeExpressionBuilder(
+            {
+                left: dbcompiler._native.ExpressionInputSide.LEFT,
+                right: dbcompiler._native.ExpressionInputSide.RIGHT,
+            }
+        )
+        native_predicate = predicate_builder.build(predicate, "singleton-join predicate")
+        super().__init__(
+            dbcompiler._native.singleton_join_node(
+                left._native,
+                right._native,
+                native_predicate,
+                _resolve_preload_columns(left, left_preload_columns, "left_preload_columns"),
+                _validate_tile_rows(tile_rows),
+            ),
+            left.output_columns,
+        )
+
+
 class AggregationNode(PlanNode):
     """Aggregation over an input plan node, with optional group-by keys and fused predicate.
 

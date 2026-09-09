@@ -85,6 +85,16 @@ class _CastNode(_ExpressionNode):
         self.target_type = target_type
 
 
+class _SubstringNode(_ExpressionNode):
+    __slots__ = ("child", "length", "start")
+
+    def __init__(self, child: _ExpressionNode, start: int, length: int, data_type):
+        super().__init__(data_type)
+        self.child = child
+        self.start = start
+        self.length = length
+
+
 class _IfThenElseNode(_ExpressionNode):
     __slots__ = ("condition", "else_node", "then_node")
 
@@ -152,6 +162,10 @@ class _NativeExpressionBuilder:
         elif isinstance(node, _CastNode):
             native = dbcompiler._native.cast_decimal64_expression(
                 self._build_node(node.child, description), node.target_type.scale
+            )
+        elif isinstance(node, _SubstringNode):
+            native = dbcompiler._native.substring_expression(
+                self._build_node(node.child, description), node.start, node.length
             )
         elif isinstance(node, _IfThenElseNode):
             native = dbcompiler._native.if_then_else_expression(
@@ -266,6 +280,22 @@ class Expression:
         if not isinstance(suffix, str):
             raise TypeError("ends_with suffix must be a string literal")
         return self._binary(dbcompiler._native.BinaryOperator.ENDS_WITH, lit_string(suffix))
+
+    def substring(self, start: int, length: int) -> Expression:
+        """Return up to ``length`` bytes of this STRING expression from one-based ``start``.
+
+        This is SQL's ``substring(s from start for length)``. A start past the end yields the empty
+        string and a length past the end is clipped. Bytes are counted, not characters. A result of
+        at most six bytes is a complete string usable anywhere; a longer one can currently only be
+        produced by a :class:`~dbcompiler.ProjectNode`, which stores its bytes in the new column.
+        """
+        for name, value in (("start", start), ("length", length)):
+            if isinstance(value, bool) or not isinstance(value, int):
+                raise TypeError(f"substring {name} must be an int")
+        data_type = dbcompiler._native.substring_expression_result_type(
+            self.data_type, start, length
+        )
+        return Expression(_SubstringNode(self._node, start, length, data_type))
 
     def __bool__(self) -> bool:
         """Always raises because an expression describes a computation, not a truth value.

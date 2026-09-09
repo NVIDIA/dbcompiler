@@ -22,6 +22,7 @@
 #include <dbcompiler/plan/project.hpp>
 #include <dbcompiler/plan/reusable_materialize.hpp>
 #include <dbcompiler/plan/semi_join.hpp>
+#include <dbcompiler/plan/singleton_join.hpp>
 #include <dbcompiler/plan/sort.hpp>
 #include <dbcompiler/plan/table_scan.hpp>
 #include <dbcompiler/plan/tma_preload.hpp>
@@ -43,6 +44,7 @@ namespace {
 using namespace dbcompiler;
 using dbcompiler::test::make_decimal64_column;
 using dbcompiler::test::make_int32_column;
+using dbcompiler::test::make_int64_column;
 using dbcompiler::test::make_string_column;
 using dbcompiler::test::read_column;
 using dbcompiler::test::read_strings;
@@ -561,6 +563,111 @@ TEST_F(DriverRleJoinTest, ExecutesRunOrientedDistinctKeyInnerJoin)
   EXPECT_EQ(read_column<int64_t>(result->column(1), 7, stream()), expected_order_keys);
   EXPECT_EQ(read_column<int64_t>(result->column(2), 7, stream()), expected_candidate_suppliers);
   EXPECT_EQ(read_column<int64_t>(result->column(3), 7, stream()), expected_order_keys);
+}
+
+// HAVING-style comparison against an uncorrelated scalar: keep the measurements above the average,
+// written as amount * count > sum so the comparison stays exact in integer arithmetic.
+TEST_F(DriverJoinTest, ExecutesSingletonJoinAgainstKeylessAggregate)
+{
+  Catalog catalog;
+  catalog.register_table(
+    "measurement",
+    {{"measurement_id", DataType{DataType::INT32}}, {"amount", DataType{DataType::INT64}}});
+  for (auto const& [ids, amounts] :
+       std::vector<std::pair<std::vector<int32_t>, std::vector<int64_t>>>{{{1, 2}, {10, 20}},
+                                                                          {{3, 4}, {30, 40}}}) {
+    std::vector<std::unique_ptr<Column>> columns;
+    columns.push_back(make_int32_column(ids, stream()));
+    columns.push_back(make_int64_column(amounts, stream()));
+    catalog.append_partition("measurement", dbcompiler::test::make_table(std::move(columns)));
+  }
+
+  DataType const int64_type{DataType::INT64};
+  std::shared_ptr<TableScanNode> measurements = std::make_shared<TableScanNode>(
+    "measurement", std::vector<std::string>{"measurement_id", "amount"});
+  std::shared_ptr<TableScanNode> amounts =
+    std::make_shared<TableScanNode>("measurement", std::vector<std::string>{"amount"});
+  std::shared_ptr<AggregationNode> statistics = std::make_shared<AggregationNode>(
+    amounts,
+    /*predicate=*/nullptr,
+    std::vector<AggregationNode::Aggregate>{{std::make_shared<ColumnRefExpression>(0u, int64_type),
+                                             AggregationNode::AggregateFunction::SUM},
+                                            {nullptr, AggregationNode::AggregateFunction::COUNT}},
+    std::vector<std::shared_ptr<Expression const>>{},
+    AggregationNode::Tuning{});
+
+  auto amount = std::make_shared<ColumnRefExpression>(1u, int64_type, ExpressionInputSide::left);
+  auto total  = std::make_shared<ColumnRefExpression>(0u, int64_type, ExpressionInputSide::right);
+  auto count  = std::make_shared<ColumnRefExpression>(1u, int64_type, ExpressionInputSide::right);
+  std::shared_ptr<Expression const> above_average = std::make_shared<BinaryExpression>(
+    BinaryOperator::GREATER,
+    std::make_shared<BinaryExpression>(BinaryOperator::MUL, amount, count),
+    total);
+  std::shared_ptr<SingletonJoinNode> join = std::make_shared<SingletonJoinNode>(
+    measurements, statistics, above_average, TmaPreloadConfig{{1}, 256});
+  SortNode const plan{join, {{.column_idx = 0}}};
+
+  for (SizeType const num_threads : {SizeType{1}, SizeType{4}}) {
+    std::unique_ptr<Table> result = execute_sorted(plan, catalog, num_threads);
+    ASSERT_EQ(result->num_rows(), 2u) << "threads " << num_threads;
+    ASSERT_EQ(result->num_columns(), 2u) << "threads " << num_threads;
+    EXPECT_EQ(read_column<int32_t>(result->column(0), 2u, stream()), (std::vector<int32_t>{3, 4}))
+      << "threads " << num_threads;
+    EXPECT_EQ(read_column<int64_t>(result->column(1), 2u, stream()), (std::vector<int64_t>{30, 40}))
+      << "threads " << num_threads;
+  }
+}
+
+// The held row may arrive behind a position list when a filter produces it; the predicate must
+// still read the right values.
+TEST_F(DriverJoinTest, SingletonJoinReadsAFilteredRightRow)
+{
+  Catalog catalog   = make_catalog(/*distinct_right_keys=*/true);
+  JoinInputs inputs = make_join_inputs();
+  // Right rows are (2, 220, 1), (3, 330, 0), (4, 440, 1); only the middle one is disabled.
+  std::shared_ptr<FilterNode> disabled_right = std::make_shared<FilterNode>(
+    inputs.right,
+    std::make_shared<BinaryExpression>(
+      BinaryOperator::EQUAL,
+      std::make_shared<ColumnRefExpression>(2u, DataType{DataType::INT32}),
+      std::make_shared<LiteralExpression>(0)));
+  std::shared_ptr<Expression const> above_threshold = std::make_shared<BinaryExpression>(
+    BinaryOperator::GREATER,
+    std::make_shared<ColumnRefExpression>(2u, DataType{DataType::INT32}, ExpressionInputSide::left),
+    std::make_shared<ColumnRefExpression>(
+      1u, DataType{DataType::INT32}, ExpressionInputSide::right));
+  std::shared_ptr<SingletonJoinNode> join =
+    std::make_shared<SingletonJoinNode>(inputs.left, disabled_right, above_threshold);
+  SortNode const plan{join, {{.column_idx = 0}}};
+
+  std::unique_ptr<Table> result = execute_sorted(plan, catalog);
+  ASSERT_EQ(result->num_rows(), 1u);
+  EXPECT_EQ(read_column<int32_t>(result->column(0), 1u, stream()), (std::vector<int32_t>{40}));
+  EXPECT_EQ(read_column<int32_t>(result->column(2), 1u, stream()), (std::vector<int32_t>{400}));
+}
+
+TEST_F(DriverJoinTest, SingletonJoinRejectsARightInputWithMoreThanOneRow)
+{
+  Catalog catalog   = make_catalog(/*distinct_right_keys=*/true);
+  JoinInputs inputs = make_join_inputs();
+  // Two right rows are enabled, so the plan's singleton promise is broken at run time.
+  std::shared_ptr<FilterNode> enabled_right = std::make_shared<FilterNode>(
+    inputs.right,
+    std::make_shared<BinaryExpression>(
+      BinaryOperator::EQUAL,
+      std::make_shared<ColumnRefExpression>(2u, DataType{DataType::INT32}),
+      std::make_shared<LiteralExpression>(1)));
+  std::shared_ptr<Expression const> above_threshold = std::make_shared<BinaryExpression>(
+    BinaryOperator::GREATER,
+    std::make_shared<ColumnRefExpression>(2u, DataType{DataType::INT32}, ExpressionInputSide::left),
+    std::make_shared<ColumnRefExpression>(
+      1u, DataType{DataType::INT32}, ExpressionInputSide::right));
+  std::shared_ptr<SingletonJoinNode> join =
+    std::make_shared<SingletonJoinNode>(inputs.left, enabled_right, above_threshold);
+  SortNode const plan{join, {{.column_idx = 0}}};
+
+  CompiledQuery query = compile_plan(plan, catalog);
+  EXPECT_THROW((void)query.execute(catalog, stream(), mr()), LogicError);
 }
 
 TEST_F(DriverJoinTest, ReusesMaterializedCandidateRowsForGroupedMinAndFinalJoin)

@@ -13,10 +13,10 @@
 #include "test_utils.hpp"
 
 #include <dbcompiler/compression/codec_spec.hpp>
+#include <dbcompiler/compression/for_bitpack.hpp>
 #include <dbcompiler/compression/linear.hpp>
 #include <dbcompiler/compression/materialization_plan.hpp>
 #include <dbcompiler/compression/rle.hpp>
-#include <dbcompiler/compression/for_bitpack.hpp>
 #include <dbcompiler/error.hpp>
 #include <dbcompiler/table/column.hpp>
 #include <dbcompiler/table/pos_list.hpp>
@@ -61,9 +61,9 @@ std::vector<T> read_back(void const* device_data, std::size_t count, rmm::cuda_s
 EncodedSequence encode(std::vector<int64_t> const& values,
                        rmm::cuda_stream_view stream,
                        rmm::device_async_resource_ref mr,
-                       bool delta_run_ends        = false,
+                       bool delta_run_ends    = false,
                        bool packed_run_values = false,
-                       bool delta_run_values      = false)
+                       bool delta_run_values  = false)
 {
   std::unique_ptr<rmm::device_buffer> device_values =
     dbcompiler::test::copy_host_to_device(values, stream);
@@ -142,15 +142,13 @@ std::vector<SizeType> first_rows(SizeType count)
   return rows;
 }
 
-/// Values a column's stream holds, which is what tells the two materialization branches apart.
-std::size_t stored_values(Column const& column)
-{ return column.data_sequence().slot(0).buffer.size() / sizeof(int64_t); }
-
 /// Reads the values a column stands for, following its position list the way generated code would.
-std::vector<int64_t> resolved_values(Column const& column, rmm::cuda_stream_view stream)
+/// `num_stored_values` excludes any tail padding in the value buffer.
+std::vector<int64_t> resolved_values(Column const& column,
+                                     SizeType num_stored_values,
+                                     rmm::cuda_stream_view stream)
 {
-  std::vector<int64_t> const values =
-    read_back<int64_t>(column.data(), stored_values(column), stream);
+  std::vector<int64_t> const values = read_back<int64_t>(column.data(), num_stored_values, stream);
   std::vector<SizeType> const indices =
     read_back<SizeType>(column.pos_list()->indices(), column.num_rows(), stream);
 
@@ -273,7 +271,9 @@ TEST_F(RleTest, MaterializingForAGatherMeetsAtTheThresholdAndAgreesOnTheValues)
   // 50 runs of four rows behind a position list naming a prefix of the rows: the shape a filter
   // leaves. The strategy depends only on selectivity, whether run values are plain or encoded. 40%
   // of 200 rows is 80, so 79 named rows search the boundaries and 80 decode every row.
-  std::vector<int64_t> const physical = make_runs(50, 4);
+  constexpr SizeType num_runs         = 50;
+  constexpr SizeType run_length       = 4;
+  std::vector<int64_t> const physical = make_runs(num_runs, run_length);
 
   for (bool const packed_run_values : {false, true}) {
     std::shared_ptr<PositionList> named_by_the_filter;
@@ -307,17 +307,24 @@ TEST_F(RleTest, MaterializingForAGatherMeetsAtTheThresholdAndAgreesOnTheValues)
 
     // Below the threshold the values stay one per run, behind a position list naming those runs.
     std::unique_ptr<Column> searched = materialize_for_gather(79);
-    EXPECT_EQ(stored_values(*searched), 50u);
-    EXPECT_EQ(resolved_values(*searched, stream()),
+    EXPECT_NE(searched->pos_list(), named_by_the_filter);
+    EXPECT_EQ(read_back<int64_t>(searched->data(), num_runs, stream()), make_runs(num_runs, 1));
+    std::vector<SizeType> expected_run_indices(79);
+    for (SizeType row_idx = 0; row_idx < expected_run_indices.size(); ++row_idx) {
+      expected_run_indices[row_idx] = row_idx / run_length;
+    }
+    EXPECT_EQ(read_back<SizeType>(searched->pos_list()->indices(), 79, stream()),
+              expected_run_indices);
+    EXPECT_EQ(resolved_values(*searched, num_runs, stream()),
               std::vector<int64_t>(physical.begin(), physical.begin() + 79));
 
     // At it every run is decoded into a value per physical row, which the position list the column
     // came with already names, so that list carries through untouched.
     std::unique_ptr<Column> decoded = materialize_for_gather(80);
     EXPECT_EQ(decoded->pos_list(), named_by_the_filter);
-    EXPECT_EQ(stored_values(*decoded), physical.size());
+    EXPECT_EQ(decoded->data_size(), physical.size() * sizeof(int64_t));
     EXPECT_EQ(read_back<int64_t>(decoded->data(), physical.size(), stream()), physical);
-    EXPECT_EQ(resolved_values(*decoded, stream()),
+    EXPECT_EQ(resolved_values(*decoded, static_cast<SizeType>(physical.size()), stream()),
               std::vector<int64_t>(physical.begin(), physical.begin() + 80));
   }
 }
@@ -350,7 +357,7 @@ TEST_F(RleTest, WholeLinearRleUsesDirectDecodeForRandomAccess)
 
   EXPECT_EQ(column->encoding(), plan.result);
   EXPECT_EQ(column->pos_list(), nullptr);
-  EXPECT_EQ(stored_values(*column), physical.size());
+  EXPECT_EQ(column->data_size(), physical.size() * sizeof(int64_t));
   EXPECT_EQ(read_back<int64_t>(column->data(), physical.size(), stream()), physical);
 }
 
@@ -443,8 +450,7 @@ TEST_F(RleTest, SequentialRunValuesAreRestoredWhereTheyAreRatherThanUnrolledPerR
   auto column                       = std::make_unique<Column>(
     DataType{DataType::INT64},
     static_cast<SizeType>(values.size()),
-    encode(
-      values, stream(), mr(), /*delta_run_ends=*/false, /*packed_run_values=*/false, true));
+    encode(values, stream(), mr(), /*delta_run_ends=*/false, /*packed_run_values=*/false, true));
   ASSERT_EQ(column->data_spec().serialize(), "rle(delta_bitpack,plain)");
   ASSERT_EQ(column->codec_access_class(), AccessClass::sequential);
 
@@ -511,26 +517,18 @@ TEST_F(RleTest, APositionListCannotCarryAMultiNodeEncoding)
 
 TEST_F(RleTest, PeelingRunValuesOutMovesTheirBufferRatherThanCopyingIt)
 {
-  // Reaching `random` turns an RLE column into its run values behind a run-index position list.
-  // Nothing is decoded and nothing is allocated for the values: the same buffer carries through. A
-  // peel that decoded into a fresh buffer would add a full-column allocation and copy to every
-  // materialize of a Q21-RLE chunk, and only a wall-time regression would show it.
+  // Below the direct-decode threshold, reaching `random` keeps the run values behind a run-index
+  // position list. The same value buffer must carry through, avoiding an unnecessary allocation
+  // and copy for selective consumers.
   std::vector<int64_t> const values = {7, 7, 7, 7, 7, 9, 9, 9, 4, 4, 4, 4, 9, 9, 9, 9, 9, 9, 9, 9};
   EncodedSequence encoded           = encode(values, stream(), mr());
   void const* const run_values      = encoded.slot(dbcompiler::rle_run_values_offset).buffer.data();
 
   auto column = std::make_unique<Column>(
     DataType{DataType::INT64}, static_cast<SizeType>(values.size()), std::move(encoded));
-  // Every row, in order: the peel is about representation, not about which rows survive.
-  std::vector<SizeType> rows(values.size());
-  for (std::size_t row_idx = 0; row_idx < rows.size(); ++row_idx) {
-    rows[row_idx] = static_cast<SizeType>(row_idx);
-  }
-  std::unique_ptr<rmm::device_buffer> device_rows =
-    dbcompiler::test::copy_host_to_device(rows, stream());
-  stream().synchronize();
-  column->reindex(PositionList::borrow(
-    static_cast<SizeType const*>(device_rows->data()), static_cast<SizeType>(rows.size()), mr()));
+  // Seven of twenty rows is below the 40% threshold and includes every run and the final row.
+  std::vector<SizeType> const selected_rows = {0, 4, 5, 7, 8, 12, 19};
+  column->reindex(make_pos_list(selected_rows, stream(), mr()));
 
   column->materialize(stream(),
                       mr(),
@@ -543,14 +541,16 @@ TEST_F(RleTest, PeelingRunValuesOutMovesTheirBufferRatherThanCopyingIt)
   EXPECT_EQ(column->data(), run_values);
   EXPECT_TRUE(column->owns_data());
 
-  // The position list now indexes runs, so resolving it reproduces the original values.
+  // The position list now indexes runs, so resolving it reproduces the selected values.
   column->materialize(stream(),
                       mr(),
                       dbcompiler::MaterializationTarget{dbcompiler::AccessClass::plain,
                                                         dbcompiler::RowLayout::dense});
   stream().synchronize();
   EXPECT_EQ(column->pos_list(), nullptr);
-  EXPECT_EQ(read_back<int64_t>(column->data(), values.size(), stream()), values);
+  EXPECT_EQ(column->num_rows(), selected_rows.size());
+  EXPECT_EQ(read_back<int64_t>(column->data(), selected_rows.size(), stream()),
+            (std::vector<int64_t>{7, 7, 9, 9, 4, 9, 9}));
 }
 
 /**

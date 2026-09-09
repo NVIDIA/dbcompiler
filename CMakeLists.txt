@@ -188,6 +188,7 @@ add_library(dbcompiler
   src/operator/rle_inner_join/rle_distinct_key_inner_join.cpp
   src/operator/rle_semi_join/rle_semi_join.cpp
   src/operator/semi_join/semi_join.cpp
+  src/operator/singleton_join/singleton_join.cpp
   src/operator/sort/precompiled_sort.cu
   src/operator/sort/sort.cpp
   src/operator/sort/sort_helper.cu
@@ -299,6 +300,7 @@ set(DBCOMPILER_KERNEL_SOURCES
   src/operator/rle_semi_join/rle_semi_join_probe_kernel.cu
   src/operator/semi_join/semi_join_build_left_probe_kernel.cu
   src/operator/semi_join/semi_join_build_right_probe_kernel.cu
+  src/operator/singleton_join/singleton_join_probe_kernel.cu
   src/operator/local_groupby/local_groupby_accumulate_filtered_kernel.cu
   src/operator/local_groupby/local_groupby_accumulate_unfiltered_kernel.cu
   src/operator/local_groupby/local_groupby_extract_kernel.cu
@@ -376,6 +378,8 @@ set_kernel_object_paths(SEMI_JOIN_BUILD_RIGHT_PROBE
                         src/operator/semi_join/semi_join_build_right_probe_kernel.cu)
 set_kernel_object_paths(SEMI_JOIN_BUILD_LEFT_PROBE
                         src/operator/semi_join/semi_join_build_left_probe_kernel.cu)
+set_kernel_object_paths(SINGLETON_JOIN_PROBE
+                        src/operator/singleton_join/singleton_join_probe_kernel.cu)
 set_kernel_object_paths(RLE_SEMI_JOIN_PROBE
                         src/operator/rle_semi_join/rle_semi_join_probe_kernel.cu)
 set_kernel_object_paths(RLE_DISTINCT_KEY_INNER_JOIN_PROBE
@@ -435,6 +439,8 @@ target_compile_definitions(dbcompiler PRIVATE
   SEMI_JOIN_BUILD_RIGHT_PROBE_RELOC_PATH="${SEMI_JOIN_BUILD_RIGHT_PROBE_RELOC_PATH}"
   SEMI_JOIN_BUILD_LEFT_PROBE_LTOIR_PATH="${SEMI_JOIN_BUILD_LEFT_PROBE_LTOIR_PATH}"
   SEMI_JOIN_BUILD_LEFT_PROBE_RELOC_PATH="${SEMI_JOIN_BUILD_LEFT_PROBE_RELOC_PATH}"
+  SINGLETON_JOIN_PROBE_LTOIR_PATH="${SINGLETON_JOIN_PROBE_LTOIR_PATH}"
+  SINGLETON_JOIN_PROBE_RELOC_PATH="${SINGLETON_JOIN_PROBE_RELOC_PATH}"
   RLE_SEMI_JOIN_PROBE_LTOIR_PATH="${RLE_SEMI_JOIN_PROBE_LTOIR_PATH}"
   RLE_SEMI_JOIN_PROBE_RELOC_PATH="${RLE_SEMI_JOIN_PROBE_RELOC_PATH}"
   RLE_DISTINCT_KEY_INNER_JOIN_PROBE_LTOIR_PATH="${RLE_DISTINCT_KEY_INNER_JOIN_PROBE_LTOIR_PATH}"

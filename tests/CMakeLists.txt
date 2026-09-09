@@ -87,6 +87,10 @@ add_executable(semi_join_build_right_test semi_join_build_right_test.cpp)
 target_link_libraries(semi_join_build_right_test PRIVATE dbcompiler GTest::gtest_main)
 gtest_discover_tests(semi_join_build_right_test)
 
+add_executable(singleton_join_test singleton_join_test.cpp)
+target_link_libraries(singleton_join_test PRIVATE dbcompiler GTest::gtest_main)
+gtest_discover_tests(singleton_join_test)
+
 add_executable(distinct_key_inner_join_test distinct_key_inner_join_test.cpp)
 target_link_libraries(distinct_key_inner_join_test PRIVATE dbcompiler GTest::gtest_main)
 gtest_discover_tests(distinct_key_inner_join_test)

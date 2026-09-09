@@ -228,9 +228,6 @@ std::unique_ptr<Column> Column::create_fixed_width_column(DataType type,
                                                           rmm::cuda_stream_view stream,
                                                           rmm::device_async_resource_ref mr)
 {
-  DBCOMPILER_EXPECTS(type.type_id() != DataType::STRING,
-                     "Column::create_fixed_width_column: string columns are not yet supported");
-
   auto data_buffer = std::make_unique<rmm::device_buffer>(
     static_cast<std::size_t>(num_rows) * fixed_element_size(type.type_id()), stream, mr);
 

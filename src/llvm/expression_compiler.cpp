@@ -213,16 +213,204 @@ ExpressionCompiler::StringOperand ExpressionCompiler::compile_string_operand(
     return StringOperand{.literal_value = &literal->string_value()};
   }
 
+  if (SubstringExpression const* substring =
+        dynamic_cast<SubstringExpression const*>(&expression)) {
+    return emit_substring(*substring);
+  }
+
   ColumnRefExpression const* column = dynamic_cast<ColumnRefExpression const*>(&expression);
-  DBCOMPILER_EXPECTS(column != nullptr,
-                     "STRING expressions currently support only column references and literals",
-                     NotImplementedError);
+  DBCOMPILER_EXPECTS(
+    column != nullptr,
+    "STRING expressions currently support only column references, literals, and substrings",
+    NotImplementedError);
   DBCOMPILER_EXPECTS(column->type().type_id() == DataType::STRING,
                      "string operation received a non-STRING column");
   DualIndexAccess const& access = resolve_access(*column);
   return StringOperand{.word            = access.emit_column_data(builder_, *column),
                        .varlen_slot_ptr = access.emit_column_varlen_slot_ptr(builder_, *column)};
 }
+
+void ExpressionCompiler::reject_view_layout(StringOperand const& operand, char const* operation)
+{
+  DBCOMPILER_EXPECTS(operand.layout != StringLayout::view,
+                     "STRING expression cannot be consumed directly by " + std::string{operation} +
+                       "; project it into a column first",
+                     NotImplementedError);
+}
+
+// Returns a normal inline string word containing up to six bytes of `source`, starting at
+// zero-based `start_byte`. The low 16 bits hold `result_length`. The remaining bits hold the string
+// bytes and unused capacity is zero.
+llvm::Value* ExpressionCompiler::emit_substring_inline_word(StringOperand const& source,
+                                                            llvm::Value* source_length,
+                                                            llvm::Value* result_length,
+                                                            int32_t start_byte)
+{
+  llvm::LLVMContext& context      = builder_.getContext();
+  llvm::Type* i32_type            = llvm::Type::getInt32Ty(context);
+  llvm::Type* i64_type            = llvm::Type::getInt64Ty(context);
+  llvm::PointerType* pointer_type = llvm::PointerType::get(context, /*AddrSpace=*/0);
+  llvm::Function* function        = builder_.GetInsertBlock()->getParent();
+
+  auto emit_inline_source_bytes = [&]() -> llvm::Value* {
+    // A start at or past the inline capacity leaves nothing to take.
+    // Otherwise, the bytes sit above the 16-bit length. A short source already holds its bytes in
+    // the word, so a shift suffices.
+    return start_byte >= string_inline_max_bytes
+             ? llvm::ConstantInt::get(i64_type, 0)
+             : builder_.CreateLShr(source.word,
+                                   llvm::ConstantInt::get(i64_type, 16 + 8 * start_byte),
+                                   "substring_inline_bytes");
+  };
+
+  // inline_word = ((bytes & byte_mask) << 16) | result_length
+  auto emit_inline_word = [&](llvm::Value* bytes) -> llvm::Value* {
+    llvm::Value* inline_length = builder_.CreateSelect(
+      builder_.CreateICmpULT(result_length,
+                             llvm::ConstantInt::get(i64_type, string_inline_max_bytes)),
+      result_length,
+      llvm::ConstantInt::get(i64_type, string_inline_max_bytes),
+      "substring_inline_length");
+    llvm::Value* byte_mask = builder_.CreateSub(
+      builder_.CreateShl(llvm::ConstantInt::get(i64_type, 1),
+                         builder_.CreateMul(inline_length, llvm::ConstantInt::get(i64_type, 8))),
+      llvm::ConstantInt::get(i64_type, 1),
+      "substring_byte_mask");
+    return builder_.CreateOr(builder_.CreateShl(builder_.CreateAnd(bytes, byte_mask),
+                                                llvm::ConstantInt::get(i64_type, 16)),
+                             result_length,
+                             "substring_inline_word");
+  };
+
+  if (source.layout == StringLayout::inline_only) {
+    return emit_inline_word(emit_inline_source_bytes());
+  }
+
+  llvm::BasicBlock* short_block = llvm::BasicBlock::Create(context, "substring_short", function);
+  llvm::BasicBlock* long_block  = llvm::BasicBlock::Create(context, "substring_long", function);
+  llvm::BasicBlock* merge_block = llvm::BasicBlock::Create(context, "substring_merge", function);
+  // checks source_length <= 6
+  llvm::Value* is_short = builder_.CreateICmpULE(
+    source_length, llvm::ConstantInt::get(i64_type, string_inline_max_bytes), "substring_is_short");
+  builder_.CreateCondBr(is_short, short_block, long_block);
+
+  // canonical source with a short source for a particular row
+  builder_.SetInsertPoint(short_block);
+  llvm::Value* from_short = emit_inline_source_bytes();
+  builder_.CreateBr(merge_block);
+
+  // A long source is read from its varlen slot with aligned 32-bit loads: the slot starts 4-byte
+  // aligned and spans `align4(length)` bytes, so word indices are clamped to the slot and never
+  // read past it. The requested bytes begin at a compile-time byte offset within the first word, so
+  // realigning them is a constant funnel shift across at most three loaded words, all in registers.
+  builder_.SetInsertPoint(long_block);
+  llvm::Value* varlen =
+    builder_.CreateLoad(pointer_type, source.varlen_slot_ptr, "substring_varlen");
+  llvm::Value* offset =
+    builder_.CreateLShr(source.word, llvm::ConstantInt::get(i64_type, 16), "substring_offset");
+  llvm::Value* slot_words =
+    builder_.CreateInBoundsGEP(llvm::Type::getInt8Ty(context), varlen, offset, "substring_slot");
+  // Highest word index inside the source string's padded slot.
+  llvm::Value* last_word_idx = builder_.CreateLShr(
+    builder_.CreateAdd(source_length, llvm::ConstantInt::get(i64_type, 3)), 2, "substring_words");
+  last_word_idx = builder_.CreateSub(
+    last_word_idx, llvm::ConstantInt::get(i64_type, 1), "substring_last_word_idx");
+  int32_t const first_word_idx = start_byte / 4;
+  int32_t const shift_bits     = 8 * (start_byte % 4);
+  auto load_word               = [&](int32_t relative_idx) -> llvm::Value* {
+    llvm::Value* wanted_idx = llvm::ConstantInt::get(i64_type, first_word_idx + relative_idx);
+    llvm::Value* clamped_idx =
+      builder_.CreateSelect(builder_.CreateICmpULT(wanted_idx, last_word_idx),
+                            wanted_idx,
+                            last_word_idx,
+                            "substring_word_idx");
+    return builder_.CreateLoad(
+      i32_type,
+      builder_.CreateInBoundsGEP(i32_type, slot_words, clamped_idx, "substring_word_ptr"),
+      "substring_word");
+  };
+  llvm::Value* word0 = load_word(0);
+  llvm::Value* word1 = load_word(1);
+  llvm::Value* low   = word0;
+  llvm::Value* high  = word1;
+  if (shift_bits != 0) {
+    // Funnel shift: the low output word takes the tail of word0 and the head of word1, and the high
+    // output word takes the tail of word1 and the head of word2.
+    llvm::Value* word2   = load_word(2);
+    llvm::Value* shift   = llvm::ConstantInt::get(i32_type, shift_bits);
+    llvm::Value* inverse = llvm::ConstantInt::get(i32_type, 32 - shift_bits);
+    low                  = builder_.CreateOr(
+      builder_.CreateLShr(word0, shift), builder_.CreateShl(word1, inverse), "substring_low_word");
+    high = builder_.CreateOr(
+      builder_.CreateLShr(word1, shift), builder_.CreateShl(word2, inverse), "substring_high_word");
+  }
+  llvm::Value* from_long = builder_.CreateOr(
+    builder_.CreateZExt(low, i64_type),
+    builder_.CreateShl(builder_.CreateZExt(high, i64_type), llvm::ConstantInt::get(i64_type, 32)),
+    "substring_varlen_bytes");
+  builder_.CreateBr(merge_block);
+
+  builder_.SetInsertPoint(merge_block);
+  llvm::PHINode* bytes = builder_.CreatePHI(i64_type, 2, "substring_bytes");
+  bytes->addIncoming(from_short, short_block);
+  bytes->addIncoming(from_long, long_block);
+  return emit_inline_word(bytes);
+}
+
+ExpressionCompiler::StringOperand ExpressionCompiler::emit_substring(
+  SubstringExpression const& node)
+{
+  StringOperand const source = compile_string_operand(node.child());
+  DBCOMPILER_EXPECTS(source.literal_value == nullptr,
+                     "substring of a STRING literal is not supported; write the literal directly",
+                     NotImplementedError);
+  reject_view_layout(source, "substring");
+
+  llvm::LLVMContext& context = builder_.getContext();
+  llvm::Type* i64_type       = llvm::Type::getInt64Ty(context);
+  int32_t const start_byte   = node.start() - 1;
+
+  // result_length = min(length, max(source_length - start_byte, 0))
+  llvm::Value* source_length = builder_.CreateAnd(
+    source.word, llvm::ConstantInt::get(i64_type, 0xFFFFu), "substring_source_length");
+  llvm::Value* start_value = llvm::ConstantInt::get(i64_type, start_byte);
+  llvm::Value* available = builder_.CreateSelect(builder_.CreateICmpUGT(source_length, start_value),
+                                                 builder_.CreateSub(source_length, start_value),
+                                                 llvm::ConstantInt::get(i64_type, 0),
+                                                 "substring_available");
+  llvm::Value* requested = llvm::ConstantInt::get(i64_type, node.length());
+  llvm::Value* result_length = builder_.CreateSelect(
+    builder_.CreateICmpULT(available, requested), available, requested, "substring_length");
+
+  llvm::Value* inline_word =
+    emit_substring_inline_word(source, source_length, result_length, start_byte);
+  if (node.result_always_inline()) {
+    return StringOperand{.word            = inline_word,
+                         .varlen_slot_ptr = source.varlen_slot_ptr,
+                         .layout          = StringLayout::inline_only};
+  }
+
+  // A result that may exceed the inline limit stays a view into the source bytes.
+  // When length <= 6, the upper 48 bits contain inline bytes.
+  // When length > 6, the upper 48 bits contain an offset into the source varlen buffer.
+  llvm::Value* view_word = builder_.CreateOr(
+    builder_.CreateShl(
+      builder_.CreateAdd(builder_.CreateLShr(source.word, llvm::ConstantInt::get(i64_type, 16)),
+                         start_value),
+      llvm::ConstantInt::get(i64_type, 16)),
+    result_length,
+    "substring_view_word");
+  llvm::Value* is_inline = builder_.CreateICmpULE(
+    result_length, llvm::ConstantInt::get(i64_type, string_inline_max_bytes), "substring_fits");
+  // TODO: Would it lead to better performance if we use branches instead of a branchless select?
+  return StringOperand{
+    .word            = builder_.CreateSelect(is_inline, inline_word, view_word, "substring_word"),
+    .varlen_slot_ptr = source.varlen_slot_ptr,
+    .layout          = StringLayout::view};
+}
+
+void ExpressionCompiler::visit(SubstringExpression const& node)
+{ result_ = emit_substring(node).word; }
 
 llvm::Value* ExpressionCompiler::emit_string_column_literal_equal(StringOperand const& column,
                                                                   std::string const& literal)
@@ -305,6 +493,8 @@ llvm::Value* ExpressionCompiler::emit_string_equal(BinaryExpression const& node)
 {
   StringOperand left  = compile_string_operand(node.left());
   StringOperand right = compile_string_operand(node.right());
+  reject_view_layout(left, "string equality");
+  reject_view_layout(right, "string equality");
   if (left.literal_value != nullptr && right.literal_value != nullptr) {
     return llvm::ConstantInt::getBool(builder_.getContext(),
                                       *left.literal_value == *right.literal_value);
@@ -327,6 +517,7 @@ llvm::Value* ExpressionCompiler::emit_string_contains(BinaryExpression const& no
 {
   StringOperand haystack = compile_string_operand(node.left());
   StringOperand pattern  = compile_string_operand(node.right());
+  reject_view_layout(haystack, "contains");
   DBCOMPILER_EXPECTS(pattern.literal_value != nullptr,
                      "STRING CONTAINS requires a literal pattern",
                      NotImplementedError);
@@ -453,6 +644,7 @@ llvm::Value* ExpressionCompiler::emit_string_starts_with(BinaryExpression const&
 {
   StringOperand input  = compile_string_operand(node.left());
   StringOperand prefix = compile_string_operand(node.right());
+  reject_view_layout(input, "starts_with");
   DBCOMPILER_EXPECTS(prefix.literal_value != nullptr,
                      "STRING STARTS_WITH requires a literal prefix",
                      NotImplementedError);
@@ -560,6 +752,7 @@ llvm::Value* ExpressionCompiler::emit_string_ends_with(BinaryExpression const& n
 {
   StringOperand input  = compile_string_operand(node.left());
   StringOperand suffix = compile_string_operand(node.right());
+  reject_view_layout(input, "ends_with");
   DBCOMPILER_EXPECTS(suffix.literal_value != nullptr,
                      "STRING ENDS_WITH requires a literal suffix",
                      NotImplementedError);

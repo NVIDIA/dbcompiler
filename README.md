@@ -95,10 +95,12 @@ CMAKE_ARGS="-DDBCOMPILER_ENABLE_PARQUET=ON -DDBCOMPILER_NVCOMP_ROOT=/path/to/nvc
 Python query plans live in `queries/` next to their C++ siblings. The shared TPC-H runner loads the required table projections, compiles and times the selected plan, and verifies it against the reference output:
 
 ```bash
-python queries/tpch.py <1|2|3|4|5|6|7|8|9|10|12|14|15|17|18|19|20|21> <dataset_dir> <reference_dir>
+python queries/tpch.py <1|2|3|4|5|6|7|8|9|10|11|12|14|15|17|18|19|20|21|22> <dataset_dir> <reference_dir>
 ```
 
 Use `--input-location host` to keep input in host memory without caching, or `--input-location cache` to cache projected columns on the device across executions. Use `--input-location file` to stream a converted NVCOMP-Parquet dataset on every execution.
+
+`--scale-factor SF` names the dataset's TPC-H scale factor, which only Q11 depends on: its FRACTION substitution parameter is 0.0001 / SF, and the reference must be generated with the same scale factor (`scripts/gen_tpch_reference.py --scale-factor SF`).
 
 `--num-threads N` sets the number of pipeline workers. For in-memory input, `--scan-chunk-rows N` sets the soft row limit for catalog partitions; it has no effect on file-backed input.
 

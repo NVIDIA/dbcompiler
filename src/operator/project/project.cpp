@@ -23,8 +23,10 @@
 #include <algorithm>
 #include <cstddef>
 #include <memory>
+#include <optional>
 #include <unordered_set>
 #include <utility>
+#include <variant>
 #include <vector>
 
 namespace dbcompiler {
@@ -33,6 +35,18 @@ namespace {
 
 constexpr SizeType project_block_size    = 128;
 constexpr SizeType project_max_grid_size = 80000;
+
+std::vector<ComputedColumnPlan> computed_column_plans(
+  std::vector<ProjectColumn> const& output_columns)
+{
+  std::vector<ComputedColumnPlan> plans;
+  for (ProjectColumn const& output_column : output_columns) {
+    if (ComputedColumnPlan const* plan = std::get_if<ComputedColumnPlan>(&output_column)) {
+      plans.push_back(*plan);
+    }
+  }
+  return plans;
+}
 
 }  // namespace
 
@@ -63,7 +77,7 @@ ProjectOperator::ProjectOperator(std::vector<SizeType> column_indices) : code_{n
 {
   output_columns_.reserve(column_indices.size());
   for (SizeType const column_idx : column_indices) {
-    output_columns_.push_back(ProjectColumn{ProjectColumn::Source::input_column, column_idx});
+    output_columns_.push_back(MovedInputColumn{column_idx});
   }
 
   std::unordered_set<SizeType> seen;
@@ -76,14 +90,13 @@ ProjectOperator::ProjectOperator(std::vector<SizeType> column_indices) : code_{n
 
 ProjectOperator::ProjectOperator(ProjectCodeContainer const* code,
                                  std::vector<ProjectColumn> output_columns,
-                                 std::vector<DataType> computed_column_types,
                                  SizeType tile_rows)
   : code_{code},
     output_columns_{std::move(output_columns)},
-    computed_column_types_{std::move(computed_column_types)},
+    computed_columns_{computed_column_plans(output_columns_)},
     tile_rows_{tile_rows}
 {
-  DBCOMPILER_EXPECTS((code_ != nullptr) == !computed_column_types_.empty(),
+  DBCOMPILER_EXPECTS((code_ != nullptr) == !computed_columns_.empty(),
                      "ProjectOperator: generated code and computed columns must be provided "
                      "together");
   DBCOMPILER_EXPECTS(is_valid_preload_tile_rows(tile_rows_) && tile_rows_ >= project_block_size,
@@ -91,33 +104,35 @@ ProjectOperator::ProjectOperator(ProjectCodeContainer const* code,
                      "kernel block size");
 
   std::unordered_set<SizeType> seen_input_columns;
-  std::vector<bool> seen_computed_columns(computed_column_types_.size(), false);
   for (ProjectColumn const& output_column : output_columns_) {
-    if (output_column.source == ProjectColumn::Source::input_column) {
-      DBCOMPILER_EXPECTS(seen_input_columns.insert(output_column.column_idx).second,
+    if (MovedInputColumn const* moved = std::get_if<MovedInputColumn>(&output_column)) {
+      DBCOMPILER_EXPECTS(seen_input_columns.insert(moved->input_column_idx).second,
                          "ProjectOperator: projection contains a duplicate input column index");
-      continue;
     }
-    DBCOMPILER_EXPECTS(
-      output_column.column_idx < computed_column_types_.size(),
-      "ProjectOperator: computed column index is out of range of the computed schema");
-    DBCOMPILER_EXPECTS(!seen_computed_columns[output_column.column_idx],
-                       "ProjectOperator: projection contains a duplicate computed column index");
-    seen_computed_columns[output_column.column_idx] = true;
   }
-  DBCOMPILER_EXPECTS(
-    std::all_of(
-      seen_computed_columns.begin(), seen_computed_columns.end(), [](bool seen) { return seen; }),
-    "ProjectOperator: every computed column must appear exactly once in the output");
 
-  for (DataType const type : computed_column_types_) {
-    DBCOMPILER_EXPECTS(!type.nullable(),
+  for (ComputedColumnPlan const& plan : computed_columns_) {
+    DBCOMPILER_EXPECTS(!plan.type.nullable(),
                        "ProjectOperator: nullable computed columns are not supported",
                        NotImplementedError);
-    DBCOMPILER_EXPECTS(type.type_id() != DataType::STRING,
-                       "ProjectOperator: computed STRING columns are not supported; move an input "
-                       "column instead",
-                       NotImplementedError);
+    bool const is_string = plan.type.type_id() == DataType::STRING;
+    switch (plan.kind) {
+      case ComputedColumnPlan::Kind::fixed_width:
+        DBCOMPILER_EXPECTS(!is_string && !plan.view_source.has_value(),
+                           "ProjectOperator: a fixed-width computed column must not be a STRING "
+                           "and names no view source");
+        break;
+      case ComputedColumnPlan::Kind::inline_string:
+        DBCOMPILER_EXPECTS(is_string && !plan.view_source.has_value(),
+                           "ProjectOperator: an inline string column must be a STRING and names "
+                           "no view source");
+        break;
+      case ComputedColumnPlan::Kind::view_string:
+        DBCOMPILER_EXPECTS(is_string && plan.view_source.has_value(),
+                           "ProjectOperator: a view string column must be a STRING and name the "
+                           "input column its views point into");
+        break;
+    }
   }
 }
 
@@ -131,19 +146,20 @@ OperatorState ProjectOperator::execute(std::unique_ptr<Table> input,
   SizeType const num_rows    = input->num_rows();
   SizeType const num_columns = input->num_columns();
   for (ProjectColumn const& output_column : output_columns_) {
-    if (output_column.source == ProjectColumn::Source::input_column) {
-      DBCOMPILER_EXPECTS(output_column.column_idx < num_columns,
+    if (MovedInputColumn const* moved = std::get_if<MovedInputColumn>(&output_column)) {
+      DBCOMPILER_EXPECTS(moved->input_column_idx < num_columns,
                          "ProjectOperator: input column index is out of range for input chunk");
     }
   }
 
   // Evaluate the expressions for computed columns.
   std::unique_ptr<Table> computed_table;
-  if (!computed_column_types_.empty()) {
+  if (!computed_columns_.empty()) {
     std::vector<std::unique_ptr<Column>> computed_columns;
-    computed_columns.reserve(computed_column_types_.size());
-    for (DataType const type : computed_column_types_) {
-      computed_columns.push_back(Column::create_fixed_width_column(type, num_rows, stream, mr));
+    computed_columns.reserve(computed_columns_.size());
+    for (ComputedColumnPlan const& plan : computed_columns_) {
+      computed_columns.push_back(
+        Column::create_fixed_width_column(plan.type, num_rows, stream, mr));
     }
     computed_table = std::make_unique<Table>(num_rows, std::move(computed_columns));
 
@@ -182,17 +198,42 @@ OperatorState ProjectOperator::execute(std::unique_ptr<Table> input,
     }
   }
 
-  // Assemble the output columns by moving the input and computed columns.
-  std::vector<std::unique_ptr<Column>> input_columns = input->release();
+  // A view string was written as words pointing into its source column's varlen buffer. Gather the
+  // referenced bytes into canonical storage owned by the output column, restoring aligned offsets
+  // and zero-padded tails while removing its dependency on the source. Fixed-width and inline
+  // string results are already complete.
   std::vector<std::unique_ptr<Column>> computed_columns =
     computed_table == nullptr ? std::vector<std::unique_ptr<Column>>{} : computed_table->release();
+  for (SizeType computed_idx = 0; computed_idx < computed_columns.size(); ++computed_idx) {
+    ComputedColumnPlan const& plan = computed_columns_[computed_idx];
+    if (plan.kind != ComputedColumnPlan::Kind::view_string) { continue; }
+    DBCOMPILER_EXPECTS(*plan.view_source < num_columns,
+                       "ProjectOperator: view string source column is out of range");
+    Column const* source = input->column(*plan.view_source);
+    DBCOMPILER_EXPECTS(source->type().type_id() == DataType::STRING,
+                       "ProjectOperator: view string source column must be a STRING column");
+    ColumnContents words = computed_columns[computed_idx]->release();
+    // words.varlen is an empty buffer at this point, so we attach a non-owning view of the source
+    // column's varlen buffer.
+    words.varlen =
+      source->varlen() == nullptr
+        ? Buffer{}
+        : Buffer{source->varlen(), source->varlen_size(), source->varlen_memory_resource()};
+    computed_columns[computed_idx] = std::make_unique<Column>(std::move(words));
+    computed_columns[computed_idx]->gather_varlen(stream, mr);
+  }
+
+  // Assemble the output columns by moving the input and computed columns, the latter in the order
+  // they appear among the outputs.
+  std::vector<std::unique_ptr<Column>> input_columns = input->release();
   std::vector<std::unique_ptr<Column>> output_columns;
   output_columns.reserve(output_columns_.size());
+  SizeType next_computed_idx = 0;
   for (ProjectColumn const& output_column : output_columns_) {
-    if (output_column.source == ProjectColumn::Source::input_column) {
-      output_columns.push_back(std::move(input_columns[output_column.column_idx]));
+    if (MovedInputColumn const* moved = std::get_if<MovedInputColumn>(&output_column)) {
+      output_columns.push_back(std::move(input_columns[moved->input_column_idx]));
     } else {
-      output_columns.push_back(std::move(computed_columns[output_column.column_idx]));
+      output_columns.push_back(std::move(computed_columns[next_computed_idx++]));
     }
   }
 
@@ -200,7 +241,7 @@ OperatorState ProjectOperator::execute(std::unique_ptr<Table> input,
   // `input_columns` goes out of scope. They may have been allocated on a different stream, so
   // their deallocation is not necessarily ordered after the launch; retarget it onto `stream`.
   // This could happen, for example, if the project's pipeline starts with a ResultEmitter source.
-  if (!computed_column_types_.empty() && num_rows > 0) {
+  if (!computed_columns_.empty() && num_rows > 0) {
     for (std::unique_ptr<Column> const& dropped_column : input_columns) {
       if (dropped_column != nullptr) { dropped_column->set_stream(stream); }
     }

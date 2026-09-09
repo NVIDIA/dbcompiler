@@ -65,6 +65,40 @@ __global__ void compact_varlen_plan_kernel(unsigned long long const* source_view
   }
 }
 
+// Copies the `length` bytes a StringView points at into a fresh 4-byte aligned varlen slot, as
+// whole words, and zero-fills the slot's padding tail.
+//
+// A view produced by a string column starts 4-byte aligned, but a substring view produced by a
+// computed projection may start at any byte inside its source string. Both are read with aligned
+// 32-bit loads: the source is addressed from the aligned word containing its first byte, and when
+// that byte is not word-aligned each output word is the funnel shift of two consecutive source
+// words. The next source word is loaded only when the remaining bytes reach into it, and those
+// bytes lie inside the source string, so no load reads past the string's own padded slot. The tail
+// mask both clears bytes the source string carried after the substring's end and writes the zero
+// padding the string helpers rely on.
+__device__ inline void copy_view_bytes_to_varlen(char const* source_varlen,
+                                                 unsigned long long source_offset,
+                                                 unsigned int length,
+                                                 unsigned int* destination_words)
+{
+  unsigned int const misalignment = static_cast<unsigned int>(source_offset & 3ull);
+  auto const* source_words =
+    reinterpret_cast<unsigned int const*>(source_varlen + (source_offset - misalignment));
+  unsigned int const shift_bits = 8u * misalignment;
+  unsigned int const num_words  = (length + 3u) / 4u;
+  for (unsigned int word_idx = 0; word_idx < num_words; ++word_idx) {
+    unsigned int const remaining = length - 4u * word_idx;
+    unsigned int word            = source_words[word_idx];
+    if (shift_bits != 0u) {
+      bool const needs_next_word = remaining + misalignment > 4u;
+      unsigned int const next    = needs_next_word ? source_words[word_idx + 1] : 0u;
+      word                       = __funnelshift_r(word, next, shift_bits);
+    }
+    if (remaining < 4u) { word &= (1u << (8u * remaining)) - 1u; }
+    destination_words[word_idx] = word;
+  }
+}
+
 template <bool gathers_rows>
 __global__ void compact_varlen_scatter_kernel(unsigned long long const* source_views,
                                               SizeType const* __restrict__ indices,
@@ -108,14 +142,10 @@ __global__ void compact_varlen_scatter_kernel(unsigned long long const* source_v
     if (row_idx < num_rows) {
       if (contribution > 0) {
         unsigned long long const new_offset = varlen_base + block_write_offset + thread_prefix;
-        unsigned long long const old_offset = string_offset(word);
-        auto const* source_words =
-          reinterpret_cast<unsigned int const*>(source_varlen + old_offset);
-        auto* destination_words      = reinterpret_cast<unsigned int*>(output_varlen + new_offset);
-        unsigned int const num_words = static_cast<unsigned int>(contribution) / 4;
-        for (unsigned int word_idx = 0; word_idx < num_words; ++word_idx) {
-          destination_words[word_idx] = source_words[word_idx];
-        }
+        copy_view_bytes_to_varlen(source_varlen,
+                                  string_offset(word),
+                                  length,
+                                  reinterpret_cast<unsigned int*>(output_varlen + new_offset));
         output_views[row_idx] = make_string_view(length, new_offset);
       } else {
         // Write 0 for null rows and the source word for empty and inline strings.

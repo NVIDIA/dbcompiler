@@ -32,6 +32,7 @@
 #include <dbcompiler/operator/rle_inner_join.hpp>
 #include <dbcompiler/operator/rle_semi_join.hpp>
 #include <dbcompiler/operator/semi_join.hpp>
+#include <dbcompiler/operator/singleton_join.hpp>
 #include <dbcompiler/operator/sort.hpp>
 #include <dbcompiler/operator/table_scan.hpp>
 #include <dbcompiler/plan/join.hpp>
@@ -165,7 +166,6 @@ class ProjectBlueprint : public OperatorBlueprint {
   explicit ProjectBlueprint(std::vector<SizeType> column_indices);
   ProjectBlueprint(NvvmSource source,
                    std::vector<ProjectColumn> output_columns,
-                   std::vector<DataType> computed_column_types,
                    SizeType tile_rows);
 
   [[nodiscard]] CodeContainer* code_container() override;
@@ -175,7 +175,6 @@ class ProjectBlueprint : public OperatorBlueprint {
 
  private:
   std::vector<ProjectColumn> output_columns_;
-  std::vector<DataType> computed_column_types_;
   std::unique_ptr<ProjectCodeContainer> code_;
   SizeType tile_rows_;
 };
@@ -202,6 +201,46 @@ class JoinBuildBlueprint : public OperatorBlueprint {
   std::vector<DataType> output_column_types_;
   std::vector<PipelineId> input_storage_dependencies_;
   std::unique_ptr<JoinBuildCodeContainer> code_;
+};
+
+/**
+ * @brief Builds the sink that holds a singleton join's one right row.
+ *
+ * The sink runs no generated code, so the blueprint has no code container.
+ */
+class SingletonBuildBlueprint : public OperatorBlueprint {
+ public:
+  explicit SingletonBuildBlueprint(std::vector<PipelineId> input_storage_dependencies);
+
+  [[nodiscard]] bool is_pipeline_sink() const override;
+  [[nodiscard]] std::vector<PipelineId> execution_dependencies() const override;
+  [[nodiscard]] std::unique_ptr<Operator> make_operator(RunContext const& context) const override;
+
+ private:
+  std::vector<PipelineId> input_storage_dependencies_;
+};
+
+/**
+ * @brief Builds the singleton join probe, which keeps left rows whose predicate returns true.
+ */
+class SingletonJoinProbeBlueprint : public OperatorBlueprint {
+ public:
+  SingletonJoinProbeBlueprint(NvvmSource predicate_source,
+                              PipelineId build_pipeline_id,
+                              std::vector<PipelineId> input_storage_dependencies,
+                              SizeType tile_rows);
+
+  [[nodiscard]] CodeContainer* code_container() override;
+  [[nodiscard]] InputRetention input_retention(SizeType /*input_column_idx*/) const override
+  { return InputRetention::none; }
+  [[nodiscard]] std::vector<PipelineId> execution_dependencies() const override;
+  [[nodiscard]] std::unique_ptr<Operator> make_operator(RunContext const& context) const override;
+
+ private:
+  PipelineId build_pipeline_id_;
+  std::vector<PipelineId> input_storage_dependencies_;
+  std::unique_ptr<SingletonJoinProbeCodeContainer> code_;
+  SizeType tile_rows_;
 };
 
 class SemiJoinBuildRightProbeBlueprint : public OperatorBlueprint {

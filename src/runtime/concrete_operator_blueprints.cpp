@@ -203,16 +203,14 @@ ProjectBlueprint::ProjectBlueprint(std::vector<SizeType> column_indices)
 {
   output_columns_.reserve(column_indices.size());
   for (SizeType const column_idx : column_indices) {
-    output_columns_.push_back(ProjectColumn{ProjectColumn::Source::input_column, column_idx});
+    output_columns_.push_back(MovedInputColumn{column_idx});
   }
 }
 
 ProjectBlueprint::ProjectBlueprint(NvvmSource source,
                                    std::vector<ProjectColumn> output_columns,
-                                   std::vector<DataType> computed_column_types,
                                    SizeType tile_rows)
   : output_columns_{std::move(output_columns)},
-    computed_column_types_{std::move(computed_column_types)},
     code_{std::make_unique<ProjectCodeContainer>(std::move(source))},
     tile_rows_{tile_rows}
 {
@@ -221,10 +219,7 @@ ProjectBlueprint::ProjectBlueprint(NvvmSource source,
 CodeContainer* ProjectBlueprint::code_container() { return code_.get(); }
 
 std::unique_ptr<Operator> ProjectBlueprint::make_operator(RunContext const& /* context */) const
-{
-  return std::make_unique<ProjectOperator>(
-    code_.get(), output_columns_, computed_column_types_, tile_rows_);
-}
+{ return std::make_unique<ProjectOperator>(code_.get(), output_columns_, tile_rows_); }
 
 JoinBuildBlueprint::JoinBuildBlueprint(NvvmSource hasher_source,
                                        JoinBuildSide build_side,
@@ -286,6 +281,49 @@ std::unique_ptr<Operator> SemiJoinBuildRightProbeBlueprint::make_operator(
   DBCOMPILER_EXPECTS(build != nullptr,
                      "SemiJoinBuildRightProbeBlueprint: build endpoint has the wrong type");
   return std::make_unique<SemiJoinBuildRightProbeOperator>(code_.get(), build, tile_rows_);
+}
+
+SingletonBuildBlueprint::SingletonBuildBlueprint(std::vector<PipelineId> input_storage_dependencies)
+  : input_storage_dependencies_{std::move(input_storage_dependencies)}
+{
+}
+
+bool SingletonBuildBlueprint::is_pipeline_sink() const { return true; }
+
+std::vector<PipelineId> SingletonBuildBlueprint::execution_dependencies() const
+{ return input_storage_dependencies_; }
+
+std::unique_ptr<Operator> SingletonBuildBlueprint::make_operator(
+  RunContext const& /* context */) const
+{ return std::make_unique<SingletonBuildOperator>(); }
+
+SingletonJoinProbeBlueprint::SingletonJoinProbeBlueprint(
+  NvvmSource predicate_source,
+  PipelineId build_pipeline_id,
+  std::vector<PipelineId> input_storage_dependencies,
+  SizeType tile_rows)
+  : build_pipeline_id_{build_pipeline_id},
+    input_storage_dependencies_{std::move(input_storage_dependencies)},
+    code_{std::make_unique<SingletonJoinProbeCodeContainer>(std::move(predicate_source))},
+    tile_rows_{tile_rows}
+{
+}
+
+CodeContainer* SingletonJoinProbeBlueprint::code_container() { return code_.get(); }
+
+std::vector<PipelineId> SingletonJoinProbeBlueprint::execution_dependencies() const
+{ return merge_dependencies({build_pipeline_id_}, input_storage_dependencies_); }
+
+std::unique_ptr<Operator> SingletonJoinProbeBlueprint::make_operator(
+  RunContext const& context) const
+{
+  DBCOMPILER_EXPECTS(build_pipeline_id_ < context.pipeline_endpoints.size(),
+                     "SingletonJoinProbeBlueprint: build pipeline has not executed yet");
+  SingletonBuildOperator const* const build =
+    dynamic_cast<SingletonBuildOperator*>(context.pipeline_endpoints[build_pipeline_id_]);
+  DBCOMPILER_EXPECTS(build != nullptr,
+                     "SingletonJoinProbeBlueprint: build endpoint has the wrong type");
+  return std::make_unique<SingletonJoinProbeOperator>(code_.get(), build, tile_rows_);
 }
 
 AntiJoinBuildRightProbeBlueprint::AntiJoinBuildRightProbeBlueprint(

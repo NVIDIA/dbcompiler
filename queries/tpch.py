@@ -35,6 +35,7 @@ import dbcompiler as dbc
 import nvtx
 
 default_soft_row_limit = 200_000_000
+default_scale_factor = 100.0
 default_device_cache_percent_of_pool = 80
 reference_relative_tolerance = Decimal("0.01")
 reference_absolute_tolerance = Decimal("0.01")
@@ -375,8 +376,9 @@ class QueryBuilder:
         probe_filter_mode: str | None = None,
         enable_device_cache: bool = False,
         cache_exclusions: Mapping[str, Collection[str]] | None = None,
+        scale_factor: float = default_scale_factor,
     ):
-        """Configure compression, probe filtering, and projected-column device caching.
+        """Configure compression, probe filtering, projected-column device caching, and the scale.
 
         Args:
             compression: Encoding mode for registered input columns.
@@ -384,6 +386,8 @@ class QueryBuilder:
                 join residual. Defaults to a residual for compressed input and a filter otherwise.
             enable_device_cache: Whether to cache projected scan columns on the device.
             cache_exclusions: Projected columns to leave uncached, grouped by table name.
+            scale_factor: TPC-H scale factor of the dataset. Only Q11 reads it, because its
+                FRACTION substitution parameter is 0.0001 / SF.
         """
         if compression not in supported_compressions:
             raise ValueError(
@@ -398,8 +402,11 @@ class QueryBuilder:
             )
         if compression != "compressed" and probe_filter_mode != "filter":
             raise ValueError("residual probe filter mode requires compressed input")
+        if not scale_factor > 0:
+            raise ValueError("scale_factor must be positive")
         self.compression = compression
         self.probe_filter_mode = probe_filter_mode
+        self.scale_factor = scale_factor
         self._inputs: dict[str, QueryInput] = {}
         self._device_cache_enabled = enable_device_cache
         self._cache_exclusions = {
@@ -505,6 +512,7 @@ def make_query_builder(
     compression: str = "plain",
     probe_filter_mode: str | None = None,
     enable_device_cache: bool = False,
+    scale_factor: float = default_scale_factor,
 ) -> QueryBuilder:
     """Build a query with its selective cache policy."""
     return QueryBuilder(
@@ -512,6 +520,7 @@ def make_query_builder(
         probe_filter_mode=probe_filter_mode,
         enable_device_cache=enable_device_cache,
         cache_exclusions=selective_cache_exclusions.get(query_number),
+        scale_factor=scale_factor,
     )
 
 
@@ -531,6 +540,7 @@ def _registered_query_factories() -> dict[int, QueryFactory]:
             tpch_q8,
             tpch_q9,
             tpch_q10,
+            tpch_q11,
             tpch_q12,
             tpch_q14,
             tpch_q15,
@@ -539,6 +549,7 @@ def _registered_query_factories() -> dict[int, QueryFactory]:
             tpch_q19,
             tpch_q20,
             tpch_q21,
+            tpch_q22,
         )
     else:
         import tpch_q1
@@ -551,6 +562,7 @@ def _registered_query_factories() -> dict[int, QueryFactory]:
         import tpch_q8
         import tpch_q9
         import tpch_q10
+        import tpch_q11
         import tpch_q12
         import tpch_q14
         import tpch_q15
@@ -559,6 +571,7 @@ def _registered_query_factories() -> dict[int, QueryFactory]:
         import tpch_q19
         import tpch_q20
         import tpch_q21
+        import tpch_q22
 
     return {
         1: tpch_q1.build_query,
@@ -571,6 +584,7 @@ def _registered_query_factories() -> dict[int, QueryFactory]:
         8: tpch_q8.build_query,
         9: tpch_q9.build_query,
         10: tpch_q10.build_query,
+        11: tpch_q11.build_query,
         12: tpch_q12.build_query,
         14: tpch_q14.build_query,
         15: tpch_q15.build_query,
@@ -579,6 +593,7 @@ def _registered_query_factories() -> dict[int, QueryFactory]:
         19: tpch_q19.build_query,
         20: tpch_q20.build_query,
         21: tpch_q21.build_query,
+        22: tpch_q22.build_query,
     }
 
 
@@ -614,6 +629,15 @@ def parse_cmd_arguments(argv: Sequence[str] | None = None) -> argparse.Namespace
         type=_positive_int,
         default=5,
         help="Number of timed executions (default: 5)",
+    )
+    parser.add_argument(
+        "--scale-factor",
+        type=float,
+        default=default_scale_factor,
+        help=(
+            "TPC-H scale factor of the dataset; only Q11 depends on it, through its FRACTION "
+            "substitution parameter of 0.0001 / SF (default: 100)"
+        ),
     )
     parser.add_argument(
         "--input-location",
@@ -779,6 +803,7 @@ def run_query(
     probe_filter_mode: str | None = None,
     num_threads: int = 1,
     soft_row_limit: int = default_soft_row_limit,
+    scale_factor: float = default_scale_factor,
 ) -> int:
     """Build, benchmark, and verify a TPC-H query.
 
@@ -801,6 +826,7 @@ def run_query(
             and a filter otherwise.
         num_threads: Number of worker threads driving each query pipeline.
         soft_row_limit: Soft upper bound on rows per catalog partition during in-memory loading.
+        scale_factor: TPC-H scale factor of the dataset, which only Q11's plan depends on.
 
     Returns:
         Zero when the result matches the reference within tolerance; one when the reference is
@@ -840,6 +866,8 @@ def run_query(
         raise ValueError("num_threads must be at least 1")
     if soft_row_limit < 1:
         raise ValueError("soft_row_limit must be at least 1")
+    if not scale_factor > 0:
+        raise ValueError("scale_factor must be positive")
 
     reference_path = reference_dir / f"q{query_number:02d}.parquet"
     if not reference_path.is_file():
@@ -857,6 +885,7 @@ def run_query(
             compression=compression,
             probe_filter_mode=probe_filter_mode,
             enable_device_cache=device_cache_enabled,
+            scale_factor=scale_factor,
         )
     )
     _prepare_query_inputs(
@@ -916,6 +945,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         probe_filter_mode=args.probe_filter,
         num_threads=args.num_threads,
         soft_row_limit=args.soft_row_limit,
+        scale_factor=args.scale_factor,
     )
 
 

@@ -407,6 +407,185 @@ TEST_F(DriverTest, ProjectsExpressionsAfterAnAggregate)
 //   lineitem scan -> semi-join probe sink
 //   matched-order emit -> local/global groupby sink
 //   grouped result emit -> sort sink
+// Phone numbers with two-character country codes, as in TPC-H Q22, plus a few short strings so both
+// the inline and the out-of-line source paths of the substring are exercised.
+Catalog make_customer_catalog(rmm::cuda_stream_view stream, rmm::device_async_resource_ref mr)
+{
+  Catalog catalog;
+  catalog.register_table("customer",
+                         {{"c_id", DataType{DataType::INT32}},
+                          {"c_phone", DataType{DataType::STRING}},
+                          {"c_acctbal", DataType{DataType::INT32}}});
+  {
+    std::vector<std::unique_ptr<Column>> columns;
+    columns.push_back(make_int32_column({1, 2, 3}, stream));
+    columns.push_back(make_string_column({"13-123-456", "31-555-000", "13-999-111"}, stream, mr));
+    columns.push_back(make_int32_column({10, 20, 30}, stream));
+    catalog.append_partition("customer", dbcompiler::test::make_table(std::move(columns)));
+  }
+  {
+    std::vector<std::unique_ptr<Column>> columns;
+    columns.push_back(make_int32_column({4, 5, 6}, stream));
+    columns.push_back(make_string_column({"23-0", "13-7", "1"}, stream, mr));
+    columns.push_back(make_int32_column({40, 50, 60}, stream));
+    catalog.append_partition("customer", dbcompiler::test::make_table(std::move(columns)));
+  }
+  return catalog;
+}
+
+TEST_F(DriverTest, FiltersOnASubstringOfStringColumns)
+{
+  Catalog catalog = make_customer_catalog(stream(), mr());
+  DataType const string_type{DataType::STRING};
+  auto scan =
+    std::make_shared<TableScanNode>("customer", std::vector<std::string>{"c_id", "c_phone"});
+  auto phone = std::make_shared<ColumnRefExpression>(1u, string_type);
+
+  // A two-byte prefix, so every result is inline whatever the source looked like.
+  auto is_thirteen = std::make_shared<BinaryExpression>(
+    BinaryOperator::EQUAL,
+    std::make_shared<SubstringExpression>(phone, 1, 2),
+    std::make_shared<LiteralExpression>(LiteralExpression::string("13")));
+  SortNode const prefix_plan{std::make_shared<FilterNode>(scan, is_thirteen), {{.column_idx = 0}}};
+  CompiledQuery prefix_query    = compile_plan(prefix_plan, catalog);
+  std::unique_ptr<Table> result = prefix_query.execute(catalog, stream(), mr());
+  stream().synchronize();
+  ASSERT_EQ(result->num_rows(), 3u);
+  EXPECT_EQ(read_logical_column<int32_t>(*result, 0), (std::vector<int32_t>{1, 3, 5}));
+
+  // A start inside a word exercises the register realignment of out-of-line sources.
+  auto is_dash_zero = std::make_shared<BinaryExpression>(
+    BinaryOperator::EQUAL,
+    std::make_shared<SubstringExpression>(phone, 3, 3),
+    std::make_shared<LiteralExpression>(LiteralExpression::string("-99")));
+  SortNode const inner_plan{std::make_shared<FilterNode>(scan, is_dash_zero), {{.column_idx = 0}}};
+  CompiledQuery inner_query = compile_plan(inner_plan, catalog);
+  result                    = inner_query.execute(catalog, stream(), mr());
+  stream().synchronize();
+  ASSERT_EQ(result->num_rows(), 1u);
+  EXPECT_EQ(read_logical_column<int32_t>(*result, 0), (std::vector<int32_t>{3}));
+
+  // A substring of an inline-only substring reads the inner word directly and never touches varlen.
+  auto nested = std::make_shared<BinaryExpression>(
+    BinaryOperator::EQUAL,
+    std::make_shared<SubstringExpression>(std::make_shared<SubstringExpression>(phone, 1, 4), 3, 2),
+    std::make_shared<LiteralExpression>(LiteralExpression::string("-1")));
+  SortNode const nested_plan{std::make_shared<FilterNode>(scan, nested), {{.column_idx = 0}}};
+  CompiledQuery nested_query = compile_plan(nested_plan, catalog);
+  result                     = nested_query.execute(catalog, stream(), mr());
+  stream().synchronize();
+  ASSERT_EQ(result->num_rows(), 1u);
+  EXPECT_EQ(read_logical_column<int32_t>(*result, 0), (std::vector<int32_t>{1}));
+
+  // A start at or past the end yields the empty string: the two four-character phones and the
+  // one-character one.
+  auto is_empty = std::make_shared<BinaryExpression>(
+    BinaryOperator::EQUAL,
+    std::make_shared<SubstringExpression>(phone, 5, 2),
+    std::make_shared<LiteralExpression>(LiteralExpression::string("")));
+  SortNode const empty_plan{std::make_shared<FilterNode>(scan, is_empty), {{.column_idx = 0}}};
+  CompiledQuery empty_query = compile_plan(empty_plan, catalog);
+  result                    = empty_query.execute(catalog, stream(), mr());
+  stream().synchronize();
+  ASSERT_EQ(result->num_rows(), 3u);
+  EXPECT_EQ(read_logical_column<int32_t>(*result, 0), (std::vector<int32_t>{4, 5, 6}));
+}
+
+TEST_F(DriverTest, GroupsByAProjectedSubstring)
+{
+  Catalog catalog = make_customer_catalog(stream(), mr());
+  auto scan       = std::make_shared<TableScanNode>(
+    "customer", std::vector<std::string>{"c_id", "c_phone", "c_acctbal"});
+  auto country_code = std::make_shared<SubstringExpression>(
+    std::make_shared<ColumnRefExpression>(1u, DataType{DataType::STRING}), 1, 2);
+  auto coded = std::make_shared<ProjectNode>(
+    scan, std::vector<ProjectNode::Projection>{country_code, SizeType{2}});
+
+  DataType const string_type{DataType::STRING};
+  auto code    = std::make_shared<ColumnRefExpression>(0u, string_type);
+  auto balance = std::make_shared<ColumnRefExpression>(1u, DataType{DataType::INT32});
+  auto in_list = std::make_shared<BinaryExpression>(
+    BinaryOperator::LOGICAL_OR,
+    std::make_shared<BinaryExpression>(
+      BinaryOperator::EQUAL,
+      code,
+      std::make_shared<LiteralExpression>(LiteralExpression::string("13"))),
+    std::make_shared<BinaryExpression>(
+      BinaryOperator::EQUAL,
+      code,
+      std::make_shared<LiteralExpression>(LiteralExpression::string("23"))));
+  auto grouped = std::make_shared<AggregationNode>(
+    coded,
+    in_list,
+    std::vector<AggregationNode::Aggregate>{{balance, AggregationNode::AggregateFunction::SUM},
+                                            {nullptr, AggregationNode::AggregateFunction::COUNT}},
+    std::vector<std::shared_ptr<Expression const>>{code},
+    AggregationNode::Tuning{});
+  SortNode const plan{grouped, {{.column_idx = 0}}};
+
+  CompiledQuery query           = compile_plan(plan, catalog);
+  std::unique_ptr<Table> result = query.execute(catalog, stream(), mr());
+  stream().synchronize();
+  ASSERT_EQ(result->num_rows(), 2u);
+  EXPECT_EQ(read_strings(result->column(0), 2, stream(), mr()),
+            (std::vector<std::string>{"13", "23"}));
+  EXPECT_EQ(read_column<int64_t>(result->column(1), 2, stream()), (std::vector<int64_t>{90, 40}));
+  EXPECT_EQ(read_column<int64_t>(result->column(2), 2, stream()), (std::vector<int64_t>{3, 1}));
+}
+
+TEST_F(DriverTest, ProjectsLongSubstringsIntoAnOwningColumn)
+{
+  Catalog catalog;
+  catalog.register_table(
+    "words", {{"word_id", DataType{DataType::INT32}}, {"text", DataType{DataType::STRING}}});
+  {
+    std::vector<std::unique_ptr<Column>> columns;
+    columns.push_back(make_int32_column({1, 2, 3, 4}, stream()));
+    columns.push_back(
+      make_string_column({"abcdefghijklmnop", "0123456789", "tiny", "seven77"}, stream(), mr()));
+    catalog.append_partition("words", dbcompiler::test::make_table(std::move(columns)));
+  }
+  auto scan = std::make_shared<TableScanNode>("words", std::vector<std::string>{"word_id", "text"});
+  auto text = std::make_shared<ColumnRefExpression>(1u, DataType{DataType::STRING});
+  // Results that may be long: a word-aligned start, a start inside a word, and a start past
+  // the end. Short sources stay inline in every case.
+  auto projected = std::make_shared<ProjectNode>(
+    scan,
+    std::vector<ProjectNode::Projection>{SizeType{0},
+                                         std::make_shared<SubstringExpression>(text, 1, 8),
+                                         std::make_shared<SubstringExpression>(text, 3, 10),
+                                         std::make_shared<SubstringExpression>(text, 20, 9)});
+  SortNode const plan{projected, {{.column_idx = 0}}};
+
+  CompiledQuery query           = compile_plan(plan, catalog);
+  std::unique_ptr<Table> result = query.execute(catalog, stream(), mr());
+  stream().synchronize();
+  ASSERT_EQ(result->num_rows(), 4u);
+  EXPECT_EQ(read_strings(result->column(1), 4, stream(), mr()),
+            (std::vector<std::string>{"abcdefgh", "01234567", "tiny", "seven77"}));
+  EXPECT_EQ(read_strings(result->column(2), 4, stream(), mr()),
+            (std::vector<std::string>{"cdefghijkl", "23456789", "ny", "ven77"}));
+  EXPECT_EQ(read_strings(result->column(3), 4, stream(), mr()),
+            (std::vector<std::string>{"", "", "", ""}));
+  // The computed columns own their bytes and borrow nothing from the scan.
+  EXPECT_TRUE(result->column(2)->owns_data());
+  EXPECT_TRUE(result->column(2)->owns_varlen());
+}
+
+TEST_F(DriverTest, RejectsComparingASubstringThatMayExceedTheInlineLimit)
+{
+  Catalog catalog = make_customer_catalog(stream(), mr());
+  auto scan =
+    std::make_shared<TableScanNode>("customer", std::vector<std::string>{"c_id", "c_phone"});
+  auto phone    = std::make_shared<ColumnRefExpression>(1u, DataType{DataType::STRING});
+  auto too_long = std::make_shared<BinaryExpression>(
+    BinaryOperator::EQUAL,
+    std::make_shared<SubstringExpression>(phone, 1, 8),
+    std::make_shared<LiteralExpression>(LiteralExpression::string("13-123-4")));
+  SortNode const plan{std::make_shared<FilterNode>(scan, too_long), {{.column_idx = 0}}};
+  EXPECT_THROW((void)compile_plan(plan, catalog), NotImplementedError);
+}
+
 TEST_F(DriverTest, ExecutesBuildLeftSemiJoinThroughPhysicalPipelines)
 {
   Catalog catalog;

@@ -22,6 +22,7 @@ if TYPE_CHECKING:
 
 def build_query(builder: tpch.QueryBuilder) -> tpch.Query:
     """Build Q12 with the selective lineitem input as the generic join's build side."""
+    compressed = builder.compression == "compressed"
     lineitem_scan = builder.scan(
         "lineitem",
         [
@@ -35,24 +36,32 @@ def build_query(builder: tpch.QueryBuilder) -> tpch.Query:
     qualifying_lineitems = dbc.FilterNode(
         lineitem_scan,
         (
-            (lineitem_scan.column("l_shipmode") == dbc.lit_string("MAIL"))
-            | (lineitem_scan.column("l_shipmode") == dbc.lit_string("SHIP"))
-        )
-        & (
-            lineitem_scan.column("l_commitdate")
-            < lineitem_scan.column("l_receiptdate")
-        )
-        & (
-            lineitem_scan.column("l_shipdate")
-            < lineitem_scan.column("l_commitdate")
+            lineitem_scan.column("l_receiptdate")
+            < dbc.lit_date(datetime.date(1995, 1, 1))
         )
         & (
             lineitem_scan.column("l_receiptdate")
             >= dbc.lit_date(datetime.date(1994, 1, 1))
         )
         & (
-            lineitem_scan.column("l_receiptdate")
-            < dbc.lit_date(datetime.date(1995, 1, 1))
+            (lineitem_scan.column("l_shipmode") == dbc.lit_string("MAIL"))
+            | (lineitem_scan.column("l_shipmode") == dbc.lit_string("SHIP"))
+        )
+        & (
+            lineitem_scan.column("l_shipdate")
+            < lineitem_scan.column("l_commitdate")
+        )
+        & (
+            lineitem_scan.column("l_commitdate")
+            < lineitem_scan.column("l_receiptdate")
+        ),
+        preload_columns=(
+            [
+                "l_shipmode",
+                "l_receiptdate",
+            ]
+            if compressed
+            else ()
         ),
     )
     qualifying_lineitems = dbc.ProjectNode(

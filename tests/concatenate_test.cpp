@@ -448,6 +448,53 @@ TEST_F(ConcatenateTest, SingleNonOwningTableIsCopied)
   EXPECT_EQ(read_int32_column(result->column(0), 3, stream()), (std::vector<int32_t>{7, 8, 9}));
 }
 
+TEST_F(ConcatenateTest, DenseBorrowedStringSliceCopiesWholeVarlen)
+{
+  // A dense row slice shares its source's complete varlen heap. Concatenation deliberately copies
+  // the heap wholesale instead of compacting the two referenced strings.
+  auto owner = single_col_table(
+    make_string_column({"alpha_long_one", "beta_long_two", "gamma_long_three"}, stream(), mr()));
+  std::size_t const source_varlen_size = owner->column(0)->varlen_size();
+  auto selected                        = owner->view(1u, 3u, {0u});
+
+  std::vector<std::unique_ptr<Table>> tables;
+  tables.push_back(std::move(selected));
+  auto result = concatenate(std::move(tables), stream(), mr());
+
+  EXPECT_EQ(result->num_rows(), 2u);
+  EXPECT_TRUE(result->column(0)->owns_data());
+  EXPECT_TRUE(result->column(0)->owns_varlen());
+  EXPECT_EQ(result->column(0)->varlen_size(), source_varlen_size);
+  owner.reset();
+  EXPECT_EQ(read_strings(result->column(0), 2, stream(), mr()),
+            (std::vector<std::string>{"beta_long_two", "gamma_long_three"}));
+}
+
+TEST_F(ConcatenateTest, DenseBorrowedStringChunksRebaseWholeVarlen)
+{
+  auto first_owner = single_col_table(
+    make_string_column({"first_unused_long", "first_selected_long"}, stream(), mr()));
+  auto second_owner = single_col_table(
+    make_string_column({"second_unused_long", "second_selected_long"}, stream(), mr()));
+  std::size_t const first_varlen_size  = first_owner->column(0)->varlen_size();
+  std::size_t const second_varlen_size = second_owner->column(0)->varlen_size();
+  std::size_t const expected_varlen_size =
+    ((first_varlen_size + 3) & ~std::size_t{3}) + second_varlen_size;
+
+  std::vector<std::unique_ptr<Table>> tables;
+  tables.push_back(first_owner->view(1u, 2u, {0u}));
+  tables.push_back(second_owner->view(1u, 2u, {0u}));
+  auto result = concatenate(std::move(tables), stream(), mr());
+
+  EXPECT_EQ(result->num_rows(), 2u);
+  EXPECT_TRUE(result->column(0)->owns_varlen());
+  EXPECT_EQ(result->column(0)->varlen_size(), expected_varlen_size);
+  first_owner.reset();
+  second_owner.reset();
+  EXPECT_EQ(read_strings(result->column(0), 2, stream(), mr()),
+            (std::vector<std::string>{"first_selected_long", "second_selected_long"}));
+}
+
 TEST_F(ConcatenateTest, SingleTableWithPosListGathersValidity)
 {
   // The lone-input normalization gathers the physical validity mask through the position list

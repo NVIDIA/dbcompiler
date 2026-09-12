@@ -222,16 +222,15 @@ std::unique_ptr<Column> materialize_column(std::vector<Column const*> const& chu
   // they reference, straight to their final locations.
   std::unique_ptr<rmm::device_buffer> output_varlen;
   if (is_string && !placements.empty()) {
-    // A chunk whose rows indirect through a position list or that borrows a non-empty varlen may
-    // reference only a fraction of those bytes, so it is compacted to exactly what its rows
-    // reference. A dense chunk that owns its varlen holds only referenced bytes already and is
-    // copied wholesale.
+    // Compact chunks whose rows indirect through a position list. Dense borrowed chunks may
+    // reference only part of their varlen heap (for example, after row slicing), but copying that
+    // heap wholesale avoids compaction planning, a device-to-host size readback, and scattered
+    // payload writes. Unreferenced bytes are harmless because StringView offsets remain valid.
     std::vector<bool> compact_flags(placements.size());
     std::size_t num_compact = 0;
     for (std::size_t placement_idx = 0; placement_idx < placements.size(); ++placement_idx) {
-      Column const* chunk = placements[placement_idx].column;
-      compact_flags[placement_idx] =
-        chunk->pos_list() != nullptr || (chunk->varlen_size() > 0 && !chunk->owns_varlen());
+      Column const* chunk          = placements[placement_idx].column;
+      compact_flags[placement_idx] = chunk->pos_list() != nullptr;
       if (compact_flags[placement_idx]) { ++num_compact; }
     }
 

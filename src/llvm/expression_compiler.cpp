@@ -513,133 +513,6 @@ llvm::Value* ExpressionCompiler::emit_string_equal(BinaryExpression const& node)
                              "string_equal");
 }
 
-llvm::Value* ExpressionCompiler::emit_string_contains(BinaryExpression const& node)
-{
-  StringOperand haystack = compile_string_operand(node.left());
-  StringOperand pattern  = compile_string_operand(node.right());
-  reject_view_layout(haystack, "contains");
-  DBCOMPILER_EXPECTS(pattern.literal_value != nullptr,
-                     "STRING CONTAINS requires a literal pattern",
-                     NotImplementedError);
-  std::string const& pattern_value = *pattern.literal_value;
-  if (haystack.literal_value != nullptr) {
-    return llvm::ConstantInt::getBool(
-      builder_.getContext(), haystack.literal_value->find(pattern_value) != std::string::npos);
-  }
-  if (pattern_value.empty()) { return llvm::ConstantInt::getTrue(builder_.getContext()); }
-
-  llvm::LLVMContext& context     = builder_.getContext();
-  llvm::Type* i8_type            = llvm::Type::getInt8Ty(context);
-  llvm::Type* i64_type           = llvm::Type::getInt64Ty(context);
-  llvm::Function* function       = builder_.GetInsertBlock()->getParent();
-  llvm::BasicBlock* length_block = builder_.GetInsertBlock();
-  llvm::BasicBlock* choose_block = llvm::BasicBlock::Create(context, "contains_choose", function);
-  llvm::BasicBlock* short_loop   = llvm::BasicBlock::Create(context, "contains_short", function);
-  llvm::BasicBlock* short_next = llvm::BasicBlock::Create(context, "contains_short_next", function);
-  llvm::BasicBlock* long_setup = llvm::BasicBlock::Create(context, "contains_long_setup", function);
-  llvm::BasicBlock* long_loop  = llvm::BasicBlock::Create(context, "contains_long", function);
-  llvm::BasicBlock* long_next  = llvm::BasicBlock::Create(context, "contains_long_next", function);
-  llvm::BasicBlock* merge_block = llvm::BasicBlock::Create(context, "contains_merge", function);
-
-  llvm::Value* input_length =
-    builder_.CreateAnd(haystack.word, llvm::ConstantInt::get(i64_type, 0xFFFFu), "contains_length");
-  llvm::Value* pattern_length = llvm::ConstantInt::get(i64_type, pattern_value.size());
-  llvm::Value* last_start = builder_.CreateSub(input_length, pattern_length, "contains_last_start");
-  builder_.CreateCondBr(builder_.CreateICmpUGE(input_length, pattern_length, "contains_can_match"),
-                        choose_block,
-                        merge_block);
-
-  builder_.SetInsertPoint(choose_block);
-  builder_.CreateCondBr(
-    builder_.CreateICmpULE(input_length, llvm::ConstantInt::get(i64_type, 6), "contains_is_short"),
-    short_loop,
-    long_setup);
-
-  builder_.SetInsertPoint(short_loop);
-  llvm::PHINode* short_start = builder_.CreatePHI(i64_type, 2, "contains_short_start");
-  short_start->addIncoming(llvm::ConstantInt::get(i64_type, 0), choose_block);
-  llvm::Value* short_matches = emit_short_circuit_and_terms(
-    builder_,
-    pattern_value.size(),
-    short_next,
-    "contains_short_next_byte",
-    [&](std::size_t pattern_idx) -> llvm::Value* {
-      llvm::Value* byte_idx = builder_.CreateAdd(
-        short_start, llvm::ConstantInt::get(i64_type, pattern_idx), "contains_short_byte_idx");
-      llvm::Value* bit_idx = builder_.CreateAdd(
-        llvm::ConstantInt::get(i64_type, 16),
-        builder_.CreateMul(
-          byte_idx, llvm::ConstantInt::get(i64_type, 8), "contains_short_bit_offset"),
-        "contains_short_bit_idx");
-      llvm::Value* input_byte =
-        builder_.CreateTrunc(builder_.CreateLShr(haystack.word, bit_idx), i8_type, "contains_byte");
-      return builder_.CreateICmpEQ(
-        input_byte,
-        llvm::ConstantInt::get(i8_type, static_cast<uint8_t>(pattern_value[pattern_idx])),
-        "contains_byte_equal");
-    });
-  llvm::BasicBlock* short_match_block = builder_.GetInsertBlock();
-  builder_.CreateCondBr(short_matches, merge_block, short_next);
-
-  builder_.SetInsertPoint(short_next);
-  llvm::Value* short_start_next = builder_.CreateAdd(
-    short_start, llvm::ConstantInt::get(i64_type, 1), "contains_short_start_next");
-  short_start->addIncoming(short_start_next, short_next);
-  builder_.CreateCondBr(
-    builder_.CreateICmpULE(short_start_next, last_start, "contains_short_has_next"),
-    short_loop,
-    merge_block);
-
-  builder_.SetInsertPoint(long_setup);
-  llvm::PointerType* pointer_type = llvm::PointerType::get(context, /*AddrSpace=*/0);
-  llvm::Value* varlen =
-    builder_.CreateLoad(pointer_type, haystack.varlen_slot_ptr, "contains_varlen");
-  llvm::Value* offset =
-    builder_.CreateLShr(haystack.word, llvm::ConstantInt::get(i64_type, 16), "contains_offset");
-  llvm::Value* chars = builder_.CreateInBoundsGEP(i8_type, varlen, offset, "contains_chars");
-  builder_.CreateBr(long_loop);
-
-  builder_.SetInsertPoint(long_loop);
-  llvm::PHINode* long_start = builder_.CreatePHI(i64_type, 2, "contains_long_start");
-  long_start->addIncoming(llvm::ConstantInt::get(i64_type, 0), long_setup);
-  llvm::Value* long_matches = emit_short_circuit_and_terms(
-    builder_,
-    pattern_value.size(),
-    long_next,
-    "contains_long_next_byte",
-    [&](std::size_t pattern_idx) -> llvm::Value* {
-      llvm::Value* byte_idx = builder_.CreateAdd(
-        long_start, llvm::ConstantInt::get(i64_type, pattern_idx), "contains_long_byte_idx");
-      llvm::Value* input_byte = builder_.CreateLoad(
-        i8_type, builder_.CreateInBoundsGEP(i8_type, chars, byte_idx), "contains_byte");
-      return builder_.CreateICmpEQ(
-        input_byte,
-        llvm::ConstantInt::get(i8_type, static_cast<uint8_t>(pattern_value[pattern_idx])),
-        "contains_byte_equal");
-    });
-  llvm::BasicBlock* long_match_block = builder_.GetInsertBlock();
-  builder_.CreateCondBr(long_matches, merge_block, long_next);
-
-  builder_.SetInsertPoint(long_next);
-  llvm::Value* long_start_next =
-    builder_.CreateAdd(long_start, llvm::ConstantInt::get(i64_type, 1), "contains_long_start_next");
-  long_start->addIncoming(long_start_next, long_next);
-  builder_.CreateCondBr(
-    builder_.CreateICmpULE(long_start_next, last_start, "contains_long_has_next"),
-    long_loop,
-    merge_block);
-
-  builder_.SetInsertPoint(merge_block);
-  llvm::PHINode* contains =
-    builder_.CreatePHI(llvm::Type::getInt1Ty(context), 5, "string_contains");
-  contains->addIncoming(llvm::ConstantInt::getFalse(context), length_block);
-  contains->addIncoming(llvm::ConstantInt::getTrue(context), short_match_block);
-  contains->addIncoming(llvm::ConstantInt::getFalse(context), short_next);
-  contains->addIncoming(llvm::ConstantInt::getTrue(context), long_match_block);
-  contains->addIncoming(llvm::ConstantInt::getFalse(context), long_next);
-  return contains;
-}
-
 llvm::Value* ExpressionCompiler::emit_string_starts_with(BinaryExpression const& node)
 {
   StringOperand input  = compile_string_operand(node.left());
@@ -910,10 +783,6 @@ void ExpressionCompiler::visit(BinaryExpression const& node)
     return;
   }
 
-  if (node.op() == BinaryOperator::CONTAINS) {
-    result_ = emit_string_contains(node);
-    return;
-  }
   if (node.op() == BinaryOperator::STARTS_WITH) {
     result_ = emit_string_starts_with(node);
     return;
@@ -949,7 +818,6 @@ void ExpressionCompiler::visit(BinaryExpression const& node)
     case BinaryOperator::LOGICAL_OR:
       // Handled above via short-circuit emission.
       break;
-    case BinaryOperator::CONTAINS: break;     // Handled above as a STRING operation.
     case BinaryOperator::STARTS_WITH: break;  // Handled above as a STRING operation.
     case BinaryOperator::ENDS_WITH: break;    // Handled above as a STRING operation.
   }
@@ -1021,6 +889,14 @@ void ExpressionCompiler::visit(IfThenElseExpression const& node)
 
 void ExpressionCompiler::visit(UnaryExpression const& node)
 {
+  if (node.op() == UnaryOperator::LOGICAL_NOT) {
+    DBCOMPILER_EXPECTS(!node.child().type().nullable(),
+                       "LOGICAL_NOT codegen does not support a nullable operand",
+                       NotImplementedError);
+    node.child().accept(*this);
+    result_ = builder_.CreateNot(result_, "logical_not");
+    return;
+  }
   if (node.op() == UnaryOperator::YEAR) {
     node.child().accept(*this);
     result_ = emit_year_from_epoch_days(builder_, result_);
@@ -1043,7 +919,8 @@ void ExpressionCompiler::visit(UnaryExpression const& node)
   switch (node.op()) {
     case UnaryOperator::IS_NOT_NULL: result_ = is_valid; break;
     case UnaryOperator::IS_NULL: result_ = builder_.CreateNot(is_valid, "is_null"); break;
-    case UnaryOperator::YEAR: break;  // Handled above as a DATE operation.
+    case UnaryOperator::YEAR: break;         // Handled above as a DATE operation.
+    case UnaryOperator::LOGICAL_NOT: break;  // Handled above as a BOOL operation.
   }
 }
 

@@ -201,6 +201,7 @@ add_library(dbcompiler
   src/llvm/aggregate_layout.cpp
   src/llvm/column_access.cpp
   src/llvm/expression_compiler.cpp
+  src/llvm/string_match.cpp
   src/llvm/filter.cpp
   src/llvm/groupby.cpp
   src/llvm/hash.cpp

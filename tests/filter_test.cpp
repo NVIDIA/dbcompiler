@@ -38,6 +38,7 @@
 #include <limits>
 #include <memory>
 #include <numeric>
+#include <random>
 #include <string>
 #include <utility>
 #include <vector>
@@ -606,16 +607,15 @@ TEST_F(FilterTest, StringContainsLiteralViaAst)
 {
   using namespace dbcompiler;
   DataType const string_type{DataType::STRING};
-  auto column  = std::make_shared<ColumnRefExpression>(0u, string_type);
-  auto pattern = std::make_shared<LiteralExpression>(LiteralExpression::string("green"));
-  BinaryExpression predicate{BinaryOperator::CONTAINS, column, pattern};
+  auto column = std::make_shared<ColumnRefExpression>(0u, string_type);
+  StringMatchExpression predicate{column, {"green"}};
 
   FilterCodeContainer code{make_ast_predicate(predicate, string_type)};
   code.compile();
   FilterOperator filter(&code);
   std::vector<std::unique_ptr<Column>> columns;
-  columns.push_back(
-    make_string_column({"forest green part", "blue", "green", "greener", "gree"}, stream()));
+  columns.push_back(test::make_string_column(
+    {"forest green part", "blue", "green", "greener", "gree"}, stream(), mr()));
   std::unique_ptr<Table> input =
     std::make_unique<Table>(static_cast<SizeType>(5), std::move(columns));
   std::unique_ptr<Table> result;
@@ -626,6 +626,137 @@ TEST_F(FilterTest, StringContainsLiteralViaAst)
   std::vector<SizeType> positions = get_pos_list(result->column(0), stream());
   std::sort(positions.begin(), positions.end());
   EXPECT_EQ(positions, (std::vector<SizeType>{0u, 2u, 3u}));
+}
+
+TEST_F(FilterTest, StringMatchMatchesReferenceAcrossAlignmentsAndAllocationBoundaries)
+{
+  using namespace dbcompiler;
+  std::vector<std::vector<std::string>> patterns{{},
+                                                 {""},
+                                                 {"green"},
+                                                 {"a", "b", "c"},
+                                                 {"a", "b", "c", "d"},
+                                                 {"ab", "ab", "ab"},
+                                                 {"aba", "ba", "ba"},
+                                                 {"", "a", "", "b", "", "c", ""},
+                                                 {"Customer", "Complaints"},
+                                                 {"special", "requests"},
+                                                 {"aba", "ba"},
+                                                 {"", "a"},
+                                                 {"a", ""},
+                                                 {"", ""},
+                                                 {"%", "_"},
+                                                 {std::string("\0a", 2), std::string("\xff\0", 2)}};
+  for (std::size_t length : {1u, 2u, 3u, 4u, 5u, 7u, 8u, 9u, 65u}) {
+    patterns.push_back({std::string(length, 'a') + 'b', std::string(length, 'c') + 'd'});
+    patterns.push_back({std::string(length, 'a') + 'b'});
+  }
+  patterns.emplace_back(16, "ab");
+  std::mt19937 random{42};
+  for (std::vector<std::string> const& segments : patterns) {
+    SCOPED_TRACE(::testing::PrintToString(segments));
+    auto column = std::make_shared<ColumnRefExpression>(0u, DataType{DataType::STRING});
+    StringMatchExpression const predicate{column, segments};
+    FilterCodeContainer code{make_ast_predicate(predicate, DataType{DataType::STRING})};
+    code.compile();
+    FilterOperator filter{&code};
+    std::string const adjacent = std::accumulate(segments.begin(), segments.end(), std::string{});
+    std::string const reversed = std::accumulate(segments.rbegin(), segments.rend(), std::string{});
+    std::vector<std::string> strings{"",
+                                     "a",
+                                     "ab",
+                                     "aba",
+                                     "abab",
+                                     "ababa",
+                                     "abcdef",
+                                     adjacent,
+                                     reversed,
+                                     adjacent + adjacent,
+                                     "Complaints Customer",
+                                     "customer Complaints"};
+    strings.insert(strings.end(), segments.begin(), segments.end());
+    for (std::size_t start = 0; start < 4; ++start) {
+      for (std::size_t gap = 0; gap < 8; ++gap) {
+        for (std::size_t tail = 0; tail < 4; ++tail) {
+          std::string value(start, 'x');
+          for (std::size_t segment_idx = 0; segment_idx < segments.size(); ++segment_idx) {
+            if (segment_idx > 0) { value += std::string(gap, 'x'); }
+            value += segments[segment_idx];
+          }
+          strings.push_back(value + std::string(tail, 'x'));
+        }
+      }
+    }
+    for (std::size_t row_idx = 0; row_idx < 100; ++row_idx) {
+      std::string value(random() % 40, 'a');
+      for (char& byte : value) {
+        byte = static_cast<char>('a' + random() % 4);
+      }
+      strings.push_back(std::move(value));
+    }
+    // Align the final row to 256 bytes and end it exactly at the allocation boundary. In the
+    // eight-byte pattern case the benchmark's unconditional final lookahead reads the next word.
+    std::size_t varlen_size = 0;
+    for (std::string const& value : strings) {
+      if (value.size() > 6) { varlen_size += (value.size() + 3) & ~std::size_t{3}; }
+    }
+    strings.push_back(std::string(512 - varlen_size % 256, 'x'));
+    strings.push_back(std::string(256 - adjacent.size(), 'x') + adjacent);
+    std::vector<SizeType> expected;
+    for (SizeType row_idx = 0; row_idx < strings.size(); ++row_idx) {
+      bool matches       = true;
+      std::size_t cursor = 0;
+      for (std::string const& segment : segments) {
+        std::size_t const position = strings[row_idx].find(segment, cursor);
+        if (position == std::string::npos) {
+          matches = false;
+          break;
+        }
+        cursor = position + segment.size();
+      }
+      if (matches) { expected.push_back(row_idx); }
+    }
+    std::vector<std::unique_ptr<Column>> columns;
+    columns.push_back(test::make_string_column(strings, stream(), mr()));
+    auto input = std::make_unique<Table>(static_cast<SizeType>(strings.size()), std::move(columns));
+    std::unique_ptr<Table> result;
+    filter.execute(std::move(input), result, stream(), mr());
+    if (result == nullptr) {
+      EXPECT_TRUE(expected.empty());
+      continue;
+    }
+    std::vector<SizeType> positions = get_pos_list(result->column(0), stream());
+    std::sort(positions.begin(), positions.end());
+    EXPECT_EQ(positions, expected);
+  }
+}
+
+TEST_F(FilterTest, NotStringMatchComposesWithShortCircuitAndInlineSubstring)
+{
+  using namespace dbcompiler;
+  auto text   = std::make_shared<ColumnRefExpression>(0u, DataType{DataType::STRING});
+  auto prefix = std::make_shared<BinaryExpression>(
+    BinaryOperator::STARTS_WITH,
+    text,
+    std::make_shared<LiteralExpression>(LiteralExpression::string("a")));
+  auto substring = std::make_shared<SubstringExpression>(text, 1, 6);
+  auto match     = std::make_shared<StringMatchExpression>(
+    substring, std::vector<std::string>{"a", "b", "c", "d"});
+  auto negated = std::make_shared<UnaryExpression>(UnaryOperator::LOGICAL_NOT, match);
+  BinaryExpression const predicate{BinaryOperator::LOGICAL_AND, prefix, negated};
+  FilterCodeContainer code{make_ast_predicate(predicate, DataType{DataType::STRING})};
+  code.compile();
+  FilterOperator filter{&code};
+  std::vector<std::unique_ptr<Column>> columns;
+  columns.push_back(test::make_string_column(
+    {"", "abcd", "abxcd", "abxxxxcd", "axyz", "ab", "xyz", "abxxcd trailing"}, stream(), mr()));
+  auto input = std::make_unique<Table>(8, std::move(columns));
+  std::unique_ptr<Table> result;
+  filter.execute(std::move(input), result, stream(), mr());
+  ASSERT_NE(result, nullptr);
+  std::vector<SizeType> positions = get_pos_list(result->column(0), stream());
+  std::sort(positions.begin(), positions.end());
+  EXPECT_EQ(positions, (std::vector<SizeType>{3, 4, 5}));
 }
 
 TEST_F(FilterTest, StringStartsWithLiteralShortAndLongInputsViaShortCircuitAst)

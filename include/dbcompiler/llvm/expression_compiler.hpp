@@ -149,6 +149,7 @@ class ExpressionCompiler : public ExpressionVisitor {
   void visit(IfThenElseExpression const& node) override;
   void visit(UnaryExpression const& node) override;
   void visit(SubstringExpression const& node) override;
+  void visit(StringMatchExpression const& node) override;
 
   [[nodiscard]] llvm::Value* overridden_column_value(ColumnRefExpression const& node) const;
   [[nodiscard]] DualIndexAccess const& resolve_access(ColumnRefExpression const& node) const;
@@ -162,7 +163,6 @@ class ExpressionCompiler : public ExpressionVisitor {
   [[nodiscard]] llvm::Value* emit_string_equal(BinaryExpression const& node);
   [[nodiscard]] llvm::Value* emit_string_column_literal_equal(StringOperand const& column,
                                                               std::string const& literal);
-  [[nodiscard]] llvm::Value* emit_string_contains(BinaryExpression const& node);
   [[nodiscard]] llvm::Value* emit_string_starts_with(BinaryExpression const& node);
   [[nodiscard]] llvm::Value* emit_string_ends_with(BinaryExpression const& node);
 

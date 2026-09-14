@@ -95,6 +95,15 @@ class _SubstringNode(_ExpressionNode):
         self.length = length
 
 
+class _StringMatchNode(_ExpressionNode):
+    __slots__ = ("child", "segments")
+
+    def __init__(self, child: _ExpressionNode, segments: tuple[str, ...], data_type):
+        super().__init__(data_type)
+        self.child = child
+        self.segments = segments
+
+
 class _IfThenElseNode(_ExpressionNode):
     __slots__ = ("condition", "else_node", "then_node")
 
@@ -166,6 +175,10 @@ class _NativeExpressionBuilder:
         elif isinstance(node, _SubstringNode):
             native = dbcompiler._native.substring_expression(
                 self._build_node(node.child, description), node.start, node.length
+            )
+        elif isinstance(node, _StringMatchNode):
+            native = dbcompiler._native.string_match_expression(
+                self._build_node(node.child, description), node.segments
             )
         elif isinstance(node, _IfThenElseNode):
             native = dbcompiler._native.if_then_else_expression(
@@ -263,11 +276,30 @@ class Expression:
     def __or__(self, other) -> Expression:
         return self._binary(dbcompiler._native.BinaryOperator.LOGICAL_OR, other)
 
+    def __invert__(self) -> Expression:
+        """Negate a BOOL expression, preserving its nullability as in SQL NOT.
+
+        Compilation of nullable NOT expressions is not yet implemented.
+        """
+        return self._unary(dbcompiler._native.UnaryOperator.LOGICAL_NOT)
+
+    def string_match(self, *segments: str) -> Expression:
+        """Match case-sensitive literal byte sequences in order, without overlap.
+
+        Any bytes may appear before, between, or after the segments. Percent signs and underscores
+        within the segments are literal bytes. Empty segments consume no bytes, and zero segments
+        match every non-null string. The BOOL result preserves the input's nullability.
+        """
+        if any(not isinstance(segment, str) for segment in segments):
+            raise TypeError("string_match segments must be string literals")
+        data_type = dbcompiler._native.string_match_expression_result_type(self.data_type)
+        return Expression(_StringMatchNode(self._node, segments, data_type))
+
     def contains(self, pattern: str) -> Expression:
         """Return whether this STRING expression contains the literal byte sequence ``pattern``."""
         if not isinstance(pattern, str):
             raise TypeError("contains pattern must be a string literal")
-        return self._binary(dbcompiler._native.BinaryOperator.CONTAINS, lit_string(pattern))
+        return self.string_match(pattern)
 
     def starts_with(self, prefix: str) -> Expression:
         """Return whether this STRING expression starts with literal bytes ``prefix``."""

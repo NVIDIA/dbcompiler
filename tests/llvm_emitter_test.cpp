@@ -753,18 +753,101 @@ TEST(LlvmEmitterTest, StringLiteralEqualitySupportsInlineAndVarlenValues)
 TEST(LlvmEmitterTest, StringContainsLiteralEmitsVerifiedSearchLoop)
 {
   using namespace dbcompiler;
-  auto column  = std::make_shared<ColumnRefExpression>(0u, DataType{DataType::STRING});
-  auto pattern = std::make_shared<LiteralExpression>(LiteralExpression::string("green"));
-  BinaryExpression contains{BinaryOperator::CONTAINS, column, pattern};
+  auto column = std::make_shared<ColumnRefExpression>(0u, DataType{DataType::STRING});
+  StringMatchExpression contains{column, {"green"}};
 
   EXPECT_TRUE(emit_and_verify(contains, string_column_descriptors()));
   std::string const text = emit_text(contains, string_column_descriptors());
-  EXPECT_NE(text.find("contains_short"), std::string::npos);
-  EXPECT_NE(text.find("contains_short_next_byte"), std::string::npos);
-  EXPECT_NE(text.find("contains_long"), std::string::npos);
-  EXPECT_NE(text.find("contains_long_next_byte"), std::string::npos);
-  EXPECT_NE(text.find("string_contains"), std::string::npos);
+  EXPECT_NE(text.find("string_match_inline"), std::string::npos);
+  EXPECT_NE(text.find("string_match_long"), std::string::npos);
+  EXPECT_NE(text.find("llvm.nvvm.prmt"), std::string::npos);
+  EXPECT_NE(text.find("load i32"), std::string::npos);
+  EXPECT_EQ(text.find("load i8,"), std::string::npos);
   EXPECT_EQ(text.find("and i1"), std::string::npos);
+}
+
+TEST(LlvmEmitterTest, LogicalNotRejectsNullableOperandsDuringCodegen)
+{
+  using namespace dbcompiler;
+  DataType const bool_type{DataType::BOOL, /*nullable=*/true};
+  auto column = std::make_shared<ColumnRefExpression>(0u, bool_type);
+  UnaryExpression const negated{UnaryOperator::LOGICAL_NOT, column};
+  std::vector<ColumnDescriptor> const columns{ColumnDescriptor{.type = bool_type}};
+  EXPECT_THROW((void)emit_filter_bitcode(negated, columns), NotImplementedError);
+}
+
+TEST(LlvmEmitterTest, StringMatchUsesWordPermutationsAndPreservesShortCircuitControlFlow)
+{
+  using namespace dbcompiler;
+  auto text = std::make_shared<ColumnRefExpression>(0u, DataType{DataType::STRING});
+  for (auto const& segments : std::vector<std::vector<std::string>>{{},
+                                                                    {""},
+                                                                    {"green"},
+                                                                    {"Customer", "Complaints"},
+                                                                    {"a", "b"},
+                                                                    {"", "b"},
+                                                                    {"a", ""},
+                                                                    {"", ""},
+                                                                    {"a", "b", "c"},
+                                                                    {"a", "", "b", "c", "d", ""}}) {
+    auto match   = std::make_shared<StringMatchExpression>(text, segments);
+    auto negated = std::make_shared<UnaryExpression>(UnaryOperator::LOGICAL_NOT, match);
+    auto guard   = std::make_shared<BinaryExpression>(
+      BinaryOperator::STARTS_WITH,
+      text,
+      std::make_shared<LiteralExpression>(LiteralExpression::string("x")));
+    BinaryExpression predicate{BinaryOperator::LOGICAL_AND, guard, negated};
+    EXPECT_TRUE(emit_and_verify(predicate, string_column_descriptors()));
+    std::string const ir = emit_text(*match, string_column_descriptors());
+    EXPECT_EQ(ir.find("and i1"), std::string::npos);
+    if (std::any_of(segments.begin(), segments.end(), [](std::string const& segment) {
+          return !segment.empty();
+        })) {
+      EXPECT_NE(ir.find("llvm.nvvm.prmt"), std::string::npos);
+      EXPECT_NE(ir.find("load i32"), std::string::npos);
+      EXPECT_EQ(ir.find("load i8,"), std::string::npos);
+    }
+  }
+  StringMatchExpression const long_match{text, {"Customer", "Complaints"}};
+  EXPECT_EQ(emit_text(long_match, string_column_descriptors()).find("string_match_inline"),
+            std::string::npos);
+  auto short_view = std::make_shared<SubstringExpression>(text, 1, 6);
+  StringMatchExpression const inline_match{short_view, {"a", "b", "c"}};
+  EXPECT_TRUE(emit_and_verify(inline_match, string_column_descriptors()));
+  auto long_view = std::make_shared<SubstringExpression>(text, 2, 10);
+  EXPECT_THROW((void)emit_filter_bitcode(StringMatchExpression(long_view, {"a", "b"}),
+                                         string_column_descriptors()),
+               NotImplementedError);
+  auto literal = std::make_shared<LiteralExpression>(LiteralExpression::string("abab"));
+  StringMatchExpression const folded{literal, {"a", "b", "", "ab"}};
+  EXPECT_TRUE(emit_and_verify(folded, string_column_descriptors()));
+  EXPECT_EQ(emit_text(folded, string_column_descriptors()).find("match_loop"), std::string::npos);
+  EXPECT_NE(emit_text(folded, string_column_descriptors()).find("ret i32 1"), std::string::npos);
+  StringMatchExpression const overlapping{literal, {"aba", "b", "ab"}};
+  EXPECT_NE(emit_text(overlapping, string_column_descriptors()).find("ret i32 0"),
+            std::string::npos);
+}
+
+TEST(LlvmEmitterTest, StringMatchRejectsNullableInputsAndFoldsImpossibleLengths)
+{
+  using namespace dbcompiler;
+  DataType const nullable_string{DataType::STRING, true};
+  auto nullable_column = std::make_shared<ColumnRefExpression>(0u, nullable_string);
+  for (std::vector<std::string> const& segments :
+       std::vector<std::vector<std::string>>{{}, {""}, {"a"}, {"a", "b", "c"}}) {
+    StringMatchExpression const predicate{nullable_column, segments};
+    EXPECT_THROW((void)emit_filter_bitcode(predicate, {ColumnDescriptor{.type = nullable_string}}),
+                 NotImplementedError);
+  }
+  auto column = std::make_shared<ColumnRefExpression>(0u, DataType{DataType::STRING});
+  for (std::vector<std::string> const& segments : std::vector<std::vector<std::string>>{
+         {std::string(65536, 'a')}, {std::string(32768, 'a'), "", std::string(32768, 'b')}}) {
+    StringMatchExpression const predicate{column, segments};
+    std::string const ir = emit_text(predicate, string_column_descriptors());
+    EXPECT_TRUE(emit_and_verify(predicate, string_column_descriptors()));
+    EXPECT_EQ(ir.find("match_loop"), std::string::npos);
+    EXPECT_NE(ir.find("ret i32 0"), std::string::npos);
+  }
 }
 
 TEST(LlvmEmitterTest, StringStartsWithLiteralEmitsVerifiedShortAndLongPaths)

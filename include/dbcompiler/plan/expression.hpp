@@ -21,6 +21,7 @@
 #include <string>
 #include <utility>
 #include <variant>
+#include <vector>
 
 namespace dbcompiler {
 
@@ -31,6 +32,7 @@ class CastExpression;
 class IfThenElseExpression;
 class UnaryExpression;
 class SubstringExpression;
+class StringMatchExpression;
 
 /**
  * @brief ExpressionVisitor interface for traversing expression ASTs.
@@ -40,14 +42,15 @@ class SubstringExpression;
  */
 class ExpressionVisitor {
  public:
-  virtual ~ExpressionVisitor()                    = default;
-  virtual void visit(LiteralExpression const&)    = 0;
-  virtual void visit(ColumnRefExpression const&)  = 0;
-  virtual void visit(BinaryExpression const&)     = 0;
-  virtual void visit(CastExpression const&)       = 0;
-  virtual void visit(IfThenElseExpression const&) = 0;
-  virtual void visit(UnaryExpression const&)      = 0;
-  virtual void visit(SubstringExpression const&)  = 0;
+  virtual ~ExpressionVisitor()                     = default;
+  virtual void visit(LiteralExpression const&)     = 0;
+  virtual void visit(ColumnRefExpression const&)   = 0;
+  virtual void visit(BinaryExpression const&)      = 0;
+  virtual void visit(CastExpression const&)        = 0;
+  virtual void visit(IfThenElseExpression const&)  = 0;
+  virtual void visit(UnaryExpression const&)       = 0;
+  virtual void visit(SubstringExpression const&)   = 0;
+  virtual void visit(StringMatchExpression const&) = 0;
 };
 
 /**
@@ -224,7 +227,6 @@ enum class BinaryOperator : int32_t {
   GREATER,        ///< operator >
   LESS_EQUAL,     ///< operator <=
   GREATER_EQUAL,  ///< operator >=
-  CONTAINS,       ///< STRING substring search
   STARTS_WITH,    ///< STRING prefix test
   ENDS_WITH,      ///< STRING suffix test
 };
@@ -250,8 +252,7 @@ class BinaryExpression : public Expression {
       left_{std::move(left)},
       right_{std::move(right)}
   {
-    if (op_ == BinaryOperator::CONTAINS || op_ == BinaryOperator::STARTS_WITH ||
-        op_ == BinaryOperator::ENDS_WITH) {
+    if (op_ == BinaryOperator::STARTS_WITH || op_ == BinaryOperator::ENDS_WITH) {
       LiteralExpression const* const pattern = dynamic_cast<LiteralExpression const*>(right_.get());
       DBCOMPILER_EXPECTS(pattern != nullptr,
                          "BinaryExpression string search requires a STRING literal pattern",
@@ -277,7 +278,7 @@ class BinaryExpression : public Expression {
    * Comparison additionally accepts DATE and returns BOOL; equality and inequality also accept
    * STRING. DECIMAL64 comparison requires matching scales.
    *
-   * CONTAINS, STARTS_WITH, and ENDS_WITH require two STRING operands. The constructor additionally
+   * STARTS_WITH and ENDS_WITH require two STRING operands. The constructor additionally
    * requires the right child to be a literal, which cannot be determined from its `DataType`.
    *
    * Logical AND/OR returns BOOL and requires BOOL operands.
@@ -376,7 +377,6 @@ class BinaryExpression : public Expression {
                              "BinaryExpression comparison on DECIMAL64 requires matching scales");
         }
         return DataType{DataType::BOOL};
-      case BinaryOperator::CONTAINS:
       case BinaryOperator::STARTS_WITH:
       case BinaryOperator::ENDS_WITH: {
         DBCOMPILER_EXPECTS(lhs_id == DataType::STRING && rhs_id == DataType::STRING,
@@ -527,6 +527,7 @@ enum class UnaryOperator : int32_t {
   IS_NULL,      ///< operator IS NULL
   IS_NOT_NULL,  ///< operator IS NOT NULL
   YEAR,         ///< Gregorian year extracted from a DATE
+  LOGICAL_NOT,  ///< Negates a BOOL expression, preserving nullability.
 };
 
 /**
@@ -535,6 +536,8 @@ enum class UnaryOperator : int32_t {
  * NULL-testing operators (`IS NULL`, `IS NOT NULL`) return BOOL and must be applied directly to a
  * `ColumnRefExpression`. `YEAR` accepts a non-nullable DATE expression and returns INT64. Emitting
  * a NULL test over a derived expression (e.g. `(col0 + col1) IS NULL`) is not implemented.
+ * `LOGICAL_NOT` negates a BOOL expression and preserves its nullability. Compilation of nullable
+ * `LOGICAL_NOT` expressions is not yet implemented.
  *
  * @throw LogicError if the child is null.
  */
@@ -559,14 +562,19 @@ class UnaryExpression : public Expression {
    *
    * IS NULL and IS NOT NULL return BOOL for any operand type. Their additional requirement that
    * the operand be a direct column reference is structural and is checked when the expression is
-   * compiled. YEAR requires a non-nullable DATE and returns INT64.
+   * compiled. YEAR requires a non-nullable DATE and returns INT64. LOGICAL_NOT requires BOOL and
+   * returns BOOL with the operand's nullability.
    *
-   * @throw LogicError if YEAR receives a non-DATE operand.
+   * @throw LogicError if YEAR or LOGICAL_NOT receives an operand of the wrong type.
    * @throw NotImplementedError if YEAR receives a nullable operand.
    */
   [[nodiscard]] static DataType result_type(UnaryOperator op, DataType child_type)
   {
     switch (op) {
+      case UnaryOperator::LOGICAL_NOT:
+        DBCOMPILER_EXPECTS(child_type.type_id() == DataType::BOOL,
+                           "UnaryExpression LOGICAL_NOT requires a BOOL operand");
+        return child_type;
       case UnaryOperator::IS_NULL:
       case UnaryOperator::IS_NOT_NULL: return DataType{DataType::BOOL};
       case UnaryOperator::YEAR:
@@ -667,6 +675,47 @@ class SubstringExpression : public Expression {
 };
 
 /**
+ * @brief Matches literal byte sequences in order, allowing any bytes before, between, or after.
+ *
+ * Segments {"A", "B", "C"} represent LIKE `%A%B%C%`. A single segment represents CONTAINS.
+ * Matching is case-sensitive. Percent signs and underscores inside segments are literal bytes.
+ * Each segment must start at or after the previous match ends, so adjacent matches are accepted
+ * and overlapping matches are not. Empty segments consume no bytes. An empty list, or a list of
+ * empty segments, matches every non-null string. The BOOL result preserves the child's nullability.
+ */
+class StringMatchExpression : public Expression {
+ public:
+  /**
+   * @brief Constructs an ordered search over a STRING child and fixed literal segments.
+   *
+   * @throw LogicError if the child is null or is not STRING.
+   */
+  StringMatchExpression(std::shared_ptr<Expression const> child, std::vector<std::string> segments)
+    : Expression{
+        result_type(detail::checked_expression_child(child, "StringMatchExpression child").type())},
+      child_{std::move(child)},
+      segments_{std::move(segments)}
+  {
+  }
+
+  [[nodiscard]] Expression const& child() const { return *child_; }
+  [[nodiscard]] std::vector<std::string> const& segments() const { return segments_; }
+  void accept(ExpressionVisitor& visitor) const override { visitor.visit(*this); }
+
+  /// Validates the operand and returns BOOL with the operand's nullability.
+  [[nodiscard]] static DataType result_type(DataType child_type)
+  {
+    DBCOMPILER_EXPECTS(child_type.type_id() == DataType::STRING,
+                       "StringMatchExpression requires a STRING operand");
+    return DataType{DataType::BOOL, child_type.nullable()};
+  }
+
+ private:
+  std::shared_ptr<Expression const> child_;
+  std::vector<std::string> segments_;
+};
+
+/**
  * @brief Adapter for visitors that recognize selected expression node shapes.
  *
  * Every visit overload does nothing and composite nodes do not visit their children. Derive from
@@ -685,6 +734,7 @@ class NoOpExpressionVisitor : public ExpressionVisitor {
   void visit(IfThenElseExpression const&) override {}
   void visit(UnaryExpression const&) override {}
   void visit(SubstringExpression const&) override {}
+  void visit(StringMatchExpression const&) override {}
 };
 
 /**
@@ -721,6 +771,7 @@ class RecursiveExpressionVisitor : public ExpressionVisitor {
   void visit(UnaryExpression const& unary) override { unary.child().accept(*this); }
 
   void visit(SubstringExpression const& substring) override { substring.child().accept(*this); }
+  void visit(StringMatchExpression const& match) override { match.child().accept(*this); }
 };
 
 }  // namespace dbcompiler

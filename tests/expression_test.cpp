@@ -26,13 +26,14 @@ class CountingVisitor : public dbcompiler::RecursiveExpressionVisitor {
  public:
   using dbcompiler::RecursiveExpressionVisitor::visit;
 
-  int literal_count     = 0;
-  int column_ref_count  = 0;
-  int binary_op_count   = 0;
-  int cast_count        = 0;
-  int conditional_count = 0;
-  int unary_op_count    = 0;
-  int substring_count   = 0;
+  int literal_count      = 0;
+  int column_ref_count   = 0;
+  int binary_op_count    = 0;
+  int cast_count         = 0;
+  int conditional_count  = 0;
+  int unary_op_count     = 0;
+  int substring_count    = 0;
+  int string_match_count = 0;
 
   void visit(dbcompiler::LiteralExpression const&) override { ++literal_count; }
   void visit(dbcompiler::ColumnRefExpression const&) override { ++column_ref_count; }
@@ -61,7 +62,51 @@ class CountingVisitor : public dbcompiler::RecursiveExpressionVisitor {
     ++substring_count;
     dbcompiler::RecursiveExpressionVisitor::visit(node);
   }
+  void visit(dbcompiler::StringMatchExpression const& node) override
+  {
+    ++string_match_count;
+    dbcompiler::RecursiveExpressionVisitor::visit(node);
+  }
 };
+
+TEST(ExpressionTest, StringMatchAndNotValidateTypesAndVisitTheirChildren)
+{
+  using namespace dbcompiler;
+  auto text = std::make_shared<ColumnRefExpression>(0u, DataType{DataType::STRING});
+  std::vector<std::string> const segments{"Customer", "", "Complaints", "again"};
+  auto match = std::make_shared<StringMatchExpression>(text, segments);
+  UnaryExpression const predicate{UnaryOperator::LOGICAL_NOT, match};
+  EXPECT_EQ(predicate.type(), DataType{DataType::BOOL});
+  EXPECT_EQ(match->segments(), segments);
+  CountingVisitor visitor;
+  predicate.accept(visitor);
+  EXPECT_EQ(visitor.unary_op_count, 1);
+  EXPECT_EQ(visitor.string_match_count, 1);
+  EXPECT_EQ(visitor.column_ref_count, 1);
+
+  EXPECT_THROW(StringMatchExpression(nullptr, {"a", "b"}), LogicError);
+  EXPECT_THROW(StringMatchExpression(std::make_shared<LiteralExpression>(1), {"a"}), LogicError);
+  EXPECT_NO_THROW(StringMatchExpression(text, {}));
+  EXPECT_NO_THROW(StringMatchExpression(text, {"", ""}));
+  EXPECT_NO_THROW(StringMatchExpression(text, {std::string(65536, 'a'), "b"}));
+  auto nullable_text = std::make_shared<ColumnRefExpression>(0u, DataType{DataType::STRING, true});
+  EXPECT_EQ(StringMatchExpression(nullable_text, {"a", "b"}).type(),
+            (DataType{DataType::BOOL, true}));
+  EXPECT_THROW(UnaryExpression(UnaryOperator::LOGICAL_NOT, text), LogicError);
+}
+
+TEST(ExpressionTest, LogicalNotPreservesOperandNullability)
+{
+  using namespace dbcompiler;
+  for (bool nullable : {false, true}) {
+    DataType const bool_type{DataType::BOOL, nullable};
+    auto column  = std::make_shared<ColumnRefExpression>(0u, bool_type);
+    auto negated = std::make_shared<UnaryExpression>(UnaryOperator::LOGICAL_NOT, column);
+    EXPECT_EQ(UnaryExpression::result_type(UnaryOperator::LOGICAL_NOT, bool_type), bool_type);
+    EXPECT_EQ(negated->type(), bool_type);
+    EXPECT_EQ(UnaryExpression(UnaryOperator::LOGICAL_NOT, negated).type(), bool_type);
+  }
+}
 
 TEST(DataTypeTest, ReportsFixedWidthTypes)
 {
@@ -197,7 +242,7 @@ TEST(ExpressionTest, StringEqualityAndLiteralSearchAreBoolean)
 
   auto pattern =
     std::make_shared<dbcompiler::LiteralExpression>(dbcompiler::LiteralExpression::string("green"));
-  dbcompiler::BinaryExpression contains{dbcompiler::BinaryOperator::CONTAINS, column, pattern};
+  dbcompiler::StringMatchExpression contains{column, {"green"}};
   EXPECT_EQ(contains.type(), dbcompiler::DataType{dbcompiler::DataType::BOOL});
   dbcompiler::BinaryExpression starts_with{
     dbcompiler::BinaryOperator::STARTS_WITH, column, pattern};
@@ -206,8 +251,6 @@ TEST(ExpressionTest, StringEqualityAndLiteralSearchAreBoolean)
   EXPECT_EQ(ends_with.type(), dbcompiler::DataType{dbcompiler::DataType::BOOL});
 
   EXPECT_THROW(dbcompiler::BinaryExpression(dbcompiler::BinaryOperator::LESS, column, nation),
-               dbcompiler::NotImplementedError);
-  EXPECT_THROW(dbcompiler::BinaryExpression(dbcompiler::BinaryOperator::CONTAINS, column, column),
                dbcompiler::NotImplementedError);
   EXPECT_THROW(
     dbcompiler::BinaryExpression(dbcompiler::BinaryOperator::STARTS_WITH, column, column),
@@ -735,8 +778,7 @@ TEST(ExpressionTest, PublicResultTypeFunctionsMatchConstructorRules)
   DataType const decimal_type{DataType::DECIMAL64, /*scale=*/2};
 
   EXPECT_EQ(BinaryExpression::result_type(BinaryOperator::ADD, int32_type, int32_type), int32_type);
-  EXPECT_EQ(BinaryExpression::result_type(BinaryOperator::CONTAINS, string_type, string_type),
-            bool_type);
+  EXPECT_EQ(StringMatchExpression::result_type(string_type), bool_type);
   EXPECT_THROW((void)BinaryExpression::result_type(BinaryOperator::ADD, int32_type, int64_type),
                LogicError);
 

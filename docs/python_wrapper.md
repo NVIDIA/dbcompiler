@@ -84,7 +84,8 @@ Python operators such as `+`, `<=`, `&`, and `|` construct expression nodes. The
 
 Literal helpers make storage semantics visible.
 - A plain Python integer used in an expression becomes an `INT32` literal. `lit_int64()`, `lit_date()`, and `lit_decimal64()` select meanings that Python's `int` type cannot express on its own. In particular, a decimal literal takes a raw integer and a scale, matching DBCompiler's fixed-point representation and avoiding an implicit floating-point conversion.
-- Python strings become typed `STRING` literals. String expressions support `==`, `!=`, and literal search methods including `part.column("p_name").contains("green")`, `.starts_with("forest")`, and `.ends_with("BRASS")`. `.substring(start, length)` returns up to `length` bytes from the one-based `start`, as in SQL.
+- Python strings become typed `STRING` literals. String expressions support `==`, `!=`, `.starts_with("forest")`, and `.ends_with("BRASS")`. `.substring(start, length)` returns up to `length` bytes from the one-based `start`, as in SQL. `.string_match("A", "B", "C")` matches case-sensitive literal byte sequences in order, like `%A%B%C%`, with no limit on the number of segments.
+- `~expression` implements SQL `NOT` for a BOOL expression and preserves its nullability.
 - `cast_decimal64(expression, scale)` converts non-nullable INT32 or INT64 from scale zero and rescales non-nullable DECIMAL64.
 - `if_then_else(condition, then_value, else_value)` lazily selects one of two matching non-nullable fixed-width expressions.
 

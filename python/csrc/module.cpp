@@ -519,7 +519,6 @@ NB_MODULE(_native, m)
     .value("GREATER", dbcompiler::BinaryOperator::GREATER)
     .value("LESS_EQUAL", dbcompiler::BinaryOperator::LESS_EQUAL)
     .value("GREATER_EQUAL", dbcompiler::BinaryOperator::GREATER_EQUAL)
-    .value("CONTAINS", dbcompiler::BinaryOperator::CONTAINS)
     .value("STARTS_WITH", dbcompiler::BinaryOperator::STARTS_WITH)
     .value("ENDS_WITH", dbcompiler::BinaryOperator::ENDS_WITH);
 
@@ -531,7 +530,8 @@ NB_MODULE(_native, m)
   nb::enum_<dbcompiler::UnaryOperator>(m, "UnaryOperator")
     .value("IS_NULL", dbcompiler::UnaryOperator::IS_NULL)
     .value("IS_NOT_NULL", dbcompiler::UnaryOperator::IS_NOT_NULL)
-    .value("YEAR", dbcompiler::UnaryOperator::YEAR);
+    .value("YEAR", dbcompiler::UnaryOperator::YEAR)
+    .value("LOGICAL_NOT", dbcompiler::UnaryOperator::LOGICAL_NOT);
 
   m.def("binary_expression_result_type",
         &dbcompiler::BinaryExpression::result_type,
@@ -556,6 +556,9 @@ NB_MODULE(_native, m)
         "child_type"_a,
         "start"_a,
         "length"_a);
+  m.def("string_match_expression_result_type",
+        &dbcompiler::StringMatchExpression::result_type,
+        "child_type"_a);
 
   nb::class_<PyExpression>(m, "Expression").def_prop_ro("data_type", [](PyExpression const& self) {
     return self.expression->type();
@@ -612,6 +615,11 @@ NB_MODULE(_native, m)
     return PyExpression{
       std::make_shared<dbcompiler::SubstringExpression>(child.expression, start, length)};
   });
+  m.def(
+    "string_match_expression", [](PyExpression const& child, std::vector<std::string> segments) {
+      return PyExpression{
+        std::make_shared<dbcompiler::StringMatchExpression>(child.expression, std::move(segments))};
+    });
 
   // ---------------------------------------------------------------------------------- Plan nodes
   nb::enum_<dbcompiler::AggregationNode::AggregateFunction>(m, "AggregateFunction")

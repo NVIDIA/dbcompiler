@@ -19,6 +19,7 @@
 #include <dbcompiler/plan/expression.hpp>
 #include <dbcompiler/plan/filter.hpp>
 #include <dbcompiler/plan/inner_join.hpp>
+#include <dbcompiler/plan/outer_join.hpp>
 #include <dbcompiler/plan/project.hpp>
 #include <dbcompiler/plan/reusable_materialize.hpp>
 #include <dbcompiler/plan/semi_join.hpp>
@@ -27,8 +28,11 @@
 #include <dbcompiler/plan/table_scan.hpp>
 #include <dbcompiler/plan/tma_preload.hpp>
 #include <dbcompiler/runtime/driver.hpp>
+#include <dbcompiler/table/cudf_conversion.hpp>
 #include <dbcompiler/table/table.hpp>
 #include <dbcompiler/types.hpp>
+
+#include <cudf/table/table.hpp>
 
 #include <cuda_runtime.h>
 
@@ -48,6 +52,7 @@ using dbcompiler::test::make_int64_column;
 using dbcompiler::test::make_string_column;
 using dbcompiler::test::read_column;
 using dbcompiler::test::read_strings;
+using dbcompiler::test::read_validity;
 
 class DriverJoinTest : public dbcompiler::test::TestWithRmm {
  protected:
@@ -211,6 +216,465 @@ INSTANTIATE_TEST_SUITE_P(AllBuildStrategies,
                          DriverAntiJoinTest,
                          testing::Values(JoinBuildStrategy::build_left,
                                          JoinBuildStrategy::build_right));
+
+struct OuterJoinParameter {
+  OuterJoinType join_type;
+  JoinBuildStrategy build_strategy;
+};
+
+class DriverOuterJoinTest : public DriverJoinTest,
+                            public testing::WithParamInterface<OuterJoinParameter> {};
+
+TEST_P(DriverOuterJoinTest, ExecutesLogicalAndPhysicalStrategy)
+{
+  Catalog catalog                      = make_catalog(/*distinct_right_keys=*/false);
+  JoinInputs inputs                    = make_join_inputs();
+  OuterJoinParameter const parameter   = GetParam();
+  TmaPreloadConfig const left_preload  = parameter.build_strategy == JoinBuildStrategy::build_right
+                                           ? TmaPreloadConfig{{1}, 256}
+                                           : TmaPreloadConfig{};
+  TmaPreloadConfig const right_preload = parameter.build_strategy == JoinBuildStrategy::build_left
+                                           ? TmaPreloadConfig{{0, 2}, 256}
+                                           : TmaPreloadConfig{};
+  std::shared_ptr<OuterJoinNode> join  = std::make_shared<OuterJoinNode>(
+    inputs.left,
+    inputs.right,
+    std::vector<std::shared_ptr<Expression const>>{inputs.left_key},
+    std::vector<std::shared_ptr<Expression const>>{inputs.right_key},
+    inputs.residual_predicate,
+    parameter.join_type,
+    parameter.build_strategy,
+    OuterJoinStrategy::generic,
+    left_preload,
+    right_preload);
+  bool const preserve_left = parameter.join_type == OuterJoinType::left;
+  SortNode const plan{
+    join, {{.column_idx = preserve_left ? SizeType{0} : SizeType{4}, .ascending = true}}};
+
+  std::unique_ptr<Table> result = execute_sorted(plan, catalog);
+  ASSERT_EQ(result->num_rows(), 7u);
+  ASSERT_EQ(result->num_columns(), 6u);
+  if (preserve_left) {
+    EXPECT_EQ(read_column<int32_t>(result->column(0), 7, stream()),
+              (std::vector<int32_t>{10, 20, 20, 21, 21, 30, 40}));
+    EXPECT_EQ(
+      read_column<int32_t>(result->column(4), 7, stream()),
+      (std::vector<int32_t>{int32_null_sentinel, 220, 221, 220, 221, 331, int32_null_sentinel}));
+    EXPECT_EQ(read_validity(result->column(4), 7, stream()),
+              (std::vector<uint8_t>{0, 1, 1, 1, 1, 1, 0}));
+    EXPECT_FALSE(result->column(0)->type().nullable());
+    EXPECT_TRUE(result->column(4)->type().nullable());
+  } else {
+    EXPECT_EQ(read_column<int32_t>(result->column(0), 7, stream()),
+              (std::vector<int32_t>{20, 21, 20, 21, int32_null_sentinel, 30, int32_null_sentinel}));
+    EXPECT_EQ(read_column<int32_t>(result->column(4), 7, stream()),
+              (std::vector<int32_t>{220, 220, 221, 221, 330, 331, 550}));
+    EXPECT_EQ(read_validity(result->column(0), 7, stream()),
+              (std::vector<uint8_t>{1, 1, 1, 1, 0, 1, 0}));
+    EXPECT_TRUE(result->column(0)->type().nullable());
+    EXPECT_FALSE(result->column(4)->type().nullable());
+  }
+}
+
+INSTANTIATE_TEST_SUITE_P(
+  AllOuterJoinStrategies,
+  DriverOuterJoinTest,
+  testing::Values(OuterJoinParameter{OuterJoinType::left, JoinBuildStrategy::build_left},
+                  OuterJoinParameter{OuterJoinType::left, JoinBuildStrategy::build_right},
+                  OuterJoinParameter{OuterJoinType::right, JoinBuildStrategy::build_left},
+                  OuterJoinParameter{OuterJoinType::right, JoinBuildStrategy::build_right}));
+
+TEST_F(DriverJoinTest, ExecutesDistinctBuildKeyOuterJoinForEveryLogicalAndBuildSide)
+{
+  DataType const int32_type{DataType::INT32};
+  Catalog catalog;
+  catalog.register_table("distinct_outer_left",
+                         {{"left_key", int32_type}, {"left_value", int32_type}});
+  catalog.register_table(
+    "distinct_outer_right",
+    {{"right_key", int32_type}, {"right_value", int32_type}, {"right_enabled", int32_type}});
+  auto append = [this, &catalog](std::string const& table_name,
+                                 std::vector<std::vector<int32_t>> const& host_columns) {
+    std::vector<std::unique_ptr<Column>> columns;
+    columns.reserve(host_columns.size());
+    for (std::vector<int32_t> const& host_column : host_columns) {
+      columns.push_back(make_int32_column(host_column, stream()));
+    }
+    catalog.append_partition(table_name, dbcompiler::test::make_table(std::move(columns)));
+  };
+  append("distinct_outer_left", {{1, 2}, {10, 20}});
+  append("distinct_outer_left", {{3, 4}, {30, 40}});
+  append("distinct_outer_right", {{2, 3}, {200, 300}, {1, 0}});
+  append("distinct_outer_right", {{4}, {400}, {1}});
+
+  for (OuterJoinType const join_type : {OuterJoinType::left, OuterJoinType::right}) {
+    for (JoinBuildStrategy const build_strategy :
+         {JoinBuildStrategy::build_left, JoinBuildStrategy::build_right}) {
+      TmaPreloadConfig const left_preload  = build_strategy == JoinBuildStrategy::build_right
+                                               ? TmaPreloadConfig{{0}, 256}
+                                               : TmaPreloadConfig{};
+      TmaPreloadConfig const right_preload = build_strategy == JoinBuildStrategy::build_left
+                                               ? TmaPreloadConfig{{0, 2}, 256}
+                                               : TmaPreloadConfig{};
+      std::shared_ptr<TableScanNode> left  = std::make_shared<TableScanNode>(
+        "distinct_outer_left", std::vector<std::string>{"left_key", "left_value"});
+      std::shared_ptr<TableScanNode> right = std::make_shared<TableScanNode>(
+        "distinct_outer_right",
+        std::vector<std::string>{"right_key", "right_value", "right_enabled"});
+      std::shared_ptr<Expression const> residual = std::make_shared<BinaryExpression>(
+        BinaryOperator::GREATER,
+        std::make_shared<ColumnRefExpression>(2, int32_type, ExpressionInputSide::right),
+        std::make_shared<LiteralExpression>(0));
+      std::shared_ptr<OuterJoinNode> join =
+        std::make_shared<OuterJoinNode>(left,
+                                        right,
+                                        std::vector<std::shared_ptr<Expression const>>{
+                                          std::make_shared<ColumnRefExpression>(0, int32_type)},
+                                        std::vector<std::shared_ptr<Expression const>>{
+                                          std::make_shared<ColumnRefExpression>(0, int32_type)},
+                                        residual,
+                                        join_type,
+                                        build_strategy,
+                                        OuterJoinStrategy::distinct_build_keys,
+                                        left_preload,
+                                        right_preload);
+      bool const preserve_left = join_type == OuterJoinType::left;
+      SortNode const plan{
+        join, {{.column_idx = preserve_left ? SizeType{0} : SizeType{2}, .ascending = true}}};
+
+      std::unique_ptr<Table> result = execute_sorted(plan, catalog);
+      if (preserve_left) {
+        ASSERT_EQ(result->num_rows(), 4);
+        EXPECT_EQ(read_column<int32_t>(result->column(0), 4, stream()),
+                  (std::vector<int32_t>{1, 2, 3, 4}));
+        EXPECT_EQ(read_column<int32_t>(result->column(2), 4, stream()),
+                  (std::vector<int32_t>{int32_null_sentinel, 2, int32_null_sentinel, 4}));
+        EXPECT_EQ(read_validity(result->column(2), 4, stream()),
+                  (std::vector<uint8_t>{0, 1, 0, 1}));
+      } else {
+        ASSERT_EQ(result->num_rows(), 3);
+        EXPECT_EQ(read_column<int32_t>(result->column(0), 3, stream()),
+                  (std::vector<int32_t>{2, int32_null_sentinel, 4}));
+        EXPECT_EQ(read_validity(result->column(0), 3, stream()), (std::vector<uint8_t>{1, 0, 1}));
+        EXPECT_EQ(read_column<int32_t>(result->column(2), 3, stream()),
+                  (std::vector<int32_t>{2, 3, 4}));
+      }
+    }
+  }
+}
+
+TEST_F(DriverJoinTest, CountsNullableOuterJoinColumnThroughTwoPhaseGroupby)
+{
+  Catalog catalog = make_catalog(/*distinct_right_keys=*/false);
+  for (JoinBuildStrategy const build_strategy :
+       {JoinBuildStrategy::build_left, JoinBuildStrategy::build_right}) {
+    JoinInputs inputs                   = make_join_inputs();
+    std::shared_ptr<OuterJoinNode> join = std::make_shared<OuterJoinNode>(
+      inputs.left,
+      inputs.right,
+      std::vector<std::shared_ptr<Expression const>>{inputs.left_key},
+      std::vector<std::shared_ptr<Expression const>>{inputs.right_key},
+      inputs.residual_predicate,
+      OuterJoinType::left,
+      build_strategy);
+    std::shared_ptr<AggregationNode> counts = std::make_shared<AggregationNode>(
+      join,
+      /*predicate=*/nullptr,
+      std::vector<AggregationNode::Aggregate>{
+        {std::make_shared<ColumnRefExpression>(4u, DataType{DataType::INT32, /*nullable=*/true}),
+         AggregationNode::AggregateFunction::COUNT}},
+      std::vector<std::shared_ptr<Expression const>>{
+        std::make_shared<ColumnRefExpression>(0u, DataType{DataType::INT32})},
+      AggregationNode::Tuning{});
+    SortNode const plan{counts, {{.column_idx = 0}}};
+
+    std::unique_ptr<Table> result = execute_sorted(plan, catalog);
+    ASSERT_EQ(result->num_rows(), 5u);
+    EXPECT_EQ(read_column<int32_t>(result->column(0), 5, stream()),
+              (std::vector<int32_t>{10, 20, 21, 30, 40}));
+    EXPECT_EQ(read_column<int64_t>(result->column(1), 5, stream()),
+              (std::vector<int64_t>{0, 2, 2, 1, 0}));
+  }
+}
+
+TEST_F(DriverJoinTest, OuterJoinDefaultsToBuildingTheNonPreservedSide)
+{
+  JoinInputs inputs = make_join_inputs();
+  std::vector<std::shared_ptr<Expression const>> const left_keys{inputs.left_key};
+  std::vector<std::shared_ptr<Expression const>> const right_keys{inputs.right_key};
+
+  OuterJoinNode const left_join{
+    inputs.left, inputs.right, left_keys, right_keys, nullptr, OuterJoinType::left};
+  OuterJoinNode const right_join{
+    inputs.left, inputs.right, left_keys, right_keys, nullptr, OuterJoinType::right};
+  EXPECT_EQ(left_join.resolved_build_strategy(), JoinBuildStrategy::build_right);
+  EXPECT_EQ(right_join.resolved_build_strategy(), JoinBuildStrategy::build_left);
+}
+
+TEST_F(DriverJoinTest, OuterJoinHandlesEitherEmptyInputWithBothBuildStrategies)
+{
+  DataType const int32_type{DataType::INT32};
+  for (bool const empty_left : {false, true}) {
+    for (OuterJoinType const join_type : {OuterJoinType::left, OuterJoinType::right}) {
+      for (JoinBuildStrategy const build_strategy :
+           {JoinBuildStrategy::build_left, JoinBuildStrategy::build_right}) {
+        for (OuterJoinStrategy const strategy :
+             {OuterJoinStrategy::generic, OuterJoinStrategy::distinct_build_keys}) {
+          Catalog catalog;
+          catalog.register_table("empty_left_input",
+                                 {{"left_key", int32_type}, {"left_value", int32_type}});
+          catalog.register_table("empty_right_input",
+                                 {{"right_key", int32_type}, {"right_value", int32_type}});
+          {
+            std::vector<std::unique_ptr<Column>> columns;
+            columns.push_back(make_int32_column({1, 2}, stream()));
+            columns.push_back(make_int32_column({10, 20}, stream()));
+            catalog.append_partition("empty_left_input",
+                                     dbcompiler::test::make_table(std::move(columns)));
+          }
+          {
+            std::vector<std::unique_ptr<Column>> columns;
+            columns.push_back(make_int32_column({1, 2}, stream()));
+            columns.push_back(make_int32_column({100, 200}, stream()));
+            catalog.append_partition("empty_right_input",
+                                     dbcompiler::test::make_table(std::move(columns)));
+          }
+
+          std::shared_ptr<TableScanNode> left = std::make_shared<TableScanNode>(
+            "empty_left_input", std::vector<std::string>{"left_key", "left_value"});
+          std::shared_ptr<TableScanNode> right = std::make_shared<TableScanNode>(
+            "empty_right_input", std::vector<std::string>{"right_key", "right_value"});
+          std::shared_ptr<PlanNode const> left_input  = left;
+          std::shared_ptr<PlanNode const> right_input = right;
+          std::shared_ptr<Expression const> keep_no_rows =
+            std::make_shared<BinaryExpression>(BinaryOperator::LESS,
+                                               std::make_shared<ColumnRefExpression>(0, int32_type),
+                                               std::make_shared<LiteralExpression>(0));
+          if (empty_left) {
+            left_input = std::make_shared<FilterNode>(left, keep_no_rows);
+          } else {
+            right_input = std::make_shared<FilterNode>(right, keep_no_rows);
+          }
+          std::shared_ptr<OuterJoinNode> join =
+            std::make_shared<OuterJoinNode>(left_input,
+                                            right_input,
+                                            std::vector<std::shared_ptr<Expression const>>{
+                                              std::make_shared<ColumnRefExpression>(0, int32_type)},
+                                            std::vector<std::shared_ptr<Expression const>>{
+                                              std::make_shared<ColumnRefExpression>(0, int32_type)},
+                                            nullptr,
+                                            join_type,
+                                            build_strategy,
+                                            strategy);
+          bool const preserve_left = join_type == OuterJoinType::left;
+          SortNode const plan{
+            join, {{.column_idx = preserve_left ? SizeType{0} : SizeType{2}, .ascending = true}}};
+
+          std::unique_ptr<Table> result       = execute_sorted(plan, catalog);
+          bool const preserved_input_is_empty = preserve_left == empty_left;
+          SizeType const expected_rows        = preserved_input_is_empty ? 0 : 2;
+          ASSERT_EQ(result->num_rows(), expected_rows)
+            << "empty_left=" << empty_left << " preserve_left=" << preserve_left
+            << " build_left=" << (build_strategy == JoinBuildStrategy::build_left);
+          ASSERT_EQ(result->num_columns(), 4);
+          EXPECT_EQ(result->column(0)->type().nullable(), !preserve_left);
+          EXPECT_EQ(result->column(2)->type().nullable(), preserve_left);
+          if (preserved_input_is_empty) { continue; }
+
+          SizeType const null_column_idx      = preserve_left ? 2 : 0;
+          SizeType const preserved_column_idx = preserve_left ? 0 : 2;
+          EXPECT_EQ(read_column<int32_t>(result->column(preserved_column_idx), 2, stream()),
+                    (std::vector<int32_t>{1, 2}));
+          EXPECT_EQ(read_column<int32_t>(result->column(null_column_idx), 2, stream()),
+                    (std::vector<int32_t>{int32_null_sentinel, int32_null_sentinel}));
+          EXPECT_EQ(read_validity(result->column(null_column_idx), 2, stream()),
+                    (std::vector<uint8_t>{0, 0}));
+        }
+      }
+    }
+  }
+}
+
+TEST_P(DriverOuterJoinTest, PushesProjectionAcrossBothLogicalInputs)
+{
+  Catalog catalog                     = make_catalog(/*distinct_right_keys=*/false);
+  JoinInputs inputs                   = make_join_inputs();
+  OuterJoinParameter const parameter  = GetParam();
+  std::shared_ptr<OuterJoinNode> join = std::make_shared<OuterJoinNode>(
+    inputs.left,
+    inputs.right,
+    std::vector<std::shared_ptr<Expression const>>{inputs.left_key},
+    std::vector<std::shared_ptr<Expression const>>{inputs.right_key},
+    inputs.residual_predicate,
+    parameter.join_type,
+    parameter.build_strategy);
+  std::shared_ptr<ProjectNode> projected =
+    std::make_shared<ProjectNode>(join, std::vector<SizeType>{2, 4});
+  bool const preserve_left = parameter.join_type == OuterJoinType::left;
+  SortNode const plan{
+    projected, {{.column_idx = preserve_left ? SizeType{0} : SizeType{1}, .ascending = true}}};
+
+  std::unique_ptr<Table> result = execute_sorted(plan, catalog, /*num_threads=*/2);
+  ASSERT_EQ(result->num_rows(), 7);
+  ASSERT_EQ(result->num_columns(), 2);
+  if (preserve_left) {
+    EXPECT_EQ(read_column<int32_t>(result->column(0), 7, stream()),
+              (std::vector<int32_t>{100, 200, 200, 201, 201, 300, 400}));
+    EXPECT_EQ(
+      read_column<int32_t>(result->column(1), 7, stream()),
+      (std::vector<int32_t>{int32_null_sentinel, 220, 221, 220, 221, 331, int32_null_sentinel}));
+    EXPECT_FALSE(result->column(0)->type().nullable());
+    EXPECT_TRUE(result->column(1)->type().nullable());
+  } else {
+    EXPECT_EQ(
+      read_column<int32_t>(result->column(0), 7, stream()),
+      (std::vector<int32_t>{200, 201, 200, 201, int32_null_sentinel, 300, int32_null_sentinel}));
+    EXPECT_EQ(read_column<int32_t>(result->column(1), 7, stream()),
+              (std::vector<int32_t>{220, 220, 221, 221, 330, 331, 550}));
+    EXPECT_TRUE(result->column(0)->type().nullable());
+    EXPECT_FALSE(result->column(1)->type().nullable());
+  }
+}
+
+TEST_F(DriverJoinTest, OuterJoinPreservesNullableStringsAndExportsNullsToCudf)
+{
+  DataType const int32_type{DataType::INT32};
+  DataType const nullable_string_type{DataType::STRING, /*nullable=*/true};
+  Catalog catalog;
+  catalog.register_table("string_left",
+                         {{"left_key", int32_type}, {"left_label", nullable_string_type}});
+  catalog.register_table("string_right",
+                         {{"right_key", int32_type}, {"right_label", nullable_string_type}});
+
+  auto make_nullable_strings = [this](std::vector<std::string> const& strings,
+                                      std::vector<uint8_t> const& validity) {
+    std::unique_ptr<Column> column = make_string_column(strings, stream(), mr());
+    ColumnContents contents        = column->release();
+    contents.type                  = contents.type.with_nullability(true);
+    contents.validity = Buffer{dbcompiler::test::copy_host_to_device(validity, stream())};
+    return std::make_unique<Column>(std::move(contents));
+  };
+  {
+    std::vector<std::unique_ptr<Column>> columns;
+    columns.push_back(make_int32_column({1, 2, 3}, stream()));
+    columns.push_back(make_nullable_strings({"left-one-long", "", "left-three-long"},
+                                            std::vector<uint8_t>{1, 0, 1}));
+    catalog.append_partition("string_left", dbcompiler::test::make_table(std::move(columns)));
+  }
+  {
+    std::vector<std::unique_ptr<Column>> columns;
+    columns.push_back(make_int32_column({1, 2, 4}, stream()));
+    columns.push_back(make_nullable_strings({"right-one-long", "", "right-four-long"},
+                                            std::vector<uint8_t>{1, 0, 1}));
+    catalog.append_partition("string_right", dbcompiler::test::make_table(std::move(columns)));
+  }
+
+  for (JoinBuildStrategy const build_strategy :
+       {JoinBuildStrategy::build_left, JoinBuildStrategy::build_right}) {
+    for (OuterJoinStrategy const strategy :
+         {OuterJoinStrategy::generic, OuterJoinStrategy::distinct_build_keys}) {
+      std::shared_ptr<TableScanNode> left = std::make_shared<TableScanNode>(
+        "string_left", std::vector<std::string>{"left_key", "left_label"});
+      std::shared_ptr<TableScanNode> right = std::make_shared<TableScanNode>(
+        "string_right", std::vector<std::string>{"right_key", "right_label"});
+      std::shared_ptr<OuterJoinNode> join =
+        std::make_shared<OuterJoinNode>(left,
+                                        right,
+                                        std::vector<std::shared_ptr<Expression const>>{
+                                          std::make_shared<ColumnRefExpression>(0, int32_type)},
+                                        std::vector<std::shared_ptr<Expression const>>{
+                                          std::make_shared<ColumnRefExpression>(0, int32_type)},
+                                        nullptr,
+                                        OuterJoinType::left,
+                                        build_strategy,
+                                        strategy);
+      SortNode const plan{join, {{.column_idx = 0}}};
+
+      std::unique_ptr<Table> result = execute_sorted(plan, catalog);
+      ASSERT_EQ(result->num_rows(), 3);
+      ASSERT_EQ(result->num_columns(), 4);
+      EXPECT_EQ(read_strings(result->column(1), 3, stream(), mr()),
+                (std::vector<std::string>{"left-one-long", "", "left-three-long"}));
+      EXPECT_EQ(read_validity(result->column(1), 3, stream()), (std::vector<uint8_t>{1, 0, 1}));
+      EXPECT_EQ(read_strings(result->column(3), 3, stream(), mr()),
+                (std::vector<std::string>{"right-one-long", "", ""}));
+      EXPECT_EQ(read_validity(result->column(3), 3, stream()), (std::vector<uint8_t>{1, 0, 0}));
+
+      std::unique_ptr<cudf::table> cudf_result = to_cudf(std::move(result), stream(), mr());
+      ASSERT_EQ(cudf_result->num_columns(), 4);
+      ASSERT_EQ(cudf_result->view().num_rows(), 3);
+      EXPECT_EQ(cudf_result->view().column(1).null_count(), 1);
+      EXPECT_EQ(cudf_result->view().column(2).null_count(), 1);
+      EXPECT_EQ(cudf_result->view().column(3).null_count(), 2);
+    }
+  }
+}
+
+TEST_F(DriverJoinTest, NestedBuildLeftJoinKeepsOuterJoinNullStorageAlive)
+{
+  DataType const int32_type{DataType::INT32};
+  Catalog catalog;
+  catalog.register_table("nested_left", {{"left_key", int32_type}, {"left_value", int32_type}});
+  catalog.register_table("nested_right",
+                         {{"right_key", int32_type}, {"right_label", DataType{DataType::STRING}}});
+  catalog.register_table("nested_probe", {{"probe_key", int32_type}});
+  {
+    std::vector<std::unique_ptr<Column>> columns;
+    columns.push_back(make_int32_column({1, 2}, stream()));
+    columns.push_back(make_int32_column({10, 20}, stream()));
+    catalog.append_partition("nested_left", dbcompiler::test::make_table(std::move(columns)));
+  }
+  {
+    std::vector<std::unique_ptr<Column>> columns;
+    columns.push_back(make_int32_column({1}, stream()));
+    columns.push_back(make_string_column({"matched-right-long"}, stream(), mr()));
+    catalog.append_partition("nested_right", dbcompiler::test::make_table(std::move(columns)));
+  }
+  {
+    std::vector<std::unique_ptr<Column>> columns;
+    columns.push_back(make_int32_column({9}, stream()));
+    catalog.append_partition("nested_probe", dbcompiler::test::make_table(std::move(columns)));
+  }
+
+  for (OuterJoinStrategy const strategy :
+       {OuterJoinStrategy::generic, OuterJoinStrategy::distinct_build_keys}) {
+    std::shared_ptr<TableScanNode> left = std::make_shared<TableScanNode>(
+      "nested_left", std::vector<std::string>{"left_key", "left_value"});
+    std::shared_ptr<TableScanNode> right = std::make_shared<TableScanNode>(
+      "nested_right", std::vector<std::string>{"right_key", "right_label"});
+    std::shared_ptr<OuterJoinNode> outer =
+      std::make_shared<OuterJoinNode>(left,
+                                      right,
+                                      std::vector<std::shared_ptr<Expression const>>{
+                                        std::make_shared<ColumnRefExpression>(0, int32_type)},
+                                      std::vector<std::shared_ptr<Expression const>>{
+                                        std::make_shared<ColumnRefExpression>(0, int32_type)},
+                                      nullptr,
+                                      OuterJoinType::left,
+                                      JoinBuildStrategy::build_left,
+                                      strategy);
+
+    std::shared_ptr<TableScanNode> probe =
+      std::make_shared<TableScanNode>("nested_probe", std::vector<std::string>{"probe_key"});
+    std::shared_ptr<AntiJoinNode> anti =
+      std::make_shared<AntiJoinNode>(outer,
+                                     probe,
+                                     std::vector<std::shared_ptr<Expression const>>{
+                                       std::make_shared<ColumnRefExpression>(0, int32_type)},
+                                     std::vector<std::shared_ptr<Expression const>>{
+                                       std::make_shared<ColumnRefExpression>(0, int32_type)},
+                                     nullptr,
+                                     JoinBuildStrategy::build_left);
+    SortNode const plan{anti, {{.column_idx = 0}}};
+
+    std::unique_ptr<Table> result = execute_sorted(plan, catalog, /*num_threads=*/2);
+    ASSERT_EQ(result->num_rows(), 2);
+    ASSERT_EQ(result->num_columns(), 4);
+    EXPECT_EQ(read_strings(result->column(3), 2, stream(), mr()),
+              (std::vector<std::string>{"matched-right-long", ""}));
+    EXPECT_EQ(read_validity(result->column(3), 2, stream()), (std::vector<uint8_t>{1, 0}));
+  }
+}
 
 TEST_F(DriverJoinTest, ExecutesGenericInnerJoinWithDuplicateRightKeys)
 {

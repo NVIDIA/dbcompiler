@@ -226,11 +226,13 @@ JoinBuildBlueprint::JoinBuildBlueprint(NvvmSource hasher_source,
                                        Layout layout,
                                        std::vector<SizeType> output_column_indices,
                                        std::vector<DataType> output_column_types,
-                                       std::vector<PipelineId> input_storage_dependencies)
+                                       std::vector<PipelineId> input_storage_dependencies,
+                                       bool append_null_output_row)
   : layout_{layout},
     output_column_indices_{std::move(output_column_indices)},
     output_column_types_{std::move(output_column_types)},
     input_storage_dependencies_{std::move(input_storage_dependencies)},
+    append_null_output_row_{append_null_output_row},
     code_{std::make_unique<JoinBuildCodeContainer>(std::move(hasher_source), build_side)}
 {
 }
@@ -248,8 +250,11 @@ std::unique_ptr<Operator> JoinBuildBlueprint::make_operator(RunContext const& /*
     return std::make_unique<JoinBuildMultiChunkOperator>(
       code_.get(), output_column_indices_, output_column_types_, /*enable_bloom_filter=*/true);
   }
-  return std::make_unique<JoinBuildConcatenateOperator>(
-    code_.get(), output_column_indices_, output_column_types_, /*enable_bloom_filter=*/true);
+  return std::make_unique<JoinBuildConcatenateOperator>(code_.get(),
+                                                        output_column_indices_,
+                                                        output_column_types_,
+                                                        /*enable_bloom_filter=*/true,
+                                                        append_null_output_row_);
 }
 
 SemiJoinBuildRightProbeBlueprint::SemiJoinBuildRightProbeBlueprint(
@@ -523,6 +528,70 @@ std::unique_ptr<Operator> InnerJoinProbeBlueprint::make_operator(RunContext cons
       distinct_code_.get(), build, tile_rows_);
   }
   return std::make_unique<GenericInnerJoinProbeOperator>(generic_code_.get(), build, tile_rows_);
+}
+
+OuterJoinProbeBlueprint::OuterJoinProbeBlueprint(NvvmSource probe_hasher_source,
+                                                 NvvmSource predicate_source,
+                                                 JoinBuildSide probe_side,
+                                                 PipelineId build_pipeline_id,
+                                                 bool preserve_probe,
+                                                 OuterJoinStrategy strategy,
+                                                 std::vector<DataType> probe_output_types,
+                                                 std::vector<PipelineId> input_storage_dependencies,
+                                                 SizeType tile_rows)
+  : build_pipeline_id_{build_pipeline_id},
+    preserve_probe_{preserve_probe},
+    strategy_{strategy},
+    probe_output_types_{std::move(probe_output_types)},
+    input_storage_dependencies_{std::move(input_storage_dependencies)},
+    code_{std::make_unique<OuterJoinProbeCodeContainer>(
+      std::move(probe_hasher_source), std::move(predicate_source), probe_side)},
+    tile_rows_{tile_rows}
+{
+}
+
+CodeContainer* OuterJoinProbeBlueprint::code_container() { return code_.get(); }
+
+std::vector<PipelineId> OuterJoinProbeBlueprint::execution_dependencies() const
+{ return merge_dependencies({build_pipeline_id_}, input_storage_dependencies_); }
+
+std::unique_ptr<Operator> OuterJoinProbeBlueprint::make_operator(RunContext const& context) const
+{
+  DBCOMPILER_EXPECTS(build_pipeline_id_ < context.pipeline_endpoints.size(),
+                     "OuterJoinProbeBlueprint: build pipeline has not executed yet");
+  JoinBuildConcatenateOperator const* const build =
+    dynamic_cast<JoinBuildConcatenateOperator*>(context.pipeline_endpoints[build_pipeline_id_]);
+  DBCOMPILER_EXPECTS(build != nullptr,
+                     "OuterJoinProbeBlueprint: build endpoint has the wrong type");
+  return std::make_unique<OuterJoinProbeOperator>(
+    code_.get(), build, preserve_probe_, strategy_, probe_output_types_, tile_rows_);
+}
+
+OuterJoinBuildPreservedEmitBlueprint::OuterJoinBuildPreservedEmitBlueprint(
+  PipelineId build_pipeline_id, PipelineId probe_pipeline_id)
+  : build_pipeline_id_{build_pipeline_id}, probe_pipeline_id_{probe_pipeline_id}
+{
+}
+
+std::vector<PipelineId> OuterJoinBuildPreservedEmitBlueprint::execution_dependencies() const
+{ return {build_pipeline_id_, probe_pipeline_id_}; }
+
+std::unique_ptr<Operator> OuterJoinBuildPreservedEmitBlueprint::make_operator(
+  RunContext const& context) const
+{
+  DBCOMPILER_EXPECTS(build_pipeline_id_ < context.pipeline_endpoints.size(),
+                     "OuterJoinBuildPreservedEmitBlueprint: build pipeline has not executed yet");
+  DBCOMPILER_EXPECTS(probe_pipeline_id_ < context.pipeline_endpoints.size(),
+                     "OuterJoinBuildPreservedEmitBlueprint: probe pipeline has not executed yet");
+  JoinBuildConcatenateOperator const* const build =
+    dynamic_cast<JoinBuildConcatenateOperator*>(context.pipeline_endpoints[build_pipeline_id_]);
+  OuterJoinProbeOperator* const probe =
+    dynamic_cast<OuterJoinProbeOperator*>(context.pipeline_endpoints[probe_pipeline_id_]);
+  DBCOMPILER_EXPECTS(build != nullptr,
+                     "OuterJoinBuildPreservedEmitBlueprint: build endpoint has the wrong type");
+  DBCOMPILER_EXPECTS(probe != nullptr,
+                     "OuterJoinBuildPreservedEmitBlueprint: probe endpoint has the wrong type");
+  return std::make_unique<OuterJoinBuildPreservedEmitOperator>(build, probe);
 }
 
 RleDistinctKeyInnerJoinProbeBlueprint::RleDistinctKeyInnerJoinProbeBlueprint(

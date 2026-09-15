@@ -78,6 +78,18 @@ class DataType {
   [[nodiscard]] constexpr int32_t scale() const { return scale_; }
 
   /**
+   * @brief Returns the same logical type with the requested nullability.
+   *
+   * The type identifier and decimal scale are preserved.
+   */
+  [[nodiscard]] constexpr DataType with_nullability(bool nullable) const
+  {
+    DataType result  = *this;
+    result.nullable_ = nullable;
+    return result;
+  }
+
+  /**
    * @brief Returns whether values of this type have no variable-length payload.
    */
   [[nodiscard]] constexpr bool is_fixed_width() const

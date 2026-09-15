@@ -83,8 +83,20 @@ void emit_reduce_aggregate_update(llvm::Module& module,
     llvm::Value* updated              = nullptr;
     switch (partial.kind) {
       case PartialAccumulator::Kind::count:
-        updated =
-          builder.CreateAdd(current, llvm::ConstantInt::get(i64_ty, 1), "agg_count_updated");
+        if (partial.input == nullptr) {
+          updated =
+            builder.CreateAdd(current, llvm::ConstantInt::get(i64_ty, 1), "agg_count_updated");
+        } else {
+          ColumnRefExpression const* column =
+            dynamic_cast<ColumnRefExpression const*>(partial.input.get());
+          DBCOMPILER_EXPECTS(column != nullptr,
+                             "COUNT(expr) currently requires a bare column reference",
+                             NotImplementedError);
+          llvm::Value* is_valid = access.emit_column_validity(builder, *column);
+          llvm::Value* contribution =
+            builder.CreateZExt(is_valid, i64_ty, "agg_count_contribution");
+          updated = builder.CreateAdd(current, contribution, "agg_count_updated");
+        }
         break;
       case PartialAccumulator::Kind::sum: {
         llvm::Value* value = emit_sum_partial_value(builder, access, partial, i64_ty);

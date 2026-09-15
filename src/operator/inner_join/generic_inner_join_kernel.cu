@@ -51,7 +51,7 @@ extern "C" __device__ uint32_t row_predicate(ColumnLayout const* probe_cols,
  * The build is one concatenated table, so every match is read through the single `build_cols`
  * array (slot chunk_idx is always 0).
  */
-__device__ __forceinline__ SizeType walk_probe_row(ColumnLayout const* probe_cols,
+__device__ __forceinline__ uint64_t walk_probe_row(ColumnLayout const* probe_cols,
                                                    void const* shared_base,
                                                    SizeType local_idx,
                                                    SizeType global_idx,
@@ -74,7 +74,7 @@ __device__ __forceinline__ SizeType walk_probe_row(ColumnLayout const* probe_col
   // at the first empty slot.
   uint16_t const hash16 = static_cast<uint16_t>(hash);
   SizeType slot_idx     = static_cast<SizeType>(hash % capacity);
-  SizeType match_count  = 0;
+  uint64_t match_count  = 0;
   while (true) {
     hash_map::Slot const slot = slots[slot_idx];
     if (slot.row_idx == hash_map::empty_slot.row_idx) { break; }  // empty slot: end of the run
@@ -119,7 +119,7 @@ extern "C" __global__ void generic_inner_join_count_kernel(
   hash_map::Slot const* slots,
   SizeType capacity,
   __grid_constant__ const ColumnLayout build_cols,
-  SizeType* block_match_counts,
+  uint64_t* block_match_counts,
   uint32_t const* bloom_filter,
   SizeType bloom_num_words,
   SizeType preload_enabled)
@@ -128,7 +128,7 @@ extern "C" __global__ void generic_inner_join_count_kernel(
 
 #pragma nv_diag_suppress static_var_with_dynamic_init
   __shared__ cuda::barrier<cuda::thread_scope_block> bar;
-  using BlockReduce = cub::BlockReduce<SizeType, join_internal::block_size>;
+  using BlockReduce = cub::BlockReduce<uint64_t, join_internal::block_size>;
   __shared__ typename BlockReduce::TempStorage reduce_storage;
 
   if (preload_enabled) {
@@ -139,7 +139,7 @@ extern "C" __global__ void generic_inner_join_count_kernel(
     __syncthreads();
   }
 
-  SizeType thread_match_count = 0;
+  uint64_t thread_match_count = 0;
   SizeType const num_tiles    = divide_round_up(num_probe_rows, tile_rows);
   for (SizeType tile_idx = blockIdx.x; tile_idx < num_tiles; tile_idx += gridDim.x) {
     SizeType const tile_start_row = tile_idx * tile_rows;
@@ -168,7 +168,7 @@ extern "C" __global__ void generic_inner_join_count_kernel(
     __syncthreads();
   }
 
-  SizeType const block_total = BlockReduce(reduce_storage).Sum(thread_match_count);
+  uint64_t const block_total = BlockReduce(reduce_storage).Sum(thread_match_count);
   if (threadIdx.x == 0) { block_match_counts[blockIdx.x] = block_total; }
 }
 
@@ -203,7 +203,7 @@ extern "C" __global__ void generic_inner_join_emit_kernel(
   hash_map::Slot const* slots,
   SizeType capacity,
   __grid_constant__ const ColumnLayout build_cols,
-  SizeType const* block_output_offsets,
+  uint64_t const* block_output_offsets,
   SizeType* out_probe_indices,
   SizeType* out_build_indices,
   uint32_t const* bloom_filter,
@@ -216,7 +216,7 @@ extern "C" __global__ void generic_inner_join_emit_kernel(
   __shared__ cuda::barrier<cuda::thread_scope_block> bar;
   __shared__ SizeType block_cursor;
   if (threadIdx.x == 0) {
-    block_cursor = block_output_offsets[blockIdx.x];
+    block_cursor = static_cast<SizeType>(block_output_offsets[blockIdx.x]);
     if (preload_enabled) {
       init(&bar, blockDim.x);
       cuda::ptx::fence_proxy_async(cuda::ptx::space_shared);

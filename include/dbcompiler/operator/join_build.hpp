@@ -317,16 +317,27 @@ class JoinBuildConcatenateOperator : public JoinBuildOperator {
  public:
   /**
    * @brief Constructs a concatenate build sink. See JoinBuildOperator for the parameters.
+   *
+   * When `append_null_output_row` is true, finalize also creates a projected nullable output table
+   * with one trailing NULL row. That row is not inserted into the hash table.
    */
   explicit JoinBuildConcatenateOperator(JoinBuildCodeContainer const* code,
                                         std::vector<SizeType> build_output_column_indices = {},
                                         std::vector<DataType> build_output_column_types   = {},
-                                        bool enable_bloom_filter                          = false);
+                                        bool enable_bloom_filter                          = false,
+                                        bool append_null_output_row                       = false);
 
   /**
    * @brief Non-owning access to the concatenated build table.
    */
   [[nodiscard]] Table const* concatenated_build() const;
+
+  /**
+   * @brief Returns the projected nullable build output with its trailing synthetic NULL row.
+   *
+   * @throw LogicError if this build was not configured with `append_null_output_row`.
+   */
+  [[nodiscard]] Table const* build_output_with_null_row() const;
 
   /**
    * @brief Never-preloaded ColumnLayout describing the concatenated build table's columns.
@@ -340,7 +351,9 @@ class JoinBuildConcatenateOperator : public JoinBuildOperator {
 
  private:
   std::unique_ptr<Table> concatenated_build_;
+  std::unique_ptr<Table> build_output_with_null_row_;
   ColumnLayout build_column_layout_{};
+  bool append_null_output_row_;
 };
 
 }  // namespace dbcompiler

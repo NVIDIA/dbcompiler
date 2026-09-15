@@ -25,6 +25,7 @@
 #include <dbcompiler/operator/join_build.hpp>
 #include <dbcompiler/operator/local_groupby.hpp>
 #include <dbcompiler/operator/materialize.hpp>
+#include <dbcompiler/operator/outer_join.hpp>
 #include <dbcompiler/operator/project.hpp>
 #include <dbcompiler/operator/reduce.hpp>
 #include <dbcompiler/operator/result_emitter.hpp>
@@ -188,7 +189,8 @@ class JoinBuildBlueprint : public OperatorBlueprint {
                      Layout layout,
                      std::vector<SizeType> output_column_indices,
                      std::vector<DataType> output_column_types,
-                     std::vector<PipelineId> input_storage_dependencies);
+                     std::vector<PipelineId> input_storage_dependencies,
+                     bool append_null_output_row = false);
 
   [[nodiscard]] CodeContainer* code_container() override;
   [[nodiscard]] bool is_pipeline_sink() const override;
@@ -200,6 +202,7 @@ class JoinBuildBlueprint : public OperatorBlueprint {
   std::vector<SizeType> output_column_indices_;
   std::vector<DataType> output_column_types_;
   std::vector<PipelineId> input_storage_dependencies_;
+  bool append_null_output_row_;
   std::unique_ptr<JoinBuildCodeContainer> code_;
 };
 
@@ -390,6 +393,53 @@ class InnerJoinProbeBlueprint : public OperatorBlueprint {
   std::unique_ptr<DistinctKeyInnerJoinProbeCodeContainer> distinct_code_;
   std::unique_ptr<GenericInnerJoinProbeCodeContainer> generic_code_;
   SizeType tile_rows_;
+};
+
+/**
+ * @brief Builds an outer-join probe for either logical probe side and probe strategy.
+ */
+class OuterJoinProbeBlueprint : public OperatorBlueprint {
+ public:
+  OuterJoinProbeBlueprint(NvvmSource probe_hasher_source,
+                          NvvmSource predicate_source,
+                          JoinBuildSide probe_side,
+                          PipelineId build_pipeline_id,
+                          bool preserve_probe,
+                          OuterJoinStrategy strategy,
+                          std::vector<DataType> probe_output_types,
+                          std::vector<PipelineId> input_storage_dependencies,
+                          SizeType tile_rows);
+
+  [[nodiscard]] CodeContainer* code_container() override;
+  [[nodiscard]] InputRetention input_retention(SizeType /*input_column_idx*/) const override
+  { return preserve_probe_ ? InputRetention::none : InputRetention::until_finalize; }
+  [[nodiscard]] bool is_pipeline_sink() const override { return !preserve_probe_; }
+  [[nodiscard]] std::vector<PipelineId> execution_dependencies() const override;
+  [[nodiscard]] std::unique_ptr<Operator> make_operator(RunContext const& context) const override;
+
+ private:
+  PipelineId build_pipeline_id_;
+  bool preserve_probe_;
+  OuterJoinStrategy strategy_;
+  std::vector<DataType> probe_output_types_;
+  std::vector<PipelineId> input_storage_dependencies_;
+  std::unique_ptr<OuterJoinProbeCodeContainer> code_;
+  SizeType tile_rows_;
+};
+
+/**
+ * @brief Emits a build-preserved outer join after its probe sink completes.
+ */
+class OuterJoinBuildPreservedEmitBlueprint : public OperatorBlueprint {
+ public:
+  OuterJoinBuildPreservedEmitBlueprint(PipelineId build_pipeline_id, PipelineId probe_pipeline_id);
+
+  [[nodiscard]] std::vector<PipelineId> execution_dependencies() const override;
+  [[nodiscard]] std::unique_ptr<Operator> make_operator(RunContext const& context) const override;
+
+ private:
+  PipelineId build_pipeline_id_;
+  PipelineId probe_pipeline_id_;
 };
 
 /**

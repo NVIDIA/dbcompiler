@@ -34,7 +34,7 @@ class AggregationNode : public PlanNode {
  public:
   enum class AggregateFunction {
     SUM,
-    COUNT,  ///< COUNT(*): counts rows in the group; its `Aggregate::expression_` is ignored.
+    COUNT,  ///< COUNT(*) counts rows; COUNT(column) counts valid values.
     AVG,
     MIN,
     MAX,
@@ -174,17 +174,17 @@ class AggregationNode : public PlanNode {
 /**
  * @brief Type-checks an aggregate and returns its output column type.
  *
- * `COUNT` represents `COUNT(*)`, requires no input type, and returns INT64. Every other function
- * requires a non-nullable input. SUM accepts INT32, INT64, or DECIMAL64; INT32 widens to INT64,
- * INT64 remains INT64, and DECIMAL64 preserves its scale. AVG, MIN, and MAX currently accept only
- * DECIMAL64 and preserve its scale.
+ * `COUNT` accepts no input for `COUNT(*)` or a column type for `COUNT(column)` and returns INT64.
+ * Every other function requires a non-nullable input. SUM accepts INT32, INT64, or DECIMAL64;
+ * INT32 widens to INT64, INT64 remains INT64, and DECIMAL64 preserves its scale. AVG, MIN, and MAX
+ * currently accept only DECIMAL64 and preserve its scale.
  *
  * @param[in] function   Aggregate function whose output is being described.
  * @param[in] input_type Input expression type, or `std::nullopt` for `COUNT(*)`.
  * @return The aggregate's output column type.
  *
  * @throw LogicError if a value aggregate has no input.
- * @throw NotImplementedError if `COUNT` has an input or the input is nullable or unsupported.
+ * @throw NotImplementedError if a value aggregate input is nullable or unsupported.
  */
 [[nodiscard]] DataType aggregate_output_type(AggregationNode::AggregateFunction function,
                                              std::optional<DataType> input_type);

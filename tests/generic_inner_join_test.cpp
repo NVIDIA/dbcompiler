@@ -10,6 +10,7 @@
  * its affiliates is strictly prohibited.
  */
 
+#include "../src/operator/join_common/block_offsets_scan.hpp"
 #include "join_test_utils.hpp"
 
 #include <dbcompiler/operator/inner_join.hpp>
@@ -20,6 +21,8 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <cstdint>
+#include <limits>
 #include <memory>
 #include <utility>
 #include <vector>
@@ -50,6 +53,34 @@ class GenericInnerJoinTest : public dbcompiler::test::TestWithRmm {
   // container's JIT driver-API calls have a current context even when no table is built first.
   void SetUp() override { DBCOMPILER_CUDA_TRY(cudaFree(nullptr)); }
 };
+
+TEST_F(GenericInnerJoinTest, BlockOffsetScanPreservesCountsBeyondSizeType)
+{
+  uint64_t const max_size_type = std::numeric_limits<SizeType>::max();
+  std::vector<uint64_t> const host_counts{max_size_type, 2};
+  rmm::device_uvector<uint64_t> block_counts(host_counts.size(), stream(), mr());
+  rmm::device_uvector<uint64_t> block_offsets(host_counts.size() + 1, stream(), mr());
+  DBCOMPILER_CUDA_TRY(cudaMemcpyAsync(block_counts.data(),
+                                      host_counts.data(),
+                                      host_counts.size() * sizeof(uint64_t),
+                                      cudaMemcpyHostToDevice,
+                                      stream().value()));
+
+  dbcompiler::join_common::launch_block_offsets_scan(block_counts.data(),
+                                                     static_cast<SizeType>(host_counts.size()),
+                                                     block_offsets.data(),
+                                                     stream(),
+                                                     mr());
+
+  std::vector<uint64_t> host_offsets(block_offsets.size());
+  DBCOMPILER_CUDA_TRY(cudaMemcpyAsync(host_offsets.data(),
+                                      block_offsets.data(),
+                                      host_offsets.size() * sizeof(uint64_t),
+                                      cudaMemcpyDeviceToHost,
+                                      stream().value()));
+  stream().synchronize();
+  EXPECT_EQ(host_offsets, (std::vector<uint64_t>{0, max_size_type, max_size_type + 2}));
+}
 
 // Drives a full generic (fan-out) inner join: builds (concatenate mode, build == logical right)
 // over `build_chunks`, probes each probe (logical left) chunk, and returns the row-aligned logical

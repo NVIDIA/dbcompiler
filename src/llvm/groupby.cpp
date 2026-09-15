@@ -103,8 +103,18 @@ void emit_groupby_aggregate_update(llvm::Module& module,
     auto* slot                        = aggregate_partial_slot_ptr(builder, state, idx);
     switch (partial.kind) {
       case PartialAccumulator::Kind::count:
-        DBCOMPILER_EXPECTS(partial.input == nullptr, "COUNT partial must not have input");
-        aggregate_atomic_add_i64(builder, context, slot, one);
+        if (partial.input == nullptr) {
+          aggregate_atomic_add_i64(builder, context, slot, one);
+        } else {
+          ColumnRefExpression const* column =
+            dynamic_cast<ColumnRefExpression const*>(partial.input.get());
+          DBCOMPILER_EXPECTS(column != nullptr,
+                             "COUNT(expr) currently requires a bare column reference",
+                             NotImplementedError);
+          llvm::Value* is_valid = access.emit_column_validity(builder, *column);
+          aggregate_atomic_add_i64(
+            builder, context, slot, builder.CreateZExt(is_valid, i64_ty, "count_contribution"));
+        }
         continue;
       case PartialAccumulator::Kind::sum:
         aggregate_atomic_add_i64(

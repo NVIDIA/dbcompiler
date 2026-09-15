@@ -32,12 +32,12 @@ namespace dbcompiler {
 
 llvm::StructType* column_layout_struct_type(llvm::LLVMContext& context)
 {
-
   auto* ptr_ty       = llvm::PointerType::get(context, /*AddrSpace=*/0);
   auto* i32_ty       = llvm::Type::getInt32Ty(context);
   auto* i64_ty       = llvm::Type::getInt64Ty(context);
   unsigned const len = column_layout_max_slots;
-  auto* meta_ty      = llvm::StructType::get(context, {i64_ty, i32_ty, i32_ty, i64_ty});
+  // Metadata is 24 bytes: reference, bit width, reserved padding, and codec-specific data.
+  auto* meta_ty = llvm::StructType::get(context, {i64_ty, i32_ty, i32_ty, i64_ty});
   return llvm::StructType::get(context,
                                {llvm::ArrayType::get(ptr_ty, len),
                                 llvm::ArrayType::get(i32_ty, len),
@@ -441,12 +441,6 @@ llvm::Value* DualIndexAccess::emit_column_validity(llvm::IRBuilder<>& builder,
     return llvm::ConstantInt::get(llvm::Type::getInt1Ty(builder.getContext()), 1);
   }
 
-  // The mask covers physical entries, so a position-list-backed column would have to gather it
-  // through the list; no consumer needs that yet.
-  DBCOMPILER_EXPECTS(plan.route == AccessRoute::direct,
-                     "DualIndexAccess: validity of a position-list-backed column is not supported",
-                     NotImplementedError);
-
   auto& context   = builder.getContext();
   auto* int1_ty   = llvm::Type::getInt1Ty(context);
   auto* int8_ty   = llvm::Type::getInt8Ty(context);
@@ -465,6 +459,12 @@ llvm::Value* DualIndexAccess::emit_column_validity(llvm::IRBuilder<>& builder,
   auto* null_ptr = llvm::ConstantPointerNull::get(ptr_ty);
   auto* has_mask = builder.CreateICmpNE(validity_ptr, null_ptr, "has_mask");
 
+  // Resolve the physical row before branching. A positioned column's validity covers the
+  // underlying data, so it uses the same decoded position-list entry as a value gather.
+  llvm::Value* validity_row_idx = plan.route == AccessRoute::gather_pos_list
+                                    ? emit_slot_value(builder, plan.row_slot, i32_ty)
+                                    : global_idx_;
+
   // Block layout: (current block) -> {check_validity, no_mask} -> merge.
   auto* func          = builder.GetInsertBlock()->getParent();
   auto* check_block   = llvm::BasicBlock::Create(context, "check_validity", func);
@@ -473,12 +473,10 @@ llvm::Value* DualIndexAccess::emit_column_validity(llvm::IRBuilder<>& builder,
 
   builder.CreateCondBr(has_mask, check_block, no_mask_block);
 
-  // check_validity: load validity byte at global_idx (the mask is never staged), true means row is
-  // valid (not null).
+  // check_validity: load the physical row's validity byte. The mask is never staged.
   builder.SetInsertPoint(check_block);
-  // is_valid_from_mask = validity_ptr[global_idx] != 0
   auto* validity_byte_ptr =
-    builder.CreateInBoundsGEP(int8_ty, validity_ptr, global_idx_, "validity_byte_ptr");
+    builder.CreateInBoundsGEP(int8_ty, validity_ptr, validity_row_idx, "validity_byte_ptr");
   auto* validity_byte      = builder.CreateLoad(int8_ty, validity_byte_ptr, "validity_byte");
   auto* zero_byte          = llvm::ConstantInt::get(int8_ty, 0);
   auto* is_valid_from_mask = builder.CreateICmpNE(validity_byte, zero_byte, "is_valid_from_mask");

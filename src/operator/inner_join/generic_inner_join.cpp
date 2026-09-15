@@ -10,10 +10,10 @@
  * its affiliates is strictly prohibited.
  */
 
+#include "../join_common/block_offsets_scan.hpp"
 #include "../join_common/join_config.hpp"
 #include "../join_common/routing_shim.hpp"
 #include "../preload_columns.hpp"
-#include "helper.hpp"
 #include "probe_output.hpp"
 
 #include <dbcompiler/error.hpp>
@@ -29,6 +29,8 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdint>
+#include <limits>
 #include <memory>
 #include <utility>
 #include <vector>
@@ -142,15 +144,15 @@ OperatorState GenericInnerJoinProbeOperator::execute(std::unique_ptr<Table> inpu
 
     // The offsets array carries one trailing entry beyond the per-block offsets so the scan can
     // deposit the grand total there.
-    rmm::device_uvector<SizeType> block_match_counts(grid_size, stream, mr);
-    rmm::device_uvector<SizeType> block_output_offsets(grid_size + 1, stream, mr);
+    rmm::device_uvector<uint64_t> block_match_counts(grid_size, stream, mr);
+    rmm::device_uvector<uint64_t> block_output_offsets(grid_size + 1, stream, mr);
 
     SizeType num_rows_arg           = num_rows;
     SizeType tile_rows_arg          = tile_rows_;
     hash_map::Slot const* slots_ptr = build_->slots();
     SizeType capacity_arg           = build_->capacity();
     ColumnLayout build_cols         = build_->build_column_layout();
-    SizeType* block_counts_ptr      = block_match_counts.data();
+    uint64_t* block_counts_ptr      = block_match_counts.data();
     uint32_t const* bloom_ptr       = build_->bloom_filter();
     SizeType bloom_num_words_arg    = build_->bloom_num_words();
     SizeType preload_enabled_arg    = code_->preload_columns().empty() ? 0 : 1;
@@ -180,19 +182,22 @@ OperatorState GenericInnerJoinProbeOperator::execute(std::unique_ptr<Table> inpu
 
     // Turn the per-block counts into exclusive per-block output offsets, with the grand total in
     // the trailing entry.
-    inner_join::launch_block_offsets_scan(
+    join_common::launch_block_offsets_scan(
       block_counts_ptr, grid_size, block_output_offsets.data(), stream, mr);
 
     // Read the total back from the trailing offsets entry and size the two output index arrays to
     // exactly the match count.
-    total_matches = block_output_offsets.back_element(stream);
+    uint64_t const total_matches_64 = block_output_offsets.back_element(stream);
+    DBCOMPILER_EXPECTS(total_matches_64 <= std::numeric_limits<SizeType>::max(),
+                       "GenericInnerJoinProbeOperator output row count exceeds the SizeType range");
+    total_matches = static_cast<SizeType>(total_matches_64);
     probe_indices.resize(total_matches, stream);
     build_indices.resize(total_matches, stream);
 
     if (total_matches > 0) {
       // Pass 2: re-walk the same rows with the same grid and emit each pair into its block's
       // region.
-      SizeType* block_offsets_ptr = block_output_offsets.data();
+      uint64_t* block_offsets_ptr = block_output_offsets.data();
       SizeType* probe_indices_ptr = probe_indices.data();
       SizeType* build_indices_ptr = build_indices.data();
       void* emit_args[]           = {&probe_cols,

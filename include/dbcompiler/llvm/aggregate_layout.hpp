@@ -28,20 +28,21 @@ class Expression;
  * A partial accumulator is the storage unit aggregates actually fold rows into. Several output
  * aggregates can share one partial: `SUM(x)` and `AVG(x)` share the same `SUM`-of-x partial,
  * duplicate `MIN(x)` or `MAX(x)` aggregates can share their corresponding value partials, and
- * `COUNT(*)` and every `AVG` share the single `COUNT` partial.
+ * Equal `COUNT(column)` expressions share a partial; `COUNT(*)` and every currently supported
+ * non-nullable `AVG` share the row-count partial.
  */
 struct PartialAccumulator {
   enum class Kind {
     sum,    ///< Sum of `input`'s per-row value.
-    count,  ///< Count of rows in the group (stored i64-wide).
+    count,  ///< Count of rows or valid input values (stored i64-wide).
     min,    ///< Minimum of `input`'s per-row value.
     max,    ///< Maximum of `input`'s per-row value.
   };
 
   Kind kind;
-  /// For value partials (`sum`, `min`, `max`), the input expression whose per-row value is folded
-  /// into the state; `nullptr` for `count`. Held as a shared_ptr so the layout stays valid even if
-  /// it outlives the originating `AggregationNode`/aggregate vector.
+  /// Expression folded into the state. `count` uses null for COUNT(*) and a column reference for
+  /// COUNT(column). Held as a shared_ptr so the layout stays valid even if it outlives the
+  /// originating `AggregationNode`/aggregate vector.
   std::shared_ptr<Expression const> input;
 };
 
@@ -80,8 +81,9 @@ struct AggregateLayout {
  * @brief Builds the shared-state layout for a list of aggregates.
  *
  * Decomposes each aggregate into the partials it requires and deduplicates them: `SUM(e)` needs
- * one `sum` partial, `COUNT(*)` needs the single `count` partial, and `AVG(e)` needs both a
- * `sum` and the `count`. Value partials of the same kind are merged when their input
+ * one `sum` partial, `COUNT(*)` needs the row-count partial, `COUNT(column)` needs a validity-count
+ * partial for that column, and `AVG(e)` needs both a `sum` and the row count. Partials of the same
+ * kind are merged when their input
  * expressions are equivalent (see note below), so `SUM(x)` and `AVG(x)` collapse onto one slot.
  *
  * Expression equivalence is intentionally narrow for now: two `ColumnRefExpression`s match when

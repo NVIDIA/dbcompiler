@@ -18,6 +18,7 @@
 #include <dbcompiler/primitive/concatenate.hpp>
 #include <dbcompiler/primitive/hash_map.hpp>
 #include <dbcompiler/table/column.hpp>
+#include <dbcompiler/table/null_mask.hpp>
 #include <dbcompiler/table/table.hpp>
 #include <dbcompiler/utilities/helper.hpp>
 #include <dbcompiler/utilities/memory.hpp>
@@ -63,6 +64,51 @@ SizeType hash_table_capacity(SizeType total_build_rows)
   constexpr SizeType max_rows = (std::numeric_limits<SizeType>::max() - 1u) / 2u;
   DBCOMPILER_EXPECTS(total_build_rows <= max_rows, "join hash-map capacity exceeds SizeType");
   return 2 * total_build_rows + 1;
+}
+
+std::unique_ptr<Table> make_nullable_build_output(
+  Table const& build,
+  std::vector<SizeType> const& output_column_indices,
+  std::vector<DataType> const& output_column_types)
+{
+  if (output_column_indices.empty()) {
+    return std::make_unique<Table>(build.num_rows(), std::vector<std::unique_ptr<Column>>{});
+  }
+
+  if (build.num_columns() == 0) {
+    std::vector<std::unique_ptr<Column>> columns;
+    columns.reserve(output_column_types.size());
+    for (DataType const type : output_column_types) {
+      columns.push_back(
+        std::make_unique<Column>(type.with_nullability(true), /*num_rows=*/0, Buffer{}));
+    }
+    return std::make_unique<Table>(0, std::move(columns));
+  }
+
+  std::vector<std::unique_ptr<Column>> columns = build.view(output_column_indices)->release();
+  for (std::unique_ptr<Column>& column : columns) {
+    ColumnContents contents = column->release();
+    contents.type           = contents.type.with_nullability(true);
+    column                  = std::make_unique<Column>(std::move(contents));
+  }
+  return std::make_unique<Table>(build.num_rows(), std::move(columns));
+}
+
+std::unique_ptr<Table> make_null_row(std::vector<DataType> const& output_column_types,
+                                     rmm::cuda_stream_view stream,
+                                     rmm::device_async_resource_ref mr)
+{
+  std::vector<std::unique_ptr<Column>> columns;
+  columns.reserve(output_column_types.size());
+  for (DataType const type : output_column_types) {
+    DataType const nullable_type = type.with_nullability(true);
+    std::unique_ptr<Column> column =
+      Column::create_fixed_width_column(nullable_type, /*num_rows=*/1, stream, mr);
+    DBCOMPILER_CUDA_TRY(cudaMemsetAsync(column->mutable_validity(), 0, 1, stream.value()));
+    fill_sentinels(column->mutable_data(), column->validity(), 1, nullable_type.type_id(), stream);
+    columns.push_back(std::move(column));
+  }
+  return std::make_unique<Table>(1, std::move(columns));
 }
 
 }  // namespace
@@ -312,11 +358,13 @@ JoinBuildConcatenateOperator::JoinBuildConcatenateOperator(
   JoinBuildCodeContainer const* code,
   std::vector<SizeType> build_output_column_indices,
   std::vector<DataType> build_output_column_types,
-  bool enable_bloom_filter)
+  bool enable_bloom_filter,
+  bool append_null_output_row)
   : JoinBuildOperator(code,
                       std::move(build_output_column_indices),
                       std::move(build_output_column_types),
-                      enable_bloom_filter)
+                      enable_bloom_filter),
+    append_null_output_row_{append_null_output_row}
 {
 }
 
@@ -338,6 +386,15 @@ void JoinBuildConcatenateOperator::build_hash_table(std::vector<std::unique_ptr<
     concatenated_build_ = concatenate(std::move(to_concat), stream, mr);
   }
 
+  if (append_null_output_row_) {
+    std::vector<std::unique_ptr<Table>> output_parts;
+    output_parts.reserve(2);
+    output_parts.push_back(make_nullable_build_output(
+      *concatenated_build_, build_output_column_indices(), build_output_column_types()));
+    output_parts.push_back(make_null_row(build_output_column_types(), stream, mr));
+    build_output_with_null_row_ = concatenate(std::move(output_parts), stream, mr);
+  }
+
   total_build_rows_ = concatenated_build_->num_rows();
   capacity_         = hash_table_capacity(total_build_rows_);
   slots_            = hash_map::alloc_init_hash_map(capacity_, stream, mr);
@@ -354,6 +411,13 @@ void JoinBuildConcatenateOperator::build_hash_table(std::vector<std::unique_ptr<
 
 Table const* JoinBuildConcatenateOperator::concatenated_build() const
 { return concatenated_build_.get(); }
+
+Table const* JoinBuildConcatenateOperator::build_output_with_null_row() const
+{
+  DBCOMPILER_EXPECTS(build_output_with_null_row_ != nullptr,
+                     "JoinBuildConcatenateOperator has no build output with a NULL row");
+  return build_output_with_null_row_.get();
+}
 
 ColumnLayout const& JoinBuildConcatenateOperator::build_column_layout() const
 { return build_column_layout_; }

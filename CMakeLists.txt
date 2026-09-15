@@ -173,12 +173,13 @@ add_library(dbcompiler
   src/operator/anti_join/anti_join.cpp
   src/operator/inner_join/distinct_key_inner_join.cpp
   src/operator/inner_join/generic_inner_join.cpp
-  src/operator/inner_join/helper.cu
   src/operator/inner_join/probe_output.cpp
+  src/operator/outer_join/outer_join.cpp
   src/operator/global_groupby/global_groupby.cpp
   src/operator/groupby_common/helper.cpp
   src/operator/groupby_common/varlen_gather.cu
   src/operator/join_build/join_build.cpp
+  src/operator/join_common/block_offsets_scan.cu
   src/operator/join_common/mask_compaction.cu
   src/operator/join_common/routing_shim.cpp
   src/operator/local_groupby/local_groupby.cpp
@@ -296,6 +297,7 @@ set(DBCOMPILER_KERNEL_SOURCES
   src/operator/groupby_common/groupby_init_kernel_kv.cu
   src/operator/inner_join/distinct_key_inner_join_probe_kernel.cu
   src/operator/inner_join/generic_inner_join_kernel.cu
+  src/operator/outer_join/outer_join_probe_kernel.cu
   src/operator/join_build/join_build_kernel.cu
   src/operator/rle_inner_join/rle_distinct_key_inner_join_probe_kernel.cu
   src/operator/rle_semi_join/rle_semi_join_probe_kernel.cu
@@ -389,6 +391,8 @@ set_kernel_object_paths(DISTINCT_KEY_INNER_JOIN_PROBE
                         src/operator/inner_join/distinct_key_inner_join_probe_kernel.cu)
 set_kernel_object_paths(GENERIC_INNER_JOIN_PROBE
                         src/operator/inner_join/generic_inner_join_kernel.cu)
+set_kernel_object_paths(OUTER_JOIN_PROBE
+                        src/operator/outer_join/outer_join_probe_kernel.cu)
 set_kernel_object_paths(SORT_KERNEL src/operator/sort/sort_kernel.cu)
 
 target_compile_definitions(dbcompiler PRIVATE
@@ -450,6 +454,8 @@ target_compile_definitions(dbcompiler PRIVATE
   DISTINCT_KEY_INNER_JOIN_PROBE_RELOC_PATH="${DISTINCT_KEY_INNER_JOIN_PROBE_RELOC_PATH}"
   GENERIC_INNER_JOIN_PROBE_LTOIR_PATH="${GENERIC_INNER_JOIN_PROBE_LTOIR_PATH}"
   GENERIC_INNER_JOIN_PROBE_RELOC_PATH="${GENERIC_INNER_JOIN_PROBE_RELOC_PATH}"
+  OUTER_JOIN_PROBE_LTOIR_PATH="${OUTER_JOIN_PROBE_LTOIR_PATH}"
+  OUTER_JOIN_PROBE_RELOC_PATH="${OUTER_JOIN_PROBE_RELOC_PATH}"
   SORT_KERNEL_LTOIR_PATH="${SORT_KERNEL_LTOIR_PATH}"
   SORT_KERNEL_RELOC_PATH="${SORT_KERNEL_RELOC_PATH}")
 add_dependencies(dbcompiler dbcompiler_ltoir)

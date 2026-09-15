@@ -53,7 +53,9 @@ __global__ void compact_mask_kernel(uint8_t const* __restrict__ mask,
     BlockScan(scan_storage)
       .ExclusiveSum(static_cast<SizeType>(selected), thread_prefix, block_aggregate);
 
-    if (threadIdx.x == 0) { block_offset = atomicAdd(out_count, block_aggregate); }
+    if (threadIdx.x == 0) {
+      block_offset = block_aggregate == 0 ? 0 : atomicAdd(out_count, block_aggregate);
+    }
     __syncthreads();
 
     if (selected) { out_indices[block_offset + thread_prefix] = row_idx; }

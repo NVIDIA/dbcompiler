@@ -80,11 +80,17 @@ AggregateLayout build_aggregate_layout(std::vector<AggregationNode::Aggregate> c
     return static_cast<SizeType>(layout.partials.size() - 1);
   };
 
-  auto const get_or_add_count = [&]() -> SizeType {
+  auto const get_or_add_count = [&](std::shared_ptr<Expression const> const& input) -> SizeType {
     for (SizeType idx = 0; idx < static_cast<SizeType>(layout.partials.size()); ++idx) {
-      if (layout.partials[idx].kind == PartialAccumulator::Kind::count) { return idx; }
+      PartialAccumulator const& partial = layout.partials[idx];
+      if (partial.kind != PartialAccumulator::Kind::count) { continue; }
+      if (partial.input == nullptr && input == nullptr) { return idx; }
+      if (partial.input != nullptr && input != nullptr &&
+          expressions_equivalent(*partial.input, *input)) {
+        return idx;
+      }
     }
-    layout.partials.push_back(PartialAccumulator{PartialAccumulator::Kind::count, nullptr});
+    layout.partials.push_back(PartialAccumulator{PartialAccumulator::Kind::count, input});
     return static_cast<SizeType>(layout.partials.size() - 1);
   };
 
@@ -102,14 +108,20 @@ AggregateLayout build_aggregate_layout(std::vector<AggregationNode::Aggregate> c
         break;
       }
       case Fn::COUNT: {
-        SizeType const count_idx = get_or_add_count();
+        if (agg.expression_ != nullptr) {
+          DBCOMPILER_EXPECTS(
+            dynamic_cast<ColumnRefExpression const*>(agg.expression_.get()) != nullptr,
+            "COUNT(expr) currently requires a bare column reference",
+            NotImplementedError);
+        }
+        SizeType const count_idx = get_or_add_count(agg.expression_);
         layout.outputs.push_back(
           AggregateOutput{Fn::COUNT, unused_partial, count_idx, output_type});
         break;
       }
       case Fn::AVG: {
         SizeType const sum_idx   = get_or_add_value(PartialAccumulator::Kind::sum, agg.expression_);
-        SizeType const count_idx = get_or_add_count();
+        SizeType const count_idx = get_or_add_count(nullptr);
         layout.outputs.push_back(AggregateOutput{Fn::AVG, sum_idx, count_idx, output_type});
         break;
       }

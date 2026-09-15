@@ -90,7 +90,8 @@ class DualIndexAccess {
   /// Emits IR with type i1 of whether the current row is valid (not null) for column
   /// `column_ref_expr`. A column the access plan gave no validity slot -- which is exactly a
   /// column whose table type is not nullable -- has no mask to test and folds to the constant
-  /// `true` without emitting any control flow.
+  /// `true` without emitting any control flow. A position-list-backed column resolves the physical
+  /// row index before reading its underlying validity mask.
   [[nodiscard]] llvm::Value* emit_column_validity(llvm::IRBuilder<>& builder,
                                                   ColumnRefExpression const& column_ref_expr) const;
 

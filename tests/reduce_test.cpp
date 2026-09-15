@@ -1060,4 +1060,34 @@ TEST_F(ReduceTest, FinalizeIsSingleUse)
                dbcompiler::LogicError);
 }
 
+TEST_F(ReduceTest, CountNullablePositionedColumn)
+{
+  dbcompiler::DataType const nullable_int32{dbcompiler::DataType::INT32, /*nullable=*/true};
+  auto column = dbcompiler::test::make_int32_column_with_validity(
+    {10, dbcompiler::int32_null_sentinel, 30, dbcompiler::int32_null_sentinel},
+    {1, 0, 1, 0},
+    stream());
+  column->reindex(dbcompiler::test::make_pos_list({3, 2, 1, 0}, stream(), mr()));
+  std::unique_ptr<dbcompiler::Table> input = dbcompiler::test::single_col_table(std::move(column));
+
+  auto count_column = std::make_shared<dbcompiler::ColumnRefExpression>(0u, nullable_int32);
+  std::vector<dbcompiler::AggregationNode::Aggregate> const aggregates{
+    {nullptr, dbcompiler::AggregationNode::AggregateFunction::COUNT},
+    {count_column, dbcompiler::AggregationNode::AggregateFunction::COUNT}};
+  dbcompiler::ReduceBitcode bitcode =
+    dbcompiler::emit_reduce(nullptr, aggregates, input->column_descriptors());
+  dbcompiler::ReduceCodeContainer code{std::move(bitcode.aggregate_source)};
+  code.compile();
+  dbcompiler::ReduceOperator reduce(
+    &code, bitcode.state_size, bitcode.output_column_types, stream(), mr());
+
+  std::unique_ptr<dbcompiler::Table> ignored;
+  reduce.execute(std::move(input), ignored, stream(), mr());
+  reduce.finalize(stream(), mr());
+  std::unique_ptr<dbcompiler::Table> result = reduce.release_result();
+
+  EXPECT_EQ(read_int64_scalar(result->column(0), stream()), 4);
+  EXPECT_EQ(read_int64_scalar(result->column(1), stream()), 2);
+}
+
 }  // namespace

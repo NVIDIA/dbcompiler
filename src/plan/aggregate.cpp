@@ -39,12 +39,7 @@ DataType aggregate_output_type(AggregationNode::AggregateFunction function,
           throw NotImplementedError{"SUM aggregate supports INT32, INT64, or DECIMAL64 input only"};
       }
     }
-    case AggregateFunction::COUNT:
-      DBCOMPILER_EXPECTS(!input_type.has_value(),
-                         "COUNT(expr) is not implemented; only COUNT(*) (null expression) is "
-                         "supported",
-                         NotImplementedError);
-      return DataType{DataType::INT64};
+    case AggregateFunction::COUNT: return DataType{DataType::INT64};
     case AggregateFunction::AVG: {
       DBCOMPILER_EXPECTS(input_type.has_value(), "AVG aggregate requires an input expression");
       DataType const input = *input_type;

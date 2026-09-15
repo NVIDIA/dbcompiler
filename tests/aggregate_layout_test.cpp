@@ -51,6 +51,13 @@ AggregationNode::Aggregate max(std::shared_ptr<Expression const> expr)
 
 AggregationNode::Aggregate count_star() { return AggregationNode::Aggregate{nullptr, Fn::COUNT}; }
 
+AggregationNode::Aggregate count_column(SizeType column_idx)
+{
+  return AggregationNode::Aggregate{
+    std::make_shared<ColumnRefExpression>(column_idx, DataType{DataType::INT32, /*nullable=*/true}),
+    Fn::COUNT};
+}
+
 void expect_decimal(DataType type, int32_t expected_scale)
 {
   EXPECT_EQ(type.type_id(), DataType::DECIMAL64);
@@ -129,6 +136,20 @@ TEST(AggregateLayoutTest, CountSharedAcrossAvgsAndCountStar)
   EXPECT_EQ(layout.outputs[1].count_partial_idx, count_idx);
   EXPECT_EQ(layout.outputs[2].count_partial_idx, count_idx);  // COUNT(*) reuses it
   EXPECT_EQ(layout.partials[count_idx].kind, PartialAccumulator::Kind::count);
+}
+
+TEST(AggregateLayoutTest, CountColumnsUsePerExpressionPartials)
+{
+  auto const layout = dbcompiler::build_aggregate_layout(
+    {count_star(), count_column(2), count_column(2), count_column(3)});
+
+  ASSERT_EQ(layout.partials.size(), 3u);
+  EXPECT_EQ(layout.outputs[0].count_partial_idx, 0u);
+  EXPECT_EQ(layout.outputs[1].count_partial_idx, 1u);
+  EXPECT_EQ(layout.outputs[2].count_partial_idx, 1u);
+  EXPECT_EQ(layout.outputs[3].count_partial_idx, 2u);
+  EXPECT_EQ(layout.partials[0].input, nullptr);
+  EXPECT_NE(layout.partials[1].input, nullptr);
 }
 
 // The full Q1 aggregate set collapses to the 6 shared partials the hand-written fragments use.
@@ -243,6 +264,9 @@ TEST(AggregateOutputTypeTest, ReturnsTheEngineAggregateTypes)
   EXPECT_EQ(dbcompiler::aggregate_output_type(Fn::SUM, DataType{DataType::INT32}),
             DataType{DataType::INT64});
   EXPECT_EQ(dbcompiler::aggregate_output_type(Fn::COUNT, std::nullopt), DataType{DataType::INT64});
+  EXPECT_EQ(
+    dbcompiler::aggregate_output_type(Fn::COUNT, DataType{DataType::INT32, /*nullable=*/true}),
+    DataType{DataType::INT64});
   expect_decimal(
     dbcompiler::aggregate_output_type(Fn::AVG, DataType{DataType::DECIMAL64, /*scale=*/4}), 4);
   expect_decimal(
@@ -251,12 +275,10 @@ TEST(AggregateOutputTypeTest, ReturnsTheEngineAggregateTypes)
     dbcompiler::aggregate_output_type(Fn::MAX, DataType{DataType::DECIMAL64, /*scale=*/6}), 6);
 }
 
-TEST(AggregateOutputTypeTest, RejectsMissingUnexpectedAndNullableInputs)
+TEST(AggregateOutputTypeTest, RejectsMissingAndNullableValueInputs)
 {
   EXPECT_THROW((void)dbcompiler::aggregate_output_type(Fn::SUM, std::nullopt),
                dbcompiler::LogicError);
-  EXPECT_THROW((void)dbcompiler::aggregate_output_type(Fn::COUNT, DataType{DataType::INT32}),
-               dbcompiler::NotImplementedError);
   EXPECT_THROW((void)dbcompiler::aggregate_output_type(
                  Fn::AVG, DataType{DataType::DECIMAL64, /*scale=*/2, /*nullable=*/true}),
                dbcompiler::NotImplementedError);

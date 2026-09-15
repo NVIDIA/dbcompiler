@@ -31,6 +31,7 @@
 #include <dbcompiler/plan/filter.hpp>
 #include <dbcompiler/plan/inner_join.hpp>
 #include <dbcompiler/plan/materialize.hpp>
+#include <dbcompiler/plan/outer_join.hpp>
 #include <dbcompiler/plan/project.hpp>
 #include <dbcompiler/plan/reusable_materialize.hpp>
 #include <dbcompiler/plan/semi_join.hpp>
@@ -475,14 +476,17 @@ struct ReusableMaterialization {
                                        std::string_view consumer)
 { return "compile_plan: " + std::string{consumer} + " reads " + describe_column(plan, column_idx); }
 
-/// Refuses nullable encoded input before a consumer reaches backend-specific code generation.
+/// Refuses nullable value encodings and compressed position lists before code generation. A plain
+/// position list is supported because validity reads resolve it to the physical mask row.
 void validate_nullable_encoding_read(LoweredPlan const& plan,
                                      SizeType column_idx,
                                      std::string_view consumer)
 {
   ColumnDescriptor const& column = plan.columns[column_idx];
   ColumnEncoding const encoding  = column.encoding();
-  DBCOMPILER_EXPECTS(!column.type.nullable() || !encoding.is_encoded(),
+  bool const supported_nullable_shape =
+    column.value_spec->is_plain() && (!column.has_pos_list || column.pos_list_spec->is_plain());
+  DBCOMPILER_EXPECTS(!column.type.nullable() || supported_nullable_shape,
                      "compile_plan: " + std::string{consumer} + " cannot read nullable encoded " +
                        describe_column(plan, column_idx) + " (" + encoding.describe() + ")",
                      NotImplementedError);
@@ -906,6 +910,9 @@ class LoweringContext {
   [[nodiscard]] LoweredPlan lower_inner_join(
     InnerJoinNode const& inner_join,
     std::vector<SizeType> const* projected_column_indices = nullptr);
+  [[nodiscard]] LoweredPlan lower_outer_join(
+    OuterJoinNode const& outer_join,
+    std::vector<SizeType> const* projected_column_indices = nullptr);
   [[nodiscard]] LoweredPlan lower_singleton_join(SingletonJoinNode const& join);
 
   // Aggregation and sort lowering.
@@ -957,6 +964,9 @@ LoweredPlan LoweringContext::lower(PlanNode const& node)
   }
   if (InnerJoinNode const* inner_join = dynamic_cast<InnerJoinNode const*>(&node)) {
     return lower_inner_join(*inner_join);
+  }
+  if (OuterJoinNode const* outer_join = dynamic_cast<OuterJoinNode const*>(&node)) {
+    return lower_outer_join(*outer_join);
   }
   if (SingletonJoinNode const* singleton_join = dynamic_cast<SingletonJoinNode const*>(&node)) {
     return lower_singleton_join(*singleton_join);
@@ -1297,6 +1307,9 @@ LoweredPlan LoweringContext::lower_project(ProjectNode const& project)
     // would retain unused output columns in the endpoint.
     if (InnerJoinNode const* inner_join = dynamic_cast<InnerJoinNode const*>(&project.input())) {
       return lower_inner_join(*inner_join, &column_indices);
+    }
+    if (OuterJoinNode const* outer_join = dynamic_cast<OuterJoinNode const*>(&project.input())) {
+      return lower_outer_join(*outer_join, &column_indices);
     }
     if (SemiJoinNode const* semi_join = dynamic_cast<SemiJoinNode const*>(&project.input());
         semi_join != nullptr && semi_join->build_strategy() == JoinBuildStrategy::build_left) {
@@ -1945,6 +1958,208 @@ LoweredPlan LoweringContext::lower_inner_join(InnerJoinNode const& inner_join,
     SizeType const physical_right_column_idx =
       static_cast<SizeType>(std::distance(right_output_indices.begin(), found));
     physical_projection.push_back(num_left_columns + physical_right_column_idx);
+  }
+  if (is_identity_projection(physical_projection, physical_output.columns.size())) {
+    return physical_output;
+  }
+  append_operator(physical_output, std::make_unique<ProjectBlueprint>(physical_projection));
+  return select_columns(std::move(physical_output), physical_projection);
+}
+
+LoweredPlan LoweringContext::lower_outer_join(OuterJoinNode const& outer_join,
+                                              std::vector<SizeType> const* projected_column_indices)
+{
+  JoinBuildStrategy const build_strategy = outer_join.resolved_build_strategy();
+  bool const build_is_left               = build_strategy == JoinBuildStrategy::build_left;
+  bool const probe_is_left               = !build_is_left;
+  bool const preserve_left               = outer_join.join_type() == OuterJoinType::left;
+  bool const preserve_probe              = probe_is_left == preserve_left;
+
+  // Pipeline IDs impose execution order, so lower the chosen build before the probe.
+  std::optional<LoweredPlan> left_storage;
+  std::optional<LoweredPlan> right_storage;
+  if (build_is_left) {
+    left_storage.emplace(ensure_open(lower(outer_join.left())));
+    right_storage.emplace(ensure_open(lower(outer_join.right())));
+  } else {
+    right_storage.emplace(ensure_open(lower(outer_join.right())));
+    left_storage.emplace(ensure_open(lower(outer_join.left())));
+  }
+  LoweredPlan left  = std::move(*left_storage);
+  LoweredPlan right = std::move(*right_storage);
+  validate_join_inputs(outer_join, left, right);
+
+  SizeType const num_left_columns  = left.columns.size();
+  SizeType const num_right_columns = right.columns.size();
+  SizeType const num_join_columns  = num_left_columns + num_right_columns;
+  std::vector<SizeType> logical_projection;
+  if (projected_column_indices == nullptr) {
+    logical_projection.resize(num_join_columns);
+    std::iota(logical_projection.begin(), logical_projection.end(), SizeType{0});
+  } else {
+    validate_projection(*projected_column_indices, num_join_columns);
+    logical_projection = *projected_column_indices;
+  }
+
+  LoweredPlan& build = build_is_left ? left : right;
+  LoweredPlan& probe = probe_is_left ? left : right;
+  std::vector<SizeType> build_output_indices;
+  for (SizeType const logical_column_idx : logical_projection) {
+    bool const column_is_left = logical_column_idx < num_left_columns;
+    if (column_is_left != build_is_left) { continue; }
+    build_output_indices.push_back(column_is_left ? logical_column_idx
+                                                  : logical_column_idx - num_left_columns);
+  }
+
+  normalize_concatenated_build_columns(build, "outer join build");
+  if (!preserve_probe) {
+    // The non-preserved probe side becomes nullable in the output. Existing compressed column
+    // representations reject nullable metadata, so make every carried probe column dense first.
+    std::vector<SizeType> probe_column_indices(probe.columns.size());
+    std::iota(probe_column_indices.begin(), probe_column_indices.end(), SizeType{0});
+    materialize_if_needed(
+      probe,
+      build_materialize_requests(probe_column_indices,
+                                 MaterializationTarget{AccessClass::plain, RowLayout::dense}),
+      "outer join nullable probe output");
+  }
+
+  ColumnRefCollector probe_reads;
+  probe_reads.collect(probe_is_left ? outer_join.left_keys() : outer_join.right_keys());
+  probe_reads.collect(outer_join.residual_predicate(),
+                      probe_is_left ? ExpressionInputSide::left : ExpressionInputSide::right);
+  prepare_columns_for_codegen(probe, probe_reads.column_indices(), "outer join probe input");
+
+  TmaPreloadConfig const& build_preload =
+    build_is_left ? outer_join.left_preload() : outer_join.right_preload();
+  TmaPreloadConfig const& probe_preload =
+    probe_is_left ? outer_join.left_preload() : outer_join.right_preload();
+  reject_tma_preload(
+    build_preload, "outer join", "the configured side is buffered instead of probed");
+  validate_tma_preload(
+    probe, probe_preload, probe_reads.column_indices(), "outer join probe input");
+
+  EqualityJoinBitcode bitcode =
+    emit_equality_join(outer_join.left_keys(),
+                       outer_join.right_keys(),
+                       outer_join.residual_predicate(),
+                       left.columns,
+                       right.columns,
+                       probe_is_left ? JoinProbeSide::left : JoinProbeSide::right,
+                       probe_preload.columns);
+  NvvmSource build_hasher_source =
+    build_is_left ? std::move(bitcode.left_hasher_source) : std::move(bitcode.right_hasher_source);
+  NvvmSource probe_hasher_source =
+    probe_is_left ? std::move(bitcode.left_hasher_source) : std::move(bitcode.right_hasher_source);
+
+  std::vector<DataType> build_output_types;
+  build_output_types.reserve(build_output_indices.size());
+  for (SizeType const column_idx : build_output_indices) {
+    build_output_types.push_back(build.columns[column_idx].type);
+  }
+  std::vector<PipelineId> const build_provenance = collect_input_dependencies(build);
+  finish_pipeline(
+    build,
+    std::make_unique<JoinBuildBlueprint>(std::move(build_hasher_source),
+                                         build_is_left ? JoinBuildSide::left : JoinBuildSide::right,
+                                         JoinBuildBlueprint::Layout::concatenate,
+                                         build_output_indices,
+                                         build_output_types,
+                                         build_provenance,
+                                         /*append_null_output_row=*/preserve_probe),
+    /*retained_provenance=*/{});
+
+  std::vector<DataType> const probe_output_types     = column_types(probe.columns);
+  std::vector<PipelineId> const probe_dependencies   = collect_input_dependencies(probe);
+  std::unique_ptr<OperatorBlueprint> probe_blueprint = std::make_unique<OuterJoinProbeBlueprint>(
+    std::move(probe_hasher_source),
+    std::move(bitcode.predicate_source),
+    probe_is_left ? JoinBuildSide::left : JoinBuildSide::right,
+    build.pipeline_id,
+    preserve_probe,
+    outer_join.strategy(),
+    probe_output_types,
+    probe_dependencies,
+    probe_preload.tile_rows);
+
+  PipelineId output_pipeline_id;
+  if (preserve_probe) {
+    append_operator(probe, std::move(probe_blueprint));
+    output_pipeline_id = probe.pipeline_id;
+  } else {
+    // The sink buffers matched output chunks, including their probe-side storage, until the final
+    // source emits them. Keep every owner and cache pin alive through that endpoint.
+    promote_cached_buffers(probe, CachedBufferReleaseClass::escaping);
+    finish_pipeline(probe, std::move(probe_blueprint), probe_dependencies);
+    output_pipeline_id = pipeline_builder_.start(
+      std::make_unique<OuterJoinBuildPreservedEmitBlueprint>(build.pipeline_id, probe.pipeline_id));
+  }
+
+  std::vector<ColumnDescriptor> physical_columns = std::move(probe.columns);
+  for (ColumnDescriptor& column : physical_columns) {
+    column.has_pos_list  = true;
+    column.pos_list_spec = plain_spec();
+    if (!preserve_probe) { column.type = column.type.with_nullability(true); }
+  }
+  SizeType const num_probe_columns = physical_columns.size();
+  physical_columns.reserve(num_probe_columns + build_output_indices.size());
+  for (SizeType const column_idx : build_output_indices) {
+    ColumnDescriptor column = build.columns[column_idx];
+    column.has_pos_list     = true;
+    column.pos_list_spec    = plain_spec();
+    if (preserve_probe) { column.type = column.type.with_nullability(true); }
+    physical_columns.push_back(std::move(column));
+  }
+
+  std::vector<std::vector<PipelineId>> output_provenance;
+  if (preserve_probe) {
+    output_provenance = std::move(probe.column_provenance);
+  } else {
+    output_provenance.resize(num_probe_columns, std::vector<PipelineId>{probe.pipeline_id});
+  }
+  output_provenance.insert(output_provenance.end(),
+                           build_output_indices.size(),
+                           std::vector<PipelineId>{build.pipeline_id});
+
+  std::vector<std::vector<CachedBufferOrigin>> output_cached_buffer_provenance =
+    std::move(probe.cached_buffer_provenance);
+  if (!output_cached_buffer_provenance.empty()) {
+    for (std::vector<CachedBufferOrigin>& origins : output_cached_buffer_provenance) {
+      remove_cached_buffers(origins, pos_list_buffer);
+    }
+    output_cached_buffer_provenance.insert(output_cached_buffer_provenance.end(),
+                                           build_output_indices.size(),
+                                           std::vector<CachedBufferOrigin>{});
+  }
+
+  std::vector<std::string> physical_names = std::move(probe.column_names);
+  physical_names.resize(num_probe_columns);
+  std::vector<std::string> const build_names =
+    select_column_names(build.column_names, build_output_indices);
+  physical_names.insert(physical_names.end(), build_names.begin(), build_names.end());
+
+  LoweredPlan physical_output{output_pipeline_id,
+                              std::move(physical_columns),
+                              std::move(output_provenance),
+                              std::move(physical_names),
+                              std::move(output_cached_buffer_provenance)};
+
+  std::vector<SizeType> physical_projection;
+  physical_projection.reserve(logical_projection.size());
+  for (SizeType const logical_column_idx : logical_projection) {
+    bool const column_is_left = logical_column_idx < num_left_columns;
+    SizeType const side_column_idx =
+      column_is_left ? logical_column_idx : logical_column_idx - num_left_columns;
+    if (column_is_left == probe_is_left) {
+      physical_projection.push_back(side_column_idx);
+      continue;
+    }
+    auto const found =
+      std::find(build_output_indices.begin(), build_output_indices.end(), side_column_idx);
+    DBCOMPILER_EXPECTS(found != build_output_indices.end(),
+                       "compile_plan: projected outer-join column was not built");
+    physical_projection.push_back(num_probe_columns + static_cast<SizeType>(std::distance(
+                                                        build_output_indices.begin(), found)));
   }
   if (is_identity_projection(physical_projection, physical_output.columns.size())) {
     return physical_output;

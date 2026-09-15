@@ -26,6 +26,8 @@ from dbcompiler.expression import (
 
 JoinBuildStrategy = dbcompiler._native.JoinBuildStrategy
 InnerJoinStrategy = dbcompiler._native.InnerJoinStrategy
+OuterJoinType = dbcompiler._native.OuterJoinType
+OuterJoinStrategy = dbcompiler._native.OuterJoinStrategy
 GroupbyHashFunction = dbcompiler._native.GroupbyHashFunction
 
 #: Rows a node stages per bulk copy when it does not ask for a different tile size.
@@ -211,9 +213,9 @@ def max(expression: Expression) -> Aggregate:  # noqa: A001 - mirrors SQL MAX
     return Aggregate(dbcompiler._native.AggregateFunction.MAX, expression)
 
 
-def count() -> Aggregate:
-    """COUNT(*): counts rows in the group."""
-    return Aggregate(dbcompiler._native.AggregateFunction.COUNT)
+def count(expression: Expression | None = None) -> Aggregate:
+    """Count rows for ``COUNT(*)`` or non-NULL values for ``COUNT(column)``."""
+    return Aggregate(dbcompiler._native.AggregateFunction.COUNT, expression)
 
 
 def _resolve_preload_columns(
@@ -572,6 +574,71 @@ class InnerJoinNode(PlanNode):
                 _validate_tile_rows(tile_rows),
             ),
             left.output_columns + right.output_columns,
+        )
+
+
+class OuterJoinNode(PlanNode):
+    """Emit matches plus NULL-extended rows from the preserved input.
+
+    ``join_type`` fixes the logical LEFT/RIGHT semantics. ``build_strategy`` is an optional
+    physical override; ``None`` builds the non-preserved side. ``DISTINCT_BUILD_KEYS`` is a faster
+    strategy that requires unique equality keys on the resolved build side. Both build strategies
+    preserve the same output schema and row set.
+    """
+
+    __slots__ = ()
+
+    def __init__(
+        self,
+        left: PlanNode,
+        right: PlanNode,
+        left_keys: Iterable[Expression],
+        right_keys: Iterable[Expression],
+        residual_predicate: Expression | None = None,
+        join_type: OuterJoinType = OuterJoinType.LEFT,
+        build_strategy: JoinBuildStrategy | None = None,
+        strategy: OuterJoinStrategy = OuterJoinStrategy.GENERIC,
+        left_preload_columns: Iterable[str | int] | None = None,
+        right_preload_columns: Iterable[str | int] | None = None,
+        tile_rows: int = DEFAULT_PRELOAD_TILE_ROWS,
+    ):
+        native_left_keys, native_right_keys, native_predicate = _build_join_expressions(
+            "OuterJoinNode",
+            left,
+            right,
+            left_keys,
+            right_keys,
+            residual_predicate,
+        )
+        super().__init__(
+            dbcompiler._native.outer_join_node(
+                left._native,
+                right._native,
+                native_left_keys,
+                native_right_keys,
+                native_predicate,
+                join_type,
+                build_strategy,
+                strategy,
+                _resolve_preload_columns(left, left_preload_columns, "left_preload_columns"),
+                _resolve_preload_columns(right, right_preload_columns, "right_preload_columns"),
+                _validate_tile_rows(tile_rows),
+            ),
+            tuple(
+                OutputColumn(
+                    column.name,
+                    dbcompiler._native.make_data_type(
+                        column.data_type.type_id,
+                        scale=column.data_type.scale,
+                        nullable=True,
+                    ),
+                )
+                if (join_type == OuterJoinType.LEFT and not is_left)
+                or (join_type == OuterJoinType.RIGHT and is_left)
+                else column
+                for is_left, columns in ((True, left.output_columns), (False, right.output_columns))
+                for column in columns
+            ),
         )
 
 

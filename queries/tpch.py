@@ -542,6 +542,7 @@ def _registered_query_factories() -> dict[int, QueryFactory]:
             tpch_q10,
             tpch_q11,
             tpch_q12,
+            tpch_q13,
             tpch_q14,
             tpch_q15,
             tpch_q16,
@@ -565,6 +566,7 @@ def _registered_query_factories() -> dict[int, QueryFactory]:
         import tpch_q10
         import tpch_q11
         import tpch_q12
+        import tpch_q13
         import tpch_q14
         import tpch_q15
         import tpch_q16
@@ -588,6 +590,7 @@ def _registered_query_factories() -> dict[int, QueryFactory]:
         10: tpch_q10.build_query,
         11: tpch_q11.build_query,
         12: tpch_q12.build_query,
+        13: tpch_q13.build_query,
         14: tpch_q14.build_query,
         15: tpch_q15.build_query,
         16: tpch_q16.build_query,

@@ -884,7 +884,10 @@ def run_query(
     device_cache_percent_of_pool = (
         default_device_cache_percent_of_pool if device_cache_enabled else 0
     )
-    session = dbc.Session(device_cache_percent_of_pool=device_cache_percent_of_pool)
+    session = dbc.Session(
+        device_cache_percent_of_pool=device_cache_percent_of_pool,
+        use_rmm_pool=input_location == "file",
+    )
     query = factories[query_number](
         make_query_builder(
             query_number,

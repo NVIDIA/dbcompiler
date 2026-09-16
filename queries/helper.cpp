@@ -130,7 +130,15 @@ MemoryResources make_query_mr(InputLocation input_location)
   DBCOMPILER_CUDA_TRY(cudaFree(nullptr));
 
   std::size_t const pool_bytes = device_memory_pool_size();
-  auto device_pool             = std::make_unique<DevicePool>(pool_bytes);
+  std::unique_ptr<rmm::mr::cuda_memory_resource> device_mr;
+  std::unique_ptr<rmm::mr::device_memory_resource> device_pool;
+  if (input_location == InputLocation::file) {
+    device_mr   = std::make_unique<rmm::mr::cuda_memory_resource>();
+    device_pool = std::make_unique<rmm::mr::pool_memory_resource<rmm::mr::cuda_memory_resource>>(
+      device_mr.get(), pool_bytes, pool_bytes);
+  } else {
+    device_pool = std::make_unique<CappedCudaAsyncMemoryResource>(pool_bytes);
+  }
 
   rmm::mr::set_current_device_resource_ref(*device_pool);
   rmm::device_async_resource_ref const scratch{*device_pool};
@@ -167,7 +175,8 @@ MemoryResources make_query_mr(InputLocation input_location)
     }
   }
 
-  return MemoryResources{std::move(device_pool),
+  return MemoryResources{std::move(device_mr),
+                         std::move(device_pool),
                          std::move(host_mr),
                          std::move(host_pool),
                          std::move(pinned_mr),

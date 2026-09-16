@@ -51,6 +51,7 @@
 #include <cudf/table/table.hpp>
 
 #include <rmm/cuda_stream_view.hpp>
+#include <rmm/mr/cuda_memory_resource.hpp>
 #include <rmm/mr/failure_callback_resource_adaptor.hpp>
 #include <rmm/mr/pinned_host_memory_resource.hpp>
 #include <rmm/mr/pool_memory_resource.hpp>
@@ -153,10 +154,12 @@ dbcompiler::TmaPreloadConfig make_preload_config(std::vector<SizeType> preload_c
  */
 class Session {
  public:
-  using DevicePool                  = dbcompiler::CappedCudaAsyncMemoryResource;
-  using CacheEvictingDeviceResource = rmm::mr::failure_callback_resource_adaptor<DevicePool>;
+  using CacheEvictingDeviceResource =
+    rmm::mr::failure_callback_resource_adaptor<rmm::mr::device_memory_resource>;
 
-  Session(int32_t pool_percent_of_total_memory, int32_t device_cache_percent_of_pool)
+  Session(int32_t pool_percent_of_total_memory,
+          int32_t device_cache_percent_of_pool,
+          bool use_rmm_pool)
   {
     DBCOMPILER_CUDA_TRY(cudaFree(nullptr));
     dbcompiler::initialize_jit_compiler();
@@ -164,9 +167,15 @@ class Session {
                        "Session: device_cache_percent_of_pool must be between 0 and 100");
     std::size_t const pool_bytes =
       dbcompiler::percent_of_total_device_memory(pool_percent_of_total_memory);
-    // Independent cache evictions can fragment a free-list pool. A capped CUDA async pool
-    // retains freed memory for reuse while limiting the session's device-memory consumption.
-    pool_mr_ = std::make_unique<DevicePool>(pool_bytes);
+    // File scans show better performance with RMM's free-list pool. Keep CUDA async for the other
+    // input modes, where independent device-cache evictions can fragment a free-list pool.
+    if (use_rmm_pool) {
+      cuda_mr_ = std::make_unique<rmm::mr::cuda_memory_resource>();
+      pool_mr_ = std::make_unique<rmm::mr::pool_memory_resource<rmm::mr::cuda_memory_resource>>(
+        cuda_mr_.get(), pool_bytes, pool_bytes);
+    } else {
+      pool_mr_ = std::make_unique<dbcompiler::CappedCudaAsyncMemoryResource>(pool_bytes);
+    }
 
     // Construct the cache before the adaptor that calls it.
     // A zero percentage disables access through `input_cache()`. Note that a zero cache budget
@@ -309,7 +318,9 @@ class Session {
     staging_mr_.emplace(*pinned_pool_);
   }
 
-  std::unique_ptr<DevicePool> pool_mr_;
+  // The upstream CUDA resource must outlive the RMM pool that borrows it.
+  std::unique_ptr<rmm::mr::cuda_memory_resource> cuda_mr_;
+  std::unique_ptr<rmm::mr::device_memory_resource> pool_mr_;
   std::unique_ptr<CacheEvictingDeviceResource> device_mr_;
   // Both null until a host-resident table is loaded; the pool then outlives the tables in it.
   std::unique_ptr<dbcompiler::THPHostMemoryResource> host_mr_;
@@ -960,9 +971,10 @@ NB_MODULE(_native, m)
 
   // ----------------------------------------------------------------------------- Session / query
   nb::class_<Session>(m, "Session")
-    .def(nb::init<int32_t, int32_t>(),
+    .def(nb::init<int32_t, int32_t, bool>(),
          "pool_percent_of_total_memory"_a = 90,
-         "device_cache_percent_of_pool"_a = 80)
+         "device_cache_percent_of_pool"_a = 80,
+         "use_rmm_pool"_a                 = false)
     .def("cache_stats",
          [](Session& self) {
            dbcompiler::DeviceInputCacheStats const stats = self.cache_stats();

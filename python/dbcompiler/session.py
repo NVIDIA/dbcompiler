@@ -162,6 +162,8 @@ class Session:
         self,
         pool_percent_of_total_memory: int = 90,
         device_cache_percent_of_pool: int = 80,
+        *,
+        use_rmm_pool: bool = False,
     ):
         """Configure the device-memory pool and input-cache budget.
 
@@ -172,9 +174,11 @@ class Session:
                 cached for :class:`~dbcompiler.plan.TableScanNode`. Set to 0 to disable caching.
                 Pinned entries cannot be evicted, so this value must leave enough pool capacity for
                 query scratch.
+            use_rmm_pool: Use RMM's pool_memory_resource. The TPC-H runner enables this only for
+                file input.
         """
         self._core = dbcompiler._native.Session(
-            pool_percent_of_total_memory, device_cache_percent_of_pool
+            pool_percent_of_total_memory, device_cache_percent_of_pool, use_rmm_pool
         )
 
     def cache_stats(self) -> dict[str, int]:

@@ -22,6 +22,8 @@
 #include <dbcompiler/utilities/nvtx.hpp>
 
 #include <rmm/cuda_stream_view.hpp>
+#include <rmm/mr/cuda_memory_resource.hpp>
+#include <rmm/mr/device_memory_resource.hpp>
 #include <rmm/mr/pinned_host_memory_resource.hpp>
 #include <rmm/mr/pool_memory_resource.hpp>
 #include <rmm/resource_ref.hpp>
@@ -101,13 +103,11 @@ struct CmdArguments {
   dbcompiler::SizeType column_idx);
 
 /**
- * @brief Returns 90% of the current device's total memory, rounded up to 256 bytes.
+ * @brief Returns 90% of the current device's total memory, rounded down to 256 bytes.
  *
  * @return Pool size in bytes.
  */
 [[nodiscard]] std::size_t device_memory_pool_size();
-
-using DevicePool = CappedCudaAsyncMemoryResource;
 
 /**
  * @brief Owns the memory resources a query uses and exposes its scratch/storage references.
@@ -120,7 +120,9 @@ using DevicePool = CappedCudaAsyncMemoryResource;
  * table buffers.
  */
 struct MemoryResources {
-  std::unique_ptr<DevicePool> device_pool;
+  /// Upstream allocator for the file-input device pool. Null for other input modes.
+  std::unique_ptr<rmm::mr::cuda_memory_resource> device_mr;
+  std::unique_ptr<rmm::mr::device_memory_resource> device_pool;
   /// Host THP resource and its non-growing pool. Both null unless host input storage was requested.
   std::unique_ptr<THPHostMemoryResource> host_mr;
   std::unique_ptr<rmm::mr::pool_memory_resource<THPHostMemoryResource>> host_pool;
@@ -140,7 +142,9 @@ struct MemoryResources {
 /**
  * @brief Builds the device memory pool and, for host input, the host memory pool.
  *
- * Installs the device pool as the current device resource.
+ * File input uses RMM's free-list pool. Other modes use a CUDA async pool. Both pools reserve and
+ * cap their capacity at 90% of total device memory. Installs the device pool as the current device
+ * resource.
  *
  * @param[in] input_location Where the input table is stored: device, host, or file.
  *

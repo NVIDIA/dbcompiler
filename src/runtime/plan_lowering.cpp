@@ -848,7 +848,8 @@ class LoweringContext {
   [[nodiscard]] LoweredPlan lower_table_scan(TableScanNode const& scan);
   void materialize_if_needed(LoweredPlan& input,
                              std::vector<MaterializeRequest> const& requests,
-                             std::string_view consumer);
+                             std::string_view consumer,
+                             std::vector<BufferRelocationRequest> relocation_requests = {});
 
   // prepare_columns_for_codegen() ensures selected columns have physical layouts that generated
   // row-at-a-time code can read by:
@@ -1067,9 +1068,11 @@ LoweredPlan LoweringContext::lower_table_scan(TableScanNode const& scan)
                      std::move(cached_buffer_provenance)};
 }
 
-void LoweringContext::materialize_if_needed(LoweredPlan& input,
-                                            std::vector<MaterializeRequest> const& requests,
-                                            std::string_view consumer)
+void LoweringContext::materialize_if_needed(
+  LoweredPlan& input,
+  std::vector<MaterializeRequest> const& requests,
+  std::string_view consumer,
+  std::vector<BufferRelocationRequest> relocation_requests)
 {
   std::vector<MaterializeRequest> required;
   for (MaterializeRequest const& request : requests) {
@@ -1091,11 +1094,13 @@ void LoweringContext::materialize_if_needed(LoweredPlan& input,
                          "compile_plan: one materialization cannot produce two exact row layouts");
     }
   }
-  if (required.empty()) { return; }
+  // Relocation is independent of layout and must survive even when nothing needs decoding.
+  if (required.empty() && relocation_requests.empty()) { return; }
   // Record the current owners before updating output provenance. Materialization may detach the
   // output columns, but the gather still reads the original buffers during this pipeline.
-  append_operator(
-    input, std::make_unique<MaterializeBlueprint>(required, collect_input_dependencies(input)));
+  append_operator(input,
+                  std::make_unique<MaterializeBlueprint>(
+                    required, collect_input_dependencies(input), std::move(relocation_requests)));
   update_materialized_descriptors(input, required, consumer);
 }
 
@@ -1153,11 +1158,20 @@ LoweredPlan LoweringContext::lower_materialize(MaterializeNode const& materializ
                          " is out of range of its input schema (" +
                          std::to_string(input.columns.size()) + " columns)");
   }
+  std::vector<BufferRelocationRequest> relocations;
+  for (SizeType const column_idx : materialize.relocate_column_indices()) {
+    DBCOMPILER_EXPECTS(column_idx < input.columns.size(),
+                       "compile_plan: relocate column index " + std::to_string(column_idx) +
+                         " is out of range of its input schema (" +
+                         std::to_string(input.columns.size()) + " columns)");
+    relocations.push_back(BufferRelocationRequest{column_idx, all_buffers});
+  }
   materialize_if_needed(
     input,
     build_materialize_requests(materialize.column_indices(),
                                MaterializationTarget{AccessClass::plain, RowLayout::dense}),
-    "materialization");
+    "materialization",
+    std::move(relocations));
   return input;
 }
 

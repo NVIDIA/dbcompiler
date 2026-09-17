@@ -24,46 +24,62 @@
 namespace dbcompiler {
 
 /**
- * @brief Resolves selected input columns without changing the logical result.
+ * @brief Relocates and materializes selected input columns without changing the logical result.
  *
- * The node preserves row count, row order, schema, and values. It is an explicit physical hint:
- * selected columns are made dense at this point by resolving position lists and decoding any
- * supported encoded values. This trades a copy now for cheaper repeated downstream access.
+ * The node preserves row count, row order, schema, and values. Relocation first copies all buffers
+ * of its selected columns into the execution memory resource, including string character storage.
+ * It preserves encodings and position lists and reuses buffers already in that resource.
+ * Materialization then makes its selected columns dense and plain by resolving position lists and
+ * decoding supported encoded values. Either selection can be empty, and the selections may overlap.
  */
 class MaterializeNode : public PlanNode {
  public:
   /**
-   * @brief Constructs a materialization boundary over `input`.
+   * @brief Constructs a relocation and materialization boundary over `input`.
    *
    * Column positions are validated against the input schema by `compile_plan`, where that schema
    * is available.
    *
-   * @param[in] input          Input plan node.
-   * @param[in] column_indices Zero-based positions of columns to materialize.
+   * @param[in] input                   Input plan node.
+   * @param[in] column_indices          Zero-based positions of columns to materialize.
+   * @param[in] relocate_column_indices Zero-based positions of columns to relocate first.
    *
-   * @throw LogicError if `input` is null, no columns are selected, or a position is duplicated.
+   * @throw LogicError if `input` is null, both selections are empty, or a selection has duplicates.
    */
-  MaterializeNode(std::shared_ptr<PlanNode const> input, std::vector<SizeType> column_indices)
-    : input_{std::move(input)}, column_indices_{std::move(column_indices)}
+  MaterializeNode(std::shared_ptr<PlanNode const> input,
+                  std::vector<SizeType> column_indices,
+                  std::vector<SizeType> relocate_column_indices = {})
+    : input_{std::move(input)},
+      column_indices_{std::move(column_indices)},
+      relocate_column_indices_{std::move(relocate_column_indices)}
   {
     DBCOMPILER_EXPECTS(input_ != nullptr, "MaterializeNode input must not be null");
-    DBCOMPILER_EXPECTS(!column_indices_.empty(), "MaterializeNode must select at least one column");
-    for (SizeType column_idx = 0; column_idx < column_indices_.size(); ++column_idx) {
-      DBCOMPILER_EXPECTS(
-        std::find(column_indices_.begin(),
-                  column_indices_.begin() + column_idx,
-                  column_indices_[column_idx]) == column_indices_.begin() + column_idx,
-        "MaterializeNode column positions must be unique");
-    }
+    DBCOMPILER_EXPECTS(!column_indices_.empty() || !relocate_column_indices_.empty(),
+                       "MaterializeNode must select at least one column");
+    auto validate_unique = [](std::vector<SizeType> const& selected_columns) {
+      for (SizeType column_idx = 0; column_idx < selected_columns.size(); ++column_idx) {
+        DBCOMPILER_EXPECTS(
+          std::find(selected_columns.begin(),
+                    selected_columns.begin() + column_idx,
+                    selected_columns[column_idx]) == selected_columns.begin() + column_idx,
+          "MaterializeNode column positions must be unique within each selection");
+      }
+    };
+    validate_unique(column_indices_);
+    validate_unique(relocate_column_indices_);
   }
 
   [[nodiscard]] PlanNode const& input() const { return *input_; }
 
   [[nodiscard]] std::vector<SizeType> const& column_indices() const { return column_indices_; }
 
+  [[nodiscard]] std::vector<SizeType> const& relocate_column_indices() const
+  { return relocate_column_indices_; }
+
  private:
   std::shared_ptr<PlanNode const> input_;
   std::vector<SizeType> column_indices_;
+  std::vector<SizeType> relocate_column_indices_;
 };
 
 }  // namespace dbcompiler

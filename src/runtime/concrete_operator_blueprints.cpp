@@ -183,17 +183,16 @@ std::unique_ptr<Operator> FilterBlueprint::make_operator(RunContext const& /* co
 { return std::make_unique<FilterOperator>(code_.get(), tile_rows_); }
 
 MaterializeBlueprint::MaterializeBlueprint(std::vector<MaterializeRequest> materialize_requests,
-                                           std::vector<PipelineId> input_storage_dependencies)
+                                           std::vector<PipelineId> input_storage_dependencies,
+                                           std::vector<BufferRelocationRequest> relocation_requests)
   : materialize_requests_{std::move(materialize_requests)},
+    relocation_requests_{std::move(relocation_requests)},
     input_storage_dependencies_{std::move(input_storage_dependencies)}
 {
 }
 
 std::unique_ptr<Operator> MaterializeBlueprint::make_operator(RunContext const& /* context */) const
-{
-  return std::make_unique<MaterializeOperator>(std::vector<BufferRelocationRequest>{},
-                                               materialize_requests_);
-}
+{ return std::make_unique<MaterializeOperator>(relocation_requests_, materialize_requests_); }
 
 std::vector<PipelineId> MaterializeBlueprint::execution_dependencies() const
 { return input_storage_dependencies_; }

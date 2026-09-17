@@ -150,7 +150,8 @@ class FilterBlueprint : public OperatorBlueprint {
 class MaterializeBlueprint : public OperatorBlueprint {
  public:
   MaterializeBlueprint(std::vector<MaterializeRequest> materialize_requests,
-                       std::vector<PipelineId> input_storage_dependencies);
+                       std::vector<PipelineId> input_storage_dependencies,
+                       std::vector<BufferRelocationRequest> relocation_requests = {});
 
   [[nodiscard]] std::unique_ptr<Operator> make_operator(RunContext const& context) const override;
   [[nodiscard]] InputRetention input_retention(SizeType /*input_column_idx*/) const override
@@ -159,6 +160,7 @@ class MaterializeBlueprint : public OperatorBlueprint {
 
  private:
   std::vector<MaterializeRequest> materialize_requests_;
+  std::vector<BufferRelocationRequest> relocation_requests_;
   std::vector<PipelineId> input_storage_dependencies_;
 };
 

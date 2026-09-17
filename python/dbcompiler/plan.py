@@ -280,11 +280,15 @@ class FilterNode(PlanNode):
 
 
 class MaterializeNode(PlanNode):
-    """Resolve selected columns while preserving rows, order, values, and schema.
+    """Relocate and materialize columns while preserving rows, order, values, and schema.
 
-    Materialization is a physical tuning hint. It can make repeated downstream access cheaper by
-    replacing position-list-backed or encoded values with dense columns, at the cost of copying
-    those values at this point in the plan.
+    ``relocate_columns`` first fetches all buffers of its selected columns, including string
+    character storage, into device memory. It preserves their encodings and position lists and
+    reuses buffers already in the execution memory resource.
+
+    ``columns`` then selects columns to make dense and plain by resolving position lists and
+    decoding values. Either selection can be empty, and the selections may overlap. Both arguments
+    accept column names or zero-based input positions.
     """
 
     __slots__ = ()
@@ -292,15 +296,24 @@ class MaterializeNode(PlanNode):
     def __init__(
         self,
         input: PlanNode,  # noqa: A002 - mirrors the C++ parameter name
-        columns: Iterable[str | int],
+        columns: Iterable[str | int] = (),
+        *,
+        relocate_columns: Iterable[str | int] = (),
     ):
         column_indices = [input.column_index(column) for column in columns]
-        if not column_indices:
+        relocate_column_indices = [input.column_index(column) for column in relocate_columns]
+        if not column_indices and not relocate_column_indices:
             raise ValueError("MaterializeNode must select at least one column")
-        if len(set(column_indices)) != len(column_indices):
-            raise ValueError("MaterializeNode columns must be unique")
+        for argument_name, indices in (
+            ("columns", column_indices),
+            ("relocate_columns", relocate_column_indices),
+        ):
+            if len(set(indices)) != len(indices):
+                raise ValueError(f"MaterializeNode {argument_name} must be unique")
         super().__init__(
-            dbcompiler._native.materialize_node(input._native, column_indices),
+            dbcompiler._native.materialize_node(
+                input._native, column_indices, relocate_column_indices
+            ),
             input.output_columns,
         )
 

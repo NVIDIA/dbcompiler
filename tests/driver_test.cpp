@@ -1084,6 +1084,12 @@ TEST_F(DriverTest, RejectsInvalidColumnsAgainstCatalog)
     bad_materialize_column, nullptr, aggregates, keys, AggregationNode::Tuning{}};
   EXPECT_THROW((void)compile_plan(materialized_bad_index, catalog), LogicError);
 
+  auto bad_relocate_column =
+    std::make_shared<MaterializeNode>(scan, std::vector<SizeType>{}, std::vector<SizeType>{2});
+  AggregationNode const relocated_bad_index{
+    bad_relocate_column, nullptr, aggregates, keys, AggregationNode::Tuning{}};
+  EXPECT_THROW((void)compile_plan(relocated_bad_index, catalog), LogicError);
+
   ProjectNode const bad_project_column{scan, {2}};
   EXPECT_THROW((void)compile_plan(bad_project_column, catalog), LogicError);
 }
@@ -1390,6 +1396,11 @@ TEST_F(DriverTest, MaterializeNodeValidatesLocally)
   EXPECT_THROW(MaterializeNode(nullptr, {0}), LogicError);
   EXPECT_THROW(MaterializeNode(scan, {}), LogicError);
   EXPECT_THROW(MaterializeNode(scan, {0, 0}), LogicError);
+  EXPECT_THROW(MaterializeNode(scan, {}, {0, 0}), LogicError);
+  EXPECT_THROW(MaterializeNode(scan, {0, 0}, {1}), LogicError);
+  EXPECT_NO_THROW(MaterializeNode(scan, {}, {0}));
+  EXPECT_NO_THROW(MaterializeNode(scan, {0}, {0}));
+  EXPECT_NO_THROW(MaterializeNode(scan, {0}, {1}));
 }
 
 TEST_F(DriverTest, ReusableMaterializeNodeValidatesLocally)

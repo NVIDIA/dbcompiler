@@ -36,6 +36,7 @@ def build_query(
     orders_scan = builder.scan(
         "orders", ["o_custkey", "o_orderkey", "o_comment"]
     )
+    orders_scan = dbc.MaterializeNode(orders_scan, relocate_columns=["o_comment"])
     qualifying_orders = dbc.FilterNode(
         orders_scan,
         ~orders_scan.column("o_comment").string_match("special", "requests"),

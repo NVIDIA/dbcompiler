@@ -10,18 +10,24 @@
  * its affiliates is strictly prohibited.
  */
 
+#include "../src/runtime/plan_lowering.hpp"
 #include "test_utils.hpp"
 
+#include <dbcompiler/catalog.hpp>
 #include <dbcompiler/error.hpp>
 #include <dbcompiler/operator/base.hpp>
 #include <dbcompiler/operator/materialize.hpp>
 #include <dbcompiler/operator/result_emitter.hpp>
 #include <dbcompiler/operator/reusable_materialize.hpp>
+#include <dbcompiler/plan/materialize.hpp>
+#include <dbcompiler/plan/sort.hpp>
+#include <dbcompiler/plan/table_scan.hpp>
 #include <dbcompiler/utilities/memory.hpp>
 
 #include <rmm/cuda_stream.hpp>
 #include <rmm/device_buffer.hpp>
 #include <rmm/mr/device_memory_resource.hpp>
+#include <rmm/mr/pinned_host_memory_resource.hpp>
 
 #include <cuda_runtime.h>
 
@@ -62,6 +68,146 @@ class MaterializeOperatorTest : public dbcompiler::test::TestWithRmm {
 
   rmm::device_async_resource_ref pool_ref() { return pool_; }
 };
+
+// Inspect the streaming output before the terminal sort can make its own device copy. This
+// catches a fetch being removed during lowering just because the input already has a plain layout.
+TEST_F(MaterializeOperatorTest, MaterializeNodeFetchesOnlySelectedColumnBuffers)
+{
+  rmm::mr::pinned_host_memory_resource host_mr;
+  std::vector<std::string> const comments{
+    "", "short", "special requests", "requests before special", "ordinary longer comment"};
+
+  for (bool const host_input : {false, true}) {
+    std::vector<std::unique_ptr<Column>> columns;
+    columns.push_back(make_int32_column({0, 1, 2, 3, 4}, stream()));
+    columns.push_back(make_string_column(comments, stream(), mr()));
+    std::unique_ptr<Table> partition = dbcompiler::test::make_table(std::move(columns));
+    if (host_input) { partition = partition->copy(stream(), host_mr); }
+    stream().synchronize();
+    Table const* const source = partition.get();
+    Catalog catalog;
+    catalog.register_table(
+      "comments", {{"key", DataType{DataType::INT32}}, {"comment", DataType{DataType::STRING}}});
+    catalog.append_partition("comments", std::move(partition));
+
+    for (bool const fetch_comment : {false, true}) {
+      SCOPED_TRACE(::testing::Message()
+                   << "host_input=" << host_input << " fetch_comment=" << fetch_comment);
+      auto scan =
+        std::make_shared<TableScanNode>("comments", std::vector<std::string>{"key", "comment"});
+      auto materialized = std::make_shared<MaterializeNode>(
+        scan,
+        fetch_comment ? std::vector<SizeType>{} : std::vector<SizeType>{1},
+        fetch_comment ? std::vector<SizeType>{1} : std::vector<SizeType>{});
+      SortNode const plan{materialized, {{0}}};
+      std::vector<Pipeline> pipelines = PlanLowering{catalog}.lower(plan);
+      ASSERT_EQ(pipelines.size(), 1u);
+      RunContext const context{&catalog, std::nullopt, {}, stream(), mr(), nullptr, nullptr};
+
+      for (int run_idx = 0; run_idx < 2; ++run_idx) {
+        std::unique_ptr<Table> output;
+        for (std::unique_ptr<OperatorBlueprint> const& blueprint : pipelines[0].operators) {
+          if (blueprint->is_pipeline_sink()) { break; }
+          std::unique_ptr<Operator> op = blueprint->make_operator(context);
+          std::unique_ptr<Table> input = std::move(output);
+          ASSERT_EQ(op->execute(std::move(input), output, stream(), mr()), OperatorState::finished);
+        }
+        stream().synchronize();
+        ASSERT_NE(output, nullptr);
+        EXPECT_EQ(output->column(0)->data(), source->column(0)->data());
+        Column const* const comment = output->column(1);
+        bool const fetched          = host_input && fetch_comment;
+        EXPECT_EQ(comment->data() != source->column(1)->data(), fetched);
+        EXPECT_EQ(comment->varlen() != source->column(1)->varlen(), fetched);
+        cudaMemoryType const expected_type =
+          host_input && !fetch_comment ? cudaMemoryTypeHost : cudaMemoryTypeDevice;
+        for (void const* buffer : {comment->data(), comment->varlen()}) {
+          cudaPointerAttributes attributes{};
+          DBCOMPILER_CUDA_TRY(cudaPointerGetAttributes(&attributes, buffer));
+          EXPECT_EQ(attributes.type, expected_type);
+        }
+        EXPECT_EQ(read_strings(comment, output->num_rows(), stream(), mr()), comments);
+      }
+    }
+  }
+}
+
+TEST_F(MaterializeOperatorTest, MaterializeNodeRelocatesAndResolvesIndependentSelections)
+{
+  rmm::mr::pinned_host_memory_resource host_mr;
+  std::vector<int32_t> const values{100, 120, 130, 140};
+  std::vector<std::string> const comments{"short", "long comment", "another comment", ""};
+  std::vector<std::unique_ptr<Column>> columns;
+  columns.push_back(make_int32_column({0, 1, 2, 3}, stream()));
+  columns.push_back(make_for_bitpack_int32_column(values, stream(), mr()));
+  columns.push_back(make_string_column(comments, stream(), mr()));
+  std::unique_ptr<Table> partition = dbcompiler::test::make_table(std::move(columns));
+  partition                        = partition->copy(stream(), host_mr);
+  stream().synchronize();
+  Table const* const source = partition.get();
+  Catalog catalog;
+  catalog.register_table(
+    "records",
+    {{"key", DataType{DataType::INT32}},
+     {"value", DataType{DataType::INT32}, {for_bitpack_spec(), false, plain_spec()}},
+     {"comment", DataType{DataType::STRING}}});
+  catalog.append_partition("records", std::move(partition));
+
+  struct Selection {
+    std::vector<SizeType> materialize_columns;
+    std::vector<SizeType> relocate_columns;
+  };
+  std::vector<Selection> const selections{{{}, {1}}, {{1}, {}}, {{1}, {2}}, {{1}, {1, 2}}};
+  for (Selection const& selection : selections) {
+    SCOPED_TRACE(::testing::Message()
+                 << "materialize=" << ::testing::PrintToString(selection.materialize_columns)
+                 << " relocate=" << ::testing::PrintToString(selection.relocate_columns));
+    auto scan = std::make_shared<TableScanNode>(
+      "records", std::vector<std::string>{"key", "value", "comment"});
+    auto materialized = std::make_shared<MaterializeNode>(
+      scan, selection.materialize_columns, selection.relocate_columns);
+    SortNode const plan{materialized, {{0}}};
+    std::vector<Pipeline> pipelines = PlanLowering{catalog}.lower(plan);
+    ASSERT_EQ(pipelines.size(), 1u);
+    RunContext const context{&catalog, std::nullopt, {}, stream(), mr(), nullptr, nullptr};
+
+    // Stop at the explicit node so the sort's own decoding cannot hide a fetch-only regression.
+    std::unique_ptr<Table> output;
+    bool reached_materialize = false;
+    for (std::unique_ptr<OperatorBlueprint> const& blueprint : pipelines[0].operators) {
+      if (blueprint->is_pipeline_sink()) { break; }
+      std::unique_ptr<Operator> op = blueprint->make_operator(context);
+      std::unique_ptr<Table> input = std::move(output);
+      ASSERT_EQ(op->execute(std::move(input), output, stream(), mr()), OperatorState::finished);
+      if (dynamic_cast<MaterializeOperator*>(op.get()) != nullptr) {
+        reached_materialize = true;
+        break;
+      }
+    }
+    stream().synchronize();
+    ASSERT_TRUE(reached_materialize);
+    ASSERT_NE(output, nullptr);
+    EXPECT_EQ(output->column(0)->data(), source->column(0)->data());
+    Column* const value = output->column(1);
+    EXPECT_TRUE(value->data_memory_resource() == mr());
+    EXPECT_EQ(value->data_spec().kind(),
+              selection.materialize_columns.empty() ? CodecKind::for_bitpack : CodecKind::plain);
+    EXPECT_EQ(source->column(1)->data_spec().kind(), CodecKind::for_bitpack);
+
+    bool const fetch_comment =
+      std::find(selection.relocate_columns.begin(), selection.relocate_columns.end(), 2u) !=
+      selection.relocate_columns.end();
+    Column const* const comment = output->column(2);
+    EXPECT_EQ(comment->data() != source->column(2)->data(), fetch_comment);
+    EXPECT_EQ(comment->varlen() != source->column(2)->varlen(), fetch_comment);
+    EXPECT_EQ(comment->data_memory_resource() == mr(), fetch_comment);
+    EXPECT_EQ(comment->varlen_memory_resource() == mr(), fetch_comment);
+    EXPECT_EQ(read_strings(comment, output->num_rows(), stream(), mr()), comments);
+
+    value->materialize(stream(), mr(), MaterializationTarget{AccessClass::plain, RowLayout::dense});
+    EXPECT_EQ(read_int32_column(value, output->num_rows(), stream()), values);
+  }
+}
 
 // Forwards to an upstream resource and records the stream of every deallocation routed through
 // it, so tests can observe which stream `relocate` releases replaced storage on.

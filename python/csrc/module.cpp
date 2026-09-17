@@ -871,12 +871,15 @@ NB_MODULE(_native, m)
 
   m.def(
     "materialize_node",
-    [](PyPlanNode const& input, std::vector<dbcompiler::SizeType> column_indices) {
-      return PyPlanNode{
-        std::make_shared<dbcompiler::MaterializeNode>(input.node, std::move(column_indices))};
+    [](PyPlanNode const& input,
+       std::vector<dbcompiler::SizeType> column_indices,
+       std::vector<dbcompiler::SizeType> relocate_column_indices) {
+      return PyPlanNode{std::make_shared<dbcompiler::MaterializeNode>(
+        input.node, std::move(column_indices), std::move(relocate_column_indices))};
     },
     "input"_a,
-    "column_indices"_a);
+    "column_indices"_a,
+    "relocate_column_indices"_a = std::vector<SizeType>{});
 
   m.def(
     "reusable_materialize_node",

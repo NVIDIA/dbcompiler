@@ -219,7 +219,7 @@ For each consumer, lowering compares both fields of its `MaterializationTarget` 
 - Consumers of raw buffers ask for dense plain values. Sort keeps an existing position list only when its values are already plain and merely decodes the position-list codec; otherwise it asks for dense plain values. An RLE semi-join asks for searchable codecs with dense layout because its run-oriented input has no position list.
 - Row-selecting operators preserve carried value encodings but require each retained position list to support composition.
 
-A column-reference collector limits generated-expression demands to referenced columns, so columns merely carried through those operators keep their encoding. An explicit `MaterializeNode` requests dense plain values.
+A column-reference collector limits generated-expression demands to referenced columns, so columns merely carried through those operators keep their encoding. An explicit `MaterializeNode` requests dense plain values for its materialization selection.
 
 ## The run-oriented semi/anti join
 

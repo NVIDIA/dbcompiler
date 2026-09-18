@@ -13,7 +13,7 @@
 #pragma once
 
 #include <dbcompiler/plan/aggregate.hpp>
-#include <dbcompiler/plan/outer_join.hpp>
+#include <dbcompiler/plan/join.hpp>
 
 #include <memory>
 #include <optional>
@@ -51,14 +51,13 @@ struct GroupJoinTuning {
 /**
  * @brief Counts matching non-preserved rows directly into unique preserved-key groups.
  *
- * This physical plan node combines a preserved outer join with a grouped COUNT. The preserved
- * equality keys must be unique, and `group_keys` must be the same preserved columns as the
- * equality keys in the same order. Every aggregate must be COUNT(*) or COUNT of a bare column from
- * the non-preserved side. COUNT(*) counts actual matching rows, never the synthetic padding of an
- * outer-join rewrite.
+ * This physical plan node combines a left outer join with a grouped COUNT. The left equality keys
+ * must be unique, and `group_keys` must be the same left columns as the equality keys in the same
+ * order. Every aggregate must be COUNT(*) or COUNT of a bare column from the right side. COUNT(*)
+ * counts actual matching rows, never the synthetic padding of an outer-join rewrite.
  *
- * The output schema is `group_keys` followed by the COUNT results. Every preserved row emits one
- * group; a row with no matching non-preserved tuple contributes zero.
+ * The output schema is `group_keys` followed by the COUNT results. Every left row emits one group;
+ * a row with no matching right tuple contributes zero.
  */
 class DistinctBuildKeyGroupJoinNode : public EqualityJoinNode {
  public:
@@ -69,10 +68,9 @@ class DistinctBuildKeyGroupJoinNode : public EqualityJoinNode {
                                 std::vector<std::shared_ptr<Expression const>> group_keys,
                                 std::vector<AggregationNode::Aggregate> aggregates,
                                 std::shared_ptr<Expression const> residual_predicate = nullptr,
-                                OuterJoinType join_type        = OuterJoinType::left,
-                                TmaPreloadConfig left_preload  = {},
-                                TmaPreloadConfig right_preload = {},
-                                GroupJoinTuning tuning         = {})
+                                TmaPreloadConfig left_preload                        = {},
+                                TmaPreloadConfig right_preload                       = {},
+                                GroupJoinTuning tuning                               = {})
     : EqualityJoinNode{"DistinctBuildKeyGroupJoinNode",
                        std::move(left),
                        std::move(right),
@@ -83,7 +81,6 @@ class DistinctBuildKeyGroupJoinNode : public EqualityJoinNode {
                        std::move(right_preload)},
       group_keys_{std::move(group_keys)},
       aggregates_{std::move(aggregates)},
-      join_type_{join_type},
       tuning_{std::move(tuning)}
   {
     DBCOMPILER_EXPECTS(!group_keys_.empty(),
@@ -102,8 +99,6 @@ class DistinctBuildKeyGroupJoinNode : public EqualityJoinNode {
   [[nodiscard]] std::vector<AggregationNode::Aggregate> const& aggregates() const
   { return aggregates_; }
 
-  [[nodiscard]] OuterJoinType join_type() const { return join_type_; }
-
   [[nodiscard]] GroupJoinStrategy strategy() const { return tuning_.strategy; }
 
   [[nodiscard]] GroupJoinTuning const& tuning() const { return tuning_; }
@@ -111,7 +106,6 @@ class DistinctBuildKeyGroupJoinNode : public EqualityJoinNode {
  private:
   std::vector<std::shared_ptr<Expression const>> group_keys_;
   std::vector<AggregationNode::Aggregate> aggregates_;
-  OuterJoinType join_type_;
   GroupJoinTuning tuning_;
 };
 

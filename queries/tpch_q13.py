@@ -55,7 +55,6 @@ def build_query(
             aggregates=[
                 dbc.count(qualifying_orders.column("o_orderkey")).alias("c_count")
             ],
-            join_type=dbc.OuterJoinType.LEFT,
             strategy=group_join_strategy,
             preaggregate_hash_function=dbc.GroupbyHashFunction.IDENTITY,
             preaggregate_cardinality_upper_bound=customer,
@@ -67,12 +66,11 @@ def build_query(
                 if outer_join_build_strategy == dbc.JoinBuildStrategy.BUILD_LEFT
                 else dbc.OuterJoinStrategy.GENERIC
             )
-        customer_orders = dbc.OuterJoinNode(
+        customer_orders = dbc.LeftOuterJoinNode(
             left=customer,
             right=qualifying_orders,
             left_keys=[customer.column("c_custkey")],
             right_keys=[qualifying_orders.column("o_custkey")],
-            join_type=dbc.OuterJoinType.LEFT,
             build_strategy=outer_join_build_strategy,
             strategy=outer_join_strategy,
         )

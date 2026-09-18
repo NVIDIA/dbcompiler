@@ -26,7 +26,6 @@ from dbcompiler.expression import (
 
 JoinBuildStrategy = dbcompiler._native.JoinBuildStrategy
 InnerJoinStrategy = dbcompiler._native.InnerJoinStrategy
-OuterJoinType = dbcompiler._native.OuterJoinType
 OuterJoinStrategy = dbcompiler._native.OuterJoinStrategy
 GroupJoinStrategy = dbcompiler._native.GroupJoinStrategy
 GroupbyHashFunction = dbcompiler._native.GroupbyHashFunction
@@ -591,13 +590,12 @@ class InnerJoinNode(PlanNode):
         )
 
 
-class OuterJoinNode(PlanNode):
-    """Emit matches plus NULL-extended rows from the preserved input.
+class LeftOuterJoinNode(PlanNode):
+    """Emit matches plus NULL-extended rows for every unmatched left row.
 
-    ``join_type`` fixes the logical LEFT/RIGHT semantics. ``build_strategy`` is an optional
-    physical override; ``None`` builds the non-preserved side. ``DISTINCT_BUILD_KEYS`` is a faster
-    strategy that requires unique equality keys on the resolved build side. Both build strategies
-    preserve the same output schema and row set.
+    ``build_strategy`` is an optional physical override; ``None`` builds the non-preserved right
+    side. ``DISTINCT_BUILD_KEYS`` is a faster strategy that requires unique equality keys on the
+    resolved build side. Both build strategies preserve the same output schema and row set.
     """
 
     __slots__ = ()
@@ -609,7 +607,6 @@ class OuterJoinNode(PlanNode):
         left_keys: Iterable[Expression],
         right_keys: Iterable[Expression],
         residual_predicate: Expression | None = None,
-        join_type: OuterJoinType = OuterJoinType.LEFT,
         build_strategy: JoinBuildStrategy | None = None,
         strategy: OuterJoinStrategy = OuterJoinStrategy.GENERIC,
         left_preload_columns: Iterable[str | int] | None = None,
@@ -617,7 +614,7 @@ class OuterJoinNode(PlanNode):
         tile_rows: int = DEFAULT_PRELOAD_TILE_ROWS,
     ):
         native_left_keys, native_right_keys, native_predicate = _build_join_expressions(
-            "OuterJoinNode",
+            "LeftOuterJoinNode",
             left,
             right,
             left_keys,
@@ -625,20 +622,20 @@ class OuterJoinNode(PlanNode):
             residual_predicate,
         )
         super().__init__(
-            dbcompiler._native.outer_join_node(
+            dbcompiler._native.left_outer_join_node(
                 left._native,
                 right._native,
                 native_left_keys,
                 native_right_keys,
                 native_predicate,
-                join_type,
                 build_strategy,
                 strategy,
                 _resolve_preload_columns(left, left_preload_columns, "left_preload_columns"),
                 _resolve_preload_columns(right, right_preload_columns, "right_preload_columns"),
                 _validate_tile_rows(tile_rows),
             ),
-            tuple(
+            left.output_columns
+            + tuple(
                 OutputColumn(
                     column.name,
                     dbcompiler._native.make_data_type(
@@ -647,27 +644,23 @@ class OuterJoinNode(PlanNode):
                         nullable=True,
                     ),
                 )
-                if (join_type == OuterJoinType.LEFT and not is_left)
-                or (join_type == OuterJoinType.RIGHT and is_left)
-                else column
-                for is_left, columns in ((True, left.output_columns), (False, right.output_columns))
-                for column in columns
+                for column in right.output_columns
             ),
         )
 
 
 class DistinctBuildKeyGroupJoinNode(PlanNode):
-    """Group matching non-preserved rows directly by unique keys on the preserved side.
+    """Group matching right rows directly by unique keys on the left side.
 
-    This physical node combines a preserved outer join with grouped COUNT aggregates. The
-    preserved equality keys must be unique, and ``group_keys`` must name those same columns in the
-    same order. Aggregates may be ``COUNT(*)`` or reference bare columns from the non-preserved
-    side. ``COUNT(*)`` counts actual matching rows and produces zero for an unmatched preserved
-    row. Value aggregates are not supported.
+    This physical node combines a left outer join with grouped COUNT aggregates. The left equality
+    keys must be unique, and ``group_keys`` must name those same columns in the same order.
+    Aggregates may be ``COUNT(*)`` or reference bare columns from the right side. ``COUNT(*)``
+    counts actual matching rows and produces zero for an unmatched left row. Value aggregates are
+    not supported.
 
-    ``PREAGGREGATE`` first aggregates the non-preserved input into a packed hash table and probes
-    that table directly with unique preserved keys. Its hash function and optional cardinality
-    upper bound configure only that strategy.
+    ``PREAGGREGATE`` first aggregates the right input into a packed hash table and probes that table
+    directly with unique left keys. Its hash function and optional cardinality upper bound
+    configure only that strategy.
     """
 
     __slots__ = ()
@@ -681,7 +674,6 @@ class DistinctBuildKeyGroupJoinNode(PlanNode):
         group_keys: Iterable[Expression],
         aggregates: Iterable[Aggregate],
         residual_predicate: Expression | None = None,
-        join_type: OuterJoinType = OuterJoinType.LEFT,
         left_preload_columns: Iterable[str | int] | None = None,
         right_preload_columns: Iterable[str | int] | None = None,
         tile_rows: int = DEFAULT_PRELOAD_TILE_ROWS,
@@ -705,15 +697,13 @@ class DistinctBuildKeyGroupJoinNode(PlanNode):
             right_keys,
             residual_predicate,
         )
-        build = left if join_type == OuterJoinType.LEFT else right
-        probe = right if join_type == OuterJoinType.LEFT else left
         group_key_list = list(group_keys)
         aggregate_list = list(aggregates)
         group_builder = _NativeExpressionBuilder(
-            {build: dbcompiler._native.ExpressionInputSide.UNSCOPED}
+            {left: dbcompiler._native.ExpressionInputSide.UNSCOPED}
         )
         probe_builder = _NativeExpressionBuilder(
-            {probe: dbcompiler._native.ExpressionInputSide.UNSCOPED}
+            {right: dbcompiler._native.ExpressionInputSide.UNSCOPED}
         )
         native_group_keys = [
             group_builder.build(key, f"group-join key at position {key_idx}")
@@ -740,7 +730,6 @@ class DistinctBuildKeyGroupJoinNode(PlanNode):
                 native_group_keys,
                 native_aggregates,
                 native_predicate,
-                join_type,
                 _resolve_preload_columns(left, left_preload_columns, "left_preload_columns"),
                 _resolve_preload_columns(right, right_preload_columns, "right_preload_columns"),
                 _validate_tile_rows(tile_rows),

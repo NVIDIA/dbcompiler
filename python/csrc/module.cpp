@@ -30,8 +30,8 @@
 #include <dbcompiler/plan/filter.hpp>
 #include <dbcompiler/plan/group_join.hpp>
 #include <dbcompiler/plan/inner_join.hpp>
+#include <dbcompiler/plan/left_outer_join.hpp>
 #include <dbcompiler/plan/materialize.hpp>
-#include <dbcompiler/plan/outer_join.hpp>
 #include <dbcompiler/plan/project.hpp>
 #include <dbcompiler/plan/reusable_materialize.hpp>
 #include <dbcompiler/plan/semi_join.hpp>
@@ -665,10 +665,6 @@ NB_MODULE(_native, m)
     .value("GENERIC", dbcompiler::InnerJoinStrategy::generic)
     .value("DISTINCT_RIGHT_KEYS", dbcompiler::InnerJoinStrategy::distinct_right_keys);
 
-  nb::enum_<dbcompiler::OuterJoinType>(m, "OuterJoinType")
-    .value("LEFT", dbcompiler::OuterJoinType::left)
-    .value("RIGHT", dbcompiler::OuterJoinType::right);
-
   nb::enum_<dbcompiler::OuterJoinStrategy>(m, "OuterJoinStrategy")
     .value("GENERIC", dbcompiler::OuterJoinStrategy::generic)
     .value("DISTINCT_BUILD_KEYS", dbcompiler::OuterJoinStrategy::distinct_build_keys);
@@ -838,25 +834,23 @@ NB_MODULE(_native, m)
     "tile_rows"_a                 = dbcompiler::default_preload_tile_rows);
 
   m.def(
-    "outer_join_node",
+    "left_outer_join_node",
     [](PyPlanNode const& left,
        PyPlanNode const& right,
        std::vector<PyExpression> const& left_keys,
        std::vector<PyExpression> const& right_keys,
        std::optional<PyExpression> const& residual_predicate,
-       dbcompiler::OuterJoinType join_type,
        std::optional<dbcompiler::JoinBuildStrategy> build_strategy,
        dbcompiler::OuterJoinStrategy strategy,
        std::vector<SizeType> left_preload_columns,
        std::vector<SizeType> right_preload_columns,
        SizeType tile_rows) {
-      return PyPlanNode{std::make_shared<dbcompiler::OuterJoinNode>(
+      return PyPlanNode{std::make_shared<dbcompiler::LeftOuterJoinNode>(
         left.node,
         right.node,
         unwrap_expressions(left_keys),
         unwrap_expressions(right_keys),
         residual_predicate ? residual_predicate->expression : nullptr,
-        join_type,
         build_strategy,
         strategy,
         make_preload_config(std::move(left_preload_columns), tile_rows),
@@ -867,7 +861,6 @@ NB_MODULE(_native, m)
     "left_keys"_a,
     "right_keys"_a,
     "residual_predicate"_a.none() = nb::none(),
-    "join_type"_a                 = dbcompiler::OuterJoinType::left,
     "build_strategy"_a.none()     = nb::none(),
     "strategy"_a                  = dbcompiler::OuterJoinStrategy::generic,
     "left_preload_columns"_a      = std::vector<SizeType>{},
@@ -883,7 +876,6 @@ NB_MODULE(_native, m)
        std::vector<PyExpression> const& group_keys,
        std::vector<PyAggregate> const& aggregates,
        std::optional<PyExpression> const& residual_predicate,
-       dbcompiler::OuterJoinType join_type,
        std::vector<SizeType> left_preload_columns,
        std::vector<SizeType> right_preload_columns,
        SizeType tile_rows,
@@ -903,7 +895,6 @@ NB_MODULE(_native, m)
         unwrap_expressions(group_keys),
         std::move(core_aggregates),
         residual_predicate ? residual_predicate->expression : nullptr,
-        join_type,
         make_preload_config(std::move(left_preload_columns), tile_rows),
         make_preload_config(std::move(right_preload_columns), tile_rows),
         dbcompiler::GroupJoinTuning{.strategy                   = strategy,
@@ -918,7 +909,6 @@ NB_MODULE(_native, m)
     "group_keys"_a,
     "aggregates"_a,
     "residual_predicate"_a.none()  = nb::none(),
-    "join_type"_a                  = dbcompiler::OuterJoinType::left,
     "left_preload_columns"_a       = std::vector<SizeType>{},
     "right_preload_columns"_a      = std::vector<SizeType>{},
     "tile_rows"_a                  = dbcompiler::default_preload_tile_rows,

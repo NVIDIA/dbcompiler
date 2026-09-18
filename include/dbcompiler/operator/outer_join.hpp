@@ -16,7 +16,7 @@
 #include <dbcompiler/operator/base.hpp>
 #include <dbcompiler/operator/inner_join.hpp>
 #include <dbcompiler/operator/join_build.hpp>
-#include <dbcompiler/plan/outer_join.hpp>
+#include <dbcompiler/plan/left_outer_join.hpp>
 #include <dbcompiler/table/table.hpp>
 #include <dbcompiler/types.hpp>
 

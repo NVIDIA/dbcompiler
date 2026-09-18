@@ -32,8 +32,8 @@
 #include <dbcompiler/plan/filter.hpp>
 #include <dbcompiler/plan/group_join.hpp>
 #include <dbcompiler/plan/inner_join.hpp>
+#include <dbcompiler/plan/left_outer_join.hpp>
 #include <dbcompiler/plan/materialize.hpp>
-#include <dbcompiler/plan/outer_join.hpp>
 #include <dbcompiler/plan/project.hpp>
 #include <dbcompiler/plan/reusable_materialize.hpp>
 #include <dbcompiler/plan/semi_join.hpp>
@@ -913,8 +913,8 @@ class LoweringContext {
   [[nodiscard]] LoweredPlan lower_inner_join(
     InnerJoinNode const& inner_join,
     std::vector<SizeType> const* projected_column_indices = nullptr);
-  [[nodiscard]] LoweredPlan lower_outer_join(
-    OuterJoinNode const& outer_join,
+  [[nodiscard]] LoweredPlan lower_left_outer_join(
+    LeftOuterJoinNode const& outer_join,
     std::vector<SizeType> const* projected_column_indices = nullptr);
   [[nodiscard]] LoweredPlan lower_preaggregated_group_join(
     DistinctBuildKeyGroupJoinNode const& group_join);
@@ -971,8 +971,8 @@ LoweredPlan LoweringContext::lower(PlanNode const& node)
   if (InnerJoinNode const* inner_join = dynamic_cast<InnerJoinNode const*>(&node)) {
     return lower_inner_join(*inner_join);
   }
-  if (OuterJoinNode const* outer_join = dynamic_cast<OuterJoinNode const*>(&node)) {
-    return lower_outer_join(*outer_join);
+  if (LeftOuterJoinNode const* outer_join = dynamic_cast<LeftOuterJoinNode const*>(&node)) {
+    return lower_left_outer_join(*outer_join);
   }
   if (DistinctBuildKeyGroupJoinNode const* group_join =
         dynamic_cast<DistinctBuildKeyGroupJoinNode const*>(&node)) {
@@ -1331,8 +1331,9 @@ LoweredPlan LoweringContext::lower_project(ProjectNode const& project)
     if (InnerJoinNode const* inner_join = dynamic_cast<InnerJoinNode const*>(&project.input())) {
       return lower_inner_join(*inner_join, &column_indices);
     }
-    if (OuterJoinNode const* outer_join = dynamic_cast<OuterJoinNode const*>(&project.input())) {
-      return lower_outer_join(*outer_join, &column_indices);
+    if (LeftOuterJoinNode const* outer_join =
+          dynamic_cast<LeftOuterJoinNode const*>(&project.input())) {
+      return lower_left_outer_join(*outer_join, &column_indices);
     }
     if (SemiJoinNode const* semi_join = dynamic_cast<SemiJoinNode const*>(&project.input());
         semi_join != nullptr && semi_join->build_strategy() == JoinBuildStrategy::build_left) {
@@ -1989,14 +1990,13 @@ LoweredPlan LoweringContext::lower_inner_join(InnerJoinNode const& inner_join,
   return select_columns(std::move(physical_output), physical_projection);
 }
 
-LoweredPlan LoweringContext::lower_outer_join(OuterJoinNode const& outer_join,
-                                              std::vector<SizeType> const* projected_column_indices)
+LoweredPlan LoweringContext::lower_left_outer_join(
+  LeftOuterJoinNode const& outer_join, std::vector<SizeType> const* projected_column_indices)
 {
   JoinBuildStrategy const build_strategy = outer_join.resolved_build_strategy();
   bool const build_is_left               = build_strategy == JoinBuildStrategy::build_left;
   bool const probe_is_left               = !build_is_left;
-  bool const preserve_left               = outer_join.join_type() == OuterJoinType::left;
-  bool const preserve_probe              = probe_is_left == preserve_left;
+  bool const preserve_probe              = probe_is_left;
 
   // Pipeline IDs impose execution order, so lower the chosen build before the probe.
   std::optional<LoweredPlan> left_storage;
@@ -2374,28 +2374,17 @@ LoweredPlan LoweringContext::lower_preaggregated_group_join(
     "preaggregated GroupJoin supports one COUNT aggregate only",
     NotImplementedError);
 
-  bool const preserve_left = group_join.join_type() == OuterJoinType::left;
-  // Lower the non-preserved aggregation input first so its retained packed table is finalized
-  // before the preserved-side probe pipeline is constructed.
-  std::optional<LoweredPlan> left_storage;
-  std::optional<LoweredPlan> right_storage;
-  if (preserve_left) {
-    right_storage.emplace(ensure_open(lower(group_join.right())));
-    left_storage.emplace(ensure_open(lower(group_join.left())));
-  } else {
-    left_storage.emplace(ensure_open(lower(group_join.left())));
-    right_storage.emplace(ensure_open(lower(group_join.right())));
-  }
-  LoweredPlan left  = std::move(*left_storage);
-  LoweredPlan right = std::move(*right_storage);
+  // Lower the right aggregation input first so its retained packed table is finalized before the
+  // preserved left-side probe pipeline is constructed.
+  LoweredPlan right = ensure_open(lower(group_join.right()));
+  LoweredPlan left  = ensure_open(lower(group_join.left()));
   validate_join_inputs(group_join, left, right);
 
-  LoweredPlan& preserved            = preserve_left ? left : right;
-  LoweredPlan& preaggregation_input = preserve_left ? right : left;
-  std::vector<std::shared_ptr<Expression const>> const& preserved_keys =
-    preserve_left ? group_join.left_keys() : group_join.right_keys();
+  LoweredPlan& preserved                                               = left;
+  LoweredPlan& preaggregation_input                                    = right;
+  std::vector<std::shared_ptr<Expression const>> const& preserved_keys = group_join.left_keys();
   std::vector<std::shared_ptr<Expression const>> const& preaggregation_keys =
-    preserve_left ? group_join.right_keys() : group_join.left_keys();
+    group_join.right_keys();
 
   std::vector<SizeType> preserved_key_indices;
   preserved_key_indices.reserve(group_join.group_keys().size());
@@ -2436,14 +2425,12 @@ LoweredPlan LoweringContext::lower_preaggregated_group_join(
     preaggregation_input, preaggregation_read_columns, "preaggregated group-join aggregation");
   prepare_columns_for_codegen(preserved, preserved_key_indices, "preaggregated group-join probe");
 
-  TmaPreloadConfig const& preaggregation_preload =
-    preserve_left ? group_join.right_preload() : group_join.left_preload();
+  TmaPreloadConfig const& preaggregation_preload = group_join.right_preload();
   validate_tma_preload(preaggregation_input,
                        preaggregation_preload,
                        preaggregation_read_columns,
                        "preaggregated group-join aggregation");
-  TmaPreloadConfig const& preserved_preload =
-    preserve_left ? group_join.left_preload() : group_join.right_preload();
+  TmaPreloadConfig const& preserved_preload = group_join.left_preload();
   validate_tma_preload(
     preserved, preserved_preload, preserved_key_indices, "preaggregated group-join probe");
 
@@ -2543,29 +2530,17 @@ LoweredPlan LoweringContext::lower_group_join(DistinctBuildKeyGroupJoinNode cons
     return lower_preaggregated_group_join(group_join);
   }
 
-  // The generic strategy builds the preserved side for direct build-row state indexing.
-  bool const build_is_left = group_join.join_type() == OuterJoinType::left;
-
-  // Build first so its finalized hash table is available when the probe pipeline is constructed.
-  std::optional<LoweredPlan> left_storage;
-  std::optional<LoweredPlan> right_storage;
-  if (build_is_left) {
-    left_storage.emplace(ensure_open(lower(group_join.left())));
-    right_storage.emplace(ensure_open(lower(group_join.right())));
-  } else {
-    right_storage.emplace(ensure_open(lower(group_join.right())));
-    left_storage.emplace(ensure_open(lower(group_join.left())));
-  }
-  LoweredPlan left  = std::move(*left_storage);
-  LoweredPlan right = std::move(*right_storage);
+  // The generic strategy builds the preserved left side for direct build-row state indexing. Build
+  // first so its finalized hash table is available when the right probe pipeline is constructed.
+  LoweredPlan left  = ensure_open(lower(group_join.left()));
+  LoweredPlan right = ensure_open(lower(group_join.right()));
   validate_join_inputs(group_join, left, right);
 
-  LoweredPlan& build = build_is_left ? left : right;
-  LoweredPlan& probe = build_is_left ? right : left;
+  LoweredPlan& build = left;
+  LoweredPlan& probe = right;
   normalize_concatenated_build_columns(build, "group-join build");
 
-  std::vector<std::shared_ptr<Expression const>> const& build_join_keys =
-    build_is_left ? group_join.left_keys() : group_join.right_keys();
+  std::vector<std::shared_ptr<Expression const>> const& build_join_keys = group_join.left_keys();
   DBCOMPILER_EXPECTS(group_join.group_keys().size() == build_join_keys.size(),
                      "compile_plan: GroupJoin group keys must match the build join keys");
   for (SizeType key_idx = 0; key_idx < static_cast<SizeType>(build_join_keys.size()); ++key_idx) {
@@ -2596,9 +2571,8 @@ LoweredPlan LoweringContext::lower_group_join(DistinctBuildKeyGroupJoinNode cons
   }
 
   ColumnRefCollector join_probe_reads;
-  join_probe_reads.collect(build_is_left ? group_join.right_keys() : group_join.left_keys());
-  join_probe_reads.collect(group_join.residual_predicate(),
-                           build_is_left ? ExpressionInputSide::right : ExpressionInputSide::left);
+  join_probe_reads.collect(group_join.right_keys());
+  join_probe_reads.collect(group_join.residual_predicate(), ExpressionInputSide::right);
   std::vector<SizeType> count_read_columns;
   for (SizeType const probe_column_idx : probe_aggregate_columns) {
     // COUNT of a non-nullable probe column contributes one for every join match. Its generated
@@ -2613,27 +2587,22 @@ LoweredPlan LoweringContext::lower_group_join(DistinctBuildKeyGroupJoinNode cons
     union_columns(join_probe_reads.column_indices(), count_read_columns);
   prepare_columns_for_codegen(probe, probe_read_columns, "group-join probe input");
 
-  TmaPreloadConfig const& build_preload =
-    build_is_left ? group_join.left_preload() : group_join.right_preload();
-  TmaPreloadConfig const& probe_preload =
-    build_is_left ? group_join.right_preload() : group_join.left_preload();
+  TmaPreloadConfig const& build_preload = group_join.left_preload();
+  TmaPreloadConfig const& probe_preload = group_join.right_preload();
   reject_tma_preload(
     build_preload, "group-join", "the configured side is buffered instead of probed");
   validate_tma_preload(
     probe, probe_preload, join_probe_reads.column_indices(), "group-join probe input");
 
-  EqualityJoinBitcode join_bitcode =
-    emit_equality_join(group_join.left_keys(),
-                       group_join.right_keys(),
-                       group_join.residual_predicate(),
-                       left.columns,
-                       right.columns,
-                       build_is_left ? JoinProbeSide::right : JoinProbeSide::left,
-                       probe_preload.columns);
-  NvvmSource build_hasher_source = build_is_left ? std::move(join_bitcode.left_hasher_source)
-                                                 : std::move(join_bitcode.right_hasher_source);
-  NvvmSource probe_hasher_source = build_is_left ? std::move(join_bitcode.right_hasher_source)
-                                                 : std::move(join_bitcode.left_hasher_source);
+  EqualityJoinBitcode join_bitcode = emit_equality_join(group_join.left_keys(),
+                                                        group_join.right_keys(),
+                                                        group_join.residual_predicate(),
+                                                        left.columns,
+                                                        right.columns,
+                                                        JoinProbeSide::right,
+                                                        probe_preload.columns);
+  NvvmSource build_hasher_source   = std::move(join_bitcode.left_hasher_source);
+  NvvmSource probe_hasher_source   = std::move(join_bitcode.right_hasher_source);
 
   GroupJoinBitcode aggregate_bitcode = emit_group_join(group_join.group_keys(),
                                                        group_join.aggregates(),
@@ -2646,29 +2615,27 @@ LoweredPlan LoweringContext::lower_group_join(DistinctBuildKeyGroupJoinNode cons
                       aggregate_bitcode.output_aggregate_column_types.end());
 
   std::vector<PipelineId> const build_dependencies = collect_input_dependencies(build);
-  finish_pipeline(
-    build,
-    std::make_unique<JoinBuildBlueprint>(std::move(build_hasher_source),
-                                         build_is_left ? JoinBuildSide::left : JoinBuildSide::right,
-                                         JoinBuildBlueprint::Layout::concatenate,
-                                         std::vector<SizeType>{},
-                                         std::vector<DataType>{},
-                                         build_dependencies,
-                                         /*append_null_output_row=*/false),
-    /*retained_provenance=*/{});
+  finish_pipeline(build,
+                  std::make_unique<JoinBuildBlueprint>(std::move(build_hasher_source),
+                                                       JoinBuildSide::left,
+                                                       JoinBuildBlueprint::Layout::concatenate,
+                                                       std::vector<SizeType>{},
+                                                       std::vector<DataType>{},
+                                                       build_dependencies,
+                                                       /*append_null_output_row=*/false),
+                  /*retained_provenance=*/{});
 
   std::vector<PipelineId> const probe_dependencies = collect_input_dependencies(probe);
-  finish_pipeline(
-    probe,
-    std::make_unique<GroupJoinBlueprint>(std::move(probe_hasher_source),
-                                         std::move(join_bitcode.predicate_source),
-                                         std::move(aggregate_bitcode),
-                                         build_is_left ? JoinBuildSide::right : JoinBuildSide::left,
-                                         build.pipeline_id,
-                                         column_types(probe.columns),
-                                         probe_dependencies,
-                                         probe_preload.tile_rows),
-    /*retained_provenance=*/{});
+  finish_pipeline(probe,
+                  std::make_unique<GroupJoinBlueprint>(std::move(probe_hasher_source),
+                                                       std::move(join_bitcode.predicate_source),
+                                                       std::move(aggregate_bitcode),
+                                                       JoinBuildSide::right,
+                                                       build.pipeline_id,
+                                                       column_types(probe.columns),
+                                                       probe_dependencies,
+                                                       probe_preload.tile_rows),
+                  /*retained_provenance=*/{});
 
   return LoweredPlan{probe.pipeline_id,
                      plain_descriptors(output_types),

@@ -97,7 +97,6 @@ class GroupJoinTest : public dbcompiler::test::TestWithRmm {
   }
 
   std::shared_ptr<DistinctBuildKeyGroupJoinNode> make_count_plan(
-    bool preserve_left,
     bool count_star            = false,
     bool probe_value_nullable  = false,
     GroupJoinStrategy strategy = GroupJoinStrategy::generic)
@@ -108,8 +107,6 @@ class GroupJoinTest : public dbcompiler::test::TestWithRmm {
     std::shared_ptr<TableScanNode> non_preserved = std::make_shared<TableScanNode>(
       "probe_input", std::vector<std::string>{"probe_key", "probe_value"});
 
-    std::shared_ptr<PlanNode const> left  = preserve_left ? preserved : non_preserved;
-    std::shared_ptr<PlanNode const> right = preserve_left ? non_preserved : preserved;
     std::vector<std::shared_ptr<Expression const>> left_keys{
       std::make_shared<ColumnRefExpression>(0, int32_type)};
     std::vector<std::shared_ptr<Expression const>> right_keys{
@@ -121,15 +118,14 @@ class GroupJoinTest : public dbcompiler::test::TestWithRmm {
     std::vector<AggregationNode::Aggregate> aggregates{
       {count_input, AggregationNode::AggregateFunction::COUNT}};
     return std::make_shared<DistinctBuildKeyGroupJoinNode>(
-      left,
-      right,
+      preserved,
+      non_preserved,
       left_keys,
       right_keys,
       std::vector<std::shared_ptr<Expression const>>{
         std::make_shared<ColumnRefExpression>(0, int32_type)},
       std::move(aggregates),
       /*residual_predicate=*/nullptr,
-      preserve_left ? OuterJoinType::left : OuterJoinType::right,
       TmaPreloadConfig{},
       TmaPreloadConfig{},
       GroupJoinTuning{.strategy = strategy});
@@ -189,41 +185,32 @@ class GroupJoinTest : public dbcompiler::test::TestWithRmm {
   }
 };
 
-TEST_F(GroupJoinTest, FusesBothPreservedBuildSides)
+TEST_F(GroupJoinTest, FusesLeftPreservedBuildSide)
 {
-  Catalog catalog = make_catalog();
-  for (bool const preserve_left : {true, false}) {
-    std::shared_ptr<DistinctBuildKeyGroupJoinNode> counts = make_count_plan(preserve_left);
-    ASSERT_TRUE(contains_group_join(*counts, catalog));
-    SortNode const sorted{counts, {{.column_idx = 0}}};
-    std::unique_ptr<Table> result = execute(sorted, catalog);
+  Catalog catalog                                       = make_catalog();
+  std::shared_ptr<DistinctBuildKeyGroupJoinNode> counts = make_count_plan();
+  ASSERT_TRUE(contains_group_join(*counts, catalog));
+  SortNode const sorted{counts, {{.column_idx = 0}}};
+  std::unique_ptr<Table> result = execute(sorted, catalog);
 
-    ASSERT_EQ(result->num_rows(), 3);
-    EXPECT_EQ(read_column<int32_t>(result->column(0), 3, stream()),
-              (std::vector<int32_t>{1, 2, 4}));
-    EXPECT_EQ(read_column<int64_t>(result->column(1), 3, stream()),
-              (std::vector<int64_t>{2, 0, 1}));
-  }
+  ASSERT_EQ(result->num_rows(), 3);
+  EXPECT_EQ(read_column<int32_t>(result->column(0), 3, stream()), (std::vector<int32_t>{1, 2, 4}));
+  EXPECT_EQ(read_column<int64_t>(result->column(1), 3, stream()), (std::vector<int64_t>{2, 0, 1}));
 }
 
 TEST_F(GroupJoinTest, PreaggregatesBeforeProbingPreservedKeys)
 {
   Catalog catalog = make_catalog();
-  for (bool const preserve_left : {true, false}) {
-    std::shared_ptr<DistinctBuildKeyGroupJoinNode> counts =
-      make_count_plan(/*preserve_left=*/preserve_left,
-                      /*count_star=*/false,
-                      /*probe_value_nullable=*/false,
-                      GroupJoinStrategy::preaggregate);
-    SortNode const sorted{counts, {{.column_idx = 0}}};
-    std::unique_ptr<Table> result = execute(sorted, catalog);
+  std::shared_ptr<DistinctBuildKeyGroupJoinNode> counts =
+    make_count_plan(/*count_star=*/false,
+                    /*probe_value_nullable=*/false,
+                    GroupJoinStrategy::preaggregate);
+  SortNode const sorted{counts, {{.column_idx = 0}}};
+  std::unique_ptr<Table> result = execute(sorted, catalog);
 
-    ASSERT_EQ(result->num_rows(), 3);
-    EXPECT_EQ(read_column<int32_t>(result->column(0), 3, stream()),
-              (std::vector<int32_t>{1, 2, 4}));
-    EXPECT_EQ(read_column<int64_t>(result->column(1), 3, stream()),
-              (std::vector<int64_t>{2, 0, 1}));
-  }
+  ASSERT_EQ(result->num_rows(), 3);
+  EXPECT_EQ(read_column<int32_t>(result->column(0), 3, stream()), (std::vector<int32_t>{1, 2, 4}));
+  EXPECT_EQ(read_column<int64_t>(result->column(1), 3, stream()), (std::vector<int64_t>{2, 0, 1}));
 }
 
 TEST_F(GroupJoinTest, PreaggregationHandlesPackedKeySentinel)
@@ -263,7 +250,6 @@ TEST_F(GroupJoinTest, PreaggregationHandlesPackedKeySentinel)
       std::vector<AggregationNode::Aggregate>{
         {non_preserved_value, AggregationNode::AggregateFunction::COUNT}},
       /*residual_predicate=*/nullptr,
-      OuterJoinType::left,
       TmaPreloadConfig{},
       TmaPreloadConfig{},
       GroupJoinTuning{.strategy = GroupJoinStrategy::preaggregate});
@@ -280,21 +266,16 @@ TEST_F(GroupJoinTest, CountStarCountsMatchingRowsIncludingNullValues)
   Catalog catalog = make_nullable_catalog();
   for (GroupJoinStrategy const strategy :
        {GroupJoinStrategy::generic, GroupJoinStrategy::preaggregate}) {
-    for (bool const preserve_left : {true, false}) {
-      std::shared_ptr<DistinctBuildKeyGroupJoinNode> counts =
-        make_count_plan(/*preserve_left=*/preserve_left,
-                        /*count_star=*/true,
-                        /*probe_value_nullable=*/true,
-                        strategy);
-      SortNode const sorted{counts, {{.column_idx = 0}}};
-      std::unique_ptr<Table> result = execute(sorted, catalog);
+    std::shared_ptr<DistinctBuildKeyGroupJoinNode> counts =
+      make_count_plan(/*count_star=*/true, /*probe_value_nullable=*/true, strategy);
+    SortNode const sorted{counts, {{.column_idx = 0}}};
+    std::unique_ptr<Table> result = execute(sorted, catalog);
 
-      ASSERT_EQ(result->num_rows(), 3);
-      EXPECT_EQ(read_column<int32_t>(result->column(0), 3, stream()),
-                (std::vector<int32_t>{1, 2, 4}));
-      EXPECT_EQ(read_column<int64_t>(result->column(1), 3, stream()),
-                (std::vector<int64_t>{2, 0, 1}));
-    }
+    ASSERT_EQ(result->num_rows(), 3);
+    EXPECT_EQ(read_column<int32_t>(result->column(0), 3, stream()),
+              (std::vector<int32_t>{1, 2, 4}));
+    EXPECT_EQ(read_column<int64_t>(result->column(1), 3, stream()),
+              (std::vector<int64_t>{2, 0, 1}));
   }
 }
 
@@ -302,9 +283,7 @@ TEST_F(GroupJoinTest, CountsOnlyValidProbeValues)
 {
   Catalog catalog = make_nullable_catalog();
   std::shared_ptr<DistinctBuildKeyGroupJoinNode> counts =
-    make_count_plan(/*preserve_left=*/true,
-                    /*count_star=*/false,
-                    /*probe_value_nullable=*/true);
+    make_count_plan(/*count_star=*/false, /*probe_value_nullable=*/true);
   ASSERT_TRUE(contains_group_join(*counts, catalog));
   SortNode const sorted{counts, {{.column_idx = 0}}};
   std::unique_ptr<Table> result = execute(sorted, catalog);
@@ -317,27 +296,22 @@ TEST_F(GroupJoinTest, CountsOnlyValidProbeValues)
 TEST_F(GroupJoinTest, PreaggregationCountsOnlyValidProbeValues)
 {
   Catalog catalog = make_nullable_catalog();
-  for (bool const preserve_left : {true, false}) {
-    std::shared_ptr<DistinctBuildKeyGroupJoinNode> counts =
-      make_count_plan(/*preserve_left=*/preserve_left,
-                      /*count_star=*/false,
-                      /*probe_value_nullable=*/true,
-                      GroupJoinStrategy::preaggregate);
-    SortNode const sorted{counts, {{.column_idx = 0}}};
-    std::unique_ptr<Table> result = execute(sorted, catalog);
+  std::shared_ptr<DistinctBuildKeyGroupJoinNode> counts =
+    make_count_plan(/*count_star=*/false,
+                    /*probe_value_nullable=*/true,
+                    GroupJoinStrategy::preaggregate);
+  SortNode const sorted{counts, {{.column_idx = 0}}};
+  std::unique_ptr<Table> result = execute(sorted, catalog);
 
-    ASSERT_EQ(result->num_rows(), 3);
-    EXPECT_EQ(read_column<int32_t>(result->column(0), 3, stream()),
-              (std::vector<int32_t>{1, 2, 4}));
-    EXPECT_EQ(read_column<int64_t>(result->column(1), 3, stream()),
-              (std::vector<int64_t>{1, 0, 1}));
-  }
+  ASSERT_EQ(result->num_rows(), 3);
+  EXPECT_EQ(read_column<int32_t>(result->column(0), 3, stream()), (std::vector<int32_t>{1, 2, 4}));
+  EXPECT_EQ(read_column<int64_t>(result->column(1), 3, stream()), (std::vector<int64_t>{1, 0, 1}));
 }
 
 TEST_F(GroupJoinTest, EmitsZeroForEveryBuildRowWithoutProbeChunks)
 {
   Catalog catalog                                       = make_empty_probe_catalog();
-  std::shared_ptr<DistinctBuildKeyGroupJoinNode> counts = make_count_plan(/*preserve_left=*/true);
+  std::shared_ptr<DistinctBuildKeyGroupJoinNode> counts = make_count_plan();
   ASSERT_TRUE(contains_group_join(*counts, catalog));
   SortNode const sorted{counts, {{.column_idx = 0}}};
   std::unique_ptr<Table> result = execute(sorted, catalog);
@@ -350,27 +324,22 @@ TEST_F(GroupJoinTest, EmitsZeroForEveryBuildRowWithoutProbeChunks)
 TEST_F(GroupJoinTest, PreaggregationEmitsZeroWithoutProbeChunks)
 {
   Catalog catalog = make_empty_probe_catalog();
-  for (bool const preserve_left : {true, false}) {
-    std::shared_ptr<DistinctBuildKeyGroupJoinNode> counts =
-      make_count_plan(/*preserve_left=*/preserve_left,
-                      /*count_star=*/false,
-                      /*probe_value_nullable=*/false,
-                      GroupJoinStrategy::preaggregate);
-    SortNode const sorted{counts, {{.column_idx = 0}}};
-    std::unique_ptr<Table> result = execute(sorted, catalog);
+  std::shared_ptr<DistinctBuildKeyGroupJoinNode> counts =
+    make_count_plan(/*count_star=*/false,
+                    /*probe_value_nullable=*/false,
+                    GroupJoinStrategy::preaggregate);
+  SortNode const sorted{counts, {{.column_idx = 0}}};
+  std::unique_ptr<Table> result = execute(sorted, catalog);
 
-    ASSERT_EQ(result->num_rows(), 3);
-    EXPECT_EQ(read_column<int32_t>(result->column(0), 3, stream()),
-              (std::vector<int32_t>{1, 2, 4}));
-    EXPECT_EQ(read_column<int64_t>(result->column(1), 3, stream()),
-              (std::vector<int64_t>{0, 0, 0}));
-  }
+  ASSERT_EQ(result->num_rows(), 3);
+  EXPECT_EQ(read_column<int32_t>(result->column(0), 3, stream()), (std::vector<int32_t>{1, 2, 4}));
+  EXPECT_EQ(read_column<int64_t>(result->column(1), 3, stream()), (std::vector<int64_t>{0, 0, 0}));
 }
 
 TEST_F(GroupJoinTest, ProducesEmptyResultForEmptyBuild)
 {
   Catalog catalog                                       = make_empty_build_catalog();
-  std::shared_ptr<DistinctBuildKeyGroupJoinNode> counts = make_count_plan(/*preserve_left=*/true);
+  std::shared_ptr<DistinctBuildKeyGroupJoinNode> counts = make_count_plan();
   ASSERT_TRUE(contains_group_join(*counts, catalog));
   std::unique_ptr<Table> result = execute(*counts, catalog);
   EXPECT_EQ(result->num_rows(), 0);

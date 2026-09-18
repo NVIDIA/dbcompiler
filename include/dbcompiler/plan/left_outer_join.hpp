@@ -22,11 +22,6 @@
 namespace dbcompiler {
 
 /**
- * @brief Selects which logical input an outer join preserves.
- */
-enum class OuterJoinType { left, right };
-
-/**
  * @brief Selects the probe algorithm for an outer join.
  *
  * `distinct_build_keys` requires the equality keys of the resolved physical build side to be
@@ -35,26 +30,25 @@ enum class OuterJoinType { left, right };
 enum class OuterJoinStrategy { generic, distinct_build_keys };
 
 /**
- * @brief Emits every matching pair and one NULL-extended row for each unmatched preserved row.
+ * @brief Emits every matching pair and one NULL-extended row for each unmatched left row.
  *
  * Output columns are the complete logical left schema followed by the complete logical right
- * schema. A left outer join makes right output columns nullable; a right outer join makes left
- * output columns nullable. `build_strategy` is an optional physical override and does not change
- * these semantics. When it is absent, lowering builds the non-preserved side.
+ * schema, with the right output columns made nullable. `build_strategy` is an optional physical
+ * override and does not change these left outer join semantics. When it is absent, lowering builds
+ * the non-preserved right side.
  */
-class OuterJoinNode : public EqualityJoinNode {
+class LeftOuterJoinNode : public EqualityJoinNode {
  public:
-  OuterJoinNode(std::shared_ptr<PlanNode const> left,
-                std::shared_ptr<PlanNode const> right,
-                std::vector<std::shared_ptr<Expression const>> left_keys,
-                std::vector<std::shared_ptr<Expression const>> right_keys,
-                std::shared_ptr<Expression const> residual_predicate = nullptr,
-                OuterJoinType join_type                              = OuterJoinType::left,
-                std::optional<JoinBuildStrategy> build_strategy      = std::nullopt,
-                OuterJoinStrategy strategy                           = OuterJoinStrategy::generic,
-                TmaPreloadConfig left_preload                        = {},
-                TmaPreloadConfig right_preload                       = {})
-    : EqualityJoinNode{"OuterJoinNode",
+  LeftOuterJoinNode(std::shared_ptr<PlanNode const> left,
+                    std::shared_ptr<PlanNode const> right,
+                    std::vector<std::shared_ptr<Expression const>> left_keys,
+                    std::vector<std::shared_ptr<Expression const>> right_keys,
+                    std::shared_ptr<Expression const> residual_predicate = nullptr,
+                    std::optional<JoinBuildStrategy> build_strategy      = std::nullopt,
+                    OuterJoinStrategy strategy     = OuterJoinStrategy::generic,
+                    TmaPreloadConfig left_preload  = {},
+                    TmaPreloadConfig right_preload = {})
+    : EqualityJoinNode{"LeftOuterJoinNode",
                        std::move(left),
                        std::move(right),
                        std::move(left_keys),
@@ -62,13 +56,10 @@ class OuterJoinNode : public EqualityJoinNode {
                        std::move(residual_predicate),
                        std::move(left_preload),
                        std::move(right_preload)},
-      join_type_{join_type},
       build_strategy_{build_strategy},
       strategy_{strategy}
   {
   }
-
-  [[nodiscard]] OuterJoinType join_type() const { return join_type_; }
 
   [[nodiscard]] std::optional<JoinBuildStrategy> build_strategy() const { return build_strategy_; }
 
@@ -78,14 +69,9 @@ class OuterJoinNode : public EqualityJoinNode {
    * @brief Resolves an absent physical override to building the non-preserved side.
    */
   [[nodiscard]] JoinBuildStrategy resolved_build_strategy() const
-  {
-    if (build_strategy_.has_value()) { return *build_strategy_; }
-    return join_type_ == OuterJoinType::left ? JoinBuildStrategy::build_right
-                                             : JoinBuildStrategy::build_left;
-  }
+  { return build_strategy_.value_or(JoinBuildStrategy::build_right); }
 
  private:
-  OuterJoinType join_type_;
   std::optional<JoinBuildStrategy> build_strategy_;
   OuterJoinStrategy strategy_;
 };

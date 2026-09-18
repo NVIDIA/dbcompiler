@@ -93,9 +93,13 @@ The `sum()`, `avg()`, `min()`, `max()`, and `count()` helpers create aggregate d
 
 The Python classes deliberately add syntax rather than semantics. Type promotion, null behavior, decimal scale rules, and supported operations remain C++ engine decisions. Keeping one source of truth prevents Python and C++ queries from silently disagreeing.
 
+## Outer joins
+
+`LeftOuterJoinNode` preserves left rows and makes right-side outputs nullable. `build_strategy` only selects the buffered input.
+
 ## GroupJoin strategies
 
-`DistinctBuildKeyGroupJoinNode` represents a LEFT or RIGHT outer join immediately grouped by unique equality keys on its preserved side. `group_keys` must repeat those keys in the same order. It supports `COUNT(*)` and `COUNT` of a bare column on the non-preserved side, emits one row per preserved row, and produces zero when there is no match or no valid counted value. `COUNT(*)` counts actual matches rather than synthetic outer-join padding.
+`DistinctBuildKeyGroupJoinNode` groups a left outer join by its unique left keys. `group_keys` must match the join keys. It counts right-side matches and emits zero for unmatched left rows.
 
 `GroupJoinStrategy.GENERIC` builds the preserved keys and updates their count states while scanning the non-preserved input. `GroupJoinStrategy.PREAGGREGATE` aggregates the non-preserved input into a packed key/state table and probes it with preserved rows, avoiding intermediate extraction and a second join table. `PREAGGREGATE` requires no residual predicate, exactly one COUNT aggregate, and non-nullable fixed-width equality keys whose total packed width does not exceed 64 bits.
 
@@ -109,7 +113,6 @@ customer_counts = dbc.DistinctBuildKeyGroupJoinNode(
     right_keys=[qualifying_orders.column("o_custkey")],
     group_keys=[customer.column("c_custkey")],
     aggregates=[dbc.count(qualifying_orders.column("o_orderkey")).alias("c_count")],
-    join_type=dbc.OuterJoinType.LEFT,
     strategy=dbc.GroupJoinStrategy.PREAGGREGATE,
     preaggregate_hash_function=dbc.GroupbyHashFunction.IDENTITY,
     preaggregate_cardinality_upper_bound=customer,

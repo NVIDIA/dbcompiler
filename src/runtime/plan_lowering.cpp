@@ -19,6 +19,7 @@
 #include <dbcompiler/compression/materialization_plan.hpp>
 #include <dbcompiler/error.hpp>
 #include <dbcompiler/llvm/filter.hpp>
+#include <dbcompiler/llvm/group_join.hpp>
 #include <dbcompiler/llvm/groupby.hpp>
 #include <dbcompiler/llvm/join.hpp>
 #include <dbcompiler/llvm/project.hpp>
@@ -29,6 +30,7 @@
 #include <dbcompiler/plan/column_descriptor.hpp>
 #include <dbcompiler/plan/expression.hpp>
 #include <dbcompiler/plan/filter.hpp>
+#include <dbcompiler/plan/group_join.hpp>
 #include <dbcompiler/plan/inner_join.hpp>
 #include <dbcompiler/plan/materialize.hpp>
 #include <dbcompiler/plan/outer_join.hpp>
@@ -914,6 +916,9 @@ class LoweringContext {
   [[nodiscard]] LoweredPlan lower_outer_join(
     OuterJoinNode const& outer_join,
     std::vector<SizeType> const* projected_column_indices = nullptr);
+  [[nodiscard]] LoweredPlan lower_preaggregated_group_join(
+    DistinctBuildKeyGroupJoinNode const& group_join);
+  [[nodiscard]] LoweredPlan lower_group_join(DistinctBuildKeyGroupJoinNode const& group_join);
   [[nodiscard]] LoweredPlan lower_singleton_join(SingletonJoinNode const& join);
 
   // Aggregation and sort lowering.
@@ -968,6 +973,10 @@ LoweredPlan LoweringContext::lower(PlanNode const& node)
   }
   if (OuterJoinNode const* outer_join = dynamic_cast<OuterJoinNode const*>(&node)) {
     return lower_outer_join(*outer_join);
+  }
+  if (DistinctBuildKeyGroupJoinNode const* group_join =
+        dynamic_cast<DistinctBuildKeyGroupJoinNode const*>(&node)) {
+    return lower_group_join(*group_join);
   }
   if (SingletonJoinNode const* singleton_join = dynamic_cast<SingletonJoinNode const*>(&node)) {
     return lower_singleton_join(*singleton_join);
@@ -2351,6 +2360,319 @@ LoweredPlan LoweringContext::lower_global_only_groupby(AggregationNode const& ag
     collector.collect(aggregate.expression_.get());
   }
   return collector.column_indices();
+}
+
+LoweredPlan LoweringContext::lower_preaggregated_group_join(
+  DistinctBuildKeyGroupJoinNode const& group_join)
+{
+  DBCOMPILER_EXPECTS(group_join.residual_predicate() == nullptr,
+                     "preaggregated GroupJoin does not support a residual predicate",
+                     NotImplementedError);
+  DBCOMPILER_EXPECTS(
+    group_join.aggregates().size() == 1 &&
+      group_join.aggregates().front().function_ == AggregationNode::AggregateFunction::COUNT,
+    "preaggregated GroupJoin supports one COUNT aggregate only",
+    NotImplementedError);
+
+  bool const preserve_left = group_join.join_type() == OuterJoinType::left;
+  // Lower the non-preserved aggregation input first so its retained packed table is finalized
+  // before the preserved-side probe pipeline is constructed.
+  std::optional<LoweredPlan> left_storage;
+  std::optional<LoweredPlan> right_storage;
+  if (preserve_left) {
+    right_storage.emplace(ensure_open(lower(group_join.right())));
+    left_storage.emplace(ensure_open(lower(group_join.left())));
+  } else {
+    left_storage.emplace(ensure_open(lower(group_join.left())));
+    right_storage.emplace(ensure_open(lower(group_join.right())));
+  }
+  LoweredPlan left  = std::move(*left_storage);
+  LoweredPlan right = std::move(*right_storage);
+  validate_join_inputs(group_join, left, right);
+
+  LoweredPlan& preserved            = preserve_left ? left : right;
+  LoweredPlan& preaggregation_input = preserve_left ? right : left;
+  std::vector<std::shared_ptr<Expression const>> const& preserved_keys =
+    preserve_left ? group_join.left_keys() : group_join.right_keys();
+  std::vector<std::shared_ptr<Expression const>> const& preaggregation_keys =
+    preserve_left ? group_join.right_keys() : group_join.left_keys();
+
+  std::vector<SizeType> preserved_key_indices;
+  preserved_key_indices.reserve(group_join.group_keys().size());
+  DBCOMPILER_EXPECTS(group_join.group_keys().size() == preserved_keys.size(),
+                     "preaggregated GroupJoin group keys must match the preserved join keys");
+  for (SizeType key_idx = 0; key_idx < static_cast<SizeType>(preserved_keys.size()); ++key_idx) {
+    std::shared_ptr<Expression const> const& group_key = group_join.group_keys()[key_idx];
+    validate_expression(*group_key, preserved.columns);
+    SizeType const group_column_idx =
+      key_column_index(group_key, "preaggregated group-join", "group");
+    SizeType const join_column_idx =
+      key_column_index(preserved_keys[key_idx], "preaggregated group-join", "preserved");
+    DBCOMPILER_EXPECTS(
+      group_column_idx == join_column_idx && group_key->type() == preserved_keys[key_idx]->type(),
+      "preaggregated GroupJoin group keys must equal the preserved join keys in "
+      "order");
+    DBCOMPILER_EXPECTS(!group_key->type().nullable() && group_key->type().is_fixed_width(),
+                       "preaggregated GroupJoin keys must be non-nullable fixed-width columns",
+                       NotImplementedError);
+    preserved_key_indices.push_back(group_column_idx);
+  }
+
+  AggregationNode::Aggregate const& aggregate = group_join.aggregates().front();
+  if (aggregate.expression_ != nullptr) {
+    validate_expression(*aggregate.expression_, preaggregation_input.columns);
+  }
+  std::vector<SizeType> preaggregation_read_columns;
+  {
+    ColumnRefCollector collector;
+    collector.collect(preaggregation_keys);
+    // COUNT of a non-nullable column contributes one without reading its value.
+    if (aggregate.expression_ != nullptr && aggregate.expression_->type().nullable()) {
+      collector.collect(aggregate.expression_.get());
+    }
+    preaggregation_read_columns = collector.column_indices();
+  }
+  prepare_columns_for_codegen(
+    preaggregation_input, preaggregation_read_columns, "preaggregated group-join aggregation");
+  prepare_columns_for_codegen(preserved, preserved_key_indices, "preaggregated group-join probe");
+
+  TmaPreloadConfig const& preaggregation_preload =
+    preserve_left ? group_join.right_preload() : group_join.left_preload();
+  validate_tma_preload(preaggregation_input,
+                       preaggregation_preload,
+                       preaggregation_read_columns,
+                       "preaggregated group-join aggregation");
+  TmaPreloadConfig const& preserved_preload =
+    preserve_left ? group_join.left_preload() : group_join.right_preload();
+  validate_tma_preload(
+    preserved, preserved_preload, preserved_key_indices, "preaggregated group-join probe");
+
+  std::vector<AggregationNode::Aggregate> preaggregated_aggregates = group_join.aggregates();
+  if (aggregate.expression_ != nullptr && !aggregate.expression_->type().nullable()) {
+    // COUNT(non-nullable column) is COUNT(*) and must not keep a dead column read in the generated
+    // global-groupby update.
+    preaggregated_aggregates.front().expression_.reset();
+  }
+  GroupJoinTuning const& tuning          = group_join.tuning();
+  GlobalGroupbyBitcode aggregate_bitcode = emit_global_groupby(preaggregation_keys,
+                                                               preaggregated_aggregates,
+                                                               preaggregation_input.columns,
+                                                               preaggregation_preload.columns,
+                                                               GlobalGroupbyInputMode::fold_rows,
+                                                               tuning.preaggregate_hash_function);
+  DBCOMPILER_EXPECTS(
+    aggregate_bitcode.has_row_pack && aggregate_bitcode.state_size == sizeof(int64_t) &&
+      aggregate_bitcode.final_column_types == std::vector<DataType>{DataType{DataType::INT64}},
+    "preaggregated GroupJoin requires one packed key and one INT64 COUNT state",
+    NotImplementedError);
+
+  SizeType cardinality_upper_bound = 0;
+  if (tuning.preaggregate_cardinality_upper_bound_table.has_value()) {
+    std::uint64_t const row_count =
+      catalog_.num_rows(*tuning.preaggregate_cardinality_upper_bound_table);
+    DBCOMPILER_EXPECTS(row_count <= std::numeric_limits<SizeType>::max(),
+                       "preaggregated GroupJoin cardinality upper bound exceeds SizeType");
+    cardinality_upper_bound = static_cast<SizeType>(row_count);
+  }
+  std::vector<PipelineId> const preaggregation_dependencies =
+    collect_input_dependencies(preaggregation_input);
+  finish_pipeline(
+    preaggregation_input,
+    std::make_unique<GlobalGroupbyBlueprint>(std::move(aggregate_bitcode),
+                                             preaggregation_dependencies,
+                                             cardinality_upper_bound,
+                                             preaggregation_preload.tile_rows,
+                                             GlobalGroupbyOutputMode::retain_packed_table),
+    /*retained_provenance=*/{});
+
+  PackedGroupbyKeyBitcode probe_bitcode =
+    emit_packed_groupby_keys(preserved_keys,
+                             preserved.columns,
+                             preserved_preload.columns,
+                             tuning.preaggregate_hash_function);
+  std::vector<DataType> const expected_key_types = [&] {
+    std::vector<DataType> types;
+    types.reserve(preaggregation_keys.size());
+    for (std::shared_ptr<Expression const> const& key : preaggregation_keys) {
+      types.push_back(key->type());
+    }
+    return types;
+  }();
+  DBCOMPILER_EXPECTS(probe_bitcode.key_column_types == expected_key_types,
+                     "preaggregated GroupJoin packed key types do not match");
+
+  std::vector<PipelineId> const preserved_dependencies = collect_input_dependencies(preserved);
+  append_operator(
+    preserved,
+    std::make_unique<PreaggregatedGroupJoinProbeBlueprint>(std::move(probe_bitcode),
+                                                           preaggregation_input.pipeline_id,
+                                                           preserved_key_indices,
+                                                           preserved_dependencies,
+                                                           preserved_preload.tile_rows));
+
+  std::vector<ColumnDescriptor> output_columns;
+  std::vector<std::vector<PipelineId>> output_provenance;
+  std::vector<std::vector<CachedBufferOrigin>> output_cached_buffer_provenance;
+  output_columns.reserve(preserved_key_indices.size() + 1);
+  output_provenance.reserve(preserved_key_indices.size() + 1);
+  if (!preserved.cached_buffer_provenance.empty()) {
+    output_cached_buffer_provenance.reserve(preserved_key_indices.size() + 1);
+  }
+  for (SizeType const column_idx : preserved_key_indices) {
+    output_columns.push_back(preserved.columns[column_idx]);
+    output_provenance.push_back(preserved.column_provenance[column_idx]);
+    if (!preserved.cached_buffer_provenance.empty()) {
+      output_cached_buffer_provenance.push_back(preserved.cached_buffer_provenance[column_idx]);
+    }
+  }
+  output_columns.push_back(ColumnDescriptor{DataType{DataType::INT64}});
+  output_provenance.emplace_back();
+  if (!preserved.cached_buffer_provenance.empty()) {
+    output_cached_buffer_provenance.emplace_back();
+  }
+  return LoweredPlan{preserved.pipeline_id,
+                     std::move(output_columns),
+                     std::move(output_provenance),
+                     {},
+                     std::move(output_cached_buffer_provenance)};
+}
+
+LoweredPlan LoweringContext::lower_group_join(DistinctBuildKeyGroupJoinNode const& group_join)
+{
+  if (group_join.strategy() == GroupJoinStrategy::preaggregate) {
+    return lower_preaggregated_group_join(group_join);
+  }
+
+  // The generic strategy builds the preserved side for direct build-row state indexing.
+  bool const build_is_left = group_join.join_type() == OuterJoinType::left;
+
+  // Build first so its finalized hash table is available when the probe pipeline is constructed.
+  std::optional<LoweredPlan> left_storage;
+  std::optional<LoweredPlan> right_storage;
+  if (build_is_left) {
+    left_storage.emplace(ensure_open(lower(group_join.left())));
+    right_storage.emplace(ensure_open(lower(group_join.right())));
+  } else {
+    right_storage.emplace(ensure_open(lower(group_join.right())));
+    left_storage.emplace(ensure_open(lower(group_join.left())));
+  }
+  LoweredPlan left  = std::move(*left_storage);
+  LoweredPlan right = std::move(*right_storage);
+  validate_join_inputs(group_join, left, right);
+
+  LoweredPlan& build = build_is_left ? left : right;
+  LoweredPlan& probe = build_is_left ? right : left;
+  normalize_concatenated_build_columns(build, "group-join build");
+
+  std::vector<std::shared_ptr<Expression const>> const& build_join_keys =
+    build_is_left ? group_join.left_keys() : group_join.right_keys();
+  DBCOMPILER_EXPECTS(group_join.group_keys().size() == build_join_keys.size(),
+                     "compile_plan: GroupJoin group keys must match the build join keys");
+  for (SizeType key_idx = 0; key_idx < static_cast<SizeType>(build_join_keys.size()); ++key_idx) {
+    std::shared_ptr<Expression const> const& group_key = group_join.group_keys()[key_idx];
+    validate_expression(*group_key, build.columns);
+    SizeType const group_column_idx = key_column_index(group_key, "group-join", "group");
+    SizeType const join_column_idx =
+      key_column_index(build_join_keys[key_idx], "group-join", "build");
+    DBCOMPILER_EXPECTS(
+      group_column_idx == join_column_idx && group_key->type() == build_join_keys[key_idx]->type(),
+      "compile_plan: GroupJoin group keys must equal the build join keys in order");
+    DBCOMPILER_EXPECTS(
+      !group_key->type().nullable() && group_key->type().is_fixed_width(),
+      "compile_plan: GroupJoin group keys must be non-nullable fixed-width columns",
+      NotImplementedError);
+  }
+
+  std::vector<SizeType> probe_aggregate_columns;
+  probe_aggregate_columns.reserve(group_join.aggregates().size());
+  for (AggregationNode::Aggregate const& aggregate : group_join.aggregates()) {
+    DBCOMPILER_EXPECTS(aggregate.function_ == AggregationNode::AggregateFunction::COUNT,
+                       "compile_plan: GroupJoin supports COUNT aggregates only",
+                       NotImplementedError);
+    if (aggregate.expression_ == nullptr) { continue; }
+    validate_expression(*aggregate.expression_, probe.columns);
+    probe_aggregate_columns.push_back(
+      key_column_index(aggregate.expression_, "group-join", "COUNT input"));
+  }
+
+  ColumnRefCollector join_probe_reads;
+  join_probe_reads.collect(build_is_left ? group_join.right_keys() : group_join.left_keys());
+  join_probe_reads.collect(group_join.residual_predicate(),
+                           build_is_left ? ExpressionInputSide::right : ExpressionInputSide::left);
+  std::vector<SizeType> count_read_columns;
+  for (SizeType const probe_column_idx : probe_aggregate_columns) {
+    // COUNT of a non-nullable probe column contributes one for every join match. Its generated
+    // validity test is constant true, so preparing or materializing that column would be dead work.
+    if (probe.columns[probe_column_idx].type.nullable() &&
+        std::find(count_read_columns.begin(), count_read_columns.end(), probe_column_idx) ==
+          count_read_columns.end()) {
+      count_read_columns.push_back(probe_column_idx);
+    }
+  }
+  std::vector<SizeType> const probe_read_columns =
+    union_columns(join_probe_reads.column_indices(), count_read_columns);
+  prepare_columns_for_codegen(probe, probe_read_columns, "group-join probe input");
+
+  TmaPreloadConfig const& build_preload =
+    build_is_left ? group_join.left_preload() : group_join.right_preload();
+  TmaPreloadConfig const& probe_preload =
+    build_is_left ? group_join.right_preload() : group_join.left_preload();
+  reject_tma_preload(
+    build_preload, "group-join", "the configured side is buffered instead of probed");
+  validate_tma_preload(
+    probe, probe_preload, join_probe_reads.column_indices(), "group-join probe input");
+
+  EqualityJoinBitcode join_bitcode =
+    emit_equality_join(group_join.left_keys(),
+                       group_join.right_keys(),
+                       group_join.residual_predicate(),
+                       left.columns,
+                       right.columns,
+                       build_is_left ? JoinProbeSide::right : JoinProbeSide::left,
+                       probe_preload.columns);
+  NvvmSource build_hasher_source = build_is_left ? std::move(join_bitcode.left_hasher_source)
+                                                 : std::move(join_bitcode.right_hasher_source);
+  NvvmSource probe_hasher_source = build_is_left ? std::move(join_bitcode.right_hasher_source)
+                                                 : std::move(join_bitcode.left_hasher_source);
+
+  GroupJoinBitcode aggregate_bitcode = emit_group_join(group_join.group_keys(),
+                                                       group_join.aggregates(),
+                                                       build.columns,
+                                                       probe.columns,
+                                                       probe_preload.columns);
+  std::vector<DataType> output_types = aggregate_bitcode.key_column_types;
+  output_types.insert(output_types.end(),
+                      aggregate_bitcode.output_aggregate_column_types.begin(),
+                      aggregate_bitcode.output_aggregate_column_types.end());
+
+  std::vector<PipelineId> const build_dependencies = collect_input_dependencies(build);
+  finish_pipeline(
+    build,
+    std::make_unique<JoinBuildBlueprint>(std::move(build_hasher_source),
+                                         build_is_left ? JoinBuildSide::left : JoinBuildSide::right,
+                                         JoinBuildBlueprint::Layout::concatenate,
+                                         std::vector<SizeType>{},
+                                         std::vector<DataType>{},
+                                         build_dependencies,
+                                         /*append_null_output_row=*/false),
+    /*retained_provenance=*/{});
+
+  std::vector<PipelineId> const probe_dependencies = collect_input_dependencies(probe);
+  finish_pipeline(
+    probe,
+    std::make_unique<GroupJoinBlueprint>(std::move(probe_hasher_source),
+                                         std::move(join_bitcode.predicate_source),
+                                         std::move(aggregate_bitcode),
+                                         build_is_left ? JoinBuildSide::right : JoinBuildSide::left,
+                                         build.pipeline_id,
+                                         column_types(probe.columns),
+                                         probe_dependencies,
+                                         probe_preload.tile_rows),
+    /*retained_provenance=*/{});
+
+  return LoweredPlan{probe.pipeline_id,
+                     plain_descriptors(output_types),
+                     empty_column_provenance(output_types.size())};
 }
 
 LoweredPlan LoweringContext::lower_aggregation(AggregationNode const& aggregation)

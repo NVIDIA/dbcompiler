@@ -47,11 +47,11 @@ TEST_F(GroupbyChainTest, LocalThenGlobalSum)
                                          groupby_test::key_input_column_indices(),
                                          groupby_test::key_types(),
                                          groupby_test::output_agg_types());
-  dbcompiler::GlobalGroupbyOperator global(&global_code,
-                                           groupby_test::agg_state_size,
-                                           groupby_test::key_input_column_indices(),
-                                           groupby_test::key_types(),
-                                           groupby_test::output_agg_types());
+  dbcompiler::GlobalGroupbyResultOperator global(&global_code,
+                                                 groupby_test::agg_state_size,
+                                                 groupby_test::key_input_column_indices(),
+                                                 groupby_test::key_types(),
+                                                 groupby_test::output_agg_types());
 
   std::unique_ptr<dbcompiler::Table> output;
   std::unique_ptr<dbcompiler::Table> partial;
@@ -92,11 +92,11 @@ TEST_F(GroupbyChainTest, PreaggLocalThenGlobalSum)
                                          groupby_test::key_input_column_indices(),
                                          groupby_test::key_types(),
                                          groupby_test::output_agg_types());
-  dbcompiler::GlobalGroupbyOperator global(&global_code,
-                                           groupby_test::agg_state_size,
-                                           groupby_test::key_input_column_indices(),
-                                           groupby_test::key_types(),
-                                           groupby_test::output_agg_types());
+  dbcompiler::GlobalGroupbyResultOperator global(&global_code,
+                                                 groupby_test::agg_state_size,
+                                                 groupby_test::key_input_column_indices(),
+                                                 groupby_test::key_types(),
+                                                 groupby_test::output_agg_types());
 
   constexpr dbcompiler::SizeType num_rows = 4096;
   std::vector<int32_t> keys(num_rows);
@@ -136,11 +136,11 @@ TEST_F(GroupbyChainTest, MappedStringKeyChain)
                                          groupby_test::mapped_string_key_input_column_indices(),
                                          groupby_test::string_key_types(),
                                          groupby_test::output_agg_types());
-  dbcompiler::GlobalGroupbyOperator global(&global_code,
-                                           groupby_test::agg_state_size,
-                                           groupby_test::string_key_input_column_indices(),
-                                           groupby_test::string_key_types(),
-                                           groupby_test::output_agg_types());
+  dbcompiler::GlobalGroupbyResultOperator global(&global_code,
+                                                 groupby_test::agg_state_size,
+                                                 groupby_test::string_key_input_column_indices(),
+                                                 groupby_test::string_key_types(),
+                                                 groupby_test::output_agg_types());
 
   std::unique_ptr<dbcompiler::Table> output;
   std::unique_ptr<dbcompiler::Table> partial;

@@ -393,7 +393,7 @@ int main(int argc, char** argv)
     }
 
     // Pipeline 3: emit the matched orders rows (projected to o_orderpriority) and group + count.
-    dbcompiler::GlobalGroupbyOperator global_groupby(
+    dbcompiler::GlobalGroupbyResultOperator global_groupby(
       &global_code, count_state_size, {0u}, key_column_types, agg_column_types);
     {
       dbcompiler::SemiJoinBuildLeftEmitOperator emit(&build, &semi_probe);

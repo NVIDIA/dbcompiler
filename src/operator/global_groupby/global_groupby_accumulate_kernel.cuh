@@ -10,6 +10,7 @@
  * its affiliates is strictly prohibited.
  */
 
+#include "../groupby_common/packed_table.cuh"
 #include "../tma_preload.cuh"
 #include "global_groupby_config.hpp"
 
@@ -120,10 +121,9 @@ extern "C" __global__ void global_groupby_accumulate_kernel(__grid_constant__ co
       // The hash table is shared across chunks, so each slot records the chunk its key came from.
       // That lets a later chunk recover this row when comparing keys on collision.
 #if KV_TOGETHER
-      constexpr uint64_t packed_key_sentinel = 0xFFFF'FFFF'FFFF'FFFFull;
       uint64_t packed_key_for_slot;
       uint64_t const packed_key  = row_pack(&current_cols, tile_buffer, local_row, global_row);
-      bool const is_sentinel_key = packed_key == packed_key_sentinel;
+      bool const is_sentinel_key = packed_key == global_groupby_internal::packed_key_sentinel;
       if (__builtin_expect(is_sentinel_key, false)) {
         packed_key_for_slot = 0ull;
         slot_idx            = capacity;
@@ -141,11 +141,11 @@ extern "C" __global__ void global_groupby_accumulate_kernel(__grid_constant__ co
       SizeType probe_count = 0;
       while (true) {
 #if KV_TOGETHER
-        std::size_t const slot_size =
-          sizeof(hash_map::Slot) + align_up(agg_state_size, sizeof(hash_map::Slot));
+        std::size_t const slot_size = global_groupby_internal::packed_slot_size(agg_state_size);
         hash_map::Slot& slot_ref =
           *reinterpret_cast<hash_map::Slot*>(slot_bytes + slot_size * slot_idx);
-        std::byte* state = slot_bytes + slot_size * slot_idx + sizeof(hash_map::Slot);
+        std::byte* state =
+          slot_bytes + slot_size * slot_idx + global_groupby_internal::packed_state_offset;
 #else
         constexpr std::size_t slot_size = sizeof(hash_map::Slot);
         hash_map::Slot& slot_ref        = slots[slot_idx];
@@ -196,28 +196,9 @@ extern "C" __global__ void global_groupby_accumulate_kernel(__grid_constant__ co
           break;
         }
 
-        // Different key in this slot: probe in 32-byte sectors to reuse the memory transaction
-        // that fetched the current slot. When slots evenly divide a sector, visit every slot in
-        // the current sector before moving to the next one. Otherwise, use one slot per sector,
-        // which degenerates to ordinary linear probing.
-        //
-        // Within a sector, XOR with the least-significant set bit of the one-based probe count
-        // generates a Gray-code walk. For four slots, the relative indices are 0, 1, 3, 2, so
-        // every slot is visited exactly once. At the sector boundary, advance by a full sector;
-        // the host aligns the table capacity to `slots_per_sector`, making wraparound preserve
-        // the position within the sector.
-        constexpr std::size_t sector_bytes = 32;
-        // TODO: if this is slow, can be done via lookup table.
-        SizeType const slots_per_sector =
-          sector_bytes % slot_size == 0 ? static_cast<SizeType>(sector_bytes / slot_size) : 1u;
-        SizeType const next_probe_count = probe_count + 1;
-        if (probe_count % slots_per_sector == slots_per_sector - 1) {
-          slot_idx = (slot_idx + slots_per_sector) % capacity;
-        } else {
-          SizeType const gray_code_step = next_probe_count & -next_probe_count;
-          slot_idx ^= gray_code_step;
-        }
-        probe_count = next_probe_count;
+        slot_idx =
+          global_groupby_internal::next_slot_index(slot_idx, probe_count, capacity, slot_size);
+        ++probe_count;
       }
     }
     __syncthreads();  // finish reading the tile buffer before the next tile reuses it

@@ -321,7 +321,7 @@ int main(int argc, char** argv)
   auto const exec_ms = dbcompiler::queries::time_runs(/*num_runs=*/1, "TPC-H Q18", [&] {
     using dbcompiler::DistinctKeyInnerJoinProbeOperator;
     using dbcompiler::FilterOperator;
-    using dbcompiler::GlobalGroupbyOperator;
+    using dbcompiler::GlobalGroupbyResultOperator;
     using dbcompiler::JoinBuildConcatenateOperator;
     using dbcompiler::MaterializeOperator;
     using dbcompiler::Operator;
@@ -329,12 +329,12 @@ int main(int argc, char** argv)
 
     // Each lineitem order key references one orders row, so this is an upper bound on the number
     // of groups for a valid TPC-H dataset.
-    GlobalGroupbyOperator qualifying_groupby(qualifying_groupby_code.get(),
-                                             sizeof(int64_t),
-                                             {0u},
-                                             {DataType{DataType::INT64}},
-                                             quantity_agg,
-                                             orders_cardinality_upper_bound);
+    GlobalGroupbyResultOperator qualifying_groupby(qualifying_groupby_code.get(),
+                                                   sizeof(int64_t),
+                                                   {0u},
+                                                   {DataType{DataType::INT64}},
+                                                   quantity_agg,
+                                                   orders_cardinality_upper_bound);
     {
       nvtxRangePushA("GROUPBY");
       std::unique_ptr<Operator> scan = dbcompiler::queries::make_tpch_scan(

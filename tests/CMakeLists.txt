@@ -79,6 +79,10 @@ add_executable(groupby_chain_test groupby_chain_test.cpp)
 target_link_libraries(groupby_chain_test PRIVATE dbcompiler GTest::gtest_main)
 gtest_discover_tests(groupby_chain_test)
 
+add_executable(group_join_test group_join_test.cpp)
+target_link_libraries(group_join_test PRIVATE dbcompiler GTest::gtest_main)
+gtest_discover_tests(group_join_test)
+
 add_executable(llvm_groupby_test llvm_groupby_test.cpp)
 target_link_libraries(llvm_groupby_test PRIVATE dbcompiler GTest::gtest_main)
 gtest_discover_tests(llvm_groupby_test)

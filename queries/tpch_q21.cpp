@@ -512,7 +512,7 @@ int main(int argc, char** argv)
       using dbcompiler::AntiJoinBuildLeftProbeOperator;
       using dbcompiler::DistinctKeyInnerJoinProbeOperator;
       using dbcompiler::FilterOperator;
-      using dbcompiler::GlobalGroupbyOperator;
+      using dbcompiler::GlobalGroupbyResultOperator;
       using dbcompiler::JoinBuildConcatenateOperator;
       using dbcompiler::JoinBuildMultiChunkOperator;
       using dbcompiler::LocalGroupbyOperator;
@@ -647,11 +647,11 @@ int main(int argc, char** argv)
       }
       // 7. Emit the surviving EXISTS rows and group by s_name, count(*).
       constexpr dbcompiler::SizeType count_state_size = sizeof(int64_t);
-      GlobalGroupbyOperator global_groupby(&global_code,
-                                           count_state_size,
-                                           {0u},
-                                           {DataType{DataType::STRING}},
-                                           {DataType{DataType::INT64}});
+      GlobalGroupbyResultOperator global_groupby(&global_code,
+                                                 count_state_size,
+                                                 {0u},
+                                                 {DataType{DataType::STRING}},
+                                                 {DataType{DataType::INT64}});
       {
         SemiJoinBuildLeftEmitOperator emit(&build_l1_semi, &exists_probe);
         MaterializeOperator materialize(

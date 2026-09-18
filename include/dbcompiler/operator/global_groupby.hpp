@@ -17,6 +17,7 @@
 #include <dbcompiler/operator/result_sink.hpp>
 #include <dbcompiler/table/table.hpp>
 #include <dbcompiler/types.hpp>
+#include <dbcompiler/utilities/cuda_event.hpp>
 
 #include <rmm/cuda_stream_view.hpp>
 #include <rmm/resource_ref.hpp>
@@ -26,9 +27,18 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <vector>
 
 namespace dbcompiler {
+
+/**
+ * @brief Selects what a global-groupby pipeline endpoint exposes after finalization.
+ */
+enum class GlobalGroupbyOutputMode {
+  materialize,         ///< Extract a compact table available through ResultSink.
+  retain_packed_table  ///< Keep the packed key/state table for a dependent probe pipeline.
+};
 
 /**
  * @brief Compiled global-groupby fragments linked with precompiled groupby kernels.
@@ -42,6 +52,9 @@ namespace dbcompiler {
  * into the state and must be atomic-safe when multiple threads update the same group. For
  * local-to-global chaining, that usually means `aggregate_update` reads the local partial
  * aggregate columns. `aggregate_extract` writes key columns first, then aggregate columns.
+ *
+ * `retain_packed_table` omits the extract link unit and is valid only for the packed-key
+ * constructors.
  */
 class GlobalGroupbyCodeContainer : public CodeContainer {
  public:
@@ -54,11 +67,13 @@ class GlobalGroupbyCodeContainer : public CodeContainer {
    * @param[in] update_source     NVRTC source defining `aggregate_update`.
    * @param[in] extract_source    NVRTC source defining `aggregate_extract`.
    */
-  GlobalGroupbyCodeContainer(NvrtcSource hasher_source,
-                             NvrtcSource comparator_source,
-                             NvrtcSource init_source,
-                             NvrtcSource update_source,
-                             NvrtcSource extract_source);
+  GlobalGroupbyCodeContainer(
+    NvrtcSource hasher_source,
+    NvrtcSource comparator_source,
+    NvrtcSource init_source,
+    NvrtcSource update_source,
+    NvrtcSource extract_source,
+    GlobalGroupbyOutputMode output_mode = GlobalGroupbyOutputMode::materialize);
 
   /**
    * @brief Captures global-groupby fragments with a query-provided packed-key function via NVRTC.
@@ -66,13 +81,15 @@ class GlobalGroupbyCodeContainer : public CodeContainer {
    * `row_pack_source` and `row_unpack_source` define the packed-key interface. Their presence
    * selects the packed key/value global-groupby kernels.
    */
-  GlobalGroupbyCodeContainer(NvrtcSource hasher_source,
-                             NvrtcSource comparator_source,
-                             NvrtcSource row_pack_source,
-                             NvrtcSource row_unpack_source,
-                             NvrtcSource init_source,
-                             NvrtcSource update_source,
-                             NvrtcSource extract_source);
+  GlobalGroupbyCodeContainer(
+    NvrtcSource hasher_source,
+    NvrtcSource comparator_source,
+    NvrtcSource row_pack_source,
+    NvrtcSource row_unpack_source,
+    NvrtcSource init_source,
+    NvrtcSource update_source,
+    NvrtcSource extract_source,
+    GlobalGroupbyOutputMode output_mode = GlobalGroupbyOutputMode::materialize);
 
   /**
    * @brief Captures global-groupby bitcode fragments for compilation by libNVVM.
@@ -86,11 +103,13 @@ class GlobalGroupbyCodeContainer : public CodeContainer {
    * @param[in] update_source     Bitcode defining `aggregate_update`.
    * @param[in] extract_source    Bitcode defining `aggregate_extract`.
    */
-  GlobalGroupbyCodeContainer(NvvmSource hasher_source,
-                             NvvmSource comparator_source,
-                             NvvmSource init_source,
-                             NvvmSource update_source,
-                             NvvmSource extract_source);
+  GlobalGroupbyCodeContainer(
+    NvvmSource hasher_source,
+    NvvmSource comparator_source,
+    NvvmSource init_source,
+    NvvmSource update_source,
+    NvvmSource extract_source,
+    GlobalGroupbyOutputMode output_mode = GlobalGroupbyOutputMode::materialize);
 
   /**
    * @brief Captures global-groupby bitcode with a query-provided packed-key function.
@@ -98,13 +117,15 @@ class GlobalGroupbyCodeContainer : public CodeContainer {
    * `row_pack_source` and `row_unpack_source` define the packed-key interface. Their presence
    * selects the packed key/value global-groupby kernels.
    */
-  GlobalGroupbyCodeContainer(NvvmSource hasher_source,
-                             NvvmSource comparator_source,
-                             NvvmSource row_pack_source,
-                             NvvmSource row_unpack_source,
-                             NvvmSource init_source,
-                             NvvmSource update_source,
-                             NvvmSource extract_source);
+  GlobalGroupbyCodeContainer(
+    NvvmSource hasher_source,
+    NvvmSource comparator_source,
+    NvvmSource row_pack_source,
+    NvvmSource row_unpack_source,
+    NvvmSource init_source,
+    NvvmSource update_source,
+    NvvmSource extract_source,
+    GlobalGroupbyOutputMode output_mode = GlobalGroupbyOutputMode::materialize);
 
   /**
    * @brief Returns the compiled aggregate-state init kernel.
@@ -117,7 +138,7 @@ class GlobalGroupbyCodeContainer : public CodeContainer {
   [[nodiscard]] CUfunction accumulate_kernel() const;
 
   /**
-   * @brief Returns the compiled hash-table extract kernel.
+   * @brief Returns the compiled hash-table extract kernel, or null when extraction was omitted.
    */
   [[nodiscard]] CUfunction extract_kernel() const;
 
@@ -136,6 +157,11 @@ class GlobalGroupbyCodeContainer : public CodeContainer {
    */
   [[nodiscard]] bool key_value_together() const;
 
+  /**
+   * @brief Returns the output mode for which the kernel set was linked.
+   */
+  [[nodiscard]] GlobalGroupbyOutputMode output_mode() const;
+
  private:
   // Per-kernel link-unit factories. Each unit gets exactly the JIT fragments its kernel references.
   void add_init_unit(std::vector<NvrtcSource> nvrtc_sources, std::vector<NvvmSource> nvvm_sources);
@@ -149,21 +175,23 @@ class GlobalGroupbyCodeContainer : public CodeContainer {
   CUfunction extract_kernel_{};
   std::vector<SizeType> preload_columns_;
   bool kv_together_;
+  GlobalGroupbyOutputMode output_mode_;
 };
 
 /**
  * @brief Sink operator that merges one or more grouped or raw chunks into final groups.
  *
- * Chunks arrive through execute(); finalize() produces the grouped table that release_result()
- * returns. There are two modes:
+ * Chunks arrive through execute(). GlobalGroupbyResultOperator materializes the grouped table,
+ * while GlobalGroupbyRetainedOperator keeps a packed table for direct probing by a preaggregated
+ * GroupJoin. There are two accumulation modes:
  *
  * - Eager: with packed keys (`code->key_value_together()`) and a nonzero
  *   `cardinality_upper_bound`, the bound sizes the hash table, so each execute() call folds its
  *   chunk into the table and drops it. The slots hold the keys, so no chunk is read again, and
  *   finalize() only extracts.
- * - Deferred: otherwise execute() stores the chunks and finalize() builds the table, accumulates
- *   them, and extracts. The table is sized from the total row count, and slots point at
- *   representative rows in the stored chunks.
+ * - Deferred: otherwise execute() stores the chunks and finalize() builds the table and
+ *   accumulates them. The table is sized from the total row count. Finalization normally extracts
+ *   the result, but a preaggregated GroupJoin instead retains a packed table.
  *
  * execute() is thread-safe across worker threads on distinct streams. No execute() call may be in
  * flight when finalize() starts; finalize() orders its own work behind every stream's accumulate
@@ -175,8 +203,8 @@ class GlobalGroupbyCodeContainer : public CodeContainer {
  * require a mapped source because final varlen gather resolves extracted string references against
  * the stored source chunks.
  */
-class GlobalGroupbyOperator : public Operator, public ResultSink {
- public:
+class GlobalGroupbyOperator : public Operator {
+ protected:
   /**
    * @brief Constructs a global groupby sink.
    *
@@ -192,18 +220,23 @@ class GlobalGroupbyOperator : public Operator, public ResultSink {
    *                                     eager accumulation.
    * @param[in] tile_rows                Rows per processing tile. Must be a positive multiple of
    *                                     128.
+   * @param[in] output_mode              Whether finalize() extracts a result or retains its packed
+   *                                     table.
    * @pre If nonzero, `cardinality_upper_bound` is no smaller than the number of distinct groups
    *      across all input chunks. Violating this precondition may prevent accumulation from
    *      completing.
+   * @pre `retain_packed_table` requires a code container with key/value-together storage.
    */
   GlobalGroupbyOperator(GlobalGroupbyCodeContainer const* code,
                         SizeType agg_state_size,
                         std::vector<SizeType> key_input_column_indices,
                         std::vector<DataType> key_column_types,
                         std::vector<DataType> output_agg_column_types,
-                        SizeType cardinality_upper_bound = 0,
-                        SizeType tile_rows               = 1024);
+                        SizeType cardinality_upper_bound,
+                        SizeType tile_rows,
+                        GlobalGroupbyOutputMode output_mode);
 
+ public:
   ~GlobalGroupbyOperator() override;
 
   /**
@@ -226,11 +259,12 @@ class GlobalGroupbyOperator : public Operator, public ResultSink {
                         rmm::device_async_resource_ref mr) override;
 
   /**
-   * @brief Completes the grouping and materializes the final grouped table.
+   * @brief Completes the grouping and optionally materializes the final grouped table.
    *
    * Deferred mode builds the hash table and accumulates the stored chunks first; eager mode has
-   * already done that. Both then extract the result table for release_result(). Single-use:
-   * further execute() or finalize() calls throw. No execute() call may be in flight.
+   * already done that. Result-producing instances then extract a table for release_result();
+   * preaggregated GroupJoin build instances retain their packed table instead. Single-use: further
+   * execute() or finalize() calls throw. No execute() call may be in flight.
    *
    * @throws LogicError if hash-table capacity arithmetic overflows.
    *
@@ -239,13 +273,22 @@ class GlobalGroupbyOperator : public Operator, public ResultSink {
    */
   void finalize(rmm::cuda_stream_view stream, rmm::device_async_resource_ref mr) override;
 
+  void release_execution_state() override;
+
+ protected:
+  [[nodiscard]] std::unique_ptr<Table> take_materialized_result();
+
   /**
-   * @brief Releases the result table produced by finalize().
+   * @brief Returns the packed key/state table retained for a dependent probe pipeline.
    *
-   * One-shot: ownership of the stored result is transferred to the caller. Throws if finalize()
-   * has not been called yet or if release_result() was already called.
+   * These accessors are valid after finalize() only in `retain_packed_table` mode. A null slot
+   * pointer and zero capacity describe an empty aggregation. A consumer must call
+   * wait_for_packed_table() on its stream before launching device work that reads the storage.
    */
-  [[nodiscard]] std::unique_ptr<Table> release_result() override;
+  [[nodiscard]] void const* packed_slot_storage() const;
+  [[nodiscard]] SizeType packed_slot_capacity() const;
+  [[nodiscard]] SizeType aggregate_state_size() const;
+  void wait_for_packed_table(rmm::cuda_stream_view stream) const;
 
  private:
   struct HashTable;
@@ -288,6 +331,43 @@ class GlobalGroupbyOperator : public Operator, public ResultSink {
   std::unique_ptr<Table> result_;
   bool kv_together_{false};
   bool accumulate_eagerly_{false};
+  GlobalGroupbyOutputMode output_mode_{GlobalGroupbyOutputMode::materialize};
+  std::optional<CudaEvent> retained_table_ready_;
+};
+
+/**
+ * @brief Packed-table global-groupby endpoint for a dependent probe pipeline.
+ */
+class GlobalGroupbyRetainedOperator final : public GlobalGroupbyOperator {
+ public:
+  GlobalGroupbyRetainedOperator(GlobalGroupbyCodeContainer const* code,
+                                SizeType agg_state_size,
+                                std::vector<SizeType> key_input_column_indices,
+                                std::vector<DataType> key_column_types,
+                                std::vector<DataType> output_agg_column_types,
+                                SizeType cardinality_upper_bound = 0,
+                                SizeType tile_rows               = 1024);
+
+  using GlobalGroupbyOperator::aggregate_state_size;
+  using GlobalGroupbyOperator::packed_slot_capacity;
+  using GlobalGroupbyOperator::packed_slot_storage;
+  using GlobalGroupbyOperator::wait_for_packed_table;
+};
+
+/**
+ * @brief Materializing global-groupby endpoint exposed to the runtime as a ResultSink.
+ */
+class GlobalGroupbyResultOperator final : public GlobalGroupbyOperator, public ResultSink {
+ public:
+  GlobalGroupbyResultOperator(GlobalGroupbyCodeContainer const* code,
+                              SizeType agg_state_size,
+                              std::vector<SizeType> key_input_column_indices,
+                              std::vector<DataType> key_column_types,
+                              std::vector<DataType> output_agg_column_types,
+                              SizeType cardinality_upper_bound = 0,
+                              SizeType tile_rows               = 1024);
+
+  [[nodiscard]] std::unique_ptr<Table> release_result() override;
 };
 
 }  // namespace dbcompiler

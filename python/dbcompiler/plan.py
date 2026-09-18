@@ -28,6 +28,7 @@ JoinBuildStrategy = dbcompiler._native.JoinBuildStrategy
 InnerJoinStrategy = dbcompiler._native.InnerJoinStrategy
 OuterJoinType = dbcompiler._native.OuterJoinType
 OuterJoinStrategy = dbcompiler._native.OuterJoinStrategy
+GroupJoinStrategy = dbcompiler._native.GroupJoinStrategy
 GroupbyHashFunction = dbcompiler._native.GroupbyHashFunction
 
 #: Rows a node stages per bulk copy when it does not ask for a different tile size.
@@ -652,6 +653,110 @@ class OuterJoinNode(PlanNode):
                 for is_left, columns in ((True, left.output_columns), (False, right.output_columns))
                 for column in columns
             ),
+        )
+
+
+class DistinctBuildKeyGroupJoinNode(PlanNode):
+    """Group matching non-preserved rows directly by unique keys on the preserved side.
+
+    This physical node combines a preserved outer join with grouped COUNT aggregates. The
+    preserved equality keys must be unique, and ``group_keys`` must name those same columns in the
+    same order. Aggregates may be ``COUNT(*)`` or reference bare columns from the non-preserved
+    side. ``COUNT(*)`` counts actual matching rows and produces zero for an unmatched preserved
+    row. Value aggregates are not supported.
+
+    ``PREAGGREGATE`` first aggregates the non-preserved input into a packed hash table and probes
+    that table directly with unique preserved keys. Its hash function and optional cardinality
+    upper bound configure only that strategy.
+    """
+
+    __slots__ = ()
+
+    def __init__(
+        self,
+        left: PlanNode,
+        right: PlanNode,
+        left_keys: Iterable[Expression],
+        right_keys: Iterable[Expression],
+        group_keys: Iterable[Expression],
+        aggregates: Iterable[Aggregate],
+        residual_predicate: Expression | None = None,
+        join_type: OuterJoinType = OuterJoinType.LEFT,
+        left_preload_columns: Iterable[str | int] | None = None,
+        right_preload_columns: Iterable[str | int] | None = None,
+        tile_rows: int = DEFAULT_PRELOAD_TILE_ROWS,
+        strategy: GroupJoinStrategy = GroupJoinStrategy.GENERIC,
+        preaggregate_hash_function: GroupbyHashFunction = (
+            GroupbyHashFunction.XXHASH32
+        ),
+        preaggregate_cardinality_upper_bound: TableScanNode | None = None,
+    ):
+        if preaggregate_cardinality_upper_bound is not None and not isinstance(
+            preaggregate_cardinality_upper_bound, TableScanNode
+        ):
+            raise TypeError(
+                "preaggregate_cardinality_upper_bound must be a TableScanNode or None"
+            )
+        native_left_keys, native_right_keys, native_predicate = _build_join_expressions(
+            "DistinctBuildKeyGroupJoinNode",
+            left,
+            right,
+            left_keys,
+            right_keys,
+            residual_predicate,
+        )
+        build = left if join_type == OuterJoinType.LEFT else right
+        probe = right if join_type == OuterJoinType.LEFT else left
+        group_key_list = list(group_keys)
+        aggregate_list = list(aggregates)
+        group_builder = _NativeExpressionBuilder(
+            {build: dbcompiler._native.ExpressionInputSide.UNSCOPED}
+        )
+        probe_builder = _NativeExpressionBuilder(
+            {probe: dbcompiler._native.ExpressionInputSide.UNSCOPED}
+        )
+        native_group_keys = [
+            group_builder.build(key, f"group-join key at position {key_idx}")
+            for key_idx, key in enumerate(group_key_list)
+        ]
+        native_aggregates = []
+        for aggregate_idx, aggregate in enumerate(aggregate_list):
+            native_expression = None
+            if aggregate._expression is not None:
+                native_expression = probe_builder.build(
+                    aggregate._expression,
+                    f"group-join aggregate at position {aggregate_idx}",
+                )
+            native_aggregates.append(
+                dbcompiler._native.Aggregate(native_expression, aggregate._function)
+            )
+
+        super().__init__(
+            dbcompiler._native.distinct_build_key_group_join_node(
+                left._native,
+                right._native,
+                native_left_keys,
+                native_right_keys,
+                native_group_keys,
+                native_aggregates,
+                native_predicate,
+                join_type,
+                _resolve_preload_columns(left, left_preload_columns, "left_preload_columns"),
+                _resolve_preload_columns(right, right_preload_columns, "right_preload_columns"),
+                _validate_tile_rows(tile_rows),
+                strategy,
+                preaggregate_hash_function,
+                (
+                    preaggregate_cardinality_upper_bound.table_name
+                    if preaggregate_cardinality_upper_bound is not None
+                    else None
+                ),
+            ),
+            [OutputColumn(key.name, key.data_type) for key in group_key_list]
+            + [
+                OutputColumn(aggregate.name, aggregate.data_type)
+                for aggregate in aggregate_list
+            ],
         )
 
 

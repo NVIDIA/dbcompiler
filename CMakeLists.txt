@@ -176,6 +176,8 @@ add_library(dbcompiler
   src/operator/inner_join/probe_output.cpp
   src/operator/outer_join/outer_join.cpp
   src/operator/global_groupby/global_groupby.cpp
+  src/operator/group_join/preaggregated_group_join.cpp
+  src/operator/group_join/group_join.cpp
   src/operator/groupby_common/helper.cpp
   src/operator/groupby_common/varlen_gather.cu
   src/operator/join_build/join_build.cpp
@@ -204,6 +206,7 @@ add_library(dbcompiler
   src/llvm/expression_compiler.cpp
   src/llvm/string_match.cpp
   src/llvm/filter.cpp
+  src/llvm/group_join.cpp
   src/llvm/groupby.cpp
   src/llvm/hash.cpp
   src/llvm/join.cpp
@@ -293,6 +296,9 @@ set(DBCOMPILER_KERNEL_SOURCES
   src/operator/global_groupby/global_groupby_accumulate_kernel_kv.cu
   src/operator/global_groupby/global_groupby_extract_kernel.cu
   src/operator/global_groupby/global_groupby_extract_kernel_kv.cu
+  src/operator/group_join/preaggregated_group_join_probe_kernel.cu
+  src/operator/group_join/group_join_extract_kernel.cu
+  src/operator/group_join/group_join_probe_kernel.cu
   src/operator/groupby_common/groupby_init_kernel.cu
   src/operator/groupby_common/groupby_init_kernel_kv.cu
   src/operator/inner_join/distinct_key_inner_join_probe_kernel.cu
@@ -374,6 +380,12 @@ set_kernel_object_paths(GLOBAL_GROUPBY_EXTRACT
                         src/operator/global_groupby/global_groupby_extract_kernel.cu)
 set_kernel_object_paths(GLOBAL_GROUPBY_EXTRACT_KV
                         src/operator/global_groupby/global_groupby_extract_kernel_kv.cu)
+set_kernel_object_paths(PREAGGREGATED_GROUP_JOIN_PROBE
+                        src/operator/group_join/preaggregated_group_join_probe_kernel.cu)
+set_kernel_object_paths(GROUP_JOIN_EXTRACT
+                        src/operator/group_join/group_join_extract_kernel.cu)
+set_kernel_object_paths(GROUP_JOIN_PROBE
+                        src/operator/group_join/group_join_probe_kernel.cu)
 set_kernel_object_paths(JOIN_BUILD src/operator/join_build/join_build_kernel.cu)
 set_kernel_object_paths(ANTI_JOIN_BUILD_RIGHT_PROBE
                         src/operator/anti_join/anti_join_build_right_probe_kernel.cu)
@@ -434,6 +446,12 @@ target_compile_definitions(dbcompiler PRIVATE
   GLOBAL_GROUPBY_EXTRACT_RELOC_PATH="${GLOBAL_GROUPBY_EXTRACT_RELOC_PATH}"
   GLOBAL_GROUPBY_EXTRACT_KV_LTOIR_PATH="${GLOBAL_GROUPBY_EXTRACT_KV_LTOIR_PATH}"
   GLOBAL_GROUPBY_EXTRACT_KV_RELOC_PATH="${GLOBAL_GROUPBY_EXTRACT_KV_RELOC_PATH}"
+  PREAGGREGATED_GROUP_JOIN_PROBE_LTOIR_PATH="${PREAGGREGATED_GROUP_JOIN_PROBE_LTOIR_PATH}"
+  PREAGGREGATED_GROUP_JOIN_PROBE_RELOC_PATH="${PREAGGREGATED_GROUP_JOIN_PROBE_RELOC_PATH}"
+  GROUP_JOIN_EXTRACT_LTOIR_PATH="${GROUP_JOIN_EXTRACT_LTOIR_PATH}"
+  GROUP_JOIN_EXTRACT_RELOC_PATH="${GROUP_JOIN_EXTRACT_RELOC_PATH}"
+  GROUP_JOIN_PROBE_LTOIR_PATH="${GROUP_JOIN_PROBE_LTOIR_PATH}"
+  GROUP_JOIN_PROBE_RELOC_PATH="${GROUP_JOIN_PROBE_RELOC_PATH}"
   GLOBAL_GROUPBY_INIT_LTOIR_PATH="${GLOBAL_GROUPBY_INIT_LTOIR_PATH}"
   GLOBAL_GROUPBY_INIT_RELOC_PATH="${GLOBAL_GROUPBY_INIT_RELOC_PATH}"
   JOIN_BUILD_LTOIR_PATH="${JOIN_BUILD_LTOIR_PATH}"

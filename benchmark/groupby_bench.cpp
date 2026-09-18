@@ -247,12 +247,12 @@ int main(int argc, char** argv)
 
   std::unique_ptr<dbcompiler::Table> result;
   auto const exec_ms = dbcompiler::queries::time_runs(num_runs, "groupby_bench", [&] {
-    dbcompiler::GlobalGroupbyOperator global_groupby(global_code.get(),
-                                                     sizeof(uint64_t),
-                                                     {0u},
-                                                     {DataType{DataType::INT32}},
-                                                     {DataType{DataType::INT64}},
-                                                     bound);
+    dbcompiler::GlobalGroupbyResultOperator global_groupby(global_code.get(),
+                                                           sizeof(uint64_t),
+                                                           {0u},
+                                                           {DataType{DataType::INT32}},
+                                                           {DataType{DataType::INT64}},
+                                                           bound);
 
     std::unique_ptr<dbcompiler::Table> ignored;
     global_groupby.execute(input_table->view(), ignored, stream, mr);

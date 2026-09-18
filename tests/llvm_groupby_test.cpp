@@ -211,13 +211,13 @@ class LlvmGroupbyTest : public dbcompiler::test::TestWithRmm {
     std::unique_ptr<GlobalGroupbyCodeContainer> global_code =
       make_global_groupby_code(global_bitcode);
     global_code->compile();
-    GlobalGroupbyOperator global_op(global_code.get(),
-                                    global_bitcode.state_size,
-                                    global_bitcode.key_input_column_indices,
-                                    global_bitcode.key_column_types,
-                                    global_bitcode.final_column_types,
-                                    /*cardinality_upper_bound=*/0,
-                                    /*tile_rows=*/128);
+    GlobalGroupbyResultOperator global_op(global_code.get(),
+                                          global_bitcode.state_size,
+                                          global_bitcode.key_input_column_indices,
+                                          global_bitcode.key_column_types,
+                                          global_bitcode.final_column_types,
+                                          /*cardinality_upper_bound=*/0,
+                                          /*tile_rows=*/128);
 
     for (auto& chunk : chunks) {
       std::unique_ptr<Table> partial;
@@ -263,13 +263,13 @@ class LlvmGroupbyTest : public dbcompiler::test::TestWithRmm {
       keys, aggregates, input_columns, global_preload, GlobalGroupbyInputMode::fold_rows);
     std::unique_ptr<GlobalGroupbyCodeContainer> code = make_global_groupby_code(bitcode);
     code->compile();
-    GlobalGroupbyOperator op(code.get(),
-                             bitcode.state_size,
-                             bitcode.key_input_column_indices,
-                             bitcode.key_column_types,
-                             bitcode.final_column_types,
-                             cardinality_upper_bound,
-                             /*tile_rows=*/128);
+    GlobalGroupbyResultOperator op(code.get(),
+                                   bitcode.state_size,
+                                   bitcode.key_input_column_indices,
+                                   bitcode.key_column_types,
+                                   bitcode.final_column_types,
+                                   cardinality_upper_bound,
+                                   /*tile_rows=*/128);
 
     // The chunks were uploaded on the fixture stream, which a non-blocking second stream does not
     // wait for.
@@ -321,13 +321,13 @@ class LlvmGroupbyTest : public dbcompiler::test::TestWithRmm {
       keys, aggregates, input_columns, global_preload, GlobalGroupbyInputMode::fold_rows);
     std::unique_ptr<GlobalGroupbyCodeContainer> code = make_global_groupby_code(bitcode);
     code->compile();
-    GlobalGroupbyOperator op(code.get(),
-                             bitcode.state_size,
-                             bitcode.key_input_column_indices,
-                             bitcode.key_column_types,
-                             bitcode.final_column_types,
-                             /*cardinality_upper_bound=*/0,
-                             /*tile_rows=*/128);
+    GlobalGroupbyResultOperator op(code.get(),
+                                   bitcode.state_size,
+                                   bitcode.key_input_column_indices,
+                                   bitcode.key_column_types,
+                                   bitcode.final_column_types,
+                                   /*cardinality_upper_bound=*/0,
+                                   /*tile_rows=*/128);
 
     for (std::unique_ptr<Table>& chunk : chunks) {
       std::unique_ptr<Table> ignored;

@@ -10,11 +10,12 @@
  * its affiliates is strictly prohibited.
  */
 
-#include <dbcompiler/primitive/hash_map.hpp>
+#include "packed_table.cuh"
+
 #include <dbcompiler/types.hpp>
-#include <dbcompiler/utilities/helper.hpp>
 
 #include <cstddef>
+#include <cstdint>
 
 namespace dbcompiler {
 
@@ -28,8 +29,7 @@ extern "C" __global__ void groupby_init_kernel(void* slot_storage,
 {
   std::size_t slot_stride;
 #if KV_TOGETHER
-  slot_stride = sizeof(hash_map::Slot) + align_up(agg_state_size, sizeof(hash_map::Slot));
-  constexpr uint64_t packed_key_sentinel = 0xFFFF'FFFF'FFFF'FFFFull;
+  slot_stride = global_groupby_internal::packed_slot_size(agg_state_size);
 #else
   slot_stride = agg_state_size;
 #endif
@@ -41,8 +41,8 @@ extern "C" __global__ void groupby_init_kernel(void* slot_storage,
        slot_idx += grid_stride) {
     std::byte* slot_base = slot_bytes + slot_idx * slot_stride;
 #if KV_TOGETHER
-    *reinterpret_cast<uint64_t*>(slot_base) = packed_key_sentinel;
-    aggregate_init(slot_base + sizeof(uint64_t));
+    *reinterpret_cast<uint64_t*>(slot_base) = global_groupby_internal::packed_key_sentinel;
+    aggregate_init(slot_base + global_groupby_internal::packed_state_offset);
 #else
     aggregate_init(slot_base);
 #endif

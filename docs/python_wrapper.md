@@ -93,6 +93,29 @@ The `sum()`, `avg()`, `min()`, `max()`, and `count()` helpers create aggregate d
 
 The Python classes deliberately add syntax rather than semantics. Type promotion, null behavior, decimal scale rules, and supported operations remain C++ engine decisions. Keeping one source of truth prevents Python and C++ queries from silently disagreeing.
 
+## GroupJoin strategies
+
+`DistinctBuildKeyGroupJoinNode` represents a LEFT or RIGHT outer join immediately grouped by unique equality keys on its preserved side. `group_keys` must repeat those keys in the same order. It supports `COUNT(*)` and `COUNT` of a bare column on the non-preserved side, emits one row per preserved row, and produces zero when there is no match or no valid counted value. `COUNT(*)` counts actual matches rather than synthetic outer-join padding.
+
+`GroupJoinStrategy.GENERIC` builds the preserved keys and updates their count states while scanning the non-preserved input. `GroupJoinStrategy.PREAGGREGATE` aggregates the non-preserved input into a packed key/state table and probes it with preserved rows, avoiding intermediate extraction and a second join table. `PREAGGREGATE` requires no residual predicate, exactly one COUNT aggregate, and non-nullable fixed-width equality keys whose total packed width does not exceed 64 bits.
+
+`GENERIC` is the default; Q13 explicitly selects `PREAGGREGATE`. `preaggregate_hash_function` and `preaggregate_cardinality_upper_bound` tune only `PREAGGREGATE`. The upper-bound table must have at least as many rows as the non-preserved input has distinct equality keys; supplying it enables eager accumulation and sizes the packed table from the group bound instead of the raw input cardinality.
+
+```python
+customer_counts = dbc.DistinctBuildKeyGroupJoinNode(
+    left=customer,
+    right=qualifying_orders,
+    left_keys=[customer.column("c_custkey")],
+    right_keys=[qualifying_orders.column("o_custkey")],
+    group_keys=[customer.column("c_custkey")],
+    aggregates=[dbc.count(qualifying_orders.column("o_orderkey")).alias("c_count")],
+    join_type=dbc.OuterJoinType.LEFT,
+    strategy=dbc.GroupJoinStrategy.PREAGGREGATE,
+    preaggregate_hash_function=dbc.GroupbyHashFunction.IDENTITY,
+    preaggregate_cardinality_upper_bound=customer,
+)
+```
+
 ## Compilation and execution are separate
 
 `Session.compile(plan)` validates the plan and performs the JIT compilation. The resulting `CompiledQuery` is a program, not a completed execution: it contains generated code and reusable metadata, but no table contents or mutable state from a run.
@@ -111,7 +134,7 @@ The distinction follows a general design rule: a setting belongs to compilation 
 
 Plans can ask supported kernels to stage selected input columns in shared memory. `FilterNode` and computed `ProjectNode` use `preload_columns`; `InnerJoinNode` and `SingletonJoinNode` use `left_preload_columns`; and `AggregationNode` separates `mapping_preload_columns` for keys and predicates from `aggregate_preload_columns` for measures.
 
-`SemiJoinNode` and `AntiJoinNode` expose both logical sides. `BUILD_RIGHT` may stage `left_preload_columns`, while `BUILD_LEFT` may stage `right_preload_columns`; columns on the build side are rejected.
+`SemiJoinNode` and `AntiJoinNode` expose both logical sides. `BUILD_RIGHT` may stage `left_preload_columns`, while `BUILD_LEFT` may stage `right_preload_columns`; columns on the build side are rejected. For `DistinctBuildKeyGroupJoinNode`, `GENERIC` likewise accepts staging only on its non-preserved probe side. `PREAGGREGATE` may stage aggregation inputs on the non-preserved side and probe keys on the preserved side.
 
 Column names or positions are resolved against the corresponding input schema. `tile_rows` defaults to `dbc.DEFAULT_PRELOAD_TILE_ROWS` and must be a positive multiple of 128.
 

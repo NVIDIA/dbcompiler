@@ -593,6 +593,92 @@ std::unique_ptr<Operator> OuterJoinBuildPreservedEmitBlueprint::make_operator(
   return std::make_unique<OuterJoinBuildPreservedEmitOperator>(build, probe);
 }
 
+GroupJoinBlueprint::GroupJoinBlueprint(NvvmSource probe_hasher_source,
+                                       NvvmSource predicate_source,
+                                       GroupJoinBitcode aggregate_bitcode,
+                                       JoinBuildSide probe_side,
+                                       PipelineId build_pipeline_id,
+                                       std::vector<DataType> probe_column_types,
+                                       std::vector<PipelineId> input_storage_dependencies,
+                                       SizeType tile_rows)
+  : build_pipeline_id_{build_pipeline_id},
+    aggregate_state_size_{aggregate_bitcode.state_size},
+    probe_column_types_{std::move(probe_column_types)},
+    key_column_types_{std::move(aggregate_bitcode.key_column_types)},
+    output_aggregate_column_types_{std::move(aggregate_bitcode.output_aggregate_column_types)},
+    input_storage_dependencies_{std::move(input_storage_dependencies)},
+    code_{std::make_unique<GroupJoinCodeContainer>(std::move(probe_hasher_source),
+                                                   std::move(predicate_source),
+                                                   std::move(aggregate_bitcode.init_source),
+                                                   std::move(aggregate_bitcode.update_source),
+                                                   std::move(aggregate_bitcode.extract_source),
+                                                   probe_side)},
+    tile_rows_{tile_rows}
+{
+}
+
+CodeContainer* GroupJoinBlueprint::code_container() { return code_.get(); }
+
+bool GroupJoinBlueprint::is_pipeline_sink() const { return true; }
+
+bool GroupJoinBlueprint::is_result_sink() const { return true; }
+
+std::vector<PipelineId> GroupJoinBlueprint::execution_dependencies() const
+{ return merge_dependencies({build_pipeline_id_}, input_storage_dependencies_); }
+
+std::unique_ptr<Operator> GroupJoinBlueprint::make_operator(RunContext const& context) const
+{
+  DBCOMPILER_EXPECTS(build_pipeline_id_ < context.pipeline_endpoints.size(),
+                     "GroupJoinBlueprint: build pipeline has not executed yet");
+  JoinBuildConcatenateOperator const* const build =
+    dynamic_cast<JoinBuildConcatenateOperator*>(context.pipeline_endpoints[build_pipeline_id_]);
+  DBCOMPILER_EXPECTS(build != nullptr, "GroupJoinBlueprint: build endpoint has the wrong type");
+  return std::make_unique<GroupJoinOperator>(code_.get(),
+                                             build,
+                                             aggregate_state_size_,
+                                             probe_column_types_,
+                                             key_column_types_,
+                                             output_aggregate_column_types_,
+                                             tile_rows_);
+}
+
+PreaggregatedGroupJoinProbeBlueprint::PreaggregatedGroupJoinProbeBlueprint(
+  PackedGroupbyKeyBitcode key_bitcode,
+  PipelineId preaggregation_pipeline_id,
+  std::vector<SizeType> key_column_indices,
+  std::vector<PipelineId> input_storage_dependencies,
+  SizeType tile_rows)
+  : preaggregation_pipeline_id_{preaggregation_pipeline_id},
+    key_column_indices_{std::move(key_column_indices)},
+    key_column_types_{std::move(key_bitcode.key_column_types)},
+    input_storage_dependencies_{std::move(input_storage_dependencies)},
+    code_{std::make_unique<PreaggregatedGroupJoinProbeCodeContainer>(
+      std::move(key_bitcode.hasher_source), std::move(key_bitcode.row_pack_source))},
+    tile_rows_{tile_rows}
+{
+}
+
+CodeContainer* PreaggregatedGroupJoinProbeBlueprint::code_container() { return code_.get(); }
+
+std::vector<PipelineId> PreaggregatedGroupJoinProbeBlueprint::execution_dependencies() const
+{ return merge_dependencies({preaggregation_pipeline_id_}, input_storage_dependencies_); }
+
+std::unique_ptr<Operator> PreaggregatedGroupJoinProbeBlueprint::make_operator(
+  RunContext const& context) const
+{
+  DBCOMPILER_EXPECTS(preaggregation_pipeline_id_ < context.pipeline_endpoints.size(),
+                     "PreaggregatedGroupJoinProbeBlueprint: preaggregation pipeline has not "
+                     "executed yet");
+  GlobalGroupbyRetainedOperator const* const preaggregation =
+    dynamic_cast<GlobalGroupbyRetainedOperator const*>(
+      context.pipeline_endpoints[preaggregation_pipeline_id_]);
+  DBCOMPILER_EXPECTS(
+    preaggregation != nullptr,
+    "PreaggregatedGroupJoinProbeBlueprint: preaggregation endpoint is not retained");
+  return std::make_unique<PreaggregatedGroupJoinProbeOperator>(
+    code_.get(), preaggregation, key_column_indices_, key_column_types_, tile_rows_);
+}
+
 RleDistinctKeyInnerJoinProbeBlueprint::RleDistinctKeyInnerJoinProbeBlueprint(
   NvvmSource hash_source,
   NvvmSource residual_source,
@@ -681,14 +767,16 @@ std::unique_ptr<Operator> LocalGroupbyBlueprint::make_operator(
 GlobalGroupbyBlueprint::GlobalGroupbyBlueprint(GlobalGroupbyBitcode bitcode,
                                                std::vector<PipelineId> input_storage_dependencies,
                                                SizeType cardinality_upper_bound,
-                                               SizeType tile_rows)
+                                               SizeType tile_rows,
+                                               GlobalGroupbyOutputMode output_mode)
   : state_size_{bitcode.state_size},
     key_input_column_indices_{std::move(bitcode.key_input_column_indices)},
     key_column_types_{std::move(bitcode.key_column_types)},
     final_column_types_{std::move(bitcode.final_column_types)},
     input_storage_dependencies_{std::move(input_storage_dependencies)},
     cardinality_upper_bound_{cardinality_upper_bound},
-    tile_rows_{tile_rows}
+    tile_rows_{tile_rows},
+    output_mode_{output_mode}
 {
   if (bitcode.has_row_pack) {
     code_ = std::make_unique<GlobalGroupbyCodeContainer>(std::move(bitcode.hasher_source),
@@ -697,13 +785,15 @@ GlobalGroupbyBlueprint::GlobalGroupbyBlueprint(GlobalGroupbyBitcode bitcode,
                                                          std::move(bitcode.row_unpack_source),
                                                          std::move(bitcode.init_source),
                                                          std::move(bitcode.update_source),
-                                                         std::move(bitcode.extract_source));
+                                                         std::move(bitcode.extract_source),
+                                                         output_mode_);
   } else {
     code_ = std::make_unique<GlobalGroupbyCodeContainer>(std::move(bitcode.hasher_source),
                                                          std::move(bitcode.comparator_source),
                                                          std::move(bitcode.init_source),
                                                          std::move(bitcode.update_source),
-                                                         std::move(bitcode.extract_source));
+                                                         std::move(bitcode.extract_source),
+                                                         output_mode_);
   }
 }
 
@@ -711,7 +801,8 @@ CodeContainer* GlobalGroupbyBlueprint::code_container() { return code_.get(); }
 
 bool GlobalGroupbyBlueprint::is_pipeline_sink() const { return true; }
 
-bool GlobalGroupbyBlueprint::is_result_sink() const { return true; }
+bool GlobalGroupbyBlueprint::is_result_sink() const
+{ return output_mode_ == GlobalGroupbyOutputMode::materialize; }
 
 std::vector<PipelineId> GlobalGroupbyBlueprint::execution_dependencies() const
 { return input_storage_dependencies_; }
@@ -719,13 +810,22 @@ std::vector<PipelineId> GlobalGroupbyBlueprint::execution_dependencies() const
 std::unique_ptr<Operator> GlobalGroupbyBlueprint::make_operator(
   RunContext const& /* context */) const
 {
-  return std::make_unique<GlobalGroupbyOperator>(code_.get(),
-                                                 state_size_,
-                                                 key_input_column_indices_,
-                                                 key_column_types_,
-                                                 final_column_types_,
-                                                 cardinality_upper_bound_,
-                                                 tile_rows_);
+  if (output_mode_ == GlobalGroupbyOutputMode::materialize) {
+    return std::make_unique<GlobalGroupbyResultOperator>(code_.get(),
+                                                         state_size_,
+                                                         key_input_column_indices_,
+                                                         key_column_types_,
+                                                         final_column_types_,
+                                                         cardinality_upper_bound_,
+                                                         tile_rows_);
+  }
+  return std::make_unique<GlobalGroupbyRetainedOperator>(code_.get(),
+                                                         state_size_,
+                                                         key_input_column_indices_,
+                                                         key_column_types_,
+                                                         final_column_types_,
+                                                         cardinality_upper_bound_,
+                                                         tile_rows_);
 }
 
 ReduceBlueprint::ReduceBlueprint(ReduceBitcode bitcode,

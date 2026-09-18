@@ -426,7 +426,7 @@ int main(int argc, char** argv)
       &catalog, "lineitem", {0u, 1u, 2u, 3u, 4u, 5u, 6u}, memory_resources.staging);
     dbcompiler::LocalGroupbyOperator local_groupby(
       &local_code, sizeof(int64_t) * 6, {0u, 1u}, key_column_types, local_agg_column_types);
-    dbcompiler::GlobalGroupbyOperator global_groupby(
+    dbcompiler::GlobalGroupbyResultOperator global_groupby(
       &global_code, sizeof(int64_t) * 6, {0u, 1u}, key_column_types, final_agg_column_types);
     dbcompiler::Operator* pipeline_ops[] = {scan.get(), &local_groupby, &global_groupby};
     dbcompiler::queries::execute_pipeline(pipeline_ops, cmd_arguments->num_threads, stream, mr);

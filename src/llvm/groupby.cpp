@@ -764,6 +764,34 @@ LocalGroupbyBitcode emit_local_groupby(Expression const* predicate,
   return result;
 }
 
+PackedGroupbyKeyBitcode emit_packed_groupby_keys(
+  std::vector<std::shared_ptr<Expression const>> const& keys,
+  std::vector<ColumnDescriptor> const& input_columns,
+  std::vector<SizeType> const& preload_columns,
+  AggregationNode::HashFunction hash_function)
+{
+  std::vector<std::optional<AccessPlan>> const access_info =
+    make_access_plans(input_columns, preload_columns);
+  std::vector<GroupbyKey> const groupby_keys = groupby_keys_from_expressions(keys);
+  DBCOMPILER_EXPECTS(can_pack_groupby_keys(groupby_keys),
+                     "packed groupby keys must fit in 64 bits",
+                     NotImplementedError);
+
+  PackedGroupbyKeyBitcode result;
+  result.hasher_source = emit_symbol_module("row_hash", preload_columns, [&](llvm::Module& module) {
+    emit_groupby_row_hash(module, groupby_keys, access_info, hash_function);
+  });
+  result.row_pack_source =
+    emit_symbol_module("row_pack", preload_columns, [&](llvm::Module& module) {
+      emit_groupby_row_pack(module, groupby_keys, access_info);
+    });
+  result.key_column_types.reserve(groupby_keys.size());
+  for (GroupbyKey const& key : groupby_keys) {
+    result.key_column_types.push_back(key.type);
+  }
+  return result;
+}
+
 GlobalGroupbyBitcode emit_global_groupby(std::vector<std::shared_ptr<Expression const>> const& keys,
                                          std::vector<AggregationNode::Aggregate> const& aggregates,
                                          std::vector<ColumnDescriptor> const& input_columns,

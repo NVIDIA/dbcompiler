@@ -21,17 +21,17 @@ if TYPE_CHECKING:
 
 def build_query(
     builder: tpch.QueryBuilder,
-    build_strategy: dbc.JoinBuildStrategy = dbc.JoinBuildStrategy.BUILD_LEFT,
-    strategy: dbc.OuterJoinStrategy | None = None,
+    group_join_strategy: dbc.GroupJoinStrategy | None = (
+        dbc.GroupJoinStrategy.PREAGGREGATE
+    ),
+    outer_join_build_strategy: dbc.JoinBuildStrategy = dbc.JoinBuildStrategy.BUILD_LEFT,
+    outer_join_strategy: dbc.OuterJoinStrategy | None = None,
 ) -> tpch.Query:
-    """Build Q13, using the unique customer key fast path for a customer-side build."""
-    if strategy is None:
-        strategy = (
-            dbc.OuterJoinStrategy.DISTINCT_BUILD_KEYS
-            if build_strategy == dbc.JoinBuildStrategy.BUILD_LEFT
-            else dbc.OuterJoinStrategy.GENERIC
-        )
+    """Build Q13 with GroupJoin preaggregation by default.
 
+    A concrete ``group_join_strategy`` selects that GroupJoin implementation. ``None`` keeps the
+    separate OuterJoin-then-GroupBy plan available for regression benchmarks.
+    """
     customer = builder.scan("customer", ["c_custkey"])
     orders_scan = builder.scan(
         "orders", ["o_custkey", "o_orderkey", "o_comment"]
@@ -45,36 +45,56 @@ def build_query(
         qualifying_orders, ["o_custkey", "o_orderkey"]
     )
 
-    customer_orders = dbc.OuterJoinNode(
-        left=customer,
-        right=qualifying_orders,
-        left_keys=[customer.column("c_custkey")],
-        right_keys=[qualifying_orders.column("o_custkey")],
-        join_type=dbc.OuterJoinType.LEFT,
-        build_strategy=build_strategy,
-        strategy=strategy,
-    )
-    customer_orders = dbc.ProjectNode(
-        customer_orders, ["c_custkey", "o_orderkey"]
-    )
-
-    customer_counts = dbc.AggregationNode(
-        input=customer_orders,
-        keys=[customer_orders.column("c_custkey")],
-        aggregates=[
-            dbc.count(customer_orders.column("o_orderkey")).alias("c_count")
-        ],
-        strategy=dbc.GroupbyStrategy.GLOBAL_ONLY,
-        hash_function=dbc.GroupbyHashFunction.IDENTITY,
-        cardinality_upper_bound=customer,
-    )
+    if group_join_strategy is not None:
+        customer_counts = dbc.DistinctBuildKeyGroupJoinNode(
+            left=customer,
+            right=qualifying_orders,
+            left_keys=[customer.column("c_custkey")],
+            right_keys=[qualifying_orders.column("o_custkey")],
+            group_keys=[customer.column("c_custkey")],
+            aggregates=[
+                dbc.count(qualifying_orders.column("o_orderkey")).alias("c_count")
+            ],
+            join_type=dbc.OuterJoinType.LEFT,
+            strategy=group_join_strategy,
+            preaggregate_hash_function=dbc.GroupbyHashFunction.IDENTITY,
+            preaggregate_cardinality_upper_bound=customer,
+        )
+    else:
+        if outer_join_strategy is None:
+            outer_join_strategy = (
+                dbc.OuterJoinStrategy.DISTINCT_BUILD_KEYS
+                if outer_join_build_strategy == dbc.JoinBuildStrategy.BUILD_LEFT
+                else dbc.OuterJoinStrategy.GENERIC
+            )
+        customer_orders = dbc.OuterJoinNode(
+            left=customer,
+            right=qualifying_orders,
+            left_keys=[customer.column("c_custkey")],
+            right_keys=[qualifying_orders.column("o_custkey")],
+            join_type=dbc.OuterJoinType.LEFT,
+            build_strategy=outer_join_build_strategy,
+            strategy=outer_join_strategy,
+        )
+        customer_orders = dbc.ProjectNode(
+            customer_orders, ["c_custkey", "o_orderkey"]
+        )
+        customer_counts = dbc.AggregationNode(
+            input=customer_orders,
+            keys=[customer_orders.column("c_custkey")],
+            aggregates=[
+                dbc.count(customer_orders.column("o_orderkey")).alias("c_count")
+            ],
+            strategy=dbc.GroupbyStrategy.GLOBAL_ONLY,
+            hash_function=dbc.GroupbyHashFunction.IDENTITY,
+            cardinality_upper_bound=customer,
+        )
     distribution = dbc.AggregationNode(
         input=customer_counts,
         keys=[customer_counts.column("c_count")],
         aggregates=[dbc.count().alias("custdist")],
-        strategy=dbc.GroupbyStrategy.GLOBAL_ONLY,
+        strategy=dbc.GroupbyStrategy.LOCAL_PREAGG_THEN_GLOBAL,
         hash_function=dbc.GroupbyHashFunction.IDENTITY,
-        cardinality_upper_bound=customer,
     )
     result = dbc.SortNode(
         distribution,

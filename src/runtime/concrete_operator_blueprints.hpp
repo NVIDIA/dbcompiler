@@ -14,6 +14,7 @@
 
 #include "operator_blueprint.hpp"
 
+#include <dbcompiler/llvm/group_join.hpp>
 #include <dbcompiler/llvm/groupby.hpp>
 #include <dbcompiler/llvm/reduce.hpp>
 #include <dbcompiler/ltoir_module.hpp>
@@ -21,11 +22,13 @@
 #include <dbcompiler/operator/cached_table_scan.hpp>
 #include <dbcompiler/operator/filter.hpp>
 #include <dbcompiler/operator/global_groupby.hpp>
+#include <dbcompiler/operator/group_join.hpp>
 #include <dbcompiler/operator/inner_join.hpp>
 #include <dbcompiler/operator/join_build.hpp>
 #include <dbcompiler/operator/local_groupby.hpp>
 #include <dbcompiler/operator/materialize.hpp>
 #include <dbcompiler/operator/outer_join.hpp>
+#include <dbcompiler/operator/preaggregated_group_join.hpp>
 #include <dbcompiler/operator/project.hpp>
 #include <dbcompiler/operator/reduce.hpp>
 #include <dbcompiler/operator/result_emitter.hpp>
@@ -487,6 +490,65 @@ class RleDistinctKeyInnerJoinProbeBlueprint : public OperatorBlueprint {
   std::unique_ptr<RleDistinctKeyInnerJoinProbeCodeContainer> code_;
 };
 
+/**
+ * @brief Builds a fused distinct outer-join probe and direct build-row aggregation sink.
+ */
+class GroupJoinBlueprint : public OperatorBlueprint {
+ public:
+  GroupJoinBlueprint(NvvmSource probe_hasher_source,
+                     NvvmSource predicate_source,
+                     GroupJoinBitcode aggregate_bitcode,
+                     JoinBuildSide probe_side,
+                     PipelineId build_pipeline_id,
+                     std::vector<DataType> probe_column_types,
+                     std::vector<PipelineId> input_storage_dependencies,
+                     SizeType tile_rows);
+
+  [[nodiscard]] CodeContainer* code_container() override;
+  [[nodiscard]] InputRetention input_retention(SizeType /*input_column_idx*/) const override
+  { return InputRetention::none; }
+  [[nodiscard]] bool is_pipeline_sink() const override;
+  [[nodiscard]] bool is_result_sink() const override;
+  [[nodiscard]] std::vector<PipelineId> execution_dependencies() const override;
+  [[nodiscard]] std::unique_ptr<Operator> make_operator(RunContext const& context) const override;
+
+ private:
+  PipelineId build_pipeline_id_;
+  SizeType aggregate_state_size_;
+  std::vector<DataType> probe_column_types_;
+  std::vector<DataType> key_column_types_;
+  std::vector<DataType> output_aggregate_column_types_;
+  std::vector<PipelineId> input_storage_dependencies_;
+  std::unique_ptr<GroupJoinCodeContainer> code_;
+  SizeType tile_rows_;
+};
+
+/**
+ * @brief Probes a retained packed global-groupby table and emits preaggregated GroupJoin counts.
+ */
+class PreaggregatedGroupJoinProbeBlueprint : public OperatorBlueprint {
+ public:
+  PreaggregatedGroupJoinProbeBlueprint(PackedGroupbyKeyBitcode key_bitcode,
+                                       PipelineId preaggregation_pipeline_id,
+                                       std::vector<SizeType> key_column_indices,
+                                       std::vector<PipelineId> input_storage_dependencies,
+                                       SizeType tile_rows);
+
+  [[nodiscard]] CodeContainer* code_container() override;
+  [[nodiscard]] InputRetention input_retention(SizeType /*input_column_idx*/) const override
+  { return InputRetention::none; }
+  [[nodiscard]] std::vector<PipelineId> execution_dependencies() const override;
+  [[nodiscard]] std::unique_ptr<Operator> make_operator(RunContext const& context) const override;
+
+ private:
+  PipelineId preaggregation_pipeline_id_;
+  std::vector<SizeType> key_column_indices_;
+  std::vector<DataType> key_column_types_;
+  std::vector<PipelineId> input_storage_dependencies_;
+  std::unique_ptr<PreaggregatedGroupJoinProbeCodeContainer> code_;
+  SizeType tile_rows_;
+};
+
 class LocalGroupbyBlueprint : public OperatorBlueprint {
  public:
   LocalGroupbyBlueprint(LocalGroupbyBitcode bitcode,
@@ -513,10 +575,12 @@ class LocalGroupbyBlueprint : public OperatorBlueprint {
 
 class GlobalGroupbyBlueprint : public OperatorBlueprint {
  public:
-  GlobalGroupbyBlueprint(GlobalGroupbyBitcode bitcode,
-                         std::vector<PipelineId> input_storage_dependencies,
-                         SizeType cardinality_upper_bound,
-                         SizeType tile_rows);
+  GlobalGroupbyBlueprint(
+    GlobalGroupbyBitcode bitcode,
+    std::vector<PipelineId> input_storage_dependencies,
+    SizeType cardinality_upper_bound,
+    SizeType tile_rows,
+    GlobalGroupbyOutputMode output_mode = GlobalGroupbyOutputMode::materialize);
 
   [[nodiscard]] CodeContainer* code_container() override;
   [[nodiscard]] bool is_pipeline_sink() const override;
@@ -532,6 +596,7 @@ class GlobalGroupbyBlueprint : public OperatorBlueprint {
   std::vector<PipelineId> input_storage_dependencies_;
   SizeType cardinality_upper_bound_;
   SizeType tile_rows_;
+  GlobalGroupbyOutputMode output_mode_;
   std::unique_ptr<GlobalGroupbyCodeContainer> code_;
 };
 

@@ -28,6 +28,7 @@
 #include <dbcompiler/plan/anti_join.hpp>
 #include <dbcompiler/plan/expression.hpp>
 #include <dbcompiler/plan/filter.hpp>
+#include <dbcompiler/plan/group_join.hpp>
 #include <dbcompiler/plan/inner_join.hpp>
 #include <dbcompiler/plan/materialize.hpp>
 #include <dbcompiler/plan/outer_join.hpp>
@@ -672,6 +673,10 @@ NB_MODULE(_native, m)
     .value("GENERIC", dbcompiler::OuterJoinStrategy::generic)
     .value("DISTINCT_BUILD_KEYS", dbcompiler::OuterJoinStrategy::distinct_build_keys);
 
+  nb::enum_<dbcompiler::GroupJoinStrategy>(m, "GroupJoinStrategy")
+    .value("GENERIC", dbcompiler::GroupJoinStrategy::generic)
+    .value("PREAGGREGATE", dbcompiler::GroupJoinStrategy::preaggregate);
+
   nb::class_<PyAggregate>(m, "Aggregate")
     .def(
       "__init__",
@@ -868,6 +873,58 @@ NB_MODULE(_native, m)
     "left_preload_columns"_a      = std::vector<SizeType>{},
     "right_preload_columns"_a     = std::vector<SizeType>{},
     "tile_rows"_a                 = dbcompiler::default_preload_tile_rows);
+
+  m.def(
+    "distinct_build_key_group_join_node",
+    [](PyPlanNode const& left,
+       PyPlanNode const& right,
+       std::vector<PyExpression> const& left_keys,
+       std::vector<PyExpression> const& right_keys,
+       std::vector<PyExpression> const& group_keys,
+       std::vector<PyAggregate> const& aggregates,
+       std::optional<PyExpression> const& residual_predicate,
+       dbcompiler::OuterJoinType join_type,
+       std::vector<SizeType> left_preload_columns,
+       std::vector<SizeType> right_preload_columns,
+       SizeType tile_rows,
+       dbcompiler::GroupJoinStrategy strategy,
+       dbcompiler::AggregationNode::HashFunction preaggregate_hash_function,
+       std::optional<std::string> preaggregate_cardinality_upper_bound_table) {
+      std::vector<dbcompiler::AggregationNode::Aggregate> core_aggregates;
+      core_aggregates.reserve(aggregates.size());
+      for (PyAggregate const& aggregate : aggregates) {
+        core_aggregates.push_back({aggregate.expression, aggregate.function});
+      }
+      return PyPlanNode{std::make_shared<dbcompiler::DistinctBuildKeyGroupJoinNode>(
+        left.node,
+        right.node,
+        unwrap_expressions(left_keys),
+        unwrap_expressions(right_keys),
+        unwrap_expressions(group_keys),
+        std::move(core_aggregates),
+        residual_predicate ? residual_predicate->expression : nullptr,
+        join_type,
+        make_preload_config(std::move(left_preload_columns), tile_rows),
+        make_preload_config(std::move(right_preload_columns), tile_rows),
+        dbcompiler::GroupJoinTuning{.strategy                   = strategy,
+                                    .preaggregate_hash_function = preaggregate_hash_function,
+                                    .preaggregate_cardinality_upper_bound_table =
+                                      std::move(preaggregate_cardinality_upper_bound_table)})};
+    },
+    "left"_a,
+    "right"_a,
+    "left_keys"_a,
+    "right_keys"_a,
+    "group_keys"_a,
+    "aggregates"_a,
+    "residual_predicate"_a.none()  = nb::none(),
+    "join_type"_a                  = dbcompiler::OuterJoinType::left,
+    "left_preload_columns"_a       = std::vector<SizeType>{},
+    "right_preload_columns"_a      = std::vector<SizeType>{},
+    "tile_rows"_a                  = dbcompiler::default_preload_tile_rows,
+    "strategy"_a                   = dbcompiler::GroupJoinStrategy::generic,
+    "preaggregate_hash_function"_a = dbcompiler::AggregationNode::HashFunction::xxhash32,
+    "preaggregate_cardinality_upper_bound_table"_a.none() = nb::none());
 
   m.def(
     "materialize_node",

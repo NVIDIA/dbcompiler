@@ -741,7 +741,7 @@ int main(int argc, char** argv)
       using dbcompiler::DistinctKeyInnerJoinProbeOperator;
       using dbcompiler::FilterOperator;
       using dbcompiler::GenericInnerJoinProbeOperator;
-      using dbcompiler::GlobalGroupbyOperator;
+      using dbcompiler::GlobalGroupbyResultOperator;
       using dbcompiler::JoinBuildConcatenateOperator;
       using dbcompiler::LocalGroupbyOperator;
       using dbcompiler::MaterializeOperator;
@@ -858,7 +858,7 @@ int main(int argc, char** argv)
         dbcompiler::execute_single_thread(pipeline, stream, mr);
       }
 
-      GlobalGroupbyOperator global_groupby(
+      GlobalGroupbyResultOperator global_groupby(
         &global_code, sum_state_size, {0u, 1u}, key_column_types, agg_column_types);
       {
         // After scan: o_orderkey(0), o_orderdate(1).

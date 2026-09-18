@@ -10,6 +10,7 @@
  * its affiliates is strictly prohibited.
  */
 
+#include "../join_common/distinct_probe.cuh"
 #include "../join_common/join_config.hpp"
 #include "../tma_preload.cuh"
 
@@ -29,17 +30,6 @@
 #include <utility>
 
 namespace dbcompiler {
-
-extern "C" __device__ uint32_t row_hash_probe(ColumnLayout const* cols,
-                                              void const* shared_base,
-                                              SizeType local_idx,
-                                              SizeType global_idx);
-extern "C" __device__ uint32_t row_predicate(ColumnLayout const* probe_cols,
-                                             void const* probe_shared,
-                                             SizeType probe_local_idx,
-                                             SizeType probe_global_idx,
-                                             ColumnLayout const* build_cols,
-                                             SizeType build_row_idx);
 
 __device__ __forceinline__ void mark_build_row_matched(uint8_t* build_match_mask,
                                                        SizeType build_row_idx)
@@ -286,34 +276,25 @@ extern "C" __global__ void outer_join_distinct_probe_kernel(
       SizeType const local_idx  = chunk_start + threadIdx.x;
       SizeType const global_idx = tile_start_row + local_idx;
 
-      bool matched               = false;
-      SizeType matched_build_row = null_build_idx;
+      join_common::DistinctProbeResult result{false, null_build_idx};
       if (local_idx < tile_num_rows) {
-        uint32_t const hash = row_hash_probe(&probe_cols, tile_buffer, local_idx, global_idx);
-        if (bloom_filter == nullptr || bloom_filter_query(bloom_filter, bloom_num_words, hash)) {
-          uint16_t const hash16 = static_cast<uint16_t>(hash);
-          SizeType slot_idx     = static_cast<SizeType>(hash % capacity);
-          while (true) {
-            hash_map::Slot const slot = slots[slot_idx];
-            if (slot.row_idx == hash_map::empty_slot.row_idx) { break; }
-            if (slot.hash_value == hash16 &&
-                row_predicate(
-                  &probe_cols, tile_buffer, local_idx, global_idx, &build_cols, slot.row_idx)) {
-              matched           = true;
-              matched_build_row = slot.row_idx;
-              break;
-            }
-            ++slot_idx;
-            if (slot_idx == capacity) { slot_idx = 0; }
-          }
-        }
+        result = join_common::find_distinct_build_row(&probe_cols,
+                                                      tile_buffer,
+                                                      local_idx,
+                                                      global_idx,
+                                                      slots,
+                                                      capacity,
+                                                      &build_cols,
+                                                      bloom_filter,
+                                                      bloom_num_words,
+                                                      null_build_idx);
       }
 
-      if (matched) { mark_build_row_matched(build_match_mask, matched_build_row); }
+      if (result.matched) { mark_build_row_matched(build_match_mask, result.build_row_idx); }
       if (preserve_probe != 0) {
         if (local_idx < tile_num_rows) {
           out_probe_indices[global_idx] = global_idx;
-          out_build_indices[global_idx] = matched_build_row;
+          out_build_indices[global_idx] = result.build_row_idx;
         }
         continue;
       }
@@ -321,16 +302,16 @@ extern "C" __global__ void outer_join_distinct_probe_kernel(
       SizeType thread_prefix;
       SizeType block_aggregate;
       BlockScan(scan_storage)
-        .ExclusiveSum(static_cast<SizeType>(matched), thread_prefix, block_aggregate);
+        .ExclusiveSum(static_cast<SizeType>(result.matched), thread_prefix, block_aggregate);
 
       if (threadIdx.x == 0) {
         block_offset = block_aggregate == 0 ? 0 : atomicAdd(out_count, block_aggregate);
       }
       __syncthreads();
-      if (matched) {
+      if (result.matched) {
         SizeType const output_idx     = block_offset + thread_prefix;
         out_probe_indices[output_idx] = global_idx;
-        out_build_indices[output_idx] = matched_build_row;
+        out_build_indices[output_idx] = result.build_row_idx;
       }
       __syncthreads();
     }

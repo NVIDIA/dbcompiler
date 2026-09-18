@@ -11,6 +11,7 @@
  */
 
 #include "../groupby_common/helper.hpp"
+#include "../groupby_common/packed_table.cuh"
 #include "../groupby_common/varlen_gather.hpp"
 #include "../preload_columns.hpp"
 #include "global_groupby_config.hpp"
@@ -42,6 +43,7 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <utility>
 #include <vector>
 
@@ -51,11 +53,15 @@ GlobalGroupbyCodeContainer::GlobalGroupbyCodeContainer(NvrtcSource hasher_source
                                                        NvrtcSource comparator_source,
                                                        NvrtcSource init_source,
                                                        NvrtcSource update_source,
-                                                       NvrtcSource extract_source)
+                                                       NvrtcSource extract_source,
+                                                       GlobalGroupbyOutputMode output_mode)
   : preload_columns_{common_preload_columns("GlobalGroupbyCodeContainer",
                                             {hasher_source, comparator_source, update_source})},
-    kv_together_{false}
+    kv_together_{false},
+    output_mode_{output_mode}
 {
+  DBCOMPILER_EXPECTS(output_mode == GlobalGroupbyOutputMode::materialize,
+                     "a non-packed GlobalGroupbyCodeContainer cannot retain its table");
   // Each unit links one precompiled kernel object with copies of exactly the fragments its kernel
   // references.
   add_init_unit({std::move(init_source)}, {});
@@ -70,11 +76,13 @@ GlobalGroupbyCodeContainer::GlobalGroupbyCodeContainer(NvrtcSource hasher_source
                                                        NvrtcSource row_unpack_source,
                                                        NvrtcSource init_source,
                                                        NvrtcSource update_source,
-                                                       NvrtcSource extract_source)
+                                                       NvrtcSource extract_source,
+                                                       GlobalGroupbyOutputMode output_mode)
   : preload_columns_{common_preload_columns(
       "GlobalGroupbyCodeContainer",
       {hasher_source, comparator_source, update_source, row_pack_source, row_unpack_source})},
-    kv_together_{true}
+    kv_together_{true},
+    output_mode_{output_mode}
 {
   add_init_unit({std::move(init_source)}, {});
   add_accumulate_unit({std::move(hasher_source),
@@ -82,7 +90,9 @@ GlobalGroupbyCodeContainer::GlobalGroupbyCodeContainer(NvrtcSource hasher_source
                        std::move(row_pack_source),
                        std::move(update_source)},
                       {});
-  add_extract_unit({std::move(row_unpack_source), std::move(extract_source)}, {});
+  if (output_mode == GlobalGroupbyOutputMode::materialize) {
+    add_extract_unit({std::move(row_unpack_source), std::move(extract_source)}, {});
+  }
 }
 
 // The NVVM constructor mirrors the NVRTC one, with single-symbol bitcode modules as fragments.
@@ -90,11 +100,15 @@ GlobalGroupbyCodeContainer::GlobalGroupbyCodeContainer(NvvmSource hasher_source,
                                                        NvvmSource comparator_source,
                                                        NvvmSource init_source,
                                                        NvvmSource update_source,
-                                                       NvvmSource extract_source)
+                                                       NvvmSource extract_source,
+                                                       GlobalGroupbyOutputMode output_mode)
   : preload_columns_{common_preload_columns("GlobalGroupbyCodeContainer",
                                             {hasher_source, comparator_source, update_source})},
-    kv_together_{false}
+    kv_together_{false},
+    output_mode_{output_mode}
 {
+  DBCOMPILER_EXPECTS(output_mode == GlobalGroupbyOutputMode::materialize,
+                     "a non-packed GlobalGroupbyCodeContainer cannot retain its table");
   add_init_unit({}, {std::move(init_source)});
   add_accumulate_unit(
     {}, {std::move(hasher_source), std::move(comparator_source), std::move(update_source)});
@@ -107,11 +121,13 @@ GlobalGroupbyCodeContainer::GlobalGroupbyCodeContainer(NvvmSource hasher_source,
                                                        NvvmSource row_unpack_source,
                                                        NvvmSource init_source,
                                                        NvvmSource update_source,
-                                                       NvvmSource extract_source)
+                                                       NvvmSource extract_source,
+                                                       GlobalGroupbyOutputMode output_mode)
   : preload_columns_{common_preload_columns(
       "GlobalGroupbyCodeContainer",
       {hasher_source, comparator_source, update_source, row_pack_source, row_unpack_source})},
-    kv_together_{true}
+    kv_together_{true},
+    output_mode_{output_mode}
 {
   add_init_unit({}, {std::move(init_source)});
   add_accumulate_unit({},
@@ -119,7 +135,9 @@ GlobalGroupbyCodeContainer::GlobalGroupbyCodeContainer(NvvmSource hasher_source,
                        std::move(comparator_source),
                        std::move(row_pack_source),
                        std::move(update_source)});
-  add_extract_unit({}, {std::move(row_unpack_source), std::move(extract_source)});
+  if (output_mode == GlobalGroupbyOutputMode::materialize) {
+    add_extract_unit({}, {std::move(row_unpack_source), std::move(extract_source)});
+  }
 }
 
 void GlobalGroupbyCodeContainer::add_init_unit(std::vector<NvrtcSource> nvrtc_sources,
@@ -190,16 +208,9 @@ std::vector<SizeType> const& GlobalGroupbyCodeContainer::preload_columns() const
 
 bool GlobalGroupbyCodeContainer::key_value_together() const { return kv_together_; }
 
-namespace {
+GlobalGroupbyOutputMode GlobalGroupbyCodeContainer::output_mode() const { return output_mode_; }
 
-/// Bytes per slot in the packed key/value layout.
-[[nodiscard]] std::size_t packed_slot_size(SizeType agg_state_size)
-{
-  // sizeof(hash_map::Slot) contains the entire key.
-  // agg_state_size is the size of the aggregate state.
-  return sizeof(hash_map::Slot) +
-         align_up(static_cast<std::size_t>(agg_state_size), sizeof(hash_map::Slot));
-}
+namespace {
 
 /// Makes every owned buffer of `chunk` deallocate on `stream`, so the chunk can be dropped right
 /// after a kernel on `stream` that reads it.
@@ -258,7 +269,8 @@ GlobalGroupbyOperator::GlobalGroupbyOperator(GlobalGroupbyCodeContainer const* c
                                              std::vector<DataType> key_column_types,
                                              std::vector<DataType> output_agg_column_types,
                                              SizeType cardinality_upper_bound,
-                                             SizeType tile_rows)
+                                             SizeType tile_rows,
+                                             GlobalGroupbyOutputMode output_mode)
   : code_{code},
     agg_state_size_{agg_state_size},
     key_input_column_indices_{std::move(key_input_column_indices)},
@@ -267,15 +279,23 @@ GlobalGroupbyOperator::GlobalGroupbyOperator(GlobalGroupbyCodeContainer const* c
     cardinality_upper_bound_{cardinality_upper_bound},
     tile_rows_{tile_rows},
     kv_together_{code != nullptr && code->key_value_together()},
-    accumulate_eagerly_{kv_together_ && cardinality_upper_bound != 0}
+    accumulate_eagerly_{kv_together_ && cardinality_upper_bound != 0},
+    output_mode_{output_mode}
 {
   DBCOMPILER_EXPECTS(code_ != nullptr, "GlobalGroupbyOperator: code must not be null");
+  DBCOMPILER_EXPECTS(code_->output_mode() == output_mode_,
+                     "GlobalGroupbyOperator output mode must match its code container");
   DBCOMPILER_EXPECTS(agg_state_size_ > 0, "GlobalGroupbyOperator: agg_state_size must be positive");
   DBCOMPILER_EXPECTS(key_input_column_indices_.size() == key_column_types_.size(),
                      "GlobalGroupbyOperator: key_input_column_indices size must match key column "
                      "count");
   DBCOMPILER_EXPECTS(is_valid_preload_tile_rows(tile_rows_),
                      "GlobalGroupbyOperator: tile_rows must be a positive multiple of 128");
+  DBCOMPILER_EXPECTS(output_mode_ == GlobalGroupbyOutputMode::materialize || kv_together_,
+                     "GlobalGroupbyOperator can retain only a packed table");
+  if (output_mode_ == GlobalGroupbyOutputMode::retain_packed_table) {
+    retained_table_ready_.emplace();
+  }
   // Dropping a chunk once accumulated relies on no varlen gather reading it later, which holds
   // because packed keys are fixed-width. The code generator guarantees this; a STRING key here is a
   // wiring mistake.
@@ -290,6 +310,44 @@ GlobalGroupbyOperator::GlobalGroupbyOperator(GlobalGroupbyCodeContainer const* c
 }
 
 GlobalGroupbyOperator::~GlobalGroupbyOperator() = default;
+
+GlobalGroupbyRetainedOperator::GlobalGroupbyRetainedOperator(
+  GlobalGroupbyCodeContainer const* code,
+  SizeType agg_state_size,
+  std::vector<SizeType> key_input_column_indices,
+  std::vector<DataType> key_column_types,
+  std::vector<DataType> output_agg_column_types,
+  SizeType cardinality_upper_bound,
+  SizeType tile_rows)
+  : GlobalGroupbyOperator(code,
+                          agg_state_size,
+                          std::move(key_input_column_indices),
+                          std::move(key_column_types),
+                          std::move(output_agg_column_types),
+                          cardinality_upper_bound,
+                          tile_rows,
+                          GlobalGroupbyOutputMode::retain_packed_table)
+{
+}
+
+GlobalGroupbyResultOperator::GlobalGroupbyResultOperator(
+  GlobalGroupbyCodeContainer const* code,
+  SizeType agg_state_size,
+  std::vector<SizeType> key_input_column_indices,
+  std::vector<DataType> key_column_types,
+  std::vector<DataType> output_agg_column_types,
+  SizeType cardinality_upper_bound,
+  SizeType tile_rows)
+  : GlobalGroupbyOperator(code,
+                          agg_state_size,
+                          std::move(key_input_column_indices),
+                          std::move(key_column_types),
+                          std::move(output_agg_column_types),
+                          cardinality_upper_bound,
+                          tile_rows,
+                          GlobalGroupbyOutputMode::materialize)
+{
+}
 
 SizeType GlobalGroupbyOperator::num_key_columns() const
 { return static_cast<SizeType>(key_column_types_.size()); }
@@ -367,12 +425,10 @@ SizeType GlobalGroupbyOperator::hash_table_capacity(std::uint64_t total_rows) co
   std::uint64_t const requested_capacity =
     static_cast<std::uint64_t>(cardinality_upper_bound) * capacity_multiplier;
 
-  // Align the capacity to whole 32-byte sectors so the kernels' in-sector probing wraps cleanly.
-  constexpr std::size_t sector_bytes = 32;
-  std::size_t const slot_size =
-    kv_together_ ? packed_slot_size(agg_state_size_) : sizeof(hash_map::Slot);
-  SizeType const capacity_alignment =
-    sector_bytes % slot_size == 0 ? static_cast<SizeType>(sector_bytes / slot_size) : 1u;
+  std::size_t const slot_size       = kv_together_
+                                        ? global_groupby_internal::packed_slot_size(agg_state_size_)
+                                        : sizeof(hash_map::Slot);
+  SizeType const capacity_alignment = global_groupby_internal::slots_per_sector(slot_size);
   std::uint64_t const aligned_capacity =
     align_up(requested_capacity, static_cast<std::uint64_t>(capacity_alignment));
   std::uint64_t const max_capacity =
@@ -389,7 +445,7 @@ std::unique_ptr<GlobalGroupbyOperator::HashTable> GlobalGroupbyOperator::make_ha
   if (kv_together_) {
     // Keys and states share one slot array, with one extra slot for the all-ones key that would
     // otherwise be indistinguishable from an empty slot.
-    std::size_t const slot_size          = packed_slot_size(agg_state_size_);
+    std::size_t const slot_size = global_groupby_internal::packed_slot_size(agg_state_size_);
     SizeType const slot_storage_capacity = capacity + 1;
     DBCOMPILER_EXPECTS(static_cast<std::size_t>(slot_storage_capacity) <=
                          std::numeric_limits<std::size_t>::max() / slot_size,
@@ -543,6 +599,23 @@ void GlobalGroupbyOperator::finalize(rmm::cuda_stream_view stream,
 void GlobalGroupbyOperator::finalize_eager(rmm::cuda_stream_view stream,
                                            rmm::device_async_resource_ref mr)
 {
+  if (output_mode_ == GlobalGroupbyOutputMode::retain_packed_table) {
+    HashTable* table = nullptr;
+    {
+      std::lock_guard<std::mutex> lock(state_mutex_);
+      DBCOMPILER_EXPECTS(!finalized_, "GlobalGroupbyOperator::finalize already called");
+      finalized_ = true;
+      table      = table_.get();
+    }
+    if (table != nullptr) {
+      for (CudaEvent const& accumulated : table->accumulated) {
+        accumulated.stream_wait(stream);
+      }
+    }
+    retained_table_ready_->record(stream);
+    return;
+  }
+
   // The chunks were accumulated in execute(); only the extract is left.
   std::unique_ptr<HashTable> table;
   {
@@ -586,7 +659,7 @@ void GlobalGroupbyOperator::finalize_eager(rmm::cuda_stream_view stream,
 void GlobalGroupbyOperator::finalize_deferred(rmm::cuda_stream_view stream,
                                               rmm::device_async_resource_ref mr)
 {
-  // Build one hash table over every buffered chunk, accumulate them all, then extract.
+  // Build one hash table over every buffered chunk, accumulate them all, then retain or extract.
 
   // Take the buffered chunks under the lock and drop empty/null ones.
   std::vector<std::unique_ptr<Table>> valid_chunks;
@@ -600,18 +673,16 @@ void GlobalGroupbyOperator::finalize_deferred(rmm::cuda_stream_view stream,
     chunks_.clear();
   }
 
-  // All empty: produce an empty table carrying the output schema.
+  // All empty: retain an empty packed table or produce an empty table carrying the output schema.
   if (valid_chunks.empty()) {
+    if (output_mode_ == GlobalGroupbyOutputMode::retain_packed_table) {
+      retained_table_ready_->record(stream);
+      return;
+    }
     result_ =
       groupby::make_output_table(key_column_types_, output_agg_column_types_, 0, stream, mr);
     return;
   }
-
-  // Each Slot records its group's representative row as (chunk_idx, row_idx) with chunk_idx packed
-  // into a uint16, so at most 65535 chunks can be distinguished.
-  DBCOMPILER_EXPECTS(valid_chunks.size() <= std::numeric_limits<uint16_t>::max(),
-                     "GlobalGroupbyOperator supports at most 65535 chunks",
-                     NotImplementedError);
 
   std::uint64_t total_rows = 0;
   for (auto const& chunk : valid_chunks) {
@@ -619,42 +690,55 @@ void GlobalGroupbyOperator::finalize_deferred(rmm::cuda_stream_view stream,
   }
   std::unique_ptr<HashTable> table = make_hash_table(hash_table_capacity(total_rows), stream, mr);
 
-  uint16_t const num_chunks = static_cast<uint16_t>(valid_chunks.size());
-
-  // Every chunk has the same shape, so one slot assignment describes them all.
-  SlotMap const chunk_slots = valid_chunks[0]->slot_map();
-
-  // Build one ColumnLayout per chunk. The accumulate kernel reads the current chunk's as
-  // a __grid_constant__ value, resolves a representative key from `chunk_layouts[chunk_idx]` when
-  // it was inserted from another chunk, and the extract kernel reads each group's key from its
-  // chunk's layout.
-  std::vector<ColumnLayoutResult> host_layouts(num_chunks);
-  std::vector<ColumnLayout> host_layout_descriptors(num_chunks);
-  for (uint16_t chunk_idx = 0; chunk_idx < num_chunks; ++chunk_idx) {
-    host_layouts[chunk_idx] =
-      valid_chunks[chunk_idx]->column_layout(code_->preload_columns(), tile_rows_, stream);
-    host_layout_descriptors[chunk_idx] = host_layouts[chunk_idx].cols;
-  }
-  auto chunk_layouts_device = copy_to_device(host_layout_descriptors, stream, mr);
-
-  // Accumulate every chunk into the shared table.
-  for (uint16_t chunk_idx = 0; chunk_idx < num_chunks; ++chunk_idx) {
-    accumulate_chunk(*valid_chunks[chunk_idx],
-                     chunk_idx,
-                     host_layouts[chunk_idx],
-                     chunk_layouts_device->data(),
-                     *table,
-                     stream);
-  }
-
-  // With packed keys nothing reads the chunks after accumulation, so release them before allocating
-  // the output to be memory efficient. The kernels still read them on `stream`, so the release is
-  // ordered after them.
+  std::optional<SlotMap> chunk_slots;
+  std::unique_ptr<rmm::device_uvector<ColumnLayout>> chunk_layouts_device;
   if (kv_together_) {
+    // A packed slot stores its key, so each chunk can be accumulated and released immediately
+    // without a cross-chunk descriptor array or a uint16 chunk index.
     for (auto& chunk : valid_chunks) {
+      ColumnLayoutResult layout =
+        chunk->column_layout(code_->preload_columns(), tile_rows_, stream);
+      accumulate_chunk(*chunk,
+                       /*chunk_idx=*/0,
+                       layout,
+                       /*chunk_layouts=*/nullptr,
+                       *table,
+                       stream);
       order_release_after(*chunk, stream);
     }
     valid_chunks.clear();
+  } else {
+    // Referenced-key slots record (chunk_idx, row_idx), so their uint16 chunk index and the device
+    // descriptor array must remain valid through extraction.
+    DBCOMPILER_EXPECTS(valid_chunks.size() <= std::numeric_limits<uint16_t>::max(),
+                       "GlobalGroupbyOperator supports at most 65535 referenced-key chunks",
+                       NotImplementedError);
+    uint16_t const num_chunks = static_cast<uint16_t>(valid_chunks.size());
+    chunk_slots.emplace(valid_chunks[0]->slot_map());
+
+    std::vector<ColumnLayoutResult> host_layouts(num_chunks);
+    std::vector<ColumnLayout> host_layout_descriptors(num_chunks);
+    for (uint16_t chunk_idx = 0; chunk_idx < num_chunks; ++chunk_idx) {
+      host_layouts[chunk_idx] =
+        valid_chunks[chunk_idx]->column_layout(code_->preload_columns(), tile_rows_, stream);
+      host_layout_descriptors[chunk_idx] = host_layouts[chunk_idx].cols;
+    }
+    chunk_layouts_device = copy_to_device(host_layout_descriptors, stream, mr);
+
+    for (uint16_t chunk_idx = 0; chunk_idx < num_chunks; ++chunk_idx) {
+      accumulate_chunk(*valid_chunks[chunk_idx],
+                       chunk_idx,
+                       host_layouts[chunk_idx],
+                       chunk_layouts_device->data(),
+                       *table,
+                       stream);
+    }
+  }
+
+  if (output_mode_ == GlobalGroupbyOutputMode::retain_packed_table) {
+    table_ = std::move(table);
+    retained_table_ready_->record(stream);
+    return;
   }
 
   // Number of distinct groups found across all chunks; an empty result short-circuits the rest.
@@ -666,7 +750,11 @@ void GlobalGroupbyOperator::finalize_deferred(rmm::cuda_stream_view stream,
   }
 
   std::unique_ptr<Table> output =
-    extract_groups(*table, output_cardinality, chunk_layouts_device->data(), stream, mr);
+    extract_groups(*table,
+                   output_cardinality,
+                   chunk_layouts_device ? chunk_layouts_device->data() : nullptr,
+                   stream,
+                   mr);
 
   // For STRING keys, aggregate_extract cannot emit a finalized StringView: a group's
   // representative row may come from any stored chunk, each chunk has its own varlen buffer, and
@@ -680,7 +768,9 @@ void GlobalGroupbyOperator::finalize_deferred(rmm::cuda_stream_view stream,
     // aggregate_extract writes `(chunk_idx | physical_row_idx << 16)` refs into output key column
     // `col_idx`. The mapping tells gather_varlen which chunk holds the actual StringView and varlen
     // bytes, and the slot assignment tells it where in that chunk they live.
-    ColumnSlots const& source_slots = chunk_slots.columns[source_col_idx];
+    DBCOMPILER_EXPECTS(chunk_slots.has_value() && chunk_layouts_device != nullptr,
+                       "GlobalGroupbyOperator string extraction requires chunk layouts");
+    ColumnSlots const& source_slots = chunk_slots->columns[source_col_idx];
     varlen_buffers[col_idx] = groupby::gather_varlen(chunk_layouts_device->data(),
                                                      source_slots.data,
                                                      source_slots.varlen,
@@ -709,11 +799,51 @@ void GlobalGroupbyOperator::finalize_deferred(rmm::cuda_stream_view stream,
   result_ = std::move(output);
 }
 
-std::unique_ptr<Table> GlobalGroupbyOperator::release_result()
+std::unique_ptr<Table> GlobalGroupbyOperator::take_materialized_result()
 {
-  DBCOMPILER_EXPECTS(finalized_, "GlobalGroupbyOperator::release_result called before finalize()");
-  DBCOMPILER_EXPECTS(result_ != nullptr, "GlobalGroupbyOperator::release_result already called");
+  DBCOMPILER_EXPECTS(finalized_,
+                     "GlobalGroupbyResultOperator::release_result called before finalize()");
+  DBCOMPILER_EXPECTS(output_mode_ == GlobalGroupbyOutputMode::materialize,
+                     "GlobalGroupbyOperator was configured to retain its packed hash table");
+  DBCOMPILER_EXPECTS(result_ != nullptr,
+                     "GlobalGroupbyResultOperator::release_result already called");
   return std::move(result_);
+}
+
+std::unique_ptr<Table> GlobalGroupbyResultOperator::release_result()
+{ return take_materialized_result(); }
+
+void const* GlobalGroupbyOperator::packed_slot_storage() const
+{
+  DBCOMPILER_EXPECTS(finalized_, "packed_slot_storage called before finalize()");
+  DBCOMPILER_EXPECTS(output_mode_ == GlobalGroupbyOutputMode::retain_packed_table,
+                     "packed_slot_storage requires retain_packed_table mode");
+  return table_ == nullptr ? nullptr : table_->slot_storage->data();
+}
+
+SizeType GlobalGroupbyOperator::packed_slot_capacity() const
+{
+  DBCOMPILER_EXPECTS(finalized_, "packed_slot_capacity called before finalize()");
+  DBCOMPILER_EXPECTS(output_mode_ == GlobalGroupbyOutputMode::retain_packed_table,
+                     "packed_slot_capacity requires retain_packed_table mode");
+  return table_ == nullptr ? 0 : table_->capacity;
+}
+
+SizeType GlobalGroupbyOperator::aggregate_state_size() const { return agg_state_size_; }
+
+void GlobalGroupbyOperator::wait_for_packed_table(rmm::cuda_stream_view stream) const
+{
+  DBCOMPILER_EXPECTS(finalized_, "wait_for_packed_table called before finalize()");
+  DBCOMPILER_EXPECTS(output_mode_ == GlobalGroupbyOutputMode::retain_packed_table,
+                     "wait_for_packed_table requires retain_packed_table mode");
+  DBCOMPILER_EXPECTS(retained_table_ready_.has_value(),
+                     "wait_for_packed_table requires an initialized ready event");
+  retained_table_ready_->stream_wait(stream);
+}
+
+void GlobalGroupbyOperator::release_execution_state()
+{
+  if (output_mode_ == GlobalGroupbyOutputMode::retain_packed_table) { table_.reset(); }
 }
 
 }  // namespace dbcompiler

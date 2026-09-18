@@ -76,6 +76,15 @@ struct GlobalGroupbyBitcode {
 };
 
 /**
+ * @brief Hash and packed-key fragments for probing a packed global-groupby table.
+ */
+struct PackedGroupbyKeyBitcode {
+  NvvmSource hasher_source;    ///< Defines `row_hash`.
+  NvvmSource row_pack_source;  ///< Defines `row_pack`.
+  std::vector<DataType> key_column_types;
+};
+
+/**
  * @brief Assembles the local groupby bitcode and metadata from a (possibly null) predicate,
  * the grouping keys, and the aggregates. A non-null predicate is lowered to a fused filter.
  *
@@ -135,6 +144,19 @@ enum class GlobalGroupbyInputMode {
   /// Fold aggregate inputs from raw rows directly into the global state.
   fold_rows,
 };
+
+/**
+ * @brief Emits the hash and packed-key functions for supported fixed-width group keys.
+ *
+ * Keys may be non-nullable INT32, DATE, INT64, or DECIMAL64 expressions whose total width does not
+ * exceed the global groupby's 64-bit packed representation. This is the probe-side counterpart of
+ * the fragments emitted for a packed global groupby.
+ */
+[[nodiscard]] PackedGroupbyKeyBitcode emit_packed_groupby_keys(
+  std::vector<std::shared_ptr<Expression const>> const& keys,
+  std::vector<ColumnDescriptor> const& input_columns,
+  std::vector<SizeType> const& preload_columns,
+  AggregationNode::HashFunction hash_function = AggregationNode::HashFunction::xxhash32);
 
 /**
  * @brief Emits device fragments and execution metadata for a global groupby.

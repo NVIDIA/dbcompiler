@@ -101,6 +101,7 @@ def build_query(builder: tpch.QueryBuilder) -> tpch.Query:
             ),
         ],
         strategy=dbc.GroupbyStrategy.LOCAL_PREAGG_THEN_GLOBAL,
+        aggregate_preload_columns=["o_orderpriority"] if compressed else (),
     )
     result = dbc.SortNode(result, ["l_shipmode"])
     return builder.query(result)

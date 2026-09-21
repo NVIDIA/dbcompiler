@@ -22,6 +22,7 @@ if TYPE_CHECKING:
 
 def build_query(builder: tpch.QueryBuilder) -> tpch.Query:
     """Build the same join and materialization structure as ``tpch_q9.cpp``."""
+    compressed = builder.compression == "compressed"
     nation = builder.scan("nation", ["n_nationkey", "n_name"])
 
     part_scan = builder.scan("part", ["p_partkey", "p_name"])
@@ -41,6 +42,7 @@ def build_query(builder: tpch.QueryBuilder) -> tpch.Query:
         left_keys=[partsupp.column("ps_partkey")],
         right_keys=[green_part_keys.column("p_partkey")],
         strategy=dbc.InnerJoinStrategy.DISTINCT_RIGHT_KEYS,
+        left_preload_columns=["ps_partkey"] if compressed else (),
     )
     # The part build is a membership set; its key is not carried beyond the join.
     green_partsupp = dbc.ProjectNode(
@@ -80,7 +82,7 @@ def build_query(builder: tpch.QueryBuilder) -> tpch.Query:
         ],
         strategy=dbc.InnerJoinStrategy.DISTINCT_RIGHT_KEYS,
         left_preload_columns=(
-            ["l_suppkey", "l_partkey"] if builder.compression == "compressed" else None
+            ["l_suppkey", "l_partkey"] if compressed else None
         ),
     )
     profit_lineitems = dbc.ProjectNode(
@@ -101,6 +103,7 @@ def build_query(builder: tpch.QueryBuilder) -> tpch.Query:
         left_keys=[orders.column("o_orderkey")],
         right_keys=[profit_lineitems.column("l_orderkey")],
         strategy=dbc.InnerJoinStrategy.GENERIC,
+        left_preload_columns=["o_orderkey"] if compressed else (),
     )
     orders_lineitems = dbc.ProjectNode(
         orders_lineitems_join,

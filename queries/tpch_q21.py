@@ -22,6 +22,7 @@ if TYPE_CHECKING:
 
 def build_query(builder: tpch.QueryBuilder) -> tpch.Query:
     """Build the same build-left semi/anti-join plan as ``tpch_q21.cpp``."""
+    compressed = builder.compression == "compressed"
     nation_scan = builder.scan("nation", ["n_nationkey", "n_name"])
     saudi_nation = dbc.FilterNode(
         nation_scan,
@@ -55,6 +56,7 @@ def build_query(builder: tpch.QueryBuilder) -> tpch.Query:
             > lineitem_l1.column("l_commitdate")
         ),
         strategy=dbc.InnerJoinStrategy.DISTINCT_RIGHT_KEYS,
+        left_preload_columns=["l_suppkey"] if compressed else (),
     )
     # The supplier build contributes only s_name. l1's dates are available to the fused late-line
     # predicate but are not carried by the build-left anti join.
@@ -98,6 +100,7 @@ def build_query(builder: tpch.QueryBuilder) -> tpch.Query:
         right_keys=[orders.column("o_orderkey")],
         residual_predicate=(orders.column("o_orderstatus") == dbc.lit_string("F")),
         build_strategy=dbc.JoinBuildStrategy.BUILD_LEFT,
+        right_preload_columns=["o_orderkey"] if compressed else (),
     )
     finalized_orders = dbc.MaterializeNode(
         finalized_orders, ["l_orderkey", "l_suppkey"]

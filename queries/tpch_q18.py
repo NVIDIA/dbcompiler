@@ -21,6 +21,7 @@ if TYPE_CHECKING:
 
 def build_query(builder: tpch.QueryBuilder) -> tpch.Query:
     """Build Q18 with the reference orders-then-customer join order."""
+    compressed = builder.compression == "compressed"
     orders = builder.scan(
         "orders", ["o_orderkey", "o_custkey", "o_orderdate", "o_totalprice"]
     )
@@ -37,10 +38,13 @@ def build_query(builder: tpch.QueryBuilder) -> tpch.Query:
         strategy=dbc.GroupbyStrategy.GLOBAL_ONLY,
         hash_function=dbc.GroupbyHashFunction.IDENTITY,
         cardinality_upper_bound=orders,
+        mapping_preload_columns=["l_orderkey"] if compressed else (),
+        aggregate_preload_columns=["l_quantity"] if compressed else (),
     )
     qualifying_order_totals = dbc.FilterNode(
         order_totals,
         order_totals.column(sum_quantity_name) > dbc.lit_decimal64(30_000, 2),
+        preload_columns=[sum_quantity_name] if compressed else (),
     )
 
     orders_totals_join = dbc.InnerJoinNode(
@@ -49,6 +53,7 @@ def build_query(builder: tpch.QueryBuilder) -> tpch.Query:
         left_keys=[orders.column("o_orderkey")],
         right_keys=[qualifying_order_totals.column("l_orderkey")],
         strategy=dbc.InnerJoinStrategy.DISTINCT_RIGHT_KEYS,
+        left_preload_columns=["o_orderkey"] if compressed else (),
     )
     qualified_orders = dbc.ProjectNode(
         orders_totals_join,

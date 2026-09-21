@@ -52,6 +52,7 @@ def _join_residual(
 
 def build_query(builder: tpch.QueryBuilder) -> tpch.Query:
     """Build Q19 with the reference build-right part join and fused residual."""
+    compressed = builder.compression == "compressed"
     lineitem_scan = builder.scan(
         "lineitem",
         [
@@ -72,6 +73,9 @@ def build_query(builder: tpch.QueryBuilder) -> tpch.Query:
         )
         & (lineitem_scan.column("l_quantity") >= dbc.lit_decimal64(100, 2))
         & (lineitem_scan.column("l_quantity") <= dbc.lit_decimal64(3000, 2)),
+        preload_columns=(
+            ["l_shipmode", "l_shipinstruct", "l_quantity"] if compressed else ()
+        ),
     )
     qualifying_lineitems = dbc.ProjectNode(
         qualifying_lineitems,
@@ -113,6 +117,7 @@ def build_query(builder: tpch.QueryBuilder) -> tpch.Query:
                 & large_containers
             )
         ),
+        preload_columns=["p_size"] if compressed else (),
     )
 
     residual_predicate = _join_residual(qualifying_lineitems, qualifying_parts)
@@ -133,5 +138,8 @@ def build_query(builder: tpch.QueryBuilder) -> tpch.Query:
     result = dbc.AggregationNode(
         input=revenue_rows,
         aggregates=[dbc.sum(revenue).alias("revenue")],
+        aggregate_preload_columns=(
+            ["l_extendedprice", "l_discount"] if compressed else ()
+        ),
     )
     return builder.query(result)

@@ -30,6 +30,7 @@ def _forest_part_keys(builder: tpch.QueryBuilder) -> dbc.PlanNode:
 
 def build_query(builder: tpch.QueryBuilder) -> tpch.Query:
     """Build Q20 with the reference semi-join order and shared forest-part keys."""
+    compressed = builder.compression == "compressed"
     forest_parts = dbc.ReusableMaterializeNode(_forest_part_keys(builder))
 
     lineitem_scan = builder.scan(
@@ -45,6 +46,7 @@ def build_query(builder: tpch.QueryBuilder) -> tpch.Query:
             lineitem_scan.column("l_shipdate")
             < dbc.lit_date(datetime.date(1995, 1, 1))
         ),
+        preload_columns=["l_shipdate"] if compressed else (),
     )
     qualifying_lineitems = dbc.ProjectNode(
         qualifying_lineitems, ["l_partkey", "l_suppkey", "l_quantity"]
@@ -69,6 +71,7 @@ def build_query(builder: tpch.QueryBuilder) -> tpch.Query:
             dbc.sum(forest_lineitems.column("l_quantity")).alias("sum_quantity")
         ],
         strategy=dbc.GroupbyStrategy.GLOBAL_ONLY,
+        aggregate_preload_columns=["l_quantity"] if compressed else (),
     )
 
     partsupp_scan = builder.scan(
@@ -80,6 +83,7 @@ def build_query(builder: tpch.QueryBuilder) -> tpch.Query:
         left_keys=[partsupp_scan.column("ps_partkey")],
         right_keys=[forest_parts.column("p_partkey")],
         build_strategy=dbc.JoinBuildStrategy.BUILD_RIGHT,
+        left_preload_columns=["ps_partkey"] if compressed else (),
     )
     twice_available_quantity = dbc.cast_decimal64(
         forest_partsupp.column("ps_availqty"), 2

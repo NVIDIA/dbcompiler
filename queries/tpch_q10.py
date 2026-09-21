@@ -22,6 +22,7 @@ if TYPE_CHECKING:
 
 def build_query(builder: tpch.QueryBuilder) -> tpch.Query:
     """Build Q10 by aggregating revenue before attaching customer dimension payload."""
+    compressed = builder.compression == "compressed"
     orders_scan = builder.scan(
         "orders", ["o_orderkey", "o_custkey", "o_orderdate"]
     )
@@ -35,6 +36,7 @@ def build_query(builder: tpch.QueryBuilder) -> tpch.Query:
             orders_scan.column("o_orderdate")
             < dbc.lit_date(datetime.date(1994, 1, 1))
         ),
+        preload_columns=["o_orderdate"] if compressed else (),
     )
     qualifying_orders = dbc.ProjectNode(
         qualifying_orders, ["o_orderkey", "o_custkey"]
@@ -48,7 +50,7 @@ def build_query(builder: tpch.QueryBuilder) -> tpch.Query:
         lineitem_scan.column("l_returnflag") == dbc.lit_string("R")
     )
     if (
-        builder.compression == "compressed"
+        compressed
         and builder.probe_filter_mode == "residual"
     ):
         lineitem_probe = lineitem_scan

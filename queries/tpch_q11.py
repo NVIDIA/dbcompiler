@@ -25,6 +25,7 @@ def build_query(builder: tpch.QueryBuilder) -> tpch.Query:
     Q11's FRACTION substitution parameter is 0.0001 / SF, so the plan depends on the builder's
     scale factor.
     """
+    compressed = builder.compression == "compressed"
     nation_scan = builder.scan("nation", ["n_nationkey", "n_name"])
     germany = dbc.FilterNode(
         nation_scan, nation_scan.column("n_name") == dbc.lit_string("GERMANY")
@@ -38,6 +39,7 @@ def build_query(builder: tpch.QueryBuilder) -> tpch.Query:
         left_keys=[supplier_scan.column("s_nationkey")],
         right_keys=[germany.column("n_nationkey")],
         strategy=dbc.InnerJoinStrategy.DISTINCT_RIGHT_KEYS,
+        left_preload_columns=["s_nationkey"] if compressed else (),
     )
     german_suppliers = dbc.ProjectNode(supplier_nation_join, ["s_suppkey"])
 
@@ -50,6 +52,7 @@ def build_query(builder: tpch.QueryBuilder) -> tpch.Query:
         left_keys=[partsupp_scan.column("ps_suppkey")],
         right_keys=[german_suppliers.column("s_suppkey")],
         strategy=dbc.InnerJoinStrategy.DISTINCT_RIGHT_KEYS,
+        left_preload_columns=["ps_suppkey"] if compressed else (),
     )
     german_partsupp = dbc.ProjectNode(
         partsupp_supplier_join, ["ps_partkey", "ps_supplycost", "ps_availqty"]
@@ -65,6 +68,7 @@ def build_query(builder: tpch.QueryBuilder) -> tpch.Query:
         aggregates=[dbc.sum(part_value).alias("value")],
         strategy=dbc.GroupbyStrategy.GLOBAL_ONLY,
         hash_function=dbc.GroupbyHashFunction.IDENTITY,
+        aggregate_preload_columns=["ps_supplycost"] if compressed else (),
     )
     part_values = dbc.ReusableMaterializeNode(part_values)
 
@@ -74,6 +78,7 @@ def build_query(builder: tpch.QueryBuilder) -> tpch.Query:
     total_value = dbc.AggregationNode(
         input=part_values,
         aggregates=[dbc.sum(part_values.column("value")).alias("total_value")],
+        aggregate_preload_columns=["value"] if compressed else (),
     )
 
     # value > total * FRACTION with FRACTION = 0.0001 / SF, rewritten as

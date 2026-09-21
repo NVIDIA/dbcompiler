@@ -21,6 +21,7 @@ if TYPE_CHECKING:
 
 def build_query(builder: tpch.QueryBuilder) -> tpch.Query:
     """Build Q17 with the filtered lineitems shared by the aggregate and final join."""
+    compressed = builder.compression == "compressed"
     part_scan = builder.scan("part", ["p_partkey", "p_brand", "p_container"])
     qualifying_parts = dbc.FilterNode(
         part_scan,
@@ -38,6 +39,7 @@ def build_query(builder: tpch.QueryBuilder) -> tpch.Query:
         left_keys=[lineitem_scan.column("l_partkey")],
         right_keys=[qualifying_parts.column("p_partkey")],
         strategy=dbc.InnerJoinStrategy.DISTINCT_RIGHT_KEYS,
+        left_preload_columns=["l_partkey"] if compressed else (),
     )
     qualifying_lineitems = dbc.ProjectNode(
         part_join, ["l_partkey", "l_quantity", "l_extendedprice"]
@@ -52,6 +54,8 @@ def build_query(builder: tpch.QueryBuilder) -> tpch.Query:
             dbc.count().alias("quantity_count"),
         ],
         strategy=dbc.GroupbyStrategy.GLOBAL_ONLY,
+        mapping_preload_columns=["l_partkey"] if compressed else (),
+        aggregate_preload_columns=["l_quantity"] if compressed else (),
     )
 
     # For every nonempty group, q < 0.2 * AVG(q) is equivalent to
@@ -79,6 +83,7 @@ def build_query(builder: tpch.QueryBuilder) -> tpch.Query:
         aggregates=[
             dbc.sum(qualifying_prices.column("l_extendedprice")).alias("price_sum")
         ],
+        aggregate_preload_columns=["l_extendedprice"] if compressed else (),
     )
     average_yearly = (
         total_price.column("price_sum") / dbc.lit_decimal64(7, 0)

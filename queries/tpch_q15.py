@@ -22,6 +22,7 @@ if TYPE_CHECKING:
 
 def build_query(builder: tpch.QueryBuilder) -> tpch.Query:
     """Build Q15 with one reusable materialization of the supplier-revenue subplan."""
+    compressed = builder.compression == "compressed"
     lineitem_scan = builder.scan(
         "lineitem",
         ["l_suppkey", "l_shipdate", "l_extendedprice", "l_discount"],
@@ -35,6 +36,7 @@ def build_query(builder: tpch.QueryBuilder) -> tpch.Query:
             lineitem_scan.column("l_shipdate")
             < dbc.lit_date(datetime.date(1996, 4, 1))
         ),
+        preload_columns=["l_shipdate"] if compressed else (),
     )
     qualifying_lineitems = dbc.ProjectNode(
         qualifying_lineitems,
@@ -54,6 +56,7 @@ def build_query(builder: tpch.QueryBuilder) -> tpch.Query:
         keys=[qualifying_lineitems.column("l_suppkey").alias("supplier_no")],
         aggregates=[dbc.sum(revenue_value).alias("total_revenue")],
         strategy=dbc.GroupbyStrategy.LOCAL_THEN_GLOBAL,
+        mapping_preload_columns=["l_suppkey"] if compressed else (),
     )
     revenue = dbc.ReusableMaterializeNode(revenue)
 
@@ -62,6 +65,7 @@ def build_query(builder: tpch.QueryBuilder) -> tpch.Query:
         aggregates=[
             dbc.max(revenue.column("total_revenue")).alias("max_revenue")
         ],
+        aggregate_preload_columns=["total_revenue"] if compressed else (),
     )
     maximum_suppliers_join = dbc.InnerJoinNode(
         left=revenue,

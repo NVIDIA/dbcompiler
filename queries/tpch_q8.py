@@ -23,6 +23,7 @@ if TYPE_CHECKING:
 
 def build_query(builder: tpch.QueryBuilder) -> tpch.Query:
     """Build Q8 with semi-join filters and selective rows on generic join build sides."""
+    compressed = builder.compression == "compressed"
     region_scan = builder.scan("region", ["r_regionkey", "r_name"])
     america = dbc.FilterNode(
         region_scan, region_scan.column("r_name") == dbc.lit_string("AMERICA")
@@ -48,6 +49,7 @@ def build_query(builder: tpch.QueryBuilder) -> tpch.Query:
         left_keys=[customer_scan.column("c_nationkey")],
         right_keys=[american_nations.column("n_nationkey")],
         build_strategy=dbc.JoinBuildStrategy.BUILD_RIGHT,
+        left_preload_columns=["c_nationkey"] if compressed else (),
     )
     american_customers = dbc.ProjectNode(customer_join, ["c_custkey"])
 
@@ -64,6 +66,7 @@ def build_query(builder: tpch.QueryBuilder) -> tpch.Query:
             orders_scan.column("o_orderdate")
             <= dbc.lit_date(datetime.date(1996, 12, 31))
         ),
+        preload_columns=["o_orderdate"] if compressed else (),
     )
     orders_customer_join = dbc.SemiJoinNode(
         left=qualifying_orders,

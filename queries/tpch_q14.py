@@ -23,6 +23,7 @@ if TYPE_CHECKING:
 
 def build_query(builder: tpch.QueryBuilder) -> tpch.Query:
     """Build Q14 with the selective lineitem side as the generic join build."""
+    compressed = builder.compression == "compressed"
     lineitem_scan = builder.scan(
         "lineitem",
         ["l_partkey", "l_extendedprice", "l_discount", "l_shipdate"],
@@ -37,6 +38,7 @@ def build_query(builder: tpch.QueryBuilder) -> tpch.Query:
             lineitem_scan.column("l_shipdate")
             < dbc.lit_date(datetime.date(1995, 10, 1))
         ),
+        preload_columns=["l_shipdate"] if compressed else (),
     )
 
     one = dbc.lit_decimal64(100, 2)

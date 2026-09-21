@@ -23,6 +23,7 @@ if TYPE_CHECKING:
 
 def build_query(builder: tpch.QueryBuilder) -> tpch.Query:
     """Build Q5 with the reference five-inner-join order and measured group-by tuning."""
+    compressed = builder.compression == "compressed"
     customer = builder.scan("customer", ["c_nationkey", "c_custkey"])
 
     orders_scan = builder.scan("orders", ["o_custkey", "o_orderkey", "o_orderdate"])
@@ -36,6 +37,7 @@ def build_query(builder: tpch.QueryBuilder) -> tpch.Query:
             orders_scan.column("o_orderdate")
             < dbc.lit_date(datetime.date(1995, 1, 1))
         ),
+        preload_columns=["o_orderdate"] if compressed else (),
     )
     qualifying_orders = dbc.ProjectNode(
         qualifying_orders, ["o_custkey", "o_orderkey"]
@@ -46,6 +48,7 @@ def build_query(builder: tpch.QueryBuilder) -> tpch.Query:
         left_keys=[qualifying_orders.column("o_custkey")],
         right_keys=[customer.column("c_custkey")],
         strategy=dbc.InnerJoinStrategy.DISTINCT_RIGHT_KEYS,
+        left_preload_columns=["o_custkey"] if compressed else (),
     )
     orders_customer = dbc.ProjectNode(
         orders_customer_join, ["o_orderkey", "c_nationkey"]
@@ -124,6 +127,9 @@ def build_query(builder: tpch.QueryBuilder) -> tpch.Query:
         keys=[revenue_rows.column("n_name")],
         aggregates=[dbc.sum(revenue).alias("revenue")],
         strategy=dbc.GroupbyStrategy.GLOBAL_ONLY,
+        aggregate_preload_columns=(
+            ["l_extendedprice", "l_discount"] if compressed else ()
+        ),
     )
     aggregated = dbc.SortNode(
         aggregated,

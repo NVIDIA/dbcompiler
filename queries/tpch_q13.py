@@ -32,6 +32,7 @@ def build_query(
     A concrete ``group_join_strategy`` selects that GroupJoin implementation. ``None`` keeps the
     separate OuterJoin-then-GroupBy plan available for regression benchmarks.
     """
+    compressed = builder.compression == "compressed"
     customer = builder.scan("customer", ["c_custkey"])
     orders_scan = builder.scan(
         "orders", ["o_custkey", "o_orderkey", "o_comment"]
@@ -58,6 +59,7 @@ def build_query(
             strategy=group_join_strategy,
             preaggregate_hash_function=dbc.GroupbyHashFunction.IDENTITY,
             preaggregate_cardinality_upper_bound=customer,
+            right_preload_columns=["o_custkey"] if compressed else (),
         )
     else:
         if outer_join_strategy is None:
@@ -93,6 +95,7 @@ def build_query(
         aggregates=[dbc.count().alias("custdist")],
         strategy=dbc.GroupbyStrategy.LOCAL_PREAGG_THEN_GLOBAL,
         hash_function=dbc.GroupbyHashFunction.IDENTITY,
+        mapping_preload_columns=["c_count"] if compressed else (),
     )
     result = dbc.SortNode(
         distribution,

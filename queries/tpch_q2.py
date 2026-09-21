@@ -21,6 +21,7 @@ if TYPE_CHECKING:
 
 def build_query(builder: tpch.QueryBuilder) -> tpch.Query:
     """Build Q2 with the reference build-right join order and unique-key strategies."""
+    compressed = builder.compression == "compressed"
     part_scan = builder.scan(
         "part", ["p_partkey", "p_size", "p_type", "p_mfgr"]
     )
@@ -28,6 +29,7 @@ def build_query(builder: tpch.QueryBuilder) -> tpch.Query:
         part_scan,
         (part_scan.column("p_size") == 15)
         & part_scan.column("p_type").ends_with("BRASS"),
+        preload_columns=["p_size"] if compressed else (),
     )
     brass_parts = dbc.ProjectNode(brass_parts, ["p_partkey", "p_mfgr"])
 
@@ -92,6 +94,7 @@ def build_query(builder: tpch.QueryBuilder) -> tpch.Query:
         left_keys=[partsupp_scan.column("ps_partkey")],
         right_keys=[brass_parts.column("p_partkey")],
         strategy=dbc.InnerJoinStrategy.DISTINCT_RIGHT_KEYS,
+        left_preload_columns=["ps_partkey"] if compressed else (),
     )
     brass_partsupp = dbc.ProjectNode(
         partsupp_part_join,
@@ -129,6 +132,8 @@ def build_query(builder: tpch.QueryBuilder) -> tpch.Query:
                 "min_supplycost"
             )
         ],
+        mapping_preload_columns=["ps_partkey"] if compressed else (),
+        aggregate_preload_columns=["ps_supplycost"] if compressed else (),
     )
 
     minimum_cost_join = dbc.InnerJoinNode(

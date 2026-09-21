@@ -22,6 +22,7 @@ if TYPE_CHECKING:
 
 def build_query(builder: tpch.QueryBuilder) -> tpch.Query:
     """Build Q7 with the reference join order and measured group-by tuning."""
+    compressed = builder.compression == "compressed"
     nation_scan = builder.scan("nation", ["n_nationkey", "n_name"])
     filtered_nation = dbc.FilterNode(
         nation_scan,
@@ -36,6 +37,7 @@ def build_query(builder: tpch.QueryBuilder) -> tpch.Query:
         left_keys=[customer_scan.column("c_nationkey")],
         right_keys=[filtered_nation.column("n_nationkey")],
         strategy=dbc.InnerJoinStrategy.DISTINCT_RIGHT_KEYS,
+        left_preload_columns=["c_nationkey"] if compressed else (),
     )
     customer_nation = dbc.ProjectNode(
         customer_nation_join, ["c_custkey", "n_name"]
@@ -48,6 +50,7 @@ def build_query(builder: tpch.QueryBuilder) -> tpch.Query:
         left_keys=[orders_scan.column("o_custkey")],
         right_keys=[customer_nation.column("c_custkey")],
         strategy=dbc.InnerJoinStrategy.DISTINCT_RIGHT_KEYS,
+        left_preload_columns=["o_custkey"] if compressed else (),
     )
     orders_customer = dbc.ProjectNode(
         orders_customer_join, ["o_orderkey", "n_name"]
@@ -71,7 +74,7 @@ def build_query(builder: tpch.QueryBuilder) -> tpch.Query:
         <= dbc.lit_date(datetime.date(1996, 12, 31))
     )
     if (
-        builder.compression == "compressed"
+        compressed
         and builder.probe_filter_mode == "residual"
     ):
         lineitem_probe = lineitem_scan
@@ -130,6 +133,7 @@ def build_query(builder: tpch.QueryBuilder) -> tpch.Query:
         ],
         aggregates=[dbc.sum(volume).alias("revenue")],
         strategy=dbc.GroupbyStrategy.GLOBAL_ONLY,
+        mapping_preload_columns=["l_shipdate"] if compressed else (),
     )
     aggregated = dbc.SortNode(
         aggregated,

@@ -23,6 +23,7 @@ if TYPE_CHECKING:
 
 def build_query(builder: tpch.QueryBuilder) -> tpch.Query:
     """Build Q4."""
+    compressed = builder.compression == "compressed"
     orders_scan = builder.scan(
         "orders", ["o_orderkey", "o_orderdate", "o_orderpriority"]
     )
@@ -30,7 +31,7 @@ def build_query(builder: tpch.QueryBuilder) -> tpch.Query:
         orders_scan,
         (orders_scan.column("o_orderdate") >= dbc.lit_date(datetime.date(1993, 7, 1)))
         & (orders_scan.column("o_orderdate") < dbc.lit_date(datetime.date(1993, 10, 1))),
-        preload_columns=["o_orderdate"] if builder.compression == "compressed" else None,
+        preload_columns=["o_orderdate"] if compressed else None,
     )
 
     lineitem = builder.scan(
@@ -49,6 +50,7 @@ def build_query(builder: tpch.QueryBuilder) -> tpch.Query:
         input=matched_orders,
         keys=[matched_orders.column("o_orderpriority")],
         aggregates=[dbc.count().alias("order_count")],
+        mapping_preload_columns=["o_orderpriority"] if compressed else (),
     )
     plan = dbc.SortNode(plan, ["o_orderpriority"])
     return builder.query(plan)

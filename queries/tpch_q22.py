@@ -23,6 +23,7 @@ country_codes = ("13", "31", "23", "29", "30", "18", "17")
 
 def build_query(builder: tpch.QueryBuilder) -> tpch.Query:
     """Build Q22 with the reference join order, a projected country code, and a singleton join."""
+    compressed = builder.compression == "compressed"
     customer_scan = builder.scan("customer", ["c_custkey", "c_phone", "c_acctbal"])
     # The country code is the first two characters of the phone number. Computing it once here
     # gives the filter, and later the group-by, a plain string column to work with.
@@ -79,6 +80,7 @@ def build_query(builder: tpch.QueryBuilder) -> tpch.Query:
             dbc.count().alias("numcust"),
             dbc.sum(without_orders.column("c_acctbal")).alias("totacctbal"),
         ],
+        aggregate_preload_columns=["c_acctbal"] if compressed else (),
     )
     result = dbc.SortNode(result, ["cntrycode"])
     return builder.query(result)

@@ -21,6 +21,7 @@ if TYPE_CHECKING:
 
 def build_query(builder: tpch.QueryBuilder) -> tpch.Query:
     """Count distinct qualifying suppliers per brand, type, and size."""
+    compressed = builder.compression == "compressed"
     supplier_scan = builder.scan("supplier", ["s_suppkey", "s_comment"])
     complaints = dbc.FilterNode(
         supplier_scan,
@@ -45,6 +46,7 @@ def build_query(builder: tpch.QueryBuilder) -> tpch.Query:
         sizes
         & (part_scan.column("p_brand") != "Brand#45")
         & ~part_scan.column("p_type").starts_with("MEDIUM POLISHED"),
+        preload_columns=["p_size"] if compressed else (),
     )
     partsupp = builder.scan("partsupp", ["ps_partkey", "ps_suppkey"])
     part_join = dbc.InnerJoinNode(
@@ -53,6 +55,7 @@ def build_query(builder: tpch.QueryBuilder) -> tpch.Query:
         left_keys=[partsupp.column("ps_partkey")],
         right_keys=[qualifying_parts.column("p_partkey")],
         strategy=dbc.InnerJoinStrategy.DISTINCT_RIGHT_KEYS,
+        left_preload_columns=["ps_partkey"] if compressed else (),
     )
     joined = dbc.ProjectNode(part_join, ["p_brand", "p_type", "p_size", "ps_suppkey"])
     joined = dbc.AntiJoinNode(

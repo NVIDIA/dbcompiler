@@ -15,13 +15,17 @@ OperatorState execute(std::unique_ptr<Table> input,
                       std::unique_ptr<Table>& output,
                       rmm::cuda_stream_view stream,
                       rmm::device_async_resource_ref mr);
+
+OperatorState drain(std::unique_ptr<Table>& output,
+                    rmm::cuda_stream_view stream,
+                    rmm::device_async_resource_ref mr);
 ```
 
-The role is conveyed by which side is `nullptr`. A source operator is called with `input == nullptr` and writes a fresh table into `output`. A streaming operator consumes a non-null `input` and writes the result into `output`. A sink operator consumes a non-null `input` and leaves `output` null. `OperatorState::has_more_output` signals that the operator has more output to emit on subsequent calls; `OperatorState::finished` signals that the operator has finished processing the current input. All asynchronous work is launched on `stream`, and any device allocations owned by the output table come from `mr`.
+During `execute()`, the null side conveys the operator's role. A source receives `input == nullptr` and writes a table to `output`; a streaming operator consumes a non-null input and writes an output; a sink consumes a non-null input and leaves output null. Sources may return `has_more_output` to request another pull, while current drivers require every non-source execute call to return `finished`. During `drain()`, `has_more_output` requests another drain call and `finished` ends the sequence. All asynchronous work is launched on `stream`, and output-owned device allocations come from `mr`.
 
-Source and sink operators must be parallel-aware because multiple worker threads may call `execute()` simultaneously. Streaming operators do not require the same coordination because they do not maintain shared state.
+After the source is exhausted, the driver visits operators from source to sink. It drains each operator to completion, passes every emitted table through only the remaining pipeline suffix, then calls that operator's `finalize()` once. The default drain emits nothing. This lets a streaming operator send rows that become knowable only at end of input while downstream sinks remain open. The final sink is also drained, but it must not emit a table because it has no downstream consumer.
 
-`execute()` is synchronous to the calling thread.
+Every operator's `execute()` must tolerate the concurrency with which its pipeline is driven. Multi-thread execution may call source, streaming, and sink operators concurrently on distinct streams. After all worker streams complete, `drain()` and `finalize()` run serially on the main stream. Each method is synchronous to its calling thread.
 
 ## Column pointer passing
 

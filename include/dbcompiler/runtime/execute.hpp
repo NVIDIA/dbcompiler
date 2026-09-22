@@ -28,8 +28,10 @@ namespace dbcompiler {
  * The pipeline is laid out as `[source, streaming0, streaming1, ..., sink]`. The first operator
  * is treated as a source (called with `nullptr` input) and pulled until it reports
  * `OperatorState::finished`. Each emitted chunk is threaded through every intermediate operator in
- * order, then handed to the sink. Once the source is exhausted, `finalize()` is invoked on every
- * operator.
+ * order, then handed to the sink. Once the source is exhausted, operators are drained and finalized
+ * in source-to-sink order. Each drain output is threaded only through the operators after its
+ * producer, so downstream operators receive every upstream tail before they are themselves drained
+ * and finalized.
  *
  * Sinks own their results and expose them through sink-specific accessors (e.g.
  * `ReduceOperator::release_result()`). The runtime does not return any table; callers retrieve
@@ -37,10 +39,12 @@ namespace dbcompiler {
  *
  * @param[in] pipeline Operators in source-to-sink order. Must contain at least two operators and
  *                     no null pointers.
- * @param[in] stream   CUDA stream on which every `execute()` and `finalize()` call runs.
+ * @param[in] stream   CUDA stream on which every `execute()`, `drain()`, and `finalize()` runs.
  * @param[in] mr       Device memory resource passed through to every operator call.
  *
  * @throw LogicError if `pipeline.size() < 2` or any pointer is null.
+ * @throw LogicError if drain() requests another call without producing output, or if the sink
+ *                   produces drain output.
  * @throw NotImplementedError if a non-source operator emits multiple chunks for one input chunk.
  */
 void execute_single_thread(std::span<Operator* const> pipeline,
@@ -57,16 +61,18 @@ void execute_single_thread(std::span<Operator* const> pipeline,
  * serialized on an internal mutex, so this function must not be invoked reentrantly from inside a
  * pipeline operator. Every operator's `execute()` must tolerate concurrent calls on distinct
  * streams. Work already enqueued on `stream` is ordered before the workers via an event, each
- * worker synchronizes its stream before finishing, and `finalize()` then runs once per operator on
- * `stream`.
+ * worker synchronizes its stream before finishing, and operators are then drained and finalized
+ * serially on `stream`.
  *
  * @param[in] pipeline    Operators in source-to-sink order.
  * @param[in] num_threads Number of worker threads; must be positive.
- * @param[in] stream      Stream the worker streams are ordered after and `finalize()` runs on.
+ * @param[in] stream      Stream ordered before the workers and used for drain/finalize.
  * @param[in] mr          Device memory resource passed to every operator call; must be
  *                        thread-safe.
  *
  * @throw LogicError if `pipeline.size() < 2`, any pointer is null, or `num_threads < 1`.
+ * @throw LogicError if drain() requests another call without producing output, or if the sink
+ *                   produces drain output.
  * @throw NotImplementedError if a non-source operator emits multiple chunks for one input chunk.
  */
 void execute_multi_thread(std::span<Operator* const> pipeline,

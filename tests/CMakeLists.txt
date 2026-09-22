@@ -222,6 +222,10 @@ add_executable(driver_join_test driver_join_test.cpp)
 target_link_libraries(driver_join_test PRIVATE dbcompiler GTest::gtest_main)
 gtest_discover_tests(driver_join_test WORKING_DIRECTORY ${CMAKE_RUNTIME_OUTPUT_DIRECTORY})
 
+add_executable(execute_test execute_test.cpp)
+target_link_libraries(execute_test PRIVATE dbcompiler GTest::gtest_main)
+gtest_discover_tests(execute_test WORKING_DIRECTORY ${CMAKE_RUNTIME_OUTPUT_DIRECTORY})
+
 # Pure-host tests of execution/provenance reference counting and boundary release rules.
 add_executable(pipeline_lifetime_test pipeline_lifetime_test.cpp)
 target_link_libraries(pipeline_lifetime_test PRIVATE dbcompiler GTest::gtest_main)

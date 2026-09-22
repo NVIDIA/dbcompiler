@@ -28,14 +28,14 @@
 namespace dbcompiler {
 
 /**
- * @brief Return state from an operator's execute() method.
+ * @brief Return state from an operator output method.
  *
- * Operators return this to indicate whether they have finished processing the current input or have
- * more output to emit.
+ * Operators return this to indicate whether they have finished the current execute/drain sequence
+ * or have more output to emit.
  */
 enum class OperatorState {
-  has_more_output,  ///< The operator has more output to produce; call execute() again.
-  finished          ///< The operator has finished processing the current input.
+  has_more_output,  ///< The operator has more output to produce; call the same method again.
+  finished          ///< The current execute/drain sequence is complete.
 };
 
 /**
@@ -65,12 +65,36 @@ class Operator {
                                 rmm::device_async_resource_ref mr) = 0;
 
   /**
+   * @brief Emits output remaining after the input stream is exhausted.
+   *
+   * Pipeline drivers call this serially after every execute() call has completed. One call may
+   * produce at most one output table. Return `has_more_output` to request another call, or
+   * `finished` after the final output. A call returning `has_more_output` must produce a non-null
+   * output. The final call may produce an output while returning `finished`.
+   *
+   * A drained output is passed only to operators after this one in the same pipeline. The default
+   * implementation emits nothing.
+   *
+   * @param[out] output Output table, or null when no table is produced.
+   * @param[in]  stream CUDA stream on which all work is launched.
+   * @param[in]  mr     Device memory resource for any allocations owned by the output.
+   * @return            Whether another drain() call is required.
+   */
+  virtual OperatorState drain(std::unique_ptr<Table>& output,
+                              rmm::cuda_stream_view /* stream */,
+                              rmm::device_async_resource_ref /* mr */)
+  {
+    output = nullptr;
+    return OperatorState::finished;
+  }
+
+  /**
    * @brief Finalize the operator after the input stream is exhausted.
    *
-   * Pipeline drivers call this on every operator once `execute()` will no longer be called.
-   * Usually, this is used by sink operators. For example, `ReduceOperator` runs its extract phase
-   * so the result becomes retrievable through a sink-specific accessor. `JoinBuildOperator` uses it
-   * to insert the build table rows into the hash table.
+   * Pipeline drivers call this exactly once after drain() finishes. Usually, this is used by sink
+   * operators. For example, `ReduceOperator` runs its extract phase so the result becomes
+   * retrievable through a sink-specific accessor. `JoinBuildOperator` uses it to insert the build
+   * table rows into the hash table.
    *
    * @param[in] stream CUDA stream on which finalization work is launched.
    * @param[in] mr     Device memory resource for any allocations the sink owns.

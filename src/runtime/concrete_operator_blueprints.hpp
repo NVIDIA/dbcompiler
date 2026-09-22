@@ -417,8 +417,7 @@ class OuterJoinProbeBlueprint : public OperatorBlueprint {
 
   [[nodiscard]] CodeContainer* code_container() override;
   [[nodiscard]] InputRetention input_retention(SizeType /*input_column_idx*/) const override
-  { return preserve_probe_ ? InputRetention::none : InputRetention::until_finalize; }
-  [[nodiscard]] bool is_pipeline_sink() const override { return !preserve_probe_; }
+  { return InputRetention::none; }
   [[nodiscard]] std::vector<PipelineId> execution_dependencies() const override;
   [[nodiscard]] std::unique_ptr<Operator> make_operator(RunContext const& context) const override;
 
@@ -430,21 +429,6 @@ class OuterJoinProbeBlueprint : public OperatorBlueprint {
   std::vector<PipelineId> input_storage_dependencies_;
   std::unique_ptr<OuterJoinProbeCodeContainer> code_;
   SizeType tile_rows_;
-};
-
-/**
- * @brief Emits a build-preserved outer join after its probe sink completes.
- */
-class OuterJoinBuildPreservedEmitBlueprint : public OperatorBlueprint {
- public:
-  OuterJoinBuildPreservedEmitBlueprint(PipelineId build_pipeline_id, PipelineId probe_pipeline_id);
-
-  [[nodiscard]] std::vector<PipelineId> execution_dependencies() const override;
-  [[nodiscard]] std::unique_ptr<Operator> make_operator(RunContext const& context) const override;
-
- private:
-  PipelineId build_pipeline_id_;
-  PipelineId probe_pipeline_id_;
 };
 
 /**

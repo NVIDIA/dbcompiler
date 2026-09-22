@@ -566,33 +566,6 @@ std::unique_ptr<Operator> OuterJoinProbeBlueprint::make_operator(RunContext cons
     code_.get(), build, preserve_probe_, strategy_, probe_output_types_, tile_rows_);
 }
 
-OuterJoinBuildPreservedEmitBlueprint::OuterJoinBuildPreservedEmitBlueprint(
-  PipelineId build_pipeline_id, PipelineId probe_pipeline_id)
-  : build_pipeline_id_{build_pipeline_id}, probe_pipeline_id_{probe_pipeline_id}
-{
-}
-
-std::vector<PipelineId> OuterJoinBuildPreservedEmitBlueprint::execution_dependencies() const
-{ return {build_pipeline_id_, probe_pipeline_id_}; }
-
-std::unique_ptr<Operator> OuterJoinBuildPreservedEmitBlueprint::make_operator(
-  RunContext const& context) const
-{
-  DBCOMPILER_EXPECTS(build_pipeline_id_ < context.pipeline_endpoints.size(),
-                     "OuterJoinBuildPreservedEmitBlueprint: build pipeline has not executed yet");
-  DBCOMPILER_EXPECTS(probe_pipeline_id_ < context.pipeline_endpoints.size(),
-                     "OuterJoinBuildPreservedEmitBlueprint: probe pipeline has not executed yet");
-  JoinBuildConcatenateOperator const* const build =
-    dynamic_cast<JoinBuildConcatenateOperator*>(context.pipeline_endpoints[build_pipeline_id_]);
-  OuterJoinProbeOperator* const probe =
-    dynamic_cast<OuterJoinProbeOperator*>(context.pipeline_endpoints[probe_pipeline_id_]);
-  DBCOMPILER_EXPECTS(build != nullptr,
-                     "OuterJoinBuildPreservedEmitBlueprint: build endpoint has the wrong type");
-  DBCOMPILER_EXPECTS(probe != nullptr,
-                     "OuterJoinBuildPreservedEmitBlueprint: probe endpoint has the wrong type");
-  return std::make_unique<OuterJoinBuildPreservedEmitOperator>(build, probe);
-}
-
 GroupJoinBlueprint::GroupJoinBlueprint(NvvmSource probe_hasher_source,
                                        NvvmSource predicate_source,
                                        GroupJoinBitcode aggregate_bitcode,

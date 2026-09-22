@@ -26,7 +26,6 @@
 
 #include <cuda.h>
 
-#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -63,12 +62,12 @@ class OuterJoinProbeCodeContainer : public CodeContainer {
 };
 
 /**
- * @brief Probes one physical side and emits or buffers all matching row pairs.
+ * @brief Probes one physical side and emits all matching row pairs.
  *
  * Physical output order is all probe columns followed by the selected build columns. When the
  * probe is preserved, an unmatched probe row is emitted with the build's synthetic NULL row and
- * output streams immediately. When the build is preserved, matched chunks are buffered and build
- * matches are marked for the final unmatched-build source.
+ * output streams immediately. When the build is preserved, matched chunks also stream immediately,
+ * build matches are marked, and drain() emits the NULL-extended unmatched build rows.
  */
 class OuterJoinProbeOperator : public Operator {
  public:
@@ -84,22 +83,14 @@ class OuterJoinProbeOperator : public Operator {
                         rmm::cuda_stream_view stream,
                         rmm::device_async_resource_ref mr) override;
 
-  [[nodiscard]] SizeType num_buffered_outputs() const;
-
-  /**
-   * @brief Transfers one buffered matched output after the probe pipeline has completed.
-   */
-  [[nodiscard]] std::unique_ptr<Table> take_buffered_output(SizeType output_idx);
-
-  /**
-   * @brief Returns the build-row match mask, or null if no probe chunk initialized it.
-   */
-  [[nodiscard]] uint8_t const* match_mask() const;
-
-  [[nodiscard]] std::vector<DataType> const& probe_output_types() const;
+  OperatorState drain(std::unique_ptr<Table>& output,
+                      rmm::cuda_stream_view stream,
+                      rmm::device_async_resource_ref mr) override;
 
  private:
   void initialize_match_mask(rmm::cuda_stream_view stream, rmm::device_async_resource_ref mr);
+  [[nodiscard]] std::unique_ptr<Table> compose_unmatched_output(rmm::cuda_stream_view stream,
+                                                                rmm::device_async_resource_ref mr);
 
   OuterJoinProbeCodeContainer const* code_;
   JoinBuildConcatenateOperator const* build_;
@@ -108,32 +99,9 @@ class OuterJoinProbeOperator : public Operator {
   std::vector<DataType> probe_output_types_;
   SizeType tile_rows_;
 
-  mutable std::mutex state_mutex_;
+  std::mutex state_mutex_;
   bool mask_initialized_{false};
   std::unique_ptr<rmm::device_uvector<uint8_t>> match_mask_;
-  std::vector<std::unique_ptr<Table>> buffered_outputs_;
-};
-
-/**
- * @brief Emits buffered matches followed by NULL-extended unmatched preserved build rows.
- */
-class OuterJoinBuildPreservedEmitOperator : public Operator {
- public:
-  OuterJoinBuildPreservedEmitOperator(JoinBuildConcatenateOperator const* build,
-                                      OuterJoinProbeOperator* probe);
-
-  OperatorState execute(std::unique_ptr<Table> input,
-                        std::unique_ptr<Table>& output,
-                        rmm::cuda_stream_view stream,
-                        rmm::device_async_resource_ref mr) override;
-
- private:
-  [[nodiscard]] std::unique_ptr<Table> compose_unmatched_output(rmm::cuda_stream_view stream,
-                                                                rmm::device_async_resource_ref mr);
-
-  JoinBuildConcatenateOperator const* build_;
-  OuterJoinProbeOperator* probe_;
-  std::atomic<SizeType> next_output_{0};
 };
 
 }  // namespace dbcompiler

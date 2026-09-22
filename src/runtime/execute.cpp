@@ -47,13 +47,16 @@ void validate_pipeline(std::span<Operator* const> pipeline)
   }
 }
 
-// Threads one source chunk through every intermediate streaming operator and hands it to the sink.
-void process_chunk(std::span<Operator* const> pipeline,
-                   std::unique_ptr<Table> table,
-                   rmm::cuda_stream_view stream,
-                   rmm::device_async_resource_ref mr)
+// Threads one chunk through the pipeline suffix beginning at `first_operator_idx`.
+void process_chunk_from(std::span<Operator* const> pipeline,
+                        std::size_t first_operator_idx,
+                        std::unique_ptr<Table> table,
+                        rmm::cuda_stream_view stream,
+                        rmm::device_async_resource_ref mr)
 {
-  for (std::size_t op_idx = 1; op_idx + 1 < pipeline.size(); ++op_idx) {
+  DBCOMPILER_EXPECTS(first_operator_idx < pipeline.size(),
+                     "pipeline driver: output has no downstream operator");
+  for (std::size_t op_idx = first_operator_idx; op_idx + 1 < pipeline.size(); ++op_idx) {
     std::unique_ptr<Table> next;
     OperatorState streaming_state = pipeline[op_idx]->execute(std::move(table), next, stream, mr);
     DBCOMPILER_EXPECTS(streaming_state == OperatorState::finished,
@@ -68,6 +71,29 @@ void process_chunk(std::span<Operator* const> pipeline,
   DBCOMPILER_EXPECTS(sink_state == OperatorState::finished,
                      "pipeline drivers do not handle operators emitting multiple chunks",
                      NotImplementedError);
+}
+
+// Drains and finalizes operators from source to sink. An operator's drained output passes through
+// the not-yet-drained suffix, so downstream state sees every upstream tail before it is closed.
+void drain_and_finalize(std::span<Operator* const> pipeline,
+                        rmm::cuda_stream_view stream,
+                        rmm::device_async_resource_ref mr)
+{
+  for (std::size_t op_idx = 0; op_idx < pipeline.size(); ++op_idx) {
+    OperatorState drain_state = OperatorState::has_more_output;
+    while (drain_state == OperatorState::has_more_output) {
+      std::unique_ptr<Table> output;
+      drain_state = pipeline[op_idx]->drain(output, stream, mr);
+      DBCOMPILER_EXPECTS(output != nullptr || drain_state == OperatorState::finished,
+                         "pipeline driver: operator returned null drain output before finishing");
+      if (output != nullptr) {
+        DBCOMPILER_EXPECTS(op_idx + 1 < pipeline.size(),
+                           "pipeline driver: sink cannot emit drain output");
+        process_chunk_from(pipeline, op_idx + 1, std::move(output), stream, mr);
+      }
+    }
+    pipeline[op_idx]->finalize(stream, mr);
+  }
 }
 
 // Process-lifetime team of worker threads reused across `execute_multi_thread` calls. A dispatch
@@ -177,7 +203,7 @@ void run_pull_loop(std::span<Operator* const> pipeline,
     source_state = source->execute(nullptr, table, stream, mr);
     DBCOMPILER_EXPECTS(table != nullptr || source_state == OperatorState::finished,
                        "pipeline driver: source returned null output before finishing");
-    if (table != nullptr) { process_chunk(pipeline, std::move(table), stream, mr); }
+    if (table != nullptr) { process_chunk_from(pipeline, 1, std::move(table), stream, mr); }
   }
 }
 
@@ -192,9 +218,7 @@ void execute_single_thread(std::span<Operator* const> pipeline,
   validate_pipeline(pipeline);
   run_pull_loop(pipeline, stream, mr);
 
-  for (auto* op : pipeline) {
-    op->finalize(stream, mr);
-  }
+  drain_and_finalize(pipeline, stream, mr);
 }
 
 void execute_multi_thread(std::span<Operator* const> pipeline,
@@ -208,8 +232,8 @@ void execute_multi_thread(std::span<Operator* const> pipeline,
   DBCOMPILER_EXPECTS(num_threads >= 1, "execute_multi_thread: num_threads must be positive");
 
   // Serializes whole calls. Concurrent callers would share the pooled worker streams, so the
-  // wait-event setup below and the trailing finalize() loop must not interleave with another call's
-  // in-flight stream work.
+  // wait-event setup below and the trailing drain/finalize loop must not interleave with another
+  // call's in-flight stream work.
   static std::mutex call_mutex;
   std::lock_guard<std::mutex> const call_lock(call_mutex);
 
@@ -231,13 +255,11 @@ void execute_multi_thread(std::span<Operator* const> pipeline,
     DBCOMPILER_CUDA_TRY(cudaSetDevice(device_id));
     rmm::cuda_stream_view worker_stream = worker_streams[static_cast<std::size_t>(worker_idx)];
     run_pull_loop(pipeline, worker_stream, mr);
-    // Lets finalize() run on `stream` without further cross-stream ordering.
+    // Lets drain/finalize run on `stream` without further cross-stream ordering.
     worker_stream.synchronize();
   });
 
-  for (auto* op : pipeline) {
-    op->finalize(stream, mr);
-  }
+  drain_and_finalize(pipeline, stream, mr);
 }
 
 }  // namespace dbcompiler

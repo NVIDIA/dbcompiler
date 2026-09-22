@@ -2105,18 +2105,8 @@ LoweredPlan LoweringContext::lower_left_outer_join(
     probe_dependencies,
     probe_preload.tile_rows);
 
-  PipelineId output_pipeline_id;
-  if (preserve_probe) {
-    append_operator(probe, std::move(probe_blueprint));
-    output_pipeline_id = probe.pipeline_id;
-  } else {
-    // The sink buffers matched output chunks, including their probe-side storage, until the final
-    // source emits them. Keep every owner and cache pin alive through that endpoint.
-    promote_cached_buffers(probe, CachedBufferReleaseClass::escaping);
-    finish_pipeline(probe, std::move(probe_blueprint), probe_dependencies);
-    output_pipeline_id = pipeline_builder_.start(
-      std::make_unique<OuterJoinBuildPreservedEmitBlueprint>(build.pipeline_id, probe.pipeline_id));
-  }
+  append_operator(probe, std::move(probe_blueprint));
+  PipelineId const output_pipeline_id = probe.pipeline_id;
 
   std::vector<ColumnDescriptor> physical_columns = std::move(probe.columns);
   for (ColumnDescriptor& column : physical_columns) {
@@ -2134,12 +2124,7 @@ LoweredPlan LoweringContext::lower_left_outer_join(
     physical_columns.push_back(std::move(column));
   }
 
-  std::vector<std::vector<PipelineId>> output_provenance;
-  if (preserve_probe) {
-    output_provenance = std::move(probe.column_provenance);
-  } else {
-    output_provenance.resize(num_probe_columns, std::vector<PipelineId>{probe.pipeline_id});
-  }
+  std::vector<std::vector<PipelineId>> output_provenance = std::move(probe.column_provenance);
   output_provenance.insert(output_provenance.end(),
                            build_output_indices.size(),
                            std::vector<PipelineId>{build.pipeline_id});

@@ -406,56 +406,15 @@ OperatorState OuterJoinProbeOperator::execute(std::unique_ptr<Table> input,
                                                              preserve_probe_,
                                                              stream,
                                                              mr);
-  if (preserve_probe_) {
-    output = std::move(joined);
-  } else {
-    output = nullptr;
-    if (total_output_rows > 0) {
-      std::lock_guard<std::mutex> lock(state_mutex_);
-      buffered_outputs_.push_back(std::move(joined));
-    }
-  }
+  output                        = std::move(joined);
   return OperatorState::finished;
 }
 
-SizeType OuterJoinProbeOperator::num_buffered_outputs() const
-{
-  std::lock_guard<std::mutex> lock(state_mutex_);
-  return static_cast<SizeType>(buffered_outputs_.size());
-}
-
-std::unique_ptr<Table> OuterJoinProbeOperator::take_buffered_output(SizeType output_idx)
-{
-  std::lock_guard<std::mutex> lock(state_mutex_);
-  DBCOMPILER_EXPECTS(output_idx < buffered_outputs_.size(),
-                     "OuterJoinProbeOperator buffered output index out of range");
-  return std::move(buffered_outputs_[output_idx]);
-}
-
-uint8_t const* OuterJoinProbeOperator::match_mask() const
-{
-  std::lock_guard<std::mutex> lock(state_mutex_);
-  return match_mask_ ? match_mask_->data() : nullptr;
-}
-
-std::vector<DataType> const& OuterJoinProbeOperator::probe_output_types() const
-{ return probe_output_types_; }
-
-OuterJoinBuildPreservedEmitOperator::OuterJoinBuildPreservedEmitOperator(
-  JoinBuildConcatenateOperator const* build, OuterJoinProbeOperator* probe)
-  : build_{build}, probe_{probe}
-{
-  DBCOMPILER_EXPECTS(build_ != nullptr,
-                     "OuterJoinBuildPreservedEmitOperator: build must not be null");
-  DBCOMPILER_EXPECTS(probe_ != nullptr,
-                     "OuterJoinBuildPreservedEmitOperator: probe must not be null");
-}
-
-std::unique_ptr<Table> OuterJoinBuildPreservedEmitOperator::compose_unmatched_output(
+std::unique_ptr<Table> OuterJoinProbeOperator::compose_unmatched_output(
   rmm::cuda_stream_view stream, rmm::device_async_resource_ref mr)
 {
   SizeType const num_build_rows = build_->total_build_rows();
-  uint8_t const* match_mask     = probe_->match_mask();
+  uint8_t const* match_mask     = match_mask_ ? match_mask_->data() : nullptr;
   std::unique_ptr<rmm::device_uvector<uint8_t>> empty_mask;
   if (match_mask == nullptr) {
     empty_mask = std::make_unique<rmm::device_uvector<uint8_t>>(num_build_rows, stream, mr);
@@ -476,7 +435,7 @@ std::unique_ptr<Table> OuterJoinBuildPreservedEmitOperator::compose_unmatched_ou
   SizeType const num_unmatched = output_count.value(stream);
   build_indices.resize(num_unmatched, stream);
 
-  std::unique_ptr<Table> null_probe_row = make_null_row(probe_->probe_output_types(), stream, mr);
+  std::unique_ptr<Table> null_probe_row = make_null_row(probe_output_types_, stream, mr);
   rmm::device_uvector<SizeType> null_indices(num_unmatched, stream, mr);
   if (num_unmatched > 0) {
     DBCOMPILER_CUDA_TRY(
@@ -509,28 +468,11 @@ std::unique_ptr<Table> OuterJoinBuildPreservedEmitOperator::compose_unmatched_ou
   return std::make_unique<Table>(num_unmatched, std::move(output_columns));
 }
 
-OperatorState OuterJoinBuildPreservedEmitOperator::execute(std::unique_ptr<Table> input,
-                                                           std::unique_ptr<Table>& output,
-                                                           rmm::cuda_stream_view stream,
-                                                           rmm::device_async_resource_ref mr)
+OperatorState OuterJoinProbeOperator::drain(std::unique_ptr<Table>& output,
+                                            rmm::cuda_stream_view stream,
+                                            rmm::device_async_resource_ref mr)
 {
-  DBCOMPILER_EXPECTS(
-    input == nullptr,
-    "OuterJoinBuildPreservedEmitOperator::execute: input must be null (source operator)");
-
-  SizeType const buffered_outputs = probe_->num_buffered_outputs();
-  SizeType const output_idx       = next_output_.fetch_add(1, std::memory_order_relaxed);
-  if (output_idx < buffered_outputs) {
-    output = probe_->take_buffered_output(output_idx);
-    // A different worker stream may pull a chunk than the one that created its position lists.
-    // Downstream operators consume the chunk on `stream`, so order every owning buffer's eventual
-    // release after work enqueued there.
-    for (SizeType column_idx = 0; column_idx < output->num_columns(); ++column_idx) {
-      output->column(column_idx)->set_stream(stream);
-    }
-    return OperatorState::has_more_output;
-  }
-  if (output_idx == buffered_outputs) {
+  if (!preserve_probe_) {
     output = compose_unmatched_output(stream, mr);
     return OperatorState::finished;
   }

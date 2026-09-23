@@ -19,6 +19,7 @@
 #include "types.hpp"
 
 #include <dbcompiler/codegen/slot_map.hpp>
+#include <dbcompiler/compression/rle.hpp>
 #include <dbcompiler/error.hpp>
 #include <dbcompiler/llvm/aggregate_layout.hpp>
 #include <dbcompiler/llvm/column_access.hpp>
@@ -38,6 +39,7 @@
 #include <llvm/IR/Type.h>
 #include <llvm/Support/AtomicOrdering.h>
 
+#include <limits>
 #include <memory>
 #include <optional>
 #include <string>
@@ -62,14 +64,14 @@ std::vector<std::optional<AccessPlan>> strip_preload(
 }
 
 // Emits `void aggregate_update(ptr state, ptr cols, ptr shared_base, i32 local_idx,
-// i32 global_idx)`, folding one input row into the partial aggregate state.
-//
-// Local updates and `fold_rows` global updates pass the original aggregate layout.
-// `merge_partials` global updates pass a layout rewritten to read partial columns, allowing all
-// three paths to share this loop.
-void emit_groupby_aggregate_update(llvm::Module& module,
-                                   AggregateLayout const& layout,
-                                   std::vector<std::optional<AccessPlan>> const& access_info)
+// i32 global_idx)`, folding one input row into the partial aggregate state. With
+// `rle_run_ends_slot`, `global_idx` is a run index and the emitted function instead folds every
+// logical row in that run.
+void emit_groupby_aggregate_update(
+  llvm::Module& module,
+  AggregateLayout const& layout,
+  std::vector<std::optional<AccessPlan>> const& access_info,
+  std::optional<unsigned int> rle_run_ends_slot = std::nullopt)
 {
   auto& context = module.getContext();
   auto* void_ty = llvm::Type::getVoidTy(context);
@@ -95,16 +97,105 @@ void emit_groupby_aggregate_update(llvm::Module& module,
 
   auto* entry = llvm::BasicBlock::Create(context, "entry", func);
   llvm::IRBuilder<> builder{entry};
-  auto* one = llvm::ConstantInt::get(i64_ty, 1);
+  auto const emit_update = [&](DualIndexAccess const& access) {
+    llvm::Value* one = llvm::ConstantInt::get(i64_ty, 1);
+    for (SizeType idx = 0; idx < static_cast<SizeType>(layout.partials.size()); ++idx) {
+      PartialAccumulator const& partial = layout.partials[idx];
+      llvm::Value* slot = aggregate_partial_slot_ptr(builder, state, idx);
+      switch (partial.kind) {
+        case PartialAccumulator::Kind::count:
+          if (partial.input == nullptr) {
+            aggregate_atomic_add_i64(builder, context, slot, one);
+          } else {
+            ColumnRefExpression const* column =
+              dynamic_cast<ColumnRefExpression const*>(partial.input.get());
+            DBCOMPILER_EXPECTS(column != nullptr,
+                               "COUNT(expr) currently requires a bare column reference",
+                               NotImplementedError);
+            llvm::Value* is_valid = access.emit_column_validity(builder, *column);
+            aggregate_atomic_add_i64(
+              builder, context, slot, builder.CreateZExt(is_valid, i64_ty, "count_contribution"));
+          }
+          continue;
+        case PartialAccumulator::Kind::sum:
+          aggregate_atomic_add_i64(
+            builder, context, slot, emit_sum_partial_value(builder, access, partial, i64_ty));
+          continue;
+        case PartialAccumulator::Kind::min:
+          aggregate_atomic_min_i64(
+            builder, context, slot, emit_extremum_partial_value(builder, access, partial));
+          continue;
+        case PartialAccumulator::Kind::max:
+          aggregate_atomic_max_i64(
+            builder, context, slot, emit_extremum_partial_value(builder, access, partial));
+          continue;
+      }
+    }
+  };
 
-  DualIndexAccess const access{cols, shared_base, local_idx, global_idx, access_info};
+  if (!rle_run_ends_slot.has_value()) {
+    DualIndexAccess const access{cols, shared_base, local_idx, global_idx, access_info};
+    emit_update(access);
+    builder.CreateRetVoid();
+    return;
+  }
+
+  llvm::BasicBlock* loop = llvm::BasicBlock::Create(context, "run_rows", func);
+  llvm::BasicBlock* done = llvm::BasicBlock::Create(context, "done", func);
+  llvm::StructType* layout_ty = column_layout_struct_type(context);
+  llvm::Value* zero = llvm::ConstantInt::get(i32_ty, 0);
+  llvm::Value* run_ends_slot = llvm::ConstantInt::get(i32_ty, *rle_run_ends_slot);
+  llvm::Value* run_ends_slot_ptr =
+    builder.CreateInBoundsGEP(layout_ty, cols, {zero, zero, run_ends_slot}, "run_ends_slot_ptr");
+  llvm::Value* run_ends = builder.CreateLoad(ptr_ty, run_ends_slot_ptr, "run_ends");
+  llvm::Value* run_begin_ptr =
+    builder.CreateInBoundsGEP(i32_ty, run_ends, global_idx, "run_begin_ptr");
+  llvm::Value* run_begin = builder.CreateLoad(i32_ty, run_begin_ptr, "run_begin");
+  llvm::Value* next_run_idx =
+    builder.CreateAdd(global_idx, llvm::ConstantInt::get(i32_ty, 1), "next_run_idx");
+  llvm::Value* run_end_ptr =
+    builder.CreateInBoundsGEP(i32_ty, run_ends, next_run_idx, "run_end_ptr");
+  llvm::Value* run_end = builder.CreateLoad(i32_ty, run_end_ptr, "run_end");
+  std::vector<llvm::AllocaInst*> run_partials;
+  run_partials.reserve(layout.partials.size());
   for (SizeType idx = 0; idx < static_cast<SizeType>(layout.partials.size()); ++idx) {
     PartialAccumulator const& partial = layout.partials[idx];
-    auto* slot                        = aggregate_partial_slot_ptr(builder, state, idx);
+    llvm::Value* initial_value = nullptr;
+    switch (partial.kind) {
+      case PartialAccumulator::Kind::count:
+      case PartialAccumulator::Kind::sum:
+        initial_value = llvm::ConstantInt::get(i64_ty, 0);
+        break;
+      case PartialAccumulator::Kind::min:
+        initial_value = llvm::ConstantInt::getSigned(i64_ty, std::numeric_limits<int64_t>::max());
+        break;
+      case PartialAccumulator::Kind::max:
+        initial_value = llvm::ConstantInt::getSigned(i64_ty, std::numeric_limits<int64_t>::min());
+        break;
+    }
+    llvm::AllocaInst* run_partial = builder.CreateAlloca(i64_ty, nullptr, "run_partial");
+    builder.CreateStore(initial_value, run_partial);
+    run_partials.push_back(run_partial);
+  }
+  builder.CreateBr(loop);
+
+  builder.SetInsertPoint(loop);
+  llvm::PHINode* row_idx = builder.CreatePHI(i32_ty, 2, "row_idx");
+  row_idx->addIncoming(run_begin, entry);
+  llvm::Value* has_row = builder.CreateICmpULT(row_idx, run_end, "has_row");
+  llvm::BasicBlock* body = llvm::BasicBlock::Create(context, "run_row", func);
+  builder.CreateCondBr(has_row, body, done);
+
+  builder.SetInsertPoint(body);
+  DualIndexAccess access{cols, shared_base, row_idx, row_idx, access_info};
+  for (SizeType idx = 0; idx < static_cast<SizeType>(layout.partials.size()); ++idx) {
+    PartialAccumulator const& partial = layout.partials[idx];
+    llvm::Value* current_value = builder.CreateLoad(i64_ty, run_partials[idx], "run_partial");
+    llvm::Value* next_value = nullptr;
     switch (partial.kind) {
       case PartialAccumulator::Kind::count:
         if (partial.input == nullptr) {
-          aggregate_atomic_add_i64(builder, context, slot, one);
+          next_value = builder.CreateAdd(current_value, llvm::ConstantInt::get(i64_ty, 1));
         } else {
           ColumnRefExpression const* column =
             dynamic_cast<ColumnRefExpression const*>(partial.input.get());
@@ -112,22 +203,49 @@ void emit_groupby_aggregate_update(llvm::Module& module,
                              "COUNT(expr) currently requires a bare column reference",
                              NotImplementedError);
           llvm::Value* is_valid = access.emit_column_validity(builder, *column);
-          aggregate_atomic_add_i64(
-            builder, context, slot, builder.CreateZExt(is_valid, i64_ty, "count_contribution"));
+          next_value = builder.CreateAdd(
+            current_value, builder.CreateZExt(is_valid, i64_ty, "count_contribution"));
         }
-        continue;
+        break;
       case PartialAccumulator::Kind::sum:
-        aggregate_atomic_add_i64(
-          builder, context, slot, emit_sum_partial_value(builder, access, partial, i64_ty));
-        continue;
+        next_value = builder.CreateAdd(
+          current_value, emit_sum_partial_value(builder, access, partial, i64_ty));
+        break;
+      case PartialAccumulator::Kind::min: {
+        llvm::Value* input_value = emit_extremum_partial_value(builder, access, partial);
+        next_value = builder.CreateSelect(
+          builder.CreateICmpSLT(input_value, current_value), input_value, current_value);
+        break;
+      }
+      case PartialAccumulator::Kind::max: {
+        llvm::Value* input_value = emit_extremum_partial_value(builder, access, partial);
+        next_value = builder.CreateSelect(
+          builder.CreateICmpSGT(input_value, current_value), input_value, current_value);
+        break;
+      }
+    }
+    builder.CreateStore(next_value, run_partials[idx]);
+  }
+  llvm::Value* next_row_idx =
+    builder.CreateAdd(row_idx, llvm::ConstantInt::get(i32_ty, 1), "next_row_idx");
+  row_idx->addIncoming(next_row_idx, builder.GetInsertBlock());
+  builder.CreateBr(loop);
+
+  builder.SetInsertPoint(done);
+  for (SizeType idx = 0; idx < static_cast<SizeType>(layout.partials.size()); ++idx) {
+    llvm::Value* run_partial = builder.CreateLoad(i64_ty, run_partials[idx], "final_run_partial");
+    llvm::Value* state_partial = aggregate_partial_slot_ptr(builder, state, idx);
+    switch (layout.partials[idx].kind) {
+      case PartialAccumulator::Kind::count:
+      case PartialAccumulator::Kind::sum:
+        aggregate_atomic_add_i64(builder, context, state_partial, run_partial);
+        break;
       case PartialAccumulator::Kind::min:
-        aggregate_atomic_min_i64(
-          builder, context, slot, emit_extremum_partial_value(builder, access, partial));
-        continue;
+        aggregate_atomic_min_i64(builder, context, state_partial, run_partial);
+        break;
       case PartialAccumulator::Kind::max:
-        aggregate_atomic_max_i64(
-          builder, context, slot, emit_extremum_partial_value(builder, access, partial));
-        continue;
+        aggregate_atomic_max_i64(builder, context, state_partial, run_partial);
+        break;
     }
   }
   builder.CreateRetVoid();
@@ -799,9 +917,27 @@ GlobalGroupbyBitcode emit_global_groupby(std::vector<std::shared_ptr<Expression 
                                          GlobalGroupbyInputMode input_mode,
                                          AggregationNode::HashFunction hash_function)
 {
-  std::vector<std::optional<AccessPlan>> const access_info =
-    make_access_plans(input_columns, preload_columns);
   std::vector<GroupbyKey> const groupby_keys = groupby_keys_from_expressions(keys);
+  bool const use_rle_groupby = input_mode == GlobalGroupbyInputMode::fold_rle_runs;
+  std::optional<SizeType> const rle_key_column_idx =
+    use_rle_groupby ? std::optional<SizeType>{groupby_keys.front().input_column_idx} : std::nullopt;
+  std::vector<std::optional<AccessPlan>> access_info =
+    make_access_plans(input_columns, use_rle_groupby ? std::vector<SizeType>{} : preload_columns);
+  if (use_rle_groupby) {
+    ColumnDescriptor const& key = input_columns[*rle_key_column_idx];
+    RleSpec const& runs         = std::get<RleSpec>(key.value_spec->node());
+    DBCOMPILER_EXPECTS(runs.run_ends->is_plain(),
+                       "RLE global groupby requires plain run ends",
+                       NotImplementedError);
+    SlotMap const slots          = make_slot_map(input_columns);
+    unsigned int const run_values_slot =
+      slots.columns[*rle_key_column_idx].data + rle_run_values_offset;
+    access_info[*rle_key_column_idx] = AccessPlan{.route = AccessRoute::direct,
+                                                   .row_slot = {.slot_idx = run_values_slot,
+                                                                .preloaded = false,
+                                                                .codec = runs.run_values->kind()},
+                                                   .data_slot = run_values_slot};
+  }
   AggregateLayout const layout               = build_aggregate_layout(aggregates);
   // Merging and folding are the same accumulate loop; they differ only in what each slot reads, so
   // the choice is made by rewriting the layout rather than by a second emitter.
@@ -812,6 +948,7 @@ GlobalGroupbyBitcode emit_global_groupby(std::vector<std::shared_ptr<Expression 
   bool const use_packed_keys = can_pack_groupby_keys(groupby_keys);
 
   GlobalGroupbyBitcode result;
+  result.uses_rle_runs = use_rle_groupby;
   result.hasher_source = emit_symbol_module("row_hash", preload_columns, [&](llvm::Module& module) {
     emit_groupby_row_hash(module, groupby_keys, access_info, hash_function);
   });
@@ -832,10 +969,19 @@ GlobalGroupbyBitcode emit_global_groupby(std::vector<std::shared_ptr<Expression 
   }
   result.init_source = emit_symbol_module(
     "aggregate_init", {}, [&](llvm::Module& module) { emit_aggregate_init(module, layout); });
-  result.update_source =
-    emit_symbol_module("aggregate_update", preload_columns, [&](llvm::Module& module) {
-      emit_groupby_aggregate_update(module, update_layout, access_info);
+  if (use_rle_groupby) {
+    SlotMap const slots = make_slot_map(input_columns);
+    unsigned int const run_ends_slot =
+      slots.columns[*rle_key_column_idx].data + rle_run_ends_offset;
+    result.update_source = emit_symbol_module("aggregate_update", {}, [&](llvm::Module& module) {
+      emit_groupby_aggregate_update(module, update_layout, access_info, run_ends_slot);
     });
+  } else {
+    result.update_source =
+      emit_symbol_module("aggregate_update", preload_columns, [&](llvm::Module& module) {
+        emit_groupby_aggregate_update(module, update_layout, access_info);
+      });
+  }
   result.extract_source = emit_symbol_module("aggregate_extract", {}, [&](llvm::Module& module) {
     emit_groupby_global_extract(module, groupby_keys, layout, access_info, !use_packed_keys);
   });

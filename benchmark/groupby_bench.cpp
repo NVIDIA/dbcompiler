@@ -252,6 +252,7 @@ int main(int argc, char** argv)
                                                            {0u},
                                                            {DataType{DataType::INT32}},
                                                            {DataType{DataType::INT64}},
+                                                           false,
                                                            bound);
 
     std::unique_ptr<dbcompiler::Table> ignored;

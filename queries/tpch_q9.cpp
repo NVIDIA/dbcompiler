@@ -791,7 +791,7 @@ int main(int argc, char** argv)
     }
 
     GlobalGroupbyResultOperator global_groupby(
-      &global_code, sum_state_size, {0u, 1u}, key_column_types, agg_column_types);
+      &global_code, sum_state_size, {0u, 1u}, key_column_types, agg_column_types, false);
     {
       // After scan: o_orderkey(0), o_orderdate(1).
       std::unique_ptr<Operator> scan =

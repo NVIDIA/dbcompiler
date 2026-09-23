@@ -925,14 +925,20 @@ class LoweringContext {
   static void validate_groupby_tuning(AggregationNode const& aggregation,
                                       AggregationNode::Tuning const& tuning,
                                       LoweredPlan const& input);
+  [[nodiscard]] static std::optional<SizeType> choose_rle_global_groupby_key(
+    AggregationNode const& aggregation,
+    AggregationNode::Tuning const& tuning,
+    LoweredPlan const& input);
+  void prepare_rle_groupby_key(LoweredPlan& input, SizeType key_column_idx);
   [[nodiscard]] SizeType resolve_groupby_cardinality_upper_bound(
     AggregationNode::Tuning const& tuning) const;
   [[nodiscard]] LoweredPlan lower_two_phase_groupby(AggregationNode const& aggregation,
                                                     LoweredPlan input,
                                                     AggregationNode::Tuning const& tuning);
   [[nodiscard]] LoweredPlan lower_global_only_groupby(AggregationNode const& aggregation,
-                                                      LoweredPlan input,
-                                                      AggregationNode::Tuning const& tuning);
+                                                       LoweredPlan input,
+                                                       AggregationNode::Tuning const& tuning,
+                                                       GlobalGroupbyInputMode input_mode);
   [[nodiscard]] LoweredPlan lower_aggregation(AggregationNode const& aggregation);
   [[nodiscard]] LoweredPlan lower_sort(SortNode const& sort);
 
@@ -2214,6 +2220,47 @@ void LoweringContext::validate_groupby_tuning(AggregationNode const& aggregation
   }
 }
 
+std::optional<SizeType> LoweringContext::choose_rle_global_groupby_key(
+  AggregationNode const& aggregation,
+  AggregationNode::Tuning const& tuning,
+  LoweredPlan const& input)
+{
+  if (tuning.strategy != AggregationNode::GroupbyStrategy::global_only ||
+      aggregation.key_expressions().size() != 1) {
+    return std::nullopt;
+  }
+  ColumnRefExpression const* const key =
+    dynamic_cast<ColumnRefExpression const*>(aggregation.key_expressions().front().get());
+  if (key == nullptr || input.columns[key->column_idx()].value_spec->kind() != CodecKind::rle) {
+    return std::nullopt;
+  }
+
+  SizeType const key_column_idx       = key->column_idx();
+  ColumnDescriptor const& key_column  = input.columns[key_column_idx];
+  if (!key_column.type.is_fixed_width() || key_column.has_pos_list) {
+    return std::nullopt;
+  }
+  for (AggregationNode::Aggregate const& aggregate : aggregation.aggregates()) {
+    ColumnRefCollector aggregate_reads;
+    aggregate_reads.collect(aggregate.expression_.get());
+    if (std::find(aggregate_reads.column_indices().begin(),
+                  aggregate_reads.column_indices().end(),
+                  key_column_idx) != aggregate_reads.column_indices().end()) {
+      return std::nullopt;
+    }
+  }
+  return key_column_idx;
+}
+
+void LoweringContext::prepare_rle_groupby_key(LoweredPlan& input, SizeType key_column_idx)
+{
+  materialize_if_needed(
+    input,
+    {MaterializeRequest{key_column_idx,
+                        MaterializationTarget{AccessClass::searchable, RowLayout::dense}}},
+    "RLE global groupby key");
+}
+
 SizeType LoweringContext::resolve_groupby_cardinality_upper_bound(
   AggregationNode::Tuning const& tuning) const
 {
@@ -2306,14 +2353,15 @@ LoweredPlan LoweringContext::lower_two_phase_groupby(AggregationNode const& aggr
 // Lower the aggregation node into a single global groupby operator.
 LoweredPlan LoweringContext::lower_global_only_groupby(AggregationNode const& aggregation,
                                                        LoweredPlan input,
-                                                       AggregationNode::Tuning const& tuning)
+                                                       AggregationNode::Tuning const& tuning,
+                                                       GlobalGroupbyInputMode input_mode)
 {
   GlobalGroupbyBitcode bitcode = emit_global_groupby(
     aggregation.key_expressions(),
     aggregation.aggregates(),
     input.columns,
     union_columns(tuning.mapping_preload_columns, tuning.aggregate_preload_columns),
-    GlobalGroupbyInputMode::fold_rows,
+    input_mode,
     tuning.hash_function);
   std::vector<DataType> output_types = bitcode.key_column_types;
   output_types.insert(
@@ -2643,10 +2691,20 @@ LoweredPlan LoweringContext::lower_aggregation(AggregationNode const& aggregatio
   // Decoding is only worth an operator pass for a shape no fragment can read at a row, which is
   // why a dense FOR-bitpacked column reaches the emitter still packed.
   bool const is_reduce = aggregation.key_expressions().empty();
-  prepare_columns_for_codegen(input, aggregation_columns, is_reduce ? "reduce" : "group-by");
-
-  AggregationNode::Tuning const& tuning = aggregation.tuning();
+  AggregationNode::Tuning tuning = aggregation.tuning();
   std::string const consumer            = is_reduce ? "reduce" : "group-by";
+  std::optional<SizeType> const rle_key_column_idx =
+    is_reduce ? std::nullopt : choose_rle_global_groupby_key(aggregation, tuning, input);
+  std::vector<SizeType> codegen_columns = aggregation_columns;
+  if (rle_key_column_idx.has_value()) {
+    // TODO: A run-indexed tile could stage the dense RLE run-values stream for mapping. The
+    // current column-root preload layout cannot select that child stream.
+    tuning.mapping_preload_columns.clear();
+    tuning.aggregate_preload_columns.clear();
+    prepare_rle_groupby_key(input, *rle_key_column_idx);
+    std::erase(codegen_columns, *rle_key_column_idx);
+  }
+  prepare_columns_for_codegen(input, codegen_columns, is_reduce ? "reduce" : "group-by");
   validate_tma_preload(input,
                        TmaPreloadConfig{tuning.mapping_preload_columns, tuning.preload_tile_rows},
                        mapping_columns,
@@ -2675,7 +2733,10 @@ LoweredPlan LoweringContext::lower_aggregation(AggregationNode const& aggregatio
 
   validate_groupby_tuning(aggregation, tuning, input);
   if (tuning.strategy == AggregationNode::GroupbyStrategy::global_only) {
-    return lower_global_only_groupby(aggregation, std::move(input), tuning);
+    GlobalGroupbyInputMode const input_mode = rle_key_column_idx.has_value()
+                                                ? GlobalGroupbyInputMode::fold_rle_runs
+                                                : GlobalGroupbyInputMode::fold_rows;
+    return lower_global_only_groupby(aggregation, std::move(input), tuning, input_mode);
   }
   return lower_two_phase_groupby(aggregation, std::move(input), tuning);
 }

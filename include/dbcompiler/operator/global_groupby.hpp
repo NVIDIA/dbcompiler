@@ -31,7 +31,6 @@
 #include <vector>
 
 namespace dbcompiler {
-
 /**
  * @brief Selects what a global-groupby pipeline endpoint exposes after finalization.
  */
@@ -222,6 +221,7 @@ class GlobalGroupbyOperator : public Operator {
    *                                     128.
    * @param[in] output_mode              Whether finalize() extracts a result or retains its packed
    *                                     table.
+   * @param[in] uses_rle_runs            Whether the input is one row per RLE run.
    * @pre If nonzero, `cardinality_upper_bound` is no smaller than the number of distinct groups
    *      across all input chunks. Violating this precondition may prevent accumulation from
    *      completing.
@@ -234,7 +234,8 @@ class GlobalGroupbyOperator : public Operator {
                         std::vector<DataType> output_agg_column_types,
                         SizeType cardinality_upper_bound,
                         SizeType tile_rows,
-                        GlobalGroupbyOutputMode output_mode);
+                        GlobalGroupbyOutputMode output_mode,
+                        bool uses_rle_runs);
 
  public:
   ~GlobalGroupbyOperator() override;
@@ -329,6 +330,7 @@ class GlobalGroupbyOperator : public Operator {
   std::unique_ptr<HashTable> table_;  ///< Eager mode: created by the first non-empty chunk.
   bool finalized_{false};
   std::unique_ptr<Table> result_;
+  bool uses_rle_runs_{false};
   bool kv_together_{false};
   bool accumulate_eagerly_{false};
   GlobalGroupbyOutputMode output_mode_{GlobalGroupbyOutputMode::materialize};
@@ -345,6 +347,7 @@ class GlobalGroupbyRetainedOperator final : public GlobalGroupbyOperator {
                                 std::vector<SizeType> key_input_column_indices,
                                 std::vector<DataType> key_column_types,
                                 std::vector<DataType> output_agg_column_types,
+                                bool uses_rle_runs,
                                 SizeType cardinality_upper_bound = 0,
                                 SizeType tile_rows               = 1024);
 
@@ -364,6 +367,7 @@ class GlobalGroupbyResultOperator final : public GlobalGroupbyOperator, public R
                               std::vector<SizeType> key_input_column_indices,
                               std::vector<DataType> key_column_types,
                               std::vector<DataType> output_agg_column_types,
+                              bool uses_rle_runs,
                               SizeType cardinality_upper_bound = 0,
                               SizeType tile_rows               = 1024);
 

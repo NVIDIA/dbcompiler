@@ -746,6 +746,7 @@ GlobalGroupbyBlueprint::GlobalGroupbyBlueprint(GlobalGroupbyBitcode bitcode,
     key_input_column_indices_{std::move(bitcode.key_input_column_indices)},
     key_column_types_{std::move(bitcode.key_column_types)},
     final_column_types_{std::move(bitcode.final_column_types)},
+    uses_rle_runs_{bitcode.uses_rle_runs},
     input_storage_dependencies_{std::move(input_storage_dependencies)},
     cardinality_upper_bound_{cardinality_upper_bound},
     tile_rows_{tile_rows},
@@ -789,6 +790,7 @@ std::unique_ptr<Operator> GlobalGroupbyBlueprint::make_operator(
                                                          key_input_column_indices_,
                                                          key_column_types_,
                                                          final_column_types_,
+                                                         uses_rle_runs_,
                                                          cardinality_upper_bound_,
                                                          tile_rows_);
   }
@@ -797,6 +799,7 @@ std::unique_ptr<Operator> GlobalGroupbyBlueprint::make_operator(
                                                          key_input_column_indices_,
                                                          key_column_types_,
                                                          final_column_types_,
+                                                         uses_rle_runs_,
                                                          cardinality_upper_bound_,
                                                          tile_rows_);
 }

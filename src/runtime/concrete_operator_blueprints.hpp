@@ -577,6 +577,7 @@ class GlobalGroupbyBlueprint : public OperatorBlueprint {
   std::vector<SizeType> key_input_column_indices_;
   std::vector<DataType> key_column_types_;
   std::vector<DataType> final_column_types_;
+  bool uses_rle_runs_{false};
   std::vector<PipelineId> input_storage_dependencies_;
   SizeType cardinality_upper_bound_;
   SizeType tile_rows_;

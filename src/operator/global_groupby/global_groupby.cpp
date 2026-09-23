@@ -270,7 +270,8 @@ GlobalGroupbyOperator::GlobalGroupbyOperator(GlobalGroupbyCodeContainer const* c
                                              std::vector<DataType> output_agg_column_types,
                                              SizeType cardinality_upper_bound,
                                              SizeType tile_rows,
-                                             GlobalGroupbyOutputMode output_mode)
+                                             GlobalGroupbyOutputMode output_mode,
+                                             bool uses_rle_runs)
   : code_{code},
     agg_state_size_{agg_state_size},
     key_input_column_indices_{std::move(key_input_column_indices)},
@@ -278,6 +279,7 @@ GlobalGroupbyOperator::GlobalGroupbyOperator(GlobalGroupbyCodeContainer const* c
     output_agg_column_types_{std::move(output_agg_column_types)},
     cardinality_upper_bound_{cardinality_upper_bound},
     tile_rows_{tile_rows},
+    uses_rle_runs_{uses_rle_runs},
     kv_together_{code != nullptr && code->key_value_together()},
     accumulate_eagerly_{kv_together_ && cardinality_upper_bound != 0},
     output_mode_{output_mode}
@@ -317,6 +319,7 @@ GlobalGroupbyRetainedOperator::GlobalGroupbyRetainedOperator(
   std::vector<SizeType> key_input_column_indices,
   std::vector<DataType> key_column_types,
   std::vector<DataType> output_agg_column_types,
+  bool uses_rle_runs,
   SizeType cardinality_upper_bound,
   SizeType tile_rows)
   : GlobalGroupbyOperator(code,
@@ -326,7 +329,8 @@ GlobalGroupbyRetainedOperator::GlobalGroupbyRetainedOperator(
                           std::move(output_agg_column_types),
                           cardinality_upper_bound,
                           tile_rows,
-                          GlobalGroupbyOutputMode::retain_packed_table)
+                          GlobalGroupbyOutputMode::retain_packed_table,
+                          uses_rle_runs)
 {
 }
 
@@ -336,6 +340,7 @@ GlobalGroupbyResultOperator::GlobalGroupbyResultOperator(
   std::vector<SizeType> key_input_column_indices,
   std::vector<DataType> key_column_types,
   std::vector<DataType> output_agg_column_types,
+  bool uses_rle_runs,
   SizeType cardinality_upper_bound,
   SizeType tile_rows)
   : GlobalGroupbyOperator(code,
@@ -345,7 +350,8 @@ GlobalGroupbyResultOperator::GlobalGroupbyResultOperator(
                           std::move(output_agg_column_types),
                           cardinality_upper_bound,
                           tile_rows,
-                          GlobalGroupbyOutputMode::materialize)
+                          GlobalGroupbyOutputMode::materialize,
+                          uses_rle_runs)
 {
 }
 
@@ -498,12 +504,16 @@ void GlobalGroupbyOperator::accumulate_chunk(Table const& chunk,
 
   // chunk_idx tags each new slot with the chunk holding its representative row, and `chunk_layouts`
   // lets the kernel read representatives from other chunks. The packed-key kernel ignores both.
-  SizeType const chunk_rows = chunk.num_rows();
+  SizeType input_count = chunk.num_rows();
+  if (uses_rle_runs_) {
+    input_count =
+      chunk.column(key_input_column_indices_.front())->data_metadata().rle.num_runs;
+  }
   SizeType const grid_size =
-    std::min(divide_round_up(chunk_rows, tile_rows_), global_groupby_internal::max_grid_size);
+    std::min(divide_round_up(input_count, tile_rows_), global_groupby_internal::max_grid_size);
   ColumnLayout const* chunk_layouts_ptr = chunk_layouts;
   uint16_t chunk_idx_arg                = chunk_idx;
-  SizeType num_rows_arg                 = chunk_rows;
+  SizeType num_rows_arg                 = input_count;
   SizeType tile_rows_arg                = tile_rows_;
   hash_map::Slot* slots_ptr             = table.slots ? table.slots->data() : nullptr;
   SizeType capacity_arg                 = table.capacity;

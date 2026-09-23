@@ -47,7 +47,8 @@ TEST_F(GlobalGroupbyTest, SingleRawChunkDeduplicates)
                                                  groupby_test::agg_state_size,
                                                  groupby_test::key_input_column_indices(),
                                                  groupby_test::key_types(),
-                                                 groupby_test::output_agg_types());
+                                                 groupby_test::output_agg_types(),
+                                                 false);
 
   std::unique_ptr<dbcompiler::Table> output;
   global.execute(groupby_test::make_key_value_table({1, 2, 1, 2}, {10, 20, 30, 40}, stream()),
@@ -79,7 +80,8 @@ TEST_F(GlobalGroupbyTest, TwoRawChunks)
                                                  groupby_test::agg_state_size,
                                                  groupby_test::key_input_column_indices(),
                                                  groupby_test::key_types(),
-                                                 groupby_test::output_agg_types());
+                                                 groupby_test::output_agg_types(),
+                                                 false);
 
   std::unique_ptr<dbcompiler::Table> output;
   global.execute(
@@ -114,6 +116,7 @@ TEST_F(GlobalGroupbyTest, RejectsCardinalityUpperBoundCapacityOverflow)
                                                  groupby_test::key_input_column_indices(),
                                                  groupby_test::key_types(),
                                                  groupby_test::output_agg_types(),
+                                                 false,
                                                  std::numeric_limits<dbcompiler::SizeType>::max());
 
   std::unique_ptr<dbcompiler::Table> output;
@@ -130,7 +133,8 @@ TEST_F(GlobalGroupbyTest, RequiresKeyInputColumnMapping)
                                                        groupby_test::agg_state_size,
                                                        {},
                                                        groupby_test::key_types(),
-                                                       groupby_test::output_agg_types()),
+                                                       groupby_test::output_agg_types(),
+                                                       false),
                dbcompiler::LogicError);
 }
 
@@ -141,7 +145,8 @@ TEST_F(GlobalGroupbyTest, RejectsMismatchedCodeAndOperatorOutputModes)
                                                          groupby_test::agg_state_size,
                                                          groupby_test::key_input_column_indices(),
                                                          groupby_test::key_types(),
-                                                         groupby_test::output_agg_types()),
+                                                         groupby_test::output_agg_types(),
+                                                         false),
                dbcompiler::LogicError);
 }
 
@@ -153,7 +158,8 @@ TEST_F(GlobalGroupbyTest, RejectsMismatchedKeyInputColumnType)
                                                  groupby_test::agg_state_size,
                                                  {1},
                                                  groupby_test::key_types(),
-                                                 groupby_test::output_agg_types());
+                                                 groupby_test::output_agg_types(),
+                                                 false);
 
   std::unique_ptr<dbcompiler::Table> output;
   EXPECT_THROW(
@@ -169,7 +175,8 @@ TEST_F(GlobalGroupbyTest, FinalizeAndReleaseAreSingleUse)
                                                  groupby_test::agg_state_size,
                                                  groupby_test::key_input_column_indices(),
                                                  groupby_test::key_types(),
-                                                 groupby_test::output_agg_types());
+                                                 groupby_test::output_agg_types(),
+                                                 false);
 
   std::unique_ptr<dbcompiler::Table> output;
   global.execute(groupby_test::make_key_value_table({1}, {10}, stream()), output, stream(), mr());
@@ -198,7 +205,8 @@ TEST_F(GlobalGroupbyTest, StringKeyUsesInputColumnMapping)
     groupby_test::agg_state_size,
     groupby_test::mapped_string_key_input_column_indices(),
     groupby_test::string_key_types(),
-    groupby_test::output_agg_types());
+    groupby_test::output_agg_types(),
+    false);
 
   std::unique_ptr<dbcompiler::Table> output;
   global.execute(groupby_test::make_mapped_string_value_table(

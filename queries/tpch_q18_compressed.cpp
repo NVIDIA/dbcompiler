@@ -334,6 +334,7 @@ int main(int argc, char** argv)
                                                    {0u},
                                                    {DataType{DataType::INT64}},
                                                    quantity_agg,
+                                                   false,
                                                    orders_cardinality_upper_bound);
     {
       nvtxRangePushA("GROUPBY");

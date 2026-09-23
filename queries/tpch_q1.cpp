@@ -427,7 +427,7 @@ int main(int argc, char** argv)
     dbcompiler::LocalGroupbyOperator local_groupby(
       &local_code, sizeof(int64_t) * 6, {0u, 1u}, key_column_types, local_agg_column_types);
     dbcompiler::GlobalGroupbyResultOperator global_groupby(
-      &global_code, sizeof(int64_t) * 6, {0u, 1u}, key_column_types, final_agg_column_types);
+      &global_code, sizeof(int64_t) * 6, {0u, 1u}, key_column_types, final_agg_column_types, false);
     dbcompiler::Operator* pipeline_ops[] = {scan.get(), &local_groupby, &global_groupby};
     dbcompiler::queries::execute_pipeline(pipeline_ops, cmd_arguments->num_threads, stream, mr);
 

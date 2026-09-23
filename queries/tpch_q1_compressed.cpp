@@ -475,7 +475,7 @@ int main(int argc, char** argv)
                                                    key_column_types,
                                                    local_agg_column_types);
     dbcompiler::GlobalGroupbyResultOperator global_groupby(
-      &global_code, sizeof(int64_t) * 6, {0u, 1u}, key_column_types, final_agg_column_types);
+      &global_code, sizeof(int64_t) * 6, {0u, 1u}, key_column_types, final_agg_column_types, false);
     dbcompiler::Operator* pipeline_ops[] = {
       &scan, &relocate_keys_and_quantity_dictionary, &local_groupby, &global_groupby};
     dbcompiler::execute_single_thread(pipeline_ops, stream, mr);

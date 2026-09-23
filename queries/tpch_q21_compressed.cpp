@@ -753,7 +753,8 @@ int main(int argc, char** argv)
                                                  count_state_size,
                                                  {0u},
                                                  {DataType{DataType::STRING}},
-                                                 {DataType{DataType::INT64}});
+                                                 {DataType{DataType::INT64}},
+                                                 false);
       {
         RleSemiJoinBuildLeftEmitOperator emit(&build_l1_semi, &exists_probe);
         MaterializeOperator materialize(

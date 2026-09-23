@@ -56,9 +56,8 @@ struct LocalGroupbyBitcode {
 
 /**
  * @brief Assembled GLOBAL-phase groupby code + metadata. Same shape as the local variant but
- * `aggregate_extract` writes finals and there is no filter. `aggregate_update` either merges local
- * partials or folds raw input rows, depending on the `GlobalGroupbyInputMode` this was emitted
- * with. `final_column_types` are the final output's aggregate columns (one per output aggregate).
+ * `aggregate_extract` writes finals and there is no filter. `aggregate_update` behavior is chosen
+ * by `input_mode`. `final_column_types` are the final output's aggregate columns.
  */
 struct GlobalGroupbyBitcode {
   NvvmSource hasher_source;      ///< Defines `row_hash`.
@@ -69,6 +68,7 @@ struct GlobalGroupbyBitcode {
   NvvmSource update_source;      ///< Defines the global `aggregate_update`.
   NvvmSource extract_source;     ///< Defines the global `aggregate_extract`.
   bool has_row_pack{false};
+  bool uses_rle_runs{false};
   SizeType state_size;
   std::vector<SizeType> key_input_column_indices;
   std::vector<DataType> key_column_types;
@@ -135,14 +135,16 @@ struct LocalOutputInterface {
 /**
  * @brief Selects how a global groupby interprets its input rows.
  *
- * A global groupby can either combine partial accumulators produced by a local groupby or evaluate
- * the aggregate inputs of raw rows directly. Both modes produce final aggregate values.
+ * A global groupby can combine partial accumulators, fold raw rows, or fold the logical rows of an
+ * RLE key run. All modes produce final aggregate values.
  */
 enum class GlobalGroupbyInputMode {
   /// Combine partial accumulators from rows produced by a local groupby.
   merge_partials,
   /// Fold aggregate inputs from raw rows directly into the global state.
   fold_rows,
+  /// Fold aggregate inputs from every logical row represented by an RLE key run.
+  fold_rle_runs,
 };
 
 /**
@@ -164,8 +166,8 @@ enum class GlobalGroupbyInputMode {
  * Non-nullable fixed-width keys may be derived expressions; STRING keys must remain bare column
  * references. With `merge_partials`, the input must contain the keys followed by the partial
  * accumulator columns; `describe_local_output()` produces the corresponding descriptors and
- * rewritten keys. With `fold_rows`, the keys and aggregate input expressions address the raw input
- * columns directly.
+ * rewritten keys. With `fold_rows` and `fold_rle_runs`, the keys and aggregate input expressions
+ * address the raw input columns directly.
  *
  * `preload_columns` is compiled into the fragments and recorded on their sources, so the
  * GlobalGroupbyCodeContainer built from them is the single authority the operator stages from.

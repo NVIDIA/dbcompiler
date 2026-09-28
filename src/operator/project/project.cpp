@@ -62,11 +62,11 @@ ProjectCodeContainer::ProjectCodeContainer(NvvmSource source)
 
 void ProjectCodeContainer::resolve_kernels(LTOIRModule const& module)
 {
-  project_kernel_         = module.get_function("project_kernel");
+  project_kernel_         = module.get_kernel("project_kernel");
   max_dynamic_smem_bytes_ = static_cast<SizeType>(set_max_dynamic_shared_memory(project_kernel_));
 }
 
-CUfunction ProjectCodeContainer::project_kernel() const { return project_kernel_; }
+CUfunction ProjectCodeContainer::project_kernel() const { return project_kernel_.get(); }
 
 SizeType ProjectCodeContainer::max_dynamic_smem_bytes() const { return max_dynamic_smem_bytes_; }
 
@@ -215,10 +215,10 @@ OperatorState ProjectOperator::execute(std::unique_ptr<Table> input,
     ColumnContents words = computed_columns[computed_idx]->release();
     // words.varlen is an empty buffer at this point, so we attach a non-owning view of the source
     // column's varlen buffer.
-    words.varlen =
-      source->varlen() == nullptr
-        ? Buffer{}
-        : Buffer{source->varlen(), source->varlen_size(), source->varlen_memory_resource()};
+    words.varlen                   = Buffer{source->varlen(),
+                                            source->varlen_size(),
+                                            source->varlen_memory_resource(),
+                                            source->varlen_location()};
     computed_columns[computed_idx] = std::make_unique<Column>(std::move(words));
     computed_columns[computed_idx]->gather_varlen(stream, mr);
   }

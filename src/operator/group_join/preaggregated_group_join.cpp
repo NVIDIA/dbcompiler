@@ -43,13 +43,14 @@ PreaggregatedGroupJoinProbeCodeContainer::PreaggregatedGroupJoinProbeCodeContain
                               PREAGGREGATED_GROUP_JOIN_PROBE_RELOC_PATH,
                               "preaggregated_group_join_probe_kernel"}},
                 [this](LTOIRModule const& module) {
-                  probe_kernel_ = module.get_function("preaggregated_group_join_probe_kernel");
+                  probe_kernel_ = module.get_kernel("preaggregated_group_join_probe_kernel");
                   max_dynamic_smem_bytes_ =
                     static_cast<SizeType>(set_max_dynamic_shared_memory(probe_kernel_));
                 });
 }
 
-CUfunction PreaggregatedGroupJoinProbeCodeContainer::probe_kernel() const { return probe_kernel_; }
+CUfunction PreaggregatedGroupJoinProbeCodeContainer::probe_kernel() const
+{ return probe_kernel_.get(); }
 
 std::vector<SizeType> const& PreaggregatedGroupJoinProbeCodeContainer::preload_columns() const
 { return preload_columns_; }

@@ -78,11 +78,11 @@ Each operator family has a code container deriving from `CodeContainer` (`includ
 2. **libNVVM compile** -- Each runtime LLVM bitcode buffer is compiled to LTO-IR using libNVVM with `-gen-lto` (`-arch=compute_XX`). Bitcode is produced by the LLVM codegen entry points under `include/dbcompiler/llvm/` walking an `Expression` AST and serializing the resulting `llvm::Module`; see [Expression AST and LLVM IR emission](#expression-ast-and-llvm-ir-emission) below.
 3. **Load kernel objects** -- The precompiled kernel LTO-IR object files are read from disk.
 4. **nvJitLink** -- All LTO-IR inputs (NVRTC outputs + libNVVM outputs + kernel objects) are linked together with the `-lto` flag. This resolves the `extern "C" __device__` stubs against the runtime definitions and produces a cubin.
-5. **Module load** -- The cubin is loaded into a `CUmodule` via the CUDA driver API. Kernel function handles are extracted with `cuModuleGetFunction` (exposed via `LTOIRModule::get_function`).
+5. **Module load** -- The linked cubin is retained and loaded into one `CUmodule` per prepared GPU. `DeviceKernel` stores separate function handles and carries configured attributes to each loaded copy. Its launch accessor selects the prepared handle for the calling thread's device. Preparing another GPU never calls NVRTC, libNVVM, or nvJitLink again.
 
 `LTOIRModule`'s source-taking constructor accepts both `NvrtcSource` and `NvvmSource` vectors. In practice a single predicate uses one path or the other -- hand-written CUDA source goes through NVRTC, AST-built predicates go through libNVVM -- but the two streams of LTO-IR can be mixed if needed.
 
-`JitTimings` records the duration of each phase plus the sizes of the LTO-IR inputs and resulting cubin for profiling. The compile phases sum the per-source host times, which can exceed wall time under parallel compilation.
+`JitTimings` records phase durations, input and cubin sizes, link counts, and device-module load counts. Identical GPUs share the compilation target selected during JIT initialization. Different compute capabilities are rejected. The compile phases sum the per-source host times, which can exceed wall time under parallel compilation.
 
 ### Parallel compilation
 

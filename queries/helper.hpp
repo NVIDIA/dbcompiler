@@ -16,16 +16,12 @@
 #include <dbcompiler/operator/base.hpp>
 #include <dbcompiler/plan/column_descriptor.hpp>
 #include <dbcompiler/runtime/execute.hpp>
-#include <dbcompiler/runtime/thp_host_memory_resource.hpp>
+#include <dbcompiler/runtime/gpu_runtime.hpp>
 #include <dbcompiler/table/table.hpp>
-#include <dbcompiler/utilities/memory.hpp>
+#include <dbcompiler/utilities/cpu_affinity.hpp>
 #include <dbcompiler/utilities/nvtx.hpp>
 
 #include <rmm/cuda_stream_view.hpp>
-#include <rmm/mr/cuda_memory_resource.hpp>
-#include <rmm/mr/device_memory_resource.hpp>
-#include <rmm/mr/pinned_host_memory_resource.hpp>
-#include <rmm/mr/pool_memory_resource.hpp>
 #include <rmm/resource_ref.hpp>
 
 #include <chrono>
@@ -40,6 +36,10 @@ namespace cudf {
 class table;
 }  // namespace cudf
 
+namespace dbcompiler::io {
+class IOCache;
+}
+
 namespace dbcompiler::queries {
 
 /// Where the input table lives during the query: device memory (default), THP-backed host
@@ -49,7 +49,7 @@ enum class InputLocation { device, host, file };
 struct CmdArguments {
   std::string dataset_path;
   InputLocation input_location = InputLocation::device;
-  /// Worker threads driving the query pipelines; values above 1 select `execute_multi_thread`.
+  /// Worker threads driving the query pipelines.
   SizeType num_threads = 1;
   /// Override for the soft row limit per loaded catalog partition; 0 keeps each query's default.
   /// Partitions are the in-memory scan's morsel granularity. File-backed scans ignore it and emit
@@ -120,16 +120,8 @@ struct CmdArguments {
  * table buffers.
  */
 struct MemoryResources {
-  /// Upstream allocator for the file-input device pool. Null for other input modes.
-  std::unique_ptr<rmm::mr::cuda_memory_resource> device_mr;
-  std::unique_ptr<rmm::mr::device_memory_resource> device_pool;
-  /// Host THP resource and its non-growing pool. Both null unless host input storage was requested.
-  std::unique_ptr<THPHostMemoryResource> host_mr;
-  std::unique_ptr<rmm::mr::pool_memory_resource<THPHostMemoryResource>> host_pool;
-  /// Pinned host resource and its pool, backing `ParquetScanOperator` staging buffers. Both null
-  /// unless file input was requested.
-  std::unique_ptr<rmm::mr::pinned_host_memory_resource> pinned_mr;
-  std::unique_ptr<rmm::mr::pool_memory_resource<rmm::mr::pinned_host_memory_resource>> pinned_pool;
+  /// Device allocation and reusable worker resources shared by all timed runs.
+  std::shared_ptr<GPURuntime> runtime;
   /// Device resource for load scratch, compression, and query execution.
   rmm::device_async_resource_ref scratch;
   /// Load target for the persistent table buffers, equals `scratch` for device input, the host THP
@@ -137,6 +129,7 @@ struct MemoryResources {
   rmm::device_async_resource_ref storage;
   /// Pinned staging pool reference for streaming scans; only set for file input.
   std::optional<rmm::host_device_async_resource_ref> staging;
+  dbcompiler::io::IOCache* io_cache = nullptr;
 };
 
 /**
@@ -190,18 +183,19 @@ void write_cudf_table_to_parquet(std::unique_ptr<cudf::table> table,
                                  rmm::cuda_stream_view stream);
 
 /**
- * @brief Drives one pipeline with `execute_multi_thread` when `num_threads > 1` and
- * `execute_single_thread` otherwise.
+ * @brief Drives one pipeline using the runtime's reusable workers when num_threads > 1.
  */
 inline void execute_pipeline(std::span<dbcompiler::Operator* const> pipeline,
                              SizeType num_threads,
                              rmm::cuda_stream_view stream,
-                             rmm::device_async_resource_ref mr)
+                             GPURuntime& runtime)
 {
+  dbcompiler::CPUAffinityGuard const affinity{
+    runtime.host_runtime() == nullptr ? std::vector<int>{} : runtime.host_runtime()->cpus()};
   if (num_threads > 1) {
-    dbcompiler::execute_multi_thread(pipeline, num_threads, stream, mr);
+    runtime.workers().execute(pipeline, num_threads, stream, runtime.mr());
   } else {
-    dbcompiler::execute_single_thread(pipeline, stream, mr);
+    dbcompiler::execute_single_thread(pipeline, stream, runtime.mr());
   }
 }
 

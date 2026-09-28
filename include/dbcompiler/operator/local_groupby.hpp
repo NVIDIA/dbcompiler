@@ -235,12 +235,12 @@ class LocalGroupbyCodeContainer : public CodeContainer {
                             std::vector<NvvmSource> nvvm_sources,
                             bool has_filter);
 
-  CUfunction init_kernel_{};
-  CUfunction accumulate_kernel_{};
-  CUfunction extract_kernel_{};
-  CUfunction preagg_mapping_kernel_{};
-  CUfunction preagg_aggregate_kernel_{};
-  CUfunction preagg_dict_aggregate_kernel_{};
+  DeviceKernel init_kernel_{};
+  DeviceKernel accumulate_kernel_{};
+  DeviceKernel extract_kernel_{};
+  DeviceKernel preagg_mapping_kernel_{};
+  DeviceKernel preagg_aggregate_kernel_{};
+  DeviceKernel preagg_dict_aggregate_kernel_{};
   std::vector<SizeType> mapping_preload_columns_;
   std::vector<SizeType> aggregate_preload_columns_;
 };

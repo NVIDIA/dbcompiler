@@ -81,13 +81,12 @@ SortCodeContainer::SortCodeContainer(NvvmSource source)
 
 void SortCodeContainer::resolve_kernels(LTOIRModule const& module)
 {
-  sort_kernel_ = module.get_function("sort_kernel");
+  sort_kernel_ = module.get_kernel("sort_kernel");
   // Allow maximal cluster size, to reduce number of grid.sync()'s in bitonic sort.
-  DBCOMPILER_CU_TRY(
-    cuFuncSetAttribute(sort_kernel_, CU_FUNC_ATTRIBUTE_NON_PORTABLE_CLUSTER_SIZE_ALLOWED, 1));
+  sort_kernel_.set_attribute(CU_FUNC_ATTRIBUTE_NON_PORTABLE_CLUSTER_SIZE_ALLOWED, 1);
 }
 
-CUfunction SortCodeContainer::sort_kernel() const { return sort_kernel_; }
+CUfunction SortCodeContainer::sort_kernel() const { return sort_kernel_.get(); }
 
 SortOperator::SortOperator(SortCodeContainer const* code) : code_{code} {}
 

@@ -309,10 +309,15 @@ std::unique_ptr<Table> Table::view(SizeType start_idx,
       view_columns.push_back(std::make_unique<Column>(
         col->type(),
         slice_rows,
-        Buffer{col->data(), col->data_size(), col->data_memory_resource()},
-        Buffer{col->validity(), col->validity_size(), col->validity_memory_resource()},
-        Buffer{col->varlen(), col->varlen_size(), col->varlen_memory_resource()},
-        PositionList::borrow(pos_list_data, slice_rows, pos_list->memory_resource())));
+        Buffer{col->data(), col->data_size(), col->data_memory_resource(), col->data_location()},
+        Buffer{col->validity(),
+               col->validity_size(),
+               col->validity_memory_resource(),
+               col->validity_location()},
+        Buffer{
+          col->varlen(), col->varlen_size(), col->varlen_memory_resource(), col->varlen_location()},
+        PositionList::borrow(
+          pos_list_data, slice_rows, pos_list->memory_resource(), pos_list->location())));
       continue;
     }
 
@@ -321,22 +326,23 @@ std::unique_ptr<Table> Table::view(SizeType start_idx,
     // Slice the fixed-width data buffer to the requested row range.
     Buffer data_view;
     if (slice_rows > 0) {
-      std::byte const* data_base = static_cast<std::byte const*>(col->data()) +
-                                   static_cast<std::size_t>(start_idx) * elem_size;
-      data_view                  = Buffer{
-        data_base, static_cast<std::size_t>(slice_rows) * elem_size, col->data_memory_resource()};
+      data_view =
+        col->data_sequence().slot(0).buffer.slice(static_cast<std::size_t>(start_idx) * elem_size,
+                                                  static_cast<std::size_t>(slice_rows) * elem_size);
     }
 
     // Slice the validity mask to the same row range when one is materialized.
     Buffer validity_view;
     if (col->has_validity_mask() && slice_rows > 0) {
       std::byte const* validity_base = static_cast<std::byte const*>(col->validity()) + start_idx;
-      validity_view = Buffer{validity_base, slice_rows, col->validity_memory_resource()};
+      validity_view                  = Buffer{
+        validity_base, slice_rows, col->validity_memory_resource(), col->validity_location()};
     }
 
     // STRING long-form offsets are absolute into the source varlen buffer, so the slice
     // shares the full buffer unchanged. Non-string columns carry an empty varlen.
-    Buffer varlen_view{col->varlen(), col->varlen_size(), col->varlen_memory_resource()};
+    Buffer varlen_view{
+      col->varlen(), col->varlen_size(), col->varlen_memory_resource(), col->varlen_location()};
 
     view_columns.push_back(std::make_unique<Column>(col->type(),
                                                     slice_rows,
@@ -359,9 +365,14 @@ std::unique_ptr<Table> Table::copy(rmm::cuda_stream_view stream,
     // Each carries the resource of the buffer it borrows from only for consistency since
     // `Buffer::copy` allocates from `mr` regardless. The value stream needs no intermediate: it
     // copies itself, shape and per-node metadata included.
-    Buffer validity{
-      column->validity(), column->validity_size(), column->validity_memory_resource()};
-    Buffer varlen{column->varlen(), column->varlen_size(), column->varlen_memory_resource()};
+    Buffer validity{column->validity(),
+                    column->validity_size(),
+                    column->validity_memory_resource(),
+                    column->validity_location()};
+    Buffer varlen{column->varlen(),
+                  column->varlen_size(),
+                  column->varlen_memory_resource(),
+                  column->varlen_location()};
     std::shared_ptr<PositionList> pos_list =
       copy_pos_list(column->pos_list(), copied_pos_lists, stream, mr);
 

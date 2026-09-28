@@ -86,13 +86,14 @@ DistinctKeyInnerJoinProbeCodeContainer::DistinctKeyInnerJoinProbeCodeContainer(
 
 void DistinctKeyInnerJoinProbeCodeContainer::resolve_kernels(LTOIRModule const& module)
 {
-  probe_kernel_ = module.get_function("distinct_key_inner_join_probe_kernel");
+  probe_kernel_ = module.get_kernel("distinct_key_inner_join_probe_kernel");
   // Opt the kernel into its max dynamic shared memory once, at compilation, so execute() never
   // mutates the (shared) function attribute (a data race across concurrent operators).
   max_dynamic_smem_bytes_ = static_cast<SizeType>(set_max_dynamic_shared_memory(probe_kernel_));
 }
 
-CUfunction DistinctKeyInnerJoinProbeCodeContainer::probe_kernel() const { return probe_kernel_; }
+CUfunction DistinctKeyInnerJoinProbeCodeContainer::probe_kernel() const
+{ return probe_kernel_.get(); }
 
 SizeType DistinctKeyInnerJoinProbeCodeContainer::max_dynamic_smem_bytes() const
 { return max_dynamic_smem_bytes_; }

@@ -13,6 +13,7 @@
 #pragma once
 
 #include <dbcompiler/catalog.hpp>
+#include <dbcompiler/ltoir_module.hpp>
 #include <dbcompiler/plan/base.hpp>
 #include <dbcompiler/runtime/device_input_cache.hpp>
 #include <dbcompiler/table/table.hpp>
@@ -28,6 +29,10 @@
 namespace dbcompiler {
 
 struct Pipeline;
+class GPURuntime;
+namespace io {
+class IOCache;
+}
 
 /**
  * @brief Per-run resources and tuning options for `CompiledQuery::execute`.
@@ -47,6 +52,8 @@ struct ExecuteOptions {
    * memory resource.
    */
   DeviceInputCache* input_cache = nullptr;
+  /// Optional node-local file cache. Its staging storage must outlive the run.
+  io::IOCache* io_cache = nullptr;
 };
 
 /**
@@ -85,7 +92,8 @@ class CompiledQuery {
    * The stream is not synchronized here, so a caller timing the query must do that itself.
    *
    * @param[in] catalog Tables the query reads; must outlive the call and the returned table.
-   * @param[in] stream  CUDA stream on which all work is launched.
+   * @param[in] stream  CUDA stream for coordination and finalization. Must outlive the result and
+   *                    any input cache supplied in options.
    * @param[in] mr      Device memory resource for temporary and result allocations; must outlive
    *                    the returned table and be thread-safe when `options.num_threads > 1`.
    * @param[in] options Per-run resources and tuning options.
@@ -96,6 +104,22 @@ class CompiledQuery {
                                                rmm::cuda_stream_view stream,
                                                rmm::device_async_resource_ref mr,
                                                ExecuteOptions const& options = {}) const;
+
+  /**
+   * @brief Runs on one runtime and returns a ready result.
+   *
+   * Serializes queries using this runtime while allowing its workers to process chunks
+   * concurrently. Different runtimes can execute this same compiled query concurrently. The catalog
+   * and runtime must remain alive while the result uses their storage. options.input_cache must be
+   * null or this runtime's cache. The caller's selected device is restored on success and failure.
+   */
+  [[nodiscard]] std::unique_ptr<Table> execute(Catalog const& catalog,
+                                               GPURuntime& runtime,
+                                               ExecuteOptions options = {}) const;
+
+  /// Loads shared cubins and resolves handles on these devices without recompiling or relinking.
+  void prepare(std::span<GPUDeviceId const> devices) const;
+  [[nodiscard]] JitTimings jit_timings() const;
 
  private:
   friend CompiledQuery compile_plan(PlanNode const& root, Catalog const& catalog);
@@ -128,5 +152,11 @@ class CompiledQuery {
  *        out of range or mistyped against the schema it reads.
  */
 [[nodiscard]] CompiledQuery compile_plan(PlanNode const& root, Catalog const& catalog);
+
+/// Compiles once on the first runtime and prepares the binary on every runtime in the group.
+/// Preserves the caller's selected device. The group must be nonempty and use identical GPUs.
+[[nodiscard]] CompiledQuery compile_plan(PlanNode const& root,
+                                         Catalog const& catalog,
+                                         std::span<std::shared_ptr<GPURuntime> const> runtimes);
 
 }  // namespace dbcompiler

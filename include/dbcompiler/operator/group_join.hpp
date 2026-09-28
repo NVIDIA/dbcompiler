@@ -64,9 +64,9 @@ class GroupJoinCodeContainer : public CodeContainer {
   void add_extract_unit(std::vector<NvrtcSource> nvrtc_sources,
                         std::vector<NvvmSource> nvvm_sources);
 
-  CUfunction init_kernel_{};
-  CUfunction probe_kernel_{};
-  CUfunction extract_kernel_{};
+  DeviceKernel init_kernel_{};
+  DeviceKernel probe_kernel_{};
+  DeviceKernel extract_kernel_{};
   SizeType max_dynamic_smem_bytes_{};
   std::vector<SizeType> preload_columns_;
 };

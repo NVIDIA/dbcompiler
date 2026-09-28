@@ -70,6 +70,15 @@ std::shared_ptr<PositionList> PositionList::borrow(SizeType const* data,
     new PositionList(Buffer{data, static_cast<std::size_t>(count) * sizeof(SizeType), mr}, count));
 }
 
+std::shared_ptr<PositionList> PositionList::borrow(SizeType const* data,
+                                                   SizeType count,
+                                                   rmm::device_async_resource_ref mr,
+                                                   MemoryLocation location)
+{
+  return std::shared_ptr<PositionList>(new PositionList(
+    Buffer{data, static_cast<std::size_t>(count) * sizeof(SizeType), mr, location}, count));
+}
+
 SizeType const* PositionList::indices() const
 {
   DBCOMPILER_EXPECTS(!is_compressed(),

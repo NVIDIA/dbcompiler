@@ -154,9 +154,9 @@ class ReduceCodeContainer : public CodeContainer {
  private:
   void resolve_kernels(LTOIRModule const& module);
 
-  CUfunction init_kernel_{};
-  CUfunction accumulate_kernel_{};
-  CUfunction extract_kernel_{};
+  DeviceKernel init_kernel_{};
+  DeviceKernel accumulate_kernel_{};
+  DeviceKernel extract_kernel_{};
   std::vector<SizeType> preload_columns_;
 };
 

@@ -123,7 +123,16 @@ std::size_t CachedColumnChunkHandle::size() const
 }
 
 IOCache::IOCache(IOCacheConfig config)
-  : config_(config), pool_(&pinned_mr_, initial_pool_bytes(config))
+  : config_(config),
+    pinned_mr_{std::make_unique<rmm::mr::pinned_host_memory_resource>()},
+    pool_{std::make_unique<rmm::mr::pool_memory_resource<rmm::mr::pinned_host_memory_resource>>(
+      pinned_mr_.get(), initial_pool_bytes(config))},
+    staging_mr_{*pool_}
+{
+}
+
+IOCache::IOCache(IOCacheConfig config, rmm::host_device_async_resource_ref staging_mr)
+  : config_{config}, staging_mr_{staging_mr}
 {
 }
 
@@ -195,7 +204,7 @@ CachedColumnChunkHandle IOCache::get_chunk(std::string const& path,
   // Allocate the pinned-memory buffer and read the chunk from disk.
   try {
     ScopedFileDescriptor const file_descriptor(path, open_flags);
-    rmm::device_buffer chunk_buf(alloc_bytes, rmm::cuda_stream_view{}, &pool_);
+    rmm::device_buffer chunk_buf(alloc_bytes, rmm::cuda_stream_view{}, staging_mr_);
     auto* buffer_base       = static_cast<std::uint8_t*>(chunk_buf.data());
     std::uint8_t* read_base = buffer_base;
     if (config_.direct_io) {
@@ -273,21 +282,26 @@ void IOCache::evict_unpinned(std::size_t incoming_bytes)
   }
 }
 
+std::optional<IOCacheConfig> io_cache_config_from_environment()
+{
+  char const* const enabled = std::getenv("DBCOMPILER_IO_CACHE");
+  if (enabled != nullptr && enabled[0] == '0') { return std::nullopt; }
+  IOCacheConfig config;
+  if (char const* const budget = std::getenv("DBCOMPILER_IO_CACHE_BYTES")) {
+    config.budget_bytes = parse_byte_count(budget);
+  }
+  if (char const* const direct = std::getenv("DBCOMPILER_IO_CACHE_DIRECT")) {
+    config.direct_io = direct[0] == '1';
+  }
+  return config;
+}
+
 IOCache* io_cache()
 {
   static IOCache* const cache = []() -> IOCache* {
-    char const* const enabled = std::getenv("DBCOMPILER_IO_CACHE");
-    if (enabled != nullptr && enabled[0] == '0') { return nullptr; }
-    IOCacheConfig config;
-    if (char const* const budget = std::getenv("DBCOMPILER_IO_CACHE_BYTES")) {
-      config.budget_bytes = parse_byte_count(budget);
-    }
-    if (char const* const direct = std::getenv("DBCOMPILER_IO_CACHE_DIRECT")) {
-      config.direct_io = direct[0] == '1';
-    }
-    // Deliberately leaked: retained buffers must never run their deallocations during static
-    // teardown after the CUDA context (and the pool) would be gone.
-    return new IOCache(config);
+    auto const config = io_cache_config_from_environment();
+    // Compatibility cache. NUMA-aware runtimes own their caches and supply node-local storage.
+    return config.has_value() ? new IOCache(*config) : nullptr;
   }();
   return cache;
 }

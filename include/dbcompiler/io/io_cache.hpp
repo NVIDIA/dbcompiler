@@ -23,6 +23,7 @@
 #include <list>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <unordered_map>
 
@@ -92,7 +93,7 @@ struct IOCacheConfig {
 };
 
 /**
- * @brief Process-lifetime I/O cache of NVCOMP-parquet column chunks.
+ * @brief Thread-safe I/O cache of NVCOMP-parquet column chunks.
  *
  * Retains whole compressed column chunks, byte-identical to their on-disk form, in pinned host
  * memory keyed by (file path, chunk offset). A hit skips the disk read and feeds the H2D copy
@@ -107,6 +108,8 @@ struct IOCacheConfig {
 class IOCache {
  public:
   explicit IOCache(IOCacheConfig config);
+  /// Uses externally owned staging storage, which must outlive this cache and its handles.
+  IOCache(IOCacheConfig config, rmm::host_device_async_resource_ref staging_mr);
   ~IOCache();
   IOCache(IOCache const&)            = delete;
   IOCache& operator=(IOCache const&) = delete;
@@ -151,7 +154,7 @@ class IOCache {
   [[nodiscard]] std::size_t cached_bytes() const;
 
   /// The pinned pool backing the cache entries.
-  [[nodiscard]] rmm::host_device_async_resource_ref pinned_resource() { return pool_; }
+  [[nodiscard]] rmm::host_device_async_resource_ref pinned_resource() { return staging_mr_; }
 
  private:
   friend class CachedColumnChunkHandle;
@@ -165,10 +168,11 @@ class IOCache {
 
   IOCacheConfig const config_;
 
-  // Entries return their buffers to `pool_` when destroyed, so `files_` is declared after the
-  // pool (and therefore destroyed before it).
-  rmm::mr::pinned_host_memory_resource pinned_mr_;
-  rmm::mr::pool_memory_resource<rmm::mr::pinned_host_memory_resource> pool_;
+  // Entries return their buffers through `staging_mr_`. `files_` is declared later and is therefore
+  // destroyed before the owned pool, while an external staging resource must outlive this cache.
+  std::unique_ptr<rmm::mr::pinned_host_memory_resource> pinned_mr_;
+  std::unique_ptr<rmm::mr::pool_memory_resource<rmm::mr::pinned_host_memory_resource>> pool_;
+  rmm::host_device_async_resource_ref staging_mr_;
 
   mutable std::mutex mutex_;
   std::condition_variable ready_cv_;  ///< Signaled when a loading entry becomes ready or fails.
@@ -176,6 +180,9 @@ class IOCache {
   std::list<detail::IOCacheColumnChunkEntry*> lru_;  ///< Ready entries, least recently used first.
   std::size_t total_bytes_ = 0;                      ///< Sum of retained entry allocations.
 };
+
+/// Reads cache settings without allocating storage. An empty value means caching is disabled.
+[[nodiscard]] std::optional<IOCacheConfig> io_cache_config_from_environment();
 
 /**
  * @brief Process-wide cache instance configured from the environment, or nullptr when disabled.

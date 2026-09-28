@@ -223,10 +223,16 @@ add_library(dbcompiler
   src/runtime/compile.cpp
   src/runtime/driver.cpp
   src/runtime/execute.cpp
+  src/runtime/gpu_runtime.cpp
+  src/runtime/numa_node_runtime.cpp
+  src/runtime/scan_work_queue.cpp
+  src/utilities/cpu_affinity.cpp
   src/runtime/fragment_cache.cpp
   src/runtime/concrete_operator_blueprints.cpp
   src/runtime/plan_lowering.cpp
   src/runtime/thp_host_memory_resource.cpp
+  src/runtime/topology.cpp
+  src/runtime/memory_location.cpp
   src/table/null_mask.cu
   src/table/buffer.cpp
   src/table/column.cpp

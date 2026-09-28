@@ -72,6 +72,14 @@ struct CatalogTableStorageStats {
   std::vector<CatalogColumnStorageStats> columns;
 };
 
+/// Physical storage needed by an input partition. Mixed host/device buffers are allowed when
+/// the execution GPU is near the host home. Unknown host placement is rejected by NUMA-local scans.
+struct CatalogPartitionPlacement {
+  std::optional<CpuNumaNodeId> host_node;
+  std::optional<GPUDeviceId> device;
+  bool has_unknown_host = false;
+};
+
 /**
  * @brief Registry of input tables.
  *
@@ -145,13 +153,13 @@ class Catalog {
   void unregister_table(std::string const& table_name);
 
   /**
-   * @brief Appends a device-resident partition under the given table name.
+   * @brief Appends an in-memory partition under the given table name.
    *
    * The partition's column count, and every column's `DataType` and `ColumnEncoding`, must match
    * the registered schema, which is what queries over this table are compiled against.
    *
    * @param[in] table_name Table name.
-   * @param[in] partition Device-resident partition to append.
+   * @param[in] partition Device-, host-, or mixed-resident partition to append.
    *
    * @throw LogicError if `table_name` is not registered or is file-backed, `partition` is null,
    *        `partition` has zero rows, or the schema check fails.
@@ -175,6 +183,10 @@ class Catalog {
    * @throw LogicError if `table_name` is not registered or is file-backed.
    */
   [[nodiscard]] std::vector<std::unique_ptr<Table const>> const& get_partitions(
+    std::string const& table_name) const;
+
+  /// Placement recorded when each in-memory partition was appended, in partition order.
+  [[nodiscard]] std::vector<CatalogPartitionPlacement> const& get_partition_placements(
     std::string const& table_name) const;
 
   /**
@@ -229,6 +241,7 @@ class Catalog {
     std::vector<std::unique_ptr<Table const>> partitions;
     /// Only present for file-backed tables.
     std::optional<io::FileTableMetadata> file_metadata;
+    std::vector<CatalogPartitionPlacement> placements;
   };
   std::unordered_map<std::string, Entry> tables_;
 };

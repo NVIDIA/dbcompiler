@@ -13,11 +13,13 @@
 #pragma once
 
 #include <dbcompiler/catalog.hpp>
+#include <dbcompiler/runtime/memory_location.hpp>
 
 #include <rmm/cuda_stream_view.hpp>
 #include <rmm/resource_ref.hpp>
 
 #include <cstddef>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -86,5 +88,24 @@ void load_parquet_to_catalog(Catalog& catalog,
                              rmm::cuda_stream_view stream,
                              rmm::device_async_resource_ref scratch_mr,
                              rmm::device_async_resource_ref storage_mr);
+
+/// One destination in the loader's round-robin rotation. Storage may be device or node-bound host
+/// memory. The caller owns resources and excludes concurrent executions on these runtimes.
+struct ParquetLoadDestination {
+  GPUDeviceId device;
+  rmm::cuda_stream_view stream;
+  rmm::device_async_resource_ref scratch_mr;
+  rmm::device_async_resource_ref storage_mr;
+};
+
+/// Loads partitions round-robin over destinations, continuing from the catalog's partition count.
+/// Partition boundaries and row order follow the single-destination overload. Each partition is
+/// synchronized before publication. The calling thread's CUDA device is restored on every exit.
+void load_parquet_to_catalog(Catalog& catalog,
+                             std::string const& table_name,
+                             std::vector<std::string> const& parquet_paths,
+                             std::vector<std::string> const& column_names,
+                             std::size_t soft_row_limit,
+                             std::span<ParquetLoadDestination const> destinations);
 
 }  // namespace dbcompiler

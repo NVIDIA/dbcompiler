@@ -53,7 +53,7 @@ void Catalog::register_table(std::string table_name, std::vector<CatalogColumnSc
 {
   validate_schema(schema);
   auto const [_, inserted] =
-    tables_.emplace(std::move(table_name), Entry{std::move(schema), {}, std::nullopt});
+    tables_.emplace(std::move(table_name), Entry{std::move(schema), {}, std::nullopt, {}});
   DBCOMPILER_EXPECTS(inserted, "Catalog::register_table: table name already registered");
 }
 
@@ -85,7 +85,7 @@ void Catalog::register_file_table(std::string table_name,
     io::read_file_table_metadata(std::move(file_paths), column_names, column_types);
 
   auto const [_, inserted] =
-    tables_.emplace(std::move(table_name), Entry{std::move(schema), {}, std::move(metadata)});
+    tables_.emplace(std::move(table_name), Entry{std::move(schema), {}, std::move(metadata), {}});
   DBCOMPILER_EXPECTS(inserted, "Catalog::register_file_table: table name already registered");
 #endif
 }
@@ -128,7 +128,53 @@ void Catalog::append_partition(std::string const& table_name, std::unique_ptr<Ta
         ", in table '" + table_name + "' column '" + column_schema.name + "'");
   }
 
-  entry_it->second.partitions.push_back(std::move(partition));
+  CatalogPartitionPlacement placement;
+  auto const record = [&](MemoryLocation location) {
+    if (location.kind() == MemoryLocation::Kind::host) {
+      auto const node = location.numa_node_id();
+      if (!node.has_value()) {
+        placement.has_unknown_host = true;
+        return;
+      }
+      DBCOMPILER_EXPECTS(!placement.host_node.has_value() || placement.host_node == node,
+                         "An input partition spans several CPU NUMA nodes",
+                         NotImplementedError);
+      placement.host_node = node;
+    }
+    if (auto const device = location.device_id()) {
+      DBCOMPILER_EXPECTS(!placement.device.has_value() || placement.device == device,
+                         "An input partition spans several GPUs",
+                         NotImplementedError);
+      placement.device = device;
+    }
+  };
+  for (SizeType column_idx = 0; column_idx < partition->num_columns(); ++column_idx) {
+    Column const& column = *partition->column(column_idx);
+    for (EncodedSlot const& slot : column.data_sequence().slots()) {
+      record(slot.buffer.location());
+    }
+    record(column.varlen_location());
+    record(column.validity_location());
+    if (column.pos_list() != nullptr) {
+      for (EncodedSlot const& slot : column.pos_list()->sequence().slots()) {
+        record(slot.buffer.location());
+      }
+    }
+  }
+  entry_it->second.placements.push_back(placement);
+  try {
+    entry_it->second.partitions.push_back(std::move(partition));
+  } catch (...) {
+    entry_it->second.placements.pop_back();
+    throw;
+  }
+}
+
+std::vector<CatalogPartitionPlacement> const& Catalog::get_partition_placements(
+  std::string const& table_name) const
+{
+  static_cast<void>(get_partitions(table_name));
+  return tables_.at(table_name).placements;
 }
 
 std::vector<CatalogColumnSchema> const& Catalog::get_schema(std::string const& table_name) const

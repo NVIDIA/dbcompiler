@@ -96,18 +96,18 @@ ReduceCodeContainer::ReduceCodeContainer(NvvmSource agg_source, NvvmSource filte
 
 void ReduceCodeContainer::resolve_kernels(LTOIRModule const& module)
 {
-  init_kernel_       = module.get_function("reduce_init_kernel");
-  accumulate_kernel_ = module.get_function("reduce_accumulate_kernel");
-  extract_kernel_    = module.get_function("reduce_extract_kernel");
+  init_kernel_       = module.get_kernel("reduce_init_kernel");
+  accumulate_kernel_ = module.get_kernel("reduce_accumulate_kernel");
+  extract_kernel_    = module.get_kernel("reduce_extract_kernel");
   // Opt the accumulate kernel into its max dynamic shared memory once, at compilation, so launch()
   // never mutates the (shared) function attribute (a data race across concurrent operators). See
   // set_max_dynamic_shared_memory.
   set_max_dynamic_shared_memory(accumulate_kernel_);
 }
 
-CUfunction ReduceCodeContainer::init_kernel() const { return init_kernel_; }
-CUfunction ReduceCodeContainer::accumulate_kernel() const { return accumulate_kernel_; }
-CUfunction ReduceCodeContainer::extract_kernel() const { return extract_kernel_; }
+CUfunction ReduceCodeContainer::init_kernel() const { return init_kernel_.get(); }
+CUfunction ReduceCodeContainer::accumulate_kernel() const { return accumulate_kernel_.get(); }
+CUfunction ReduceCodeContainer::extract_kernel() const { return extract_kernel_.get(); }
 
 std::vector<SizeType> const& ReduceCodeContainer::preload_columns() const
 { return preload_columns_; }

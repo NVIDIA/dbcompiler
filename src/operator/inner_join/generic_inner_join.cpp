@@ -85,16 +85,16 @@ GenericInnerJoinProbeCodeContainer::GenericInnerJoinProbeCodeContainer(NvvmSourc
 
 void GenericInnerJoinProbeCodeContainer::resolve_kernels(LTOIRModule const& module)
 {
-  count_kernel_            = module.get_function("generic_inner_join_count_kernel");
-  emit_kernel_             = module.get_function("generic_inner_join_emit_kernel");
+  count_kernel_            = module.get_kernel("generic_inner_join_count_kernel");
+  emit_kernel_             = module.get_kernel("generic_inner_join_emit_kernel");
   SizeType const count_max = static_cast<SizeType>(set_max_dynamic_shared_memory(count_kernel_));
   SizeType const emit_max  = static_cast<SizeType>(set_max_dynamic_shared_memory(emit_kernel_));
   max_dynamic_smem_bytes_  = std::min(count_max, emit_max);
 }
 
-CUfunction GenericInnerJoinProbeCodeContainer::count_kernel() const { return count_kernel_; }
+CUfunction GenericInnerJoinProbeCodeContainer::count_kernel() const { return count_kernel_.get(); }
 
-CUfunction GenericInnerJoinProbeCodeContainer::emit_kernel() const { return emit_kernel_; }
+CUfunction GenericInnerJoinProbeCodeContainer::emit_kernel() const { return emit_kernel_.get(); }
 
 SizeType GenericInnerJoinProbeCodeContainer::max_dynamic_smem_bytes() const
 { return max_dynamic_smem_bytes_; }

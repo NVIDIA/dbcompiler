@@ -143,14 +143,14 @@ RleDistinctKeyInnerJoinProbeCodeContainer::RleDistinctKeyInnerJoinProbeCodeConta
 }
 
 void RleDistinctKeyInnerJoinProbeCodeContainer::resolve_kernels(LTOIRModule const& module)
-{ probe_kernel_ = module.get_function(rle_probe_kernel_name(run_values_codec_)); }
+{ probe_kernel_ = module.get_kernel(rle_probe_kernel_name(run_values_codec_)); }
 
 CUfunction RleDistinctKeyInnerJoinProbeCodeContainer::probe_kernel(CodecKind run_values_codec) const
 {
   DBCOMPILER_EXPECTS(
     run_values_codec == run_values_codec_,
     "RleDistinctKeyInnerJoinProbeCodeContainer: no kernel linked for this encoding");
-  return probe_kernel_;
+  return probe_kernel_.get();
 }
 
 RleDistinctKeyInnerJoinProbeOperator::RleDistinctKeyInnerJoinProbeOperator(

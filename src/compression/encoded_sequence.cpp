@@ -120,9 +120,7 @@ EncodedSequence EncodedSequence::view() const
   std::vector<EncodedSlot> views;
   views.reserve(slots_.size());
   for (EncodedSlot const& slot : slots_) {
-    views.push_back(
-      EncodedSlot{Buffer{slot.buffer.data(), slot.buffer.size(), slot.buffer.memory_resource()},
-                  slot.metadata});
+    views.push_back(EncodedSlot{slot.buffer.view(), slot.metadata});
   }
   return EncodedSequence{spec_, std::move(views)};
 }

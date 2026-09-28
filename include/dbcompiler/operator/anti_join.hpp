@@ -79,7 +79,7 @@ class AntiJoinBuildRightProbeCodeContainer : public CodeContainer {
  private:
   void resolve_kernels(LTOIRModule const& module);
 
-  CUfunction probe_kernel_{};
+  DeviceKernel probe_kernel_{};
   SizeType max_dynamic_smem_bytes_{};
   std::vector<SizeType> preload_columns_;
 };

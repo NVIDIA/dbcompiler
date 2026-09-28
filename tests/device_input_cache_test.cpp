@@ -28,6 +28,8 @@
 #include <dbcompiler/plan/table_scan.hpp>
 #include <dbcompiler/runtime/device_input_cache.hpp>
 #include <dbcompiler/runtime/driver.hpp>
+#include <dbcompiler/runtime/thp_host_memory_resource.hpp>
+#include <dbcompiler/runtime/topology.hpp>
 #include <dbcompiler/table/table.hpp>
 #include <dbcompiler/types.hpp>
 #include <dbcompiler/utilities/memory.hpp>
@@ -38,7 +40,6 @@
 #include <rmm/device_buffer.hpp>
 #include <rmm/mr/failure_callback_resource_adaptor.hpp>
 #include <rmm/mr/limiting_resource_adaptor.hpp>
-#include <rmm/mr/pinned_host_memory_resource.hpp>
 
 #include <cuda_runtime.h>
 
@@ -121,7 +122,11 @@ class DeviceInputCacheTestBase : public ::testing::Test {
       limited_device_pool_.get(), &evict_on_allocation_failure, cache_.get());
     cache_->bind_memory_resource(*device_mr_);
     rmm::mr::set_current_device_resource_ref(*device_mr_);
-    host_mr_ = std::make_unique<rmm::mr::pinned_host_memory_resource>();
+    int device = 0;
+    DBCOMPILER_CUDA_TRY(cudaGetDevice(&device));
+    auto const node = MachineTopology::discover().host_node(GPUDeviceId{device});
+    ASSERT_TRUE(node.has_value());
+    host_mr_ = std::make_unique<THPHostMemoryResource>(*node, 2 * mebibyte, true);
   }
 
   void TearDown() override
@@ -189,7 +194,7 @@ class DeviceInputCacheTestBase : public ::testing::Test {
   std::unique_ptr<LimitedDevicePool> limited_device_pool_;
   std::unique_ptr<DeviceInputCache> cache_;
   std::unique_ptr<CacheEvictingResource> device_mr_;
-  std::unique_ptr<rmm::mr::pinned_host_memory_resource> host_mr_;
+  std::unique_ptr<THPHostMemoryResource> host_mr_;
 };
 
 /// A pool small enough that one cached column plus one scratch allocation cannot both fit.

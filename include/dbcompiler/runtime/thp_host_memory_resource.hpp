@@ -12,6 +12,8 @@
 
 #pragma once
 
+#include <dbcompiler/runtime/memory_location.hpp>
+
 #include <rmm/cuda_stream_view.hpp>
 #include <rmm/mr/device_memory_resource.hpp>
 
@@ -57,12 +59,19 @@ class THPHostMemoryResource final : public rmm::mr::device_memory_resource {
    * @brief Constructs a resource with an explicit huge-page size (for tests or non-default
    * kernels).
    *
-   * @param[in] huge_page_size Huge-page size in bytes. Must be a positive power of two.
+   * @param[in] huge_page_size Huge-page size in bytes. Must be a power of two at least as large as
+   * a system page.
    *
-   * @throw LogicError if `huge_page_size` is not a positive power of two.
+   * @throw LogicError if the alignment is invalid.
    * @throw CUDAError if querying the current device's host-page-table capability fails.
    */
   explicit THPHostMemoryResource(std::size_t huge_page_size);
+
+  /// Allocates exclusively on node. A zero huge-page size uses the system default.
+  /// force_registration also pins pages on systems with host-page-table access, for I/O staging.
+  explicit THPHostMemoryResource(CpuNumaNodeId node,
+                                 std::size_t huge_page_size = 0,
+                                 bool force_registration    = false);
 
   ~THPHostMemoryResource() override                              = default;
   THPHostMemoryResource(THPHostMemoryResource const&)            = default;
@@ -93,6 +102,7 @@ class THPHostMemoryResource final : public rmm::mr::device_memory_resource {
    */
   friend void get_property(THPHostMemoryResource const&, cuda::mr::host_accessible) noexcept {}
 
+  std::optional<CpuNumaNodeId> node_;
   std::size_t huge_page_size_;
   bool cuda_registration_required_;
 };
@@ -104,11 +114,12 @@ static_assert(cuda::mr::resource_with<THPHostMemoryResource,
 /**
  * @brief Returns how many bytes to give a pool that stores tables in host memory.
  *
- * Defaults to 80% of host RAM, rounded down to `allocation_alignment`. Only nodes that have CPUs
- * are counted, because a coherent GPU's memory is exposed as a CPU-less NUMA node and is included
- * in the system-wide total, which would size the host pool against device memory. The
- * `DBCOMPILER_HOST_POOL_BYTES` environment variable overrides the result, and accepts a byte count
- * with an optional unit suffix.
+ * Defaults to 80% of the selected node’s host RAM, or all CPU nodes when omitted, rounded down to
+ * `allocation_alignment`. Only nodes that have CPUs are counted, because a coherent GPU's memory is
+ * exposed as a CPU-less NUMA node and is included in the system-wide total, which would size the
+ * host pool against device memory. The `DBCOMPILER_HOST_POOL_BYTES` environment variable overrides
+ * the result, and accepts a byte count with an optional unit suffix. The override applies to each
+ * node-specific pool.
  *
  * @param[in] allocation_alignment Allocation granularity of the upstream resource, i.e. the huge
  *                                 page size for `THPHostMemoryResource`. Must be a multiple of the
@@ -119,6 +130,7 @@ static_assert(cuda::mr::resource_with<THPHostMemoryResource,
  * @throw LogicError if `allocation_alignment` is not a multiple of 256 bytes, an override is
  *        smaller than one allocation, or host memory cannot be sized.
  */
-[[nodiscard]] std::size_t host_memory_pool_size(std::size_t allocation_alignment);
+[[nodiscard]] std::size_t host_memory_pool_size(std::size_t allocation_alignment,
+                                                std::optional<CpuNumaNodeId> node = std::nullopt);
 
 }  // namespace dbcompiler

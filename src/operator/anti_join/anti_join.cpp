@@ -86,11 +86,12 @@ AntiJoinBuildRightProbeCodeContainer::AntiJoinBuildRightProbeCodeContainer(NvvmS
 
 void AntiJoinBuildRightProbeCodeContainer::resolve_kernels(LTOIRModule const& module)
 {
-  probe_kernel_           = module.get_function("anti_join_build_right_probe_kernel");
+  probe_kernel_           = module.get_kernel("anti_join_build_right_probe_kernel");
   max_dynamic_smem_bytes_ = static_cast<SizeType>(set_max_dynamic_shared_memory(probe_kernel_));
 }
 
-CUfunction AntiJoinBuildRightProbeCodeContainer::probe_kernel() const { return probe_kernel_; }
+CUfunction AntiJoinBuildRightProbeCodeContainer::probe_kernel() const
+{ return probe_kernel_.get(); }
 
 SizeType AntiJoinBuildRightProbeCodeContainer::max_dynamic_smem_bytes() const
 { return max_dynamic_smem_bytes_; }

@@ -186,9 +186,9 @@ OuterJoinProbeCodeContainer::OuterJoinProbeCodeContainer(NvvmSource probe_hasher
 
 void OuterJoinProbeCodeContainer::resolve_kernels(LTOIRModule const& module)
 {
-  count_kernel_            = module.get_function("outer_join_count_kernel");
-  emit_kernel_             = module.get_function("outer_join_emit_kernel");
-  distinct_probe_kernel_   = module.get_function("outer_join_distinct_probe_kernel");
+  count_kernel_            = module.get_kernel("outer_join_count_kernel");
+  emit_kernel_             = module.get_kernel("outer_join_emit_kernel");
+  distinct_probe_kernel_   = module.get_kernel("outer_join_distinct_probe_kernel");
   SizeType const count_max = static_cast<SizeType>(set_max_dynamic_shared_memory(count_kernel_));
   SizeType const emit_max  = static_cast<SizeType>(set_max_dynamic_shared_memory(emit_kernel_));
   SizeType const distinct_max =
@@ -196,12 +196,12 @@ void OuterJoinProbeCodeContainer::resolve_kernels(LTOIRModule const& module)
   max_dynamic_smem_bytes_ = std::min({count_max, emit_max, distinct_max});
 }
 
-CUfunction OuterJoinProbeCodeContainer::count_kernel() const { return count_kernel_; }
+CUfunction OuterJoinProbeCodeContainer::count_kernel() const { return count_kernel_.get(); }
 
-CUfunction OuterJoinProbeCodeContainer::emit_kernel() const { return emit_kernel_; }
+CUfunction OuterJoinProbeCodeContainer::emit_kernel() const { return emit_kernel_.get(); }
 
 CUfunction OuterJoinProbeCodeContainer::distinct_probe_kernel() const
-{ return distinct_probe_kernel_; }
+{ return distinct_probe_kernel_.get(); }
 
 SizeType OuterJoinProbeCodeContainer::max_dynamic_smem_bytes() const
 { return max_dynamic_smem_bytes_; }

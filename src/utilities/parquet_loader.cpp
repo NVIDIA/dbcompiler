@@ -17,9 +17,12 @@
 #include <dbcompiler/compression/linear.hpp>
 #include <dbcompiler/compression/rle.hpp>
 #include <dbcompiler/error.hpp>
+#include <dbcompiler/runtime/topology.hpp>
 #include <dbcompiler/table/column.hpp>
 #include <dbcompiler/table/cudf_conversion.hpp>
 #include <dbcompiler/table/table.hpp>
+#include <dbcompiler/utilities/cpu_affinity.hpp>
+#include <dbcompiler/utilities/device.hpp>
 #include <dbcompiler/utilities/parquet_loader.hpp>
 
 #include <cudf/column/column.hpp>
@@ -254,8 +257,9 @@ std::unique_ptr<Table> compress_partition(std::unique_ptr<Table> partition,
 
     // Then the value stream, in place, against whatever the dictionary step left there.
     CodecKind const value_kind = encoding.value_spec->kind();
-    if (value_kind == CodecKind::for_bitpack || value_kind == CodecKind::delta_bitpack || value_kind == CodecKind::linear) {
-
+    if (value_kind == CodecKind::for_bitpack || value_kind == CodecKind::delta_bitpack ||
+        value_kind == CodecKind::linear) {
+      // Encode the dense data buffer with whole-column FOR, LINEAR, or adjacent delta.
       Column const* column = columns[col_idx].get();
       DBCOMPILER_EXPECTS(
         !column->type().nullable() && !column->has_validity_mask() && column->pos_list() == nullptr,
@@ -302,11 +306,10 @@ std::unique_ptr<Table> compress_partition(std::unique_ptr<Table> partition,
       SizeType const num_runs = encoded.slot(rle_node_offset).metadata.rle.num_runs;
       if (!requested.run_values->is_plain()) {
         CodecKind const run_values_kind = requested.run_values->kind();
-        DBCOMPILER_EXPECTS(
-          run_values_kind == CodecKind::linear,
-          "load_parquet_to_catalog: cannot encode RLE run values as " +
-            requested.run_values->serialize(),
-          NotImplementedError);
+        DBCOMPILER_EXPECTS(run_values_kind == CodecKind::linear,
+                           "load_parquet_to_catalog: cannot encode RLE run values as " +
+                             requested.run_values->serialize(),
+                           NotImplementedError);
         auto const* const run_values =
           static_cast<int64_t const*>(encoded.slot(rle_run_values_offset).buffer.data());
         encoded.replace_subtree(rle_run_values_offset,
@@ -371,6 +374,28 @@ void load_parquet_to_catalog(Catalog& catalog,
                              rmm::device_async_resource_ref scratch_mr,
                              rmm::device_async_resource_ref storage_mr)
 {
+  int device = 0;
+  DBCOMPILER_CUDA_TRY(cudaGetDevice(&device));
+  ParquetLoadDestination const destination{GPUDeviceId{device}, stream, scratch_mr, storage_mr};
+  load_parquet_to_catalog(
+    catalog, table_name, parquet_paths, column_names, soft_row_limit, std::span{&destination, 1});
+}
+
+void load_parquet_to_catalog(Catalog& catalog,
+                             std::string const& table_name,
+                             std::vector<std::string> const& parquet_paths,
+                             std::vector<std::string> const& column_names,
+                             std::size_t soft_row_limit,
+                             std::span<ParquetLoadDestination const> destinations)
+{
+  DBCOMPILER_EXPECTS(!destinations.empty(), "Parquet loading requires at least one destination");
+  for (std::size_t destination_idx = 0; destination_idx < destinations.size(); ++destination_idx) {
+    CUDADeviceGuard const validate{destinations[destination_idx].device};
+    for (std::size_t previous_idx = 0; previous_idx < destination_idx; ++previous_idx) {
+      DBCOMPILER_EXPECTS(destinations[previous_idx].device != destinations[destination_idx].device,
+                         "Duplicate GPU in Parquet loading group");
+    }
+  }
   DBCOMPILER_EXPECTS(catalog.has_table(table_name),
                      "load_parquet_to_catalog: table_name is not registered");
   DBCOMPILER_EXPECTS(!parquet_paths.empty(),
@@ -388,15 +413,34 @@ void load_parquet_to_catalog(Catalog& catalog,
   auto const row_group_row_counts = run_metadata_pre_pass(parquet_paths, column_names, schema);
   auto const chunks               = build_chunk_descriptors(row_group_row_counts, soft_row_limit);
 
+  std::size_t partition_count    = catalog.get_partitions(table_name).size();
+  MachineTopology const topology = MachineTopology::discover();
   for (auto const& chunk : chunks) {
     if (chunk.num_rows == 0) { continue; }
-    auto cudf_table = read_chunk(chunk, parquet_paths, column_names, stream, scratch_mr);
-    cudf_table      = cast_and_strip_columns(std::move(cudf_table), schema, stream, scratch_mr);
-    auto partition  = from_cudf(std::move(cudf_table), stream, scratch_mr);
-    partition       = bump_nullability_to_match_catalog(std::move(partition), schema);
-    partition       = compress_partition(std::move(partition), schema, stream, scratch_mr);
-    if (storage_mr != scratch_mr) { partition = partition->copy(stream, storage_mr); }
-    catalog.append_partition(table_name, std::move(partition));
+    ParquetLoadDestination const& destination = destinations[partition_count % destinations.size()];
+    CUDADeviceGuard const guard{destination.device};
+    std::vector<int> cpus;
+    for (CpuNumaNode const& node : topology.cpu_topology().nodes) {
+      if (topology.host_node(destination.device) == node.id) { cpus = node.cpus; }
+    }
+    CPUAffinityGuard const affinity{cpus};
+    rmm::cuda_stream_view const stream              = destination.stream;
+    rmm::device_async_resource_ref const scratch_mr = destination.scratch_mr;
+    rmm::device_async_resource_ref const storage_mr = destination.storage_mr;
+    try {
+      auto cudf_table = read_chunk(chunk, parquet_paths, column_names, stream, scratch_mr);
+      cudf_table      = cast_and_strip_columns(std::move(cudf_table), schema, stream, scratch_mr);
+      auto partition  = from_cudf(std::move(cudf_table), stream, scratch_mr);
+      partition       = bump_nullability_to_match_catalog(std::move(partition), schema);
+      partition       = compress_partition(std::move(partition), schema, stream, scratch_mr);
+      if (storage_mr != scratch_mr) { partition = partition->copy(stream, storage_mr); }
+      stream.synchronize();
+      catalog.append_partition(table_name, std::move(partition));
+      ++partition_count;
+    } catch (...) {
+      stream.synchronize_no_throw();
+      throw;
+    }
   }
 }
 

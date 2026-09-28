@@ -88,11 +88,12 @@ SemiJoinBuildRightProbeCodeContainer::SemiJoinBuildRightProbeCodeContainer(NvvmS
 
 void SemiJoinBuildRightProbeCodeContainer::resolve_kernels(LTOIRModule const& module)
 {
-  probe_kernel_           = module.get_function("semi_join_build_right_probe_kernel");
+  probe_kernel_           = module.get_kernel("semi_join_build_right_probe_kernel");
   max_dynamic_smem_bytes_ = static_cast<SizeType>(set_max_dynamic_shared_memory(probe_kernel_));
 }
 
-CUfunction SemiJoinBuildRightProbeCodeContainer::probe_kernel() const { return probe_kernel_; }
+CUfunction SemiJoinBuildRightProbeCodeContainer::probe_kernel() const
+{ return probe_kernel_.get(); }
 
 SizeType SemiJoinBuildRightProbeCodeContainer::max_dynamic_smem_bytes() const
 { return max_dynamic_smem_bytes_; }
@@ -230,11 +231,11 @@ SemiJoinBuildLeftProbeCodeContainer::SemiJoinBuildLeftProbeCodeContainer(NvvmSou
 
 void SemiJoinBuildLeftProbeCodeContainer::resolve_kernels(LTOIRModule const& module)
 {
-  probe_kernel_           = module.get_function("semi_join_build_left_probe_kernel");
+  probe_kernel_           = module.get_kernel("semi_join_build_left_probe_kernel");
   max_dynamic_smem_bytes_ = static_cast<SizeType>(set_max_dynamic_shared_memory(probe_kernel_));
 }
 
-CUfunction SemiJoinBuildLeftProbeCodeContainer::probe_kernel() const { return probe_kernel_; }
+CUfunction SemiJoinBuildLeftProbeCodeContainer::probe_kernel() const { return probe_kernel_.get(); }
 
 SizeType SemiJoinBuildLeftProbeCodeContainer::max_dynamic_smem_bytes() const
 { return max_dynamic_smem_bytes_; }

@@ -14,9 +14,12 @@
 #include <dbcompiler/operator/base.hpp>
 #include <dbcompiler/runtime/execute.hpp>
 #include <dbcompiler/table/table.hpp>
+#include <dbcompiler/utilities/cpu_affinity.hpp>
 #include <dbcompiler/utilities/cuda_event.hpp>
+#include <dbcompiler/utilities/device.hpp>
 #include <dbcompiler/utilities/nvtx.hpp>
 
+#include <rmm/cuda_device.hpp>
 #include <rmm/cuda_stream.hpp>
 
 #include <cuda_runtime.h>
@@ -96,10 +99,22 @@ void drain_and_finalize(std::span<Operator* const> pipeline,
   }
 }
 
-// Process-lifetime team of worker threads reused across `execute_multi_thread` calls. A dispatch
+// A team of worker threads reused across pipeline calls. A dispatch
 // publishes one task, bumps a generation counter, and wakes every parked worker.
 class WorkerTeam {
  public:
+  ~WorkerTeam()
+  {
+    {
+      std::lock_guard<std::mutex> const lock(mutex_);
+      stopped_ = true;
+    }
+    task_available_.notify_all();
+    for (std::thread& worker : workers_) {
+      worker.join();
+    }
+  }
+
   // Runs `task(worker_idx)` for every index in `[0, num_workers)` on pooled threads, growing the
   // team on demand, and blocks until every invocation returns. The first exception thrown by any
   // worker is rethrown here after all workers finish; concurrent dispatches are serialized.
@@ -130,7 +145,8 @@ class WorkerTeam {
       std::function<void(SizeType)> const* task = nullptr;
       {
         std::unique_lock<std::mutex> lock(mutex_);
-        task_available_.wait(lock, [&] { return generation_ != last_seen_generation; });
+        task_available_.wait(lock, [&] { return stopped_ || generation_ != last_seen_generation; });
+        if (stopped_) { return; }
         last_seen_generation = generation_;
         // Workers whose index is beyond the number of workers specified in `run()` sit this
         // generation out.
@@ -149,6 +165,7 @@ class WorkerTeam {
     }
   }
 
+  bool stopped_ = false;
   std::mutex dispatch_mutex_;  ///< Serializes run() so only one team dispatch is in flight.
   std::mutex mutex_;           ///< Guards every field below.
   std::condition_variable task_available_;
@@ -160,36 +177,6 @@ class WorkerTeam {
   SizeType num_finished_                     = 0;
   std::exception_ptr first_exception_;
 };
-
-// The process-lifetime team is deliberately leaked as joining parked workers during static
-// destruction could race CUDA context teardown. Reclaims them on process exit.
-WorkerTeam& worker_team()
-{
-  static auto* team = new WorkerTeam();
-  return *team;
-}
-
-// Returns views of the first `num_streams` worker streams from a process-lifetime pool. The
-// streams must outlive the driver call: sinks retain chunks that workers allocated on their
-// streams, and rmm's stream-ordered deallocation needs those streams to still exist when the
-// chunks are freed later. The pool is deliberately leaked so stream destruction cannot race CUDA
-// context teardown at process exit.
-std::vector<rmm::cuda_stream_view> acquire_worker_streams(SizeType num_streams)
-{
-  static std::mutex pool_mutex;
-  static auto* pool = new std::deque<rmm::cuda_stream>();
-
-  std::lock_guard<std::mutex> const lock(pool_mutex);
-  while (pool->size() < static_cast<std::size_t>(num_streams)) {
-    pool->emplace_back();
-  }
-  std::vector<rmm::cuda_stream_view> views;
-  views.reserve(static_cast<std::size_t>(num_streams));
-  for (SizeType stream_idx = 0; stream_idx < num_streams; ++stream_idx) {
-    views.push_back((*pool)[static_cast<std::size_t>(stream_idx)].view());
-  }
-  return views;
-}
 
 // Pulls the source until it reports finished, processing every emitted chunk.
 void run_pull_loop(std::span<Operator* const> pipeline,
@@ -221,44 +208,84 @@ void execute_single_thread(std::span<Operator* const> pipeline,
   drain_and_finalize(pipeline, stream, mr);
 }
 
-void execute_multi_thread(std::span<Operator* const> pipeline,
-                          SizeType num_threads,
-                          rmm::cuda_stream_view stream,
-                          rmm::device_async_resource_ref mr)
+namespace {
+
+// A throwing worker still drains submitted GPU work before query-owned buffers are released.
+void run_worker(std::span<Operator* const> pipeline,
+                rmm::cuda_stream_view stream,
+                rmm::device_async_resource_ref mr)
+{
+  std::exception_ptr error;
+  try {
+    run_pull_loop(pipeline, stream, mr);
+  } catch (...) {
+    error = std::current_exception();
+  }
+  try {
+    stream.synchronize();
+  } catch (...) {
+    if (!error) { error = std::current_exception(); }
+  }
+  if (error) { std::rethrow_exception(error); }
+}
+
+}  // namespace
+
+struct ExecutionWorkers::Impl {
+  std::vector<int> cpus;
+  std::mutex call_mutex;
+  std::deque<rmm::cuda_stream> streams;
+  CudaEvent upstream_ready;
+  WorkerTeam team;
+};
+
+ExecutionWorkers::ExecutionWorkers(GPUDeviceId device, std::vector<int> cpus) : device_{device}
+{
+  CUDADeviceGuard const guard{device};
+  impl_       = std::make_unique<Impl>();
+  impl_->cpus = std::move(cpus);
+}
+
+ExecutionWorkers::~ExecutionWorkers()
+{
+  rmm::cuda_set_device_raii const guard{rmm::cuda_device_id{device_.value}};
+  for (rmm::cuda_stream const& stream : impl_->streams) {
+    static_cast<void>(cudaStreamSynchronize(stream.value()));
+  }
+  impl_.reset();
+}
+
+void ExecutionWorkers::synchronize()
+{
+  CUDADeviceGuard const guard{device_};
+  std::lock_guard<std::mutex> const lock(impl_->call_mutex);
+  for (rmm::cuda_stream const& stream : impl_->streams) {
+    stream.synchronize();
+  }
+}
+
+void ExecutionWorkers::execute(std::span<Operator* const> pipeline,
+                               SizeType num_threads,
+                               rmm::cuda_stream_view stream,
+                               rmm::device_async_resource_ref mr)
 {
   DBCOMPILER_FUNC_RANGE();
-
   validate_pipeline(pipeline);
-  DBCOMPILER_EXPECTS(num_threads >= 1, "execute_multi_thread: num_threads must be positive");
-
-  // Serializes whole calls. Concurrent callers would share the pooled worker streams, so the
-  // wait-event setup below and the trailing drain/finalize loop must not interleave with another
-  // call's in-flight stream work.
-  static std::mutex call_mutex;
-  std::lock_guard<std::mutex> const call_lock(call_mutex);
-
-  int device_id = 0;
-  DBCOMPILER_CUDA_TRY(cudaGetDevice(&device_id));
-
-  // Order the workers' streams after the work already enqueued on `stream` (e.g. operator
-  // construction-time kernels) without synchronizing the host.
-  CudaEvent upstream_ready;
-  upstream_ready.record(stream);
-
-  std::vector<rmm::cuda_stream_view> worker_streams = acquire_worker_streams(num_threads);
-  for (rmm::cuda_stream_view worker_stream : worker_streams) {
-    upstream_ready.stream_wait(worker_stream);
+  DBCOMPILER_EXPECTS(num_threads >= 1, "ExecutionWorkers: num_threads must be positive");
+  CUDADeviceGuard const guard{device_};
+  std::lock_guard<std::mutex> const lock(impl_->call_mutex);
+  while (impl_->streams.size() < num_threads) {
+    impl_->streams.emplace_back();
   }
-
-  worker_team().run(num_threads, [&](SizeType worker_idx) {
-    // Pooled threads persist across calls, so bind the caller's device on every dispatch.
-    DBCOMPILER_CUDA_TRY(cudaSetDevice(device_id));
-    rmm::cuda_stream_view worker_stream = worker_streams[static_cast<std::size_t>(worker_idx)];
-    run_pull_loop(pipeline, worker_stream, mr);
-    // Lets drain/finalize run on `stream` without further cross-stream ordering.
-    worker_stream.synchronize();
+  impl_->upstream_ready.record(stream);
+  for (SizeType worker_idx = 0; worker_idx < num_threads; ++worker_idx) {
+    impl_->upstream_ready.stream_wait(impl_->streams[worker_idx].view());
+  }
+  impl_->team.run(num_threads, [&](SizeType worker_idx) {
+    CPUAffinityGuard const affinity{impl_->cpus};
+    CUDADeviceGuard const worker_guard{device_};
+    run_worker(pipeline, impl_->streams[worker_idx].view(), mr);
   });
-
   drain_and_finalize(pipeline, stream, mr);
 }
 

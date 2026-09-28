@@ -422,14 +422,19 @@ int main(int argc, char** argv)
   // We choose to keep materialization outside the timing loop.
   std::unique_ptr<dbcompiler::Table> result;
   auto const exec_ms = dbcompiler::queries::time_runs(/*num_runs=*/5, /*query_id=*/"TPC-H Q1", [&] {
-    std::unique_ptr<dbcompiler::Operator> scan = dbcompiler::queries::make_tpch_scan(
-      &catalog, "lineitem", {0u, 1u, 2u, 3u, 4u, 5u, 6u}, memory_resources.staging);
+    std::unique_ptr<dbcompiler::Operator> scan =
+      dbcompiler::queries::make_tpch_scan(&catalog,
+                                          "lineitem",
+                                          {0u, 1u, 2u, 3u, 4u, 5u, 6u},
+                                          memory_resources.staging,
+                                          memory_resources.io_cache);
     dbcompiler::LocalGroupbyOperator local_groupby(
       &local_code, sizeof(int64_t) * 6, {0u, 1u}, key_column_types, local_agg_column_types);
     dbcompiler::GlobalGroupbyResultOperator global_groupby(
       &global_code, sizeof(int64_t) * 6, {0u, 1u}, key_column_types, final_agg_column_types, false);
     dbcompiler::Operator* pipeline_ops[] = {scan.get(), &local_groupby, &global_groupby};
-    dbcompiler::queries::execute_pipeline(pipeline_ops, cmd_arguments->num_threads, stream, mr);
+    dbcompiler::queries::execute_pipeline(
+      pipeline_ops, cmd_arguments->num_threads, stream, *memory_resources.runtime);
 
     dbcompiler::ResultEmitter emit_groupby(&global_groupby, dbcompiler::ResultEmission::transfer);
     // ORDER BY l_returnflag, l_linestatus.

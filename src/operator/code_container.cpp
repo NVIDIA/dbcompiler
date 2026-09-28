@@ -47,7 +47,7 @@ void LinkUnit::compile()
 
 bool LinkUnit::is_compiled() const { return ltoir_module_.has_value(); }
 
-JitTimings const& LinkUnit::jit_timings() const { return ltoir_module_->jit_timings(); }
+JitTimings LinkUnit::jit_timings() const { return ltoir_module_->jit_timings(); }
 
 SizeType LinkUnit::num_compile_tasks() const
 { return static_cast<SizeType>(nvrtc_sources_.size() + nvvm_sources_.size()); }
@@ -75,11 +75,24 @@ void LinkUnit::link_and_resolve()
   if (resolve_) { resolve_(module); }
   ltoir_module_.emplace(std::move(module));
   // Release the sources, the intermediate LTO IR, and the resolve hook's captured state. Only the
-  // loaded module is needed from here on.
+  // linked cubin and its device-specific modules are needed from here on.
   nvrtc_sources_   = {};
   nvvm_sources_    = {};
   ltoir_fragments_ = {};
   resolve_         = nullptr;
+}
+
+void LinkUnit::prepare(GPUDeviceId device) const
+{
+  DBCOMPILER_EXPECTS(is_compiled(), "Link unit has not been compiled");
+  ltoir_module_->prepare(device);
+}
+
+void CodeContainer::prepare(GPUDeviceId device) const
+{
+  for (auto const& unit : units_) {
+    unit->prepare(device);
+  }
 }
 
 void CodeContainer::compile()
@@ -101,7 +114,7 @@ JitTimings CodeContainer::jit_timings() const
 {
   JitTimings totals{};
   for (std::unique_ptr<LinkUnit> const& unit : units_) {
-    JitTimings const& unit_timings = unit->jit_timings();
+    JitTimings const unit_timings = unit->jit_timings();
     totals.compile_ms += unit_timings.compile_ms;
     totals.fatbin_load_ms += unit_timings.fatbin_load_ms;
     totals.jitlink_ms += unit_timings.jitlink_ms;
@@ -110,6 +123,8 @@ JitTimings CodeContainer::jit_timings() const
     totals.kernel_object_size += unit_timings.kernel_object_size;
     totals.cubin_size += unit_timings.cubin_size;
     totals.deduped_fragments += unit_timings.deduped_fragments;
+    totals.link_count += unit_timings.link_count;
+    totals.module_load_count += unit_timings.module_load_count;
   }
   return totals;
 }

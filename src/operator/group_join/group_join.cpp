@@ -89,9 +89,7 @@ void GroupJoinCodeContainer::add_init_unit(std::vector<NvrtcSource> nvrtc_source
     std::move(nvrtc_sources),
     std::move(nvvm_sources),
     {KernelObject{GROUPBY_INIT_LTOIR_PATH, GROUPBY_INIT_RELOC_PATH, "groupby_init_kernel"}},
-    [this](LTOIRModule const& module) {
-      init_kernel_ = module.get_function("groupby_init_kernel");
-    });
+    [this](LTOIRModule const& module) { init_kernel_ = module.get_kernel("groupby_init_kernel"); });
 }
 
 void GroupJoinCodeContainer::add_probe_unit(std::vector<NvrtcSource> nvrtc_sources,
@@ -106,7 +104,7 @@ void GroupJoinCodeContainer::add_probe_unit(std::vector<NvrtcSource> nvrtc_sourc
     {KernelObject{
       GROUP_JOIN_PROBE_LTOIR_PATH, GROUP_JOIN_PROBE_RELOC_PATH, "group_join_probe_kernel"}},
     [this](LTOIRModule const& module) {
-      probe_kernel_           = module.get_function("group_join_probe_kernel");
+      probe_kernel_           = module.get_kernel("group_join_probe_kernel");
       max_dynamic_smem_bytes_ = static_cast<SizeType>(set_max_dynamic_shared_memory(probe_kernel_));
     });
 }
@@ -120,15 +118,15 @@ void GroupJoinCodeContainer::add_extract_unit(std::vector<NvrtcSource> nvrtc_sou
     {KernelObject{
       GROUP_JOIN_EXTRACT_LTOIR_PATH, GROUP_JOIN_EXTRACT_RELOC_PATH, "group_join_extract_kernel"}},
     [this](LTOIRModule const& module) {
-      extract_kernel_ = module.get_function("group_join_extract_kernel");
+      extract_kernel_ = module.get_kernel("group_join_extract_kernel");
     });
 }
 
-CUfunction GroupJoinCodeContainer::init_kernel() const { return init_kernel_; }
+CUfunction GroupJoinCodeContainer::init_kernel() const { return init_kernel_.get(); }
 
-CUfunction GroupJoinCodeContainer::probe_kernel() const { return probe_kernel_; }
+CUfunction GroupJoinCodeContainer::probe_kernel() const { return probe_kernel_.get(); }
 
-CUfunction GroupJoinCodeContainer::extract_kernel() const { return extract_kernel_; }
+CUfunction GroupJoinCodeContainer::extract_kernel() const { return extract_kernel_.get(); }
 
 SizeType GroupJoinCodeContainer::max_dynamic_smem_bytes() const { return max_dynamic_smem_bytes_; }
 

@@ -204,6 +204,9 @@ class Column {
   [[nodiscard]] rmm::device_async_resource_ref data_memory_resource() const
   { return data_.slot(0).buffer.memory_resource(); }
 
+  /// Returns the physical placement of the value stream root.
+  [[nodiscard]] MemoryLocation data_location() const { return data_.slot(0).buffer.location(); }
+
   /**
    * @brief Returns a raw device pointer to the variable-length data buffer.
    *
@@ -230,6 +233,9 @@ class Column {
    */
   [[nodiscard]] rmm::device_async_resource_ref varlen_memory_resource() const
   { return varlen_.memory_resource(); }
+
+  /// Returns the physical placement of the variable-length string storage.
+  [[nodiscard]] MemoryLocation varlen_location() const { return varlen_.location(); }
 
   /**
    * @brief Returns the position list mapping logical rows to entries in `data`.
@@ -262,6 +268,9 @@ class Column {
    */
   [[nodiscard]] rmm::device_async_resource_ref validity_memory_resource() const
   { return validity_.memory_resource(); }
+
+  /// Returns the physical placement of the validity mask.
+  [[nodiscard]] MemoryLocation validity_location() const { return validity_.location(); }
 
   /**
    * @brief Returns whether this column currently has a validity mask.

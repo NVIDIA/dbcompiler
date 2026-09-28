@@ -18,6 +18,8 @@
 #include <dbcompiler/plan/expression.hpp>
 #include <dbcompiler/plan/table_scan.hpp>
 #include <dbcompiler/runtime/driver.hpp>
+#include <dbcompiler/runtime/thp_host_memory_resource.hpp>
+#include <dbcompiler/runtime/topology.hpp>
 #include <dbcompiler/types.hpp>
 
 #include <cudf/column/column_factories.hpp>
@@ -25,7 +27,6 @@
 #include <cudf/table/table.hpp>
 
 #include <rmm/device_buffer.hpp>
-#include <rmm/mr/pinned_host_memory_resource.hpp>
 #include <rmm/mr/pool_memory_resource.hpp>
 
 #include <cuda_runtime.h>
@@ -174,9 +175,13 @@ TEST_F(DriverParquetTest, DispatchesFileScanAtExecutionAndUsesMultipleWorkers)
   ExecuteOptions missing_staging;
   EXPECT_THROW((void)query.execute(execution_catalog, stream(), mr(), missing_staging), LogicError);
 
-  rmm::mr::pinned_host_memory_resource pinned_mr;
-  rmm::mr::pool_memory_resource<rmm::mr::pinned_host_memory_resource> staging_pool{
-    &pinned_mr, std::size_t{1} << 20};
+  int device = 0;
+  DBCOMPILER_CUDA_TRY(cudaGetDevice(&device));
+  auto const home = MachineTopology::discover().host_node(GPUDeviceId{device});
+  ASSERT_TRUE(home.has_value());
+  THPHostMemoryResource pinned_mr{*home, std::size_t{2} << 20, true};
+  rmm::mr::pool_memory_resource<THPHostMemoryResource> staging_pool{&pinned_mr,
+                                                                    std::size_t{1} << 20};
   ExecuteOptions options;
   options.num_threads = 4;
   options.staging_mr.emplace(staging_pool);
@@ -227,9 +232,13 @@ TEST_F(DriverParquetTest, UsesStrictTenPercentDictionaryThresholdAndGathersFixed
   ASSERT_EQ(at_metadata.row_groups[0].column_chunks.size(), 1);
   EXPECT_FALSE(at_metadata.row_groups[0].column_chunks[0].has_dictionary);
 
-  rmm::mr::pinned_host_memory_resource pinned_mr;
-  rmm::mr::pool_memory_resource<rmm::mr::pinned_host_memory_resource> staging_pool{
-    &pinned_mr, std::size_t{1} << 20};
+  int device = 0;
+  DBCOMPILER_CUDA_TRY(cudaGetDevice(&device));
+  auto const home = MachineTopology::discover().host_node(GPUDeviceId{device});
+  ASSERT_TRUE(home.has_value());
+  THPHostMemoryResource pinned_mr{*home, std::size_t{2} << 20, true};
+  rmm::mr::pool_memory_resource<THPHostMemoryResource> staging_pool{&pinned_mr,
+                                                                    std::size_t{1} << 20};
   ParquetScanOperator scan{&below_catalog, "values", {0}, staging_pool};
   std::unique_ptr<Table> output;
   EXPECT_EQ(scan.execute(nullptr, output, stream(), mr()), OperatorState::finished);
@@ -264,9 +273,13 @@ TEST_F(DriverParquetTest, DictionaryStringCharsUseSnappyAndScanReturnsGatheredVa
     EXPECT_TRUE(row_group.column_chunks[0].has_dictionary);
   }
 
-  rmm::mr::pinned_host_memory_resource pinned_mr;
-  rmm::mr::pool_memory_resource<rmm::mr::pinned_host_memory_resource> staging_pool{
-    &pinned_mr, std::size_t{1} << 20};
+  int device = 0;
+  DBCOMPILER_CUDA_TRY(cudaGetDevice(&device));
+  auto const home = MachineTopology::discover().host_node(GPUDeviceId{device});
+  ASSERT_TRUE(home.has_value());
+  THPHostMemoryResource pinned_mr{*home, std::size_t{2} << 20, true};
+  rmm::mr::pool_memory_resource<THPHostMemoryResource> staging_pool{&pinned_mr,
+                                                                    std::size_t{1} << 20};
   ParquetScanOperator scan{&catalog, "strings", {0}, staging_pool};
   std::vector<std::string> decoded;
   while (true) {

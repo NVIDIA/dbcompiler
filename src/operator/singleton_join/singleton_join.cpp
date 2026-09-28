@@ -110,13 +110,13 @@ SingletonJoinProbeCodeContainer::SingletonJoinProbeCodeContainer(NvvmSource pred
 
 void SingletonJoinProbeCodeContainer::resolve_kernels(LTOIRModule const& module)
 {
-  probe_kernel_ = module.get_function("singleton_join_probe_kernel");
+  probe_kernel_ = module.get_kernel("singleton_join_probe_kernel");
   // Opt the kernel into its max dynamic shared memory once, at compilation, so execute() never
   // mutates the shared function attribute.
   max_dynamic_smem_bytes_ = static_cast<SizeType>(set_max_dynamic_shared_memory(probe_kernel_));
 }
 
-CUfunction SingletonJoinProbeCodeContainer::probe_kernel() const { return probe_kernel_; }
+CUfunction SingletonJoinProbeCodeContainer::probe_kernel() const { return probe_kernel_.get(); }
 
 SizeType SingletonJoinProbeCodeContainer::max_dynamic_smem_bytes() const
 { return max_dynamic_smem_bytes_; }

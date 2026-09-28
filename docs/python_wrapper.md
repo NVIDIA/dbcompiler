@@ -1,6 +1,6 @@
 # Python Interface
 
-The Python interface binds the query plan and the C++runtime validates that plan, compiles GPU code, and executes it. This division keeps Python convenient for experimentation and benchmarking while preserving the behavior of the C++ engine. The interface is intentionally plan-oriented rather than early-evaluated. Building a plan records what a query means without doing work immediately. The same plan can then be compiled once and executed repeatedly, making compilation cost visible and allowing callers to benchmark or retune execution without regenerating code.
+The Python interface binds the query plan and the C++ runtime validates that plan, compiles GPU code, and executes it. This division keeps Python convenient for experimentation and benchmarking while preserving the behavior of the C++ engine. The interface is intentionally plan-oriented rather than early-evaluated. Building a plan records what a query means without doing work immediately. The same plan can then be compiled once and executed repeatedly, making compilation cost visible and allowing callers to benchmark or retune execution without regenerating code.
 
 ## Mental model
 
@@ -44,9 +44,15 @@ frame = result.to_cudf(plan.result_column_names)
 
 ## The session is the ownership boundary
 
-`Session` owns the states for the lifetime of a query: the catalog schema and data, JIT initialization, the CUDA stream, and the device memory resource. Making that state explicit avoids process-wide catalogs and hidden allocator choices, and it gives every compiled query and result a clear owner.
+`Session` owns the catalog, one shared `NumaNodeRuntime` per used CPU NUMA node, and one core C++ `GPURuntime` for each enabled GPU. Each runtime owns its device pool, input cache, streams, events, and reusable workers. Result handles and exported Arrow/cudf data keep their native resources alive after the Python session is released.
 
-A session reserves a capped device pool when it is created. By default, the pool uses 90% of total device memory and leaves 10% for external allocators.
+`Session(gpus=[0, 1])` enables both GPUs. Omitting `gpus` preserves single-GPU use on the current CUDA device. Selected GPUs must be identical and support mutual peer access. Each GPU has its own pool, with the configured percentages applied separately. By default, each pool reserves 90% of that GPU's total memory.
+
+`load_parquet(..., gpus=[0, 1])` places successive partitions round-robin over that ordered GPU group. Omitting the loading group uses the session's first GPU. Device input stays on the assigned GPU; with `residency="host"`, each partition has one copy on the CPU NUMA node near that GPU. Several selected GPUs near one node give that node several turns. Appending continues from the existing partition count. `gpu=1` remains a shorthand for `gpus=[1]`, and the two arguments are mutually exclusive. `session.table_partition_locations(name)` reports the recorded placement of each partition.
+
+`compiled.execute(gpu=1, num_threads=4)` executes on GPU 1 with four nearby host workers and defaults to the session’s first GPU. Scans require all device input on that GPU and all host input on its nearby CPU node. Unknown host homes and incomplete input coverage fail before execution. A query uses one GPU for now; executing a complete scan over input spread across CPU NUMA nodes requires the later stage scheduler. Separate host threads can execute queries on different GPUs concurrently, while a runtime serves one query at a time. Plan nodes contain no GPU IDs.
+
+Compilation links each unit once and prepares its binary on every enabled GPU. Switching execution between prepared GPUs does not compile or link again. `result.device` reports the producing GPU, `result.to_cudf()` converts on that GPU, and entry points restore the caller's previous CUDA device. Use that GPU's context when subsequently operating on the exported cudf frame. `session.cache_stats(gpu=1)` reports GPU 1's cache; omitting `gpu` selects the first runtime.
 
 Tables have separate registration and loading concepts because compilation needs a schema, not data. `register_table()` is enough to make a plan type-checkable, so an application may compile after registering a schema but before loading its data. `load_parquet()` is the convenience path for the in-memory benchmarks that optionally registers a schema and then populates the table in the catalog. A build configured with `DBCOMPILER_ENABLE_PARQUET=ON` also provides `register_file_table()`: it validates NVCOMP-Parquet metadata but leaves the data on disk, and every execution streams one row group at a time through pinned host staging into device consumption. In the snippet above, `load_parquet()` first registers status and price in the session catalog, then loads their data.
 
@@ -129,7 +135,7 @@ customer_counts = dbc.DistinctBuildKeyGroupJoinNode(
 - One compiled query can run repeatedly without retaining mutable state from an earlier execution.
 - Run-specific tuning such as the worker-thread count can change between executions without recompiling.
 
-The Python call synchronizes the session's stream before returning, so wall-clock timing around `execute()` includes the completed GPU work. `execute(num_threads=N)` uses the runtime's pooled worker threads and CUDA streams to pull morsels concurrently. For NVCOMP-Parquet this overlaps row-group reads, host-to-device copies, decompression, and downstream operators.
+The Python call synchronizes the selected runtime's streams before returning, so wall-clock timing around `execute()` includes the completed GPU work. `execute(num_threads=N)` uses the runtime's pooled worker threads and CUDA streams to pull morsels concurrently. For NVCOMP-Parquet this overlaps row-group reads, host-to-device copies, decompression, and downstream operators.
 
 The distinction follows a general design rule: a setting belongs to compilation when changing it could change the generated program's code, and it belongs to execution when it only changes how a particular run uses the machine.
 

@@ -10,6 +10,7 @@
  * its affiliates is strictly prohibited.
  */
 
+#include "concrete_operator_blueprints.hpp"
 #include "operator_blueprint.hpp"
 #include "pipeline_lifetime.hpp"
 #include "plan_lowering.hpp"
@@ -22,10 +23,14 @@
 #include <dbcompiler/runtime/compile.hpp>
 #include <dbcompiler/runtime/driver.hpp>
 #include <dbcompiler/runtime/execute.hpp>
+#include <dbcompiler/runtime/gpu_runtime.hpp>
+#include <dbcompiler/utilities/cpu_affinity.hpp>
+#include <dbcompiler/utilities/device.hpp>
 
 #include <algorithm>
 #include <memory>
 #include <span>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -42,14 +47,18 @@ class QueryExecution {
                  Catalog const& catalog,
                  ExecuteOptions const& options,
                  rmm::cuda_stream_view stream,
-                 rmm::device_async_resource_ref mr)
+                 rmm::device_async_resource_ref mr,
+                 ExecutionWorkers* workers,
+                 MachineTopology const& topology)
     : pipelines_{pipelines},
       catalog_{catalog},
       num_threads_{options.num_threads},
       staging_mr_{options.staging_mr},
       input_cache_{options.input_cache},
+      io_cache_{options.io_cache},
       stream_{stream},
       mr_{mr},
+      workers_{workers},
       slots_(pipelines.size()),
       pipeline_endpoints_(pipelines.size(), nullptr),
       lifetime_{pipelines}
@@ -59,6 +68,37 @@ class QueryExecution {
     DBCOMPILER_EXPECTS(input_cache_ == nullptr || input_cache_->is_bound_to(mr_),
                        "QueryExecution requires the input cache and execution to use the same "
                        "device memory resource");
+    int current_device = 0;
+    DBCOMPILER_CUDA_TRY(cudaGetDevice(&current_device));
+    GPUDeviceId const selected{current_device};
+    for (Pipeline const& pipeline : pipelines_) {
+      for (auto const& blueprint : pipeline.operators) {
+        auto const* scan = dynamic_cast<TableScanBlueprint const*>(blueprint.get());
+        if (scan != nullptr) {
+          ScanWorkAssignment assignment{
+            catalog_, scan->table_name(), std::span{&selected, 1}, topology};
+          scan_work_.emplace(scan, assignment.for_device(selected));
+        }
+      }
+    }
+  }
+
+  ~QueryExecution()
+  {
+    if (!succeeded_) {
+      // Operator destructors may release buffers referenced by submitted kernels, including work
+      // launched while constructing an operator that subsequently threw.
+      try {
+        stream_.synchronize();
+      } catch (...) {
+      }
+      if (workers_ != nullptr) {
+        try {
+          workers_->synchronize();
+        } catch (...) {
+        }
+      }
+    }
   }
 
   [[nodiscard]] std::unique_ptr<Table> run()
@@ -80,6 +120,22 @@ class QueryExecution {
       std::all_of(
         slots_.begin(), slots_.end(), [](PipelineSlot const& slot) { return slot.released; }),
       "CompiledQuery: pipeline residues remain live after extracting the final result");
+    // Results may contain worker allocations. Retarget their frees to the caller's stream, while
+    // preserving the release stream of position lists still shared with catalog storage.
+    std::unordered_map<PositionList*, long> result_position_references;
+    for (SizeType column_idx = 0; column_idx < result->num_columns(); ++column_idx) {
+      Column* column = result->column(column_idx);
+      column->set_stream(stream_, data_buffer | varlen_buffer | validity_buffer);
+      if (column->pos_list() != nullptr) { ++result_position_references[column->pos_list().get()]; }
+    }
+    for (SizeType column_idx = 0; column_idx < result->num_columns(); ++column_idx) {
+      auto const& positions = result->column(column_idx)->pos_list();
+      if (positions != nullptr &&
+          positions.use_count() == result_position_references.at(positions.get())) {
+        positions->set_stream(stream_);
+      }
+    }
+    succeeded_ = true;
     return result;
   }
 
@@ -107,23 +163,26 @@ class QueryExecution {
                        "CompiledQuery: pipeline executed more than once in one run");
 
     // Creates operator instances from the pipeline's blueprints.
-    RunContext const context{&catalog_,
-                             staging_mr_,
-                             pipeline_endpoints_,
-                             stream_,
-                             mr_,
-                             input_cache_,
-                             &slot.escaping_cache_pins};
+    RunContext context{&catalog_,
+                       staging_mr_,
+                       pipeline_endpoints_,
+                       stream_,
+                       mr_,
+                       input_cache_,
+                       &slot.escaping_cache_pins};
+    context.io_cache = io_cache_;
     slot.operators.reserve(pipeline.operators.size());
     std::vector<Operator*> pipeline_operators;
     pipeline_operators.reserve(pipeline.operators.size());
     for (std::unique_ptr<OperatorBlueprint> const& blueprint : pipeline.operators) {
+      auto const scan   = scan_work_.find(blueprint.get());
+      context.scan_work = scan == scan_work_.end() ? nullptr : &scan->second;
       slot.operators.push_back(blueprint->make_operator(context));
       pipeline_operators.push_back(slot.operators.back().get());
     }
 
     if (num_threads_ > 1) {
-      execute_multi_thread(pipeline_operators, num_threads_, stream_, mr_);
+      workers_->execute(pipeline_operators, num_threads_, stream_, mr_);
     } else {
       execute_single_thread(pipeline_operators, stream_, mr_);
     }
@@ -183,8 +242,12 @@ class QueryExecution {
   SizeType num_threads_;
   std::optional<rmm::host_device_async_resource_ref> staging_mr_;
   DeviceInputCache* input_cache_;
+  io::IOCache* io_cache_;
   rmm::cuda_stream_view stream_;
   rmm::device_async_resource_ref mr_;
+  ExecutionWorkers* workers_;
+  bool succeeded_ = false;
+  std::unordered_map<OperatorBlueprint const*, ScanWork> scan_work_;
   std::vector<PipelineSlot> slots_;
   std::vector<Operator*> pipeline_endpoints_;
   PipelineLifetimeTracker lifetime_;
@@ -201,7 +264,107 @@ std::unique_ptr<Table> CompiledQuery::execute(Catalog const& catalog,
                                               rmm::cuda_stream_view stream,
                                               rmm::device_async_resource_ref mr,
                                               ExecuteOptions const& options) const
-{ return QueryExecution{pipelines_, catalog, options, stream, mr}.run(); }
+{
+  int device = 0;
+  DBCOMPILER_CUDA_TRY(cudaGetDevice(&device));
+  GPUDeviceId const selected{device};
+  MachineTopology const topology = MachineTopology::discover();
+  std::vector<int> cpus;
+  for (CpuNumaNode const& node : topology.cpu_topology().nodes) {
+    if (topology.host_node(selected) == node.id) { cpus = node.cpus; }
+  }
+  CPUAffinityGuard const affinity{cpus};
+  prepare(std::span{&selected, 1});
+  DBCOMPILER_EXPECTS(options.input_cache == nullptr || options.input_cache->is_bound_to(mr),
+                     "QueryExecution requires the input cache and execution to use the same "
+                     "device memory resource");
+  std::unique_ptr<ExecutionWorkers> workers;
+  if (options.num_threads > 1) { workers = std::make_unique<ExecutionWorkers>(selected, cpus); }
+  try {
+    auto result =
+      QueryExecution{pipelines_, catalog, options, stream, mr, workers.get(), topology}.run();
+    if (options.input_cache != nullptr) { options.input_cache->retarget_unpinned_entries(stream); }
+    return result;
+  } catch (...) {
+    // QueryExecution has already drained the failed run and released its pins. Cache entries can
+    // survive both successful and failed runs, so neither path may leave frees on retired streams.
+    if (options.input_cache != nullptr) { options.input_cache->retarget_unpinned_entries(stream); }
+    throw;
+  }
+}
+
+std::unique_ptr<Table> CompiledQuery::execute(Catalog const& catalog,
+                                              GPURuntime& runtime,
+                                              ExecuteOptions options) const
+{
+  auto execution = runtime.acquire_execution();
+  CUDADeviceGuard const guard{runtime.device()};
+  CPUAffinityGuard const affinity{
+    runtime.host_runtime() == nullptr ? std::vector<int>{} : runtime.host_runtime()->cpus()};
+  GPUDeviceId const selected = runtime.device();
+  prepare(std::span{&selected, 1});
+  DBCOMPILER_EXPECTS(options.input_cache == nullptr || options.input_cache == runtime.input_cache(),
+                     "CompiledQuery requires the selected runtime's input cache");
+  options.input_cache = runtime.input_cache();
+  for (Pipeline const& pipeline : pipelines_) {
+    for (auto const& blueprint : pipeline.operators) {
+      auto const* scan = dynamic_cast<TableScanBlueprint const*>(blueprint.get());
+      if (scan != nullptr && catalog.is_file_backed(scan->table_name())) {
+        DBCOMPILER_EXPECTS(runtime.host_runtime() != nullptr,
+                           "File scan requires a known CPU NUMA home",
+                           NotImplementedError);
+        options.staging_mr = runtime.host_runtime()->staging_mr();
+        options.io_cache   = runtime.host_runtime()->io_cache();
+      }
+    }
+  }
+  auto result = QueryExecution{pipelines_,
+                               catalog,
+                               options,
+                               runtime.stream(),
+                               runtime.mr(),
+                               &runtime.workers(),
+                               runtime.topology()}
+                  .run();
+  runtime.synchronize();
+  return result;
+}
+
+void CompiledQuery::prepare(std::span<GPUDeviceId const> devices) const
+{
+  for (Pipeline const& pipeline : pipelines_) {
+    for (auto const& blueprint : pipeline.operators) {
+      CodeContainer* container = blueprint->code_container();
+      if (container == nullptr) { continue; }
+      for (GPUDeviceId device : devices) {
+        container->prepare(device);
+      }
+    }
+  }
+}
+
+JitTimings CompiledQuery::jit_timings() const
+{
+  JitTimings total{};
+  for (Pipeline const& pipeline : pipelines_) {
+    for (auto const& blueprint : pipeline.operators) {
+      CodeContainer* container = blueprint->code_container();
+      if (container == nullptr) { continue; }
+      JitTimings const timings = container->jit_timings();
+      total.compile_ms += timings.compile_ms;
+      total.fatbin_load_ms += timings.fatbin_load_ms;
+      total.jitlink_ms += timings.jitlink_ms;
+      total.module_load_ms += timings.module_load_ms;
+      total.ltoir_size += timings.ltoir_size;
+      total.kernel_object_size += timings.kernel_object_size;
+      total.cubin_size += timings.cubin_size;
+      total.deduped_fragments += timings.deduped_fragments;
+      total.link_count += timings.link_count;
+      total.module_load_count += timings.module_load_count;
+    }
+  }
+  return total;
+}
 
 CompiledQuery compile_plan(PlanNode const& root, Catalog const& catalog)
 {
@@ -232,6 +395,22 @@ CompiledQuery compile_plan(PlanNode const& root, Catalog const& catalog)
   }
   compile_in_parallel(containers);
 
+  return query;
+}
+
+CompiledQuery compile_plan(PlanNode const& root,
+                           Catalog const& catalog,
+                           std::span<std::shared_ptr<GPURuntime> const> runtimes)
+{
+  DBCOMPILER_EXPECTS(!runtimes.empty(), "compile_plan requires at least one GPU runtime");
+  std::vector<GPUDeviceId> devices;
+  for (auto const& runtime : runtimes) {
+    DBCOMPILER_EXPECTS(runtime != nullptr, "compile_plan requires non-null GPU runtimes");
+    devices.push_back(runtime->device());
+  }
+  CUDADeviceGuard const guard{devices.front()};
+  CompiledQuery query = compile_plan(root, catalog);
+  query.prepare(devices);
   return query;
 }
 

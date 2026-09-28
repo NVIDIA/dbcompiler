@@ -13,14 +13,43 @@
 #pragma once
 
 #include <dbcompiler/operator/base.hpp>
+#include <dbcompiler/runtime/memory_location.hpp>
 #include <dbcompiler/types.hpp>
 
 #include <rmm/cuda_stream_view.hpp>
 #include <rmm/resource_ref.hpp>
 
+#include <memory>
 #include <span>
+#include <vector>
 
 namespace dbcompiler {
+
+/**
+ * @brief Reusable host workers, CUDA streams, and ordering events for one GPU.
+ *
+ * Calls on one team are serialized. Different teams have no shared execution lock. The owner must
+ * outlive buffers allocated on its worker streams. Destruction stops and joins every worker before
+ * destroying streams on their owning device.
+ */
+class ExecutionWorkers {
+ public:
+  explicit ExecutionWorkers(GPUDeviceId device, std::vector<int> cpus = {});
+  ~ExecutionWorkers();
+  ExecutionWorkers(ExecutionWorkers const&)            = delete;
+  ExecutionWorkers& operator=(ExecutionWorkers const&) = delete;
+
+  void execute(std::span<Operator* const> pipeline,
+               SizeType num_threads,
+               rmm::cuda_stream_view stream,
+               rmm::device_async_resource_ref mr);
+  void synchronize();
+
+ private:
+  struct Impl;
+  GPUDeviceId device_;
+  std::unique_ptr<Impl> impl_;
+};
 
 /**
  * @brief Drives a linear operator pipeline to completion on a single thread.
@@ -50,34 +79,5 @@ namespace dbcompiler {
 void execute_single_thread(std::span<Operator* const> pipeline,
                            rmm::cuda_stream_view stream,
                            rmm::device_async_resource_ref mr);
-
-/**
- * @brief Drives a linear operator pipeline to completion with multiple worker threads.
- *
- * The pipeline layout and pull semantics match `execute_single_thread`, but `num_threads` worker
- * threads run the pull loop concurrently, each on its own CUDA stream, overlapping chunk
- * production (e.g. `ParquetScanOperator` reads and decompression) with downstream execution. The
- * threads and streams come from process-lifetime pools reused across calls; whole calls are
- * serialized on an internal mutex, so this function must not be invoked reentrantly from inside a
- * pipeline operator. Every operator's `execute()` must tolerate concurrent calls on distinct
- * streams. Work already enqueued on `stream` is ordered before the workers via an event, each
- * worker synchronizes its stream before finishing, and operators are then drained and finalized
- * serially on `stream`.
- *
- * @param[in] pipeline    Operators in source-to-sink order.
- * @param[in] num_threads Number of worker threads; must be positive.
- * @param[in] stream      Stream ordered before the workers and used for drain/finalize.
- * @param[in] mr          Device memory resource passed to every operator call; must be
- *                        thread-safe.
- *
- * @throw LogicError if `pipeline.size() < 2`, any pointer is null, or `num_threads < 1`.
- * @throw LogicError if drain() requests another call without producing output, or if the sink
- *                   produces drain output.
- * @throw NotImplementedError if a non-source operator emits multiple chunks for one input chunk.
- */
-void execute_multi_thread(std::span<Operator* const> pipeline,
-                          SizeType num_threads,
-                          rmm::cuda_stream_view stream,
-                          rmm::device_async_resource_ref mr);
 
 }  // namespace dbcompiler

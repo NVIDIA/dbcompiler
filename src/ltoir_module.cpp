@@ -12,6 +12,9 @@
 
 #include <dbcompiler/error.hpp>
 #include <dbcompiler/ltoir_module.hpp>
+#include <dbcompiler/utilities/device.hpp>
+
+#include <rmm/cuda_device.hpp>
 
 #include <cuda.h>
 #include <cuda_runtime.h>
@@ -31,6 +34,9 @@
 #include <filesystem>
 #include <format>
 #include <fstream>
+#include <map>
+#include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -61,9 +67,10 @@ bool no_lto_mode()
 /// defined by CMake.
 std::string const jit_include_opt = std::string{"-I"} + DBCOMPILER_JIT_INCLUDE_PATH;
 
-/// Architecture options for the CUDA compilation APIs, all derived from device 0's compute
-/// capability.
+/// One compilation target shared by the identical GPUs used in this process.
 struct CudaArchArgs {
+  int major;
+  int minor;
   std::string nvrtc;  ///< e.g. "-arch=sm_90"
   std::string nvvm;   ///< e.g. "-arch=compute_90"
   std::string ptxas;  ///< e.g. "--gpu-name=sm_90"
@@ -74,10 +81,14 @@ CudaArchArgs const& get_device_arch()
   // Query once so every compilation stage targets the same architecture.
   static CudaArchArgs const arch = [] {
     cudaDeviceProp device_props;
-    DBCOMPILER_CUDA_TRY(cudaGetDeviceProperties(&device_props, 0));
+    int device = 0;
+    DBCOMPILER_CUDA_TRY(cudaGetDevice(&device));
+    DBCOMPILER_CUDA_TRY(cudaGetDeviceProperties(&device_props, device));
     std::string const suffix =
       std::to_string(device_props.major) + std::to_string(device_props.minor);
-    return CudaArchArgs{.nvrtc = "-arch=sm_" + suffix,
+    return CudaArchArgs{.major = device_props.major,
+                        .minor = device_props.minor,
+                        .nvrtc = "-arch=sm_" + suffix,
                         .nvvm  = "-arch=compute_" + suffix,
                         .ptxas = "--gpu-name=sm_" + suffix};
   }();
@@ -402,7 +413,14 @@ std::filesystem::path const& KernelObject::path() const
 
 void initialize_jit_compiler()
 {
-  get_device_arch();
+  CudaArchArgs const& target = get_device_arch();
+  int device                 = 0;
+  cudaDeviceProp properties{};
+  DBCOMPILER_CUDA_TRY(cudaGetDevice(&device));
+  DBCOMPILER_CUDA_TRY(cudaGetDeviceProperties(&properties, device));
+  DBCOMPILER_EXPECTS(properties.major == target.major && properties.minor == target.minor,
+                     "JIT compilation requires a common GPU architecture",
+                     NotImplementedError);
   nvrtc_pch_option();
 }
 
@@ -459,6 +477,92 @@ std::vector<std::string> used_kernel_options(std::vector<KernelObject> const& ke
 
 }  // namespace
 
+// Function slots never resize. Preparing a new GPU publishes its handles independently of
+// execution on already prepared GPUs. The launch path only reads the current device's slot.
+struct KernelState {
+  KernelState(std::string kernel_name, int device_count)
+    : name{std::move(kernel_name)}, functions(static_cast<std::size_t>(device_count))
+  {
+  }
+  std::string name;
+  std::vector<std::atomic<CUfunction>> functions;
+  std::map<CUfunction_attribute, int> attributes;
+};
+
+struct LinkedModuleState {
+  std::mutex mutex;
+  std::vector<char> cubin;
+  std::map<int, CUmodule> modules;
+  std::vector<std::shared_ptr<KernelState>> kernels;
+  JitTimings timings{};
+
+  ~LinkedModuleState()
+  {
+    for (auto const& [device, module] : modules) {
+      rmm::cuda_set_device_raii const guard{rmm::cuda_device_id{device}};
+      cuModuleUnload(module);
+    }
+  }
+
+  // Called with mutex held and the destination device selected.
+  void load(int device)
+  {
+    if (modules.contains(device)) { return; }
+    initialize_jit_compiler();
+    auto const start = std::chrono::steady_clock::now();
+    CUmodule module{};
+    DBCOMPILER_CU_TRY(cuModuleLoadData(&module, cubin.data()));
+    std::vector<CUfunction> functions;
+    try {
+      for (auto const& kernel : kernels) {
+        CUfunction function{};
+        DBCOMPILER_CU_TRY(cuModuleGetFunction(&function, module, kernel->name.c_str()));
+        for (auto const& [attribute, value] : kernel->attributes) {
+          DBCOMPILER_CU_TRY(cuFuncSetAttribute(function, attribute, value));
+        }
+        functions.push_back(function);
+      }
+      modules.emplace(device, module);
+    } catch (...) {
+      cuModuleUnload(module);
+      throw;
+    }
+    for (std::size_t kernel_idx = 0; kernel_idx < kernels.size(); ++kernel_idx) {
+      kernels[kernel_idx]->functions[device].store(functions[kernel_idx],
+                                                   std::memory_order_release);
+    }
+    timings.module_load_ms += elapsed_ms(start, std::chrono::steady_clock::now());
+    ++timings.module_load_count;
+  }
+};
+
+DeviceKernel::DeviceKernel(std::shared_ptr<LinkedModuleState> module,
+                           std::shared_ptr<KernelState> kernel)
+  : module_{std::move(module)}, kernel_{std::move(kernel)}
+{
+}
+
+CUfunction DeviceKernel::get() const
+{
+  if (kernel_ == nullptr) { return nullptr; }
+  int device = 0;
+  DBCOMPILER_CUDA_TRY(cudaGetDevice(&device));
+  CUfunction function = kernel_->functions[device].load(std::memory_order_acquire);
+  DBCOMPILER_EXPECTS(function != nullptr, "Kernel has not been prepared on the selected GPU");
+  return function;
+}
+
+void DeviceKernel::set_attribute(CUfunction_attribute attribute, int value)
+{
+  DBCOMPILER_EXPECTS(kernel_ != nullptr, "Cannot configure an absent kernel");
+  std::lock_guard<std::mutex> const lock(module_->mutex);
+  for (auto const& [device, module] : module_->modules) {
+    CUDADeviceGuard const guard{GPUDeviceId{device}};
+    DBCOMPILER_CU_TRY(cuFuncSetAttribute(kernel_->functions[device].load(), attribute, value));
+  }
+  kernel_->attributes[attribute] = value;
+}
+
 LTOIRModule::LTOIRModule(std::vector<NvrtcSource> const& nvrtc_sources,
                          std::vector<NvvmSource> const& nvvm_sources,
                          std::vector<KernelObject> const& kernel_objects)
@@ -468,7 +572,9 @@ LTOIRModule::LTOIRModule(std::vector<NvrtcSource> const& nvrtc_sources,
 
 LTOIRModule::LTOIRModule(std::vector<LTOIRFragment> const& ltoir_fragments,
                          std::vector<KernelObject> const& kernel_objects)
+  : state_{std::make_shared<LinkedModuleState>()}
 {
+  initialize_jit_compiler();
   CudaArchArgs const& arch = get_device_arch();
 
   // Load the representation of each precompiled kernel that matches the active link mode.
@@ -498,7 +604,14 @@ LTOIRModule::LTOIRModule(std::vector<LTOIRFragment> const& ltoir_fragments,
     jitlink_opts.push_back(opt.c_str());
   }
 
-  nvJitLinkHandle handle;
+  struct LinkHandle {
+    nvJitLinkHandle value{};
+    ~LinkHandle()
+    {
+      if (value != nullptr) { nvJitLinkDestroy(&value); }
+    }
+  } link_handle;
+  nvJitLinkHandle& handle = link_handle.value;
   DBCOMPILER_NVJITLINK_TRY(
     nvJitLinkCreate(&handle, static_cast<uint32_t>(jitlink_opts.size()), jitlink_opts.data()));
 
@@ -530,15 +643,9 @@ LTOIRModule::LTOIRModule(std::vector<LTOIRFragment> const& ltoir_fragments,
   std::vector<char> cubin(cubin_size);
   DBCOMPILER_NVJITLINK_TRY(nvJitLinkGetLinkedCubin(handle, cubin.data()));
   DBCOMPILER_NVJITLINK_TRY(nvJitLinkDestroy(&handle));
+  handle = nullptr;
 
   auto const jitlink_end = std::chrono::steady_clock::now();
-
-  // 3. Load module.
-  auto const module_start = std::chrono::steady_clock::now();
-
-  DBCOMPILER_CU_TRY(cuModuleLoadData(&module_, cubin.data()));
-
-  auto const module_end = std::chrono::steady_clock::now();
 
   // Sum host work across fragments rather than measuring wall time. Parallel compilation can make
   // this total exceed elapsed time; cache hits contribute zero so each distinct compile is charged
@@ -556,28 +663,56 @@ LTOIRModule::LTOIRModule(std::vector<LTOIRFragment> const& ltoir_fragments,
     kernel_object_size += kd.size();
   }
 
-  jit_timings_ = {.compile_ms         = compile_ms,
-                  .fatbin_load_ms     = elapsed_ms(fatbin_start, fatbin_end),
-                  .jitlink_ms         = elapsed_ms(jitlink_start, jitlink_end),
-                  .module_load_ms     = elapsed_ms(module_start, module_end),
-                  .ltoir_size         = ltoir_size,
-                  .kernel_object_size = kernel_object_size,
-                  .cubin_size         = cubin_size,
-                  .deduped_fragments  = deduped_fragments};
+  state_->cubin   = std::move(cubin);
+  state_->timings = {.compile_ms         = compile_ms,
+                     .fatbin_load_ms     = elapsed_ms(fatbin_start, fatbin_end),
+                     .jitlink_ms         = elapsed_ms(jitlink_start, jitlink_end),
+                     .module_load_ms     = 0.0,
+                     .ltoir_size         = ltoir_size,
+                     .kernel_object_size = kernel_object_size,
+                     .cubin_size         = cubin_size,
+                     .deduped_fragments  = deduped_fragments,
+                     .link_count         = 1};
+  int device      = 0;
+  DBCOMPILER_CUDA_TRY(cudaGetDevice(&device));
+  state_->load(device);
 }
 
-LTOIRModule::~LTOIRModule()
+LTOIRModule::~LTOIRModule() = default;
+
+void LTOIRModule::prepare(GPUDeviceId device) const
 {
-  if (module_) { cuModuleUnload(module_); }
+  std::lock_guard<std::mutex> const lock(state_->mutex);
+  if (state_->modules.contains(device.value)) { return; }
+  CUDADeviceGuard const guard{device};
+  state_->load(device.value);
 }
 
-CUfunction LTOIRModule::get_function(char const* name) const
+DeviceKernel LTOIRModule::get_kernel(char const* name) const
 {
-  CUfunction function;
-  DBCOMPILER_CU_TRY(cuModuleGetFunction(&function, module_, name));
-  return function;
+  std::lock_guard<std::mutex> const lock(state_->mutex);
+  for (auto const& kernel : state_->kernels) {
+    if (kernel->name == name) { return DeviceKernel{state_, kernel}; }
+  }
+  int device_count = 0;
+  DBCOMPILER_CUDA_TRY(cudaGetDeviceCount(&device_count));
+  auto kernel = std::make_shared<KernelState>(name, device_count);
+  for (auto const& [device, module] : state_->modules) {
+    CUDADeviceGuard const guard{GPUDeviceId{device}};
+    CUfunction function{};
+    DBCOMPILER_CU_TRY(cuModuleGetFunction(&function, module, name));
+    kernel->functions[device].store(function, std::memory_order_release);
+  }
+  state_->kernels.push_back(kernel);
+  return DeviceKernel{state_, std::move(kernel)};
 }
 
-JitTimings const& LTOIRModule::jit_timings() const { return jit_timings_; }
+CUfunction LTOIRModule::get_function(char const* name) const { return get_kernel(name).get(); }
+
+JitTimings LTOIRModule::jit_timings() const
+{
+  std::lock_guard<std::mutex> const lock(state_->mutex);
+  return state_->timings;
+}
 
 }  // namespace dbcompiler

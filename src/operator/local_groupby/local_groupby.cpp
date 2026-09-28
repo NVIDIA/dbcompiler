@@ -312,12 +312,11 @@ LocalGroupbyCodeContainer::LocalGroupbyCodeContainer(NvvmSource hasher_source,
 void LocalGroupbyCodeContainer::add_init_unit(std::vector<NvrtcSource> nvrtc_sources,
                                               std::vector<NvvmSource> nvvm_sources)
 {
-  add_link_unit(std::move(nvrtc_sources),
-                std::move(nvvm_sources),
-                {init_kernel_object()},
-                [this](LTOIRModule const& module) {
-                  init_kernel_ = module.get_function("groupby_init_kernel");
-                });
+  add_link_unit(
+    std::move(nvrtc_sources),
+    std::move(nvvm_sources),
+    {init_kernel_object()},
+    [this](LTOIRModule const& module) { init_kernel_ = module.get_kernel("groupby_init_kernel"); });
 }
 
 void LocalGroupbyCodeContainer::add_accumulate_unit(std::vector<NvrtcSource> nvrtc_sources,
@@ -328,7 +327,7 @@ void LocalGroupbyCodeContainer::add_accumulate_unit(std::vector<NvrtcSource> nvr
                 std::move(nvvm_sources),
                 {accumulate_kernel_object(has_filter)},
                 [this](LTOIRModule const& module) {
-                  accumulate_kernel_ = module.get_function("local_groupby_accumulate_kernel");
+                  accumulate_kernel_ = module.get_kernel("local_groupby_accumulate_kernel");
                   // Opt the dynamic-shared kernels into the per-block maximum once, at
                   // compilation, so execute() never mutates the (shared) function attribute.
                   set_max_dynamic_shared_memory(accumulate_kernel_);
@@ -342,7 +341,7 @@ void LocalGroupbyCodeContainer::add_extract_unit(std::vector<NvrtcSource> nvrtc_
                 std::move(nvvm_sources),
                 {extract_kernel_object()},
                 [this](LTOIRModule const& module) {
-                  extract_kernel_ = module.get_function("local_groupby_extract_kernel");
+                  extract_kernel_ = module.get_kernel("local_groupby_extract_kernel");
                 });
 }
 
@@ -356,14 +355,14 @@ void LocalGroupbyCodeContainer::add_preagg_units(std::vector<NvrtcSource> mappin
                 std::move(mapping_nvvm_sources),
                 {preagg_mapping_kernel_object(has_filter)},
                 [this](LTOIRModule const& module) {
-                  preagg_mapping_kernel_ = module.get_function("preagg_mapping_kernel");
+                  preagg_mapping_kernel_ = module.get_kernel("preagg_mapping_kernel");
                   set_max_dynamic_shared_memory(preagg_mapping_kernel_);
                 });
   add_link_unit(std::move(aggregate_nvrtc_sources),
                 std::move(aggregate_nvvm_sources),
                 {preagg_aggregate_kernel_object(has_filter)},
                 [this](LTOIRModule const& module) {
-                  preagg_aggregate_kernel_ = module.get_function("preagg_aggregate_kernel");
+                  preagg_aggregate_kernel_ = module.get_kernel("preagg_aggregate_kernel");
                   set_max_dynamic_shared_memory(preagg_aggregate_kernel_);
                 });
 }
@@ -379,23 +378,22 @@ void LocalGroupbyCodeContainer::add_dict_preagg_unit(std::vector<NvrtcSource> nv
                 std::move(nvvm_sources),
                 {preagg_dict_aggregate_kernel_object(has_filter)},
                 [this](LTOIRModule const& module) {
-                  preagg_dict_aggregate_kernel_ =
-                    module.get_function("preagg_dict_aggregate_kernel");
+                  preagg_dict_aggregate_kernel_ = module.get_kernel("preagg_dict_aggregate_kernel");
                   set_max_dynamic_shared_memory(preagg_dict_aggregate_kernel_);
                 });
 }
 
-CUfunction LocalGroupbyCodeContainer::init_kernel() const { return init_kernel_; }
+CUfunction LocalGroupbyCodeContainer::init_kernel() const { return init_kernel_.get(); }
 
-CUfunction LocalGroupbyCodeContainer::accumulate_kernel() const { return accumulate_kernel_; }
+CUfunction LocalGroupbyCodeContainer::accumulate_kernel() const { return accumulate_kernel_.get(); }
 
-CUfunction LocalGroupbyCodeContainer::extract_kernel() const { return extract_kernel_; }
+CUfunction LocalGroupbyCodeContainer::extract_kernel() const { return extract_kernel_.get(); }
 
 CUfunction LocalGroupbyCodeContainer::preagg_mapping_kernel() const
-{ return preagg_mapping_kernel_; }
+{ return preagg_mapping_kernel_.get(); }
 
 CUfunction LocalGroupbyCodeContainer::preagg_aggregate_kernel() const
-{ return preagg_aggregate_kernel_; }
+{ return preagg_aggregate_kernel_.get(); }
 
 std::vector<SizeType> const& LocalGroupbyCodeContainer::mapping_preload_columns() const
 { return mapping_preload_columns_; }
@@ -404,7 +402,7 @@ std::vector<SizeType> const& LocalGroupbyCodeContainer::aggregate_preload_column
 { return aggregate_preload_columns_; }
 
 CUfunction LocalGroupbyCodeContainer::preagg_dict_aggregate_kernel() const
-{ return preagg_dict_aggregate_kernel_; }
+{ return preagg_dict_aggregate_kernel_.get(); }
 
 LocalGroupbyOperator::LocalGroupbyOperator(LocalGroupbyCodeContainer const* code,
                                            SizeType agg_state_size,
@@ -517,7 +515,8 @@ OperatorState LocalGroupbyOperator::execute(std::unique_ptr<Table> input,
         // dependency as a non-owning view on the output column.
         output_contents.varlen = Buffer{input_column->varlen(),
                                         input_column->varlen_size(),
-                                        input_column->varlen_memory_resource()};
+                                        input_column->varlen_memory_resource(),
+                                        input_column->varlen_location()};
       }
 
       output_columns[col_idx] = std::make_unique<Column>(std::move(output_contents));

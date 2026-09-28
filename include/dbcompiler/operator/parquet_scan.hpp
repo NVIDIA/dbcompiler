@@ -15,15 +15,16 @@
 #include <dbcompiler/catalog.hpp>
 #include <dbcompiler/io/nvcomp_parquet.hpp>
 #include <dbcompiler/operator/base.hpp>
+#include <dbcompiler/runtime/scan_work_queue.hpp>
 #include <dbcompiler/table/table.hpp>
 #include <dbcompiler/types.hpp>
 
 #include <rmm/cuda_stream_view.hpp>
 #include <rmm/resource_ref.hpp>
 
-#include <atomic>
 #include <cstddef>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -40,9 +41,9 @@ class IOCache;
  * performs I/O and decoding during query execution: each `execute()` call reads from the
  * NVCOMP-parquet files with `pread` into pinned host memory, copies the compressed bytes to the
  * device, and decompresses them there with nvCOMP. The emitted partition is an owning, dense
- * `Table` allocated from the `mr` passed to `execute()`. When the process-wide I/O cache is enabled
- * (see `io::io_cache`), chunk bytes and their parsed layouts come from the cache instead, so
- * repeated scans skip the disk read and the host-side parse.
+ * `Table` allocated from the `mr` passed to `execute()`. When a node-local I/O cache is enabled,
+ * chunk bytes and their parsed layouts come from the cache instead, so repeated scans skip the disk
+ * read and the host-side parse.
  *
  * Each `execute()` call emits exactly one row group as one partition, so the files' row-group
  * size decides the streaming granularity. Row groups are never split or packed together.
@@ -57,6 +58,8 @@ class ParquetScanOperator : public Operator {
    * @param[in] projection Column indices to emit. Must be non-empty and contain in-range
    *                       indices into the registered schema in the catalog.
    * @param[in] staging_mr Pinned memory resource the scan's staging buffers come from.
+   * @param[in] work       Shared row-group assignment. When omitted, creates a standalone
+   *                       assignment for the current GPU.
    *
    * @throw LogicError if the table is not file-backed, the projection is invalid, or a backing
    *        file cannot be opened.
@@ -64,7 +67,9 @@ class ParquetScanOperator : public Operator {
   ParquetScanOperator(Catalog const* catalog,
                       std::string table_name,
                       std::vector<SizeType> projection,
-                      rmm::host_device_async_resource_ref staging_mr);
+                      rmm::host_device_async_resource_ref staging_mr,
+                      std::optional<ScanWork> work = std::nullopt,
+                      io::IOCache* cache           = nullptr);
 
   ~ParquetScanOperator() override;
 
@@ -94,8 +99,9 @@ class ParquetScanOperator : public Operator {
                                                       rmm::device_async_resource_ref mr);
 
   io::FileTableMetadata const* metadata_;  ///< Owned by the catalog.
-  io::IOCache* cache_;                     ///< Process-wide chunk cache, or null when disabled.
-  std::vector<DataType> column_types_;     ///< Types of the projected columns, projection order.
+  std::unique_ptr<io::IOCache> private_cache_;
+  io::IOCache* cache_;                  ///< Node-local chunk cache, or null when disabled.
+  std::vector<DataType> column_types_;  ///< Types of the projected columns, projection order.
   std::vector<SizeType> projection_;
   /// One open descriptor per backing file, empty when `cache_` is set: cache loads open their own.
   std::vector<int> file_descriptors_;
@@ -103,7 +109,8 @@ class ParquetScanOperator : public Operator {
   /// Pinned memory resource the staging scratch buffers are allocated from.
   rmm::host_device_async_resource_ref staging_mr_;
 
-  std::atomic<SizeType> next_row_group_{0};
+  ScanWork work_;
+  std::optional<CpuNumaNodeId> host_node_;
 };
 
 }  // namespace dbcompiler

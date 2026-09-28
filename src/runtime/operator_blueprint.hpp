@@ -14,6 +14,7 @@
 
 #include <dbcompiler/operator/base.hpp>
 #include <dbcompiler/runtime/device_input_cache.hpp>
+#include <dbcompiler/runtime/scan_work_queue.hpp>
 #include <dbcompiler/table/table.hpp>
 #include <dbcompiler/types.hpp>
 
@@ -28,6 +29,9 @@
 namespace dbcompiler {
 
 class Catalog;
+namespace io {
+class IOCache;
+}
 
 using PipelineId = SizeType;
 
@@ -61,6 +65,9 @@ struct RunContext {
   DeviceInputCache* input_cache;
   /// Cache pins keeping buffers referenced by retained endpoint storage alive.
   CachedColumnPinSet* escaping_cache_pins;
+  /// Local work for this source, owned by the query run.
+  ScanWork const* scan_work = nullptr;
+  io::IOCache* io_cache     = nullptr;
 };
 
 /// How long an operator may retain an input column's buffers.

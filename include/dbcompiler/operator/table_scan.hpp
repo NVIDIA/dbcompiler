@@ -14,14 +14,15 @@
 
 #include <dbcompiler/catalog.hpp>
 #include <dbcompiler/operator/base.hpp>
+#include <dbcompiler/runtime/scan_work_queue.hpp>
 #include <dbcompiler/table/table.hpp>
 #include <dbcompiler/types.hpp>
 
 #include <rmm/cuda_stream_view.hpp>
 #include <rmm/resource_ref.hpp>
 
-#include <atomic>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -44,10 +45,13 @@ class TableScanOperator : public Operator {
    * @param[in] table_name Name of the table to scan.
    * @param[in] projection Column indices to emit; must be non-empty and contain in-range
    *                       indices into the registered schema.
+   * @param[in] work       Shared partition assignment. When omitted, creates a standalone
+   *                       assignment for the current GPU.
    */
   TableScanOperator(Catalog const* catalog,
                     std::string table_name,
-                    std::vector<SizeType> projection);
+                    std::vector<SizeType> projection,
+                    std::optional<ScanWork> work = std::nullopt);
 
   /**
    * @brief Emits the next partition.
@@ -73,7 +77,7 @@ class TableScanOperator : public Operator {
  private:
   std::vector<Table const*> partitions_;  ///< Cached partition pointers from the catalog.
   std::vector<SizeType> projection_;
-  std::atomic<SizeType> next_partition_{0};
+  ScanWork work_;
 };
 
 }  // namespace dbcompiler

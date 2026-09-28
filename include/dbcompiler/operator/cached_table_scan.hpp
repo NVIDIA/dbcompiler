@@ -15,6 +15,7 @@
 #include <dbcompiler/catalog.hpp>
 #include <dbcompiler/operator/base.hpp>
 #include <dbcompiler/runtime/device_input_cache.hpp>
+#include <dbcompiler/runtime/scan_work_queue.hpp>
 #include <dbcompiler/table/column.hpp>
 #include <dbcompiler/table/table.hpp>
 #include <dbcompiler/types.hpp>
@@ -23,7 +24,6 @@
 #include <rmm/resource_ref.hpp>
 
 #include <array>
-#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -93,13 +93,16 @@ class CachedTableScanOperator : public Operator {
    * @param[in] buffer_release_policies Cache policy for each projected column.
    * @param[in] cache                   Cache serving the copies. Must outlive all returned pins.
    * @param[in] escaping_pins           Escaping pins managed by the driver.
+   * @param[in] work                    Shared partition assignment. When omitted, creates a
+   *                                    standalone assignment for the current GPU.
    */
   CachedTableScanOperator(Catalog const* catalog,
                           std::string const& table_name,
                           std::vector<SizeType> projection,
                           std::vector<CachedBufferReleasePolicy> buffer_release_policies,
                           DeviceInputCache* cache,
-                          CachedColumnPinSet* escaping_pins);
+                          CachedColumnPinSet* escaping_pins,
+                          std::optional<ScanWork> work = std::nullopt);
 
   /**
    * @brief Emits the next partition.
@@ -130,7 +133,7 @@ class CachedTableScanOperator : public Operator {
   CachedColumnPinSet pipeline_retained_pins_;  ///< Released when the finalized scan is destroyed.
   CachedColumnPinSet streaming_pins_;
   CachedColumnPinSet* escaping_pins_;
-  std::atomic<SizeType> next_partition_{0};
+  ScanWork work_;
 };
 
 }  // namespace dbcompiler

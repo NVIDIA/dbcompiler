@@ -136,9 +136,9 @@ JoinBuildCodeContainer::JoinBuildCodeContainer(NvvmSource build_hasher, JoinBuil
 }
 
 void JoinBuildCodeContainer::resolve_kernels(LTOIRModule const& module)
-{ build_kernel_ = module.get_function("join_build_kernel"); }
+{ build_kernel_ = module.get_kernel("join_build_kernel"); }
 
-CUfunction JoinBuildCodeContainer::build_kernel() const { return build_kernel_; }
+CUfunction JoinBuildCodeContainer::build_kernel() const { return build_kernel_.get(); }
 
 // ---- JoinBuildOperator (shared base) ----
 

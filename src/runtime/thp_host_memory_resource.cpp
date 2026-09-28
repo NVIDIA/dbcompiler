@@ -10,8 +10,11 @@
  * its affiliates is strictly prohibited.
  */
 
+#include "host_memory_location.hpp"
+
 #include <dbcompiler/error.hpp>
 #include <dbcompiler/runtime/thp_host_memory_resource.hpp>
+#include <dbcompiler/runtime/topology.hpp>
 #include <dbcompiler/utilities/helper.hpp>
 #include <dbcompiler/utilities/parse.hpp>
 
@@ -31,36 +34,20 @@
 
 #include <algorithm>
 #include <cerrno>
-#include <charconv>
 #include <climits>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <filesystem>
 #include <fstream>
 #include <limits>
 #include <string>
-#include <string_view>
-#include <system_error>
 #include <utility>
 #include <vector>
 
 namespace dbcompiler {
 namespace {
-
-struct CpuNumaTopology {
-  // Physical IDs of NUMA nodes that contain CPUs and report nonzero memory.
-  std::vector<std::size_t> node_ids;
-  // Total memory reported by the nodes in node_ids, in bytes.
-  std::size_t memory_bytes = 0;
-  // Number of bits needed to cover every possible NUMA node, i.e. one plus the highest possible
-  // node ID.
-  // Note that storing the actual node count would be incorrect because IDs can be sparse. For IDs
-  // {0, 3}, the count is 2, but the mask requires 4 bits.
-  unsigned long node_mask_bit_count = 0;
-};
 
 struct CpuNumaBinding {
   // Bit mask of CPU-bearing NUMA nodes on which this process may allocate memory.
@@ -70,104 +57,10 @@ struct CpuNumaBinding {
   unsigned long syscall_maxnode;
 };
 
-// Parses a path of the form "/sys/devices/system/node/node<ID>" and writes its decimal ID to
-// `node_id`. Return true if the filename matches that form.
-bool parse_numa_node_id(std::filesystem::path const& path, std::size_t& node_id)
+CpuNumaBinding allowed_cpu_numa_binding(std::optional<CpuNumaNodeId> selected_node)
 {
-  std::string const name            = path.filename().string();
-  constexpr std::string_view prefix = "node";
-  if (!name.starts_with(prefix)) { return false; }
-
-  char const* const first = name.data() + prefix.size();
-  char const* const last  = name.data() + name.size();
-  auto const [end, error] = std::from_chars(first, last, node_id);
-  return error == std::errc{} && end == last;
-}
-
-// Returns one plus the highest NUMA node ID the kernel considers possible, or 0 if
-// /sys/devices/system/node/possible cannot be read. Possible nodes include offline ones, e.g. GPU
-// memory nodes on GH200 before the driver onlines their memory.
-unsigned long possible_numa_node_bit_count()
-{
-  std::ifstream possible_file{"/sys/devices/system/node/possible"};
-  std::string range_list;
-  std::getline(possible_file, range_list);
-
-  // The file holds an ascending range list such as "0-8", so the last number parsed is the
-  // highest possible node ID.
-  unsigned long highest_node_id = 0;
-  bool parsed_any               = false;
-  char const* cursor            = range_list.data();
-  char const* const last        = range_list.data() + range_list.size();
-  while (cursor != last) {
-    unsigned long node_id   = 0;
-    auto const [end, error] = std::from_chars(cursor, last, node_id);
-    if (error == std::errc{}) {
-      highest_node_id = std::max(highest_node_id, node_id);
-      parsed_any      = true;
-      cursor          = end;
-    } else {
-      ++cursor;
-    }
-  }
-  return parsed_any ? highest_node_id + 1 : 0;
-}
-
-// Returns the physical IDs and total memory of NUMA nodes that have CPUs.
-CpuNumaTopology cpu_numa_topology()
-{
-  namespace fs = std::filesystem;
-  std::error_code ec;
-  fs::path const node_root{"/sys/devices/system/node"};
-  if (!fs::is_directory(node_root, ec)) { return {}; }
-
-  CpuNumaTopology topology;
-  for (auto const& entry : fs::directory_iterator{node_root, ec}) {
-    std::size_t node_id = 0;
-    if (!parse_numa_node_id(entry.path(), node_id)) { continue; }
-    DBCOMPILER_EXPECTS(node_id < std::numeric_limits<unsigned long>::max(),
-                       "THPHostMemoryResource: NUMA node ID exceeds the supported mask range",
-                       SystemError);
-    // Track the highest node seen in sysfs as a fallback in case the "possible" file is absent.
-    // Sysfs only lists online nodes, so this alone may undercount. We use
-    // `possible_numa_node_bit_count` below.
-    topology.node_mask_bit_count =
-      std::max(topology.node_mask_bit_count, static_cast<unsigned long>(node_id + 1));
-
-    // Only include entries with a non-empty cpulist.
-    std::ifstream cpulist_file{entry.path() / "cpulist"};
-    std::string cpulist;
-    std::getline(cpulist_file, cpulist);
-    if (cpulist.empty()) { continue; }
-
-    std::ifstream meminfo_file{entry.path() / "meminfo"};
-    std::string line;
-    while (std::getline(meminfo_file, line)) {
-      unsigned long kb = 0;
-      // Per-node line format: "Node 0 MemTotal:       493539248 kB".
-      if (std::sscanf(line.c_str(), "Node %*d MemTotal: %lu kB", &kb) == 1) {
-        if (kb > 0) {
-          topology.node_ids.push_back(node_id);
-          topology.memory_bytes += static_cast<std::size_t>(kb) * 1024;
-        }
-        break;
-      }
-    }
-  }
-  DBCOMPILER_EXPECTS(!ec, "THPHostMemoryResource: cannot enumerate NUMA nodes", SystemError);
-
-  // The /sys/devices/system/node/node<ID> directories scanned above exist only for online nodes,
-  // so widen the bit count to cover every *possible* node. Otherwise, a mask may omit an offline
-  // node that the kernel still includes in its NUMA node range.
-  topology.node_mask_bit_count =
-    std::max(topology.node_mask_bit_count, possible_numa_node_bit_count());
-  return topology;
-}
-
-CpuNumaBinding allowed_cpu_numa_binding()
-{
-  CpuNumaTopology const topology = cpu_numa_topology();
-  DBCOMPILER_EXPECTS(topology.node_mask_bit_count > 0 && !topology.node_ids.empty(),
+  CpuNumaTopology const topology = discover_cpu_numa_topology();
+  DBCOMPILER_EXPECTS(topology.node_mask_bit_count > 0 && !topology.nodes.empty(),
                      "THPHostMemoryResource: cannot find a CPU-bearing NUMA node",
                      SystemError);
   DBCOMPILER_EXPECTS(topology.node_mask_bit_count < std::numeric_limits<unsigned long>::max(),
@@ -195,11 +88,13 @@ CpuNumaBinding allowed_cpu_numa_binding()
       std::strerror(errno)};
   }
 
-  // Next, we intersects `allowed_node_mask` with `topology.node_ids` to get the CPU-bearing NUMA
+  // Next, we intersects `allowed_node_mask` with `topology.nodes` to get the CPU-bearing NUMA
   // nodes.
   std::vector<unsigned long> cpu_node_mask(num_mask_words, 0);
   bool has_allowed_cpu_node = false;
-  for (std::size_t const node_id : topology.node_ids) {
+  for (CpuNumaNode const& node : topology.nodes) {
+    if (selected_node.has_value() && node.id != *selected_node) { continue; }
+    std::size_t const node_id  = static_cast<std::size_t>(node.id.value);
     std::size_t const word_idx = node_id / bits_per_mask_word;
     unsigned long const bit    = 1UL << (node_id % bits_per_mask_word);
     if ((allowed_node_mask[word_idx] & bit) == 0) { continue; }
@@ -207,7 +102,7 @@ CpuNumaBinding allowed_cpu_numa_binding()
     has_allowed_cpu_node = true;
   }
   DBCOMPILER_EXPECTS(has_allowed_cpu_node,
-                     "THPHostMemoryResource: no CPU-bearing NUMA node is allowed by this process",
+                     "THPHostMemoryResource: requested CPU NUMA node is unavailable or not allowed",
                      SystemError);
   return {std::move(cpu_node_mask), syscall_maxnode};
 }
@@ -289,22 +184,48 @@ THPHostMemoryResource::THPHostMemoryResource(std::size_t huge_page_size)
 {
   DBCOMPILER_EXPECTS(huge_page_size_ > 0 && (huge_page_size_ & (huge_page_size_ - 1)) == 0,
                      "THPHostMemoryResource: huge_page_size must be a positive power of two");
+  long const page_size = ::sysconf(_SC_PAGESIZE);
+  DBCOMPILER_EXPECTS(page_size > 0 && huge_page_size_ >= static_cast<std::size_t>(page_size) &&
+                       huge_page_size_ <= std::numeric_limits<std::size_t>::max() / 2,
+                     "THPHostMemoryResource: alignment must cover a system page and fit size_t");
   std::fprintf(stderr,
                "[dbcompiler] THPHostMemoryResource: using THP huge-page size of %zu bytes\n",
                huge_page_size_);
+}
+
+THPHostMemoryResource::THPHostMemoryResource(CpuNumaNodeId node,
+                                             std::size_t huge_page_size,
+                                             bool force_registration)
+  : THPHostMemoryResource{huge_page_size == 0 ? detect_thp_pmd_size() : huge_page_size}
+{
+  DBCOMPILER_EXPECTS(node.value >= 0, "THPHostMemoryResource: invalid CPU NUMA node");
+  node_                       = node;
+  cuda_registration_required_ = cuda_registration_required_ || force_registration;
+  static_cast<void>(allowed_cpu_numa_binding(node_));
 }
 
 void* THPHostMemoryResource::do_allocate(std::size_t bytes, rmm::cuda_stream_view /*stream*/)
 {
   if (bytes == 0) { return nullptr; }
 
-  CpuNumaBinding const binding = allowed_cpu_numa_binding();
+  CpuNumaBinding const binding = allowed_cpu_numa_binding(node_);
 
-  // aligned_alloc requires the size to be a multiple of the alignment, and THP needs whole-page
-  // regions, so round the request up to a multiple of the huge-page size.
-  std::size_t const size = align_up(bytes, huge_page_size_);
-  void* ptr              = std::aligned_alloc(huge_page_size_, size);
-  DBCOMPILER_EXPECTS(ptr != nullptr, "THPHostMemoryResource: aligned_alloc failed", SystemError);
+  // A fresh mapping cannot reuse pages previously faulted on another NUMA node. Trim its ends
+  // to obtain huge-page alignment before binding and populating any pages.
+  DBCOMPILER_EXPECTS(bytes <= std::numeric_limits<std::size_t>::max() - 2 * huge_page_size_,
+                     "THPHostMemoryResource: allocation size overflow");
+  std::size_t const size          = align_up(bytes, huge_page_size_);
+  std::size_t const mapping_bytes = size + huge_page_size_;
+  void* const mapping =
+    ::mmap(nullptr, mapping_bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  DBCOMPILER_EXPECTS(mapping != MAP_FAILED, "THPHostMemoryResource: mmap failed", SystemError);
+  std::uintptr_t const base    = reinterpret_cast<std::uintptr_t>(mapping);
+  std::uintptr_t const aligned = align_up(base, huge_page_size_);
+  void* ptr                    = reinterpret_cast<void*>(aligned);
+  std::size_t const prefix     = aligned - base;
+  if (prefix != 0) { ::munmap(mapping, prefix); }
+  std::size_t const suffix = mapping_bytes - prefix - size;
+  if (suffix != 0) { ::munmap(reinterpret_cast<void*>(aligned + size), suffix); }
 
   // Bind the untouched mapping to CPU-bearing nodes. MPOL_BIND is strict: if those nodes cannot
   // supply the pages, population fails instead of falling back to a GPU-memory NUMA node.
@@ -318,7 +239,7 @@ void* THPHostMemoryResource::do_allocate(std::size_t bytes, rmm::cuda_stream_vie
                                      0UL);
   if (bind_status != 0) {
     int const bind_errno = errno;
-    std::free(ptr);
+    ::munmap(ptr, size);
     throw SystemError{std::string{"THPHostMemoryResource: mbind(MPOL_BIND) failed: "} +
                       std::strerror(bind_errno)};
   }
@@ -328,24 +249,25 @@ void* THPHostMemoryResource::do_allocate(std::size_t bytes, rmm::cuda_stream_vie
   // MADV_POPULATE_WRITE requires Linux 5.14 / glibc 2.35.
   if (::madvise(ptr, size, MADV_HUGEPAGE) != 0) {
     int const advise_errno = errno;
-    std::free(ptr);
+    ::munmap(ptr, size);
     throw SystemError{std::string{"THPHostMemoryResource: MADV_HUGEPAGE failed: "} +
                       std::strerror(advise_errno)};
   }
   if (::madvise(ptr, size, MADV_POPULATE_WRITE) != 0) {
     int const advise_errno = errno;
-    std::free(ptr);
+    ::munmap(ptr, size);
     throw SystemError{std::string{"THPHostMemoryResource: MADV_POPULATE_WRITE failed under "
                                   "CPU NUMA binding: "} +
                       std::strerror(advise_errno)};
   }
 
   if (cuda_registration_required_) {
-    // Devices without ATS need the host pages pinned and mapped into their address space.
-    cudaError_t const register_status = cudaHostRegister(ptr, size, cudaHostRegisterMapped);
+    // Devices without ATS need pinned pages mapped for every CUDA context in the process.
+    cudaError_t const register_status =
+      cudaHostRegister(ptr, size, cudaHostRegisterMapped | cudaHostRegisterPortable);
     if (register_status != cudaSuccess) {
       cudaGetLastError();  // clear the error state so later calls are not poisoned
-      std::free(ptr);
+      ::munmap(ptr, size);
       throw CUDAError{std::string{"THPHostMemoryResource: cudaHostRegister failed: "} +
                       cudaGetErrorName(register_status) + " " +
                       cudaGetErrorString(register_status)};
@@ -357,14 +279,14 @@ void* THPHostMemoryResource::do_allocate(std::size_t bytes, rmm::cuda_stream_vie
     if (device_ptr_status != cudaSuccess) {
       cudaGetLastError();
       cudaHostUnregister(ptr);
-      std::free(ptr);
+      ::munmap(ptr, size);
       throw CUDAError{std::string{"THPHostMemoryResource: cudaHostGetDevicePointer failed: "} +
                       cudaGetErrorName(device_ptr_status) + " " +
                       cudaGetErrorString(device_ptr_status)};
     }
     if (device_ptr != ptr) {
       cudaHostUnregister(ptr);
-      std::free(ptr);
+      ::munmap(ptr, size);
       throw SystemError{
         "THPHostMemoryResource: registered host pointer is not device-addressable at "
         "the same address (likely because the system does not support UVA)"};
@@ -385,32 +307,43 @@ void* THPHostMemoryResource::do_allocate(std::size_t bytes, rmm::cuda_stream_vie
                  size);
   }
 
+  if (node_.has_value()) {
+    try {
+      detail::register_host_memory(ptr, size, *node_);
+    } catch (...) {
+      if (cuda_registration_required_) { cudaHostUnregister(ptr); }
+      ::munmap(ptr, size);
+      throw;
+    }
+  }
   return ptr;
 }
 
 void THPHostMemoryResource::do_deallocate(void* ptr,
-                                          std::size_t /*bytes*/,
+                                          std::size_t bytes,
                                           rmm::cuda_stream_view stream) noexcept
 {
   if (ptr == nullptr) { return; }
   // Synchronize the stream first to avoid a use-after-free.
   stream.synchronize_no_throw();
+  detail::unregister_host_memory(ptr);
   if (cuda_registration_required_) { cudaHostUnregister(ptr); }
-  std::free(ptr);
+  ::munmap(ptr, align_up(bytes, huge_page_size_));
 }
 
 bool THPHostMemoryResource::do_is_equal(rmm::mr::device_memory_resource const& other) const noexcept
 {
   THPHostMemoryResource const* other_resource = dynamic_cast<THPHostMemoryResource const*>(&other);
   // RMM equality means allocations from one resource can be deallocated by the other, not that the
-  // resources have identical allocation configuration. Deallocation only depends on whether the
-  // allocation was CUDA-registered: registered allocations must be unregistered before `free`,
-  // while ATS/page-table allocations must not.
+  // resources have identical allocation configuration. Deallocation needs the same registration
+  // mode and rounding alignment so it unregisters and unmaps exactly the allocated region.
   return other_resource != nullptr &&
-         cuda_registration_required_ == other_resource->cuda_registration_required_;
+         cuda_registration_required_ == other_resource->cuda_registration_required_ &&
+         huge_page_size_ == other_resource->huge_page_size_;
 }
 
-std::size_t host_memory_pool_size(std::size_t allocation_alignment)
+std::size_t host_memory_pool_size(std::size_t allocation_alignment,
+                                  std::optional<CpuNumaNodeId> node)
 {
   // RMM pool sizes must be 256 B-aligned; upstream THP allocations also need whole-page multiples.
   constexpr std::size_t pool_memory_alignment = 256;
@@ -428,7 +361,16 @@ std::size_t host_memory_pool_size(std::size_t allocation_alignment)
   // A coherent GPU's memory appears as a CPU-less NUMA node, so summing only CPU-bearing nodes
   // separates host RAM from device memory. Fall back to the system-wide total when NUMA sysfs is
   // absent.
-  std::size_t host_bytes = cpu_numa_topology().memory_bytes;
+  CpuNumaTopology const topology = discover_cpu_numa_topology();
+  std::size_t host_bytes         = topology.memory_bytes();
+  if (node.has_value()) {
+    auto const found =
+      std::find_if(topology.nodes.begin(), topology.nodes.end(), [&](CpuNumaNode const& candidate) {
+        return candidate.id == *node;
+      });
+    DBCOMPILER_EXPECTS(found != topology.nodes.end(), "Unknown CPU NUMA node");
+    host_bytes = found->memory_bytes;
+  }
   if (host_bytes == 0) {
     long const num_pages = sysconf(_SC_PHYS_PAGES);
     long const page_size = sysconf(_SC_PAGE_SIZE);

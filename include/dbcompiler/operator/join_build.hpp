@@ -74,7 +74,7 @@ class JoinBuildCodeContainer : public CodeContainer {
  private:
   void resolve_kernels(LTOIRModule const& module);
 
-  CUfunction build_kernel_{};
+  DeviceKernel build_kernel_{};
 };
 
 /**

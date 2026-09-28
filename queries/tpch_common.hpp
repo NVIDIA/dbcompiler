@@ -29,6 +29,10 @@
 #include <string>
 #include <vector>
 
+namespace dbcompiler::io {
+class IOCache;
+}
+
 namespace dbcompiler::queries {
 
 /// Device/default encoding with an optional host-resident override.
@@ -121,6 +125,7 @@ void register_tpch_table(Catalog* catalog,
   Catalog const* catalog,
   std::string const& table_name,
   std::vector<SizeType> projection,
-  std::optional<rmm::host_device_async_resource_ref> const& staging);
+  std::optional<rmm::host_device_async_resource_ref> const& staging,
+  dbcompiler::io::IOCache* io_cache = nullptr);
 
 }  // namespace dbcompiler::queries

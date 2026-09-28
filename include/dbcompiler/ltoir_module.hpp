@@ -12,13 +12,14 @@
 
 #pragma once
 
+#include <dbcompiler/runtime/memory_location.hpp>
 #include <dbcompiler/types.hpp>
 
 #include <cuda.h>
 
 #include <filesystem>
+#include <memory>
 #include <string>
-#include <utility>
 #include <vector>
 
 namespace dbcompiler {
@@ -36,6 +37,8 @@ struct JitTimings {
   size_t kernel_object_size;  ///< Total size of pre-compiled kernel objects in bytes
   size_t cubin_size;          ///< Size of the linked cubin in bytes
   size_t deduped_fragments;   ///< Fragments served from the batch FragmentCache instead of compiled
+  size_t link_count        = 0;  ///< Successful nvJitLink operations
+  size_t module_load_count = 0;  ///< Device-specific modules loaded from the shared cubin
 };
 
 /**
@@ -124,15 +127,36 @@ void initialize_jit_compiler();
  */
 [[nodiscard]] LTOIRFragment compile_to_ltoir(NvvmSource const& source);
 
+struct LinkedModuleState;
+struct KernelState;
+
 /**
- * @brief RAII wrapper for a JIT-compiled CUDA module built from NVRTC/libNVVM sources and
- * precompiled kernel objects.
+ * @brief A kernel with one CUDA function handle per prepared GPU.
  *
- * The module build has two phases: source compilation to LTO IR, then nvJitLink plus module load.
- * Callers that want a serial convenience path can pass sources directly to LTOIRModule. Callers
- * that compile sources on worker threads should first produce LTOIRFragment values with
- * compile_to_ltoir(), then pass those fragments to the linking constructor. The loaded module is
- * unloaded on destruction.
+ * The linked binary is shared. get() selects the handle for the calling thread's current device.
+ * Attributes set before execution are applied to every loaded copy. Keep configuration separate
+ * from execution so no function attributes change while kernels are running.
+ */
+class DeviceKernel {
+ public:
+  /// An empty handle represents an optional kernel that was not requested. get() returns null.
+  DeviceKernel() = default;
+  [[nodiscard]] CUfunction get() const;
+  void set_attribute(CUfunction_attribute attribute, int value);
+
+ private:
+  friend class LTOIRModule;
+  DeviceKernel(std::shared_ptr<LinkedModuleState> module, std::shared_ptr<KernelState> kernel);
+  std::shared_ptr<LinkedModuleState> module_;
+  std::shared_ptr<KernelState> kernel_;
+};
+
+/**
+ * @brief Links one cubin and loads a separate CUDA module on each prepared GPU.
+ *
+ * Constructors compile sources if necessary, link once, and load on the current device. prepare()
+ * reuses those binary bytes on other identical GPUs. DeviceKernel retains the linked binary and
+ * loaded modules. The last owner unloads every module on its owning device.
  */
 class LTOIRModule {
  public:
@@ -172,27 +196,20 @@ class LTOIRModule {
 
   ~LTOIRModule();
 
-  // Move-only: copying is deleted, moving transfers ownership of the CUmodule handle.
-  LTOIRModule(LTOIRModule const&)            = delete;
-  LTOIRModule& operator=(LTOIRModule const&) = delete;
+  LTOIRModule(LTOIRModule const&)                = delete;
+  LTOIRModule& operator=(LTOIRModule const&)     = delete;
+  LTOIRModule(LTOIRModule&&) noexcept            = default;
+  LTOIRModule& operator=(LTOIRModule&&) noexcept = default;
 
-  LTOIRModule(LTOIRModule&& other) noexcept
-    : module_{std::exchange(other.module_, nullptr)}, jit_timings_{other.jit_timings_}
-  {
-  }
+  /// Loads the already linked cubin and resolves kernels on this GPU, at most once.
+  /// Preserves the caller's selected device and never recompiles or relinks.
+  void prepare(GPUDeviceId device) const;
 
-  LTOIRModule& operator=(LTOIRModule&& other) noexcept
-  {
-    if (this != &other) {
-      if (module_) { cuModuleUnload(module_); }
-      module_      = std::exchange(other.module_, nullptr);
-      jit_timings_ = other.jit_timings_;
-    }
-    return *this;
-  }
+  /// Registers a kernel for preparation on other GPUs as well as the current device.
+  [[nodiscard]] DeviceKernel get_kernel(char const* name) const;
 
   /**
-   * @brief Looks up a kernel function by name in the loaded module.
+   * @brief Looks up a kernel function on the current, already prepared device.
    *
    * @param[in] name The kernel function name
    * @return The CUfunction handle
@@ -202,11 +219,10 @@ class LTOIRModule {
   /**
    * @brief Returns the JIT compilation timing breakdown.
    */
-  [[nodiscard]] JitTimings const& jit_timings() const;
+  [[nodiscard]] JitTimings jit_timings() const;
 
  private:
-  CUmodule module_{};
-  JitTimings jit_timings_{};
+  std::shared_ptr<LinkedModuleState> state_;
 };
 
 }  // namespace dbcompiler

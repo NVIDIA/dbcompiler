@@ -36,7 +36,7 @@ class PreaggregatedGroupJoinProbeCodeContainer : public CodeContainer {
   [[nodiscard]] SizeType max_dynamic_smem_bytes() const;
 
  private:
-  CUfunction probe_kernel_{};
+  DeviceKernel probe_kernel_{};
   std::vector<SizeType> preload_columns_;
   SizeType max_dynamic_smem_bytes_{};
 };

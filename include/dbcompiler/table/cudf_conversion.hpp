@@ -28,6 +28,8 @@
 
 namespace dbcompiler {
 
+class GPURuntime;
+
 /**
  * @brief Maps a dbcompiler `DataType` to the cudf `data_type` that `from_cudf`/`to_cudf` use as the
  * canonical equivalent.
@@ -142,6 +144,17 @@ std::unique_ptr<Table> from_cudf(std::unique_ptr<cudf::table> cudf_table,
 std::unique_ptr<cudf::table> to_cudf(std::unique_ptr<Table> table,
                                      rmm::cuda_stream_view stream,
                                      rmm::device_async_resource_ref mr,
+                                     std::optional<SizeType> row_limit = std::nullopt);
+
+/**
+ * @brief Converts on the producing runtime and returns a ready cudf table.
+ *
+ * The result is ready on return. Both conversion and its eventual release select the runtime's
+ * device and restore the caller's selection. The runtime must outlive the returned table and any
+ * columns moved out of it.
+ */
+std::shared_ptr<cudf::table> to_cudf(std::unique_ptr<Table> table,
+                                     GPURuntime& runtime,
                                      std::optional<SizeType> row_limit = std::nullopt);
 
 }  // namespace dbcompiler

@@ -240,12 +240,8 @@ std::unique_ptr<Column> Column::create_fixed_width_column(DataType type,
 
 std::unique_ptr<Column> Column::view() const
 {
-  return std::make_unique<Column>(type_,
-                                  num_rows_,
-                                  data_.view(),
-                                  Buffer{validity(), validity_size(), validity_.memory_resource()},
-                                  Buffer{varlen(), varlen_size(), varlen_.memory_resource()},
-                                  pos_list_);
+  return std::make_unique<Column>(
+    type_, num_rows_, data_.view(), validity_.view(), varlen_.view(), pos_list_);
 }
 
 void* Column::mutable_data()

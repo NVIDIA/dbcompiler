@@ -11,15 +11,18 @@
  */
 
 #include <dbcompiler/error.hpp>
+#include <dbcompiler/runtime/gpu_runtime.hpp>
 #include <dbcompiler/table/cudf_conversion.hpp>
 #include <dbcompiler/table/null_mask.hpp>
 #include <dbcompiler/table/string_conversion.hpp>
+#include <dbcompiler/utilities/device.hpp>
 
 #include <cudf/column/column.hpp>
 #include <cudf/column/column_factories.hpp>
 #include <cudf/types.hpp>
 #include <cudf/utilities/traits.hpp>
 
+#include <rmm/cuda_device.hpp>
 #include <rmm/cuda_stream_view.hpp>
 #include <rmm/device_buffer.hpp>
 #include <rmm/resource_ref.hpp>
@@ -296,6 +299,23 @@ std::unique_ptr<cudf::table> to_cudf(std::unique_ptr<Table> table,
   }
 
   return std::make_unique<cudf::table>(std::move(cudf_columns));
+}
+
+std::shared_ptr<cudf::table> to_cudf(std::unique_ptr<Table> table,
+                                     GPURuntime& runtime,
+                                     std::optional<SizeType> row_limit)
+{
+  auto execution = runtime.acquire_execution();
+  CUDADeviceGuard const guard{runtime.device()};
+  std::unique_ptr<cudf::table> result =
+    to_cudf(std::move(table), runtime.stream(), runtime.mr(), row_limit);
+  runtime.synchronize();
+  GPUDeviceId const device = runtime.device();
+  return std::shared_ptr<cudf::table>{
+    result.release(), [device](cudf::table* output) {
+      rmm::cuda_set_device_raii const release_guard{rmm::cuda_device_id{device.value}};
+      delete output;
+    }};
 }
 
 }  // namespace dbcompiler

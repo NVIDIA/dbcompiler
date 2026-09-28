@@ -12,9 +12,30 @@
 
 #pragma once
 
+#include <dbcompiler/runtime/memory_location.hpp>
+
 #include <cuda.h>
 
 namespace dbcompiler {
+
+class DeviceKernel;
+
+/**
+ * @brief Selects and initializes a CUDA device, restoring the caller's device on destruction.
+ *
+ * Invalid IDs and CUDA selection failures throw. Selection is explicit even when cudaGetDevice
+ * already reports the requested ID, so a fresh worker also gets a current CUDA context.
+ */
+class CUDADeviceGuard {
+ public:
+  explicit CUDADeviceGuard(GPUDeviceId device);
+  ~CUDADeviceGuard() noexcept;
+  CUDADeviceGuard(CUDADeviceGuard const&)            = delete;
+  CUDADeviceGuard& operator=(CUDADeviceGuard const&) = delete;
+
+ private:
+  int previous_device_ = 0;
+};
 
 /**
  * @brief Returns the maximum shared memory available per streaming multiprocessor.
@@ -74,5 +95,8 @@ namespace dbcompiler {
  *         meets or exceeds the opt-in limit, in which case nothing is set).
  */
 int set_max_dynamic_shared_memory(CUfunction function);
+
+/// Records the same opt-in on every GPU copy of this kernel.
+int set_max_dynamic_shared_memory(DeviceKernel& kernel);
 
 }  // namespace dbcompiler

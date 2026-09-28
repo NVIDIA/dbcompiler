@@ -11,6 +11,7 @@
  */
 
 #include <dbcompiler/error.hpp>
+#include <dbcompiler/ltoir_module.hpp>
 #include <dbcompiler/utilities/device.hpp>
 
 #include <cuda_runtime.h>
@@ -18,6 +19,22 @@
 #include <cmath>
 
 namespace dbcompiler {
+
+CUDADeviceGuard::CUDADeviceGuard(GPUDeviceId device)
+{
+  int device_count = 0;
+  DBCOMPILER_CUDA_TRY(cudaGetDeviceCount(&device_count));
+  DBCOMPILER_EXPECTS(device.value >= 0 && device.value < device_count, "Invalid CUDA device ID");
+  DBCOMPILER_CUDA_TRY(cudaGetDevice(&previous_device_));
+  cudaError_t const status = cudaSetDevice(device.value);
+  if (status != cudaSuccess) {
+    static_cast<void>(cudaGetLastError());
+    static_cast<void>(cudaSetDevice(previous_device_));
+    DBCOMPILER_CUDA_TRY(status);
+  }
+}
+
+CUDADeviceGuard::~CUDADeviceGuard() noexcept { static_cast<void>(cudaSetDevice(previous_device_)); }
 
 int max_shared_memory_per_sm()
 {
@@ -81,6 +98,17 @@ int set_max_dynamic_shared_memory(CUfunction function)
   if (max_dynamic_shared <= 0) { return 0; }
   DBCOMPILER_CU_TRY(cuFuncSetAttribute(
     function, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, max_dynamic_shared));
+  return max_dynamic_shared;
+}
+
+int set_max_dynamic_shared_memory(DeviceKernel& kernel)
+{
+  int static_shared = 0;
+  DBCOMPILER_CU_TRY(
+    cuFuncGetAttribute(&static_shared, CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES, kernel.get()));
+  int const max_dynamic_shared = max_shared_memory_per_block_optin() - static_shared;
+  if (max_dynamic_shared <= 0) { return 0; }
+  kernel.set_attribute(CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, max_dynamic_shared);
   return max_dynamic_shared;
 }
 

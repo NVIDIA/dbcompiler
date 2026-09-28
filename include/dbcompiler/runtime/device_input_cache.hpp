@@ -241,6 +241,11 @@ class DeviceInputCache {
 
  private:
   friend class CachedDeviceColumnHandle;
+  friend class CompiledQuery;
+
+  // The compatibility driver retires its workers after a run. Keep cached allocations on the
+  // caller's longer-lived stream. Reader events remain available for eviction ordering.
+  void retarget_unpinned_entries(rmm::cuda_stream_view stream) noexcept;
 
   /// Drops the pin a handle holds on `entry` after ordering release behind work on `stream`.
   void release_pin(detail::DeviceInputCacheEntry* entry, rmm::cuda_stream_view stream) noexcept;

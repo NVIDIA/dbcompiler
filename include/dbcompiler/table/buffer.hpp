@@ -12,6 +12,8 @@
 
 #pragma once
 
+#include <dbcompiler/runtime/memory_location.hpp>
+
 #include <rmm/cuda_stream_view.hpp>
 #include <rmm/device_buffer.hpp>
 #include <rmm/mr/per_device_resource.hpp>
@@ -23,7 +25,7 @@
 namespace dbcompiler {
 
 /**
- * @brief A device-memory buffer that is owning, non-owning, or empty.
+ * @brief A GPU-accessible buffer that is owning, non-owning, or empty.
  *
  * For non-owning buffers, the caller must ensure the pointed-to memory outlives this
  * Buffer.
@@ -50,12 +52,23 @@ class Buffer {
    * `std::unique_ptr<rmm::device_buffer>` directly to any function or constructor that takes a
    * `Buffer` parameter.
    *
+   * Placement is identified once from the allocation, independently of the current device.
+   * Node-bound engine host allocations preserve their NUMA home, including pool suballocations.
+   * Other host storage has an unspecified home. Managed memory throws NotImplementedError.
+   *
    * @param[in] storage     Owning device storage.
    */
   Buffer(std::unique_ptr<rmm::device_buffer> storage);  // NOLINT(google-explicit-constructor)
 
   /**
-   * @brief Construct a non-owning buffer from a raw device pointer.
+   * @brief Takes ownership of storage with placement supplied by its allocation context.
+   *
+   * The caller must supply the allocation's actual location. Null storage has no location.
+   */
+  Buffer(std::unique_ptr<rmm::device_buffer> storage, MemoryLocation location);
+
+  /**
+   * @brief Imports a non-owning buffer and identifies its placement from the pointer.
    *
    * The caller must ensure the pointed-to memory outlives this Buffer.
    *
@@ -65,6 +78,17 @@ class Buffer {
    * @param[in] mr          Memory resource `data` resides on.
    */
   Buffer(void const* data, std::size_t size, rmm::device_async_resource_ref mr);
+
+  /**
+   * @brief Borrows storage with an established location, without querying CUDA.
+   *
+   * The caller must supply the actual location and keep the storage alive. Use view() or slice()
+   * when borrowing another Buffer so placement follows the source.
+   */
+  Buffer(void const* data,
+         std::size_t size,
+         rmm::device_async_resource_ref mr,
+         MemoryLocation location);
 
   /**
    * @brief Move operations. The moved-from buffer is reset to the empty state.
@@ -91,6 +115,19 @@ class Buffer {
    * @brief Returns the memory resource the buffer's bytes reside on.
    */
   [[nodiscard]] rmm::device_async_resource_ref memory_resource() const { return mr_; }
+
+  /// Returns physical placement, independently of the resource and which GPUs can read it.
+  [[nodiscard]] MemoryLocation location() const { return location_; }
+
+  /// Borrows this buffer's bytes, preserving placement. The source storage must remain alive.
+  [[nodiscard]] Buffer view() const;
+
+  /**
+   * @brief Borrows a byte range, preserving placement. A zero-byte slice is empty.
+   *
+   * The source storage must remain alive. Throws LogicError for an out-of-bounds range.
+   */
+  [[nodiscard]] Buffer slice(std::size_t offset, std::size_t bytes) const;
 
   /**
    * @brief Returns whether this buffer owns its storage.
@@ -135,6 +172,7 @@ class Buffer {
   std::size_t size_ = 0;
   /// Resource `data_` resides on.
   rmm::device_async_resource_ref mr_ = rmm::mr::get_current_device_resource_ref();
+  MemoryLocation location_;
 };
 
 }  // namespace dbcompiler

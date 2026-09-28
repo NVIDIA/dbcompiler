@@ -1,0 +1,73 @@
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights
+ * reserved. SPDX-License-Identifier: LicenseRef-NvidiaProprietary
+ *
+ * NVIDIA CORPORATION, its affiliates and licensors retain all intellectual
+ * property and proprietary rights in and to this material, related
+ * documentation and any modifications thereto. Any use, reproduction,
+ * disclosure or distribution of this material and related documentation
+ * without an express license agreement from NVIDIA CORPORATION or
+ * its affiliates is strictly prohibited.
+ */
+
+#pragma once
+
+#include <dbcompiler/runtime/topology.hpp>
+#include <dbcompiler/types.hpp>
+
+#include <atomic>
+#include <cstddef>
+#include <map>
+#include <memory>
+#include <optional>
+#include <span>
+#include <string>
+#include <vector>
+
+namespace dbcompiler {
+class Catalog;
+
+/// Shared partition list and claim cursor for one logical scan at one memory location.
+/// Exhaustion means that all partitions were assigned, not that GPU work has completed.
+class ScanWorkQueue {
+ public:
+  explicit ScanWorkQueue(std::vector<SizeType> partitions);
+  [[nodiscard]] std::optional<SizeType> claim();
+  [[nodiscard]] bool has_more() const;
+
+ private:
+  std::vector<SizeType> partitions_;
+  std::atomic<std::size_t> next_{0};
+};
+
+/// One scan instance's shared local-host queue and, when needed, its device-input queue.
+class ScanWork {
+ public:
+  explicit ScanWork(std::vector<std::shared_ptr<ScanWorkQueue>> queues);
+  [[nodiscard]] std::optional<SizeType> claim() const;
+  [[nodiscard]] bool has_more() const;
+
+ private:
+  std::vector<std::shared_ptr<ScanWorkQueue>> queues_;
+};
+
+/// Validates complete input coverage and creates queues for one logical scan in one query run.
+/// Instances near the same CPU node share its queue. Construct a new assignment for every logical
+/// scan and every execution. The topology argument also supports arrangements tested synthetically.
+class ScanWorkAssignment {
+ public:
+  ScanWorkAssignment(Catalog const& catalog,
+                     std::string const& table_name,
+                     std::span<GPUDeviceId const> devices,
+                     MachineTopology const& topology);
+  [[nodiscard]] ScanWork for_device(GPUDeviceId device) const;
+
+ private:
+  std::map<int, std::optional<CpuNumaNodeId>> homes_;
+  std::map<int, std::shared_ptr<ScanWorkQueue>> host_queues_;
+  std::map<int, std::shared_ptr<ScanWorkQueue>> device_queues_;
+};
+
+/// Creates a fresh single-GPU assignment for standalone scan operators on the current device.
+[[nodiscard]] ScanWork local_scan_work(Catalog const& catalog, std::string const& table_name);
+}  // namespace dbcompiler

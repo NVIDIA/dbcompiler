@@ -686,18 +686,19 @@ int main(int argc, char** argv)
       &right_build_col0_code, {1u}, {DataType{DataType::STRING}}, /*bloom=*/true));
     {
       // After scan: n_nationkey(0), n_name(1).
-      std::unique_ptr<Operator> scan =
-        dbcompiler::queries::make_tpch_scan(&catalog, "nation", {0u, 1u}, memory_resources.staging);
+      std::unique_ptr<Operator> scan = dbcompiler::queries::make_tpch_scan(
+        &catalog, "nation", {0u, 1u}, memory_resources.staging, memory_resources.io_cache);
       Operator* pipeline[] = {scan.get(), build_nation.get()};
       // Build a hash map keyed by n_nationkey.
-      dbcompiler::queries::execute_pipeline(pipeline, cmd_arguments->num_threads, stream, mr);
+      dbcompiler::queries::execute_pipeline(
+        pipeline, cmd_arguments->num_threads, stream, *memory_resources.runtime);
     }
 
     JoinBuildConcatenateOperator build_part(&right_build_col0_code, {}, {}, /*bloom=*/true);
     {
       // After scan: p_partkey(0), p_name(1).
-      std::unique_ptr<Operator> scan =
-        dbcompiler::queries::make_tpch_scan(&catalog, "part", {0u, 1u}, memory_resources.staging);
+      std::unique_ptr<Operator> scan = dbcompiler::queries::make_tpch_scan(
+        &catalog, "part", {0u, 1u}, memory_resources.staging, memory_resources.io_cache);
       MaterializeOperator relocate_part_name(
         /*relocation_requests=*/
         {{.column_idx = 1u, .buffers = dbcompiler::data_buffer | dbcompiler::varlen_buffer}},
@@ -715,7 +716,8 @@ int main(int argc, char** argv)
       Operator* pipeline[] = {
         scan.get(), &relocate_part_name, &filter, &project, &materialize, &build_part};
       // Build a hash map keyed by p_partkey.
-      dbcompiler::queries::execute_pipeline(pipeline, cmd_arguments->num_threads, stream, mr);
+      dbcompiler::queries::execute_pipeline(
+        pipeline, cmd_arguments->num_threads, stream, *memory_resources.runtime);
     }
 
     JoinBuildConcatenateOperator build_supplier(
@@ -723,7 +725,7 @@ int main(int argc, char** argv)
     {
       // After scan: s_suppkey(0), s_nationkey(1).
       std::unique_ptr<Operator> scan = dbcompiler::queries::make_tpch_scan(
-        &catalog, "supplier", {0u, 1u}, memory_resources.staging);
+        &catalog, "supplier", {0u, 1u}, memory_resources.staging, memory_resources.io_cache);
       MaterializeOperator materialize(
         /*relocation_requests=*/{},
         /*materialize_requests=*/dbcompiler::build_materialize_requests(
@@ -732,7 +734,8 @@ int main(int argc, char** argv)
                                             dbcompiler::RowLayout::dense}));
       Operator* pipeline[] = {scan.get(), &materialize, &build_supplier};
       // Build a hash map keyed by s_suppkey.
-      dbcompiler::queries::execute_pipeline(pipeline, cmd_arguments->num_threads, stream, mr);
+      dbcompiler::queries::execute_pipeline(
+        pipeline, cmd_arguments->num_threads, stream, *memory_resources.runtime);
     }
 
     JoinBuildConcatenateOperator build_join2(
@@ -743,7 +746,7 @@ int main(int argc, char** argv)
     {
       // After scan: ps_suppkey(0), ps_partkey(1), ps_supplycost(2).
       std::unique_ptr<Operator> scan = dbcompiler::queries::make_tpch_scan(
-        &catalog, "partsupp", {0u, 1u, 2u}, memory_resources.staging);
+        &catalog, "partsupp", {0u, 1u, 2u}, memory_resources.staging, memory_resources.io_cache);
       // After join1: ps_suppkey(0), ps_partkey(1), ps_supplycost(2).
       DistinctKeyInnerJoinProbeOperator join1(&join1_code, &build_part);
       // After join2: ps_suppkey(0), ps_partkey(1), ps_supplycost(2), s_nationkey(3).
@@ -756,7 +759,8 @@ int main(int argc, char** argv)
                                             dbcompiler::RowLayout::dense}));
       Operator* pipeline[] = {scan.get(), &join1, &join2, &materialize, &build_join2};
       // Build a hash map keyed by (ps_suppkey, ps_partkey).
-      dbcompiler::queries::execute_pipeline(pipeline, cmd_arguments->num_threads, stream, mr);
+      dbcompiler::queries::execute_pipeline(
+        pipeline, cmd_arguments->num_threads, stream, *memory_resources.runtime);
     }
 
     JoinBuildConcatenateOperator build_join3(
@@ -772,8 +776,12 @@ int main(int argc, char** argv)
     {
       // After scan: l_suppkey(0), l_partkey(1), l_orderkey(2), l_extendedprice(3),
       // l_discount(4), l_quantity(5).
-      std::unique_ptr<Operator> scan = dbcompiler::queries::make_tpch_scan(
-        &catalog, "lineitem", {0u, 1u, 2u, 3u, 4u, 5u}, memory_resources.staging);
+      std::unique_ptr<Operator> scan =
+        dbcompiler::queries::make_tpch_scan(&catalog,
+                                            "lineitem",
+                                            {0u, 1u, 2u, 3u, 4u, 5u},
+                                            memory_resources.staging,
+                                            memory_resources.io_cache);
       // After join3: l_suppkey(0), l_partkey(1), l_orderkey(2), l_extendedprice(3),
       // l_discount(4), l_quantity(5), ps_supplycost(6), s_nationkey(7).
       DistinctKeyInnerJoinProbeOperator join3(&join3_code, &build_join2);
@@ -787,15 +795,16 @@ int main(int argc, char** argv)
           dbcompiler::MaterializationTarget{dbcompiler::AccessClass::plain,
                                             dbcompiler::RowLayout::dense}));
       Operator* pipeline[] = {scan.get(), &join3, &project, &materialize, &build_join3};
-      dbcompiler::queries::execute_pipeline(pipeline, cmd_arguments->num_threads, stream, mr);
+      dbcompiler::queries::execute_pipeline(
+        pipeline, cmd_arguments->num_threads, stream, *memory_resources.runtime);
     }
 
     GlobalGroupbyResultOperator global_groupby(
       &global_code, sum_state_size, {0u, 1u}, key_column_types, agg_column_types, false);
     {
       // After scan: o_orderkey(0), o_orderdate(1).
-      std::unique_ptr<Operator> scan =
-        dbcompiler::queries::make_tpch_scan(&catalog, "orders", {0u, 1u}, memory_resources.staging);
+      std::unique_ptr<Operator> scan = dbcompiler::queries::make_tpch_scan(
+        &catalog, "orders", {0u, 1u}, memory_resources.staging, memory_resources.io_cache);
       // After join4: o_orderkey(0), o_orderdate(1), l_extendedprice(2), l_discount(3),
       // l_quantity(4), ps_supplycost(5), s_nationkey(6).
       GenericInnerJoinProbeOperator join4(&join4_code, &build_join3);
@@ -816,7 +825,8 @@ int main(int argc, char** argv)
         &local_code, sum_state_size, {6u, 0u}, key_column_types, agg_column_types);
       Operator* pipeline[] = {
         scan.get(), &join4, &join5, &project, &materialize, &local_groupby, &global_groupby};
-      dbcompiler::queries::execute_pipeline(pipeline, cmd_arguments->num_threads, stream, mr);
+      dbcompiler::queries::execute_pipeline(
+        pipeline, cmd_arguments->num_threads, stream, *memory_resources.runtime);
     }
 
     // ORDER BY nation ASC, o_year DESC.

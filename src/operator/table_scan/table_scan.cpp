@@ -19,8 +19,9 @@ namespace dbcompiler {
 
 TableScanOperator::TableScanOperator(Catalog const* catalog,
                                      std::string table_name,
-                                     std::vector<SizeType> projection)
-  : projection_(std::move(projection))
+                                     std::vector<SizeType> projection,
+                                     std::optional<ScanWork> work)
+  : projection_(std::move(projection)), work_{std::vector<std::shared_ptr<ScanWorkQueue>>{}}
 {
   DBCOMPILER_EXPECTS(catalog != nullptr, "TableScanOperator: catalog must not be null");
   DBCOMPILER_EXPECTS(!projection_.empty(), "TableScanOperator: projection must be non-empty");
@@ -31,6 +32,8 @@ TableScanOperator::TableScanOperator(Catalog const* catalog,
   for (auto const col_idx : projection_) {
     DBCOMPILER_EXPECTS(col_idx < num_columns, "TableScanOperator: projection index out of range");
   }
+
+  work_ = work.has_value() ? std::move(*work) : local_scan_work(*catalog, table_name);
 
   auto const& source_partitions = catalog->get_partitions(table_name);
   partitions_.reserve(source_partitions.size());
@@ -47,15 +50,16 @@ OperatorState TableScanOperator::execute(std::unique_ptr<Table> input,
   DBCOMPILER_EXPECTS(input == nullptr,
                      "TableScanOperator::execute: input must be null (source operator)");
 
-  auto const partition_idx = next_partition_.fetch_add(1, std::memory_order_relaxed);
-  if (partition_idx >= partitions_.size()) {
+  auto const partition_idx = work_.claim();
+  if (!partition_idx.has_value()) {
     output = nullptr;
     return OperatorState::finished;
   }
 
-  output = partitions_[partition_idx]->view(projection_);
-  return partition_idx + 1 < partitions_.size() ? OperatorState::has_more_output
-                                                : OperatorState::finished;
+  DBCOMPILER_EXPECTS(*partition_idx < partitions_.size(), "Scan queue partition exceeds input");
+
+  output = partitions_[*partition_idx]->view(projection_);
+  return work_.has_more() ? OperatorState::has_more_output : OperatorState::finished;
 }
 
 }  // namespace dbcompiler

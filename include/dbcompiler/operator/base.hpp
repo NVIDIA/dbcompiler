@@ -173,6 +173,9 @@ class LinkUnit {
    */
   void compile();
 
+  /// Prepares device-specific modules and handles without compiling or linking again.
+  void prepare(GPUDeviceId device) const;
+
   /**
    * @brief Returns true once the unit is linked and resolved.
    */
@@ -181,7 +184,7 @@ class LinkUnit {
   /**
    * @brief Returns the JIT compilation timing breakdown. Only valid once compiled.
    */
-  [[nodiscard]] JitTimings const& jit_timings() const;
+  [[nodiscard]] JitTimings jit_timings() const;
 
  private:
   // compile_in_parallel drives the per-source tasks below directly instead of calling compile().
@@ -237,6 +240,9 @@ class CodeContainer {
    * containers may be compiled concurrently on separate host threads.
    */
   void compile();
+
+  /// Prepares device-specific modules and handles without compiling or linking again.
+  void prepare(GPUDeviceId device) const;
 
   /**
    * @brief Returns true once every link unit is compiled.

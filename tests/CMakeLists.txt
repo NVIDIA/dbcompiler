@@ -151,6 +151,14 @@ add_executable(io_cache_test io_cache_test.cpp)
 target_link_libraries(io_cache_test PRIVATE dbcompiler GTest::gtest_main)
 gtest_discover_tests(io_cache_test WORKING_DIRECTORY ${CMAKE_RUNTIME_OUTPUT_DIRECTORY})
 
+add_executable(topology_test topology_test.cpp)
+target_link_libraries(topology_test PRIVATE dbcompiler GTest::gtest_main)
+gtest_discover_tests(topology_test WORKING_DIRECTORY ${CMAKE_RUNTIME_OUTPUT_DIRECTORY})
+
+add_executable(memory_location_test memory_location_test.cpp)
+target_link_libraries(memory_location_test PRIVATE dbcompiler GTest::gtest_main)
+gtest_discover_tests(memory_location_test WORKING_DIRECTORY ${CMAKE_RUNTIME_OUTPUT_DIRECTORY})
+
 add_executable(thp_host_memory_resource_test thp_host_memory_resource_test.cpp)
 target_link_libraries(thp_host_memory_resource_test PRIVATE dbcompiler GTest::gtest_main)
 gtest_discover_tests(thp_host_memory_resource_test
@@ -230,3 +238,11 @@ gtest_discover_tests(execute_test WORKING_DIRECTORY ${CMAKE_RUNTIME_OUTPUT_DIREC
 add_executable(pipeline_lifetime_test pipeline_lifetime_test.cpp)
 target_link_libraries(pipeline_lifetime_test PRIVATE dbcompiler GTest::gtest_main)
 gtest_discover_tests(pipeline_lifetime_test WORKING_DIRECTORY ${CMAKE_RUNTIME_OUTPUT_DIRECTORY})
+
+add_executable(gpu_runtime_test gpu_runtime_test.cpp)
+target_link_libraries(gpu_runtime_test PRIVATE dbcompiler GTest::gtest_main)
+gtest_discover_tests(gpu_runtime_test WORKING_DIRECTORY ${CMAKE_RUNTIME_OUTPUT_DIRECTORY})
+
+add_executable(numa_runtime_test numa_runtime_test.cpp)
+target_link_libraries(numa_runtime_test PRIVATE dbcompiler GTest::gtest_main)
+gtest_discover_tests(numa_runtime_test WORKING_DIRECTORY ${CMAKE_RUNTIME_OUTPUT_DIRECTORY})

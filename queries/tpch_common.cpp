@@ -250,7 +250,8 @@ std::unique_ptr<Operator> make_tpch_scan(
   Catalog const* catalog,
   std::string const& table_name,
   std::vector<SizeType> projection,
-  std::optional<rmm::host_device_async_resource_ref> const& staging)
+  std::optional<rmm::host_device_async_resource_ref> const& staging,
+  dbcompiler::io::IOCache* io_cache)
 {
   DBCOMPILER_EXPECTS(catalog != nullptr, "make_tpch_scan: catalog must not be null");
   if (catalog->is_file_backed(table_name)) {
@@ -259,7 +260,7 @@ std::unique_ptr<Operator> make_tpch_scan(
       staging.has_value(),
       "make_tpch_scan: file-backed tables need the pinned staging resource from MemoryResources");
     return std::make_unique<ParquetScanOperator>(
-      catalog, table_name, std::move(projection), *staging);
+      catalog, table_name, std::move(projection), *staging, std::nullopt, io_cache);
 #else
     // Guarded so this translation unit never references the uncompiled ParquetScanOperator.
     throw NotImplementedError{

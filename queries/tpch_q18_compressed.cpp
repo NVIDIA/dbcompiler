@@ -339,9 +339,10 @@ int main(int argc, char** argv)
     {
       nvtxRangePushA("GROUPBY");
       std::unique_ptr<Operator> scan = dbcompiler::queries::make_tpch_scan(
-        &catalog, "lineitem", {0u, 1u}, memory_resources.staging);
+        &catalog, "lineitem", {0u, 1u}, memory_resources.staging, memory_resources.io_cache);
       Operator* pipeline[] = {scan.get(), &qualifying_groupby};
-      dbcompiler::queries::execute_pipeline(pipeline, cmd_arguments->num_threads, stream, mr);
+      dbcompiler::queries::execute_pipeline(
+        pipeline, cmd_arguments->num_threads, stream, *memory_resources.runtime);
       nvtxRangePop();
     }
 
@@ -352,9 +353,10 @@ int main(int argc, char** argv)
       /*bloom=*/true);
     {
       std::unique_ptr<Operator> scan = dbcompiler::queries::make_tpch_scan(
-        &catalog, "customer", {0u, 1u}, memory_resources.staging);
+        &catalog, "customer", {0u, 1u}, memory_resources.staging, memory_resources.io_cache);
       Operator* pipeline[] = {scan.get(), customer_build.get()};
-      dbcompiler::queries::execute_pipeline(pipeline, cmd_arguments->num_threads, stream, mr);
+      dbcompiler::queries::execute_pipeline(
+        pipeline, cmd_arguments->num_threads, stream, *memory_resources.runtime);
     }
 
     JoinBuildConcatenateOperator qualified_orders_build(
@@ -374,7 +376,7 @@ int main(int argc, char** argv)
 
     {
       std::unique_ptr<Operator> scan = dbcompiler::queries::make_tpch_scan(
-        &catalog, "orders", {0u, 1u, 2u, 3u}, memory_resources.staging);
+        &catalog, "orders", {0u, 1u, 2u, 3u}, memory_resources.staging, memory_resources.io_cache);
       DistinctKeyInnerJoinProbeOperator qualified_join(&orders_qualified_code,
                                                        &qualified_orders_build);
       MaterializeOperator orders_materialize(
@@ -400,7 +402,8 @@ int main(int argc, char** argv)
                               &reorder,
                               &materialize_result,
                               &sort};
-      dbcompiler::queries::execute_pipeline(pipeline, cmd_arguments->num_threads, stream, mr);
+      dbcompiler::queries::execute_pipeline(
+        pipeline, cmd_arguments->num_threads, stream, *memory_resources.runtime);
       result = sort.release_result();
     }
     customer_holder = std::move(customer_build);

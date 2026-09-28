@@ -71,7 +71,7 @@ class SortCodeContainer : public CodeContainer {
  private:
   void resolve_kernels(LTOIRModule const& module);
 
-  CUfunction sort_kernel_{};
+  DeviceKernel sort_kernel_{};
 };
 
 /**

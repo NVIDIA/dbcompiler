@@ -361,6 +361,18 @@ void DeviceInputCache::clear()
   }
 }
 
+void DeviceInputCache::retarget_unpinned_entries(rmm::cuda_stream_view stream) noexcept
+{
+  std::lock_guard<std::mutex> const lock(mutex_);
+  for (auto const& key_and_entry : entries_) {
+    auto const& entry = key_and_entry.second;
+    if (entry->ready && entry->pin_count == 0) {
+      entry->shadow->set_stream(stream, entry->copied_buffer);
+      entry->deallocation_stream = stream.value();
+    }
+  }
+}
+
 DeviceInputCacheStats DeviceInputCache::stats() const
 {
   std::lock_guard<std::mutex> const lock(mutex_);

@@ -15,7 +15,6 @@
 #include <dbcompiler/codegen/fragment_builder.hpp>
 #include <dbcompiler/error.hpp>
 #include <dbcompiler/io/io_cache.hpp>
-#include <dbcompiler/runtime/thp_host_memory_resource.hpp>
 #include <dbcompiler/table/cudf_conversion.hpp>
 #include <dbcompiler/utilities/helper.hpp>
 
@@ -23,8 +22,6 @@
 #include <cudf/io/parquet.hpp>
 #include <cudf/table/table.hpp>
 #include <cudf/table/table_view.hpp>
-
-#include <rmm/mr/pool_memory_resource.hpp>
 
 #include <cuda_runtime.h>
 
@@ -129,61 +126,31 @@ MemoryResources make_query_mr(InputLocation input_location)
   // registration.
   DBCOMPILER_CUDA_TRY(cudaFree(nullptr));
 
-  std::size_t const pool_bytes = device_memory_pool_size();
-  std::unique_ptr<rmm::mr::cuda_memory_resource> device_mr;
-  std::unique_ptr<rmm::mr::device_memory_resource> device_pool;
-  if (input_location == InputLocation::file) {
-    device_mr   = std::make_unique<rmm::mr::cuda_memory_resource>();
-    device_pool = std::make_unique<rmm::mr::pool_memory_resource<rmm::mr::cuda_memory_resource>>(
-      device_mr.get(), pool_bytes, pool_bytes);
-  } else {
-    device_pool = std::make_unique<CappedCudaAsyncMemoryResource>(pool_bytes);
-  }
+  int device = 0;
+  DBCOMPILER_CUDA_TRY(cudaGetDevice(&device));
+  GPURuntimeOptions options;
+  options.pool_bytes                   = device_memory_pool_size();
+  options.device_cache_percent_of_pool = 0;
+  options.use_rmm_pool                 = input_location == InputLocation::file;
+  auto runtime                         = std::make_shared<GPURuntime>(GPUDeviceId{device}, options);
+  rmm::device_async_resource_ref const scratch = runtime->mr();
+  rmm::mr::set_current_device_resource_ref(scratch);
 
-  rmm::mr::set_current_device_resource_ref(*device_pool);
-  rmm::device_async_resource_ref const scratch{*device_pool};
-
-  // Host input storage is opt-in: only build the pool when host is requested.
-  // With initial == maximum, the pool reserves its whole arena once.
-  std::unique_ptr<THPHostMemoryResource> host_mr;
-  std::unique_ptr<rmm::mr::pool_memory_resource<THPHostMemoryResource>> host_pool;
   rmm::device_async_resource_ref storage = scratch;
-  if (input_location == InputLocation::host) {
-    host_mr                          = std::make_unique<THPHostMemoryResource>();
-    std::size_t const host_pool_size = host_memory_pool_size(host_mr->huge_page_size());
-    host_pool = std::make_unique<rmm::mr::pool_memory_resource<THPHostMemoryResource>>(
-      host_mr.get(), host_pool_size, host_pool_size);
-    storage = rmm::device_async_resource_ref{*host_pool};
-  }
-
-  // Pinned staging for file scans. The pool grows on demand past the initial 8 GiB. When the
-  // I/O cache is enabled its pool is also served as the staging resource, so the process keeps a
-  // single pinned host-memory pool.
-  constexpr std::size_t pinned_staging_pool_bytes = std::size_t{8} << 30;
-  std::unique_ptr<rmm::mr::pinned_host_memory_resource> pinned_mr;
-  std::unique_ptr<rmm::mr::pool_memory_resource<rmm::mr::pinned_host_memory_resource>> pinned_pool;
   std::optional<rmm::host_device_async_resource_ref> staging;
-  if (input_location == InputLocation::file) {
-    if (dbcompiler::io::IOCache* const io_cache = dbcompiler::io::io_cache()) {
-      staging.emplace(io_cache->pinned_resource());
+  dbcompiler::io::IOCache* io_cache = nullptr;
+  if (input_location != InputLocation::device) {
+    DBCOMPILER_EXPECTS(runtime->host_runtime() != nullptr,
+                       "Host and file input require a known CPU NUMA home",
+                       NotImplementedError);
+    if (input_location == InputLocation::host) {
+      storage = runtime->host_runtime()->host_mr();
     } else {
-      pinned_mr = std::make_unique<rmm::mr::pinned_host_memory_resource>();
-      pinned_pool =
-        std::make_unique<rmm::mr::pool_memory_resource<rmm::mr::pinned_host_memory_resource>>(
-          pinned_mr.get(), pinned_staging_pool_bytes);
-      staging.emplace(*pinned_pool);
+      staging  = runtime->host_runtime()->staging_mr();
+      io_cache = runtime->host_runtime()->io_cache();
     }
   }
-
-  return MemoryResources{std::move(device_mr),
-                         std::move(device_pool),
-                         std::move(host_mr),
-                         std::move(host_pool),
-                         std::move(pinned_mr),
-                         std::move(pinned_pool),
-                         scratch,
-                         storage,
-                         staging};
+  return MemoryResources{std::move(runtime), scratch, storage, staging, io_cache};
 }
 
 void write_cudf_table_to_parquet(std::unique_ptr<cudf::table> table,

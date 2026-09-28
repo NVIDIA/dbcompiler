@@ -147,12 +147,11 @@ void GlobalGroupbyCodeContainer::add_init_unit(std::vector<NvrtcSource> nvrtc_so
     kv_together_
       ? KernelObject{GROUPBY_INIT_KV_LTOIR_PATH, GROUPBY_INIT_KV_RELOC_PATH, "groupby_init_kernel"}
       : KernelObject{GROUPBY_INIT_LTOIR_PATH, GROUPBY_INIT_RELOC_PATH, "groupby_init_kernel"};
-  add_link_unit(std::move(nvrtc_sources),
-                std::move(nvvm_sources),
-                {init_kernel_object},
-                [this](LTOIRModule const& module) {
-                  init_kernel_ = module.get_function("groupby_init_kernel");
-                });
+  add_link_unit(
+    std::move(nvrtc_sources),
+    std::move(nvvm_sources),
+    {init_kernel_object},
+    [this](LTOIRModule const& module) { init_kernel_ = module.get_kernel("groupby_init_kernel"); });
 }
 
 void GlobalGroupbyCodeContainer::add_accumulate_unit(std::vector<NvrtcSource> nvrtc_sources,
@@ -170,7 +169,7 @@ void GlobalGroupbyCodeContainer::add_accumulate_unit(std::vector<NvrtcSource> nv
                 std::move(nvvm_sources),
                 {accumulate_kernel_object},
                 [this](LTOIRModule const& module) {
-                  accumulate_kernel_ = module.get_function("global_groupby_accumulate_kernel");
+                  accumulate_kernel_ = module.get_kernel("global_groupby_accumulate_kernel");
                   // Opt the accumulate kernel into its max dynamic shared memory once, at
                   // compilation, so the accumulate path never mutates the (shared) function
                   // attribute (a data race across concurrent operators).
@@ -193,15 +192,16 @@ void GlobalGroupbyCodeContainer::add_extract_unit(std::vector<NvrtcSource> nvrtc
                 std::move(nvvm_sources),
                 {extract_kernel_object},
                 [this](LTOIRModule const& module) {
-                  extract_kernel_ = module.get_function("global_groupby_extract_kernel");
+                  extract_kernel_ = module.get_kernel("global_groupby_extract_kernel");
                 });
 }
 
-CUfunction GlobalGroupbyCodeContainer::init_kernel() const { return init_kernel_; }
+CUfunction GlobalGroupbyCodeContainer::init_kernel() const { return init_kernel_.get(); }
 
-CUfunction GlobalGroupbyCodeContainer::accumulate_kernel() const { return accumulate_kernel_; }
+CUfunction GlobalGroupbyCodeContainer::accumulate_kernel() const
+{ return accumulate_kernel_.get(); }
 
-CUfunction GlobalGroupbyCodeContainer::extract_kernel() const { return extract_kernel_; }
+CUfunction GlobalGroupbyCodeContainer::extract_kernel() const { return extract_kernel_.get(); }
 
 std::vector<SizeType> const& GlobalGroupbyCodeContainer::preload_columns() const
 { return preload_columns_; }

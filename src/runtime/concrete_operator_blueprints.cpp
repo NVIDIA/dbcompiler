@@ -102,12 +102,14 @@ void TableScanBlueprint::promote_cached_buffers(SizeType column_idx,
 
 std::unique_ptr<Operator> TableScanBlueprint::make_operator(RunContext const& context) const
 {
+  std::optional<ScanWork> work;
+  if (context.scan_work != nullptr) { work = *context.scan_work; }
   if (context.catalog->is_file_backed(table_name_)) {
 #ifdef DBCOMPILER_ENABLE_PARQUET
     DBCOMPILER_EXPECTS(context.staging_mr.has_value(),
                        "TableScanBlueprint: file-backed tables require a pinned staging resource");
     return std::make_unique<ParquetScanOperator>(
-      context.catalog, table_name_, projection_, *context.staging_mr);
+      context.catalog, table_name_, projection_, *context.staging_mr, work, context.io_cache);
 #else
     throw NotImplementedError{
       "TableScanBlueprint: this build does not include the NVCOMP-parquet streaming scan; "
@@ -120,9 +122,10 @@ std::unique_ptr<Operator> TableScanBlueprint::make_operator(RunContext const& co
                                                      projection_,
                                                      cached_buffer_policies_,
                                                      context.input_cache,
-                                                     context.escaping_cache_pins);
+                                                     context.escaping_cache_pins,
+                                                     work);
   }
-  return std::make_unique<TableScanOperator>(context.catalog, table_name_, projection_);
+  return std::make_unique<TableScanOperator>(context.catalog, table_name_, projection_, work);
 }
 
 ResultEmitterBlueprint::ResultEmitterBlueprint(PipelineId input_pipeline_id,

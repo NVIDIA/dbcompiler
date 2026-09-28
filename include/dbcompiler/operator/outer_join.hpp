@@ -54,9 +54,9 @@ class OuterJoinProbeCodeContainer : public CodeContainer {
  private:
   void resolve_kernels(LTOIRModule const& module);
 
-  CUfunction count_kernel_{};
-  CUfunction emit_kernel_{};
-  CUfunction distinct_probe_kernel_{};
+  DeviceKernel count_kernel_{};
+  DeviceKernel emit_kernel_{};
+  DeviceKernel distinct_probe_kernel_{};
   SizeType max_dynamic_smem_bytes_{};
   std::vector<SizeType> preload_columns_;
 };

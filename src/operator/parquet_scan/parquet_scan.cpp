@@ -149,8 +149,13 @@ struct StagingReleaseBarrier {
 ParquetScanOperator::ParquetScanOperator(Catalog const* catalog,
                                          std::string table_name,
                                          std::vector<SizeType> projection,
-                                         rmm::host_device_async_resource_ref staging_mr)
-  : cache_(io::io_cache()), projection_(std::move(projection)), staging_mr_(staging_mr)
+                                         rmm::host_device_async_resource_ref staging_mr,
+                                         std::optional<ScanWork> work,
+                                         io::IOCache* cache)
+  : cache_(cache),
+    projection_(std::move(projection)),
+    staging_mr_(staging_mr),
+    work_{std::vector<std::shared_ptr<ScanWorkQueue>>{}}
 {
   DBCOMPILER_EXPECTS(catalog != nullptr, "ParquetScanOperator: catalog must not be null");
   DBCOMPILER_EXPECTS(!projection_.empty(), "ParquetScanOperator: projection must be non-empty");
@@ -163,6 +168,18 @@ ParquetScanOperator::ParquetScanOperator(Catalog const* catalog,
     column_types_.push_back(schema[col_idx].type);
   }
 
+  work_      = work.has_value() ? std::move(*work) : local_scan_work(*catalog, table_name);
+  int device = 0;
+  DBCOMPILER_CUDA_TRY(cudaGetDevice(&device));
+  host_node_ = MachineTopology::discover().host_node(GPUDeviceId{device});
+  DBCOMPILER_EXPECTS(
+    host_node_.has_value(), "File scan requires a known CPU NUMA home", NotImplementedError);
+  if (cache_ == nullptr) {
+    if (auto const config = io::io_cache_config_from_environment()) {
+      private_cache_ = std::make_unique<io::IOCache>(*config, staging_mr_);
+      cache_         = private_cache_.get();
+    }
+  }
   metadata_ = &catalog->get_file_metadata(table_name);
   for (auto const& row_group : metadata_->row_groups) {
     DBCOMPILER_EXPECTS(row_group.num_rows <= std::numeric_limits<SizeType>::max(),
@@ -196,12 +213,14 @@ OperatorState ParquetScanOperator::execute(std::unique_ptr<Table> input,
   DBCOMPILER_EXPECTS(input == nullptr,
                      "ParquetScanOperator::execute: input must be null (source operator)");
 
-  auto const row_group_idx  = next_row_group_.fetch_add(1, std::memory_order_relaxed);
-  auto const num_row_groups = static_cast<SizeType>(metadata_->row_groups.size());
-  if (row_group_idx >= num_row_groups) {
+  auto const claimed = work_.claim();
+  if (!claimed.has_value()) {
     output = nullptr;
     return OperatorState::finished;
   }
+  SizeType const row_group_idx = *claimed;
+  DBCOMPILER_EXPECTS(row_group_idx < metadata_->row_groups.size(),
+                     "Scan queue row group exceeds file input");
 
   auto const num_rows = static_cast<SizeType>(metadata_->row_groups[row_group_idx].num_rows);
   std::vector<std::unique_ptr<Column>> columns;
@@ -210,8 +229,7 @@ OperatorState ParquetScanOperator::execute(std::unique_ptr<Table> input,
     columns.push_back(decode_column(row_group_idx, proj_idx, stream, mr));
   }
   output = std::make_unique<Table>(num_rows, std::move(columns));
-  return row_group_idx + 1 < num_row_groups ? OperatorState::has_more_output
-                                            : OperatorState::finished;
+  return work_.has_more() ? OperatorState::has_more_output : OperatorState::finished;
 }
 
 std::unique_ptr<Column> ParquetScanOperator::decode_column(SizeType row_group_idx,
@@ -262,6 +280,11 @@ std::unique_ptr<Column> ParquetScanOperator::decode_column(SizeType row_group_id
   // host bytes while the DMA still reads them.
   StagingReleaseBarrier const staging_barrier{stream};
 
+  if (staged_bytes > 0) {
+    DBCOMPILER_EXPECTS(pointer_memory_location(staging).numa_node_id() == host_node_,
+                       "File scan staging is not on the GPU's CPU NUMA node",
+                       NotImplementedError);
+  }
   rmm::device_buffer raw_dev(staged_bytes, stream, mr);
   if (staged_bytes > 0) {
     DBCOMPILER_CUDA_TRY(cudaMemcpyAsync(

@@ -66,6 +66,9 @@ class TableScanBlueprint : public OperatorBlueprint {
                      std::vector<SizeType> projection,
                      std::vector<BufferMask> cached_buffers = {});
 
+  /// Returns the catalog table read by this logical scan.
+  [[nodiscard]] std::string const& table_name() const { return table_name_; }
+
   /**
    * @brief Extends selected cached-buffer lifetimes to at least `release_class`.
    *

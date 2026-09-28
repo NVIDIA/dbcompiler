@@ -211,11 +211,12 @@ int main(int argc, char** argv)
     // 3. Build the scan / reduce pipeline. The scan source is either the in-memory view
     // dispenser or the streaming NVCOMP-parquet reader, depending on --input-location.
     std::unique_ptr<dbcompiler::Operator> scan = dbcompiler::queries::make_tpch_scan(
-      &catalog, "lineitem", {0u, 1u, 2u, 3u}, memory_resources.staging);
+      &catalog, "lineitem", {0u, 1u, 2u, 3u}, memory_resources.staging, memory_resources.io_cache);
     dbcompiler::ReduceOperator reduce(
       &code, sizeof(int64_t), {DataType{DataType::DECIMAL64, /*scale=*/4}}, stream, mr, tile_rows);
     dbcompiler::Operator* pipeline_ops[] = {scan.get(), &reduce};
-    dbcompiler::queries::execute_pipeline(pipeline_ops, cmd_arguments->num_threads, stream, mr);
+    dbcompiler::queries::execute_pipeline(
+      pipeline_ops, cmd_arguments->num_threads, stream, *memory_resources.runtime);
     result = reduce.release_result();
     stream.synchronize();
   });

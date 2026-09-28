@@ -70,6 +70,11 @@ class Table:
         self._core = core
 
     @property
+    def device(self) -> int:
+        """CUDA device that produced this result."""
+        return self._core.device
+
+    @property
     def num_rows(self) -> int:
         return self._core.num_rows
 
@@ -96,6 +101,7 @@ class Table:
         further use raises.
         """
         import cudf
+        import cupy
         import pylibcudf
 
         if column_names is None:
@@ -108,11 +114,11 @@ class Table:
             raise TypeError("row_limit must be a non-negative integer or None")
         if row_limit is not None and row_limit < 0:
             raise ValueError("row_limit must be a non-negative integer or None")
-        capsules = self._core._arrow_device_capsules(
-            self._session._core, column_names, row_limit
-        )
-        table = pylibcudf.Table.from_arrow(_ArrowDeviceArrayCapsules(*capsules))
-        return cudf.DataFrame.from_pylibcudf(table, metadata={"columns": column_names})
+        with cupy.cuda.Device(self.device):
+            capsules = self._core._arrow_device_capsules(column_names, row_limit)
+            table = pylibcudf.Table.from_arrow(_ArrowDeviceArrayCapsules(*capsules))
+            return cudf.DataFrame.from_pylibcudf(table, metadata={"columns": column_names})
+
 
 
 class CompiledQuery:
@@ -128,7 +134,7 @@ class CompiledQuery:
         self._session = session
         self._core = core
 
-    def execute(self, num_threads: int = 1) -> Table:
+    def execute(self, num_threads: int = 1, *, gpu: int | None = None) -> Table:
         """Execute the compiled query.
 
         This method synchronizes the CUDA stream before returning. The elapsed wall-clock time
@@ -139,21 +145,24 @@ class CompiledQuery:
 
         Args:
             num_threads: Number of worker threads that process chunks concurrently.
+            gpu: Enabled CUDA device for this run. Defaults to the session's first GPU.
+                Device-resident scan input must be on this GPU. One query at a time uses each
+                runtime; queries on different GPUs can run concurrently.
 
         Returns:
             A handle to the GPU-resident result table.
         """
         return Table(
             self._session,
-            self._core.execute(self._session._core, num_threads),
+            self._core.execute(self._session._core, num_threads, gpu),
         )
 
 
 class Session:
-    """Owns CUDA/JIT state, the device memory pool, the input cache, and the catalog.
+    """Owns a catalog, shared host pools per CPU NUMA node, and a GPURuntime per enabled GPU.
 
-    Compiled queries and result-table handles retain their session automatically. Keep the session
-    alive until every cudf DataFrame exported from its results has been released.
+    Each runtime owns its device pool, input cache, streams, and reusable host workers. Results and
+    exported cudf data retain the native resources they need after the session is released.
     """
 
     __slots__ = ("_core",)
@@ -164,6 +173,7 @@ class Session:
         device_cache_percent_of_pool: int = 80,
         *,
         use_rmm_pool: bool = False,
+        gpus: Iterable[int] | None = None,
     ):
         """Configure the device-memory pool and input-cache budget.
 
@@ -176,18 +186,29 @@ class Session:
                 query scratch.
             use_rmm_pool: Use RMM's pool_memory_resource. The TPC-H runner enables this only for
                 file input.
+            gpus: Identical CUDA devices to enable, with mutual peer capability. Defaults to the
+                current device. Budgets apply separately to each GPU. Compilation links once and
+                prepares the same binary on every enabled GPU.
         """
         self._core = dbcompiler._native.Session(
-            pool_percent_of_total_memory, device_cache_percent_of_pool, use_rmm_pool
+            pool_percent_of_total_memory,
+            device_cache_percent_of_pool,
+            use_rmm_pool,
+            None if gpus is None else list(gpus),
         )
 
-    def cache_stats(self) -> dict[str, int]:
-        """Counters for the device input cache.
+    @property
+    def gpus(self) -> tuple[int, ...]:
+        """Enabled CUDA device IDs, in selection order."""
+        return tuple(self._core.gpus)
+
+    def cache_stats(self, *, gpu: int | None = None) -> dict[str, int]:
+        """Counters for the selected GPU's input cache (the first GPU by default).
 
         ``hits``, ``misses``, ``evictions``, and ``fallbacks`` are cumulative.
         ``resident_bytes`` and ``num_entries`` report current occupancy.
         """
-        return self._core.cache_stats()
+        return self._core.cache_stats(gpu)
 
     def register_table(self, table_name: str, schema: Iterable[SchemaEntry]) -> None:
         """Declares a table from :data:`SchemaEntry` columns."""
@@ -197,8 +218,8 @@ class Session:
         """Removes a table and releases its catalog storage.
 
         Do not call this while a query is executing or while a result that borrows the table is
-        alive. The operation synchronizes the session stream and invalidates the table's input-cache
-        entries. Entries for other tables remain cached.
+        alive. The operation synchronizes the runtimes and invalidates the table's input-cache
+        entries on every enabled GPU. Entries for other tables remain cached.
         """
         self._core.unregister_table(table_name)
 
@@ -227,20 +248,42 @@ class Session:
         schema: Iterable[SchemaEntry] | None = None,
         soft_row_limit: int = _default_soft_row_limit,
         residency: str = "device",
+        *,
+        gpu: int | None = None,
+        gpus: Iterable[int] | None = None,
     ) -> None:
         """Loads parquet files into ``table_name``, registering it first when ``schema`` is given.
 
         The parquet files must contain every registered column name; columns are cast to the
         registered types and encoded as the registered ``ColumnEncoding`` asks while loading.
 
-        ``residency`` is ``"device"`` or ``"host"``; a host-resident table lives in
-        device-accessible host memory, which a query reads over the interconnect.
+        ``residency`` is ``"device"`` or ``"host"``. Partitions rotate over ``gpus``. When neither
+        ``gpu`` nor ``gpus`` is specified, loading uses the session's first GPU. Host partitions
+        live on the CPU NUMA node near their assigned GPU and can be scanned by any participating
+        GPU near that node. Device partitions live on their assigned GPU. Appending continues the
+        rotation from the current partition count. Partition sizes still follow
+        ``soft_row_limit``.
+
+        ``gpu`` is a compatibility shorthand for a one-element group. Specify at most one of
+        ``gpu`` and ``gpus``. Executing a complete scan requires covering every partition's home;
+        cooperative execution across CPU NUMA nodes becomes available with the stage scheduler.
         """
+        if gpu is not None and gpus is not None:
+            raise ValueError("Specify either gpu or gpus")
+        selected_gpus = None if gpus is None else list(gpus)
+        if selected_gpus is not None and (
+            not selected_gpus or len(set(selected_gpus)) != len(selected_gpus)
+        ):
+            raise ValueError("gpus must be nonempty and contain no duplicates")
         if schema is not None:
             self.register_table(table_name, schema)
         self._core.load_parquet(
-            table_name, [str(path) for path in paths], soft_row_limit, residency
+            table_name, [str(path) for path in paths], soft_row_limit, residency, gpu, selected_gpus
         )
+
+    def table_partition_locations(self, table_name: str) -> list[dict[str, object]]:
+        """Return each partition's host NUMA home, GPU, and whether any host home is unknown."""
+        return self._core.table_partition_locations(table_name)
 
     def table_schema(self, table_name: str) -> list[tuple[str, object, object]]:
         """Returns ``(name, DataType, ColumnEncoding)`` triples, as :meth:`register_table` takes."""

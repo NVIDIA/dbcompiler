@@ -24,11 +24,13 @@ CachedTableScanOperator::CachedTableScanOperator(
   std::vector<SizeType> projection,
   std::vector<CachedBufferReleasePolicy> buffer_release_policies,
   DeviceInputCache* cache,
-  CachedColumnPinSet* escaping_pins)
+  CachedColumnPinSet* escaping_pins,
+  std::optional<ScanWork> work)
   : projection_(std::move(projection)),
     buffer_release_policies_{std::move(buffer_release_policies)},
     cache_{cache},
-    escaping_pins_{escaping_pins}
+    escaping_pins_{escaping_pins},
+    work_{std::vector<std::shared_ptr<ScanWorkQueue>>{}}
 {
   DBCOMPILER_EXPECTS(catalog != nullptr, "CachedTableScanOperator: catalog must not be null");
   DBCOMPILER_EXPECTS(cache != nullptr, "CachedTableScanOperator: cache must not be null");
@@ -44,6 +46,8 @@ CachedTableScanOperator::CachedTableScanOperator(
     DBCOMPILER_EXPECTS(column_idx < num_columns,
                        "CachedTableScanOperator: projection index out of range");
   }
+
+  work_ = work.has_value() ? std::move(*work) : local_scan_work(*catalog, table_name);
 
   std::vector<std::unique_ptr<Table const>> const& source_partitions =
     catalog->get_partitions(table_name);
@@ -64,13 +68,15 @@ OperatorState CachedTableScanOperator::execute(std::unique_ptr<Table> input,
   // A worker no longer reads its previous partition when it requests the next one.
   streaming_pins_.release_for_stream(stream);
 
-  SizeType const partition_idx = next_partition_.fetch_add(1, std::memory_order_relaxed);
-  if (partition_idx >= partitions_.size()) {
+  auto const partition_idx = work_.claim();
+  if (!partition_idx.has_value()) {
     output = nullptr;
     return OperatorState::finished;
   }
 
-  Table const* const partition = partitions_[partition_idx];
+  DBCOMPILER_EXPECTS(*partition_idx < partitions_.size(), "Scan queue partition exceeds input");
+
+  Table const* const partition = partitions_[*partition_idx];
   std::vector<std::unique_ptr<Column>> columns;
   std::vector<CachedDeviceColumnHandle> streaming_pins;
   std::vector<CachedDeviceColumnHandle> pipeline_retained_pins;
@@ -112,17 +118,19 @@ OperatorState CachedTableScanOperator::execute(std::unique_ptr<Table> input,
       }
     }
 
-    columns.push_back(std::make_unique<Column>(
-      ColumnContents{source->type(),
-                     source->num_rows(),
-                     data_source->data_sequence().view(),
-                     Buffer{varlen_source->varlen(),
-                            varlen_source->varlen_size(),
-                            varlen_source->varlen_memory_resource()},
-                     pos_list_source->pos_list(),
-                     Buffer{validity_source->validity(),
-                            validity_source->validity_size(),
-                            validity_source->validity_memory_resource()}}));
+    columns.push_back(
+      std::make_unique<Column>(ColumnContents{source->type(),
+                                              source->num_rows(),
+                                              data_source->data_sequence().view(),
+                                              Buffer{varlen_source->varlen(),
+                                                     varlen_source->varlen_size(),
+                                                     varlen_source->varlen_memory_resource(),
+                                                     varlen_source->varlen_location()},
+                                              pos_list_source->pos_list(),
+                                              Buffer{validity_source->validity(),
+                                                     validity_source->validity_size(),
+                                                     validity_source->validity_memory_resource(),
+                                                     validity_source->validity_location()}}));
   }
 
   streaming_pins_.add(std::move(streaming_pins));
@@ -130,8 +138,7 @@ OperatorState CachedTableScanOperator::execute(std::unique_ptr<Table> input,
   escaping_pins_->add(std::move(escaping_pins));
 
   output = std::make_unique<Table>(partition->num_rows(), std::move(columns));
-  return partition_idx + 1 < partitions_.size() ? OperatorState::has_more_output
-                                                : OperatorState::finished;
+  return work_.has_more() ? OperatorState::has_more_output : OperatorState::finished;
 }
 
 void CachedTableScanOperator::finalize(rmm::cuda_stream_view /*stream*/,

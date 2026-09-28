@@ -22,12 +22,13 @@
 #include <dbcompiler/plan/materialize.hpp>
 #include <dbcompiler/plan/sort.hpp>
 #include <dbcompiler/plan/table_scan.hpp>
+#include <dbcompiler/runtime/thp_host_memory_resource.hpp>
+#include <dbcompiler/runtime/topology.hpp>
 #include <dbcompiler/utilities/memory.hpp>
 
 #include <rmm/cuda_stream.hpp>
 #include <rmm/device_buffer.hpp>
 #include <rmm/mr/device_memory_resource.hpp>
-#include <rmm/mr/pinned_host_memory_resource.hpp>
 
 #include <cuda_runtime.h>
 
@@ -73,7 +74,11 @@ class MaterializeOperatorTest : public dbcompiler::test::TestWithRmm {
 // catches a fetch being removed during lowering just because the input already has a plain layout.
 TEST_F(MaterializeOperatorTest, MaterializeNodeFetchesOnlySelectedColumnBuffers)
 {
-  rmm::mr::pinned_host_memory_resource host_mr;
+  int device = 0;
+  DBCOMPILER_CUDA_TRY(cudaGetDevice(&device));
+  auto const home = MachineTopology::discover().host_node(GPUDeviceId{device});
+  ASSERT_TRUE(home.has_value());
+  THPHostMemoryResource host_mr{*home, std::size_t{2} << 20, true};
   std::vector<std::string> const comments{
     "", "short", "special requests", "requests before special", "ordinary longer comment"};
 
@@ -134,7 +139,11 @@ TEST_F(MaterializeOperatorTest, MaterializeNodeFetchesOnlySelectedColumnBuffers)
 
 TEST_F(MaterializeOperatorTest, MaterializeNodeRelocatesAndResolvesIndependentSelections)
 {
-  rmm::mr::pinned_host_memory_resource host_mr;
+  int device = 0;
+  DBCOMPILER_CUDA_TRY(cudaGetDevice(&device));
+  auto const home = MachineTopology::discover().host_node(GPUDeviceId{device});
+  ASSERT_TRUE(home.has_value());
+  THPHostMemoryResource host_mr{*home, std::size_t{2} << 20, true};
   std::vector<int32_t> const values{100, 120, 130, 140};
   std::vector<std::string> const comments{"short", "long comment", "another comment", ""};
   std::vector<std::unique_ptr<Column>> columns;
@@ -851,8 +860,7 @@ TEST_F(MaterializeOperatorTest, ReusableSinkCollectsChunksFromConcurrentWorkers)
 
   ReusableMaterializeSinkOperator sink{/*num_columns=*/1u, /*string_columns=*/{}};
 
-  // Each worker drives its own stream, mirroring how `execute_multi_thread` hands one pooled
-  // stream to each thread.
+  // Each worker drives its own stream, mirroring `ExecutionWorkers`.
   std::vector<rmm::cuda_stream> worker_streams(num_workers);
   std::vector<std::thread> workers;
   workers.reserve(num_workers);

@@ -550,7 +550,7 @@ int main(int argc, char** argv)
       //    n_nationkey. Materialize n_nationkey before the build.
       {
         std::unique_ptr<Operator> scan = dbcompiler::queries::make_tpch_scan(
-          &catalog, "nation", {0u, 1u}, memory_resources.staging);
+          &catalog, "nation", {0u, 1u}, memory_resources.staging, memory_resources.io_cache);
         FilterOperator filter(&nation_filter_code);
         MaterializeOperator materialize(
           /*relocation_requests=*/{},
@@ -560,12 +560,13 @@ int main(int argc, char** argv)
             dbcompiler::MaterializationTarget{dbcompiler::AccessClass::plain,
                                               dbcompiler::RowLayout::dense}));
         Operator* pipeline[] = {scan.get(), &filter, &materialize, &build_nation};
-        dbcompiler::queries::execute_pipeline(pipeline, cmd_arguments->num_threads, stream, mr);
+        dbcompiler::queries::execute_pipeline(
+          pipeline, cmd_arguments->num_threads, stream, *memory_resources.runtime);
       }
       // 2. build_supplier: scan supplier, inner join nation (s_nationkey == n_nationkey).
       {
         std::unique_ptr<Operator> scan = dbcompiler::queries::make_tpch_scan(
-          &catalog, "supplier", {0u, 1u, 2u}, memory_resources.staging);
+          &catalog, "supplier", {0u, 1u, 2u}, memory_resources.staging, memory_resources.io_cache);
         DistinctKeyInnerJoinProbeOperator join(&supplier_nation_probe_code, &build_nation);
         MaterializeOperator materialize(
           /*relocation_requests=*/{},
@@ -575,14 +576,19 @@ int main(int argc, char** argv)
             dbcompiler::MaterializationTarget{dbcompiler::AccessClass::plain,
                                               dbcompiler::RowLayout::dense}));
         Operator* pipeline[] = {scan.get(), &join, &materialize, build_supplier.get()};
-        dbcompiler::queries::execute_pipeline(pipeline, cmd_arguments->num_threads, stream, mr);
+        dbcompiler::queries::execute_pipeline(
+          pipeline, cmd_arguments->num_threads, stream, *memory_resources.runtime);
       }
       // 3. build_l1_anti: scan lineitem, inner join supplier on l_suppkey == s_suppkey with the
       //    (l_receiptdate > l_commitdate) predicate fused in, and hash l_orderkey. l_orderkey and
       //    l_suppkey are materialized before the build.
       {
-        std::unique_ptr<Operator> scan = dbcompiler::queries::make_tpch_scan(
-          &catalog, "lineitem", {0u, 1u, 2u, 3u}, memory_resources.staging);
+        std::unique_ptr<Operator> scan =
+          dbcompiler::queries::make_tpch_scan(&catalog,
+                                              "lineitem",
+                                              {0u, 1u, 2u, 3u},
+                                              memory_resources.staging,
+                                              memory_resources.io_cache);
         DistinctKeyInnerJoinProbeOperator supplier_join(&lineitem_supplier_probe_code,
                                                         build_supplier.get());
         MaterializeOperator l1_materialize(
@@ -592,16 +598,22 @@ int main(int argc, char** argv)
             dbcompiler::MaterializationTarget{dbcompiler::AccessClass::plain,
                                               dbcompiler::RowLayout::dense}));
         Operator* pipeline[] = {scan.get(), &supplier_join, &l1_materialize, &build_l1_anti};
-        dbcompiler::queries::execute_pipeline(pipeline, cmd_arguments->num_threads, stream, mr);
+        dbcompiler::queries::execute_pipeline(
+          pipeline, cmd_arguments->num_threads, stream, *memory_resources.runtime);
       }
       // 4. NOT EXISTS: anti-probe candidate l1 with all lineitem on
       // (l3.l_orderkey = l1.l_orderkey, l3.l_suppkey != l1.l_suppkey, l3.l_receiptdate >
       // l3.l_commitdate).
       {
-        std::unique_ptr<Operator> scan = dbcompiler::queries::make_tpch_scan(
-          &catalog, "lineitem", {0u, 1u, 2u, 3u}, memory_resources.staging);
+        std::unique_ptr<Operator> scan =
+          dbcompiler::queries::make_tpch_scan(&catalog,
+                                              "lineitem",
+                                              {0u, 1u, 2u, 3u},
+                                              memory_resources.staging,
+                                              memory_resources.io_cache);
         Operator* pipeline[] = {scan.get(), &not_exists_probe};
-        dbcompiler::queries::execute_pipeline(pipeline, cmd_arguments->num_threads, stream, mr);
+        dbcompiler::queries::execute_pipeline(
+          pipeline, cmd_arguments->num_threads, stream, *memory_resources.runtime);
       }
       // 5a. Build the NOT EXISTS survivors into a semi join keyed on l_orderkey, carrying l_suppkey
       //     and s_name. Materialize l_orderkey.
@@ -621,9 +633,10 @@ int main(int argc, char** argv)
       //     (l1.l_orderkey == o_orderkey and o_orderstatus = 'F').
       {
         std::unique_ptr<Operator> scan = dbcompiler::queries::make_tpch_scan(
-          &catalog, "orders", {0u, 1u}, memory_resources.staging);
+          &catalog, "orders", {0u, 1u}, memory_resources.staging, memory_resources.io_cache);
         Operator* pipeline[] = {scan.get(), &orders_semi_probe};
-        dbcompiler::queries::execute_pipeline(pipeline, cmd_arguments->num_threads, stream, mr);
+        dbcompiler::queries::execute_pipeline(
+          pipeline, cmd_arguments->num_threads, stream, *memory_resources.runtime);
       }
       // 5c. Emit the orders semi join results and rebuild on l_orderkey for the EXISTS probe.
       {
@@ -641,9 +654,10 @@ int main(int argc, char** argv)
       // 6. EXISTS: semi-probe l1_semi with all lineitem on (l_orderkey ==, l_suppkey !=).
       {
         std::unique_ptr<Operator> scan = dbcompiler::queries::make_tpch_scan(
-          &catalog, "lineitem", {0u, 1u}, memory_resources.staging);
+          &catalog, "lineitem", {0u, 1u}, memory_resources.staging, memory_resources.io_cache);
         Operator* pipeline[] = {scan.get(), &exists_probe};
-        dbcompiler::queries::execute_pipeline(pipeline, cmd_arguments->num_threads, stream, mr);
+        dbcompiler::queries::execute_pipeline(
+          pipeline, cmd_arguments->num_threads, stream, *memory_resources.runtime);
       }
       // 7. Emit the surviving EXISTS rows and group by s_name, count(*).
       constexpr dbcompiler::SizeType count_state_size = sizeof(int64_t);

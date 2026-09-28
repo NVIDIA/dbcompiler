@@ -86,7 +86,7 @@ class FilterCodeContainer : public CodeContainer {
  private:
   void resolve_kernels(LTOIRModule const& module);
 
-  CUfunction filter_kernel_{};
+  DeviceKernel filter_kernel_{};
   SizeType max_dynamic_smem_bytes_{};
   std::vector<SizeType> preload_columns_;
 };

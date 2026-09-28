@@ -98,7 +98,7 @@ class RleSemiJoinBuildLeftProbeCodeContainer : public CodeContainer {
   void resolve_kernels(LTOIRModule const& module);
 
   CodecKind run_values_codec_;
-  CUfunction probe_kernel_{};
+  DeviceKernel probe_kernel_{};
 };
 
 /**

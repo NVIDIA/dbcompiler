@@ -41,21 +41,17 @@
 #include <dbcompiler/plan/tma_preload.hpp>
 #include <dbcompiler/runtime/device_input_cache.hpp>
 #include <dbcompiler/runtime/driver.hpp>
-#include <dbcompiler/runtime/thp_host_memory_resource.hpp>
+#include <dbcompiler/runtime/gpu_runtime.hpp>
 #include <dbcompiler/table/cudf_conversion.hpp>
 #include <dbcompiler/table/table.hpp>
 #include <dbcompiler/types.hpp>
-#include <dbcompiler/utilities/memory.hpp>
+#include <dbcompiler/utilities/device.hpp>
 #include <dbcompiler/utilities/parquet_loader.hpp>
 
 #include <cudf/interop.hpp>
 #include <cudf/table/table.hpp>
 
-#include <rmm/cuda_stream_view.hpp>
-#include <rmm/mr/cuda_memory_resource.hpp>
-#include <rmm/mr/failure_callback_resource_adaptor.hpp>
-#include <rmm/mr/pinned_host_memory_resource.hpp>
-#include <rmm/mr/pool_memory_resource.hpp>
+#include <rmm/cuda_device.hpp>
 #include <rmm/resource_ref.hpp>
 
 #include <cuda_runtime.h>
@@ -68,7 +64,9 @@
 #include <nanobind/stl/variant.h>
 #include <nanobind/stl/vector.h>
 
+#include <algorithm>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <tuple>
@@ -149,197 +147,187 @@ dbcompiler::TmaPreloadConfig make_preload_config(std::vector<SizeType> preload_c
   return catalog_schema;
 }
 
-/**
- * @brief Owns the process execution state used by every bound entry point: the CUDA context /
- * JIT-compiler initialization, an RMM pool over the device, and the Catalog.
- */
+/// Shared with result handles and Arrow release callbacks, independently of Python object lifetime.
+struct SessionResources {
+  explicit SessionResources(std::vector<std::shared_ptr<dbcompiler::GPURuntime>> selected)
+    : runtimes{std::move(selected)}
+  {
+  }
+
+  ~SessionResources()
+  {
+    for (auto const& runtime : runtimes) {
+      // A prior CUDA failure must not throw again while releasing the session.
+      try {
+        runtime->synchronize();
+      } catch (...) {
+      }
+      try {
+        runtime->clear_input_cache();
+      } catch (...) {
+      }
+    }
+  }
+
+  std::vector<std::shared_ptr<dbcompiler::GPURuntime>> runtimes;
+  dbcompiler::Catalog catalog;
+};
+
+/// Python's session owns a catalog and shared host storage plus one core runtime per selected GPU.
 class Session {
  public:
-  using CacheEvictingDeviceResource =
-    rmm::mr::failure_callback_resource_adaptor<rmm::mr::device_memory_resource>;
-
   Session(int32_t pool_percent_of_total_memory,
           int32_t device_cache_percent_of_pool,
-          bool use_rmm_pool)
+          bool use_rmm_pool,
+          std::optional<std::vector<int>> const& gpus)
   {
-    DBCOMPILER_CUDA_TRY(cudaFree(nullptr));
-    dbcompiler::initialize_jit_compiler();
-    DBCOMPILER_EXPECTS(device_cache_percent_of_pool >= 0 && device_cache_percent_of_pool <= 100,
-                       "Session: device_cache_percent_of_pool must be between 0 and 100");
-    std::size_t const pool_bytes =
-      dbcompiler::percent_of_total_device_memory(pool_percent_of_total_memory);
-    // File scans show better performance with RMM's free-list pool. Keep CUDA async for the other
-    // input modes, where independent device-cache evictions can fragment a free-list pool.
-    if (use_rmm_pool) {
-      cuda_mr_ = std::make_unique<rmm::mr::cuda_memory_resource>();
-      pool_mr_ = std::make_unique<rmm::mr::pool_memory_resource<rmm::mr::cuda_memory_resource>>(
-        cuda_mr_.get(), pool_bytes, pool_bytes);
+    std::vector<dbcompiler::GPUDeviceId> devices;
+    if (gpus.has_value()) {
+      for (int device : *gpus) {
+        devices.push_back(dbcompiler::GPUDeviceId{device});
+      }
     } else {
-      pool_mr_ = std::make_unique<dbcompiler::CappedCudaAsyncMemoryResource>(pool_bytes);
+      int device = 0;
+      DBCOMPILER_CUDA_TRY(cudaGetDevice(&device));
+      devices.push_back(dbcompiler::GPUDeviceId{device});
     }
-
-    // Construct the cache before the adaptor that calls it.
-    // A zero percentage disables access through `input_cache()`. Note that a zero cache budget
-    // otherwise means unlimited.
-    device_cache_enabled_ = device_cache_percent_of_pool > 0;
-    dbcompiler::DeviceInputCacheConfig cache_config;
-    cache_config.budget_bytes =
-      pool_bytes / 100 * static_cast<std::size_t>(device_cache_percent_of_pool);
-    // Reclaim in batches to avoid repeated allocator failure callbacks.
-    cache_config.minimum_failure_eviction_bytes = pool_bytes / 5;
-    input_cache_ = std::make_unique<dbcompiler::DeviceInputCache>(cache_config);
-    device_mr_   = std::make_unique<CacheEvictingDeviceResource>(
-      pool_mr_.get(), &dbcompiler::evict_on_allocation_failure, input_cache_.get());
-    input_cache_->bind_memory_resource(*device_mr_);
+    dbcompiler::GPURuntimeOptions const options{
+      pool_percent_of_total_memory, device_cache_percent_of_pool, use_rmm_pool};
+    resources_ = std::shared_ptr<SessionResources>{
+      new SessionResources{dbcompiler::GPURuntime::create_group(devices, options)},
+      [](SessionResources* resources) {
+        rmm::cuda_set_device_raii const guard{
+          rmm::cuda_device_id{resources->runtimes.front()->device().value}};
+        delete resources;
+      }};
   }
+
+  [[nodiscard]] std::shared_ptr<dbcompiler::GPURuntime> runtime(std::optional<int> gpu = {}) const
+  {
+    if (!gpu.has_value()) { return resources_->runtimes.front(); }
+    for (auto const& runtime : resources_->runtimes) {
+      if (runtime->device().value == *gpu) { return runtime; }
+    }
+    throw dbcompiler::LogicError{"GPU is not enabled in this session"};
+  }
+
+  [[nodiscard]] std::vector<int> gpus() const
+  {
+    std::vector<int> devices;
+    for (auto const& runtime : resources_->runtimes) {
+      devices.push_back(runtime->device().value);
+    }
+    return devices;
+  }
+
+  [[nodiscard]] std::shared_ptr<SessionResources> resources() const { return resources_; }
+  [[nodiscard]] auto const& runtimes() const { return resources_->runtimes; }
+  [[nodiscard]] dbcompiler::Catalog const& catalog() const { return resources_->catalog; }
 
   void register_table(std::string const& table_name,
                       std::vector<dbcompiler::CatalogColumnSchema> schema)
-  { catalog_.register_table(table_name, std::move(schema)); }
+  { resources_->catalog.register_table(table_name, std::move(schema)); }
 
   void register_file_table(std::string const& table_name,
                            std::vector<dbcompiler::CatalogColumnSchema> schema,
                            std::vector<std::string> const& parquet_paths)
   {
-#ifdef DBCOMPILER_ENABLE_PARQUET
-    ensure_staging_mr();
-#endif
-    catalog_.register_file_table(table_name, std::move(schema), parquet_paths);
+    dbcompiler::CUDADeviceGuard const guard{runtime()->device()};
+    resources_->catalog.register_file_table(table_name, std::move(schema), parquet_paths);
   }
 
   void unregister_table(std::string const& table_name)
   {
-    DBCOMPILER_EXPECTS(catalog_.has_table(table_name),
+    DBCOMPILER_EXPECTS(catalog().has_table(table_name),
                        "Session::unregister_table: table name is not registered");
     std::vector<dbcompiler::Table const*> partitions;
-    if (!catalog_.is_file_backed(table_name)) {
-      std::vector<std::unique_ptr<dbcompiler::Table const>> const& table_partitions =
-        catalog_.get_partitions(table_name);
-      partitions.reserve(table_partitions.size());
-      for (std::unique_ptr<dbcompiler::Table const> const& partition : table_partitions) {
+    if (!catalog().is_file_backed(table_name)) {
+      for (auto const& partition : catalog().get_partitions(table_name)) {
         partitions.push_back(partition.get());
       }
     }
-
-    stream().synchronize();
-    DBCOMPILER_EXPECTS(
-      input_cache_->invalidate_partitions(partitions),
-      "Session::unregister_table: input-cache entries for the table are still in use");
-    catalog_.unregister_table(table_name);
+    std::vector<std::unique_lock<std::mutex>> locks;
+    for (auto const& runtime : resources_->runtimes) {
+      locks.push_back(runtime->acquire_execution());
+      runtime->synchronize();
+      dbcompiler::CUDADeviceGuard const guard{runtime->device()};
+      if (runtime->input_cache() != nullptr) {
+        DBCOMPILER_EXPECTS(runtime->input_cache()->invalidate_partitions(partitions),
+                           "Session::unregister_table: input-cache entries are still in use");
+      }
+    }
+    resources_->catalog.unregister_table(table_name);
   }
 
   void load_parquet(std::string const& table_name,
                     std::vector<std::string> const& parquet_paths,
                     std::size_t soft_row_limit,
-                    std::string const& residency)
+                    std::string const& residency,
+                    std::optional<int> gpu,
+                    std::optional<std::vector<int>> const& gpus)
   {
-    // The parquet-side projection names are the registered schema names.
+    DBCOMPILER_EXPECTS(!(gpu.has_value() && gpus.has_value()), "Specify either gpu or gpus");
+    DBCOMPILER_EXPECTS(residency == "host" || residency == "device",
+                       "load_parquet: residency must be 'device' or 'host'");
+    std::vector<std::shared_ptr<dbcompiler::GPURuntime>> selected;
+    if (gpu.has_value()) {
+      selected.push_back(runtime(gpu));
+    } else if (gpus.has_value()) {
+      for (int device : *gpus) {
+        auto candidate = runtime(device);
+        DBCOMPILER_EXPECTS(std::find(selected.begin(), selected.end(), candidate) == selected.end(),
+                           "Duplicate GPU in loading group");
+        selected.push_back(std::move(candidate));
+      }
+    } else {
+      selected.push_back(resources_->runtimes.front());
+    }
+    DBCOMPILER_EXPECTS(!selected.empty(), "Loading GPU group must not be empty");
+    // Acquire in session order even when the requested placement order differs.
+    std::vector<std::unique_lock<std::mutex>> locks;
+    for (auto const& candidate : resources_->runtimes) {
+      if (std::find(selected.begin(), selected.end(), candidate) != selected.end()) {
+        locks.push_back(candidate->acquire_execution());
+      }
+    }
     std::vector<std::string> column_names;
-    for (dbcompiler::CatalogColumnSchema const& column : catalog_.get_schema(table_name)) {
+    for (dbcompiler::CatalogColumnSchema const& column : catalog().get_schema(table_name)) {
       column_names.push_back(column.name);
     }
-    dbcompiler::load_parquet_to_catalog(catalog_,
-                                        table_name,
-                                        parquet_paths,
-                                        column_names,
-                                        soft_row_limit,
-                                        stream(),
-                                        mr(),
-                                        storage_mr(residency));
-    stream().synchronize();
+    std::vector<dbcompiler::ParquetLoadDestination> destinations;
+    for (auto const& candidate : selected) {
+      dbcompiler::CUDADeviceGuard const guard{candidate->device()};
+      rmm::device_async_resource_ref storage = candidate->mr();
+      if (residency == "host") {
+        DBCOMPILER_EXPECTS(candidate->host_runtime() != nullptr,
+                           "Host loading requires a known CPU NUMA home",
+                           dbcompiler::NotImplementedError);
+        storage = candidate->host_runtime()->host_mr();
+      }
+      destinations.push_back({candidate->device(), candidate->stream(), candidate->mr(), storage});
+    }
+    dbcompiler::load_parquet_to_catalog(
+      resources_->catalog, table_name, parquet_paths, column_names, soft_row_limit, destinations);
   }
 
-  /// Entries are shaped exactly like `register_table` accepts them, so a schema round-trips.
   [[nodiscard]] std::vector<std::tuple<std::string, DataType, dbcompiler::ColumnEncoding>>
   table_schema(std::string const& table_name) const
   {
     std::vector<std::tuple<std::string, DataType, dbcompiler::ColumnEncoding>> schema;
-    for (dbcompiler::CatalogColumnSchema const& column : catalog_.get_schema(table_name)) {
+    for (dbcompiler::CatalogColumnSchema const& column : catalog().get_schema(table_name)) {
       schema.emplace_back(column.name, column.type, column.encoding);
     }
     return schema;
   }
 
-  [[nodiscard]] dbcompiler::Catalog const& catalog() const { return catalog_; }
-
-  [[nodiscard]] rmm::cuda_stream_view stream() const { return rmm::cuda_stream_default; }
-
-  /// All allocations use the adaptor so it can evict unpinned cached buffers.
-  [[nodiscard]] rmm::device_async_resource_ref mr() { return *device_mr_; }
-
-  [[nodiscard]] dbcompiler::DeviceInputCache* input_cache()
-  { return device_cache_enabled_ ? input_cache_.get() : nullptr; }
-
-  [[nodiscard]] dbcompiler::DeviceInputCacheStats cache_stats() const
-  { return input_cache_->stats(); }
-
-  // When executing a scan over a file-backed table, ParquetScanOperator uses it for pinned host
-  // staging buffers.
-  [[nodiscard]] std::optional<rmm::host_device_async_resource_ref> const& staging_mr() const
-  { return staging_mr_; }
-
  private:
-  /**
-   * @brief Resolves where a loaded table's persistent buffers live.
-   *
-   * Host storage trades bandwidth for capacity: the pages are device-accessible, so a query reads
-   * them over the interconnect instead of the table having to fit in device memory. Nothing else
-   * about execution changes, which is why this is the only thing residency decides here. Scratch
-   * allocations stay on the device either way.
-   */
-  [[nodiscard]] rmm::device_async_resource_ref storage_mr(std::string const& residency)
-  {
-    if (residency == "device") { return mr(); }
-    DBCOMPILER_EXPECTS(
-      residency == "host",
-      "load_parquet: residency must be 'device' or 'host', not '" + residency + "'");
-    if (host_pool_ == nullptr) {
-      host_mr_ = std::make_unique<dbcompiler::THPHostMemoryResource>();
-      // Initial equal to maximum, so the arena is reserved once instead of growing mid-load.
-      std::size_t const pool_bytes = dbcompiler::host_memory_pool_size(host_mr_->huge_page_size());
-      host_pool_ =
-        std::make_unique<rmm::mr::pool_memory_resource<dbcompiler::THPHostMemoryResource>>(
-          host_mr_.get(), pool_bytes, pool_bytes);
-    }
-    return *host_pool_;
-  }
-
-  void ensure_staging_mr()
-  {
-    if (staging_mr_.has_value()) { return; }
-    if (dbcompiler::io::IOCache* const io_cache = dbcompiler::io::io_cache()) {
-      staging_mr_.emplace(io_cache->pinned_resource());
-      return;
-    }
-
-    pinned_mr_ = std::make_unique<rmm::mr::pinned_host_memory_resource>();
-    pinned_pool_ =
-      std::make_unique<rmm::mr::pool_memory_resource<rmm::mr::pinned_host_memory_resource>>(
-        pinned_mr_.get(), dbcompiler::io::IOCacheConfig{}.initial_pool_bytes);
-    staging_mr_.emplace(*pinned_pool_);
-  }
-
-  // The upstream CUDA resource must outlive the RMM pool that borrows it.
-  std::unique_ptr<rmm::mr::cuda_memory_resource> cuda_mr_;
-  std::unique_ptr<rmm::mr::device_memory_resource> pool_mr_;
-  std::unique_ptr<CacheEvictingDeviceResource> device_mr_;
-  // Both null until a host-resident table is loaded; the pool then outlives the tables in it.
-  std::unique_ptr<dbcompiler::THPHostMemoryResource> host_mr_;
-  std::unique_ptr<rmm::mr::pool_memory_resource<dbcompiler::THPHostMemoryResource>> host_pool_;
-  // pinned_mr_ and pinned_pool_ are only used when IOCache is not available.
-  // If the global I/O cache exists, staging_mr_ references the cache’s pinned pool and both members
-  // remain null.
-  std::unique_ptr<rmm::mr::pinned_host_memory_resource> pinned_mr_;
-  std::unique_ptr<rmm::mr::pool_memory_resource<rmm::mr::pinned_host_memory_resource>> pinned_pool_;
-  std::optional<rmm::host_device_async_resource_ref> staging_mr_;
-  dbcompiler::Catalog catalog_;
-  // Destroy first because entries allocate through `device_mr_` and borrow from `catalog_`.
-  std::unique_ptr<dbcompiler::DeviceInputCache> input_cache_;
-  bool device_cache_enabled_ = false;
+  std::shared_ptr<SessionResources> resources_;
 };
 
 /// Result-table handle. `table` becomes null once the handle is consumed by the Arrow export.
 struct PyTable {
+  std::shared_ptr<SessionResources> session;
+  std::shared_ptr<dbcompiler::GPURuntime> runtime;
   std::unique_ptr<dbcompiler::Table> table;
 
   [[nodiscard]] SizeType num_rows() const
@@ -373,7 +361,6 @@ struct PyCompiledQuery {
  * When `row_limit` is present, only that many leading logical rows are converted.
  */
 nb::object export_arrow_device(PyTable& self,
-                               Session& session,
                                std::vector<std::string> const& column_names,
                                std::optional<SizeType> row_limit)
 {
@@ -385,17 +372,40 @@ nb::object export_arrow_device(PyTable& self,
   cudf::unique_device_array_t device_array{nullptr, [](ArrowDeviceArray*) {}};
   {
     nb::gil_scoped_release release;
-    std::unique_ptr<cudf::table> cudf_table =
-      dbcompiler::to_cudf(std::move(self.table), session.stream(), session.mr(), row_limit);
+    auto execution = self.runtime->acquire_execution();
+    dbcompiler::CUDADeviceGuard const guard{self.runtime->device()};
+    auto cudf_table = dbcompiler::to_cudf(
+      std::move(self.table), self.runtime->stream(), self.runtime->mr(), row_limit);
 
     std::vector<cudf::column_metadata> metadata;
     metadata.reserve(column_names.size());
     for (std::string const& column_name : column_names) {
       metadata.emplace_back(column_name);
     }
-    schema       = cudf::to_arrow_schema(cudf_table->view(), metadata);
-    device_array = cudf::to_arrow_device(std::move(*cudf_table), session.stream(), session.mr());
-    session.stream().synchronize();
+    schema = cudf::to_arrow_schema(cudf_table->view(), metadata);
+    device_array =
+      cudf::to_arrow_device(std::move(*cudf_table), self.runtime->stream(), self.runtime->mr());
+    self.runtime->synchronize();
+
+    // The consumer moves ArrowArray, including this release callback. Retain native owners there,
+    // rather than relying on the Python Table or Session staying alive after export.
+    struct ArrowOwner {
+      std::shared_ptr<SessionResources> session;
+      std::shared_ptr<dbcompiler::GPURuntime> runtime;
+      void* private_data;
+      void (*release)(ArrowArray*);
+    };
+    ArrowArray& array = device_array->array;
+    auto owner =
+      std::make_unique<ArrowOwner>(self.session, self.runtime, array.private_data, array.release);
+    array.private_data = owner.release();
+    array.release      = [](ArrowArray* array) {
+      auto owner = std::unique_ptr<ArrowOwner>{static_cast<ArrowOwner*>(array->private_data)};
+      rmm::cuda_set_device_raii const guard{rmm::cuda_device_id{owner->runtime->device().value}};
+      array->private_data = owner->private_data;
+      array->release      = owner->release;
+      array->release(array);
+    };
   }
 
   nb::capsule schema_capsule{schema.release(), "arrow_schema", [](void* pointer) noexcept {
@@ -1021,22 +1031,26 @@ NB_MODULE(_native, m)
 
   // ----------------------------------------------------------------------------- Session / query
   nb::class_<Session>(m, "Session")
-    .def(nb::init<int32_t, int32_t, bool>(),
+    .def(nb::init<int32_t, int32_t, bool, std::optional<std::vector<int>> const&>(),
          "pool_percent_of_total_memory"_a = 90,
          "device_cache_percent_of_pool"_a = 80,
-         "use_rmm_pool"_a                 = false)
-    .def("cache_stats",
-         [](Session& self) {
-           dbcompiler::DeviceInputCacheStats const stats = self.cache_stats();
-           nb::dict result;
-           result["hits"]           = stats.hits;
-           result["misses"]         = stats.misses;
-           result["evictions"]      = stats.evictions;
-           result["fallbacks"]      = stats.fallbacks;
-           result["resident_bytes"] = stats.resident_bytes;
-           result["num_entries"]    = stats.num_entries;
-           return result;
-         })
+         "use_rmm_pool"_a                 = false,
+         "gpus"_a.none()                  = nb::none())
+    .def_prop_ro("gpus", &Session::gpus)
+    .def(
+      "cache_stats",
+      [](Session& self, std::optional<int> gpu) {
+        dbcompiler::DeviceInputCacheStats const stats = self.runtime(gpu)->cache_stats();
+        nb::dict result;
+        result["hits"]           = stats.hits;
+        result["misses"]         = stats.misses;
+        result["evictions"]      = stats.evictions;
+        result["fallbacks"]      = stats.fallbacks;
+        result["resident_bytes"] = stats.resident_bytes;
+        result["num_entries"]    = stats.num_entries;
+        return result;
+      },
+      "gpu"_a.none() = nb::none())
     .def(
       "register_table",
       [](Session& self, std::string const& table_name, nb::sequence const& schema) {
@@ -1067,8 +1081,25 @@ NB_MODULE(_native, m)
          "table_name"_a,
          "parquet_paths"_a,
          "soft_row_limit"_a,
-         "residency"_a = "device",
+         "residency"_a   = "device",
+         "gpu"_a.none()  = nb::none(),
+         "gpus"_a.none() = nb::none(),
          nb::call_guard<nb::gil_scoped_release>())
+    .def(
+      "table_partition_locations",
+      [](Session const& self, std::string const& table_name) {
+        nb::list locations;
+        for (auto const& placement : self.catalog().get_partition_placements(table_name)) {
+          nb::dict location;
+          location["numa_node"] =
+            placement.host_node ? nb::cast(placement.host_node->value) : nb::none();
+          location["gpu"] = placement.device ? nb::cast(placement.device->value) : nb::none();
+          location["unknown_host"] = placement.has_unknown_host;
+          locations.append(std::move(location));
+        }
+        return locations;
+      },
+      "table_name"_a)
     .def("table_schema", &Session::table_schema, "table_name"_a)
     .def(
       "table_storage_stats",
@@ -1094,36 +1125,38 @@ NB_MODULE(_native, m)
       "table_name"_a);
 
   nb::class_<PyTable>(m, "Table")
+    .def_prop_ro("device", [](PyTable const& self) { return self.runtime->device().value; })
     .def_prop_ro("num_rows", &PyTable::num_rows)
     .def_prop_ro("num_columns", &PyTable::num_columns)
     .def_prop_ro("is_valid", [](PyTable const& self) { return self.table != nullptr; })
     .def("_arrow_device_capsules",
          &export_arrow_device,
-         "session"_a,
          "column_names"_a,
          "row_limit"_a.none() = nb::none());
 
   nb::class_<PyCompiledQuery>(m, "CompiledQuery")
     .def(
       "execute",
-      [](PyCompiledQuery const& self, Session& session, SizeType num_threads) {
+      [](PyCompiledQuery const& self,
+         Session& session,
+         SizeType num_threads,
+         std::optional<int> gpu) {
         dbcompiler::ExecuteOptions options;
         options.num_threads = num_threads;
-        options.staging_mr  = session.staging_mr();
-        options.input_cache = session.input_cache();
-        std::unique_ptr<dbcompiler::Table> result =
-          self.query.execute(session.catalog(), session.stream(), session.mr(), options);
-        session.stream().synchronize();
-        return PyTable{std::move(result)};
+        auto runtime        = session.runtime(gpu);
+        auto result         = self.query.execute(session.catalog(), *runtime, options);
+        return PyTable{session.resources(), std::move(runtime), std::move(result)};
       },
       "session"_a,
       "num_threads"_a = 1,
+      "gpu"_a.none()  = nb::none(),
       nb::call_guard<nb::gil_scoped_release>());
 
   m.def(
     "compile_plan",
     [](Session& session, PyPlanNode const& plan) {
-      return PyCompiledQuery{dbcompiler::compile_plan(*plan.node, session.catalog())};
+      return PyCompiledQuery{
+        dbcompiler::compile_plan(*plan.node, session.catalog(), session.runtimes())};
     },
     "session"_a,
     "plan"_a,

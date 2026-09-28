@@ -65,6 +65,11 @@ class PositionList {
   [[nodiscard]] static std::shared_ptr<PositionList> borrow(SizeType const* data,
                                                             SizeType count,
                                                             rmm::device_async_resource_ref mr);
+  /// Borrows indices with their established placement. The caller keeps their storage alive.
+  [[nodiscard]] static std::shared_ptr<PositionList> borrow(SizeType const* data,
+                                                            SizeType count,
+                                                            rmm::device_async_resource_ref mr,
+                                                            MemoryLocation location);
 
   /**
    * @brief Creates a position list over an encoded index stream.
@@ -135,6 +140,9 @@ class PositionList {
    */
   [[nodiscard]] rmm::device_async_resource_ref memory_resource() const
   { return data_.slot(0).buffer.memory_resource(); }
+
+  /// Returns the physical placement of the encoded or plain index bytes.
+  [[nodiscard]] MemoryLocation location() const { return data_.slot(0).buffer.location(); }
 
   /**
    * @brief Copies this position list's index bytes into `mr`.

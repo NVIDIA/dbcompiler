@@ -169,9 +169,9 @@ class GlobalGroupbyCodeContainer : public CodeContainer {
   void add_extract_unit(std::vector<NvrtcSource> nvrtc_sources,
                         std::vector<NvvmSource> nvvm_sources);
 
-  CUfunction init_kernel_{};
-  CUfunction accumulate_kernel_{};
-  CUfunction extract_kernel_{};
+  DeviceKernel init_kernel_{};
+  DeviceKernel accumulate_kernel_{};
+  DeviceKernel extract_kernel_{};
   std::vector<SizeType> preload_columns_;
   bool kv_together_;
   GlobalGroupbyOutputMode output_mode_;

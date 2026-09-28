@@ -357,7 +357,7 @@ int main(int argc, char** argv)
     // over the qualifying orders (build_output_column 2 = o_orderpriority, emitted by the emit
     // source).
     std::unique_ptr<dbcompiler::Operator> orders_scan = dbcompiler::queries::make_tpch_scan(
-      &catalog, "orders", {0u, 1u, 2u}, memory_resources.staging);
+      &catalog, "orders", {0u, 1u, 2u}, memory_resources.staging, memory_resources.io_cache);
     dbcompiler::FilterOperator orders_filter(&orders_filter_code);
     // Resolve the date filter's position list on the join key (o_orderkey, col 0) once, so the
     // build hasher and the semi-join probe predicate read it densely instead of indirecting per
@@ -378,7 +378,8 @@ int main(int argc, char** argv)
     {
       dbcompiler::Operator* build_pipeline[] = {
         orders_scan.get(), &orders_filter, &orders_key_materialize, &build};
-      dbcompiler::queries::execute_pipeline(build_pipeline, cmd_arguments->num_threads, stream, mr);
+      dbcompiler::queries::execute_pipeline(
+        build_pipeline, cmd_arguments->num_threads, stream, *memory_resources.runtime);
     }
 
     // Pipeline 2: scan lineitem and probe; the probe marks the matched build rows in a shared
@@ -387,9 +388,10 @@ int main(int argc, char** argv)
     dbcompiler::SemiJoinBuildLeftProbeOperator semi_probe(&semi_join_code, &build);
     {
       std::unique_ptr<dbcompiler::Operator> lineitem_scan = dbcompiler::queries::make_tpch_scan(
-        &catalog, "lineitem", {0u, 1u, 2u}, memory_resources.staging);
+        &catalog, "lineitem", {0u, 1u, 2u}, memory_resources.staging, memory_resources.io_cache);
       dbcompiler::Operator* probe_pipeline[] = {lineitem_scan.get(), &semi_probe};
-      dbcompiler::queries::execute_pipeline(probe_pipeline, cmd_arguments->num_threads, stream, mr);
+      dbcompiler::queries::execute_pipeline(
+        probe_pipeline, cmd_arguments->num_threads, stream, *memory_resources.runtime);
     }
 
     // Pipeline 3: emit the matched orders rows (projected to o_orderpriority) and group + count.

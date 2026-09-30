@@ -11,6 +11,7 @@
  */
 
 #include <dbcompiler/error.hpp>
+#include <dbcompiler/utilities/device.hpp>
 #include <dbcompiler/utilities/memory.hpp>
 
 #include <rmm/aligned.hpp>
@@ -92,6 +93,7 @@ struct CappedCudaAsyncMemoryResource::Impl {
     resource.deallocate(rmm::cuda_stream_default, initial_allocation, pool_bytes);
   }
 
+  GPUDeviceId device{rmm::get_current_cuda_device().value()};
   CudaPoolHandle pool;
   rmm::mr::cuda_async_view_memory_resource resource;
 };
@@ -102,6 +104,24 @@ CappedCudaAsyncMemoryResource::CappedCudaAsyncMemoryResource(std::size_t pool_by
 }
 
 CappedCudaAsyncMemoryResource::~CappedCudaAsyncMemoryResource() = default;
+
+void CappedCudaAsyncMemoryResource::enable_access(std::span<GPUDeviceId const> devices)
+{
+  CUDADeviceGuard const guard{impl_->device};
+  std::vector<cudaMemAccessDesc> descriptors;
+  for (GPUDeviceId device : devices) {
+    if (device == impl_->device) { continue; }
+    cudaMemAccessDesc descriptor{};
+    descriptor.location.type = cudaMemLocationTypeDevice;
+    descriptor.location.id   = device.value;
+    descriptor.flags         = cudaMemAccessFlagsProtReadWrite;
+    descriptors.push_back(descriptor);
+  }
+  if (!descriptors.empty()) {
+    DBCOMPILER_CUDA_TRY(
+      cudaMemPoolSetAccess(impl_->pool.get(), descriptors.data(), descriptors.size()));
+  }
+}
 
 void* CappedCudaAsyncMemoryResource::do_allocate(std::size_t bytes, rmm::cuda_stream_view stream)
 { return impl_->resource.allocate(stream, bytes); }

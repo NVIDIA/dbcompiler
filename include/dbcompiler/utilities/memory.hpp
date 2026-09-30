@@ -13,6 +13,7 @@
 #pragma once
 
 #include <dbcompiler/error.hpp>
+#include <dbcompiler/runtime/memory_location.hpp>
 
 #include <rmm/cuda_stream_view.hpp>
 #include <rmm/device_uvector.hpp>
@@ -23,6 +24,7 @@
 
 #include <cstddef>
 #include <memory>
+#include <span>
 #include <vector>
 
 namespace dbcompiler {
@@ -52,6 +54,9 @@ class CappedCudaAsyncMemoryResource final : public rmm::mr::device_memory_resour
  public:
   explicit CappedCudaAsyncMemoryResource(std::size_t pool_bytes);
   ~CappedCudaAsyncMemoryResource() override;
+
+  /// Enables peer access to this pool for the selected group, restoring the caller's device.
+  void enable_access(std::span<GPUDeviceId const> devices);
   CappedCudaAsyncMemoryResource(CappedCudaAsyncMemoryResource const&)            = delete;
   CappedCudaAsyncMemoryResource& operator=(CappedCudaAsyncMemoryResource const&) = delete;
   CappedCudaAsyncMemoryResource(CappedCudaAsyncMemoryResource&&)                 = delete;

@@ -188,8 +188,8 @@ class DeviceInputCache {
    *
    * `buffer` must be exactly one of `data_buffer`, `varlen_buffer`, `pos_list_buffer`, or
    * `validity_buffer`. A miss copies that buffer into the bound memory resource on `stream`. The
-   * result is empty if the buffer is already resides there, would exceed the cache budget, cannot
-   * be allocated, or no storage exists for the selected buffer kind.
+   * result is empty if the buffer is already on `stream`'s GPU, would exceed the cache budget,
+   * cannot be allocated, or no storage exists for the selected buffer kind.
    *
    * @param[in] partition  Catalog partition holding the column. Must outlive its cache entries.
    * @param[in] column_idx Index of the column within `partition`.

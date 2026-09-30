@@ -24,6 +24,7 @@
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
@@ -115,23 +116,32 @@ class WorkerTeam {
     }
   }
 
-  // Runs `task(worker_idx)` for every index in `[0, num_workers)` on pooled threads, growing the
-  // team on demand, and blocks until every invocation returns. The first exception thrown by any
+  // Runs task(0) on the caller and remaining indices on reusable threads, growing the team on
+  // demand. Blocks until every invocation returns. The first exception thrown by any
   // worker is rethrown here after all workers finish; concurrent dispatches are serialized.
   void run(SizeType num_workers, std::function<void(SizeType)> const& task)
   {
     std::lock_guard<std::mutex> const dispatch_lock(dispatch_mutex_);
     std::unique_lock<std::mutex> lock(mutex_);
-    while (workers_.size() < static_cast<std::size_t>(num_workers)) {
+    while (workers_.size() < static_cast<std::size_t>(num_workers - 1)) {
       SizeType const worker_idx = static_cast<SizeType>(workers_.size());
       workers_.emplace_back([this, worker_idx] { worker_loop(worker_idx); });
     }
     task_            = &task;
-    num_active_      = num_workers;
+    num_active_      = num_workers - 1;
     num_finished_    = 0;
     first_exception_ = nullptr;
     ++generation_;
     task_available_.notify_all();
+    lock.unlock();
+    std::exception_ptr caller_error;
+    try {
+      task(0);
+    } catch (...) {
+      caller_error = std::current_exception();
+    }
+    lock.lock();
+    if (caller_error && !first_exception_) { first_exception_ = caller_error; }
     team_finished_.wait(lock, [this] { return num_finished_ == num_active_; });
     task_ = nullptr;
     if (first_exception_) { std::rethrow_exception(first_exception_); }
@@ -155,7 +165,7 @@ class WorkerTeam {
       if (task == nullptr) { continue; }
       std::exception_ptr exception;
       try {
-        (*task)(worker_idx);
+        (*task)(worker_idx + 1);
       } catch (...) {
         exception = std::current_exception();
       }
@@ -183,18 +193,27 @@ void run_pull_loop(std::span<Operator* const> pipeline,
                    rmm::cuda_stream_view stream,
                    rmm::device_async_resource_ref mr)
 {
-  Operator* source           = pipeline.front();
-  OperatorState source_state = OperatorState::has_more_output;
-  while (source_state == OperatorState::has_more_output) {
-    std::unique_ptr<Table> table;
-    source_state = source->execute(nullptr, table, stream, mr);
-    DBCOMPILER_EXPECTS(table != nullptr || source_state == OperatorState::finished,
-                       "pipeline driver: source returned null output before finishing");
-    if (table != nullptr) { process_chunk_from(pipeline, 1, std::move(table), stream, mr); }
-  }
+  while (execute_pipeline_chunk(pipeline, stream, mr)) {}
 }
 
 }  // namespace
+
+void drain_and_finalize_pipeline(std::span<Operator* const> pipeline,
+                                 rmm::cuda_stream_view stream,
+                                 rmm::device_async_resource_ref mr)
+{ drain_and_finalize(pipeline, stream, mr); }
+
+bool execute_pipeline_chunk(std::span<Operator* const> pipeline,
+                            rmm::cuda_stream_view stream,
+                            rmm::device_async_resource_ref mr)
+{
+  std::unique_ptr<Table> table;
+  OperatorState const state = pipeline.front()->execute(nullptr, table, stream, mr);
+  DBCOMPILER_EXPECTS(table != nullptr || state == OperatorState::finished,
+                     "pipeline driver: source returned null output before finishing");
+  if (table != nullptr) { process_chunk_from(pipeline, 1, std::move(table), stream, mr); }
+  return state == OperatorState::has_more_output;
+}
 
 void execute_single_thread(std::span<Operator* const> pipeline,
                            rmm::cuda_stream_view stream,
@@ -205,31 +224,8 @@ void execute_single_thread(std::span<Operator* const> pipeline,
   validate_pipeline(pipeline);
   run_pull_loop(pipeline, stream, mr);
 
-  drain_and_finalize(pipeline, stream, mr);
+  drain_and_finalize_pipeline(pipeline, stream, mr);
 }
-
-namespace {
-
-// A throwing worker still drains submitted GPU work before query-owned buffers are released.
-void run_worker(std::span<Operator* const> pipeline,
-                rmm::cuda_stream_view stream,
-                rmm::device_async_resource_ref mr)
-{
-  std::exception_ptr error;
-  try {
-    run_pull_loop(pipeline, stream, mr);
-  } catch (...) {
-    error = std::current_exception();
-  }
-  try {
-    stream.synchronize();
-  } catch (...) {
-    if (!error) { error = std::current_exception(); }
-  }
-  if (error) { std::rethrow_exception(error); }
-}
-
-}  // namespace
 
 struct ExecutionWorkers::Impl {
   std::vector<int> cpus;
@@ -259,9 +255,15 @@ void ExecutionWorkers::synchronize()
 {
   CUDADeviceGuard const guard{device_};
   std::lock_guard<std::mutex> const lock(impl_->call_mutex);
+  std::exception_ptr error;
   for (rmm::cuda_stream const& stream : impl_->streams) {
-    stream.synchronize();
+    try {
+      stream.synchronize();
+    } catch (...) {
+      if (!error) { error = std::current_exception(); }
+    }
   }
+  if (error) { std::rethrow_exception(error); }
 }
 
 void ExecutionWorkers::execute(std::span<Operator* const> pipeline,
@@ -273,20 +275,82 @@ void ExecutionWorkers::execute(std::span<Operator* const> pipeline,
   validate_pipeline(pipeline);
   DBCOMPILER_EXPECTS(num_threads >= 1, "ExecutionWorkers: num_threads must be positive");
   CUDADeviceGuard const guard{device_};
-  std::lock_guard<std::mutex> const lock(impl_->call_mutex);
-  while (impl_->streams.size() < num_threads) {
-    impl_->streams.emplace_back();
+  WorkerGroup const group{this, stream};
+  ExecutionWorkers::run(std::span{&group, 1},
+                        num_threads,
+                        [&](SizeType, SizeType, rmm::cuda_stream_view worker_stream) {
+                          run_pull_loop(pipeline, worker_stream, mr);
+                        });
+  drain_and_finalize_pipeline(pipeline, stream, mr);
+}
+
+void ExecutionWorkers::run(
+  std::span<WorkerGroup const> groups,
+  SizeType num_threads,
+  std::function<void(SizeType, SizeType, rmm::cuda_stream_view)> const& task)
+{
+  DBCOMPILER_EXPECTS(!groups.empty() && num_threads >= groups.size(),
+                     "ExecutionWorkers requires at least one thread per GPU");
+  std::vector<ExecutionWorkers*> ordered;
+  for (WorkerGroup const& group : groups) {
+    DBCOMPILER_EXPECTS(group.workers != nullptr, "Missing GPU workers");
+    ordered.push_back(group.workers);
   }
-  impl_->upstream_ready.record(stream);
-  for (SizeType worker_idx = 0; worker_idx < num_threads; ++worker_idx) {
-    impl_->upstream_ready.stream_wait(impl_->streams[worker_idx].view());
-  }
-  impl_->team.run(num_threads, [&](SizeType worker_idx) {
-    CPUAffinityGuard const affinity{impl_->cpus};
-    CUDADeviceGuard const worker_guard{device_};
-    run_worker(pipeline, impl_->streams[worker_idx].view(), mr);
+  std::sort(ordered.begin(), ordered.end(), [](auto* left, auto* right) {
+    return left->device_.value < right->device_.value;
   });
-  drain_and_finalize(pipeline, stream, mr);
+  std::vector<std::unique_lock<std::mutex>> locks;
+  for (std::size_t group_idx = 0; group_idx < ordered.size(); ++group_idx) {
+    DBCOMPILER_EXPECTS(
+      group_idx == 0 || ordered[group_idx - 1]->device_ != ordered[group_idx]->device_,
+      "Worker groups must use distinct GPUs");
+    locks.emplace_back(ordered[group_idx]->impl_->call_mutex);
+  }
+  try {
+    for (SizeType group_idx = 0; group_idx < groups.size(); ++group_idx) {
+      ExecutionWorkers& workers = *groups[group_idx].workers;
+      CUDADeviceGuard const guard{workers.device_};
+      SizeType const count = (num_threads - 1 - group_idx) / groups.size() + 1;
+      while (workers.impl_->streams.size() < count) {
+        workers.impl_->streams.emplace_back();
+      }
+      workers.impl_->upstream_ready.record(groups[group_idx].upstream);
+      for (SizeType worker_idx = 0; worker_idx < count; ++worker_idx) {
+        workers.impl_->upstream_ready.stream_wait(workers.impl_->streams[worker_idx].view());
+      }
+    }
+    std::vector<int> const allowed_cpus = current_cpu_affinity();
+    groups.front().workers->impl_->team.run(num_threads, [&](SizeType worker_idx) {
+      SizeType const group_idx  = worker_idx % groups.size();
+      SizeType const local_idx  = worker_idx / groups.size();
+      ExecutionWorkers& workers = *groups[group_idx].workers;
+      CUDADeviceGuard const guard{workers.device_};
+      CPUAffinityGuard const affinity{workers.impl_->cpus, allowed_cpus};
+      rmm::cuda_stream_view const stream = workers.impl_->streams[local_idx].view();
+      std::exception_ptr error;
+      try {
+        task(group_idx, local_idx, stream);
+      } catch (...) {
+        error = std::current_exception();
+      }
+      try {
+        stream.synchronize();
+      } catch (...) {
+        if (!error) { error = std::current_exception(); }
+      }
+      if (error) { std::rethrow_exception(error); }
+    });
+  } catch (...) {
+    // Setup and affinity failures can happen before a worker enters its task wrapper. Account
+    // for streams already ordered or used by the dispatch before propagating the original error.
+    for (ExecutionWorkers* workers : ordered) {
+      rmm::cuda_set_device_raii const guard{rmm::cuda_device_id{workers->device_.value}};
+      for (auto const& stream : workers->impl_->streams) {
+        static_cast<void>(cudaStreamSynchronize(stream.value()));
+      }
+    }
+    throw;
+  }
 }
 
 }  // namespace dbcompiler

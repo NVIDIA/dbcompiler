@@ -134,7 +134,15 @@ class CompiledQuery:
         self._session = session
         self._core = core
 
-    def execute(self, num_threads: int = 1, *, gpu: int | None = None) -> Table:
+    def execute(
+        self,
+        num_threads: int | None = None,
+        *,
+        gpu: int | None = None,
+        gpus: Sequence[int] | None = None,
+        num_instances: int | None = None,
+        num_hash_partitions: int | None = None,
+    ) -> Table:
         """Execute the compiled query.
 
         This method synchronizes the CUDA stream before returning. The elapsed wall-clock time
@@ -144,17 +152,28 @@ class CompiledQuery:
         chunk per appended partition, and file-backed tables emit one chunk per Parquet row group.
 
         Args:
-            num_threads: Number of worker threads that process chunks concurrently.
-            gpu: Enabled CUDA device for this run. Defaults to the session's first GPU.
-                Device-resident scan input must be on this GPU. One query at a time uses each
-                runtime; queries on different GPUs can run concurrently.
+            num_threads: Total execution threads, including the caller. Defaults to one per
+                selected GPU and must provide at least that many. Library helper threads are
+                outside this budget.
+            gpu: Select one enabled CUDA device. Cannot be combined with gpus.
+            gpus: Ordered enabled GPU selection. Instances and workers map to it round-robin.
+                Omitting both gpu and gpus selects the session's first GPU for compatibility.
+            num_instances: Parallel instance count, defaulting to the selected GPU count.
+            num_hash_partitions: Exchange hash partition count, defaulting to num_instances.
+
+        Existing plans support one instance. Cooperative runs require explicit exchange nodes,
+        which are not yet exposed, and currently raise NotImplementedError. Host input must be
+        covered by GPUs near its NUMA homes. One query at a time uses each selected runtime.
 
         Returns:
             A handle to the GPU-resident result table.
         """
         return Table(
             self._session,
-            self._core.execute(self._session._core, num_threads, gpu),
+            self._core.execute(
+                self._session._core, num_threads, gpu,
+                None if gpus is None else list(gpus), num_instances, num_hash_partitions,
+            ),
         )
 
 

@@ -26,9 +26,10 @@ namespace dbcompiler {
 /**
  * @brief Relocates and materializes selected input columns without changing the logical result.
  *
- * The node preserves row count, row order, schema, and values. Relocation first copies all buffers
- * of its selected columns into the execution memory resource, including string character storage.
- * It preserves encodings and position lists and reuses buffers already in that resource.
+ * The node preserves row count, row order, schema, and values. Relocation first makes all buffers
+ * of its selected columns local to the execution GPU, including string character storage. It
+ * preserves encodings and position lists and reuses buffers already on that GPU. New copies use
+ * the execution memory resource. Borrowed buffers retain their dependencies on earlier storage.
  * Materialization then makes its selected columns dense and plain by resolving position lists and
  * decoding supported encoded values. Either selection can be empty, and the selections may overlap.
  */

@@ -29,6 +29,8 @@
 namespace dbcompiler {
 
 struct Pipeline;
+class BufferTransport;
+struct Stage;
 class GPURuntime;
 namespace io {
 class IOCache;
@@ -41,8 +43,9 @@ class IOCache;
  * example, by running a parameter sweep without regenerating the compiled code.
  */
 struct ExecuteOptions {
-  /// Worker threads driving each pipeline.
-  SizeType num_threads = 1;
+  /// Total execution threads, including the caller. Defaults to one per selected GPU.
+  /// Must be positive and provide at least one worker per selected GPU.
+  std::optional<SizeType> num_threads;
   /// Pinned host resource used to stage file-backed data before copying it to the device.
   std::optional<rmm::host_device_async_resource_ref> staging_mr;
   /**
@@ -54,6 +57,15 @@ struct ExecuteOptions {
   DeviceInputCache* input_cache = nullptr;
   /// Optional node-local file cache. Its staging storage must outlive the run.
   io::IOCache* io_cache = nullptr;
+  /// Optional transfer backend used with run-owned buffers and streams. Must outlive the run.
+  BufferTransport const* transport = nullptr;
+  /// Ordered subset of the supplied runtimes. Instances and workers map round-robin to this list.
+  /// Omission uses all supplied runtimes. An explicitly empty selection is invalid.
+  std::optional<std::vector<GPUDeviceId>> gpus;
+  /// Parallel pipeline width. Defaults to the selected GPU count.
+  std::optional<SizeType> num_instances;
+  /// Hash partition count for exchange routing. Defaults to the parallel instance count.
+  std::optional<SizeType> num_hash_partitions;
 };
 
 /**
@@ -89,7 +101,8 @@ class CompiledQuery {
    * pipeline results are reclaimed at deterministic completion boundaries once their execution
    * and data-provenance dependencies are gone.
    *
-   * The stream is not synchronized here, so a caller timing the query must do that itself.
+   * Stage barriers synchronize submitted work before releasing its dependencies. The caller still
+   * owns the supplied stream and memory resource.
    *
    * @param[in] catalog Tables the query reads; must outlive the call and the returned table.
    * @param[in] stream  CUDA stream for coordination and finalization. Must outlive the result and
@@ -110,12 +123,26 @@ class CompiledQuery {
    *
    * Serializes queries using this runtime while allowing its workers to process chunks
    * concurrently. Different runtimes can execute this same compiled query concurrently. The catalog
-   * and runtime must remain alive while the result uses their storage. options.input_cache must be
-   * null or this runtime's cache. The caller's selected device is restored on success and failure.
+   * and runtime must remain alive while the result uses their storage. options.input_cache and
+   * options.transport must be null or refer to this runtime's corresponding resources. The
+   * caller's selected device is restored on success and failure.
    */
   [[nodiscard]] std::unique_ptr<Table> execute(Catalog const& catalog,
                                                GPURuntime& runtime,
                                                ExecuteOptions options = {}) const;
+
+  /**
+   * @brief Runs stage templates on an ordered selection of a shared runtime group.
+   *
+   * Acquires each selected GPU once in device order. Workers share instances on their GPU within
+   * the total thread budget. The final pipeline must be single-instance. The selected runtimes and
+   * catalog must outlive the returned table. Plans without explicit parallel distribution reject
+   * cooperative runs. Per-device caches, staging pools, and transport come from the runtimes.
+   */
+  [[nodiscard]] std::unique_ptr<Table> execute(
+    Catalog const& catalog,
+    std::span<std::shared_ptr<GPURuntime> const> runtimes,
+    ExecuteOptions options = {}) const;
 
   /// Loads shared cubins and resolves handles on these devices without recompiling or relinking.
   void prepare(std::span<GPUDeviceId const> devices) const;
@@ -128,6 +155,7 @@ class CompiledQuery {
 
   /// Pipelines in execution order; the last one produces the query result.
   std::vector<Pipeline> pipelines_;
+  std::vector<Stage> stages_;
 };
 
 /**

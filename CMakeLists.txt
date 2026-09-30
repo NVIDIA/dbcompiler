@@ -222,8 +222,10 @@ add_library(dbcompiler
   src/primitive/hash_map.cpp
   src/runtime/compile.cpp
   src/runtime/driver.cpp
+  src/runtime/query_execution.cpp
   src/runtime/execute.cpp
   src/runtime/gpu_runtime.cpp
+  src/runtime/cuda_transport.cpp
   src/runtime/numa_node_runtime.cpp
   src/runtime/scan_work_queue.cpp
   src/utilities/cpu_affinity.cpp

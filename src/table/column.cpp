@@ -269,7 +269,7 @@ void Column::decode_rle_run_ends(rmm::cuda_stream_view stream, rmm::device_async
   Buffer boundaries =
     decode_full_stream<SizeType>(node.run_ends->kind(), run_ends, count, stream, mr);
   // The decode still reads the payload on `stream`; order its release after that.
-  data_.set_stream(stream);
+  data_.order_release_after(stream);
   data_.replace_subtree(rle_run_ends_offset, std::move(boundaries));
 }
 
@@ -289,7 +289,7 @@ void Column::decode_rle_run_values(rmm::cuda_stream_view stream,
   EncodedSlot const& run_values = data_.slot(rle_run_values_offset);
   Buffer values = decode_full_stream(node.run_values->kind(), run_values, type_, count, stream, mr);
   // The decode still reads the payload on `stream`; order its release after that.
-  data_.set_stream(stream);
+  data_.order_release_after(stream);
   data_.replace_subtree(rle_run_values_offset, std::move(values));
 }
 
@@ -316,14 +316,8 @@ void Column::gather_varlen_dense(rmm::cuda_stream_view stream, rmm::device_async
   // Offsets are rewritten in place, so borrowed StringView words first become mutable. Copying a
   // borrowed validity mask at the same ownership boundary makes the complete STRING column
   // independent, not only its data/varlen pair.
-  if (!owns_data()) {
-    data_.set_stream(stream);
-    data_ = data_.copy(stream, mr);
-  }
-  if (!validity_.empty() && !validity_.owns()) {
-    validity_.set_stream(stream);
-    validity_ = validity_.copy(stream, mr);
-  }
+  if (!owns_data()) { data_ = data_.copy(stream, mr); }
+  if (!validity_.empty() && !validity_.owns()) { validity_ = validity_.copy(stream, mr); }
 
   if (varlen_.owns()) { return; }
   std::unique_ptr<rmm::device_buffer> gathered_varlen = compact_string_varlen(
@@ -331,20 +325,23 @@ void Column::gather_varlen_dense(rmm::cuda_stream_view stream, rmm::device_async
   varlen_ = gathered_varlen != nullptr ? Buffer{std::move(gathered_varlen)} : Buffer{};
 }
 
-void Column::relocate(rmm::cuda_stream_view stream,
-                      rmm::device_async_resource_ref mr,
-                      BufferMask buffers)
+void Column::relocate_buffers_to_gpu(GPUDeviceId target,
+                                     rmm::cuda_stream_view stream,
+                                     rmm::device_async_resource_ref mr,
+                                     BufferMask buffers,
+                                     BufferTransport const& transport,
+                                     TransferContext const& context)
 {
-  // Residency is per buffer, so copy only the selected buffers that reside outside `mr` and leave
-  // the rest untouched.
+  DBCOMPILER_EXPECTS((buffers & pos_list_buffer) == 0,
+                     "Column::relocate_buffers_to_gpu: Table must handle shared position lists");
   auto relocate_buffer = [&](Buffer& buffer) {
-    if (buffer.empty() || buffer.memory_resource() == mr) { return; }
-    Buffer copied = buffer.copy(stream, mr);
-    // Retarget the deallocation onto `stream` so it is ordered after the copy.
-    buffer.set_stream(stream);
+    if (buffer.empty() || buffer.location() == MemoryLocation::device(target)) { return; }
+    Buffer copied = buffer.copy(stream, mr, transport, context);
+    DBCOMPILER_EXPECTS(copied.location() == MemoryLocation::device(target),
+                       "Column::relocate_buffers_to_gpu: destination resource is on the wrong GPU");
+    buffer.order_release_after(stream);
     buffer = std::move(copied);
   };
-  // Every node of the value tree is its own allocation, so residency is decided per node.
   if ((buffers & data_buffer) != 0) {
     for (unsigned int slot_idx = 0; slot_idx < data_.num_slots(); ++slot_idx) {
       relocate_buffer(data_.slot(slot_idx).buffer);
@@ -352,13 +349,6 @@ void Column::relocate(rmm::cuda_stream_view stream,
   }
   if ((buffers & validity_buffer) != 0) { relocate_buffer(validity_); }
   if ((buffers & varlen_buffer) != 0) { relocate_buffer(varlen_); }
-  if ((buffers & pos_list_buffer) != 0 && pos_list_ != nullptr &&
-      pos_list_->memory_resource() != mr) {
-    std::shared_ptr<PositionList> copied = pos_list_->copy(stream, mr);
-    // Retarget `pos_list_`'s deallocation onto `stream` to order it after the pending copy.
-    pos_list_->set_stream(stream);
-    pos_list_ = std::move(copied);
-  }
 }
 
 void Column::set_stream(rmm::cuda_stream_view stream) { set_stream(stream, all_buffers); }

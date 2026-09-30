@@ -158,6 +158,12 @@ class PositionList {
   [[nodiscard]] std::shared_ptr<PositionList> copy(rmm::cuda_stream_view stream,
                                                    rmm::device_async_resource_ref mr) const;
 
+  /// Deep-copies through the selected transport. The caller retains sources through completion.
+  [[nodiscard]] std::shared_ptr<PositionList> copy(rmm::cuda_stream_view stream,
+                                                   rmm::device_async_resource_ref mr,
+                                                   BufferTransport const& transport,
+                                                   TransferContext const& context) const;
+
   /**
    * @brief Restores the indices to something that can be gathered through, if they are not already.
    *
@@ -176,12 +182,15 @@ class PositionList {
   void decode_indices(rmm::cuda_stream_view stream, rmm::device_async_resource_ref mr);
 
   /**
-   * @brief Retargets the stream on which the owning index storage will be deallocated.
+   * @brief Retargets same-device deallocation to `stream`.
    *
-   * Use this to order the release of the indices after asynchronous work still reading them, such
-   * as a pending `copy` on `stream`. No-op for a non-owning position list.
+   * Use `order_release_after()` when pending reads may execute on another GPU. No-op for a
+   * non-owning position list.
    */
   void set_stream(rmm::cuda_stream_view stream) { data_.set_stream(stream); }
+
+  /// Orders the release of owned index storage after pending reads on stream.
+  void order_release_after(rmm::cuda_stream_view stream) { data_.order_release_after(stream); }
 
  private:
   /**

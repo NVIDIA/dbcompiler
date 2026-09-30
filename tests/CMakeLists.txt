@@ -246,3 +246,11 @@ gtest_discover_tests(gpu_runtime_test WORKING_DIRECTORY ${CMAKE_RUNTIME_OUTPUT_D
 add_executable(numa_runtime_test numa_runtime_test.cpp)
 target_link_libraries(numa_runtime_test PRIVATE dbcompiler GTest::gtest_main)
 gtest_discover_tests(numa_runtime_test WORKING_DIRECTORY ${CMAKE_RUNTIME_OUTPUT_DIRECTORY})
+
+add_executable(cuda_transport_test cuda_transport_test.cu)
+target_link_libraries(cuda_transport_test PRIVATE dbcompiler GTest::gtest_main)
+gtest_discover_tests(cuda_transport_test WORKING_DIRECTORY ${CMAKE_RUNTIME_OUTPUT_DIRECTORY})
+
+add_executable(stage_execution_test stage_execution_test.cpp)
+target_link_libraries(stage_execution_test PRIVATE dbcompiler GTest::gtest_main)
+gtest_discover_tests(stage_execution_test WORKING_DIRECTORY ${CMAKE_RUNTIME_OUTPUT_DIRECTORY})

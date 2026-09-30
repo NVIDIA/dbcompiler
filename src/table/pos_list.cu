@@ -15,6 +15,7 @@
 #include <dbcompiler/compression/delta_bitpack.hpp>
 #include <dbcompiler/error.hpp>
 #include <dbcompiler/primitive/gather.cuh>
+#include <dbcompiler/runtime/cuda_transport.hpp>
 #include <dbcompiler/table/column.hpp>
 #include <dbcompiler/table/pos_list.hpp>
 #include <dbcompiler/table/table.hpp>
@@ -94,16 +95,27 @@ void PositionList::decode_indices(rmm::cuda_stream_view stream, rmm::device_asyn
   if (count_ > 0) {
     indices = decode_full_stream<SizeType>(kind, data_.slot(0), count_, stream, mr);
   }
-  data_.set_stream(stream);
+  data_.order_release_after(stream);
   data_.replace_subtree(0, std::move(indices));
 }
 
 std::shared_ptr<PositionList> PositionList::copy(rmm::cuda_stream_view stream,
                                                  rmm::device_async_resource_ref mr) const
 {
+  CUDATransport const transport;
+  CUDATransferContext const context{stream};
+  return copy(stream, mr, transport, context);
+}
+
+std::shared_ptr<PositionList> PositionList::copy(rmm::cuda_stream_view stream,
+                                                 rmm::device_async_resource_ref mr,
+                                                 BufferTransport const& transport,
+                                                 TransferContext const& context) const
+{
   // `EncodedSequence::copy` shares the shape and carries the metadata and byte size through, so a
   // compressed blob stays a compressed blob and a dense array stays dense.
-  return std::shared_ptr<PositionList>(new PositionList(data_.copy(stream, mr), count_));
+  return std::shared_ptr<PositionList>(
+    new PositionList(data_.copy(stream, mr, transport, context), count_));
 }
 
 std::shared_ptr<PositionList> PositionList::from_encoded(EncodedSequence indices, SizeType count)
@@ -157,7 +169,7 @@ std::shared_ptr<PositionList> compose_pos_list(PositionList const* existing,
         output.data(),
         num_elements,
         stream);
-      decoded.set_stream(stream);
+      decoded.order_release_after(stream);
       break;
     }
     default: throw LogicError{"compose_pos_list: unsupported position-list codec"};

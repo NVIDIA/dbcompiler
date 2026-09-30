@@ -24,6 +24,9 @@
 
 namespace dbcompiler {
 
+class BufferTransport;
+class TransferContext;
+
 /**
  * @brief A GPU-accessible buffer that is owning, non-owning, or empty.
  *
@@ -143,9 +146,17 @@ class Buffer {
    * @brief Copies this buffer's bytes into `mr`.
    *
    * Empty buffers stay empty. Owning and non-owning buffers are both copied into a new owning
-   * buffer.
+   * buffer. The caller orders producer writes before the copy and retains the source storage and
+   * its resource until the stream has finished reading it.
    */
   [[nodiscard]] Buffer copy(rmm::cuda_stream_view stream, rmm::device_async_resource_ref mr) const;
+
+  /// Copies using the supplied transport. stream must match the context's allocation ordering.
+  /// The caller retains this buffer and its resource until the context has finished reading it.
+  [[nodiscard]] Buffer copy(rmm::cuda_stream_view stream,
+                            rmm::device_async_resource_ref mr,
+                            BufferTransport const& transport,
+                            TransferContext const& context) const;
 
   /**
    * @brief Retargets the stream on which the owning storage will be deallocated.
@@ -165,6 +176,11 @@ class Buffer {
    * @throw LogicError if the buffer is not owning.
    */
   std::unique_ptr<rmm::device_buffer> release();
+
+  /// Orders imminent destruction of owned storage after reads submitted on stream.
+  /// Keeps a remote GPU allocation's deallocation on its original GPU stream. Directly owned
+  /// host storage is drained before release. Borrowed buffers are unaffected.
+  void order_release_after(rmm::cuda_stream_view stream);
 
  private:
   std::unique_ptr<rmm::device_buffer> storage_;  ///< nullptr <-> non-owning.

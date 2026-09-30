@@ -15,6 +15,7 @@
 
 #include <sched.h>
 
+#include <algorithm>
 #include <cerrno>
 #include <climits>
 #include <cstring>
@@ -51,6 +52,14 @@ std::vector<int> current_cpu_affinity()
 CPUAffinityGuard::CPUAffinityGuard(std::span<int const> cpus)
 {
   if (cpus.empty()) { return; }
+  set_affinity(cpus, current_cpu_affinity());
+}
+
+CPUAffinityGuard::CPUAffinityGuard(std::span<int const> cpus, std::span<int const> allowed_cpus)
+{ set_affinity(cpus.empty() ? allowed_cpus : cpus, allowed_cpus); }
+
+void CPUAffinityGuard::set_affinity(std::span<int const> cpus, std::span<int const> allowed_cpus)
+{
   previous_ = affinity_mask();
   std::vector<unsigned long> selected(previous_.size(), 0);
   bool any = false;
@@ -59,7 +68,7 @@ CPUAffinityGuard::CPUAffinityGuard(std::span<int const> cpus)
     std::size_t const word = static_cast<std::size_t>(cpu) / bits_per_word;
     if (word >= previous_.size()) { continue; }
     unsigned long const bit = 1UL << (cpu % bits_per_word);
-    if ((previous_[word] & bit) != 0) {
+    if (std::find(allowed_cpus.begin(), allowed_cpus.end(), cpu) != allowed_cpus.end()) {
       selected[word] |= bit;
       any = true;
     }

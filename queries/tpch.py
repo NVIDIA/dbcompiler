@@ -31,6 +31,7 @@ from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
 from decimal import Decimal
 
+import cupy
 import dbcompiler as dbc
 import nvtx
 
@@ -637,6 +638,16 @@ def parse_cmd_arguments(argv: Sequence[str] | None = None) -> argparse.Namespace
         help="Number of timed executions (default: 5)",
     )
     parser.add_argument(
+        "--gpus",
+        type=int,
+        nargs="+",
+        metavar="GPU",
+        help=(
+            "CUDA device IDs to enable (default: current device). "
+            "The runner currently supports selecting one GPU."
+        ),
+    )
+    parser.add_argument(
         "--scale-factor",
         type=float,
         default=default_scale_factor,
@@ -810,6 +821,7 @@ def run_query(
     num_threads: int = 1,
     soft_row_limit: int = default_soft_row_limit,
     scale_factor: float = default_scale_factor,
+    gpus: Sequence[int] | None = None,
 ) -> int:
     """Build, benchmark, and verify a TPC-H query.
 
@@ -833,14 +845,16 @@ def run_query(
         num_threads: Number of worker threads driving each query pipeline.
         soft_row_limit: Soft upper bound on rows per catalog partition during in-memory loading.
         scale_factor: TPC-H scale factor of the dataset, which only Q11's plan depends on.
+        gpus: CUDA device IDs to enable, defaulting to the current device. Currently requires
+            exactly one GPU because cooperative multi-GPU execution is not implemented.
 
     Returns:
         Zero when the result matches the reference within tolerance; one when the reference is
         missing or the result does not match.
 
     Raises:
-        ValueError: If the query or input location is unsupported, or a numeric option is less
-            than one.
+        ValueError: If a query, input location, numeric option, or GPU selection is invalid.
+        NotImplementedError: If more than one GPU is selected.
         RuntimeError: If the requested executions produce no result.
     """
     factories = _registered_query_factories()
@@ -874,6 +888,14 @@ def run_query(
         raise ValueError("soft_row_limit must be at least 1")
     if not scale_factor > 0:
         raise ValueError("scale_factor must be positive")
+    if gpus is not None:
+        if not gpus or any(gpu < 0 for gpu in gpus) or len(set(gpus)) != len(gpus):
+            raise ValueError("gpus must be nonempty, non-negative, and contain no duplicates")
+        if len(gpus) > 1:
+            raise NotImplementedError(
+                "TPC-H currently executes on one GPU; select one GPU with --gpus until "
+                "cooperative multi-GPU execution is implemented"
+            )
 
     reference_path = reference_dir / f"q{query_number:02d}.parquet"
     if not reference_path.is_file():
@@ -887,7 +909,9 @@ def run_query(
     session = dbc.Session(
         device_cache_percent_of_pool=device_cache_percent_of_pool,
         use_rmm_pool=input_location == "file",
+        gpus=gpus,
     )
+    print("gpus=" + ",".join(str(gpu) for gpu in session.gpus), flush=True)
     query = factories[query_number](
         make_query_builder(
             query_number,
@@ -931,8 +955,9 @@ def run_query(
 
     if result is None:
         raise RuntimeError("query execution produced no result")
-    dataframe = result.to_cudf(query.output_columns, row_limit=query.limit)
-    dataframe = dataframe.to_pandas()
+    with cupy.cuda.Device(result.device):
+        dataframe = result.to_cudf(query.output_columns, row_limit=query.limit)
+        dataframe = dataframe.to_pandas()
 
     num_mismatches = compare_to_reference(dataframe, reference_path)
     if num_mismatches:
@@ -955,6 +980,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         num_threads=args.num_threads,
         soft_row_limit=args.soft_row_limit,
         scale_factor=args.scale_factor,
+        gpus=args.gpus,
     )
 
 

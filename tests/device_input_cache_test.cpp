@@ -289,6 +289,21 @@ TEST_F(TinyPoolTest, HitReturnsTheSameDeviceBuffers)
   EXPECT_EQ(stats.num_entries, 1u);
 }
 
+TEST_F(TinyPoolTest, AlreadyLocalBufferDoesNotCreateCacheEntry)
+{
+  std::unique_ptr<Table> device_table =
+    dbcompiler::test::single_col_table(dbcompiler::test::make_int64_column({1, 2, 3, 4}, stream()));
+
+  CachedDeviceColumnHandle const handle =
+    cache().get_or_copy(device_table.get(), 0, data_buffer, stream());
+
+  EXPECT_FALSE(handle);
+  DeviceInputCacheStats const stats = cache().stats();
+  EXPECT_EQ(stats.misses, 0u);
+  EXPECT_EQ(stats.resident_bytes, 0u);
+  EXPECT_EQ(stats.num_entries, 0u);
+}
+
 TEST_F(TinyPoolTest, DifferentColumnsAreDifferentEntries)
 {
   make_sales_catalog({{1, 2, 3, 4}}, {{10, 20, 30, 40}});

@@ -30,6 +30,11 @@ class MultiGPUTest(unittest.TestCase):
     def setUp(self):
         if cupy.cuda.runtime.getDeviceCount() < 2:
             self.skipTest("Requires two GPUs")
+        if not (
+            cupy.cuda.runtime.deviceCanAccessPeer(0, 1)
+            and cupy.cuda.runtime.deviceCanAccessPeer(1, 0)
+        ):
+            self.skipTest("Requires two mutually peer-accessible GPUs")
         self.previous_device = cupy.cuda.runtime.getDevice()
         self.directory = tempfile.TemporaryDirectory(prefix="dbcompiler-multi-gpu-")
         self.path = Path(self.directory.name) / "input.parquet"
@@ -94,6 +99,30 @@ class MultiGPUTest(unittest.TestCase):
         self.assertEqual(cupy.cuda.runtime.getDevice(), 1)
         with self.assertRaises(RuntimeError):
             queries[0].execute(gpu=2)
+
+    def test_run_settings_preserve_single_gpu_results_and_reject_missing_exchanges(self):
+        session = dbc.Session(gpus=[1, 0], pool_percent_of_total_memory=1,
+                              device_cache_percent_of_pool=0)
+        session.load_parquet("input", [self.path], schema=self.schema, gpu=1)
+        query = session.compile(self.plan("input"))
+        cupy.cuda.runtime.setDevice(0)
+        for options in ({}, {"gpus": [1], "num_instances": 1,
+                             "num_threads": 2, "num_hash_partitions": 17}):
+            result = query.execute(**options)
+            self.assertEqual(result.device, 1)
+            self.assertEqual(cupy.cuda.runtime.getDevice(), 0)
+            self.assertEqual(len(self.records(result.to_cudf(["value", "label"]), 1)), 3)
+        for options in ({"gpus": [1, 0]}, {"gpus": [1], "num_instances": 3}):
+            with self.assertRaises(NotImplementedError):
+                query.execute(**options)
+        for options in ({"gpus": []}, {"gpus": [1, 1]}, {"gpus": [2]},
+                        {"gpu": 1, "gpus": [1]}, {"num_threads": 0},
+                        {"num_instances": 0}, {"num_hash_partitions": 0},
+                        {"gpus": [1, 0], "num_threads": 1}):
+            with self.assertRaises(RuntimeError):
+                query.execute(**options)
+        self.assertEqual(cupy.cuda.runtime.getDevice(), 0)
+        session.unregister_table("input")
 
     def test_export_retains_resources_after_session_release(self):
         cupy.cuda.runtime.setDevice(0)

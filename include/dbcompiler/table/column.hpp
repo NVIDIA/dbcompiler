@@ -350,39 +350,22 @@ class Column {
   void gather_varlen(rmm::cuda_stream_view stream, rmm::device_async_resource_ref mr);
 
   /**
-   * @brief Copies the selected buffers of this column into `mr` in place, skipping buffers already
-   *        there.
+   * @brief Retargets this column's same-device deallocation to `stream`.
    *
-   * Each selected buffer is copied only if it resides outside `mr`; already-resident buffers are
-   * left untouched, so relocation is idempotent and a partially resident column copies only what
-   * is missing. Copied buffers are owning; logical values, row count, and compression are
-   * unchanged. Unlike `materialize`, which resolves the position list, this only moves storage
-   * (for example, staging a host-resident input column onto the device).
-   *
-   * @param[in] stream  CUDA stream used for the async copies.
-   * @param[in] mr      Device memory resource the buffers are copied into.
-   * @param[in] buffers Buffers to relocate.
-   */
-  void relocate(rmm::cuda_stream_view stream,
-                rmm::device_async_resource_ref mr,
-                BufferMask buffers);
-
-  /**
-   * @brief Retargets the stream on which this column's owning storage will be deallocated.
-   *
-   * Use this to order the column's destruction after asynchronous work still reading it, such as
-   * a kernel launched on `stream`, instead of synchronizing the host. Non-owning buffers have no
-   * storage to release and are unaffected. The position list is shared, so retargeting it also
-   * applies to every other column holding the same list.
+   * Every owning device allocation must belong to `stream`'s GPU. This orders destruction after
+   * asynchronous same-device work without synchronizing the host. Non-owning buffers are
+   * unaffected. The position list is shared, so retargeting it also applies to every other column
+   * holding the same list.
    *
    * @param[in] stream CUDA stream on which the owning storage will be deallocated.
    */
   void set_stream(rmm::cuda_stream_view stream);
 
   /**
-   * @brief Makes selected owning buffers deallocate on `stream`.
+   * @brief Makes selected owning buffers deallocate on a same-device `stream`.
    *
-   * Non-owning buffers are unaffected.
+   * Every selected owning device allocation must belong to `stream`'s GPU. Non-owning buffers are
+   * unaffected.
    *
    * @param[in] stream  CUDA stream on which selected owning storage will be deallocated.
    * @param[in] buffers Buffer groups to retarget.
@@ -401,6 +384,18 @@ class Column {
   ColumnContents release();
 
  private:
+  friend class Table;
+
+  /// Relocates selected value, validity, and character buffers by physical GPU placement.
+  /// Table::relocate_to_gpu handles shared position lists. Borrowed owners remain the caller's
+  /// duty.
+  void relocate_buffers_to_gpu(GPUDeviceId target,
+                               rmm::cuda_stream_view stream,
+                               rmm::device_async_resource_ref mr,
+                               BufferMask buffers,
+                               BufferTransport const& transport,
+                               TransferContext const& context);
+
   /**
    * @brief Ensures this RLE column's run boundaries are plain.
    *

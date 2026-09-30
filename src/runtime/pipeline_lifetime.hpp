@@ -26,6 +26,10 @@ namespace dbcompiler {
 /**
  * @brief Counts the dependencies that keep pipeline endpoints alive during one execution.
  *
+ * A logical pipeline can have several concrete instances. One count conservatively protects the
+ * entire endpoint group. Completion means every instance and its GPU work and deliveries finished.
+ * Endpoint destruction means every instance has been destroyed.
+ *
  * Each compiled `Pipeline` lists earlier pipelines required until its own completion and earlier
  * pipelines whose storage its completed endpoint retains. For every dependency from pipeline Q to
  * pipeline P, the tracker increments the corresponding incoming count on P. Completing Q releases
@@ -40,7 +44,7 @@ namespace dbcompiler {
  * a smaller ID. This class neither owns nor releases operators; the caller performs the lifecycle
  * actions and reports their completion here. It must also account for reasons outside the compiled
  * graph, such as a final result awaiting extraction. Lifecycle methods are not thread-safe and are
- * intended to run serially at pipeline boundaries.
+ * intended to run serially at stage boundaries.
  */
 class PipelineLifetimeTracker {
  public:
@@ -74,9 +78,9 @@ class PipelineLifetimeTracker {
   /**
    * @brief Records pipeline completion and releases its execution dependencies.
    *
-   * Call exactly once after the pipeline drains and every operator has finalized. This marks the
-   * pipeline's own endpoint as completed and decrements the execution counts of the earlier
-   * pipelines it depended on. Its retained provenance dependencies remain active until
+   * Call exactly once after all instances drain, finalize, and complete GPU work and transfers.
+   * This marks the pipeline's own endpoint as completed and decrements the execution counts of the
+   * earlier pipelines it depended on. Its retained provenance dependencies remain active until
    * `release_retained_dependencies()` records destruction of this pipeline's endpoint.
    *
    * No operator is destroyed by this call. The update may make this pipeline or one of its earlier

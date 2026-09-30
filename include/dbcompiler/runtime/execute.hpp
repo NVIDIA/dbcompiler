@@ -19,11 +19,20 @@
 #include <rmm/cuda_stream_view.hpp>
 #include <rmm/resource_ref.hpp>
 
+#include <functional>
 #include <memory>
 #include <span>
 #include <vector>
 
 namespace dbcompiler {
+
+class ExecutionWorkers;
+
+/// Resources used to order one GPU's workers after operator construction.
+struct WorkerGroup {
+  ExecutionWorkers* workers;
+  rmm::cuda_stream_view upstream;
+};
 
 /**
  * @brief Reusable host workers, CUDA streams, and ordering events for one GPU.
@@ -45,11 +54,36 @@ class ExecutionWorkers {
                rmm::device_async_resource_ref mr);
   void synchronize();
 
+  /**
+   * @brief Runs a task on a fixed total number of GPU-bound workers, including the caller.
+   *
+   * Worker t uses group t % groups.size(). The task receives the group index, worker index within
+   * that group, and its stream. Streams wait for upstream construction work and are drained even
+   * when a task fails. All tasks finish before the first error is rethrown. Runtime-owned threads
+   * and streams are reused across stages and runs. Groups must have distinct devices.
+   */
+  static void run(std::span<WorkerGroup const> groups,
+                  SizeType num_threads,
+                  std::function<void(SizeType, SizeType, rmm::cuda_stream_view)> const& task);
+
  private:
   struct Impl;
   GPUDeviceId device_;
   std::unique_ptr<Impl> impl_;
 };
+
+/// Processes at most one source chunk, returning whether the source can emit more work.
+/// A finished source can still emit its last chunk. This does not finalize or synchronize.
+/// The caller validates that the span has a source and sink and contains no null pointers.
+bool execute_pipeline_chunk(std::span<Operator* const> pipeline,
+                            rmm::cuda_stream_view stream,
+                            rmm::device_async_resource_ref mr);
+
+/// Drains and finalizes operators from source to sink, routing drained output through the
+/// remaining suffix. The caller must ensure no worker is still executing the pipeline.
+void drain_and_finalize_pipeline(std::span<Operator* const> pipeline,
+                                 rmm::cuda_stream_view stream,
+                                 rmm::device_async_resource_ref mr);
 
 /**
  * @brief Drives a linear operator pipeline to completion on a single thread.

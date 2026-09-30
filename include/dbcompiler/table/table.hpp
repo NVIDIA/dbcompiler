@@ -27,6 +27,12 @@
 
 namespace dbcompiler {
 
+/// Selects the constituent buffers of one column for relocation.
+struct BufferRelocationRequest {
+  SizeType column_idx;
+  BufferMask buffers;
+};
+
 /// Host-side result of building a kernel `ColumnLayout` descriptor for a table.
 struct ColumnLayoutResult {
   ColumnLayout cols{};
@@ -190,6 +196,12 @@ class Table {
   [[nodiscard]] std::unique_ptr<Table> copy(rmm::cuda_stream_view stream,
                                             rmm::device_async_resource_ref mr) const;
 
+  /// Deep-copies through the selected transport. The caller retains sources through completion.
+  [[nodiscard]] std::unique_ptr<Table> copy(rmm::cuda_stream_view stream,
+                                            rmm::device_async_resource_ref mr,
+                                            BufferTransport const& transport,
+                                            TransferContext const& context) const;
+
   /**
    * @brief Releases all columns from this table.
    *
@@ -198,6 +210,17 @@ class Table {
    * @return The vector of columns
    */
   std::vector<std::unique_ptr<Column>> release() { return std::move(columns_); }
+
+  /// Makes selected buffers local to target, preserving encoding and shared position lists.
+  /// Already-local buffers remain borrowed or owning as before. The caller keeps borrowed
+  /// backing storage alive through copies and later readers. stream belongs to target, and mr
+  /// must allocate there. Copies and consumers must be ordered through context.
+  void relocate_to_gpu(std::span<BufferRelocationRequest const> requests,
+                       GPUDeviceId target,
+                       rmm::cuda_stream_view stream,
+                       rmm::device_async_resource_ref mr,
+                       BufferTransport const& transport,
+                       TransferContext const& context);
 
  private:
   SizeType num_rows_;

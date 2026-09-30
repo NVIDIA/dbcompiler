@@ -84,9 +84,16 @@ class NumaRuntimeTest : public ::testing::Test {
  protected:
   void SetUp() override
   {
-    int count = 0;
-    DBCOMPILER_CUDA_TRY(cudaGetDeviceCount(&count));
-    if (count < 2) { GTEST_SKIP() << "Requires two GPUs"; }
+    int device_count = 0;
+    DBCOMPILER_CUDA_TRY(cudaGetDeviceCount(&device_count));
+    if (device_count < 2) { GTEST_SKIP() << "Requires two GPUs"; }
+    int gpu_0_can_access_gpu_1 = 0;
+    int gpu_1_can_access_gpu_0 = 0;
+    DBCOMPILER_CUDA_TRY(cudaDeviceCanAccessPeer(&gpu_0_can_access_gpu_1, 0, 1));
+    DBCOMPILER_CUDA_TRY(cudaDeviceCanAccessPeer(&gpu_1_can_access_gpu_0, 1, 0));
+    if (gpu_0_can_access_gpu_1 == 0 || gpu_1_can_access_gpu_0 == 0) {
+      GTEST_SKIP() << "Requires two mutually peer-accessible GPUs";
+    }
     GPURuntimeOptions options;
     options.pool_bytes                   = std::size_t{64} << 20;
     options.device_cache_percent_of_pool = 10;
@@ -95,24 +102,39 @@ class NumaRuntimeTest : public ::testing::Test {
     ASSERT_NE(runtimes[0]->host_runtime(), nullptr);
     ASSERT_NE(runtimes[1]->host_runtime(), nullptr);
   }
+  void TearDown() override
+  {
+    runtimes.clear();
+    EXPECT_EQ(cudaGetLastError(), cudaSuccess);
+  }
   std::vector<std::shared_ptr<GPURuntime>> runtimes;
 };
 
 TEST_F(NumaRuntimeTest, HostAndPinnedPoolBuffersHaveTheirActualHome)
 {
   for (auto const& runtime : runtimes) {
+    // RMM creates stream-ordering events during allocation. Initialize each pool and stream's
+    // allocator bookkeeping on the stream's GPU, then test placement under another current GPU.
     CUDADeviceGuard const guard{runtime->device()};
     auto host               = runtime->host_runtime();
     std::size_t const bytes = 3 * static_cast<std::size_t>(::sysconf(_SC_PAGESIZE));
     auto allocation =
       std::make_unique<rmm::device_buffer>(bytes, runtime->stream(), host->host_mr());
-    Buffer buffer{std::move(allocation)};
-    EXPECT_EQ(buffer.location(), MemoryLocation::host(host->node()));
-    EXPECT_EQ(buffer.view().slice(64, 128).location(), buffer.location());
+    Buffer buffer;
+    {
+      CUDADeviceGuard const other_gpu{GPUDeviceId{1 - runtime->device().value}};
+      buffer = Buffer{std::move(allocation)};
+      EXPECT_EQ(buffer.location(), MemoryLocation::host(host->node()));
+      EXPECT_EQ(buffer.view().slice(64, 128).location(), buffer.location());
+    }
     for (std::size_t offset : {std::size_t{0}, bytes / 2, bytes - 1}) {
       expect_physical_home(static_cast<std::byte const*>(buffer.data()) + offset, host->node());
     }
-    Buffer copied = buffer.copy(runtime->stream(), host->host_mr());
+    Buffer copied;
+    {
+      CUDADeviceGuard const other_gpu{GPUDeviceId{1 - runtime->device().value}};
+      copied = buffer.copy(runtime->stream(), host->host_mr());
+    }
     runtime->stream().synchronize();
     EXPECT_EQ(copied.location(), buffer.location());
     expect_physical_home(copied.data(), host->node());

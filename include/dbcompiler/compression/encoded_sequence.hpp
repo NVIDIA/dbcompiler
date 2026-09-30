@@ -135,8 +135,8 @@ class EncodedSequence {
    * exists today.
    *
    * The move is zero-copy -- the subtree's buffers are moved, not copied -- and it consumes the
-   * whole sequence: the slots outside the subtree are dropped, so `*this` is left empty. Use
-   * `set_stream` first if device work still in flight reads the slots being dropped.
+   * whole sequence: the slots outside the subtree are dropped, so `*this` is left empty. Call
+   * `order_release_after` first if asynchronous work still reads the slots being dropped.
    *
    * @throw LogicError if the sequence is empty or the offset names no node of it.
    *
@@ -153,8 +153,8 @@ class EncodedSequence {
    * offsets after it shift. Its buffers are moved in, and the slots outside the subtree are left
    * alone.
    *
-   * The old subtree's payloads are released here; call `set_stream` first if device work still in
-   * flight reads them.
+   * The old subtree's payloads are released here; call `order_release_after` first if asynchronous
+   * work still reads them.
    *
    * @throw LogicError if either sequence is empty or the offset names no node of this one.
    *
@@ -169,6 +169,12 @@ class EncodedSequence {
   [[nodiscard]] EncodedSequence copy(rmm::cuda_stream_view stream,
                                      rmm::device_async_resource_ref mr) const;
 
+  /// Deep-copies through the selected transport. The caller retains sources through completion.
+  [[nodiscard]] EncodedSequence copy(rmm::cuda_stream_view stream,
+                                     rmm::device_async_resource_ref mr,
+                                     BufferTransport const& transport,
+                                     TransferContext const& context) const;
+
   /**
    * @brief Returns a non-owning sequence over these bytes, sharing the shape and the metadata.
    *
@@ -182,6 +188,9 @@ class EncodedSequence {
    * Use this to order the release of the payloads after asynchronous work still reading them.
    */
   void set_stream(rmm::cuda_stream_view stream);
+
+  /// Orders release of owned slots after reads, including on another GPU.
+  void order_release_after(rmm::cuda_stream_view stream);
 
  private:
   std::shared_ptr<CodecSpec const> spec_;  ///< Immutable, shared; null only when empty.

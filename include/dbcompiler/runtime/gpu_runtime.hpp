@@ -28,6 +28,8 @@
 
 namespace dbcompiler {
 
+class BufferTransport;
+
 /// Per-GPU budgets. An explicit byte budget overrides pool_percent_of_total_memory.
 struct GPURuntimeOptions {
   int pool_percent_of_total_memory = 90;
@@ -42,9 +44,10 @@ struct GPURuntimeOptions {
  *
  * One query at a time borrows a runtime. Its workers may execute concurrently on separate streams.
  * Other GPU runtimes operate independently. Queries own their operators, while this runtime owns
- * the pool, input cache, streams, events, and workers. Resource accessors borrow these objects and
- * require selecting device() before CUDA work. Construction, synchronization, and destruction
- * select the device themselves and restore the caller's selection.
+ * the pool, input cache, streams, events, and workers and shares a transport with its runtime
+ * group. Resource accessors borrow these objects and require selecting device() before CUDA work.
+ * Construction, synchronization, and destruction select the device themselves and restore the
+ * caller's selection.
  */
 class GPURuntime {
  public:
@@ -56,7 +59,7 @@ class GPURuntime {
   GPURuntime& operator=(GPURuntime const&) = delete;
 
   /// Validates mutual peer capability and identical GPU models before allocating any pools.
-  /// Pool access between devices is enabled by the later CUDA transport milestone.
+  /// Enables access to every runtime pool from every selected device and shares one transport.
   [[nodiscard]] static std::vector<std::shared_ptr<GPURuntime>> create_group(
     std::span<GPUDeviceId const> devices, GPURuntimeOptions const& options = {});
 
@@ -71,6 +74,8 @@ class GPURuntime {
   [[nodiscard]] DeviceInputCache* input_cache() const;
   [[nodiscard]] DeviceInputCacheStats cache_stats() const;
   [[nodiscard]] ExecutionWorkers& workers() const;
+  /// Shared CUDA transport for the enabled group. It borrows buffers and worker streams.
+  [[nodiscard]] BufferTransport const& transport() const { return *transport_; }
 
   /// Holds the runtime's query slot through construction, execution, and finalization.
   [[nodiscard]] std::unique_lock<std::mutex> acquire_execution() const;
@@ -82,6 +87,7 @@ class GPURuntime {
   GPUDeviceId device_;
   std::shared_ptr<NumaNodeRuntime> host_runtime_;
   std::unique_ptr<Impl> impl_;
+  std::shared_ptr<BufferTransport> transport_;
 };
 
 }  // namespace dbcompiler

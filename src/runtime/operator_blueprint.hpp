@@ -35,6 +35,21 @@ class IOCache;
 
 using PipelineId = SizeType;
 
+/// Identifies operator state without coupling logical identity to GPU placement.
+struct PipelineEndpointId {
+  PipelineId pipeline;
+  SizeType instance;
+};
+
+class PipelineEndpoints {
+ public:
+  virtual ~PipelineEndpoints()                                           = default;
+  [[nodiscard]] virtual Operator& get(PipelineEndpointId endpoint) const = 0;
+  [[nodiscard]] virtual SizeType size(PipelineId pipeline) const         = 0;
+};
+
+class StageCompletion;
+
 /**
  * @brief Everything an operator needs from the run it is being built for.
  *
@@ -48,7 +63,10 @@ struct RunContext {
   /// Pinned host resource for file-backed scans; empty when the run has no staging resource.
   std::optional<rmm::host_device_async_resource_ref> staging_mr;
   /**
-   * @brief Sink operators of pipelines that have already run, in pipeline order.
+   * @brief Ready endpoints for this instance, indexed by pipeline ID.
+   *
+   * A parallel producer selects this instance index. A singleton producer selects instance 0.
+   * Exchange sources use endpoints instead when they need to read several producer instances.
    *
    * A later pipeline may refer to a typed endpoint such as a join build or probe, while a generic
    * continuation source narrows its endpoint to `ResultSink`. Releasable entries are set to null
@@ -66,8 +84,16 @@ struct RunContext {
   /// Cache pins keeping buffers referenced by retained endpoint storage alive.
   CachedColumnPinSet* escaping_cache_pins;
   /// Local work for this source, owned by the query run.
-  ScanWork const* scan_work = nullptr;
-  io::IOCache* io_cache     = nullptr;
+  ScanWork const* scan_work        = nullptr;
+  io::IOCache* io_cache            = nullptr;
+  BufferTransport const* transport = nullptr;
+  /// Concrete endpoint lookup, including other instances for exchange delivery.
+  PipelineEndpoints const* endpoints = nullptr;
+  PipelineEndpointId endpoint{0, 0};
+  SizeType num_instances       = 1;
+  SizeType num_hash_partitions = 1;
+  /// Register off-stream transfers before submission. Their owners survive the stage barrier.
+  StageCompletion* stage_completion = nullptr;
 };
 
 /// How long an operator may retain an input column's buffers.
@@ -158,8 +184,10 @@ class OperatorBlueprint {
   OperatorBlueprint() = default;
 };
 
+enum class PipelineWidth { single, parallel };
+
 /**
- * @brief One chain of operators that runs as a linear sequence.
+ * @brief One immutable chain of operators, instantiated according to its run width.
  */
 struct Pipeline {
   std::vector<std::unique_ptr<OperatorBlueprint>> operators;
@@ -176,6 +204,13 @@ struct Pipeline {
    * These dependencies remain after pipeline completion and end when the endpoint is destroyed.
    */
   std::vector<PipelineId> retained_provenance_dependencies;
+  /// Existing local plans are single-instance. Exchange lowering explicitly marks parallel chains.
+  PipelineWidth width = PipelineWidth::single;
+};
+
+/// Immutable dependency layer whose pipelines can execute concurrently.
+struct Stage {
+  std::vector<PipelineId> pipelines;
 };
 
 }  // namespace dbcompiler

@@ -234,11 +234,11 @@ void Column::binary_search_rle(rmm::cuda_stream_view stream, rmm::device_async_r
 
   // Peel the run values out without copying them, preserving their codec for the later gather. The
   // gather above still reads the boundaries on `stream`, so order their release after it first.
-  data_.set_stream(stream);
+  data_.slot(rle_run_ends_offset).buffer.order_release_after(stream);
   data_ = data_.release_subtree(rle_run_values_offset);
 
   // The gather above still reads the old indices too; order their release after it as well.
-  pos_list_->set_stream(stream);
+  pos_list_->order_release_after(stream);
   pos_list_ = std::move(run_index_pos_list);
 }
 
@@ -267,7 +267,7 @@ void Column::direct_decode_rle(rmm::cuda_stream_view stream, rmm::device_async_r
     mr);
 
   // Release the run streams after the asynchronous decode.
-  data_.set_stream(stream);
+  data_.order_release_after(stream);
   data_ = EncodedSequence{std::move(values)};
 }
 
@@ -288,7 +288,7 @@ void Column::decode_value_stream(rmm::cuda_stream_view stream, rmm::device_async
 
   Buffer values = decode_full_stream(kind, data_.slot(0), type_, count, stream, mr);
   // The decode still reads the payload on `stream`; order its release after that.
-  data_.set_stream(stream);
+  data_.order_release_after(stream);
   data_.replace_subtree(0, std::move(values));
 }
 
@@ -340,9 +340,9 @@ void Column::gather_to_dense(rmm::cuda_stream_view stream, rmm::device_async_res
     case CodecKind::rle: throw LogicError{"gather: position codec was not prepared"};
   }
 
-  data_.set_stream(stream);
-  validity_.set_stream(stream);
-  pos_list_->set_stream(stream);
+  data_.order_release_after(stream);
+  validity_.order_release_after(stream);
+  pos_list_->order_release_after(stream);
   data_     = EncodedSequence{Buffer{std::move(data_storage)}};
   validity_ = std::move(materialized_validity);
   pos_list_ = nullptr;
@@ -407,11 +407,11 @@ void Column::gather_varlen(rmm::cuda_stream_view stream, rmm::device_async_resou
                          block_offsets,
                          stream);
 
-  // Retarget the old buffers' deallocation onto `stream` to order it after the pending reads.
-  data_.set_stream(stream);
-  varlen_.set_stream(stream);
-  validity_.set_stream(stream);
-  pos_list_->set_stream(stream);
+  // Order the old buffers' release after the pending reads.
+  data_.order_release_after(stream);
+  varlen_.order_release_after(stream);
+  validity_.order_release_after(stream);
+  pos_list_->order_release_after(stream);
   data_     = EncodedSequence{Buffer{std::move(words_storage)}};
   varlen_   = varlen_storage ? Buffer{std::move(varlen_storage)} : Buffer{};
   validity_ = std::move(materialized_validity);

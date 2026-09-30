@@ -12,6 +12,7 @@
 
 #include <dbcompiler/error.hpp>
 #include <dbcompiler/ltoir_module.hpp>
+#include <dbcompiler/runtime/cuda_transport.hpp>
 #include <dbcompiler/runtime/gpu_runtime.hpp>
 #include <dbcompiler/runtime/topology.hpp>
 #include <dbcompiler/utilities/device.hpp>
@@ -114,6 +115,7 @@ GPURuntime::GPURuntime(GPUDeviceId device,
                            options,
                            host_runtime_ == nullptr ? std::vector<int>{} : host_runtime_->cpus(),
                            topology);
+  transport_ = std::make_shared<CUDATransport>(std::span{&device_, 1});
 }
 
 GPURuntime::~GPURuntime()
@@ -147,6 +149,29 @@ std::vector<std::shared_ptr<GPURuntime>> GPURuntime::create_group(
       host = shared;
     }
     runtimes.push_back(std::make_shared<GPURuntime>(device, options, std::move(host)));
+  }
+  // Pool permissions belong to each allocation pool. cudaDeviceEnablePeerAccess alone does not
+  // grant access to CUDA async pools. Traditional cudaMalloc-backed pools use device peer access.
+  for (auto const& runtime : runtimes) {
+    if (CappedCudaAsyncMemoryResource* async_pool =
+          dynamic_cast<CappedCudaAsyncMemoryResource*>(runtime->impl_->pool_mr.get())) {
+      async_pool->enable_access(devices);
+    } else {
+      for (GPUDeviceId reader : devices) {
+        if (reader == runtime->device()) { continue; }
+        CUDADeviceGuard const guard{reader};
+        cudaError_t const result = cudaDeviceEnablePeerAccess(runtime->device().value, 0);
+        if (result == cudaErrorPeerAccessAlreadyEnabled) {
+          static_cast<void>(cudaGetLastError());
+        } else {
+          DBCOMPILER_CUDA_TRY(result);
+        }
+      }
+    }
+  }
+  std::shared_ptr<BufferTransport> transport = std::make_shared<CUDATransport>(devices);
+  for (auto const& runtime : runtimes) {
+    runtime->transport_ = transport;
   }
   return runtimes;
 }

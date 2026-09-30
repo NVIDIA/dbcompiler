@@ -11,7 +11,9 @@
  */
 
 #include <dbcompiler/error.hpp>
+#include <dbcompiler/runtime/cuda_transport.hpp>
 #include <dbcompiler/table/buffer.hpp>
+#include <dbcompiler/utilities/device.hpp>
 
 #include <utility>
 
@@ -88,10 +90,50 @@ Buffer Buffer::slice(std::size_t offset, std::size_t bytes) const
 
 Buffer Buffer::copy(rmm::cuda_stream_view stream, rmm::device_async_resource_ref mr) const
 {
-  if (empty()) { return Buffer{}; }
-  std::unique_ptr<rmm::device_buffer> storage =
-    std::make_unique<rmm::device_buffer>(data_, size_, stream, mr);
-  return Buffer{std::move(storage)};
+  if (empty()) { return {}; }
+  CUDATransport const transport;
+  CUDATransferContext const context{stream};
+  return copy(stream, mr, transport, context);
+}
+
+Buffer Buffer::copy(rmm::cuda_stream_view stream,
+                    rmm::device_async_resource_ref mr,
+                    BufferTransport const& transport,
+                    TransferContext const& context) const
+{
+  if (empty()) { return {}; }
+  Buffer destination{std::make_unique<rmm::device_buffer>(size_, stream, mr)};
+  BufferCopy const request{
+    {{data_, size_, location_}, 0, size_},
+    {{destination.data(), destination.size(), destination.location()}, 0, size_}};
+  try {
+    transport.copy_async(std::span{&request, 1}, context);
+  } catch (...) {
+    // This frame owns the destination. Drain a partially submitted copy before releasing it.
+    try {
+      context.synchronize();
+    } catch (...) {
+    }
+    throw;
+  }
+  return destination;
+}
+
+void Buffer::order_release_after(rmm::cuda_stream_view stream)
+{
+  if (!storage_ || empty()) { return; }
+  CUDATransferContext const reader{stream};
+  if (location_.kind() == MemoryLocation::Kind::host) {
+    // Host resources may deallocate synchronously or bind free-list events to the allocating GPU.
+    // Catalog and cache input views take the borrowed path and do not synchronize here.
+    reader.synchronize();
+  } else if (location_.device_id() == reader.device()) {
+    storage_->set_stream(stream);
+  } else {
+    auto completed = reader.completion();
+    CUDATransferContext const owner{*location_.device_id(), storage_->stream()};
+    owner.wait_on(*completed);
+  }
 }
 
 std::unique_ptr<rmm::device_buffer> Buffer::release()

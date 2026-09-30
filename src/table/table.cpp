@@ -13,6 +13,7 @@
 #include <dbcompiler/compression/compression.hpp>
 #include <dbcompiler/error.hpp>
 #include <dbcompiler/plan/tma_preload.hpp>
+#include <dbcompiler/runtime/cuda_transport.hpp>
 #include <dbcompiler/table/pos_list.hpp>
 #include <dbcompiler/table/table.hpp>
 #include <dbcompiler/utilities/helper.hpp>
@@ -38,13 +39,15 @@ std::shared_ptr<PositionList> copy_pos_list(
   std::shared_ptr<PositionList> const& pos_list,
   std::unordered_map<PositionList const*, std::shared_ptr<PositionList>>& copied_by_original,
   rmm::cuda_stream_view stream,
-  rmm::device_async_resource_ref mr)
+  rmm::device_async_resource_ref mr,
+  BufferTransport const& transport,
+  TransferContext const& context)
 {
   if (pos_list == nullptr) { return nullptr; }
   auto const it = copied_by_original.find(pos_list.get());
   if (it != copied_by_original.end()) { return it->second; }
 
-  std::shared_ptr<PositionList> copied = pos_list->copy(stream, mr);
+  std::shared_ptr<PositionList> copied = pos_list->copy(stream, mr, transport, context);
   copied_by_original.emplace(pos_list.get(), copied);
   return copied;
 }
@@ -356,15 +359,20 @@ std::unique_ptr<Table> Table::view(SizeType start_idx,
 std::unique_ptr<Table> Table::copy(rmm::cuda_stream_view stream,
                                    rmm::device_async_resource_ref mr) const
 {
+  CUDATransport const transport;
+  CUDATransferContext const context{stream};
+  return copy(stream, mr, transport, context);
+}
+
+std::unique_ptr<Table> Table::copy(rmm::cuda_stream_view stream,
+                                   rmm::device_async_resource_ref mr,
+                                   BufferTransport const& transport,
+                                   TransferContext const& context) const
+{
   std::vector<std::unique_ptr<Column>> copied_columns;
   copied_columns.reserve(columns_.size());
   std::unordered_map<PositionList const*, std::shared_ptr<PositionList>> copied_pos_lists;
-
   for (auto const& column : columns_) {
-    // Construct the intermediate Buffer instances to be copied into `mr` below.
-    // Each carries the resource of the buffer it borrows from only for consistency since
-    // `Buffer::copy` allocates from `mr` regardless. The value stream needs no intermediate: it
-    // copies itself, shape and per-node metadata included.
     Buffer validity{column->validity(),
                     column->validity_size(),
                     column->validity_memory_resource(),
@@ -374,17 +382,55 @@ std::unique_ptr<Table> Table::copy(rmm::cuda_stream_view stream,
                   column->varlen_memory_resource(),
                   column->varlen_location()};
     std::shared_ptr<PositionList> pos_list =
-      copy_pos_list(column->pos_list(), copied_pos_lists, stream, mr);
-
-    copied_columns.push_back(std::make_unique<Column>(column->type(),
-                                                      column->num_rows(),
-                                                      column->data_sequence().copy(stream, mr),
-                                                      validity.copy(stream, mr),
-                                                      varlen.copy(stream, mr),
-                                                      std::move(pos_list)));
+      copy_pos_list(column->pos_list(), copied_pos_lists, stream, mr, transport, context);
+    copied_columns.push_back(
+      std::make_unique<Column>(column->type(),
+                               column->num_rows(),
+                               column->data_sequence().copy(stream, mr, transport, context),
+                               validity.copy(stream, mr, transport, context),
+                               varlen.copy(stream, mr, transport, context),
+                               std::move(pos_list)));
   }
-
   return std::make_unique<Table>(num_rows_, std::move(copied_columns));
+}
+
+void Table::relocate_to_gpu(std::span<BufferRelocationRequest const> requests,
+                            GPUDeviceId target,
+                            rmm::cuda_stream_view stream,
+                            rmm::device_async_resource_ref mr,
+                            BufferTransport const& transport,
+                            TransferContext const& context)
+{
+  for (BufferRelocationRequest const& request : requests) {
+    DBCOMPILER_EXPECTS(request.column_idx < num_columns(),
+                       "Table::relocate_to_gpu: invalid column index");
+    DBCOMPILER_EXPECTS(request.buffers != 0 && (request.buffers & ~all_buffers) == 0,
+                       "Table::relocate_to_gpu: invalid buffer selection");
+  }
+  std::unordered_map<PositionList const*, std::shared_ptr<PositionList>> copied_positions;
+  // Keep original list objects alive while the map uses their identities. This is local metadata
+  // lifetime, not a replacement for caller-owned backing storage and provenance dependencies.
+  std::vector<std::shared_ptr<PositionList>> original_positions;
+  for (BufferRelocationRequest const& request : requests) {
+    Column* selected = column(request.column_idx);
+    BufferMask const without_positions =
+      static_cast<BufferMask>(request.buffers & ~pos_list_buffer);
+    selected->relocate_buffers_to_gpu(target, stream, mr, without_positions, transport, context);
+    std::shared_ptr<PositionList> positions = selected->pos_list();
+    if ((request.buffers & pos_list_buffer) == 0 || !positions || positions->byte_size() == 0 ||
+        positions->location() == MemoryLocation::device(target)) {
+      continue;
+    }
+    auto& copied = copied_positions[positions.get()];
+    if (!copied) {
+      copied = positions->copy(stream, mr, transport, context);
+      DBCOMPILER_EXPECTS(copied->location() == MemoryLocation::device(target),
+                         "Table::relocate_to_gpu: destination resource is not on the target GPU");
+      positions->order_release_after(stream);
+      original_positions.push_back(positions);
+    }
+    selected->reindex(copied);
+  }
 }
 
 }  // namespace dbcompiler

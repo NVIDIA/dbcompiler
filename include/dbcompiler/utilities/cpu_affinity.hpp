@@ -24,11 +24,15 @@ namespace dbcompiler {
 class CPUAffinityGuard {
  public:
   explicit CPUAffinityGuard(std::span<int const> cpus);
+  /// Uses the dispatch caller's allowed CPUs for a pooled worker whose inherited mask may differ.
+  /// An empty nearby CPU list selects the caller's full allowed set. Restores the worker on exit.
+  CPUAffinityGuard(std::span<int const> cpus, std::span<int const> allowed_cpus);
   ~CPUAffinityGuard();
   CPUAffinityGuard(CPUAffinityGuard const&)            = delete;
   CPUAffinityGuard& operator=(CPUAffinityGuard const&) = delete;
 
  private:
+  void set_affinity(std::span<int const> cpus, std::span<int const> allowed_cpus);
   std::vector<unsigned long> previous_;
 };
 }  // namespace dbcompiler

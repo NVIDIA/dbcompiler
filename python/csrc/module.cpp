@@ -220,6 +220,16 @@ class Session {
     return devices;
   }
 
+  /// Match query execution's lock order even when a session's placement order is reversed.
+  [[nodiscard]] auto ordered_runtimes() const
+  {
+    auto ordered = resources_->runtimes;
+    std::sort(ordered.begin(), ordered.end(), [](auto const& left, auto const& right) {
+      return left->device().value < right->device().value;
+    });
+    return ordered;
+  }
+
   [[nodiscard]] std::shared_ptr<SessionResources> resources() const { return resources_; }
   [[nodiscard]] auto const& runtimes() const { return resources_->runtimes; }
   [[nodiscard]] dbcompiler::Catalog const& catalog() const { return resources_->catalog; }
@@ -247,7 +257,7 @@ class Session {
       }
     }
     std::vector<std::unique_lock<std::mutex>> locks;
-    for (auto const& runtime : resources_->runtimes) {
+    for (auto const& runtime : ordered_runtimes()) {
       locks.push_back(runtime->acquire_execution());
       runtime->synchronize();
       dbcompiler::CUDADeviceGuard const guard{runtime->device()};
@@ -283,9 +293,9 @@ class Session {
       selected.push_back(resources_->runtimes.front());
     }
     DBCOMPILER_EXPECTS(!selected.empty(), "Loading GPU group must not be empty");
-    // Acquire in session order even when the requested placement order differs.
+    // Acquire in device order, matching cooperative query execution.
     std::vector<std::unique_lock<std::mutex>> locks;
-    for (auto const& candidate : resources_->runtimes) {
+    for (auto const& candidate : ordered_runtimes()) {
       if (std::find(selected.begin(), selected.end(), candidate) != selected.end()) {
         locks.push_back(candidate->acquire_execution());
       }
@@ -1139,17 +1149,34 @@ NB_MODULE(_native, m)
       "execute",
       [](PyCompiledQuery const& self,
          Session& session,
-         SizeType num_threads,
-         std::optional<int> gpu) {
+         std::optional<SizeType> num_threads,
+         std::optional<int> gpu,
+         std::optional<std::vector<int>> const& gpus,
+         std::optional<SizeType> num_instances,
+         std::optional<SizeType> num_hash_partitions) {
+        DBCOMPILER_EXPECTS(!(gpu.has_value() && gpus.has_value()), "Specify either gpu or gpus");
         dbcompiler::ExecuteOptions options;
-        options.num_threads = num_threads;
-        auto runtime        = session.runtime(gpu);
-        auto result         = self.query.execute(session.catalog(), *runtime, options);
+        options.num_threads         = num_threads;
+        options.num_instances       = num_instances;
+        options.num_hash_partitions = num_hash_partitions;
+        options.gpus.emplace();
+        if (gpus.has_value()) {
+          for (int device : *gpus) {
+            options.gpus->push_back(dbcompiler::GPUDeviceId{device});
+          }
+        } else {
+          options.gpus->push_back(session.runtime(gpu)->device());
+        }
+        auto result  = self.query.execute(session.catalog(), session.runtimes(), options);
+        auto runtime = session.runtime(options.gpus->front().value);
         return PyTable{session.resources(), std::move(runtime), std::move(result)};
       },
       "session"_a,
-      "num_threads"_a = 1,
-      "gpu"_a.none()  = nb::none(),
+      "num_threads"_a.none()         = nb::none(),
+      "gpu"_a.none()                 = nb::none(),
+      "gpus"_a.none()                = nb::none(),
+      "num_instances"_a.none()       = nb::none(),
+      "num_hash_partitions"_a.none() = nb::none(),
       nb::call_guard<nb::gil_scoped_release>());
 
   m.def(

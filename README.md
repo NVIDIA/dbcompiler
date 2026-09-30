@@ -100,6 +100,8 @@ python queries/tpch.py <1|2|3|4|5|6|7|8|9|10|11|12|13|14|15|16|17|18|19|20|21|22
 
 Use `--input-location host` to keep input in host memory without caching, or `--input-location cache` to cache projected columns on the device across executions. Use `--input-location file` to stream a converted NVCOMP-Parquet dataset on every execution.
 
+Use `--gpus 0` or `--gpus 1` to select the session's GPU. Omitting the option keeps the current CUDA device. IDs refer to the devices visible to CUDA, so `CUDA_VISIBLE_DEVICES` still filters and renumbers them when set. The runtime places host input near the selected GPU and sets CPU affinity during loading and execution; `numactl` is not required. The option accepts a list of IDs, but selecting more than one currently raises `NotImplementedError` until explicit exchange plans support complete multi-GPU queries. The stage executor already supports parallel instances internally. Python `query.execute` accepts `gpus`, `num_instances`, and `num_hash_partitions`; `num_threads` is the total execution thread budget, including the caller. Existing plans still require one instance.
+
 `--scale-factor SF` names the dataset's TPC-H scale factor, which only Q11 depends on: its FRACTION substitution parameter is 0.0001 / SF, and the reference must be generated with the same scale factor (`scripts/gen_tpch_reference.py --scale-factor SF`).
 
 `--num-threads N` sets the number of pipeline workers. For in-memory input, `--scan-chunk-rows N` sets the soft row limit for catalog partitions; it has no effect on file-backed input.

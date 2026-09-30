@@ -360,9 +360,14 @@ class CountingSink : public Operator {
     rows.fetch_add(input->num_rows());
     return OperatorState::finished;
   }
-  void finalize(rmm::cuda_stream_view, rmm::device_async_resource_ref) override { ++finalized; }
+  void finalize(rmm::cuda_stream_view, rmm::device_async_resource_ref) override
+  {
+    finalized_device = current_device();
+    ++finalized;
+  }
   std::atomic<int> rows{0};
-  int finalized = 0;
+  int finalized        = 0;
+  int finalized_device = -1;
 };
 
 TEST_F(GPURuntimeTest, ThreeWorkersPerGPUUseSixConcurrentStreams)
@@ -371,6 +376,7 @@ TEST_F(GPURuntimeTest, ThreeWorkersPerGPUUseSixConcurrentStreams)
   std::array<std::future<void>, 2> runs;
   for (int device = 0; device < 2; ++device) {
     runs[device] = std::async(std::launch::async, [&, device] {
+      CUDADeviceGuard const caller_guard{GPUDeviceId{1 - device}};
       ConcurrentSource source{rendezvous, device};
       CountingSink sink;
       std::array<Operator*, 2> pipeline{&source, &sink};
@@ -380,6 +386,8 @@ TEST_F(GPURuntimeTest, ThreeWorkersPerGPUUseSixConcurrentStreams)
       EXPECT_EQ(source.streams_.size(), 3);
       EXPECT_EQ(sink.rows.load(), 3);
       EXPECT_EQ(sink.finalized, 1);
+      EXPECT_EQ(sink.finalized_device, device);
+      EXPECT_EQ(current_device(), 1 - device);
     });
   }
   for (auto& run : runs) {

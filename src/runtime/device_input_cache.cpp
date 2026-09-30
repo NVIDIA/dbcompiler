@@ -11,6 +11,7 @@
  */
 
 #include <dbcompiler/error.hpp>
+#include <dbcompiler/runtime/cuda_transport.hpp>
 #include <dbcompiler/runtime/device_input_cache.hpp>
 #include <dbcompiler/utilities/cuda_event.hpp>
 
@@ -18,6 +19,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <exception>
 #include <functional>
 #include <memory>
 #include <new>
@@ -94,11 +96,12 @@ struct RelocationFootprint {
          (buffer_bits & static_cast<std::uint8_t>(~valid_bits)) == 0;
 }
 
-/// Returns the bytes and buffer kind that `Column::relocate` would copy into `mr`.
+/// Returns the bytes and buffer kind that relocation would copy onto `target`.
 [[nodiscard]] RelocationFootprint relocation_footprint(Column const& column,
                                                        BufferMask buffer,
-                                                       rmm::device_async_resource_ref mr)
+                                                       GPUDeviceId target)
 {
+  MemoryLocation const target_location = MemoryLocation::device(target);
   switch (buffer) {
     case data_buffer: {
       RelocationFootprint footprint;
@@ -107,7 +110,7 @@ struct RelocationFootprint {
       bool copies_data            = false;
       for (unsigned int slot_idx = 0; slot_idx < data.num_slots(); ++slot_idx) {
         Buffer const& slot_buffer = data.slot(slot_idx).buffer;
-        if (!slot_buffer.empty() && slot_buffer.memory_resource() != mr) {
+        if (!slot_buffer.empty() && slot_buffer.location() != target_location) {
           footprint.bytes += slot_buffer.size();
           copies_data = true;
         }
@@ -116,17 +119,17 @@ struct RelocationFootprint {
       return footprint;
     }
     case validity_buffer:
-      if (column.validity() != nullptr && column.validity_memory_resource() != mr) {
+      if (column.validity() != nullptr && column.validity_location() != target_location) {
         return {column.validity_size(), validity_buffer};
       }
       return {};
     case varlen_buffer:
-      if (column.varlen() != nullptr && column.varlen_memory_resource() != mr) {
+      if (column.varlen() != nullptr && column.varlen_location() != target_location) {
         return {column.varlen_size(), varlen_buffer};
       }
       return {};
     case pos_list_buffer:
-      if (column.pos_list() != nullptr && column.pos_list()->memory_resource() != mr) {
+      if (column.pos_list() != nullptr && column.pos_list()->location() != target_location) {
         return {column.pos_list()->byte_size(), pos_list_buffer};
       }
       return {};
@@ -232,6 +235,7 @@ CachedDeviceColumnHandle DeviceInputCache::get_or_copy(Table const* partition,
                      "DeviceInputCache: must select exactly one supported buffer to cache");
   Column const* const source            = partition->column(column_idx);
   detail::DeviceInputCacheKey const key = {partition, column_idx, buffer};
+  CUDATransferContext const context{stream};
 
   std::unique_lock<std::mutex> lock(mutex_);
   DBCOMPILER_EXPECTS(mr_.has_value(),
@@ -264,7 +268,7 @@ CachedDeviceColumnHandle DeviceInputCache::get_or_copy(Table const* partition,
     ready_cv_.wait(lock);
   }
 
-  RelocationFootprint const footprint = relocation_footprint(*source, buffer, mr);
+  RelocationFootprint const footprint = relocation_footprint(*source, buffer, context.device());
   // An empty handle tells the scan to keep borrowing the catalog buffer.
   if (footprint.copied_buffer == 0) { return CachedDeviceColumnHandle{}; }
 
@@ -288,12 +292,28 @@ CachedDeviceColumnHandle DeviceInputCache::get_or_copy(Table const* partition,
   ++misses_;
   lock.unlock();
 
+  CUDATransport const transport;
+  std::unique_ptr<Table> shadow;
+  bool relocation_started = false;
+  auto drain_relocation   = [&]() noexcept -> std::exception_ptr {
+    if (!relocation_started) { return {}; }
+    try {
+      context.synchronize();
+    } catch (...) {
+      return std::current_exception();
+    }
+    return {};
+  };
   try {
-    std::unique_ptr<Column> shadow = source->view();
-    shadow->relocate(stream, mr, buffer);
+    shadow = partition->view(std::vector<SizeType>{column_idx});
+    BufferRelocationRequest const request{0u, buffer};
+    relocation_started = true;
+    shadow->relocate_to_gpu(
+      std::span{&request, 1}, context.device(), stream, mr, transport, context);
     // Record after relocation so other streams wait for the completed copy.
     entry->ready_event.record(stream);
-    entry->shadow = std::move(shadow);
+    std::vector<std::unique_ptr<Column>> shadow_columns = shadow->release();
+    entry->shadow                                       = std::move(shadow_columns.front());
     register_reader_stream(*entry, stream.value());
 
     lock.lock();
@@ -303,14 +323,18 @@ CachedDeviceColumnHandle DeviceInputCache::get_or_copy(Table const* partition,
     return CachedDeviceColumnHandle{this, entry, stream};
   } catch (std::bad_alloc const&) {
     // Caching is best-effort. Let the scan use the source buffer using zero-copy after allocation
-    // failure.
+    // failure, unless draining the submitted work reports an asynchronous CUDA error.
+    std::exception_ptr const synchronization_error = drain_relocation();
     if (!lock.owns_lock()) { lock.lock(); }
     resident_bytes_ -= entry->charged_bytes;
     entries_.erase(key);
-    ++fallbacks_;
     ready_cv_.notify_all();
+    if (synchronization_error) { std::rethrow_exception(synchronization_error); }
+    ++fallbacks_;
     return CachedDeviceColumnHandle{};
   } catch (...) {
+    // Preserve the original exception after draining; this path already fails the query.
+    static_cast<void>(drain_relocation());
     if (!lock.owns_lock()) { lock.lock(); }
     resident_bytes_ -= entry->charged_bytes;
     entries_.erase(key);

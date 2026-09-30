@@ -12,6 +12,7 @@
 
 #include <dbcompiler/compression/encoded_sequence.hpp>
 #include <dbcompiler/error.hpp>
+#include <dbcompiler/runtime/cuda_transport.hpp>
 
 #include <iterator>
 #include <memory>
@@ -105,11 +106,21 @@ void EncodedSequence::replace_subtree(unsigned int preorder_offset, EncodedSeque
 EncodedSequence EncodedSequence::copy(rmm::cuda_stream_view stream,
                                       rmm::device_async_resource_ref mr) const
 {
+  CUDATransport const transport;
+  CUDATransferContext const context{stream};
+  return copy(stream, mr, transport, context);
+}
+
+EncodedSequence EncodedSequence::copy(rmm::cuda_stream_view stream,
+                                      rmm::device_async_resource_ref mr,
+                                      BufferTransport const& transport,
+                                      TransferContext const& context) const
+{
   if (empty()) { return EncodedSequence{}; }
   std::vector<EncodedSlot> copies;
   copies.reserve(slots_.size());
   for (EncodedSlot const& slot : slots_) {
-    copies.push_back(EncodedSlot{slot.buffer.copy(stream, mr), slot.metadata});
+    copies.push_back(EncodedSlot{slot.buffer.copy(stream, mr, transport, context), slot.metadata});
   }
   return EncodedSequence{spec_, std::move(copies)};
 }
@@ -123,6 +134,13 @@ EncodedSequence EncodedSequence::view() const
     views.push_back(EncodedSlot{slot.buffer.view(), slot.metadata});
   }
   return EncodedSequence{spec_, std::move(views)};
+}
+
+void EncodedSequence::order_release_after(rmm::cuda_stream_view stream)
+{
+  for (EncodedSlot& slot : slots_) {
+    slot.buffer.order_release_after(stream);
+  }
 }
 
 void EncodedSequence::set_stream(rmm::cuda_stream_view stream)

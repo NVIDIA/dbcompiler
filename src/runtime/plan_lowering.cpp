@@ -13,6 +13,7 @@
 #include "plan_lowering.hpp"
 
 #include "concrete_operator_blueprints.hpp"
+#include "exchange_blueprints.hpp"
 
 #include <dbcompiler/catalog.hpp>
 #include <dbcompiler/codegen/access_plan.hpp>
@@ -28,6 +29,7 @@
 #include <dbcompiler/plan/aggregate.hpp>
 #include <dbcompiler/plan/anti_join.hpp>
 #include <dbcompiler/plan/column_descriptor.hpp>
+#include <dbcompiler/plan/exchange.hpp>
 #include <dbcompiler/plan/expression.hpp>
 #include <dbcompiler/plan/filter.hpp>
 #include <dbcompiler/plan/group_join.hpp>
@@ -287,9 +289,9 @@ void resolve_projection(TableScanNode const& scan,
 /**
  * @brief Assembles physical pipelines and validates their dependency metadata.
  *
- * Pipeline IDs are stable execution-order indices. A dependency must name a completed pipeline with
- * a smaller ID, although multiple pipelines may remain open while a binary plan node lowers both
- * inputs.
+ * Pipeline IDs are stable topological indices. A dependency must name a pipeline with a smaller
+ * ID, although multiple pipelines may remain open while a binary plan node lowers both inputs.
+ * Stage scheduling may run independent higher-ID pipelines before lower-ID pipelines.
  *
  * As blueprints are appended, the builder collects and deduplicates the earlier endpoints or input
  * storage they require through pipeline completion. `finish()` records storage retained by the
@@ -297,13 +299,17 @@ void resolve_projection(TableScanNode const& scan,
  */
 class PhysicalPipelineBuilder {
  public:
-  [[nodiscard]] PipelineId start(std::unique_ptr<OperatorBlueprint> source)
+  [[nodiscard]] PipelineId start(std::unique_ptr<OperatorBlueprint> source,
+                                 PipelineWidth width,
+                                 bool requires_global_barrier_before = false)
   {
     DBCOMPILER_EXPECTS(source != nullptr, "compile_plan: pipeline source must not be null");
     DBCOMPILER_EXPECTS(!source->is_pipeline_sink(),
                        "compile_plan: a pipeline source cannot also be its sink");
     PipelineId const pipeline_id = static_cast<PipelineId>(pipelines_.size());
     pipelines_.emplace_back();
+    pipelines_.back().width                          = width;
+    pipelines_.back().requires_global_barrier_before = requires_global_barrier_before;
     record_execution_dependencies(pipeline_id, *source);
     pipelines_.back().operators.push_back(std::move(source));
     complete_.push_back(false);
@@ -342,8 +348,10 @@ class PhysicalPipelineBuilder {
     validate_complete(input_pipeline_id);
     DBCOMPILER_EXPECTS(pipelines_[input_pipeline_id].operators.back()->is_result_sink(),
                        "compile_plan: this pipeline endpoint has no table result to continue");
-    return start(std::make_unique<ResultEmitterBlueprint>(
-      input_pipeline_id, ResultEmission::transfer, std::move(input_storage_dependencies)));
+    return start(
+      std::make_unique<ResultEmitterBlueprint>(
+        input_pipeline_id, ResultEmission::transfer, std::move(input_storage_dependencies)),
+      width(input_pipeline_id));
   }
 
   [[nodiscard]] PipelineId replay_from_result(PipelineId input_pipeline_id)
@@ -355,8 +363,12 @@ class PhysicalPipelineBuilder {
     // The reusable sink has detached its result from upstream operators. Borrowed views therefore
     // depend only on that sink, which ResultEmitterBlueprint already reports.
     return start(std::make_unique<ResultEmitterBlueprint>(
-      input_pipeline_id, ResultEmission::borrow, std::vector<PipelineId>{}));
+                   input_pipeline_id, ResultEmission::borrow, std::vector<PipelineId>{}),
+                 width(input_pipeline_id));
   }
+
+  [[nodiscard]] PipelineWidth width(PipelineId pipeline_id) const
+  { return pipelines_[pipeline_id].width; }
 
   [[nodiscard]] bool is_complete(PipelineId pipeline_id) const
   {
@@ -810,13 +822,14 @@ class LoweringContext {
    *        does not support.
    */
   [[nodiscard]] LoweredPlan lower(PlanNode const& node);
+  [[nodiscard]] LoweredPlan collect_result(LoweredPlan input);
 
   /**
    * @brief Transfers the completed pipelines out of this context.
    *
    * Call this once, after lowering the complete root plan.
    *
-   * @return Pipelines in execution order.
+   * @return Pipelines in stable topological order.
    *
    * @throw LogicError if any accumulated pipeline has no terminal sink.
    */
@@ -848,6 +861,7 @@ class LoweringContext {
                                    std::vector<ColumnDescriptor> const& input_columns);
 
   [[nodiscard]] LoweredPlan lower_table_scan(TableScanNode const& scan);
+  [[nodiscard]] LoweredPlan lower_exchange(PlanNode const& input, ExchangePattern pattern);
   void materialize_if_needed(LoweredPlan& input,
                              std::vector<MaterializeRequest> const& requests,
                              std::string_view consumer,
@@ -936,9 +950,9 @@ class LoweringContext {
                                                     LoweredPlan input,
                                                     AggregationNode::Tuning const& tuning);
   [[nodiscard]] LoweredPlan lower_global_only_groupby(AggregationNode const& aggregation,
-                                                       LoweredPlan input,
-                                                       AggregationNode::Tuning const& tuning,
-                                                       GlobalGroupbyInputMode input_mode);
+                                                      LoweredPlan input,
+                                                      AggregationNode::Tuning const& tuning,
+                                                      GlobalGroupbyInputMode input_mode);
   [[nodiscard]] LoweredPlan lower_aggregation(AggregationNode const& aggregation);
   [[nodiscard]] LoweredPlan lower_sort(SortNode const& sort);
 
@@ -952,6 +966,12 @@ LoweringContext::LoweringContext(Catalog const& catalog) : catalog_{catalog} {}
 
 LoweredPlan LoweringContext::lower(PlanNode const& node)
 {
+  if (BroadcastNode const* broadcast = dynamic_cast<BroadcastNode const*>(&node)) {
+    return lower_exchange(broadcast->input(), ExchangePattern::broadcast);
+  }
+  if (GatherNode const* gather = dynamic_cast<GatherNode const*>(&node)) {
+    return lower_exchange(gather->input(), ExchangePattern::gather);
+  }
   if (TableScanNode const* scan = dynamic_cast<TableScanNode const*>(&node)) {
     return lower_table_scan(*scan);
   }
@@ -1061,7 +1081,8 @@ LoweredPlan LoweringContext::lower_table_scan(TableScanNode const& scan)
   std::unique_ptr<TableScanBlueprint> scan_blueprint =
     std::make_unique<TableScanBlueprint>(scan.table_name(), std::move(projection), cached_buffers);
   TableScanBlueprint* const scan_blueprint_ptr = scan_blueprint.get();
-  PipelineId const pipeline_id                 = pipeline_builder_.start(std::move(scan_blueprint));
+  PipelineId const pipeline_id =
+    pipeline_builder_.start(std::move(scan_blueprint), PipelineWidth::parallel);
 
   // Record the scan pipeline as owner so downstream borrowers extend the cache-pin lifetime.
   SizeType const num_columns                      = projected_columns.size();
@@ -1081,6 +1102,40 @@ LoweredPlan LoweringContext::lower_table_scan(TableScanNode const& scan)
                      std::move(provenance),
                      scan.column_names(),
                      std::move(cached_buffer_provenance)};
+}
+
+LoweredPlan LoweringContext::lower_exchange(PlanNode const& child, ExchangePattern pattern)
+{
+  LoweredPlan input                    = ensure_open(lower(child));
+  PipelineId const producer            = input.pipeline_id;
+  std::vector<PipelineId> const owners = collect_input_dependencies(input);
+  // The sink retains whole chunks, including position lists and borrowed cache buffers. Every
+  // receiving view depends on this endpoint, which in turn retains the older storage owners.
+  promote_cached_buffers(input, CachedBufferReleaseClass::escaping);
+  finish_pipeline(input, std::make_unique<ExchangeSinkBlueprint>(pattern, owners), owners);
+  PipelineWidth const scope =
+    pattern == ExchangePattern::gather ? PipelineWidth::single : PipelineWidth::parallel;
+  input.pipeline_id = pipeline_builder_.start(std::make_unique<ExchangeSourceBlueprint>(producer),
+                                              scope,
+                                              /*requires_global_barrier_before=*/true);
+  input.column_provenance.assign(input.columns.size(), std::vector<PipelineId>{producer});
+  input.cached_buffer_provenance.clear();
+  return input;
+}
+
+LoweredPlan LoweringContext::collect_result(LoweredPlan input)
+{
+  // Delivery preserves representation. The final collector needs plain input and owns every
+  // output buffer after concatenation, including string characters and gathered position lists.
+  normalize_concatenated_build_columns(input, "gather result");
+  std::vector<DataType> const types = column_types(input.columns);
+  finish_pipeline(input,
+                  std::make_unique<CollectBlueprint>(types, collect_input_dependencies(input)),
+                  /*retained_provenance=*/{});
+  input.columns           = plain_descriptors(types);
+  input.column_provenance = empty_column_provenance(types.size());
+  input.cached_buffer_provenance.clear();
+  return input;
 }
 
 void LoweringContext::materialize_if_needed(
@@ -1670,7 +1725,8 @@ LoweredPlan LoweringContext::lower_build_left_selection_join(
     emit_blueprint =
       std::make_unique<SemiJoinBuildLeftEmitBlueprint>(left.pipeline_id, right.pipeline_id);
   }
-  PipelineId const emit_pipeline_id = pipeline_builder_.start(std::move(emit_blueprint));
+  PipelineId const emit_pipeline_id =
+    pipeline_builder_.start(std::move(emit_blueprint), pipeline_builder_.width(left.pipeline_id));
   for (ColumnDescriptor& column : output_columns) {
     column.has_pos_list  = true;
     column.pos_list_spec = plain_spec();
@@ -1686,8 +1742,8 @@ LoweredPlan LoweringContext::lower_build_left_selection_join(
 LoweredPlan LoweringContext::lower_build_right_selection_join(EqualityJoinNode const& join,
                                                               bool anti)
 {
-  // The builder assigns execution order from pipeline IDs, so lower the build side first even
-  // though it is the logical right input.
+  // Dependencies must point to smaller pipeline IDs, so lower the build side first even though it
+  // is the logical right input.
   LoweredPlan right = ensure_open(lower(join.right()));
   LoweredPlan left  = ensure_open(lower(join.left()));
   validate_join_inputs(join, left, right);
@@ -1776,7 +1832,7 @@ LoweredPlan LoweringContext::lower_anti_join(AntiJoinNode const& anti_join)
 
 LoweredPlan LoweringContext::lower_singleton_join(SingletonJoinNode const& join)
 {
-  // The builder assigns execution order from pipeline IDs, so lower the right (build) side first.
+  // Dependencies must point to smaller pipeline IDs, so lower the right (build) side first.
   LoweredPlan right = ensure_open(lower(join.right()));
   LoweredPlan left  = ensure_open(lower(join.left()));
   {
@@ -2004,7 +2060,7 @@ LoweredPlan LoweringContext::lower_left_outer_join(
   bool const probe_is_left               = !build_is_left;
   bool const preserve_probe              = probe_is_left;
 
-  // Pipeline IDs impose execution order, so lower the chosen build before the probe.
+  // Dependencies must point to smaller pipeline IDs, so lower the chosen build before the probe.
   std::optional<LoweredPlan> left_storage;
   std::optional<LoweredPlan> right_storage;
   if (build_is_left) {
@@ -2235,11 +2291,9 @@ std::optional<SizeType> LoweringContext::choose_rle_global_groupby_key(
     return std::nullopt;
   }
 
-  SizeType const key_column_idx       = key->column_idx();
-  ColumnDescriptor const& key_column  = input.columns[key_column_idx];
-  if (!key_column.type.is_fixed_width() || key_column.has_pos_list) {
-    return std::nullopt;
-  }
+  SizeType const key_column_idx      = key->column_idx();
+  ColumnDescriptor const& key_column = input.columns[key_column_idx];
+  if (!key_column.type.is_fixed_width() || key_column.has_pos_list) { return std::nullopt; }
   for (AggregationNode::Aggregate const& aggregate : aggregation.aggregates()) {
     ColumnRefCollector aggregate_reads;
     aggregate_reads.collect(aggregate.expression_.get());
@@ -2690,9 +2744,9 @@ LoweredPlan LoweringContext::lower_aggregation(AggregationNode const& aggregatio
 
   // Decoding is only worth an operator pass for a shape no fragment can read at a row, which is
   // why a dense FOR-bitpacked column reaches the emitter still packed.
-  bool const is_reduce = aggregation.key_expressions().empty();
+  bool const is_reduce           = aggregation.key_expressions().empty();
   AggregationNode::Tuning tuning = aggregation.tuning();
-  std::string const consumer            = is_reduce ? "reduce" : "group-by";
+  std::string const consumer     = is_reduce ? "reduce" : "group-by";
   std::optional<SizeType> const rle_key_column_idx =
     is_reduce ? std::nullopt : choose_rle_global_groupby_key(aggregation, tuning, input);
   std::vector<SizeType> codegen_columns = aggregation_columns;
@@ -2793,7 +2847,10 @@ PlanLowering::PlanLowering(Catalog const& catalog) : catalog_{catalog} {}
 std::vector<Pipeline> PlanLowering::lower(PlanNode const& root) const
 {
   LoweringContext lowering{catalog_};
-  LoweredPlan const output = lowering.lower(root);
+  LoweredPlan output = lowering.lower(root);
+  if (dynamic_cast<GatherNode const*>(&root) != nullptr) {
+    output = lowering.collect_result(std::move(output));
+  }
   promote_cached_buffers(output, CachedBufferReleaseClass::escaping);
   DBCOMPILER_EXPECTS(collect_provenance(output).empty(),
                      "compile_plan: the final result still references operator-owned storage");

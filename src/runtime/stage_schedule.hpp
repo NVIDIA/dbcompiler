@@ -22,22 +22,37 @@
 
 namespace dbcompiler {
 
-/// Groups independent pipelines into dependency layers without embedding a GPU or parallel width.
+/// Groups ordered local pipelines between cross-instance synchronization boundaries.
 inline std::vector<Stage> make_stages(std::span<Pipeline const> pipelines)
 {
   std::vector<Stage> stages;
   std::vector<SizeType> pipeline_stages(pipelines.size());
   for (PipelineId pipeline_id = 0; pipeline_id < pipelines.size(); ++pipeline_id) {
-    SizeType stage_id     = 0;
-    auto add_dependencies = [&](std::span<PipelineId const> dependencies) {
+    SizeType stage_id = 0;
+    if (pipelines[pipeline_id].requires_global_barrier_before) {
+      DBCOMPILER_EXPECTS(pipeline_id > 0,
+                         "The first pipeline cannot require a preceding stage barrier");
+      PipelineId const barrier_producer = pipeline_id - 1;
+      DBCOMPILER_EXPECTS(
+        std::find(pipelines[pipeline_id].execution_dependencies.begin(),
+                  pipelines[pipeline_id].execution_dependencies.end(),
+                  barrier_producer) != pipelines[pipeline_id].execution_dependencies.end(),
+        "A global barrier pipeline must depend on the immediately preceding pipeline");
+      stage_id = pipeline_stages[pipeline_id - 1] + 1;
+    }
+    auto apply_dependency_constraints = [&](std::span<PipelineId const> dependencies) {
       for (PipelineId producer : dependencies) {
         DBCOMPILER_EXPECTS(producer < pipeline_id,
                            "Stage dependency must name an earlier pipeline");
-        stage_id = std::max(stage_id, pipeline_stages[producer] + 1);
+        // Matching-width instances may run their dependent pipelines locally in the same stage.
+        // Different widths cannot pair corresponding instances, so they need a completed stage.
+        bool const needs_barrier = pipelines[producer].width != pipelines[pipeline_id].width;
+        stage_id =
+          std::max(stage_id, pipeline_stages[producer] + static_cast<SizeType>(needs_barrier));
       }
     };
-    add_dependencies(pipelines[pipeline_id].execution_dependencies);
-    add_dependencies(pipelines[pipeline_id].retained_provenance_dependencies);
+    apply_dependency_constraints(pipelines[pipeline_id].execution_dependencies);
+    apply_dependency_constraints(pipelines[pipeline_id].retained_provenance_dependencies);
     if (stages.size() <= stage_id) { stages.resize(stage_id + 1); }
     pipeline_stages[pipeline_id] = stage_id;
     stages[stage_id].pipelines.push_back(pipeline_id);

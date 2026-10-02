@@ -382,14 +382,24 @@ std::unique_ptr<Table> concatenate(std::vector<std::unique_ptr<Table>> tables,
     std::vector<std::unique_ptr<Column>> output_columns;
     output_columns.reserve(input_columns.size());
     bool rebuilt_any = false;
-    for (std::unique_ptr<Column>& input_column : input_columns) {
-      if (is_canonical_column(*input_column)) {
-        output_columns.push_back(std::move(input_column));
-        continue;
+    try {
+      for (std::unique_ptr<Column>& input_column : input_columns) {
+        if (is_canonical_column(*input_column)) {
+          output_columns.push_back(std::move(input_column));
+          continue;
+        }
+        output_columns.push_back(materialize_column(
+          std::vector<Column const*>{input_column.get()}, total_rows, stream, mr));
+        rebuilt_any = true;
       }
-      output_columns.push_back(
-        materialize_column(std::vector<Column const*>{input_column.get()}, total_rows, stream, mr));
-      rebuilt_any = true;
+    } catch (...) {
+      // A prior column may already have queued reads from input_columns. Preserve the original
+      // failure, but drain those reads before unwinding destroys their inputs.
+      try {
+        DBCOMPILER_CUDA_TRY(cudaStreamSynchronize(stream.value()));
+      } catch (...) {
+      }
+      throw;
     }
     // Rebuilt columns read the violating input columns asynchronously on `stream`, and those
     // columns are freed when `input_columns` goes out of scope. Synchronize while they are still
@@ -402,11 +412,20 @@ std::unique_ptr<Table> concatenate(std::vector<std::unique_ptr<Table>> tables,
   std::vector<std::unique_ptr<Column>> output_columns;
   output_columns.reserve(num_cols);
   std::vector<Column const*> chunk_columns(tables.size());
-  for (SizeType col_idx = 0; col_idx < num_cols; ++col_idx) {
-    for (std::size_t table_idx = 0; table_idx < tables.size(); ++table_idx) {
-      chunk_columns[table_idx] = tables[table_idx]->column(col_idx);
+  try {
+    for (SizeType col_idx = 0; col_idx < num_cols; ++col_idx) {
+      for (std::size_t table_idx = 0; table_idx < tables.size(); ++table_idx) {
+        chunk_columns[table_idx] = tables[table_idx]->column(col_idx);
+      }
+      output_columns.push_back(materialize_column(chunk_columns, total_rows, stream, mr));
     }
-    output_columns.push_back(materialize_column(chunk_columns, total_rows, stream, mr));
+  } catch (...) {
+    // Keep every input alive until reads submitted for earlier columns have finished.
+    try {
+      DBCOMPILER_CUDA_TRY(cudaStreamSynchronize(stream.value()));
+    } catch (...) {
+    }
+    throw;
   }
 
   // All reads above are enqueued on `stream` against the input buffers, but the consumed `tables`

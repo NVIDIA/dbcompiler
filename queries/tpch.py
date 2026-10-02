@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import argparse
 import datetime
+import importlib
 import math
 import numbers
 import pathlib
@@ -40,6 +41,8 @@ default_scale_factor = 100.0
 default_device_cache_percent_of_pool = 80
 reference_relative_tolerance = Decimal("0.01")
 reference_absolute_tolerance = Decimal("0.01")
+supported_plans = ("single-gpu", "multi-gpu")
+multi_gpu_query_numbers = (1, 2, 3, 5, 6, 7, 10, 11, 12, 14, 15, 17, 19)
 supported_input_locations = ("device", "host", "cache", "file")
 supported_compressions = ("plain", "compressed")
 supported_probe_filter_modes = ("filter", "residual")
@@ -528,7 +531,17 @@ def make_query_builder(
 QueryFactory = Callable[[QueryBuilder], Query]
 
 
-def _registered_query_factories() -> dict[int, QueryFactory]:
+def _registered_query_factories(plan: str = "single-gpu") -> dict[int, QueryFactory]:
+    if plan not in supported_plans:
+        raise ValueError(f"unsupported plan {plan!r}; choose one of {supported_plans}")
+    if plan == "multi-gpu":
+        module_prefix = f"{__package__}.multi_gpu" if __package__ else "multi_gpu"
+        return {
+            query_number: importlib.import_module(
+                f"{module_prefix}.tpch_q{query_number}"
+            ).build_query
+            for query_number in multi_gpu_query_numbers
+        }
     if __package__:
         from . import (
             tpch_q1,
@@ -638,13 +651,30 @@ def parse_cmd_arguments(argv: Sequence[str] | None = None) -> argparse.Namespace
         help="Number of timed executions (default: 5)",
     )
     parser.add_argument(
+        "--plan",
+        choices=supported_plans,
+        default="single-gpu",
+        help=(
+            "Physical plan family (default: single-gpu; multi-gpu supports "
+            + ", ".join(f"Q{query_number}" for query_number in multi_gpu_query_numbers) + ")"
+        ),
+    )
+    parser.add_argument(
+        "--num-instances",
+        type=_positive_int,
+        help=(
+            "Parallel pipeline instances, at least the selected GPU count "
+            "(default: number of selected GPUs)"
+        ),
+    )
+    parser.add_argument(
         "--gpus",
         type=int,
         nargs="+",
         metavar="GPU",
         help=(
-            "CUDA device IDs to enable (default: current device). "
-            "The runner currently supports selecting one GPU."
+            "Ordered CUDA device IDs for loading and execution (default: current device). "
+            "Selecting several GPUs requires --plan multi-gpu."
         ),
     )
     parser.add_argument(
@@ -683,8 +713,8 @@ def parse_cmd_arguments(argv: Sequence[str] | None = None) -> argparse.Namespace
     parser.add_argument(
         "--num-threads",
         type=_positive_int,
-        default=1,
-        help="Worker threads driving each query pipeline (default: 1)",
+        default=None,
+        help="Total execution threads including the caller (default: one per selected GPU)",
     )
     parser.add_argument(
         "--scan-chunk-rows",
@@ -807,6 +837,7 @@ def _prepare_query_inputs(
                 schema=query_input.schema(compression, residency=residency),
                 soft_row_limit=soft_row_limit,
                 residency=residency,
+                gpus=session.gpus,
             )
 
 
@@ -818,10 +849,12 @@ def run_query(
     input_location: str = "device",
     compression: str = "plain",
     probe_filter_mode: str | None = None,
-    num_threads: int = 1,
+    num_threads: int | None = None,
     soft_row_limit: int = default_soft_row_limit,
     scale_factor: float = default_scale_factor,
     gpus: Sequence[int] | None = None,
+    plan: str = "single-gpu",
+    num_instances: int | None = None,
 ) -> int:
     """Build, benchmark, and verify a TPC-H query.
 
@@ -842,11 +875,17 @@ def run_query(
         probe_filter_mode: For eligible compressed RLE probes, evaluate a probe-only predicate in a
             separate filter or as the join residual. Defaults to a residual for compressed input
             and a filter otherwise.
-        num_threads: Number of worker threads driving each query pipeline.
+        num_threads: Total execution threads, including the caller. Defaults to one per selected
+            GPU and must provide at least that many.
         soft_row_limit: Soft upper bound on rows per catalog partition during in-memory loading.
         scale_factor: TPC-H scale factor of the dataset, which only Q11's plan depends on.
-        gpus: CUDA device IDs to enable, defaulting to the current device. Currently requires
-            exactly one GPU because cooperative multi-GPU execution is not implemented.
+        gpus: Ordered CUDA device IDs used for loading and execution, defaulting to the current
+            device. More than one GPU requires the multi-gpu plan family.
+        plan: Physical plan family, single-gpu by default. The multi-gpu family currently supplies
+            Q1–3, Q5–7, Q10–12, Q14–15, Q17, and Q19, and also works with one GPU. The original plans
+            remain unchanged.
+        num_instances: Parallel pipeline instances, defaulting to and no fewer than the selected
+            GPU count.
 
     Returns:
         Zero when the result matches the reference within tolerance; one when the reference is
@@ -854,11 +893,16 @@ def run_query(
 
     Raises:
         ValueError: If a query, input location, numeric option, or GPU selection is invalid.
-        NotImplementedError: If more than one GPU is selected.
+        NotImplementedError: If the query is unavailable in the selected plan family, or the
+            single-gpu family is asked to run with multiple GPUs or instances.
         RuntimeError: If the requested executions produce no result.
     """
-    factories = _registered_query_factories()
+    factories = _registered_query_factories(plan)
     if query_number not in factories:
+        if plan == "multi-gpu":
+            raise NotImplementedError(
+                f"TPC-H Q{query_number} has no multi-gpu plan; choose one of {sorted(factories)}"
+            )
         raise ValueError(
             f"TPC-H query {query_number} is not implemented; choose one of {sorted(factories)}"
         )
@@ -882,8 +926,10 @@ def run_query(
         )
     if compression != "compressed" and probe_filter_mode != "filter":
         raise ValueError("residual probe filter mode requires compressed input")
-    if num_threads < 1:
+    if num_threads is not None and num_threads < 1:
         raise ValueError("num_threads must be at least 1")
+    if num_instances is not None and num_instances < 1:
+        raise ValueError("num_instances must be at least 1")
     if soft_row_limit < 1:
         raise ValueError("soft_row_limit must be at least 1")
     if not scale_factor > 0:
@@ -891,11 +937,16 @@ def run_query(
     if gpus is not None:
         if not gpus or any(gpu < 0 for gpu in gpus) or len(set(gpus)) != len(gpus):
             raise ValueError("gpus must be nonempty, non-negative, and contain no duplicates")
-        if len(gpus) > 1:
-            raise NotImplementedError(
-                "TPC-H currently executes on one GPU; select one GPU with --gpus until "
-                "cooperative multi-GPU execution is implemented"
-            )
+    gpu_count = len(gpus) if gpus is not None else 1
+    if num_instances is not None and num_instances < gpu_count:
+        raise ValueError("num_instances must provide at least one instance per selected GPU")
+    if plan == "single-gpu" and (gpu_count > 1 or (num_instances or 1) > 1):
+        raise NotImplementedError(
+            "The single-gpu plans require one GPU and one instance; select --plan multi-gpu "
+            "for cooperative execution"
+        )
+    if num_threads is not None and num_threads < gpu_count:
+        raise ValueError("num_threads must provide at least one thread per selected GPU")
 
     reference_path = reference_dir / f"q{query_number:02d}.parquet"
     if not reference_path.is_file():
@@ -911,7 +962,10 @@ def run_query(
         use_rmm_pool=input_location == "file",
         gpus=gpus,
     )
+    print(f"plan={plan}", flush=True)
     print("gpus=" + ",".join(str(gpu) for gpu in session.gpus), flush=True)
+    print(f"num_instances={num_instances or len(session.gpus)}", flush=True)
+    print(f"num_threads={num_threads or len(session.gpus)}", flush=True)
     query = factories[query_number](
         make_query_builder(
             query_number,
@@ -937,15 +991,19 @@ def run_query(
     exec_ms: list[float] = []
     result: dbc.Table | None = None
     run_range_name = f"Run TPC-H Q{query_number}"
-    for run_idx in range(num_runs):
-        run_start = time.perf_counter()
-        with nvtx.annotate(
-            run_range_name,
-            domain="DBCompiler",
-            payload=run_idx + 1,
-        ):
-            result = compiled.execute(num_threads=num_threads)
-        exec_ms.append(1e3 * (time.perf_counter() - run_start))
+    # One capture range keeps startup and result verification outside an execution-only profile.
+    with nvtx.annotate(f"Timed TPC-H Q{query_number}", domain="DBCompiler"):
+        for run_idx in range(num_runs):
+            run_start = time.perf_counter()
+            with nvtx.annotate(
+                run_range_name,
+                domain="DBCompiler",
+                payload=run_idx + 1,
+            ):
+                result = compiled.execute(
+                    gpus=session.gpus, num_instances=num_instances, num_threads=num_threads,
+                )
+            exec_ms.append(1e3 * (time.perf_counter() - run_start))
 
     print(f"jit_ms={jit_ms:.3f}")
     print("exec_ms=" + ",".join(f"{sample:.3f}" for sample in exec_ms))
@@ -981,6 +1039,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         soft_row_limit=args.soft_row_limit,
         scale_factor=args.scale_factor,
         gpus=args.gpus,
+        plan=args.plan,
+        num_instances=args.num_instances,
     )
 
 

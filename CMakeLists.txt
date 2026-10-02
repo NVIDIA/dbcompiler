@@ -187,6 +187,7 @@ add_library(dbcompiler
   src/operator/local_groupby/local_groupby.cpp
   src/operator/materialize/materialize.cpp
   src/operator/materialize/reusable_materialize.cpp
+  src/operator/exchange/exchange.cpp
   src/operator/project/project.cpp
   src/operator/rle_inner_join/rle_distinct_key_inner_join.cpp
   src/operator/rle_semi_join/rle_semi_join.cpp
@@ -226,6 +227,8 @@ add_library(dbcompiler
   src/runtime/execute.cpp
   src/runtime/gpu_runtime.cpp
   src/runtime/cuda_transport.cpp
+  src/runtime/cuda_exchange.cpp
+  src/runtime/exchange_blueprints.cpp
   src/runtime/numa_node_runtime.cpp
   src/runtime/scan_work_queue.cpp
   src/utilities/cpu_affinity.cpp

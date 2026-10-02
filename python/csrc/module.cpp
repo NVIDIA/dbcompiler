@@ -26,6 +26,7 @@
 #include <dbcompiler/ltoir_module.hpp>
 #include <dbcompiler/plan/aggregate.hpp>
 #include <dbcompiler/plan/anti_join.hpp>
+#include <dbcompiler/plan/exchange.hpp>
 #include <dbcompiler/plan/expression.hpp>
 #include <dbcompiler/plan/filter.hpp>
 #include <dbcompiler/plan/group_join.hpp>
@@ -935,6 +936,19 @@ NB_MODULE(_native, m)
     "strategy"_a                   = dbcompiler::GroupJoinStrategy::generic,
     "preaggregate_hash_function"_a = dbcompiler::AggregationNode::HashFunction::xxhash32,
     "preaggregate_cardinality_upper_bound_table"_a.none() = nb::none());
+
+  m.def(
+    "broadcast_node",
+    [](PyPlanNode const& input) {
+      return PyPlanNode{std::make_shared<dbcompiler::BroadcastNode>(input.node)};
+    },
+    "input"_a);
+  m.def(
+    "gather_node",
+    [](PyPlanNode const& input) {
+      return PyPlanNode{std::make_shared<dbcompiler::GatherNode>(input.node)};
+    },
+    "input"_a);
 
   m.def(
     "materialize_node",

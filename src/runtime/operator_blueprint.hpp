@@ -12,6 +12,7 @@
 
 #pragma once
 
+#include <dbcompiler/error.hpp>
 #include <dbcompiler/operator/base.hpp>
 #include <dbcompiler/runtime/device_input_cache.hpp>
 #include <dbcompiler/runtime/scan_work_queue.hpp>
@@ -21,6 +22,7 @@
 #include <rmm/cuda_stream_view.hpp>
 #include <rmm/resource_ref.hpp>
 
+#include <algorithm>
 #include <memory>
 #include <optional>
 #include <span>
@@ -41,14 +43,13 @@ struct PipelineEndpointId {
   SizeType instance;
 };
 
-class PipelineEndpoints {
- public:
-  virtual ~PipelineEndpoints()                                           = default;
-  [[nodiscard]] virtual Operator& get(PipelineEndpointId endpoint) const = 0;
-  [[nodiscard]] virtual SizeType size(PipelineId pipeline) const         = 0;
+struct ReadyPipelineEndpoint {
+  PipelineId pipeline;
+  Operator* operator_instance;
 };
 
 class StageCompletion;
+class ExchangeRuntime;
 
 /**
  * @brief Everything an operator needs from the run it is being built for.
@@ -63,17 +64,26 @@ struct RunContext {
   /// Pinned host resource for file-backed scans; empty when the run has no staging resource.
   std::optional<rmm::host_device_async_resource_ref> staging_mr;
   /**
-   * @brief Ready endpoints for this instance, indexed by pipeline ID.
+   * @brief Declared dependency endpoints ready for this instance.
    *
    * A parallel producer selects this instance index. A singleton producer selects instance 0.
-   * Exchange sources use endpoints instead when they need to read several producer instances.
    *
    * A later pipeline may refer to a typed endpoint such as a join build or probe, while a generic
-   * continuation source narrows its endpoint to `ResultSink`. Releasable entries are set to null
-   * during the run. A blueprint that consults an earlier endpoint must declare the corresponding
-   * execution dependency so the endpoint remains alive while the constructed operator uses it.
+   * continuation source narrows its endpoint to `ResultSink`. A blueprint that consults an earlier
+   * endpoint must declare the corresponding execution dependency so the endpoint remains alive
+   * while the constructed operator uses it.
    */
-  std::span<Operator* const> pipeline_endpoints;
+  std::span<ReadyPipelineEndpoint const> pipeline_endpoints;
+  [[nodiscard]] Operator& get_pipeline_endpoint(PipelineId pipeline) const
+  {
+    auto const found = std::find_if(
+      pipeline_endpoints.begin(),
+      pipeline_endpoints.end(),
+      [pipeline](ReadyPipelineEndpoint const& endpoint) { return endpoint.pipeline == pipeline; });
+    DBCOMPILER_EXPECTS(found != pipeline_endpoints.end(),
+                       "RunContext: undeclared or unavailable pipeline dependency");
+    return *found->operator_instance;
+  }
   /// Stream for construction-time device work, such as initializing an operator's global state.
   /// execute() receives its stream separately from the pipeline driver.
   rmm::cuda_stream_view stream;
@@ -87,13 +97,12 @@ struct RunContext {
   ScanWork const* scan_work        = nullptr;
   io::IOCache* io_cache            = nullptr;
   BufferTransport const* transport = nullptr;
-  /// Concrete endpoint lookup, including other instances for exchange delivery.
-  PipelineEndpoints const* endpoints = nullptr;
   PipelineEndpointId endpoint{0, 0};
   SizeType num_instances       = 1;
   SizeType num_hash_partitions = 1;
   /// Register off-stream transfers before submission. Their owners survive the stage barrier.
   StageCompletion* stage_completion = nullptr;
+  ExchangeRuntime* exchange_runtime = nullptr;
 };
 
 /// How long an operator may retain an input column's buffers.
@@ -204,11 +213,13 @@ struct Pipeline {
    * These dependencies remain after pipeline completion and end when the endpoint is destroyed.
    */
   std::vector<PipelineId> retained_provenance_dependencies;
-  /// Existing local plans are single-instance. Exchange lowering explicitly marks parallel chains.
+  /// Symbolic scope only. The runtime resolves parallel width from the run configuration.
   PipelineWidth width = PipelineWidth::single;
+  /// Whether the immediately preceding pipeline needs a completed stage before this starts.
+  bool requires_global_barrier_before = false;
 };
 
-/// Immutable dependency layer whose pipelines can execute concurrently.
+/// Ordered local pipelines followed by one cross-instance completion barrier.
 struct Stage {
   std::vector<PipelineId> pipelines;
 };

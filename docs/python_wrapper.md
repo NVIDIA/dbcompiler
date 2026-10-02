@@ -50,7 +50,7 @@ frame = result.to_cudf(plan.result_column_names)
 
 `load_parquet(..., gpus=[0, 1])` places successive partitions round-robin over that ordered GPU group. Omitting the loading group uses the session's first GPU. Device input stays on the assigned GPU; with `residency="host"`, each partition has one copy on the CPU NUMA node near that GPU. Several selected GPUs near one node give that node several turns. Appending continues from the existing partition count. `gpu=1` remains a shorthand for `gpus=[1]`, and the two arguments are mutually exclusive. `session.table_partition_locations(name)` reports the recorded placement of each partition.
 
-`compiled.execute(gpu=1, num_threads=4)` executes on GPU 1 with four nearby host workers and defaults to the session’s first GPU. Scans require all device input on that GPU and all host input on its nearby CPU node. Unknown host homes and incomplete input coverage fail before execution. A query uses one GPU for now; executing a complete scan over input spread across CPU NUMA nodes requires the later stage scheduler. Separate host threads can execute queries on different GPUs concurrently, while a runtime serves one query at a time. Plan nodes contain no GPU IDs.
+`compiled.execute(gpu=1, num_threads=4)` executes on GPU 1 with four nearby host workers. Omitting GPU selection uses the session’s first GPU. An explicit exchange plan can instead use `execute(gpus=[0, 1], num_instances=2, num_threads=8)`. Instance count defaults to the number of selected GPUs. A run requires at least one instance and one thread per selected GPU; instances and the total host-worker budget are assigned round-robin over the ordered GPU list. Scans claim only device-local input and host partitions on their nearby CPU node. Unknown host homes and incomplete input coverage fail before execution. Queries on disjoint GPU groups can execute concurrently, while each runtime serves one query at a time. Plan nodes contain no GPU IDs.
 
 Compilation links each unit once and prepares its binary on every enabled GPU. Switching execution between prepared GPUs does not compile or link again. `result.device` reports the producing GPU, `result.to_cudf()` converts on that GPU, and entry points restore the caller's previous CUDA device. Use that GPU's context when subsequently operating on the exported cudf frame. `session.cache_stats(gpu=1)` reports GPU 1's cache; omitting `gpu` selects the first runtime.
 
@@ -59,6 +59,36 @@ Tables have separate registration and loading concepts because compilation needs
 This separation is also why a compiled query belongs to a session even though generated code is data-independent: execution still needs the session's catalog and allocation policy.
 
 `load_parquet(residency=...)` stores the table in `"device"` memory by default. `"host"` uses device-accessible host memory backed by transparent huge pages; scratch allocations remain on the device.
+
+## An explicit broadcast join
+
+With `probe` and `build` loaded as host input over the session's two-GPU group, the physical plan can filter build rows, broadcast them, join locally, and gather the final rows:
+
+```python
+probe = dbc.TableScanNode("probe", [("key", dbc.int32()), ("value", dbc.int32())])
+build_scan = dbc.TableScanNode("build", [("key", dbc.int32()), ("enabled", dbc.int32())])
+filtered = dbc.FilterNode(build_scan, build_scan.column("enabled") > dbc.lit(0))
+build = dbc.BroadcastNode(filtered)
+joined = dbc.InnerJoinNode(
+    probe, build,
+    left_keys=[probe.column("key")],
+    right_keys=[build.column("key")],
+)
+plan = dbc.GatherNode(joined)
+compiled = session.compile(plan)
+result = compiled.execute(gpus=[0, 1], num_instances=2, num_threads=8)
+frame = result.to_cudf(plan.result_column_names)
+```
+
+Each scan partitions work across instances, and each build instance receives every filtered build chunk. Probe rows are scanned once and use their instance's join build. Gather returns an owning result on the first selected GPU, with unspecified row order. Reversing `gpus` changes that output GPU; changing `num_instances` reuses the same compiled plan, including several instances per GPU. A broadcast source preserves chunks, while the join build performs its own concatenation. `MaterializeNode` can explicitly request receiver-local buffers when needed.
+
+The physical plan supplies the communication choices. Lowering validates local operator contracts but does not infer row distribution or choose a communication strategy. Local operators process their own instance's rows.
+
+Materializing selected columns before broadcast lets the producer resolve them into dense buffers near their original host storage. Receivers can then copy the dense device values for their local join builds. For string payloads, `ReusableMaterializeNode` also compacts the selected character bytes into owned storage. Q10 uses it before the final gather to keep customer string compaction on each customer's producer GPU.
+
+The separate TPC-H plans in `queries/multi_gpu/` cover Q1–3, Q5–7, Q10–12, Q14–15, Q17, and Q19. Q1 and Q6 use ordinary aggregations around a gather to combine local sums and counts before any final arithmetic. Q19 broadcasts qualifying parts, while Q12 and Q14 broadcast qualifying lineitems; disjoint probe scans feed local aggregates, followed by gather and a final aggregation. Q2, Q15, and Q17 combine global minima, revenues, or quantity statistics before dependent joins. Q11 computes its threshold after combining part values. Q10 broadcasts merged revenue to disjoint customer scans.
+
+The shared runner selects these plans with `--plan multi-gpu --gpus 0 1`; existing query plans remain the default. `--num-instances` defaults to the selected GPU count and must provide at least one instance per selected GPU. The total `--num-threads` budget configures execution independently of the plan. Shuffle remains a later milestone.
 
 ## A column's encoding is part of its schema
 
@@ -138,6 +168,23 @@ customer_counts = dbc.DistinctBuildKeyGroupJoinNode(
 The Python call synchronizes the selected runtime's streams before returning, so wall-clock timing around `execute()` includes the completed GPU work. `execute(num_threads=N)` uses the runtime's pooled worker threads and CUDA streams to pull morsels concurrently. For NVCOMP-Parquet this overlaps row-group reads, host-to-device copies, decompression, and downstream operators.
 
 The distinction follows a general design rule: a setting belongs to compilation when changing it could change the generated program's code, and it belongs to execution when it only changes how a particular run uses the machine.
+
+## Profiling timed TPC-H executions
+
+The TPC-H runner marks the complete timed execution loop with the NVTX range `Timed TPC-H Q<number>` in the `DBCompiler` domain. Each execution keeps its nested `Run TPC-H Q<number>` range and its one-based run number as the payload. The outer range starts after session setup, input loading, and compilation, and ends before result conversion and verification. Each `execute()` call waits for the selected GPUs' work to finish before its range closes.
+
+With Nsight Systems installed, use [NVTX capture control](https://docs.nvidia.com/nsight-systems/UserGuide/#profiling-from-the-cli) to collect all timed runs in one report:
+
+```bash
+nsys profile --trace=cuda,nvtx --sample=none --cpuctxsw=none \
+  --capture-range=nvtx --nvtx-capture='Timed TPC-H Q14@DBCompiler' \
+  --capture-range-end=stop --output=q14-timed \
+  python queries/tpch.py 14 ~/dataset/sf1k_chunk1g ~/dataset/sf1k_reference \
+    --plan multi-gpu --gpus 0 1 --input-location host --compression compressed \
+    --scan-chunk-rows 50000000 --num-threads 8 --num-runs 5
+```
+
+This captures CUDA activity from the process's worker threads on both selected GPUs. Initialization and loading still run before capture begins. `--capture-range-end=stop` stops collection when the loop ends while allowing reference verification and cleanup to finish. All requested executions, including the first, are captured. Change `Q14` in the range selector when profiling a different query. CPU sampling and context-switch tracing are disabled in this example.
 
 ## TMA shared-memory staging
 

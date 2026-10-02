@@ -99,6 +99,9 @@ void PositionList::decode_indices(rmm::cuda_stream_view stream, rmm::device_asyn
   data_.replace_subtree(0, std::move(indices));
 }
 
+std::shared_ptr<PositionList> PositionList::view() const
+{ return std::shared_ptr<PositionList>(new PositionList(data_.view(), count_)); }
+
 std::shared_ptr<PositionList> PositionList::copy(rmm::cuda_stream_view stream,
                                                  rmm::device_async_resource_ref mr) const
 {
@@ -114,8 +117,19 @@ std::shared_ptr<PositionList> PositionList::copy(rmm::cuda_stream_view stream,
 {
   // `EncodedSequence::copy` shares the shape and carries the metadata and byte size through, so a
   // compressed blob stays a compressed blob and a dense array stays dense.
-  return std::shared_ptr<PositionList>(
-    new PositionList(data_.copy(stream, mr, transport, context), count_));
+  EncodedSequence copied_data = data_.copy(stream, mr, transport, context);
+  std::unique_ptr<PositionList> copied;
+  try {
+    copied.reset(new PositionList(std::move(copied_data), count_));
+    return std::shared_ptr<PositionList>{std::move(copied)};
+  } catch (...) {
+    // Keep copied_data or the completed PositionList alive until its transfer context drains.
+    try {
+      context.synchronize();
+    } catch (...) {
+    }
+    throw;
+  }
 }
 
 std::shared_ptr<PositionList> PositionList::from_encoded(EncodedSequence indices, SizeType count)

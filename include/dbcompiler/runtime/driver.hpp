@@ -101,8 +101,9 @@ class CompiledQuery {
    * pipeline results are reclaimed at deterministic completion boundaries once their execution
    * and data-provenance dependencies are gone.
    *
-   * Stage barriers synchronize submitted work before releasing its dependencies. The caller still
-   * owns the supplied stream and memory resource.
+   * Each GPU independently executes the local pipelines in a stage. Stage barriers synchronize
+   * cross-instance work and submitted deliveries before constructing the next stage. The caller
+   * still owns the supplied stream and memory resource.
    *
    * @param[in] catalog Tables the query reads; must outlive the call and the returned table.
    * @param[in] stream  CUDA stream for coordination and finalization. Must outlive the result and
@@ -135,9 +136,11 @@ class CompiledQuery {
    * @brief Runs stage templates on an ordered selection of a shared runtime group.
    *
    * Acquires each selected GPU once in device order. Workers share instances on their GPU within
-   * the total thread budget. The final pipeline must be single-instance. The selected runtimes and
-   * catalog must outlive the returned table. Plans without explicit parallel distribution reject
-   * cooperative runs. Per-device caches, staging pools, and transport come from the runtimes.
+   * the total thread budget, and each GPU advances through local pipelines independently until a
+   * cross-instance stage boundary. The final pipeline must be single-instance. The selected
+   * runtimes and catalog must outlive the returned table. Plans without explicit parallel
+   * distribution reject cooperative runs. Per-device caches, staging pools, and transport come
+   * from the runtimes.
    */
   [[nodiscard]] std::unique_ptr<Table> execute(
     Catalog const& catalog,

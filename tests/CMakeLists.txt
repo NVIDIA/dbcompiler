@@ -254,3 +254,7 @@ gtest_discover_tests(cuda_transport_test WORKING_DIRECTORY ${CMAKE_RUNTIME_OUTPU
 add_executable(stage_execution_test stage_execution_test.cpp)
 target_link_libraries(stage_execution_test PRIVATE dbcompiler GTest::gtest_main)
 gtest_discover_tests(stage_execution_test WORKING_DIRECTORY ${CMAKE_RUNTIME_OUTPUT_DIRECTORY})
+
+add_executable(exchange_test exchange_test.cpp)
+target_link_libraries(exchange_test PRIVATE dbcompiler GTest::gtest_main)
+gtest_discover_tests(exchange_test WORKING_DIRECTORY ${CMAKE_RUNTIME_OUTPUT_DIRECTORY})

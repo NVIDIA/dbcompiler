@@ -161,8 +161,8 @@ class CompiledQuery:
             num_instances: Parallel instance count, defaulting to the selected GPU count.
             num_hash_partitions: Exchange hash partition count, defaulting to num_instances.
 
-        Existing plans support one instance. Cooperative runs require explicit exchange nodes,
-        which are not yet exposed, and currently raise NotImplementedError. Host input must be
+        Cooperative plans use explicit exchange nodes such as BroadcastNode and GatherNode. A
+        multi-instance result needs a gathered continuation at instance 0. Host input must be
         covered by GPUs near its NUMA homes. One query at a time uses each selected runtime.
 
         Returns:
@@ -285,7 +285,7 @@ class Session:
 
         ``gpu`` is a compatibility shorthand for a one-element group. Specify at most one of
         ``gpu`` and ``gpus``. Executing a complete scan requires covering every partition's home;
-        cooperative execution across CPU NUMA nodes becomes available with the stage scheduler.
+        cooperative execution uses explicit exchange plans over the selected GPU group.
         """
         if gpu is not None and gpus is not None:
             raise ValueError("Specify either gpu or gpus")

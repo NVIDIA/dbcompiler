@@ -119,8 +119,19 @@ EncodedSequence EncodedSequence::copy(rmm::cuda_stream_view stream,
   if (empty()) { return EncodedSequence{}; }
   std::vector<EncodedSlot> copies;
   copies.reserve(slots_.size());
-  for (EncodedSlot const& slot : slots_) {
-    copies.push_back(EncodedSlot{slot.buffer.copy(stream, mr, transport, context), slot.metadata});
+  try {
+    for (EncodedSlot const& slot : slots_) {
+      copies.push_back(
+        EncodedSlot{slot.buffer.copy(stream, mr, transport, context), slot.metadata});
+    }
+  } catch (...) {
+    // A later allocation can fail after earlier slot transfers were submitted. Keep those
+    // destinations alive until all work issued through the context has drained.
+    try {
+      context.synchronize();
+    } catch (...) {
+    }
+    throw;
   }
   return EncodedSequence{spec_, std::move(copies)};
 }

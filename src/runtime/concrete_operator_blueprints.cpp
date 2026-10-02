@@ -139,9 +139,8 @@ ResultEmitterBlueprint::ResultEmitterBlueprint(PipelineId input_pipeline_id,
 
 std::unique_ptr<Operator> ResultEmitterBlueprint::make_operator(RunContext const& context) const
 {
-  DBCOMPILER_EXPECTS(input_pipeline_id_ < context.pipeline_endpoints.size(),
-                     "ResultEmitterBlueprint: input pipeline has not executed yet");
-  return std::make_unique<ResultEmitter>(context.pipeline_endpoints[input_pipeline_id_], emission_);
+  return std::make_unique<ResultEmitter>(&context.get_pipeline_endpoint(input_pipeline_id_),
+                                         emission_);
 }
 
 std::vector<PipelineId> ResultEmitterBlueprint::execution_dependencies() const
@@ -284,10 +283,8 @@ std::vector<PipelineId> SemiJoinBuildRightProbeBlueprint::execution_dependencies
 std::unique_ptr<Operator> SemiJoinBuildRightProbeBlueprint::make_operator(
   RunContext const& context) const
 {
-  DBCOMPILER_EXPECTS(build_pipeline_id_ < context.pipeline_endpoints.size(),
-                     "SemiJoinBuildRightProbeBlueprint: build pipeline has not executed yet");
   JoinBuildMultiChunkOperator const* const build =
-    dynamic_cast<JoinBuildMultiChunkOperator*>(context.pipeline_endpoints[build_pipeline_id_]);
+    dynamic_cast<JoinBuildMultiChunkOperator*>(&context.get_pipeline_endpoint(build_pipeline_id_));
   DBCOMPILER_EXPECTS(build != nullptr,
                      "SemiJoinBuildRightProbeBlueprint: build endpoint has the wrong type");
   return std::make_unique<SemiJoinBuildRightProbeOperator>(code_.get(), build, tile_rows_);
@@ -327,10 +324,8 @@ std::vector<PipelineId> SingletonJoinProbeBlueprint::execution_dependencies() co
 std::unique_ptr<Operator> SingletonJoinProbeBlueprint::make_operator(
   RunContext const& context) const
 {
-  DBCOMPILER_EXPECTS(build_pipeline_id_ < context.pipeline_endpoints.size(),
-                     "SingletonJoinProbeBlueprint: build pipeline has not executed yet");
   SingletonBuildOperator const* const build =
-    dynamic_cast<SingletonBuildOperator*>(context.pipeline_endpoints[build_pipeline_id_]);
+    dynamic_cast<SingletonBuildOperator*>(&context.get_pipeline_endpoint(build_pipeline_id_));
   DBCOMPILER_EXPECTS(build != nullptr,
                      "SingletonJoinProbeBlueprint: build endpoint has the wrong type");
   return std::make_unique<SingletonJoinProbeOperator>(code_.get(), build, tile_rows_);
@@ -358,10 +353,8 @@ std::vector<PipelineId> AntiJoinBuildRightProbeBlueprint::execution_dependencies
 std::unique_ptr<Operator> AntiJoinBuildRightProbeBlueprint::make_operator(
   RunContext const& context) const
 {
-  DBCOMPILER_EXPECTS(build_pipeline_id_ < context.pipeline_endpoints.size(),
-                     "AntiJoinBuildRightProbeBlueprint: build pipeline has not executed yet");
   JoinBuildMultiChunkOperator const* const build =
-    dynamic_cast<JoinBuildMultiChunkOperator*>(context.pipeline_endpoints[build_pipeline_id_]);
+    dynamic_cast<JoinBuildMultiChunkOperator*>(&context.get_pipeline_endpoint(build_pipeline_id_));
   DBCOMPILER_EXPECTS(build != nullptr,
                      "AntiJoinBuildRightProbeBlueprint: build endpoint has the wrong type");
   return std::make_unique<AntiJoinBuildRightProbeOperator>(code_.get(), build, tile_rows_);
@@ -391,10 +384,8 @@ std::vector<PipelineId> SemiJoinBuildLeftProbeBlueprint::execution_dependencies(
 std::unique_ptr<Operator> SemiJoinBuildLeftProbeBlueprint::make_operator(
   RunContext const& context) const
 {
-  DBCOMPILER_EXPECTS(build_pipeline_id_ < context.pipeline_endpoints.size(),
-                     "SemiJoinBuildLeftProbeBlueprint: build pipeline has not executed yet");
   JoinBuildMultiChunkOperator const* const build =
-    dynamic_cast<JoinBuildMultiChunkOperator*>(context.pipeline_endpoints[build_pipeline_id_]);
+    dynamic_cast<JoinBuildMultiChunkOperator*>(&context.get_pipeline_endpoint(build_pipeline_id_));
   DBCOMPILER_EXPECTS(build != nullptr,
                      "SemiJoinBuildLeftProbeBlueprint: build endpoint has the wrong type");
   return std::make_unique<SemiJoinBuildLeftProbeOperator>(code_.get(), build, tile_rows_);
@@ -427,10 +418,8 @@ std::vector<PipelineId> RleSemiJoinBuildLeftProbeBlueprint::execution_dependenci
 std::unique_ptr<Operator> RleSemiJoinBuildLeftProbeBlueprint::make_operator(
   RunContext const& context) const
 {
-  DBCOMPILER_EXPECTS(build_pipeline_id_ < context.pipeline_endpoints.size(),
-                     "RleSemiJoinBuildLeftProbeBlueprint: build pipeline has not executed yet");
   JoinBuildMultiChunkOperator const* const build =
-    dynamic_cast<JoinBuildMultiChunkOperator*>(context.pipeline_endpoints[build_pipeline_id_]);
+    dynamic_cast<JoinBuildMultiChunkOperator*>(&context.get_pipeline_endpoint(build_pipeline_id_));
   DBCOMPILER_EXPECTS(build != nullptr,
                      "RleSemiJoinBuildLeftProbeBlueprint: build endpoint has the wrong type");
   return std::make_unique<RleSemiJoinBuildLeftProbeOperator>(
@@ -446,14 +435,10 @@ SemiJoinBuildLeftEmitBlueprint::SemiJoinBuildLeftEmitBlueprint(PipelineId build_
 std::unique_ptr<Operator> SemiJoinBuildLeftEmitBlueprint::make_operator(
   RunContext const& context) const
 {
-  DBCOMPILER_EXPECTS(build_pipeline_id_ < context.pipeline_endpoints.size(),
-                     "SemiJoinBuildLeftEmitBlueprint: build pipeline has not executed yet");
-  DBCOMPILER_EXPECTS(probe_pipeline_id_ < context.pipeline_endpoints.size(),
-                     "SemiJoinBuildLeftEmitBlueprint: probe pipeline has not executed yet");
   JoinBuildMultiChunkOperator const* const build =
-    dynamic_cast<JoinBuildMultiChunkOperator*>(context.pipeline_endpoints[build_pipeline_id_]);
+    dynamic_cast<JoinBuildMultiChunkOperator*>(&context.get_pipeline_endpoint(build_pipeline_id_));
   MatchMaskSource const* const probe =
-    dynamic_cast<MatchMaskSource*>(context.pipeline_endpoints[probe_pipeline_id_]);
+    dynamic_cast<MatchMaskSource*>(&context.get_pipeline_endpoint(probe_pipeline_id_));
   DBCOMPILER_EXPECTS(build != nullptr,
                      "SemiJoinBuildLeftEmitBlueprint: build endpoint has the wrong type");
   DBCOMPILER_EXPECTS(probe != nullptr,
@@ -473,14 +458,10 @@ AntiJoinBuildLeftEmitBlueprint::AntiJoinBuildLeftEmitBlueprint(PipelineId build_
 std::unique_ptr<Operator> AntiJoinBuildLeftEmitBlueprint::make_operator(
   RunContext const& context) const
 {
-  DBCOMPILER_EXPECTS(build_pipeline_id_ < context.pipeline_endpoints.size(),
-                     "AntiJoinBuildLeftEmitBlueprint: build pipeline has not executed yet");
-  DBCOMPILER_EXPECTS(probe_pipeline_id_ < context.pipeline_endpoints.size(),
-                     "AntiJoinBuildLeftEmitBlueprint: probe pipeline has not executed yet");
   JoinBuildMultiChunkOperator const* const build =
-    dynamic_cast<JoinBuildMultiChunkOperator*>(context.pipeline_endpoints[build_pipeline_id_]);
+    dynamic_cast<JoinBuildMultiChunkOperator*>(&context.get_pipeline_endpoint(build_pipeline_id_));
   MatchMaskSource const* const probe =
-    dynamic_cast<MatchMaskSource*>(context.pipeline_endpoints[probe_pipeline_id_]);
+    dynamic_cast<MatchMaskSource*>(&context.get_pipeline_endpoint(probe_pipeline_id_));
   DBCOMPILER_EXPECTS(build != nullptr,
                      "AntiJoinBuildLeftEmitBlueprint: build endpoint has the wrong type");
   DBCOMPILER_EXPECTS(probe != nullptr,
@@ -522,10 +503,8 @@ std::vector<PipelineId> InnerJoinProbeBlueprint::execution_dependencies() const
 
 std::unique_ptr<Operator> InnerJoinProbeBlueprint::make_operator(RunContext const& context) const
 {
-  DBCOMPILER_EXPECTS(build_pipeline_id_ < context.pipeline_endpoints.size(),
-                     "InnerJoinProbeBlueprint: build pipeline has not executed yet");
   JoinBuildConcatenateOperator const* const build =
-    dynamic_cast<JoinBuildConcatenateOperator*>(context.pipeline_endpoints[build_pipeline_id_]);
+    dynamic_cast<JoinBuildConcatenateOperator*>(&context.get_pipeline_endpoint(build_pipeline_id_));
   DBCOMPILER_EXPECTS(build != nullptr,
                      "InnerJoinProbeBlueprint: build endpoint has the wrong type");
   if (strategy_ == InnerJoinStrategy::distinct_right_keys) {
@@ -562,10 +541,8 @@ std::vector<PipelineId> OuterJoinProbeBlueprint::execution_dependencies() const
 
 std::unique_ptr<Operator> OuterJoinProbeBlueprint::make_operator(RunContext const& context) const
 {
-  DBCOMPILER_EXPECTS(build_pipeline_id_ < context.pipeline_endpoints.size(),
-                     "OuterJoinProbeBlueprint: build pipeline has not executed yet");
   JoinBuildConcatenateOperator const* const build =
-    dynamic_cast<JoinBuildConcatenateOperator*>(context.pipeline_endpoints[build_pipeline_id_]);
+    dynamic_cast<JoinBuildConcatenateOperator*>(&context.get_pipeline_endpoint(build_pipeline_id_));
   DBCOMPILER_EXPECTS(build != nullptr,
                      "OuterJoinProbeBlueprint: build endpoint has the wrong type");
   return std::make_unique<OuterJoinProbeOperator>(
@@ -607,10 +584,8 @@ std::vector<PipelineId> GroupJoinBlueprint::execution_dependencies() const
 
 std::unique_ptr<Operator> GroupJoinBlueprint::make_operator(RunContext const& context) const
 {
-  DBCOMPILER_EXPECTS(build_pipeline_id_ < context.pipeline_endpoints.size(),
-                     "GroupJoinBlueprint: build pipeline has not executed yet");
   JoinBuildConcatenateOperator const* const build =
-    dynamic_cast<JoinBuildConcatenateOperator*>(context.pipeline_endpoints[build_pipeline_id_]);
+    dynamic_cast<JoinBuildConcatenateOperator*>(&context.get_pipeline_endpoint(build_pipeline_id_));
   DBCOMPILER_EXPECTS(build != nullptr, "GroupJoinBlueprint: build endpoint has the wrong type");
   return std::make_unique<GroupJoinOperator>(code_.get(),
                                              build,
@@ -645,12 +620,9 @@ std::vector<PipelineId> PreaggregatedGroupJoinProbeBlueprint::execution_dependen
 std::unique_ptr<Operator> PreaggregatedGroupJoinProbeBlueprint::make_operator(
   RunContext const& context) const
 {
-  DBCOMPILER_EXPECTS(preaggregation_pipeline_id_ < context.pipeline_endpoints.size(),
-                     "PreaggregatedGroupJoinProbeBlueprint: preaggregation pipeline has not "
-                     "executed yet");
   GlobalGroupbyRetainedOperator const* const preaggregation =
     dynamic_cast<GlobalGroupbyRetainedOperator const*>(
-      context.pipeline_endpoints[preaggregation_pipeline_id_]);
+      &context.get_pipeline_endpoint(preaggregation_pipeline_id_));
   DBCOMPILER_EXPECTS(
     preaggregation != nullptr,
     "PreaggregatedGroupJoinProbeBlueprint: preaggregation endpoint is not retained");
@@ -685,10 +657,8 @@ std::vector<PipelineId> RleDistinctKeyInnerJoinProbeBlueprint::execution_depende
 std::unique_ptr<Operator> RleDistinctKeyInnerJoinProbeBlueprint::make_operator(
   RunContext const& context) const
 {
-  DBCOMPILER_EXPECTS(build_pipeline_id_ < context.pipeline_endpoints.size(),
-                     "RleDistinctKeyInnerJoinProbeBlueprint: build pipeline has not executed yet");
   JoinBuildConcatenateOperator const* const build =
-    dynamic_cast<JoinBuildConcatenateOperator*>(context.pipeline_endpoints[build_pipeline_id_]);
+    dynamic_cast<JoinBuildConcatenateOperator*>(&context.get_pipeline_endpoint(build_pipeline_id_));
   DBCOMPILER_EXPECTS(build != nullptr,
                      "RleDistinctKeyInnerJoinProbeBlueprint: build endpoint has the wrong type");
   return std::make_unique<RleDistinctKeyInnerJoinProbeOperator>(

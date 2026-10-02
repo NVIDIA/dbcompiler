@@ -1,0 +1,221 @@
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights
+ * reserved. SPDX-License-Identifier: LicenseRef-NvidiaProprietary
+ *
+ * NVIDIA CORPORATION, its affiliates and licensors retain all intellectual
+ * property and proprietary rights in and to this material, related
+ * documentation and any modifications thereto. Any use, reproduction,
+ * disclosure or distribution of this material and related documentation
+ * without an express license agreement from NVIDIA CORPORATION or
+ * its affiliates is strictly prohibited.
+ */
+
+#include "cuda_exchange.hpp"
+
+#include "stage_completion.hpp"
+
+#include <dbcompiler/error.hpp>
+#include <dbcompiler/runtime/cuda_transport.hpp>
+#include <dbcompiler/utilities/device.hpp>
+
+#include <rmm/cuda_device.hpp>
+
+#include <atomic>
+#include <map>
+#include <mutex>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+namespace dbcompiler {
+
+class CUDAExchangeRuntime::Impl {
+ public:
+  struct Destination {
+    Destination(SizeType receiver, CUDAExchangeResource resource)
+      : receiver{receiver}, resource{resource}
+    {
+    }
+    ~Destination()
+    {
+      if (!copies.empty()) {
+        rmm::cuda_set_device_raii const guard{rmm::cuda_device_id{resource.device.value}};
+        copies.clear();
+      }
+    }
+    SizeType receiver;
+    CUDAExchangeResource resource;
+    std::unique_ptr<CUDATransferContext> context;
+    bool claimed = false;
+    std::vector<std::unique_ptr<Table>> copies;
+  };
+
+  class Publication final : public ExchangePublication {
+   public:
+    Publication(Impl& runtime,
+                ExchangeId exchange,
+                SizeType producer,
+                std::span<SizeType const> receivers,
+                StageCompletion& completion)
+      : runtime_{runtime}, exchange_{exchange}, producer_{producer}, completion_{completion}
+    {
+      for (SizeType receiver : receivers) {
+        destinations_.push_back(std::make_unique<Destination>(
+          receiver, runtime.resources_[receiver % runtime.resources_.size()]));
+      }
+    }
+    ~Publication() override
+    {
+      auto exchange = runtime_.publications_.find(exchange_);
+      if (exchange == runtime_.publications_.end()) { return; }
+      auto producer = exchange->second.find(producer_);
+      if (producer != exchange->second.end() && producer->second == this) {
+        exchange->second.erase(producer);
+        if (exchange->second.empty()) { runtime_.publications_.erase(exchange); }
+      }
+    }
+    void append(std::unique_ptr<Table> chunk) override
+    {
+      DBCOMPILER_EXPECTS(chunk != nullptr, "Exchange publication requires a table");
+      std::lock_guard lock{mutex_};
+      DBCOMPILER_EXPECTS(!finished_, "Cannot append after exchange finalization");
+      chunks_.push_back(std::move(chunk));
+    }
+    void finish() override
+    {
+      DBCOMPILER_EXPECTS(!finished_, "Exchange publication finalized twice");
+      finished_ = true;
+      // The callback runs after every producer stream and finalizer has completed. No destination
+      // source needs to exist for transfer progress, including when a later callback fails.
+      completion_.defer_delivery([this] { deliver(); });
+    }
+    void deliver()
+    {
+      if (!runtime_.borrow_accessible_) {
+        for (auto& destination : destinations_) {
+          CUDADeviceGuard const guard{destination->resource.device};
+          destination->context = std::make_unique<CUDATransferContext>(
+            destination->resource.device, destination->resource.stream);
+          completion_.register_context(*destination->context);
+          BufferTransport const& transport = destination->resource.transport
+                                               ? *destination->resource.transport
+                                               : runtime_.fallback_transport_;
+          destination->copies.reserve(chunks_.size());
+          for (auto const& chunk : chunks_) {
+            destination->copies.push_back(chunk->copy(destination->resource.stream,
+                                                      destination->resource.mr,
+                                                      transport,
+                                                      *destination->context));
+          }
+        }
+      }
+      published_ = true;
+    }
+    Impl& runtime_;
+    ExchangeId exchange_;
+    SizeType producer_;
+    StageCompletion& completion_;
+    std::mutex mutex_;
+    std::vector<std::unique_ptr<Table>> chunks_;
+    std::vector<std::unique_ptr<Destination>> destinations_;
+    bool finished_  = false;
+    bool published_ = false;
+  };
+
+  class Input final : public ExchangeInput {
+   public:
+    struct Chunk {
+      Table const* borrowed         = nullptr;
+      std::unique_ptr<Table>* owned = nullptr;
+    };
+    std::unique_ptr<Table> next(rmm::cuda_stream_view stream) override
+    {
+      std::size_t const chunk_idx = next_.fetch_add(1, std::memory_order_relaxed);
+      if (chunk_idx >= chunks_.size()) { return nullptr; }
+      Chunk const& chunk = chunks_[chunk_idx];
+      if (chunk.borrowed != nullptr) {
+        std::unique_ptr<Table> output = chunk.borrowed->view();
+        std::unordered_map<PositionList const*, std::shared_ptr<PositionList>> positions;
+        for (SizeType column_idx = 0; column_idx < output->num_columns(); ++column_idx) {
+          Column* column       = output->column(column_idx);
+          auto const& original = column->pos_list();
+          if (original == nullptr) { continue; }
+          auto& local = positions[original.get()];
+          if (local == nullptr) { local = original->view(); }
+          column->reindex(local);
+        }
+        return output;
+      }
+      std::unique_ptr<Table> output = std::move(*chunk.owned);
+      // Copies belong exclusively to this receiver. Their allocation stream has completed at the
+      // barrier, and downstream work now orders their eventual release on its worker stream.
+      for (SizeType column_idx = 0; column_idx < output->num_columns(); ++column_idx) {
+        output->column(column_idx)->set_stream(stream);
+      }
+      return output;
+    }
+    std::vector<Chunk> chunks_;
+    std::atomic<std::size_t> next_{0};
+  };
+
+  Impl(std::span<CUDAExchangeResource const> resources, bool borrow_accessible)
+    : resources_{resources.begin(), resources.end()}, borrow_accessible_{borrow_accessible}
+  { DBCOMPILER_EXPECTS(!resources_.empty(), "CUDA exchange requires execution resources"); }
+
+  std::vector<CUDAExchangeResource> resources_;
+  bool borrow_accessible_;
+  CUDATransport fallback_transport_;
+  // Non-owning routing directory. Operators own publications and remove their entries on teardown.
+  std::map<ExchangeId, std::map<SizeType, Publication*>> publications_;
+};
+
+CUDAExchangeRuntime::CUDAExchangeRuntime(std::span<CUDAExchangeResource const> resources,
+                                         bool borrow_accessible)
+  : impl_{std::make_unique<Impl>(resources, borrow_accessible)}
+{
+}
+CUDAExchangeRuntime::~CUDAExchangeRuntime() = default;
+
+std::unique_ptr<ExchangePublication> CUDAExchangeRuntime::make_publication(
+  ExchangeId exchange,
+  SizeType producer,
+  std::span<SizeType const> receivers,
+  StageCompletion& completion)
+{
+  auto publication =
+    std::make_unique<Impl::Publication>(*impl_, exchange, producer, receivers, completion);
+  bool const inserted = impl_->publications_[exchange].emplace(producer, publication.get()).second;
+  DBCOMPILER_EXPECTS(inserted, "Exchange producer already registered");
+  return publication;
+}
+
+std::unique_ptr<ExchangeInput> CUDAExchangeRuntime::make_input(ExchangeId exchange,
+                                                               SizeType receiver)
+{
+  auto input           = std::make_unique<Impl::Input>();
+  auto const producers = impl_->publications_.find(exchange);
+  DBCOMPILER_EXPECTS(producers != impl_->publications_.end(), "Exchange has no live producers");
+  for (auto const& [producer, publication] : producers->second) {
+    DBCOMPILER_EXPECTS(publication->published_, "Exchange input requested before publication");
+    bool found_receiver = false;
+    for (auto& destination : publication->destinations_) {
+      if (destination->receiver != receiver) { continue; }
+      found_receiver = true;
+      DBCOMPILER_EXPECTS(!destination->claimed, "Exchange receiver already has an input cursor");
+      destination->claimed = true;
+      if (impl_->borrow_accessible_) {
+        for (auto const& chunk : publication->chunks_) {
+          input->chunks_.push_back({chunk.get(), nullptr});
+        }
+      } else {
+        for (auto& chunk : destination->copies) {
+          input->chunks_.push_back({nullptr, &chunk});
+        }
+      }
+    }
+    DBCOMPILER_EXPECTS(found_receiver, "Exchange producer does not target the requested receiver");
+  }
+  return input;
+}
+
+}  // namespace dbcompiler

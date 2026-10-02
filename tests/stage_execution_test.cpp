@@ -144,6 +144,7 @@ TEST(RunPlacementTest, InvalidCountsAndSelectionsFailBeforeExecution)
   EXPECT_THROW((RunPlacement{devices, {.num_threads = 1}}), LogicError);
   EXPECT_THROW((RunPlacement{devices, {.num_threads = 0}}), LogicError);
   EXPECT_THROW((RunPlacement{devices, {.num_instances = 0}}), LogicError);
+  EXPECT_THROW((RunPlacement{devices, {.num_instances = 1}}), LogicError);
   EXPECT_THROW((RunPlacement{devices, {.num_hash_partitions = 0}}), LogicError);
   for (std::vector<GPUDeviceId> const& selected : {std::vector<GPUDeviceId>{},
                                                    std::vector{GPUDeviceId{0}, GPUDeviceId{0}},
@@ -154,19 +155,54 @@ TEST(RunPlacementTest, InvalidCountsAndSelectionsFailBeforeExecution)
   }
 }
 
-TEST(StageScheduleTest, IndependentBranchesShareAStageAndBothDependencyKindsOrderConsumers)
+TEST(StageScheduleTest, LocalDependenciesStayInAStageAndSynchronizationStartsTheNextStage)
 {
   std::vector<Pipeline> pipelines(5);
   pipelines[1].execution_dependencies           = {0};
   pipelines[3].retained_provenance_dependencies = {2};
   pipelines[4].execution_dependencies           = {1, 3};
   auto stages                                   = make_stages(pipelines);
+  ASSERT_EQ(stages.size(), 1);
+  EXPECT_EQ(stages[0].pipelines, (std::vector<PipelineId>{0, 1, 2, 3, 4}));
+
+  pipelines[2].execution_dependencies         = {1};
+  pipelines[2].requires_global_barrier_before = true;
+  stages                                      = make_stages(pipelines);
+  ASSERT_EQ(stages.size(), 2);
+  EXPECT_EQ(stages[0].pipelines, (std::vector<PipelineId>{0, 1}));
+  EXPECT_EQ(stages[1].pipelines, (std::vector<PipelineId>{2, 3, 4}));
+
+  pipelines[4].width = PipelineWidth::parallel;
+  stages             = make_stages(pipelines);
   ASSERT_EQ(stages.size(), 3);
-  EXPECT_EQ(stages[0].pipelines, (std::vector<PipelineId>{0, 2}));
-  EXPECT_EQ(stages[1].pipelines, (std::vector<PipelineId>{1, 3}));
   EXPECT_EQ(stages[2].pipelines, (std::vector<PipelineId>{4}));
+
   pipelines[0].execution_dependencies = {4};
   EXPECT_THROW((void)make_stages(pipelines), LogicError);
+}
+
+TEST(StageScheduleTest, BarrierRequiresTheImmediatelyPrecedingPipeline)
+{
+  std::vector<Pipeline> pipelines(3);
+  pipelines[2].execution_dependencies         = {0};
+  pipelines[2].requires_global_barrier_before = true;
+
+  EXPECT_THROW((void)make_stages(pipelines), LogicError);
+}
+
+TEST(StageScheduleTest, IndependentBarriersShareStages)
+{
+  std::vector<Pipeline> pipelines(4);
+  pipelines[1].execution_dependencies         = {0};
+  pipelines[1].requires_global_barrier_before = true;
+  pipelines[3].execution_dependencies         = {2};
+  pipelines[3].requires_global_barrier_before = true;
+
+  std::vector<Stage> const stages = make_stages(pipelines);
+
+  ASSERT_EQ(stages.size(), 2);
+  EXPECT_EQ(stages[0].pipelines, (std::vector<PipelineId>{0, 2}));
+  EXPECT_EQ(stages[1].pipelines, (std::vector<PipelineId>{1, 3}));
 }
 
 class StageExecutionTest : public ::testing::Test {
@@ -476,6 +512,59 @@ class CompletionGate {
   bool open    = false;
 };
 
+TEST_F(StageExecutionTest, GPUsAdvanceThroughLocalPipelinesIndependently)
+{
+  CompletionGate gate;
+  std::mutex progress_mutex;
+  std::condition_variable progress;
+  std::array<bool, 2> consumer_constructed{};
+  std::vector<Pipeline> pipelines;
+  pipelines.push_back(pipeline(
+    PipelineWidth::parallel,
+    [&](RunContext const& context) {
+      auto source = std::make_unique<TestOperator>();
+      if (context.endpoint.instance == 1) {
+        source->consume = [&](auto, auto&, auto stream, auto) {
+          gate.enqueue(stream);
+          return OperatorState::finished;
+        };
+      }
+      return source;
+    },
+    empty_source));
+  pipelines.push_back(pipeline(
+    PipelineWidth::parallel,
+    [&](RunContext const& context) {
+      SizeType const instance = context.endpoint.instance;
+      EXPECT_NO_THROW((void)context.get_pipeline_endpoint(0));
+      {
+        std::lock_guard const lock{progress_mutex};
+        consumer_constructed[instance] = true;
+      }
+      progress.notify_all();
+      return std::make_unique<TestOperator>();
+    },
+    empty_source));
+  pipelines[1].execution_dependencies = {0};
+  append_result(pipelines);
+
+  auto execution = std::async(std::launch::async, [&] { return run(pipelines, Catalog{}); });
+  bool const gate_started = gate.wait_started();
+  EXPECT_TRUE(gate_started);
+  bool fast_gpu_advanced = false;
+  bool slow_gpu_advanced = false;
+  if (gate_started) {
+    std::unique_lock lock{progress_mutex};
+    fast_gpu_advanced = progress.wait_for(lock, 5s, [&] { return consumer_constructed[0]; });
+    slow_gpu_advanced = consumer_constructed[1];
+  }
+  EXPECT_TRUE(fast_gpu_advanced);
+  EXPECT_FALSE(slow_gpu_advanced);
+  gate.release();
+  EXPECT_NO_THROW((void)execution.get());
+  EXPECT_TRUE(consumer_constructed[1]);
+}
+
 TEST_F(StageExecutionTest, WorkerFinalizationAndOffStreamCopiesAllHoldTheBarrier)
 {
   // Exercise the same stage template with a delay in each source of asynchronous work.
@@ -655,9 +744,8 @@ TEST_F(StageExecutionTest, LifetimeCountsProtectWholeGroupsUntilBorrowingEndpoin
   pipelines.push_back(pipeline(
     PipelineWidth::parallel,
     [&](RunContext const& context) {
-      EXPECT_EQ(context.pipeline_endpoints[0],
-                &context.endpoints->get({0, context.endpoint.instance}));
-      EXPECT_EQ(context.endpoints->size(0), 4);
+      EXPECT_EQ(context.pipeline_endpoints.size(), 1);
+      EXPECT_NO_THROW((void)context.get_pipeline_endpoint(0));
       return std::make_unique<TestOperator>();
     },
     [&](RunContext const& context) {
@@ -672,11 +760,8 @@ TEST_F(StageExecutionTest, LifetimeCountsProtectWholeGroupsUntilBorrowingEndpoin
   pipelines[1].retained_provenance_dependencies = {0};
   Pipeline final                                = pipeline(
     PipelineWidth::single,
-    [&](RunContext const& context) {
+    [&](RunContext const&) {
       EXPECT_EQ(events, (std::vector<std::string>{"partial0", "partial1", "partial2", "partial3"}));
-      for (SizeType instance = 0; instance < 4; ++instance) {
-        EXPECT_NO_THROW(context.endpoints->get({0, instance}));
-      }
       return std::make_unique<TestOperator>();
     },
     [](RunContext const&) { return std::make_unique<EmptyResult>(); });
@@ -715,8 +800,8 @@ class RetainedChunks : public TestOperator {
 
 TEST_F(StageExecutionTest, CachePinsProtectBorrowedChunksAcrossAllInstancesAndReleaseAfterUse)
 {
-  Catalog catalog = make_input();
-  auto check_pins = [&] {
+  Catalog catalog     = make_input();
+  auto check_all_pins = [&] {
     SizeType entries = 0;
     for (auto const& runtime : runtimes) {
       CUDADeviceGuard guard{runtime->device()};
@@ -724,6 +809,11 @@ TEST_F(StageExecutionTest, CachePinsProtectBorrowedChunksAcrossAllInstancesAndRe
       EXPECT_FALSE(runtime->input_cache()->handle_allocation_failure(1));
     }
     EXPECT_EQ(entries, 40);
+  };
+  auto check_local_pins = [&] {
+    int const device = current_device();
+    EXPECT_EQ(runtimes[device]->cache_stats().num_entries, 20);
+    EXPECT_FALSE(runtimes[device]->input_cache()->handle_allocation_failure(1));
   };
   std::vector<Pipeline> pipelines;
   Pipeline scan;
@@ -735,27 +825,27 @@ TEST_F(StageExecutionTest, CachePinsProtectBorrowedChunksAcrossAllInstancesAndRe
   scan.operators.push_back(std::make_unique<TestBlueprint>(
     [](RunContext const&) { return std::make_unique<RetainedChunks>(); }));
   pipelines.push_back(std::move(scan));
+  std::vector<RetainedChunks const*> borrowers(6);
   Pipeline borrowing =
     pipeline(PipelineWidth::parallel, empty_source, [&](RunContext const& context) {
-      check_pins();
-      auto sink = std::make_unique<RetainedChunks>();
-      auto const& owner =
-        dynamic_cast<RetainedChunks const&>(context.endpoints->get({0, context.endpoint.instance}));
+      check_local_pins();
+      auto sink         = std::make_unique<RetainedChunks>();
+      auto const& owner = dynamic_cast<RetainedChunks const&>(context.get_pipeline_endpoint(0));
       for (auto const& chunk : owner.chunks) {
         sink->chunks.push_back(chunk->view());
       }
+      borrowers[context.endpoint.instance] = sink.get();
       return sink;
     });
   borrowing.execution_dependencies           = {0};
   borrowing.retained_provenance_dependencies = {0};
   pipelines.push_back(std::move(borrowing));
-  append_result(pipelines, [&](RunContext const& context) {
-    check_pins();
+  append_result(pipelines, [&](RunContext const&) {
+    check_all_pins();
     std::vector<int> values;
-    for (SizeType instance = 0; instance < context.endpoints->size(1); ++instance) {
-      auto const& borrower =
-        dynamic_cast<RetainedChunks const&>(context.endpoints->get({1, instance}));
-      for (auto const& chunk : borrower.chunks) {
+    for (SizeType instance = 0; instance < borrowers.size(); ++instance) {
+      DBCOMPILER_EXPECTS(borrowers[instance] != nullptr, "Missing borrowing test endpoint");
+      for (auto const& chunk : borrowers[instance]->chunks) {
         Buffer const& buffer = chunk->column(0)->data_sequence().slot(0).buffer;
         EXPECT_EQ(buffer.location().device_id(), GPUDeviceId{static_cast<int>(instance % 2)});
         CUDADeviceGuard guard{*buffer.location().device_id()};

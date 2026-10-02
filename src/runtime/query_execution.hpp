@@ -45,12 +45,15 @@ struct ExecutionResource {
 
 /// Executes immutable templates with group-level ownership and a singleton final result.
 /// Buffers, worker streams, resource owners, and the catalog must outlive any returned views.
+/// An optional delivery service is borrowed through this call; otherwise the run creates CUDA
+/// delivery over its selected resources.
 [[nodiscard]] std::unique_ptr<Table> execute_pipeline_stages(
   std::span<Pipeline const> pipelines,
   std::span<Stage const> stages,
   Catalog const& catalog,
   RunPlacement const& placement,
   std::span<ExecutionResource const> resources,
-  MachineTopology const& topology);
+  MachineTopology const& topology,
+  ExchangeRuntime* exchange_runtime = nullptr);
 
 }  // namespace dbcompiler

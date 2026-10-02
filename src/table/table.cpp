@@ -48,8 +48,17 @@ std::shared_ptr<PositionList> copy_pos_list(
   if (it != copied_by_original.end()) { return it->second; }
 
   std::shared_ptr<PositionList> copied = pos_list->copy(stream, mr, transport, context);
-  copied_by_original.emplace(pos_list.get(), copied);
-  return copied;
+  try {
+    copied_by_original.emplace(pos_list.get(), copied);
+    return copied;
+  } catch (...) {
+    // Keep the completed copy alive while draining if insertion allocates and fails.
+    try {
+      context.synchronize();
+    } catch (...) {
+    }
+    throw;
+  }
 }
 
 }  // namespace
@@ -224,8 +233,8 @@ ColumnLayoutResult Table::column_layout(std::vector<SizeType> const& preload_col
   std::unordered_map<void const*, StagedSlice> slice_by_staged_buffer;
   for (unsigned int slot = 0; slot < slot_map.num_slots; ++slot) {
     if (!staged[slot]) { continue; }
-    unsigned int const bit_width        = cols.comp_metadata[slot].packed.bit_width;
-    auto const [slice_it, inserted]     = slice_by_staged_buffer.try_emplace(
+    unsigned int const bit_width    = cols.comp_metadata[slot].packed.bit_width;
+    auto const [slice_it, inserted] = slice_by_staged_buffer.try_emplace(
       cols.buffer_ptr[slot], StagedSlice{running_offset, bit_width});
     bool const is_alias = !inserted && cols.buffer_ptr[slot] != nullptr;
     DBCOMPILER_EXPECTS(!is_alias || (slice_it->second.bit_width == bit_width),
@@ -234,11 +243,11 @@ ColumnLayoutResult Table::column_layout(std::vector<SizeType> const& preload_col
       is_alias ? (slice_it->second.shared_offset | column_layout_alias_flag) : running_offset;
     if (is_alias) { continue; }
     std::size_t reservation = 0;
-    
-      std::size_t const packed_bits  = static_cast<std::size_t>(tile_rows) * bit_width;
-      std::size_t const packed_bytes = divide_round_up(packed_bits, std::size_t{8});
-      reservation                    = ((packed_bytes + 15) & ~std::size_t{15}) + 16;
-    
+
+    std::size_t const packed_bits  = static_cast<std::size_t>(tile_rows) * bit_width;
+    std::size_t const packed_bytes = divide_round_up(packed_bits, std::size_t{8});
+    reservation                    = ((packed_bytes + 15) & ~std::size_t{15}) + 16;
+
     running_offset += static_cast<unsigned int>(reservation);
     result.tile_buffer_bytes += reservation;
   }
@@ -372,24 +381,51 @@ std::unique_ptr<Table> Table::copy(rmm::cuda_stream_view stream,
   std::vector<std::unique_ptr<Column>> copied_columns;
   copied_columns.reserve(columns_.size());
   std::unordered_map<PositionList const*, std::shared_ptr<PositionList>> copied_pos_lists;
-  for (auto const& column : columns_) {
-    Buffer validity{column->validity(),
-                    column->validity_size(),
-                    column->validity_memory_resource(),
-                    column->validity_location()};
-    Buffer varlen{column->varlen(),
-                  column->varlen_size(),
-                  column->varlen_memory_resource(),
-                  column->varlen_location()};
-    std::shared_ptr<PositionList> pos_list =
-      copy_pos_list(column->pos_list(), copied_pos_lists, stream, mr, transport, context);
-    copied_columns.push_back(
-      std::make_unique<Column>(column->type(),
-                               column->num_rows(),
-                               column->data_sequence().copy(stream, mr, transport, context),
-                               validity.copy(stream, mr, transport, context),
-                               varlen.copy(stream, mr, transport, context),
-                               std::move(pos_list)));
+  try {
+    for (auto const& column : columns_) {
+      Buffer validity{column->validity(),
+                      column->validity_size(),
+                      column->validity_memory_resource(),
+                      column->validity_location()};
+      Buffer varlen{column->varlen(),
+                    column->varlen_size(),
+                    column->varlen_memory_resource(),
+                    column->varlen_location()};
+      std::shared_ptr<PositionList> pos_list;
+      EncodedSequence data;
+      Buffer copied_validity;
+      Buffer copied_varlen;
+      std::unique_ptr<Column> copied_column;
+      try {
+        pos_list =
+          copy_pos_list(column->pos_list(), copied_pos_lists, stream, mr, transport, context);
+        data            = column->data_sequence().copy(stream, mr, transport, context);
+        copied_validity = validity.copy(stream, mr, transport, context);
+        copied_varlen   = varlen.copy(stream, mr, transport, context);
+        copied_column   = std::make_unique<Column>(column->type(),
+                                                   column->num_rows(),
+                                                   std::move(data),
+                                                   std::move(copied_validity),
+                                                   std::move(copied_varlen),
+                                                   std::move(pos_list));
+      } catch (...) {
+        // Keep this column's completed destinations alive while its context drains.
+        try {
+          context.synchronize();
+        } catch (...) {
+        }
+        throw;
+      }
+      copied_columns.push_back(std::move(copied_column));
+    }
+  } catch (...) {
+    // Earlier columns may have transfers in flight. Keep their destinations alive until the
+    // context drains, preserving the original allocation or submission failure.
+    try {
+      context.synchronize();
+    } catch (...) {
+    }
+    throw;
   }
   return std::make_unique<Table>(num_rows_, std::move(copied_columns));
 }

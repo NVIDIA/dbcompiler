@@ -27,8 +27,9 @@ namespace dbcompiler {
  * @brief Counts the dependencies that keep pipeline endpoints alive during one execution.
  *
  * A logical pipeline can have several concrete instances. One count conservatively protects the
- * entire endpoint group. Completion means every instance and its GPU work and deliveries finished.
- * Endpoint destruction means every instance has been destroyed.
+ * entire endpoint group. Completion means every instance and its worker-stream work finished.
+ * Endpoint destruction means every instance has been destroyed. A later stage's dependency keeps
+ * an exchange publication alive through deferred delivery.
  *
  * Each compiled `Pipeline` lists earlier pipelines required until its own completion and earlier
  * pipelines whose storage its completed endpoint retains. For every dependency from pipeline Q to
@@ -40,11 +41,12 @@ namespace dbcompiler {
  * execution count separately also identifies when an endpoint can discard resources that retained
  * table views do not need while preserving their underlying storage.
  *
- * Pipeline IDs are indices into `pipelines` in execution order, so every dependency must refer to
- * a smaller ID. This class neither owns nor releases operators; the caller performs the lifecycle
- * actions and reports their completion here. It must also account for reasons outside the compiled
- * graph, such as a final result awaiting extraction. Lifecycle methods are not thread-safe and are
- * intended to run serially at stage boundaries.
+ * Pipeline IDs are stable topological indices into `pipelines`, so every dependency must refer to a
+ * smaller ID. Independent pipelines need not execute in ID order. This class neither owns nor
+ * releases operators; the caller performs the lifecycle actions and reports their completion here.
+ * It must also account for reasons outside the compiled graph, such as a final result awaiting
+ * extraction. Lifecycle methods are not thread-safe and are intended to run on the serialized
+ * query coordinator path.
  */
 class PipelineLifetimeTracker {
  public:
@@ -55,7 +57,7 @@ class PipelineLifetimeTracker {
    * each retained provenance entry increments its retained count. The pipeline span and all
    * dependency lists must outlive the tracker and must not be modified while it is in use.
    *
-   * @param[in] pipelines Compiled pipelines in execution order.
+   * @param[in] pipelines Compiled pipelines in stable topological order.
    *
    * @throw LogicError if a dependency does not refer to an earlier pipeline or either dependency
    *        count overflows.
@@ -78,10 +80,10 @@ class PipelineLifetimeTracker {
   /**
    * @brief Records pipeline completion and releases its execution dependencies.
    *
-   * Call exactly once after all instances drain, finalize, and complete GPU work and transfers.
-   * This marks the pipeline's own endpoint as completed and decrements the execution counts of the
-   * earlier pipelines it depended on. Its retained provenance dependencies remain active until
-   * `release_retained_dependencies()` records destruction of this pipeline's endpoint.
+   * Call exactly once after all instances drain, finalize, and complete their worker-stream work.
+   * This marks the pipeline's own endpoint as completed and decrements the execution counts of
+   * the earlier pipelines it depended on. Its retained provenance dependencies remain active
+   * until `release_retained_dependencies()` records destruction of this pipeline's endpoint.
    *
    * No operator is destroyed by this call. The update may make this pipeline or one of its earlier
    * dependencies eligible for full or partial release.

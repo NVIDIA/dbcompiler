@@ -144,6 +144,10 @@ class PositionList {
   /// Returns the physical placement of the encoded or plain index bytes.
   [[nodiscard]] MemoryLocation location() const { return data_.slot(0).buffer.location(); }
 
+  /// Borrows the same bytes through independent encoding metadata. Decoding this view leaves the
+  /// original descriptor unchanged. The caller keeps the original storage alive through readers.
+  [[nodiscard]] std::shared_ptr<PositionList> view() const;
+
   /**
    * @brief Copies this position list's index bytes into `mr`.
    *

@@ -22,14 +22,18 @@ class Catalog;
 class PlanNode;
 
 /**
- * @brief Lowers a logical plan into typed physical pipelines.
+ * @brief Translates a physical plan into symbolic pipeline templates.
+ *
+ * Exchange nodes supply communication choices. Lowering validates local operator contracts but
+ * does not infer data distribution or choose communication strategies. Query execution resolves
+ * symbolic instance scopes into concrete widths and GPU placement.
  */
 class PlanLowering {
  public:
   explicit PlanLowering(Catalog const& catalog);
 
   /**
-   * @brief Lowers `root` and returns complete pipelines in execution order.
+   * @brief Lowers `root` and returns complete pipelines in stable topological order.
    */
   [[nodiscard]] std::vector<Pipeline> lower(PlanNode const& root) const;
 

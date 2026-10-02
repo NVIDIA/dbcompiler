@@ -318,6 +318,34 @@ class MaterializeNode(PlanNode):
         )
 
 
+class BroadcastNode(PlanNode):
+    """Send every input chunk to every parallel instance.
+
+    The run configuration chooses the instance count and GPUs. Each receiver sees all producer
+    chunks once. This node preserves the input schema and does not concatenate chunks.
+    """
+
+    __slots__ = ()
+
+    def __init__(self, input: PlanNode):  # noqa: A002
+        super().__init__(
+            dbcompiler._native.broadcast_node(input._native), input.output_columns
+        )
+
+
+class GatherNode(PlanNode):
+    """Send every input chunk to instance 0, on the first selected GPU.
+
+    A terminal gather returns an owning table with the input schema. Row order across producers
+    is unspecified. Gathering does not sort, deduplicate, or aggregate rows.
+    """
+
+    __slots__ = ()
+
+    def __init__(self, input: PlanNode):  # noqa: A002
+        super().__init__(dbcompiler._native.gather_node(input._native), input.output_columns)
+
+
 class ReusableMaterializeNode(PlanNode):
     """Evaluate and materialize one input once for reuse by multiple consumers.
 

@@ -50,12 +50,6 @@ std::vector<NvrtcSource> join_build_sources(NvrtcSource build_hasher, JoinBuildS
   return sources;
 }
 
-NvrtcSource join_build_routing_shim(JoinBuildSide build_side)
-{
-  char const* logical_name = build_side == JoinBuildSide::left ? "row_hash_left" : "row_hash_right";
-  return join_common::make_hash_routing_shim("row_hash_build", logical_name);
-}
-
 // Computes the open-addressed hash-table capacity for the given build row count.
 SizeType hash_table_capacity(SizeType total_build_rows)
 {
@@ -122,14 +116,12 @@ JoinBuildCodeContainer::JoinBuildCodeContainer(NvrtcSource build_hasher, JoinBui
                 [this](LTOIRModule const& module) { resolve_kernels(module); });
 }
 
-JoinBuildCodeContainer::JoinBuildCodeContainer(NvvmSource build_hasher, JoinBuildSide build_side)
+JoinBuildCodeContainer::JoinBuildCodeContainer(NvvmSource build_hasher)
 {
   expect_no_preload_columns("JoinBuildCodeContainer", {build_hasher});
-  std::vector<NvrtcSource> nvrtc_sources;
-  nvrtc_sources.push_back(join_build_routing_shim(build_side));
   std::vector<NvvmSource> nvvm_sources;
   nvvm_sources.push_back(std::move(build_hasher));
-  add_link_unit(std::move(nvrtc_sources),
+  add_link_unit({},
                 std::move(nvvm_sources),
                 {KernelObject{JOIN_BUILD_LTOIR_PATH, JOIN_BUILD_RELOC_PATH, "join_build_kernel"}},
                 [this](LTOIRModule const& module) { resolve_kernels(module); });

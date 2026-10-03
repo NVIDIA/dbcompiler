@@ -26,11 +26,11 @@ class Expression;
 enum class JoinProbeSide { left, right };
 
 /**
- * @brief Generated logical fragments consumed by equality-join build and probe operators.
+ * @brief Generated fragments consumed by equality-join build and probe operators.
  */
 struct EqualityJoinBitcode {
-  NvvmSource left_hasher_source;   ///< Defines `row_hash_left`.
-  NvvmSource right_hasher_source;  ///< Defines `row_hash_right`.
+  NvvmSource build_hasher_source;  ///< Defines `row_hash_build`.
+  NvvmSource probe_hasher_source;  ///< Defines `row_hash_probe`.
   NvvmSource predicate_source;     ///< Defines 32-bit `row_predicate(probe, build)`.
 };
 
@@ -72,7 +72,7 @@ struct EqualityJoinBitcode {
  * @brief Generated fragments consumed by a join whose probe side is read as RLE runs.
  */
 struct RleJoinBitcode {
-  NvvmSource build_hasher_source;  ///< Defines the build input's logical row hasher.
+  NvvmSource build_hasher_source;  ///< Defines `row_hash_build`.
   NvvmSource probe_hash_source;    ///< Defines `rle_probe_hash(int64)`.
   NvvmSource residual_source;  ///< Defines 32-bit `rle_probe_residual(build, probe, probe_key)`.
 };
@@ -80,7 +80,7 @@ struct RleJoinBitcode {
 /**
  * @brief Emits RLE semi/anti join fragments for a logical-left build and logical-right probe.
  *
- * `build_hasher_source` defines `row_hash_left`.
+ * `build_hasher_source` defines `row_hash_build` over the logical-left input.
  *
  * @param[in] build_key          Build-side key, a bare reference to a non-nullable INT64 column.
  * @param[in] probe_key          Probe-side key, in the same form.
@@ -99,7 +99,8 @@ struct RleJoinBitcode {
  * @brief Emits RLE distinct-key inner join fragments for a logical-right build and logical-left
  * probe.
  *
- * `build_hasher_source` defines `row_hash_right`; residual references retain their logical sides.
+ * `build_hasher_source` defines `row_hash_build` over the logical-right input. Residual references
+ * retain their logical sides.
  *
  * @param[in] build_key          Build-side key, a bare reference to a non-nullable INT64 column.
  * @param[in] probe_key          Probe-side key, in the same form.

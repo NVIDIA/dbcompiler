@@ -524,7 +524,7 @@ int main(int argc, char** argv)
     storage_mr);
   stream.synchronize();
 
-  dbcompiler::initialize_jit_compiler();
+  dbcompiler::initialize_nvrtc_compiler();
   auto const jit_start = std::chrono::steady_clock::now();
 
   // One build-right hasher (hash col 0) shared by two builds (nation, supplier).

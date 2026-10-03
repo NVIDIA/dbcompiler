@@ -42,7 +42,6 @@ inline constexpr SizeType semi_join_default_tma_preload_tile_rows = 1024;
 //                  left rows directly.
 //   * build-left:  build the hash map from the left table, stream the right as probe to mark a
 //                  match mask, then emit the marked left rows from a separate source operator.
-// Hashers keep logical side names; `row_predicate` uses physical (probe, build) order.
 
 /**
  * @brief Compiled fragments for build-right left semi join.
@@ -59,8 +58,11 @@ class SemiJoinBuildRightProbeCodeContainer : public CodeContainer {
 
   /**
    * @brief Captures LLVM bitcode probe fragments and links them with the build-right kernel.
+   *
+   * @param[in] probe_hasher Source defining `row_hash_probe`.
+   * @param[in] predicate Source defining 32-bit `row_predicate(probe, build)`.
    */
-  SemiJoinBuildRightProbeCodeContainer(NvvmSource left_hasher, NvvmSource predicate);
+  SemiJoinBuildRightProbeCodeContainer(NvvmSource probe_hasher, NvvmSource predicate);
 
   [[nodiscard]] CUfunction probe_kernel() const;
 
@@ -134,8 +136,11 @@ class SemiJoinBuildLeftProbeCodeContainer : public CodeContainer {
 
   /**
    * @brief Captures LLVM bitcode probe fragments and links them with the build-left kernel.
+   *
+   * @param[in] probe_hasher Source defining `row_hash_probe`.
+   * @param[in] predicate Source defining 32-bit `row_predicate(probe, build)`.
    */
-  SemiJoinBuildLeftProbeCodeContainer(NvvmSource right_hasher, NvvmSource predicate);
+  SemiJoinBuildLeftProbeCodeContainer(NvvmSource probe_hasher, NvvmSource predicate);
 
   [[nodiscard]] CUfunction probe_kernel() const;
 

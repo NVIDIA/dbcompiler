@@ -105,7 +105,7 @@ void compile_in_parallel(std::vector<CodeContainer*> const& containers, SizeType
 
   if (num_threads == 0) { num_threads = std::max(1u, std::thread::hardware_concurrency()); }
 
-  // One-time setup (query device arch, load prelude PCH) up front.
+  // Select and validate the target architecture before starting the workers.
   initialize_jit_compiler();
 
   // Workers must make the caller's CUDA context current before touching the driver API.

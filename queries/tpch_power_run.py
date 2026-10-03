@@ -8,13 +8,20 @@
 # without an express license agreement from NVIDIA CORPORATION or
 # its affiliates is strictly prohibited.
 
-"""Benchmark repeated TPC-H rounds that share one device input cache.
+"""Benchmark repeated TPC-H rounds over host-resident compressed input.
 
 The workload loads compressed input into host memory, compiles each query once, and runs four
-rounds by default. Timed results are released without conversion or reference validation.
+rounds of all 22 queries in numeric order by default. Scans read host memory directly through
+zero-copy on every round, or share one device input cache with ``--input-location cache``. Timed
+results are released without conversion or reference validation.
+
+The timed rounds are wrapped in the NVTX range ``TPC-H power run`` in the ``DBCompiler`` domain,
+each round in ``TPC-H power run round``, and each execution in ``Run TPC-H Q<n>`` as in
+``tpch.py``. Limit an Nsight Systems collection to the rounds with
+``nsys profile --capture-range=nvtx --nvtx-capture='TPC-H power run@DBCompiler' ...``.
 
 Usage:
-    python queries/tpch_power_run.py <dataset_dir> [options]
+    python queries/tpch_power_run.py <dataset_dir> --scale-factor <SF> [options]
 """
 
 from __future__ import annotations
@@ -25,18 +32,31 @@ import time
 from collections.abc import Sequence
 
 import dbcompiler as dbc
+import nvtx
 import tpch
 
 
-workload_query_numbers = (1, 2, 3, 4, 5, 6, 7, 8, 9, 12, 14, 15, 17, 18, 19, 20, 21)
+workload_query_numbers = tuple(range(1, 23))
 default_num_rounds = 4
+supported_input_locations = ("host", "cache")
+default_input_location = "host"
 cache_counter_names = ("hits", "misses", "evictions", "fallbacks")
+nvtx_domain = "DBCompiler"
+power_run_range_name = "TPC-H power run"
+round_range_name = "TPC-H power run round"
 
 
 def _positive_int(text: str) -> int:
     value = int(text)
     if value < 1:
         raise argparse.ArgumentTypeError("must be at least 1")
+    return value
+
+
+def _positive_float(text: str) -> float:
+    value = float(text)
+    if not value > 0:
+        raise argparse.ArgumentTypeError("must be positive")
     return value
 
 
@@ -77,15 +97,37 @@ def parse_cmd_arguments(argv: Sequence[str] | None = None) -> argparse.Namespace
         ),
     )
     parser.add_argument(
+        "--scale-factor",
+        type=_positive_float,
+        required=True,
+        help=(
+            "TPC-H scale factor of the dataset; only Q11 depends on it, through its FRACTION "
+            "substitution parameter of 0.0001 / SF"
+        ),
+    )
+    parser.add_argument(
+        "--input-location",
+        choices=supported_input_locations,
+        default=default_input_location,
+        help=(
+            "Where scans read the loaded input: 'host' reads host memory through zero-copy "
+            "without caching, 'cache' copies projected columns into the device input cache "
+            "(default: host)"
+        ),
+    )
+    parser.add_argument(
         "--device-cache-percent-of-pool",
         type=_cache_percent,
         default=tpch.default_device_cache_percent_of_pool,
-        help="Share of the device pool available to the input cache (default: 80)",
+        help=(
+            "Share of the device pool available to the input cache; only used with "
+            "--input-location cache (default: 80)"
+        ),
     )
     return parser.parse_args(argv)
 
 
-def _build_queries() -> dict[int, tpch.Query]:
+def _build_queries(enable_device_cache: bool, scale_factor: float) -> dict[int, tpch.Query]:
     factories = tpch._registered_query_factories()
     missing_queries = [
         query_number
@@ -97,7 +139,10 @@ def _build_queries() -> dict[int, tpch.Query]:
     return {
         query_number: factories[query_number](
             tpch.make_query_builder(
-                query_number, compression="compressed", enable_device_cache=True
+                query_number,
+                compression="compressed",
+                enable_device_cache=enable_device_cache,
+                scale_factor=scale_factor,
             )
         )
         for query_number in workload_query_numbers
@@ -171,6 +216,49 @@ def _cache_delta(before: dict[str, int], after: dict[str, int], name: str) -> in
     return after[name] - before[name]
 
 
+def _run_round(
+    session: dbc.Session,
+    compiled_queries: dict[int, dbc.CompiledQuery],
+    round_number: int,
+    num_threads: int,
+    query_samples: dict[int, list[float]],
+) -> float:
+    """Execute every workload query once, append the samples, and return the round's total."""
+    round_exec_ms = 0.0
+    for query_number in workload_query_numbers:
+        cache_before = session.cache_stats()
+        execute_start = time.perf_counter()
+        try:
+            with nvtx.annotate(
+                f"Run TPC-H Q{query_number}", domain=nvtx_domain, payload=round_number
+            ):
+                result = compiled_queries[query_number].execute(num_threads=num_threads)
+        except Exception:
+            print(
+                f"round={round_number} query={query_number:02d} failed "
+                f"cache_stats={session.cache_stats()}",
+                flush=True,
+            )
+            raise
+        exec_ms = 1e3 * (time.perf_counter() - execute_start)
+        cache_after = session.cache_stats()
+        query_samples[query_number].append(exec_ms)
+        round_exec_ms += exec_ms
+        del result
+
+        counter_fields = " ".join(
+            f"cache_{name}_delta={_cache_delta(cache_before, cache_after, name)}"
+            for name in cache_counter_names
+        )
+        print(
+            f"round={round_number} query={query_number:02d} exec_ms={exec_ms:.3f} "
+            f"{counter_fields} cache_resident_bytes={cache_after['resident_bytes']} "
+            f"cache_num_entries={cache_after['num_entries']}",
+            flush=True,
+        )
+    return round_exec_ms
+
+
 def _run_rounds(
     session: dbc.Session,
     compiled_queries: dict[int, dbc.CompiledQuery],
@@ -179,50 +267,42 @@ def _run_rounds(
 ) -> tuple[dict[int, list[float]], list[float]]:
     query_samples = {query_number: [] for query_number in workload_query_numbers}
     round_samples: list[float] = []
-    for round_number in range(1, num_rounds + 1):
-        round_exec_ms = 0.0
-        for query_number in workload_query_numbers:
-            cache_before = session.cache_stats()
-            execute_start = time.perf_counter()
-            try:
-                result = compiled_queries[query_number].execute(num_threads=num_threads)
-            except Exception:
-                print(
-                    f"round={round_number} query={query_number:02d} failed "
-                    f"cache_stats={session.cache_stats()}",
-                    flush=True,
+    with nvtx.annotate(power_run_range_name, domain=nvtx_domain):
+        for round_number in range(1, num_rounds + 1):
+            with nvtx.annotate(round_range_name, domain=nvtx_domain, payload=round_number):
+                round_exec_ms = _run_round(
+                    session, compiled_queries, round_number, num_threads, query_samples
                 )
-                raise
-            exec_ms = 1e3 * (time.perf_counter() - execute_start)
-            cache_after = session.cache_stats()
-            query_samples[query_number].append(exec_ms)
-            round_exec_ms += exec_ms
-            del result
-
-            counter_fields = " ".join(
-                f"cache_{name}_delta={_cache_delta(cache_before, cache_after, name)}"
-                for name in cache_counter_names
-            )
-            print(
-                f"round={round_number} query={query_number:02d} exec_ms={exec_ms:.3f} "
-                f"{counter_fields} cache_resident_bytes={cache_after['resident_bytes']} "
-                f"cache_num_entries={cache_after['num_entries']}",
-                flush=True,
-            )
-        round_samples.append(round_exec_ms)
-        print(f"round={round_number} total_exec_ms={round_exec_ms:.3f}", flush=True)
+            round_samples.append(round_exec_ms)
+            print(f"round={round_number} total_exec_ms={round_exec_ms:.3f}", flush=True)
     return query_samples, round_samples
 
 
 def run_workload(
     dataset_dir: pathlib.Path,
+    scale_factor: float,
     num_rounds: int = default_num_rounds,
     num_threads: int = 1,
     soft_row_limit: int = tpch.default_soft_row_limit,
     device_cache_percent_of_pool: int = tpch.default_device_cache_percent_of_pool,
+    input_location: str = default_input_location,
 ) -> int:
+    if not scale_factor > 0:
+        raise ValueError("scale_factor must be positive")
+    if input_location not in supported_input_locations:
+        raise ValueError(
+            f"unsupported input location {input_location!r}; "
+            f"choose one of {supported_input_locations}"
+        )
+    # Without a cache budget the scans read every host-resident buffer through zero-copy, and the
+    # plans carry no cache hints so the counters stay at zero.
+    device_cache_enabled = input_location == "cache"
+    if not device_cache_enabled:
+        device_cache_percent_of_pool = 0
     session = dbc.Session(device_cache_percent_of_pool=device_cache_percent_of_pool)
-    queries = _build_queries()
+    queries = _build_queries(
+        enable_device_cache=device_cache_enabled, scale_factor=scale_factor
+    )
     inputs = _merge_query_inputs(queries)
 
     print(
@@ -231,8 +311,9 @@ def run_workload(
     print(f"workload_rounds={num_rounds}")
     print(f"num_threads={num_threads}")
     print(f"scan_chunk_rows={soft_row_limit}")
+    print(f"scale_factor={scale_factor:g}")
     print(f"device_cache_percent_of_pool={device_cache_percent_of_pool}")
-    print("input_location=cache")
+    print(f"input_location={input_location}")
     print("compression=compressed")
     load_ms = _load_compressed_host_inputs(session, inputs, dataset_dir, soft_row_limit)
     print(f"load_ms={load_ms:.3f}")
@@ -257,10 +338,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parse_cmd_arguments(argv)
     return run_workload(
         dataset_dir=args.dataset_dir,
+        scale_factor=args.scale_factor,
         num_rounds=args.num_rounds,
         num_threads=args.num_threads,
         soft_row_limit=args.soft_row_limit,
         device_cache_percent_of_pool=args.device_cache_percent_of_pool,
+        input_location=args.input_location,
     )
 
 

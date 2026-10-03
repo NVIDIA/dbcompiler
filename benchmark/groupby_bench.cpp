@@ -222,7 +222,7 @@ int main(int argc, char** argv)
 
   stream.synchronize();
 
-  dbcompiler::initialize_jit_compiler();
+  dbcompiler::initialize_nvrtc_compiler();
   auto const jit_start = std::chrono::steady_clock::now();
   std::unique_ptr<dbcompiler::GlobalGroupbyCodeContainer> global_code;
   if (kv_together) {

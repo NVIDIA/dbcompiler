@@ -1686,12 +1686,12 @@ LoweredPlan LoweringContext::lower_build_left_selection_join(
                                                      JoinProbeSide::right,
                                                      preload.columns);
     probe                       = BuildLeftProbeLowering{
-      std::make_unique<SemiJoinBuildLeftProbeBlueprint>(std::move(bitcode.right_hasher_source),
+      std::make_unique<SemiJoinBuildLeftProbeBlueprint>(std::move(bitcode.probe_hasher_source),
                                                         std::move(bitcode.predicate_source),
                                                         left.pipeline_id,
                                                         collect_input_dependencies(right),
                                                         preload.tile_rows),
-      std::move(bitcode.left_hasher_source)};
+      std::move(bitcode.build_hasher_source)};
   }
 
   std::vector<ColumnDescriptor> output_columns;
@@ -1709,7 +1709,6 @@ LoweredPlan LoweringContext::lower_build_left_selection_join(
   std::vector<PipelineId> const left_provenance = collect_input_dependencies(left);
   finish_pipeline(left,
                   std::make_unique<JoinBuildBlueprint>(std::move(probe.build_hasher_source),
-                                                       JoinBuildSide::left,
                                                        JoinBuildBlueprint::Layout::multi_chunk,
                                                        std::move(output_column_indices),
                                                        std::move(output_column_types),
@@ -1775,8 +1774,7 @@ LoweredPlan LoweringContext::lower_build_right_selection_join(EqualityJoinNode c
   // The build endpoint retains its input rows for probing.
   promote_cached_buffers(right, CachedBufferReleaseClass::escaping);
   finish_pipeline(right,
-                  std::make_unique<JoinBuildBlueprint>(std::move(bitcode.right_hasher_source),
-                                                       JoinBuildSide::right,
+                  std::make_unique<JoinBuildBlueprint>(std::move(bitcode.build_hasher_source),
                                                        JoinBuildBlueprint::Layout::multi_chunk,
                                                        std::vector<SizeType>{},
                                                        std::vector<DataType>{},
@@ -1785,7 +1783,7 @@ LoweredPlan LoweringContext::lower_build_right_selection_join(EqualityJoinNode c
   if (anti) {
     append_operator(
       left,
-      std::make_unique<AntiJoinBuildRightProbeBlueprint>(std::move(bitcode.left_hasher_source),
+      std::make_unique<AntiJoinBuildRightProbeBlueprint>(std::move(bitcode.probe_hasher_source),
                                                          std::move(bitcode.predicate_source),
                                                          right.pipeline_id,
                                                          collect_input_dependencies(left),
@@ -1793,7 +1791,7 @@ LoweredPlan LoweringContext::lower_build_right_selection_join(EqualityJoinNode c
   } else {
     append_operator(
       left,
-      std::make_unique<SemiJoinBuildRightProbeBlueprint>(std::move(bitcode.left_hasher_source),
+      std::make_unique<SemiJoinBuildRightProbeBlueprint>(std::move(bitcode.probe_hasher_source),
                                                          std::move(bitcode.predicate_source),
                                                          right.pipeline_id,
                                                          collect_input_dependencies(left),
@@ -1955,9 +1953,9 @@ LoweredPlan LoweringContext::lower_inner_join(InnerJoinNode const& inner_join,
                                                      right.columns,
                                                      JoinProbeSide::left,
                                                      preload.columns);
-    build_hasher_source         = std::move(bitcode.right_hasher_source);
+    build_hasher_source         = std::move(bitcode.build_hasher_source);
     probe_blueprint =
-      std::make_unique<InnerJoinProbeBlueprint>(std::move(bitcode.left_hasher_source),
+      std::make_unique<InnerJoinProbeBlueprint>(std::move(bitcode.probe_hasher_source),
                                                 std::move(bitcode.predicate_source),
                                                 right.pipeline_id,
                                                 inner_join.strategy(),
@@ -1977,7 +1975,6 @@ LoweredPlan LoweringContext::lower_inner_join(InnerJoinNode const& inner_join,
   std::vector<PipelineId> const right_provenance = collect_input_dependencies(right);
   finish_pipeline(right,
                   std::make_unique<JoinBuildBlueprint>(std::move(build_hasher_source),
-                                                       JoinBuildSide::right,
                                                        JoinBuildBlueprint::Layout::concatenate,
                                                        std::move(output_column_indices),
                                                        std::move(output_column_types),
@@ -2132,40 +2129,32 @@ LoweredPlan LoweringContext::lower_left_outer_join(
                        right.columns,
                        probe_is_left ? JoinProbeSide::left : JoinProbeSide::right,
                        probe_preload.columns);
-  NvvmSource build_hasher_source =
-    build_is_left ? std::move(bitcode.left_hasher_source) : std::move(bitcode.right_hasher_source);
-  NvvmSource probe_hasher_source =
-    probe_is_left ? std::move(bitcode.left_hasher_source) : std::move(bitcode.right_hasher_source);
-
   std::vector<DataType> build_output_types;
   build_output_types.reserve(build_output_indices.size());
   for (SizeType const column_idx : build_output_indices) {
     build_output_types.push_back(build.columns[column_idx].type);
   }
   std::vector<PipelineId> const build_provenance = collect_input_dependencies(build);
-  finish_pipeline(
-    build,
-    std::make_unique<JoinBuildBlueprint>(std::move(build_hasher_source),
-                                         build_is_left ? JoinBuildSide::left : JoinBuildSide::right,
-                                         JoinBuildBlueprint::Layout::concatenate,
-                                         build_output_indices,
-                                         build_output_types,
-                                         build_provenance,
-                                         /*append_null_output_row=*/preserve_probe),
-    /*retained_provenance=*/{});
+  finish_pipeline(build,
+                  std::make_unique<JoinBuildBlueprint>(std::move(bitcode.build_hasher_source),
+                                                       JoinBuildBlueprint::Layout::concatenate,
+                                                       build_output_indices,
+                                                       build_output_types,
+                                                       build_provenance,
+                                                       /*append_null_output_row=*/preserve_probe),
+                  /*retained_provenance=*/{});
 
   std::vector<DataType> const probe_output_types     = column_types(probe.columns);
   std::vector<PipelineId> const probe_dependencies   = collect_input_dependencies(probe);
-  std::unique_ptr<OperatorBlueprint> probe_blueprint = std::make_unique<OuterJoinProbeBlueprint>(
-    std::move(probe_hasher_source),
-    std::move(bitcode.predicate_source),
-    probe_is_left ? JoinBuildSide::left : JoinBuildSide::right,
-    build.pipeline_id,
-    preserve_probe,
-    outer_join.strategy(),
-    probe_output_types,
-    probe_dependencies,
-    probe_preload.tile_rows);
+  std::unique_ptr<OperatorBlueprint> probe_blueprint =
+    std::make_unique<OuterJoinProbeBlueprint>(std::move(bitcode.probe_hasher_source),
+                                              std::move(bitcode.predicate_source),
+                                              build.pipeline_id,
+                                              preserve_probe,
+                                              outer_join.strategy(),
+                                              probe_output_types,
+                                              probe_dependencies,
+                                              probe_preload.tile_rows);
 
   append_operator(probe, std::move(probe_blueprint));
   PipelineId const output_pipeline_id = probe.pipeline_id;
@@ -2681,16 +2670,13 @@ LoweredPlan LoweringContext::lower_group_join(DistinctBuildKeyGroupJoinNode cons
   validate_tma_preload(
     probe, probe_preload, join_probe_reads.column_indices(), "group-join probe input");
 
-  EqualityJoinBitcode join_bitcode = emit_equality_join(group_join.left_keys(),
-                                                        group_join.right_keys(),
-                                                        group_join.residual_predicate(),
-                                                        left.columns,
-                                                        right.columns,
-                                                        JoinProbeSide::right,
-                                                        probe_preload.columns);
-  NvvmSource build_hasher_source   = std::move(join_bitcode.left_hasher_source);
-  NvvmSource probe_hasher_source   = std::move(join_bitcode.right_hasher_source);
-
+  EqualityJoinBitcode join_bitcode   = emit_equality_join(group_join.left_keys(),
+                                                          group_join.right_keys(),
+                                                          group_join.residual_predicate(),
+                                                          left.columns,
+                                                          right.columns,
+                                                          JoinProbeSide::right,
+                                                          probe_preload.columns);
   GroupJoinBitcode aggregate_bitcode = emit_group_join(group_join.group_keys(),
                                                        group_join.aggregates(),
                                                        build.columns,
@@ -2703,8 +2689,7 @@ LoweredPlan LoweringContext::lower_group_join(DistinctBuildKeyGroupJoinNode cons
 
   std::vector<PipelineId> const build_dependencies = collect_input_dependencies(build);
   finish_pipeline(build,
-                  std::make_unique<JoinBuildBlueprint>(std::move(build_hasher_source),
-                                                       JoinBuildSide::left,
+                  std::make_unique<JoinBuildBlueprint>(std::move(join_bitcode.build_hasher_source),
                                                        JoinBuildBlueprint::Layout::concatenate,
                                                        std::vector<SizeType>{},
                                                        std::vector<DataType>{},
@@ -2714,10 +2699,9 @@ LoweredPlan LoweringContext::lower_group_join(DistinctBuildKeyGroupJoinNode cons
 
   std::vector<PipelineId> const probe_dependencies = collect_input_dependencies(probe);
   finish_pipeline(probe,
-                  std::make_unique<GroupJoinBlueprint>(std::move(probe_hasher_source),
+                  std::make_unique<GroupJoinBlueprint>(std::move(join_bitcode.probe_hasher_source),
                                                        std::move(join_bitcode.predicate_source),
                                                        std::move(aggregate_bitcode),
-                                                       JoinBuildSide::right,
                                                        build.pipeline_id,
                                                        column_types(probe.columns),
                                                        probe_dependencies,

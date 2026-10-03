@@ -193,7 +193,6 @@ class JoinBuildBlueprint : public OperatorBlueprint {
   enum class Layout { multi_chunk, concatenate };
 
   JoinBuildBlueprint(NvvmSource hasher_source,
-                     JoinBuildSide build_side,
                      Layout layout,
                      std::vector<SizeType> output_column_indices,
                      std::vector<DataType> output_column_types,
@@ -256,7 +255,7 @@ class SingletonJoinProbeBlueprint : public OperatorBlueprint {
 
 class SemiJoinBuildRightProbeBlueprint : public OperatorBlueprint {
  public:
-  SemiJoinBuildRightProbeBlueprint(NvvmSource left_hasher_source,
+  SemiJoinBuildRightProbeBlueprint(NvvmSource probe_hasher_source,
                                    NvvmSource predicate_source,
                                    PipelineId build_pipeline_id,
                                    std::vector<PipelineId> input_storage_dependencies,
@@ -277,7 +276,7 @@ class SemiJoinBuildRightProbeBlueprint : public OperatorBlueprint {
 
 class AntiJoinBuildRightProbeBlueprint : public OperatorBlueprint {
  public:
-  AntiJoinBuildRightProbeBlueprint(NvvmSource left_hasher_source,
+  AntiJoinBuildRightProbeBlueprint(NvvmSource probe_hasher_source,
                                    NvvmSource predicate_source,
                                    PipelineId build_pipeline_id,
                                    std::vector<PipelineId> input_storage_dependencies,
@@ -298,7 +297,7 @@ class AntiJoinBuildRightProbeBlueprint : public OperatorBlueprint {
 
 class SemiJoinBuildLeftProbeBlueprint : public OperatorBlueprint {
  public:
-  SemiJoinBuildLeftProbeBlueprint(NvvmSource right_hasher_source,
+  SemiJoinBuildLeftProbeBlueprint(NvvmSource probe_hasher_source,
                                   NvvmSource predicate_source,
                                   PipelineId build_pipeline_id,
                                   std::vector<PipelineId> input_storage_dependencies,
@@ -381,7 +380,7 @@ class AntiJoinBuildLeftEmitBlueprint : public OperatorBlueprint {
 
 class InnerJoinProbeBlueprint : public OperatorBlueprint {
  public:
-  InnerJoinProbeBlueprint(NvvmSource left_hasher_source,
+  InnerJoinProbeBlueprint(NvvmSource probe_hasher_source,
                           NvvmSource predicate_source,
                           PipelineId build_pipeline_id,
                           InnerJoinStrategy strategy,
@@ -410,7 +409,6 @@ class OuterJoinProbeBlueprint : public OperatorBlueprint {
  public:
   OuterJoinProbeBlueprint(NvvmSource probe_hasher_source,
                           NvvmSource predicate_source,
-                          JoinBuildSide probe_side,
                           PipelineId build_pipeline_id,
                           bool preserve_probe,
                           OuterJoinStrategy strategy,
@@ -485,7 +483,6 @@ class GroupJoinBlueprint : public OperatorBlueprint {
   GroupJoinBlueprint(NvvmSource probe_hasher_source,
                      NvvmSource predicate_source,
                      GroupJoinBitcode aggregate_bitcode,
-                     JoinBuildSide probe_side,
                      PipelineId build_pipeline_id,
                      std::vector<DataType> probe_column_types,
                      std::vector<PipelineId> input_storage_dependencies,

@@ -332,8 +332,7 @@ void emit_rle_probe_residual(llvm::Module& module,
 }
 
 // Emits the three fragments every run-oriented probe links, with `probe_side` naming which logical
-// input the runs come from. The build hasher takes the symbol of the side it hashes so that the
-// build sink, which is told its own side, finds it.
+// input the runs come from.
 RleJoinBitcode emit_rle_join(std::shared_ptr<Expression const> const& build_key,
                              std::shared_ptr<Expression const> const& probe_key,
                              Expression const* residual_predicate,
@@ -344,7 +343,6 @@ RleJoinBitcode emit_rle_join(std::shared_ptr<Expression const> const& build_key,
   bool const probe_is_left              = probe_side == JoinProbeSide::left;
   char const* const build_side_name     = probe_is_left ? "right" : "left";
   char const* const probe_side_name     = probe_is_left ? "left" : "right";
-  char const* const build_hasher_symbol = probe_is_left ? "row_hash_right" : "row_hash_left";
 
   std::vector<KeyColumn> const resolved_build_key =
     resolve_keys({build_key}, build_columns, build_side_name);
@@ -360,8 +358,8 @@ RleJoinBitcode emit_rle_join(std::shared_ptr<Expression const> const& build_key,
     make_access_plans(build_columns, {});
   std::vector<std::optional<AccessPlan>> const probe_access_plans =
     make_access_plans(probe_columns, {});
-  NvvmSource build_hasher = emit_symbol_module(build_hasher_symbol, {}, [&](llvm::Module& module) {
-    emit_row_hash(module, build_hasher_symbol, resolved_build_key, build_access_plans);
+  NvvmSource build_hasher = emit_symbol_module("row_hash_build", {}, [&](llvm::Module& module) {
+    emit_row_hash(module, "row_hash_build", resolved_build_key, build_access_plans);
   });
   NvvmSource probe_hash   = emit_symbol_module(
     "rle_probe_hash", {}, [](llvm::Module& module) { emit_rle_probe_hash(module); });
@@ -408,13 +406,18 @@ EqualityJoinBitcode emit_equality_join(
     make_access_plans(left_columns, left_preload_columns);
   std::vector<std::optional<AccessPlan>> const right_access_plans =
     make_access_plans(right_columns, right_preload_columns);
-  NvvmSource left_hasher =
-    emit_symbol_module("row_hash_left", left_preload_columns, [&](llvm::Module& module) {
-      emit_row_hash(module, "row_hash_left", resolved_left_keys, left_access_plans);
-    });
-  NvvmSource right_hasher =
-    emit_symbol_module("row_hash_right", right_preload_columns, [&](llvm::Module& module) {
-      emit_row_hash(module, "row_hash_right", resolved_right_keys, right_access_plans);
+  NvvmSource build_hasher = emit_symbol_module("row_hash_build", {}, [&](llvm::Module& module) {
+    emit_row_hash(module,
+                  "row_hash_build",
+                  probe_is_left ? resolved_right_keys : resolved_left_keys,
+                  probe_is_left ? right_access_plans : left_access_plans);
+  });
+  NvvmSource probe_hasher =
+    emit_symbol_module("row_hash_probe", probe_preload_columns, [&](llvm::Module& module) {
+      emit_row_hash(module,
+                    "row_hash_probe",
+                    probe_is_left ? resolved_left_keys : resolved_right_keys,
+                    probe_is_left ? left_access_plans : right_access_plans);
     });
   NvvmSource predicate =
     emit_symbol_module("row_predicate", probe_preload_columns, [&](llvm::Module& module) {
@@ -426,7 +429,8 @@ EqualityJoinBitcode emit_equality_join(
                          probe_is_left ? right_access_plans : left_access_plans,
                          probe_side);
     });
-  return EqualityJoinBitcode{std::move(left_hasher), std::move(right_hasher), std::move(predicate)};
+  return EqualityJoinBitcode{
+    std::move(build_hasher), std::move(probe_hasher), std::move(predicate)};
 }
 
 NvvmSource emit_singleton_join_predicate(Expression const& predicate,

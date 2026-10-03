@@ -18,12 +18,13 @@
 
 namespace dbcompiler::join_common {
 
-// The join kernels call fixed hasher symbols (`row_hash_build` / `row_hash_probe`); the caller
-// supplies logical hashers (`row_hash_left` / `row_hash_right`). The shims below emit an NVRTC
+// The join kernels call fixed hasher symbols (`row_hash_build` / `row_hash_probe`); CUDA-source
+// callers supply logical hashers (`row_hash_left` / `row_hash_right`). The shims emit an NVRTC
 // source defining `physical_name` as a forwarding call to `logical_name`, so the code container
 // can route the logical hasher into the kernel's physical name depending on the build side
 // (build-left or build-right) without the caller rewriting anything. Predicates need no routing:
-// there is one per join and the kernels call `row_predicate` directly with logical operands.
+// there is one per join and the kernels call `row_predicate` directly with probe/build operands.
+// LLVM fragments define the kernel-facing names directly and do not need these shims.
 
 /**
  * @brief Generates a hasher routing shim on the dual-index ABI

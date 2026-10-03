@@ -36,7 +36,7 @@ namespace dbcompiler {
 //                  unmatched left rows directly.
 //   * build-left:  build the hash map from the left table, stream the right as probe to mark a
 //                  match mask, then emit the *unmarked* left rows from a separate source operator.
-// Hashers keep logical side names; `row_predicate` uses physical (probe, build) order.
+// LLVM hashers use physical build/probe names. `row_predicate` uses (probe, build) order.
 //
 // build-left reuses the semi-join probe verbatim -- its mark-mask kernel and probe sink only record
 // which build (left) rows matched, which is exactly the information the anti emit needs; the anti
@@ -61,8 +61,11 @@ class AntiJoinBuildRightProbeCodeContainer : public CodeContainer {
 
   /**
    * @brief Captures LLVM bitcode probe fragments and links them with the build-right kernel.
+   *
+   * @param[in] probe_hasher Source defining `row_hash_probe`.
+   * @param[in] predicate Source defining 32-bit `row_predicate(probe, build)`.
    */
-  AntiJoinBuildRightProbeCodeContainer(NvvmSource left_hasher, NvvmSource predicate);
+  AntiJoinBuildRightProbeCodeContainer(NvvmSource probe_hasher, NvvmSource predicate);
 
   [[nodiscard]] CUfunction probe_kernel() const;
 

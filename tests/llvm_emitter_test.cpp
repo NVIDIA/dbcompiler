@@ -460,7 +460,9 @@ TEST(LlvmEmitterTest, LocalGroupbyEvaluatesDerivedFixedWidthKey)
   }
 }
 
-TEST(LlvmEmitterTest, EqualityJoinAssemblyDefinesBothHashersAndPredicate)
+class LlvmEmitterJoinTest : public testing::TestWithParam<dbcompiler::JoinProbeSide> {};
+
+TEST_P(LlvmEmitterJoinTest, EqualityJoinDefinesPhysicalHashersAndPredicate)
 {
   using namespace dbcompiler;
   std::vector<ColumnDescriptor> const left_columns{{.type = DataType{DataType::INT64}},
@@ -479,21 +481,29 @@ TEST(LlvmEmitterTest, EqualityJoinAssemblyDefinesBothHashersAndPredicate)
     std::make_shared<ColumnRefExpression>(2, DataType{DataType::DATE}, ExpressionInputSide::right);
   BinaryExpression const residual_predicate{BinaryOperator::LESS, commit_date, receipt_date};
 
-  EqualityJoinBitcode bitcode =
-    emit_equality_join(left_keys, right_keys, &residual_predicate, left_columns, right_columns);
-  llvm::LLVMContext left_context;
-  std::unique_ptr<llvm::Module> left_module =
-    parse_bitcode(bitcode.left_hasher_source.bitcode, left_context);
-  EXPECT_FALSE(llvm::verifyModule(*left_module, &llvm::errs()));
-  ASSERT_NE(left_module->getFunction("row_hash_left"), nullptr);
-  EXPECT_EQ(left_module->getFunction("row_hash_left")->arg_size(), 4);
+  EqualityJoinBitcode bitcode = emit_equality_join(
+    left_keys, right_keys, &residual_predicate, left_columns, right_columns, GetParam());
+  llvm::LLVMContext build_context;
+  std::unique_ptr<llvm::Module> build_module =
+    parse_bitcode(bitcode.build_hasher_source.bitcode, build_context);
+  EXPECT_FALSE(llvm::verifyModule(*build_module, &llvm::errs()));
+  llvm::Function const* build_hasher = build_module->getFunction("row_hash_build");
+  ASSERT_NE(build_hasher, nullptr);
+  EXPECT_FALSE(build_hasher->isDeclaration());
+  EXPECT_EQ(build_hasher->arg_size(), 4);
+  EXPECT_EQ(build_module->getFunction("row_hash_left"), nullptr);
+  EXPECT_EQ(build_module->getFunction("row_hash_right"), nullptr);
 
-  llvm::LLVMContext right_context;
-  std::unique_ptr<llvm::Module> right_module =
-    parse_bitcode(bitcode.right_hasher_source.bitcode, right_context);
-  EXPECT_FALSE(llvm::verifyModule(*right_module, &llvm::errs()));
-  ASSERT_NE(right_module->getFunction("row_hash_right"), nullptr);
-  EXPECT_EQ(right_module->getFunction("row_hash_right")->arg_size(), 4);
+  llvm::LLVMContext probe_context;
+  std::unique_ptr<llvm::Module> probe_module =
+    parse_bitcode(bitcode.probe_hasher_source.bitcode, probe_context);
+  EXPECT_FALSE(llvm::verifyModule(*probe_module, &llvm::errs()));
+  llvm::Function const* probe_hasher = probe_module->getFunction("row_hash_probe");
+  ASSERT_NE(probe_hasher, nullptr);
+  EXPECT_FALSE(probe_hasher->isDeclaration());
+  EXPECT_EQ(probe_hasher->arg_size(), 4);
+  EXPECT_EQ(probe_module->getFunction("row_hash_left"), nullptr);
+  EXPECT_EQ(probe_module->getFunction("row_hash_right"), nullptr);
 
   llvm::LLVMContext predicate_context;
   std::unique_ptr<llvm::Module> predicate_module =
@@ -505,9 +515,7 @@ TEST(LlvmEmitterTest, EqualityJoinAssemblyDefinesBothHashersAndPredicate)
   EXPECT_TRUE(predicate->getReturnType()->isIntegerTy(32));
 }
 
-class LlvmEmitterJoinPreloadTest : public testing::TestWithParam<dbcompiler::JoinProbeSide> {};
-
-TEST_P(LlvmEmitterJoinPreloadTest, RoutesThePreloadedProbeColumnThroughTheSharedTile)
+TEST_P(LlvmEmitterJoinTest, RoutesThePreloadedProbeColumnThroughTheSharedTile)
 {
   using namespace dbcompiler;
   JoinProbeSide const probe_side = GetParam();
@@ -527,18 +535,27 @@ TEST_P(LlvmEmitterJoinPreloadTest, RoutesThePreloadedProbeColumnThroughTheShared
                                                          probe_side,
                                                          /*probe_preload_columns=*/{0u});
 
-  bool const probe_is_left = probe_side == JoinProbeSide::left;
+  EXPECT_EQ(bitcode.probe_hasher_source.preload_columns, (std::vector<SizeType>{0u}));
+  EXPECT_TRUE(bitcode.build_hasher_source.preload_columns.empty());
   llvm::LLVMContext hasher_context;
-  std::unique_ptr<llvm::Module> hasher_module = parse_bitcode(
-    probe_is_left ? bitcode.left_hasher_source.bitcode : bitcode.right_hasher_source.bitcode,
-    hasher_context);
+  std::unique_ptr<llvm::Module> hasher_module =
+    parse_bitcode(bitcode.probe_hasher_source.bitcode, hasher_context);
   EXPECT_FALSE(llvm::verifyModule(*hasher_module, &llvm::errs()));
-  llvm::Function const* probe_hasher =
-    hasher_module->getFunction(probe_is_left ? "row_hash_left" : "row_hash_right");
+  llvm::Function const* probe_hasher = hasher_module->getFunction("row_hash_probe");
   ASSERT_NE(probe_hasher, nullptr);
   EXPECT_FALSE(probe_hasher->getArg(1)->use_empty());  // shared_base
   EXPECT_FALSE(probe_hasher->getArg(2)->use_empty());  // local_idx
   EXPECT_TRUE(probe_hasher->getArg(3)->use_empty());   // global_idx
+
+  llvm::LLVMContext build_context;
+  std::unique_ptr<llvm::Module> build_module =
+    parse_bitcode(bitcode.build_hasher_source.bitcode, build_context);
+  EXPECT_FALSE(llvm::verifyModule(*build_module, &llvm::errs()));
+  llvm::Function const* build_hasher = build_module->getFunction("row_hash_build");
+  ASSERT_NE(build_hasher, nullptr);
+  EXPECT_TRUE(build_hasher->getArg(1)->use_empty());   // shared_base
+  EXPECT_TRUE(build_hasher->getArg(2)->use_empty());   // local_idx
+  EXPECT_FALSE(build_hasher->getArg(3)->use_empty());  // global_idx
 
   llvm::LLVMContext predicate_context;
   std::unique_ptr<llvm::Module> predicate_module =
@@ -551,8 +568,30 @@ TEST_P(LlvmEmitterJoinPreloadTest, RoutesThePreloadedProbeColumnThroughTheShared
   EXPECT_TRUE(predicate->getArg(3)->use_empty());   // probe_global_idx
 }
 
+TEST_P(LlvmEmitterJoinTest, RleBuildDefinesPhysicalHasher)
+{
+  using namespace dbcompiler;
+  DataType const key_type{DataType::INT64};
+  auto const key = std::make_shared<ColumnRefExpression>(0u, key_type);
+  std::vector<ColumnDescriptor> const columns{{.type = key_type}};
+  RleJoinBitcode const bitcode =
+    GetParam() == JoinProbeSide::left
+      ? emit_rle_distinct_inner_join(key, key, nullptr, columns, columns)
+      : emit_rle_semi_join(key, key, nullptr, columns, columns);
+  llvm::LLVMContext context;
+  std::unique_ptr<llvm::Module> module =
+    parse_bitcode(bitcode.build_hasher_source.bitcode, context);
+  EXPECT_FALSE(llvm::verifyModule(*module, &llvm::errs()));
+  llvm::Function const* build_hasher = module->getFunction("row_hash_build");
+  ASSERT_NE(build_hasher, nullptr);
+  EXPECT_FALSE(build_hasher->isDeclaration());
+  EXPECT_EQ(build_hasher->arg_size(), 4);
+  EXPECT_EQ(module->getFunction("row_hash_left"), nullptr);
+  EXPECT_EQ(module->getFunction("row_hash_right"), nullptr);
+}
+
 INSTANTIATE_TEST_SUITE_P(BothProbeSides,
-                         LlvmEmitterJoinPreloadTest,
+                         LlvmEmitterJoinTest,
                          testing::Values(dbcompiler::JoinProbeSide::left,
                                          dbcompiler::JoinProbeSide::right));
 

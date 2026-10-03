@@ -67,16 +67,14 @@ DistinctKeyInnerJoinProbeCodeContainer::DistinctKeyInnerJoinProbeCodeContainer(
 }
 
 DistinctKeyInnerJoinProbeCodeContainer::DistinctKeyInnerJoinProbeCodeContainer(
-  NvvmSource left_hasher, NvvmSource predicate)
+  NvvmSource probe_hasher, NvvmSource predicate)
   : preload_columns_{
-      common_preload_columns("DistinctKeyInnerJoinProbeCodeContainer", {left_hasher, predicate})}
+      common_preload_columns("DistinctKeyInnerJoinProbeCodeContainer", {probe_hasher, predicate})}
 {
-  std::vector<NvrtcSource> nvrtc_sources;
-  nvrtc_sources.push_back(join_common::make_hash_routing_shim("row_hash_probe", "row_hash_left"));
   std::vector<NvvmSource> nvvm_sources;
-  nvvm_sources.push_back(std::move(left_hasher));
+  nvvm_sources.push_back(std::move(probe_hasher));
   nvvm_sources.push_back(std::move(predicate));
-  add_link_unit(std::move(nvrtc_sources),
+  add_link_unit({},
                 std::move(nvvm_sources),
                 {KernelObject{DISTINCT_KEY_INNER_JOIN_PROBE_LTOIR_PATH,
                               DISTINCT_KEY_INNER_JOIN_PROBE_RELOC_PATH,

@@ -33,21 +33,13 @@ namespace dbcompiler {
 
 /**
  * @brief Which logical side (left or right) a build operator hashes.
- *
- * The join exposes hashers in logical order (`row_hash_left` / `row_hash_right`); the build code
- * container routes the chosen side into the build kernel's fixed `row_hash_build` symbol.
- * Build-left semi joins hash the left table; build-right semi and distinct-key inner joins hash the
- * right.
  */
 enum class JoinBuildSide { left, right };
 
 /**
  * @brief Compiled join build fragment linked with the precompiled multimap build kernel.
  *
- * The caller's build-side logical hasher (`row_hash_left` for build-left, `row_hash_right` for
- * build-right / distinct-inner) is routed into the kernel's `row_hash_build` symbol via a
- * generated shim. The build kernel does not use `row_predicate` -- it is a multimap and performs
- * no key comparison.
+ * The build kernel inserts every row and performs no key comparison, so we don't need a row comparator.
  */
 class JoinBuildCodeContainer : public CodeContainer {
  public:
@@ -63,8 +55,10 @@ class JoinBuildCodeContainer : public CodeContainer {
 
   /**
    * @brief Captures an LLVM bitcode build hasher and links it with the multimap build kernel.
+   *
+   * @param[in] build_hasher Source defining `row_hash_build` for the physical build input.
    */
-  JoinBuildCodeContainer(NvvmSource build_hasher, JoinBuildSide build_side);
+  explicit JoinBuildCodeContainer(NvvmSource build_hasher);
 
   /**
    * @brief Returns the compiled multimap build kernel.

@@ -439,7 +439,7 @@ int main(int argc, char** argv)
     DataType{DataType::INT64},
   };
 
-  dbcompiler::initialize_jit_compiler();
+  dbcompiler::initialize_nvrtc_compiler();
   auto const jit_start = std::chrono::steady_clock::now();
   dbcompiler::LocalGroupbyCodeContainer local_code(
     make_hasher_source(lineitem_descriptors(), mapping_preload_columns),

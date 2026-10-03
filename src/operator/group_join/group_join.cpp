@@ -63,7 +63,11 @@ GroupJoinCodeContainer::GroupJoinCodeContainer(NvrtcSource probe_hasher,
 {
   add_init_unit({std::move(init)}, {});
   add_probe_unit(
-    {std::move(probe_hasher), std::move(predicate), std::move(update)}, {}, probe_side);
+    {std::move(probe_hasher),
+     std::move(predicate),
+     std::move(update),
+     join_common::make_hash_routing_shim("row_hash_probe", probe_hasher_name(probe_side))},
+    {});
   add_extract_unit({std::move(extract)}, {});
 }
 
@@ -71,14 +75,12 @@ GroupJoinCodeContainer::GroupJoinCodeContainer(NvvmSource probe_hasher,
                                                NvvmSource predicate,
                                                NvvmSource init,
                                                NvvmSource update,
-                                               NvvmSource extract,
-                                               JoinBuildSide probe_side)
+                                               NvvmSource extract)
   : preload_columns_{
       common_preload_columns("GroupJoinCodeContainer", {probe_hasher, predicate, update})}
 {
   add_init_unit({}, {std::move(init)});
-  add_probe_unit(
-    {}, {std::move(probe_hasher), std::move(predicate), std::move(update)}, probe_side);
+  add_probe_unit({}, {std::move(probe_hasher), std::move(predicate), std::move(update)});
   add_extract_unit({}, {std::move(extract)});
 }
 
@@ -93,11 +95,8 @@ void GroupJoinCodeContainer::add_init_unit(std::vector<NvrtcSource> nvrtc_source
 }
 
 void GroupJoinCodeContainer::add_probe_unit(std::vector<NvrtcSource> nvrtc_sources,
-                                            std::vector<NvvmSource> nvvm_sources,
-                                            JoinBuildSide probe_side)
+                                            std::vector<NvvmSource> nvvm_sources)
 {
-  nvrtc_sources.push_back(
-    join_common::make_hash_routing_shim("row_hash_probe", probe_hasher_name(probe_side)));
   add_link_unit(
     std::move(nvrtc_sources),
     std::move(nvvm_sources),

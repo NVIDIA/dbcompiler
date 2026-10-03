@@ -68,17 +68,15 @@ SemiJoinBuildRightProbeCodeContainer::SemiJoinBuildRightProbeCodeContainer(Nvrtc
                 [this](LTOIRModule const& module) { resolve_kernels(module); });
 }
 
-SemiJoinBuildRightProbeCodeContainer::SemiJoinBuildRightProbeCodeContainer(NvvmSource left_hasher,
+SemiJoinBuildRightProbeCodeContainer::SemiJoinBuildRightProbeCodeContainer(NvvmSource probe_hasher,
                                                                            NvvmSource predicate)
   : preload_columns_{
-      common_preload_columns("SemiJoinBuildRightProbeCodeContainer", {left_hasher, predicate})}
+      common_preload_columns("SemiJoinBuildRightProbeCodeContainer", {probe_hasher, predicate})}
 {
-  std::vector<NvrtcSource> nvrtc_sources;
-  nvrtc_sources.push_back(join_common::make_hash_routing_shim("row_hash_probe", "row_hash_left"));
   std::vector<NvvmSource> nvvm_sources;
-  nvvm_sources.push_back(std::move(left_hasher));
+  nvvm_sources.push_back(std::move(probe_hasher));
   nvvm_sources.push_back(std::move(predicate));
-  add_link_unit(std::move(nvrtc_sources),
+  add_link_unit({},
                 std::move(nvvm_sources),
                 {KernelObject{SEMI_JOIN_BUILD_RIGHT_PROBE_LTOIR_PATH,
                               SEMI_JOIN_BUILD_RIGHT_PROBE_RELOC_PATH,
@@ -211,17 +209,15 @@ SemiJoinBuildLeftProbeCodeContainer::SemiJoinBuildLeftProbeCodeContainer(NvrtcSo
                 [this](LTOIRModule const& module) { resolve_kernels(module); });
 }
 
-SemiJoinBuildLeftProbeCodeContainer::SemiJoinBuildLeftProbeCodeContainer(NvvmSource right_hasher,
+SemiJoinBuildLeftProbeCodeContainer::SemiJoinBuildLeftProbeCodeContainer(NvvmSource probe_hasher,
                                                                          NvvmSource predicate)
   : preload_columns_{
-      common_preload_columns("SemiJoinBuildLeftProbeCodeContainer", {right_hasher, predicate})}
+      common_preload_columns("SemiJoinBuildLeftProbeCodeContainer", {probe_hasher, predicate})}
 {
-  std::vector<NvrtcSource> nvrtc_sources;
-  nvrtc_sources.push_back(join_common::make_hash_routing_shim("row_hash_probe", "row_hash_right"));
   std::vector<NvvmSource> nvvm_sources;
-  nvvm_sources.push_back(std::move(right_hasher));
+  nvvm_sources.push_back(std::move(probe_hasher));
   nvvm_sources.push_back(std::move(predicate));
-  add_link_unit(std::move(nvrtc_sources),
+  add_link_unit({},
                 std::move(nvvm_sources),
                 {KernelObject{SEMI_JOIN_BUILD_LEFT_PROBE_LTOIR_PATH,
                               SEMI_JOIN_BUILD_LEFT_PROBE_RELOC_PATH,

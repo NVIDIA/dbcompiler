@@ -196,7 +196,7 @@ int main(int argc, char** argv)
   stream.synchronize();
 
   // 2. JIT compile the four aggregate fragments and the filter predicate.
-  dbcompiler::initialize_jit_compiler();
+  dbcompiler::initialize_nvrtc_compiler();
   auto const jit_start = std::chrono::steady_clock::now();
   dbcompiler::ReduceCodeContainer code(dbcompiler::NvrtcSource{init_src, "aggregate_init.cu"},
                                        make_update_source(),

@@ -226,7 +226,6 @@ std::unique_ptr<Operator> ProjectBlueprint::make_operator(RunContext const& /* c
 { return std::make_unique<ProjectOperator>(code_.get(), output_columns_, tile_rows_); }
 
 JoinBuildBlueprint::JoinBuildBlueprint(NvvmSource hasher_source,
-                                       JoinBuildSide build_side,
                                        Layout layout,
                                        std::vector<SizeType> output_column_indices,
                                        std::vector<DataType> output_column_types,
@@ -237,7 +236,7 @@ JoinBuildBlueprint::JoinBuildBlueprint(NvvmSource hasher_source,
     output_column_types_{std::move(output_column_types)},
     input_storage_dependencies_{std::move(input_storage_dependencies)},
     append_null_output_row_{append_null_output_row},
-    code_{std::make_unique<JoinBuildCodeContainer>(std::move(hasher_source), build_side)}
+    code_{std::make_unique<JoinBuildCodeContainer>(std::move(hasher_source))}
 {
 }
 
@@ -262,14 +261,14 @@ std::unique_ptr<Operator> JoinBuildBlueprint::make_operator(RunContext const& /*
 }
 
 SemiJoinBuildRightProbeBlueprint::SemiJoinBuildRightProbeBlueprint(
-  NvvmSource left_hasher_source,
+  NvvmSource probe_hasher_source,
   NvvmSource predicate_source,
   PipelineId build_pipeline_id,
   std::vector<PipelineId> input_storage_dependencies,
   SizeType tile_rows)
   : build_pipeline_id_{build_pipeline_id},
     input_storage_dependencies_{std::move(input_storage_dependencies)},
-    code_{std::make_unique<SemiJoinBuildRightProbeCodeContainer>(std::move(left_hasher_source),
+    code_{std::make_unique<SemiJoinBuildRightProbeCodeContainer>(std::move(probe_hasher_source),
                                                                  std::move(predicate_source))},
     tile_rows_{tile_rows}
 {
@@ -332,14 +331,14 @@ std::unique_ptr<Operator> SingletonJoinProbeBlueprint::make_operator(
 }
 
 AntiJoinBuildRightProbeBlueprint::AntiJoinBuildRightProbeBlueprint(
-  NvvmSource left_hasher_source,
+  NvvmSource probe_hasher_source,
   NvvmSource predicate_source,
   PipelineId build_pipeline_id,
   std::vector<PipelineId> input_storage_dependencies,
   SizeType tile_rows)
   : build_pipeline_id_{build_pipeline_id},
     input_storage_dependencies_{std::move(input_storage_dependencies)},
-    code_{std::make_unique<AntiJoinBuildRightProbeCodeContainer>(std::move(left_hasher_source),
+    code_{std::make_unique<AntiJoinBuildRightProbeCodeContainer>(std::move(probe_hasher_source),
                                                                  std::move(predicate_source))},
     tile_rows_{tile_rows}
 {
@@ -361,14 +360,14 @@ std::unique_ptr<Operator> AntiJoinBuildRightProbeBlueprint::make_operator(
 }
 
 SemiJoinBuildLeftProbeBlueprint::SemiJoinBuildLeftProbeBlueprint(
-  NvvmSource right_hasher_source,
+  NvvmSource probe_hasher_source,
   NvvmSource predicate_source,
   PipelineId build_pipeline_id,
   std::vector<PipelineId> input_storage_dependencies,
   SizeType tile_rows)
   : build_pipeline_id_{build_pipeline_id},
     input_storage_dependencies_{std::move(input_storage_dependencies)},
-    code_{std::make_unique<SemiJoinBuildLeftProbeCodeContainer>(std::move(right_hasher_source),
+    code_{std::make_unique<SemiJoinBuildLeftProbeCodeContainer>(std::move(probe_hasher_source),
                                                                 std::move(predicate_source))},
     tile_rows_{tile_rows}
 {
@@ -472,7 +471,7 @@ std::unique_ptr<Operator> AntiJoinBuildLeftEmitBlueprint::make_operator(
 std::vector<PipelineId> AntiJoinBuildLeftEmitBlueprint::execution_dependencies() const
 { return {build_pipeline_id_, probe_pipeline_id_}; }
 
-InnerJoinProbeBlueprint::InnerJoinProbeBlueprint(NvvmSource left_hasher_source,
+InnerJoinProbeBlueprint::InnerJoinProbeBlueprint(NvvmSource probe_hasher_source,
                                                  NvvmSource predicate_source,
                                                  PipelineId build_pipeline_id,
                                                  InnerJoinStrategy strategy,
@@ -485,10 +484,10 @@ InnerJoinProbeBlueprint::InnerJoinProbeBlueprint(NvvmSource left_hasher_source,
 {
   if (strategy_ == InnerJoinStrategy::distinct_right_keys) {
     distinct_code_ = std::make_unique<DistinctKeyInnerJoinProbeCodeContainer>(
-      std::move(left_hasher_source), std::move(predicate_source));
+      std::move(probe_hasher_source), std::move(predicate_source));
   } else {
     generic_code_ = std::make_unique<GenericInnerJoinProbeCodeContainer>(
-      std::move(left_hasher_source), std::move(predicate_source));
+      std::move(probe_hasher_source), std::move(predicate_source));
   }
 }
 
@@ -516,7 +515,6 @@ std::unique_ptr<Operator> InnerJoinProbeBlueprint::make_operator(RunContext cons
 
 OuterJoinProbeBlueprint::OuterJoinProbeBlueprint(NvvmSource probe_hasher_source,
                                                  NvvmSource predicate_source,
-                                                 JoinBuildSide probe_side,
                                                  PipelineId build_pipeline_id,
                                                  bool preserve_probe,
                                                  OuterJoinStrategy strategy,
@@ -528,8 +526,8 @@ OuterJoinProbeBlueprint::OuterJoinProbeBlueprint(NvvmSource probe_hasher_source,
     strategy_{strategy},
     probe_output_types_{std::move(probe_output_types)},
     input_storage_dependencies_{std::move(input_storage_dependencies)},
-    code_{std::make_unique<OuterJoinProbeCodeContainer>(
-      std::move(probe_hasher_source), std::move(predicate_source), probe_side)},
+    code_{std::make_unique<OuterJoinProbeCodeContainer>(std::move(probe_hasher_source),
+                                                        std::move(predicate_source))},
     tile_rows_{tile_rows}
 {
 }
@@ -552,7 +550,6 @@ std::unique_ptr<Operator> OuterJoinProbeBlueprint::make_operator(RunContext cons
 GroupJoinBlueprint::GroupJoinBlueprint(NvvmSource probe_hasher_source,
                                        NvvmSource predicate_source,
                                        GroupJoinBitcode aggregate_bitcode,
-                                       JoinBuildSide probe_side,
                                        PipelineId build_pipeline_id,
                                        std::vector<DataType> probe_column_types,
                                        std::vector<PipelineId> input_storage_dependencies,
@@ -567,8 +564,7 @@ GroupJoinBlueprint::GroupJoinBlueprint(NvvmSource probe_hasher_source,
                                                    std::move(predicate_source),
                                                    std::move(aggregate_bitcode.init_source),
                                                    std::move(aggregate_bitcode.update_source),
-                                                   std::move(aggregate_bitcode.extract_source),
-                                                   probe_side)},
+                                                   std::move(aggregate_bitcode.extract_source))},
     tile_rows_{tile_rows}
 {
 }

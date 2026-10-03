@@ -421,6 +421,11 @@ void initialize_jit_compiler()
   DBCOMPILER_EXPECTS(properties.major == target.major && properties.minor == target.minor,
                      "JIT compilation requires a common GPU architecture",
                      NotImplementedError);
+}
+
+void initialize_nvrtc_compiler()
+{
+  initialize_jit_compiler();
   nvrtc_pch_option();
 }
 

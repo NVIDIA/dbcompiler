@@ -625,7 +625,7 @@ int main(int argc, char** argv)
   std::vector<DataType> const agg_column_types  = {DataType{DataType::DECIMAL64, /*scale=*/4}};
   constexpr dbcompiler::SizeType sum_state_size = sizeof(int64_t);
 
-  dbcompiler::initialize_jit_compiler();
+  dbcompiler::initialize_nvrtc_compiler();
   auto const jit_start = std::chrono::steady_clock::now();
 
   // One build-right hasher on column 0, shared by the three dimension builds (part, supplier,

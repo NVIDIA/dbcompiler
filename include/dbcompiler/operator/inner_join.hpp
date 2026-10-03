@@ -35,8 +35,7 @@ inline constexpr SizeType default_tma_preload_tile_rows = 1024;
 /**
  * @brief Compiled fragments for distinct-key inner join.
  *
- * The build is the logical right (with unique keys), so probe is the left: this routes the caller's
- * `row_hash_left` into the probe kernel's `row_hash_probe`.
+ * The build is the logical right with unique keys. The probe is the logical left.
  */
 class DistinctKeyInnerJoinProbeCodeContainer : public CodeContainer {
  public:
@@ -50,8 +49,11 @@ class DistinctKeyInnerJoinProbeCodeContainer : public CodeContainer {
 
   /**
    * @brief Captures LLVM bitcode probe fragments and links them with the distinct-key kernel.
+   *
+   * @param[in] probe_hasher Source defining `row_hash_probe`.
+   * @param[in] predicate Source defining 32-bit `row_predicate(probe, build)`.
    */
-  DistinctKeyInnerJoinProbeCodeContainer(NvvmSource left_hasher, NvvmSource predicate);
+  DistinctKeyInnerJoinProbeCodeContainer(NvvmSource probe_hasher, NvvmSource predicate);
 
   [[nodiscard]] CUfunction probe_kernel() const;
 
@@ -119,8 +121,7 @@ class DistinctKeyInnerJoinProbeOperator : public Operator {
 /**
  * @brief Compiled fragments for the generic inner join probe.
  *
- * The build is the logical right and the probe is the logical left, so the caller's `row_hash_left`
- * is routed into `row_hash_probe`.
+ * The build is the logical right and the probe is the logical left.
  */
 class GenericInnerJoinProbeCodeContainer : public CodeContainer {
  public:
@@ -134,8 +135,11 @@ class GenericInnerJoinProbeCodeContainer : public CodeContainer {
 
   /**
    * @brief Captures LLVM bitcode probe fragments and links them with the generic-inner kernels.
+   *
+   * @param[in] probe_hasher Source defining `row_hash_probe`.
+   * @param[in] predicate Source defining 32-bit `row_predicate(probe, build)`.
    */
-  GenericInnerJoinProbeCodeContainer(NvvmSource left_hasher, NvvmSource predicate);
+  GenericInnerJoinProbeCodeContainer(NvvmSource probe_hasher, NvvmSource predicate);
 
   [[nodiscard]] CUfunction count_kernel() const;
   [[nodiscard]] CUfunction emit_kernel() const;

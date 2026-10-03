@@ -279,7 +279,7 @@ int main(int argc, char** argv)
 
   std::vector<DataType> const quantity_agg = {DataType{DataType::DECIMAL64, /*scale=*/2}};
 
-  dbcompiler::initialize_jit_compiler();
+  dbcompiler::initialize_nvrtc_compiler();
   auto const jit_start = std::chrono::steady_clock::now();
   dbcompiler::FilterCodeContainer qualifying_filter_code(make_qualifying_filter_source());
   dbcompiler::JoinBuildCodeContainer build_col0_code(

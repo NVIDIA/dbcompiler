@@ -52,7 +52,7 @@ int main(int argc, char** argv)
   DBCOMPILER_CUDA_TRY(cudaFree(nullptr));
   // Create the prelude PCH and cache the device arch outside the timed region, so the walls below
   // measure per-batch JIT cost only.
-  dbcompiler::initialize_jit_compiler();
+  dbcompiler::initialize_nvrtc_compiler();
 
   std::vector<NamedContainer> containers = tpch_jit::make_q1_compressed_containers();
   for (auto* make_query_containers : {&tpch_jit::make_q4_compressed_containers,

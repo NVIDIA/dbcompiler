@@ -165,19 +165,15 @@ OuterJoinProbeCodeContainer::OuterJoinProbeCodeContainer(NvrtcSource probe_hashe
 }
 
 OuterJoinProbeCodeContainer::OuterJoinProbeCodeContainer(NvvmSource probe_hasher,
-                                                         NvvmSource predicate,
-                                                         JoinBuildSide probe_side)
+                                                         NvvmSource predicate)
   : preload_columns_{
       common_preload_columns("OuterJoinProbeCodeContainer", {probe_hasher, predicate})}
 {
-  std::vector<NvrtcSource> nvrtc_sources;
-  nvrtc_sources.push_back(
-    join_common::make_hash_routing_shim("row_hash_probe", probe_hasher_name(probe_side)));
   std::vector<NvvmSource> nvvm_sources;
   nvvm_sources.push_back(std::move(probe_hasher));
   nvvm_sources.push_back(std::move(predicate));
   add_link_unit(
-    std::move(nvrtc_sources),
+    {},
     std::move(nvvm_sources),
     {KernelObject{
       OUTER_JOIN_PROBE_LTOIR_PATH, OUTER_JOIN_PROBE_RELOC_PATH, "outer_join_probe_kernel"}},

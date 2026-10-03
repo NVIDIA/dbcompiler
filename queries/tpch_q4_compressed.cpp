@@ -320,7 +320,7 @@ int main(int argc, char** argv)
   std::vector<DataType> const agg_column_types    = {DataType{DataType::INT64}};
   constexpr dbcompiler::SizeType count_state_size = sizeof(int64_t);
 
-  dbcompiler::initialize_jit_compiler();
+  dbcompiler::initialize_nvrtc_compiler();
   auto const jit_start = std::chrono::steady_clock::now();
 
   dbcompiler::FilterCodeContainer orders_filter_code(make_orders_filter_source());

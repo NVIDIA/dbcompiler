@@ -100,13 +100,20 @@ struct LTOIRFragment {
 };
 
 /**
- * @brief Performs the one-time JIT compiler setup: caches the device architecture and creates the
- * per-process prelude PCH.
+ * @brief Caches the device architecture and verifies that the current GPU matches it.
  *
- * Idempotent and thread-safe. It runs automatically on the first fragment compile, or the user can
- * call it explicitly. Requires an initialized CUDA runtime.
+ * Idempotent and thread-safe. Requires an initialized CUDA runtime. Does not initialize NVRTC.
  */
 void initialize_jit_compiler();
+
+/**
+ * @brief Warms up NVRTC by caching the device architecture and preparing its precompiled header.
+ *
+ * Optional before compiling CUDA sources to exclude header setup from timing measurements. The
+ * first CUDA source compilation otherwise prepares the header on demand. LLVM sources do not
+ * need this setup. Idempotent and thread-safe. Requires an initialized CUDA runtime.
+ */
+void initialize_nvrtc_compiler();
 
 /**
  * @brief Compiles one NVRTC source to LTO IR.

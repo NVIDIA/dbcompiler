@@ -21,8 +21,7 @@
 
 namespace dbcompiler {
 
-// The build-side hasher. The code container routes the caller's logical `row_hash_left` or
-// `row_hash_right` into this fixed symbol per variant.
+// The build-side hasher.
 extern "C" __device__ uint32_t row_hash_build(ColumnLayout const* cols,
                                               void const* shared_base,
                                               SizeType local_idx,

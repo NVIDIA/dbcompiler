@@ -43,12 +43,12 @@ class GroupJoinCodeContainer : public CodeContainer {
                          NvrtcSource extract,
                          JoinBuildSide probe_side);
 
+  /// Captures LLVM fragments with `row_hash_probe` and `row_predicate(probe, build)` entry points.
   GroupJoinCodeContainer(NvvmSource probe_hasher,
                          NvvmSource predicate,
                          NvvmSource init,
                          NvvmSource update,
-                         NvvmSource extract,
-                         JoinBuildSide probe_side);
+                         NvvmSource extract);
 
   [[nodiscard]] CUfunction init_kernel() const;
   [[nodiscard]] CUfunction probe_kernel() const;
@@ -58,9 +58,7 @@ class GroupJoinCodeContainer : public CodeContainer {
 
  private:
   void add_init_unit(std::vector<NvrtcSource> nvrtc_sources, std::vector<NvvmSource> nvvm_sources);
-  void add_probe_unit(std::vector<NvrtcSource> nvrtc_sources,
-                      std::vector<NvvmSource> nvvm_sources,
-                      JoinBuildSide probe_side);
+  void add_probe_unit(std::vector<NvrtcSource> nvrtc_sources, std::vector<NvvmSource> nvvm_sources);
   void add_extract_unit(std::vector<NvrtcSource> nvrtc_sources,
                         std::vector<NvvmSource> nvvm_sources);
 

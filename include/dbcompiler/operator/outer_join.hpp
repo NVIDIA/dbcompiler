@@ -41,9 +41,14 @@ class OuterJoinProbeCodeContainer : public CodeContainer {
   OuterJoinProbeCodeContainer(NvrtcSource probe_hasher,
                               NvrtcSource predicate,
                               JoinBuildSide probe_side);
-  OuterJoinProbeCodeContainer(NvvmSource probe_hasher,
-                              NvvmSource predicate,
-                              JoinBuildSide probe_side);
+
+  /**
+   * @brief Captures LLVM bitcode probe fragments and links them with the outer-join probe kernels.
+   *
+   * @param[in] probe_hasher Source defining `row_hash_probe`.
+   * @param[in] predicate    Source defining 32-bit `row_predicate(probe, build)`.
+   */
+  OuterJoinProbeCodeContainer(NvvmSource probe_hasher, NvvmSource predicate);
 
   [[nodiscard]] CUfunction count_kernel() const;
   [[nodiscard]] CUfunction emit_kernel() const;

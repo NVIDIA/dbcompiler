@@ -11,6 +11,7 @@
  */
 
 #include <dbcompiler/error.hpp>
+#include <dbcompiler/io/detail/nvcomp_options.hpp>
 #include <dbcompiler/io/io_cache.hpp>
 #include <dbcompiler/io/read.hpp>
 #include <dbcompiler/operator/parquet_scan.hpp>
@@ -82,18 +83,20 @@ void check_nvcomp_results(rmm::device_uvector<nvcompStatus_t> const& statuses,
   }
 }
 
-// Selects the Cascaded Next preset matching a dbcompiler column's physical representation.
-nvcompBatchedCascadedCompressOpts_t cascaded_compress_opts(DataType type)
+// Narrows decompression of a fixed-width column's values to the Cascaded integer representation
+// used by the writer.
+nvcompBatchedCascadedDecompressOpts_t cascaded_decompress_opts(DataType type)
 {
   switch (type.type_id()) {
     case DataType::INT32:
-    case DataType::DATE: return nvcompBatchedCascadedCompressDefaultOptsInt32;
+    case DataType::DATE: return io::detail::cascaded_decompress_opts(NVCOMP_TYPE_INT);
     case DataType::INT64:
-    case DataType::DECIMAL64: return nvcompBatchedCascadedCompressDefaultOptsInt64;
-    case DataType::FLOAT32: return nvcompBatchedCascadedCompressDefaultOptsFloat32;
-    case DataType::FLOAT64: return nvcompBatchedCascadedCompressDefaultOptsFloat64;
+    case DataType::DECIMAL64: return io::detail::cascaded_decompress_opts(NVCOMP_TYPE_LONGLONG);
+    case DataType::FLOAT32: return io::detail::cascaded_decompress_opts(NVCOMP_TYPE_UINT);
+    case DataType::FLOAT64: return io::detail::cascaded_decompress_opts(NVCOMP_TYPE_ULONGLONG);
     default:
-      throw NotImplementedError{"ParquetScanOperator: no Cascaded Next preset for the column type"};
+      throw NotImplementedError{
+        "ParquetScanOperator: no Cascaded representation for the column type"};
   }
 }
 
@@ -317,9 +320,8 @@ std::unique_ptr<Column> ParquetScanOperator::decode_column(SizeType row_group_id
   // from the dictionary page and UInt32 codes from the data pages. Fixed-width values and string
   // offsets decode directly into their physical buffers. String offsets are chunk-absolute int64
   // end offsets, so page `p` lands at entries `[row_start + 1, row_start + num_values]`.
-  // Cascaded Next typed streams must be decompressed with the compression preset that produced
-  // them. The reader derives that preset from the Parquet/schema type below. Snappy characters
-  // decode directly into the packed variable-length buffer.
+  // The schema determines the Cascaded integer representation, which narrows decompression to
+  // the writer's options. Snappy characters decode directly into the packed variable-length buffer.
   nvcompAlignmentRequirements_t cascaded_requirements{};
   DBCOMPILER_NVCOMP_TRY(nvcompBatchedCascadedDecompressGetRequiredAlignments(
     nvcompBatchedCascadedDecompressDefaultOpts, &cascaded_requirements));
@@ -487,31 +489,30 @@ std::unique_ptr<Column> ParquetScanOperator::decode_column(SizeType row_group_id
   std::unique_ptr<DeviceBatchArrays> values_arrays;
   rmm::device_buffer values_temp(0, stream, mr);
   if (values_batch.num_chunks() > 0) {
-    nvcompBatchedCascadedCompressOpts_t const values_compress_opts =
-      is_string ? nvcompBatchedCascadedCompressDefaultOptsInt64 : cascaded_compress_opts(type);
+    nvcompBatchedCascadedDecompressOpts_t const values_decompress_opts =
+      is_string ? io::detail::cascaded_decompress_opts(NVCOMP_TYPE_LONGLONG)
+                : cascaded_decompress_opts(type);
     std::size_t temp_bytes = 0;
     DBCOMPILER_NVCOMP_TRY(
-      nvcompBatchedCascadedDecompressGetTempSizeAsync(values_batch.num_chunks(),
-                                                      values_batch.max_uncompressed_chunk_bytes,
-                                                      nvcompBatchedCascadedDecompressDefaultOpts,
-                                                      &temp_bytes,
-                                                      values_batch.total_uncompressed_bytes));
+      nvcompBatchedCascadedDecompressGetTempSize(values_batch.num_chunks(),
+                                                 values_batch.max_uncompressed_chunk_bytes,
+                                                 values_decompress_opts,
+                                                 &temp_bytes,
+                                                 values_batch.total_uncompressed_bytes,
+                                                 stream.value()));
     values_temp   = rmm::device_buffer(temp_bytes, stream, mr);
     values_arrays = std::make_unique<DeviceBatchArrays>(values_batch, stream, mr);
-    DBCOMPILER_NVCOMP_TRY(
-      nvcompBatchedCascadedDecompressAsyncEx(values_arrays->src_ptrs->data(),
-                                             values_arrays->src_bytes->data(),
-                                             values_arrays->dst_bytes->data(),
-                                             values_actual_bytes.data(),
-                                             values_batch.num_chunks(),
-                                             values_temp.data(),
-                                             temp_bytes,
-                                             values_arrays->dst_ptrs->data(),
-                                             values_statuses.data(),
-                                             values_compress_opts,
-                                             nvcompBatchedCascadedDecompressDefaultOpts,
-                                             stream.value(),
-                                             nullptr));
+    DBCOMPILER_NVCOMP_TRY(nvcompBatchedCascadedDecompressAsync(values_arrays->src_ptrs->data(),
+                                                               values_arrays->src_bytes->data(),
+                                                               values_arrays->dst_bytes->data(),
+                                                               values_actual_bytes.data(),
+                                                               values_batch.num_chunks(),
+                                                               values_temp.data(),
+                                                               temp_bytes,
+                                                               values_arrays->dst_ptrs->data(),
+                                                               values_decompress_opts,
+                                                               values_statuses.data(),
+                                                               stream.value()));
   }
 
   rmm::device_uvector<nvcompStatus_t> chars_statuses(chars_batch.num_chunks(), stream, mr);
@@ -521,11 +522,12 @@ std::unique_ptr<Column> ParquetScanOperator::decode_column(SizeType row_group_id
   if (chars_batch.num_chunks() > 0) {
     std::size_t temp_bytes = 0;
     DBCOMPILER_NVCOMP_TRY(
-      nvcompBatchedSnappyDecompressGetTempSizeAsync(chars_batch.num_chunks(),
-                                                    chars_batch.max_uncompressed_chunk_bytes,
-                                                    nvcompBatchedSnappyDecompressDefaultOpts,
-                                                    &temp_bytes,
-                                                    chars_batch.total_uncompressed_bytes));
+      nvcompBatchedSnappyDecompressGetTempSize(chars_batch.num_chunks(),
+                                               chars_batch.max_uncompressed_chunk_bytes,
+                                               nvcompBatchedSnappyDecompressDefaultOpts,
+                                               &temp_bytes,
+                                               chars_batch.total_uncompressed_bytes,
+                                               stream.value()));
     chars_temp   = rmm::device_buffer(temp_bytes, stream, mr);
     chars_arrays = std::make_unique<DeviceBatchArrays>(chars_batch, stream, mr);
     DBCOMPILER_NVCOMP_TRY(
@@ -547,29 +549,29 @@ std::unique_ptr<Column> ParquetScanOperator::decode_column(SizeType row_group_id
   std::unique_ptr<DeviceBatchArrays> codes_arrays;
   rmm::device_buffer codes_temp(0, stream, mr);
   if (codes_batch.num_chunks() > 0) {
+    nvcompBatchedCascadedDecompressOpts_t const codes_decompress_opts =
+      io::detail::cascaded_decompress_opts(NVCOMP_TYPE_UINT);
     std::size_t temp_bytes = 0;
     DBCOMPILER_NVCOMP_TRY(
-      nvcompBatchedCascadedDecompressGetTempSizeAsync(codes_batch.num_chunks(),
-                                                      codes_batch.max_uncompressed_chunk_bytes,
-                                                      nvcompBatchedCascadedDecompressDefaultOpts,
-                                                      &temp_bytes,
-                                                      codes_batch.total_uncompressed_bytes));
+      nvcompBatchedCascadedDecompressGetTempSize(codes_batch.num_chunks(),
+                                                 codes_batch.max_uncompressed_chunk_bytes,
+                                                 codes_decompress_opts,
+                                                 &temp_bytes,
+                                                 codes_batch.total_uncompressed_bytes,
+                                                 stream.value()));
     codes_temp   = rmm::device_buffer(temp_bytes, stream, mr);
     codes_arrays = std::make_unique<DeviceBatchArrays>(codes_batch, stream, mr);
-    DBCOMPILER_NVCOMP_TRY(
-      nvcompBatchedCascadedDecompressAsyncEx(codes_arrays->src_ptrs->data(),
-                                             codes_arrays->src_bytes->data(),
-                                             codes_arrays->dst_bytes->data(),
-                                             codes_actual_bytes.data(),
-                                             codes_batch.num_chunks(),
-                                             codes_temp.data(),
-                                             temp_bytes,
-                                             codes_arrays->dst_ptrs->data(),
-                                             codes_statuses.data(),
-                                             nvcompBatchedCascadedCompressDefaultOptsUInt32,
-                                             nvcompBatchedCascadedDecompressDefaultOpts,
-                                             stream.value(),
-                                             nullptr));
+    DBCOMPILER_NVCOMP_TRY(nvcompBatchedCascadedDecompressAsync(codes_arrays->src_ptrs->data(),
+                                                               codes_arrays->src_bytes->data(),
+                                                               codes_arrays->dst_bytes->data(),
+                                                               codes_actual_bytes.data(),
+                                                               codes_batch.num_chunks(),
+                                                               codes_temp.data(),
+                                                               temp_bytes,
+                                                               codes_arrays->dst_ptrs->data(),
+                                                               codes_decompress_opts,
+                                                               codes_statuses.data(),
+                                                               stream.value()));
   }
 
   if (is_string) {

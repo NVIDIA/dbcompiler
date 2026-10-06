@@ -46,7 +46,7 @@ find_package(rmm CONFIG REQUIRED)
 find_package(cudf CONFIG REQUIRED)
 find_package(CUDAToolkit REQUIRED)
 
-# The NVCOMP-parquet scan pulls in thrift and an out-of-tree nvcomp build, so it is
+# The NVCOMP-parquet scan pulls in thrift and an out-of-tree nvCOMP 6.0 package, so it is
 # opt-in; when disabled, Catalog::register_file_table throws NotImplementedError.
 option(DBCOMPILER_ENABLE_PARQUET
        "Build the NVCOMP-parquet streaming scan (requires thrift and DBCOMPILER_NVCOMP_ROOT)" OFF)
@@ -64,34 +64,35 @@ if(DBCOMPILER_ENABLE_PARQUET)
   # Google's Snappy compresses string character blocks on the host in parquet_writer.
   find_package(Snappy CONFIG REQUIRED)
 
-  # Out-of-tree Cascaded Next nvcomp build used by the NVCOMP-parquet reader and writer. Its typed
-  # integer and floating-point presets and bitstream format are not in the conda-forge nvcomp that
-  # cudf brings in. The imported target is hand-rolled because cudf's
-  # find_dependency(nvcomp) has already claimed the nvcomp:: namespace for the conda build. The
-  # vendored lib directory is prepended to the build rpath below because both libraries carry the
-  # soname `libnvcomp.so.5`: a binary's own NEEDED entry must resolve to Cascaded Next first so
-  # libcudf reuses it.
-  if(NOT DBCOMPILER_NVCOMP_ROOT AND NOT DEFINED ENV{DBCOMPILER_NVCOMP_ROOT})
+  # cuDF still uses nvCOMP 5. Link our nvCOMP 6 codecs statically and hide their symbols so neither
+  # version can interpose on the other's ABI. This also works when Python has already loaded cuDF.
+  # Link cuDF's shared nvCOMP dependency explicitly so its references resolve to visible v5 symbols
+  # instead of the hidden v6 definitions when the final executable or module is linked.
+  # Use a separate target because cudf's find_dependency(nvcomp) owns the nvcomp:: namespace.
+  set(DBCOMPILER_NVCOMP_ROOT "$ENV{DBCOMPILER_NVCOMP_ROOT}" CACHE PATH
+      "nvCOMP 6.0 CUDA package directory containing include/ and lib/")
+  if(NOT DBCOMPILER_NVCOMP_ROOT)
     message(FATAL_ERROR
       "DBCOMPILER_ENABLE_PARQUET is ON but DBCOMPILER_NVCOMP_ROOT is not set. Pass "
-      "-DDBCOMPILER_NVCOMP_ROOT=/path/to/nvcomp_build (or set the environment variable) pointing "
-      "at the Cascaded Next nvcomp package the NVCOMP-parquet codecs require.")
+      "-DDBCOMPILER_NVCOMP_ROOT=/path/to/nvcomp-linux-x86_64-6.0.0/cuda13 (or set the "
+      "environment variable) pointing at the nvCOMP 6.0 CUDA package.")
   endif()
-  if(NOT DBCOMPILER_NVCOMP_ROOT)
-    set(DBCOMPILER_NVCOMP_ROOT "$ENV{DBCOMPILER_NVCOMP_ROOT}")
+  foreach(required_file include/nvcomp/version.h include/nvcomp/cascaded.h lib/libnvcomp_static.a)
+    if(NOT EXISTS "${DBCOMPILER_NVCOMP_ROOT}/${required_file}")
+      message(FATAL_ERROR "nvCOMP 6.0 package is missing ${DBCOMPILER_NVCOMP_ROOT}/${required_file}")
+    endif()
+  endforeach()
+  file(STRINGS "${DBCOMPILER_NVCOMP_ROOT}/include/nvcomp/version.h" nvcomp_version_defines
+       REGEX "^#define NVCOMP_VER_(MAJOR|MINOR) ")
+  if(NOT "#define NVCOMP_VER_MAJOR 6" IN_LIST nvcomp_version_defines OR
+     NOT "#define NVCOMP_VER_MINOR 0" IN_LIST nvcomp_version_defines)
+    message(FATAL_ERROR "DBCOMPILER_NVCOMP_ROOT must point to an nvCOMP 6.0 CUDA package")
   endif()
-  add_library(dbcompiler_nvcomp SHARED IMPORTED)
+  add_library(dbcompiler_nvcomp STATIC IMPORTED)
   set_target_properties(dbcompiler_nvcomp PROPERTIES
-    IMPORTED_LOCATION "${DBCOMPILER_NVCOMP_ROOT}/lib/libnvcomp.so"
-    IMPORTED_SONAME "libnvcomp.so.5")
-  # Emitted ahead of every other rpath so the vendored directory wins the libnvcomp.so.5 soname
-  # lookup at load time. Prepended (not appended) because the conda toolchain already injects
-  # `-Wl,-rpath,$CONDA_PREFIX/lib` through the environment LDFLAGS, and the linker keeps -rpath
-  # entries in command order. Executables use CMAKE_EXE_LINKER_FLAGS; the Python extension is a
-  # MODULE target and therefore uses CMAKE_MODULE_LINKER_FLAGS.
-  set(CMAKE_EXE_LINKER_FLAGS "-Wl,-rpath,${DBCOMPILER_NVCOMP_ROOT}/lib ${CMAKE_EXE_LINKER_FLAGS}")
-  set(CMAKE_MODULE_LINKER_FLAGS
-      "-Wl,-rpath,${DBCOMPILER_NVCOMP_ROOT}/lib ${CMAKE_MODULE_LINKER_FLAGS}")
+    IMPORTED_LOCATION "${DBCOMPILER_NVCOMP_ROOT}/lib/libnvcomp_static.a"
+    INTERFACE_LINK_LIBRARIES "CUDA::cudart_static;nvcomp::nvcomp"
+    INTERFACE_LINK_OPTIONS "LINKER:--exclude-libs,libnvcomp_static.a")
 endif()
 
 # LLVM version is pinned to match the bitcode format libNVVM accepts. Bumping LLVM here

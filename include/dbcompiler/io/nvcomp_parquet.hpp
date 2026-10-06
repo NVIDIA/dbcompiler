@@ -33,13 +33,15 @@ namespace dbcompiler::io {
  * These files are structurally valid Parquet containers (PAR1 magic, thrift compact-protocol
  * FileMetaData footer, DICTIONARY_PAGE and DATA_PAGE_V2 pages) whose page bodies use the
  * non-standard `Encoding::NVCOMP`: every page body is one or more self-describing
- * `CompressedBlock`s (nvCOMP Cascaded Next for fixed-width values, string offsets, and dictionary
+ * `CompressedBlock`s (nvCOMP 6.0 Cascaded for fixed-width values, string offsets, and dictionary
  * codes; Snappy for string characters), stored without using page-level compression. Every stored
  * chunk inside the CompressedBlock sits at a `compressed_block_payload_alignment`-aligned offset
  * relative to the column chunk's first page header, so the reader decompresses chunks straight
- * out of the staged page stream without an input repack. Files are identified by the footer
- * key-value entry `nvcomp.framing.version = 5`.
+ * out of the staged page stream without an input repack.
  */
+
+/// File-format version, including the nvCOMP 6.0 Cascaded bitstream and integer type mapping.
+inline constexpr char nvcomp_framing_version[] = "6";
 
 /**
  * @brief Reads and deserializes the thrift FileMetaData footer of one parquet file.
@@ -83,7 +85,7 @@ struct FileTableMetadata {
 /**
  * @brief Reads and validates the footers of NVCOMP-encoded Parquet files for a projected schema.
  *
- * Every file must carry the `nvcomp.framing.version = 5` key-value marker and contain each
+ * Every file must carry the `nvcomp.framing.version = 6` key-value marker and contain each
  * projected column as a flat REQUIRED leaf whose physical and logical Parquet types match the
  * declared dbcompiler `DataType`: INT32 <- physical INT32, INT64 <- physical INT64, DATE <-
  * physical INT32 with a DATE annotation, DECIMAL64 <- physical INT64 with a DECIMAL annotation of
@@ -175,10 +177,6 @@ constexpr std::size_t column_chunk_file_alignment = 4096;
  * a fixed pad region of `compressed_block_payload_alignment` bytes, and the compressed chunks.
  * Every chunk decompresses to `chunk_bytes` bytes except the last, which holds the remainder of
  * `uncompressed_bytes`.
- *
- * For a Cascaded block, the framing does not duplicate the Cascaded Next compression preset. The
- * reader derives the preset from the Parquet column type and supplies it to preset-aware
- * decompression. Snappy blocks use the standard Snappy bitstream.
  *
  * The first chunk starts `payload_pad` bytes into the pad region, and each later chunk starts at
  * the next `compressed_block_payload_alignment`-aligned offset after its predecessor ends. The

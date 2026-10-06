@@ -34,8 +34,11 @@
 #include <gtest/gtest.h>
 #include <unistd.h>
 
+#include <algorithm>
+#include <cstdint>
 #include <cstdlib>
 #include <filesystem>
+#include <map>
 #include <memory>
 #include <numeric>
 #include <string>
@@ -72,18 +75,19 @@ class DriverParquetTest : public dbcompiler::test::TestWithRmm {
   std::filesystem::path temp_dir_;
 };
 
+template <typename ValueType>
 void write_standard_parquet(std::string const& path,
-                            std::vector<int32_t> const& values,
-                            rmm::cuda_stream_view stream)
+                            std::vector<ValueType> const& values,
+                            rmm::cuda_stream_view stream,
+                            cudf::data_type type           = cudf::data_type{cudf::type_id::INT32},
+                            cudf::size_type row_group_rows = 512,
+                            std::map<std::string, std::string> user_metadata = {})
 {
-  std::unique_ptr<cudf::column> column =
-    cudf::make_fixed_width_column(cudf::data_type{cudf::type_id::INT32},
-                                  static_cast<cudf::size_type>(values.size()),
-                                  cudf::mask_state::UNALLOCATED,
-                                  stream);
+  std::unique_ptr<cudf::column> column = cudf::make_fixed_width_column(
+    type, static_cast<cudf::size_type>(values.size()), cudf::mask_state::UNALLOCATED, stream);
   DBCOMPILER_CUDA_TRY(cudaMemcpyAsync(column->mutable_view().head(),
                                       values.data(),
-                                      values.size() * sizeof(int32_t),
+                                      values.size() * sizeof(ValueType),
                                       cudaMemcpyHostToDevice,
                                       stream.value()));
   stream.synchronize();
@@ -93,11 +97,13 @@ void write_standard_parquet(std::string const& path,
   cudf::table table{std::move(columns)};
   cudf::io::table_input_metadata metadata{table.view()};
   metadata.column_metadata[0].set_name("value");
-  auto options = cudf::io::parquet_writer_options::builder(cudf::io::sink_info{path}, table.view())
-                   .metadata(std::move(metadata))
-                   .row_group_size_bytes(2048)
-                   .row_group_size_rows(512)
-                   .build();
+  auto options =
+    cudf::io::parquet_writer_options::builder(cudf::io::sink_info{path}, table.view())
+      .metadata(std::move(metadata))
+      .key_value_metadata({std::move(user_metadata)})
+      .row_group_size_bytes(static_cast<std::size_t>(row_group_rows) * sizeof(ValueType))
+      .row_group_size_rows(row_group_rows)
+      .build();
   cudf::io::write_parquet(options, stream);
 }
 
@@ -138,12 +144,101 @@ void write_standard_string_parquet(std::string const& path,
   cudf::io::write_parquet(options, stream);
 }
 
-void convert_to_nvcomp_parquet(std::string const& input_path, std::string const& output_path)
+void convert_to_nvcomp_parquet(std::string const& input_path,
+                               std::string const& output_path,
+                               std::size_t data_page_bytes = std::size_t{1} << 20)
 {
   std::string const parquet_writer_path{DBCOMPILER_PARQUET_WRITER_PATH};
-  std::string const command =
-    '"' + parquet_writer_path + "\" \"" + input_path + "\" \"" + output_path + '"';
+  std::string const command = '"' + parquet_writer_path + "\" \"" + input_path + "\" \"" +
+                              output_path + "\" " + std::to_string(data_page_bytes);
   ASSERT_EQ(std::system(command.c_str()), 0);
+}
+
+TEST_F(DriverParquetTest, RoundTripsFixedWidthBitsAcrossCascadedChunksAndPages)
+{
+  int device = 0;
+  DBCOMPILER_CUDA_TRY(cudaGetDevice(&device));
+  auto const home = MachineTopology::discover().host_node(GPUDeviceId{device});
+  ASSERT_TRUE(home.has_value());
+  THPHostMemoryResource pinned_mr{*home, std::size_t{2} << 20, true};
+  rmm::mr::pool_memory_resource<THPHostMemoryResource> staging_pool{&pinned_mr,
+                                                                    std::size_t{1} << 20};
+
+  auto check_round_trip = [&]<typename WordType>(std::vector<WordType> const& edge_bits,
+                                                 cudf::type_id cudf_type,
+                                                 DataType type) {
+    SCOPED_TRACE(static_cast<int>(cudf_type));
+    // More than two 64 KiB chunks and an odd tail exercise chunk and page boundaries. Most values
+    // are distinct so the writer uses dense pages, preserving NaN payloads and both signed zeros.
+    std::vector<WordType> values(32771);
+    for (std::size_t row_idx = 0; row_idx < values.size(); ++row_idx) {
+      values[row_idx] = static_cast<WordType>((row_idx + 1) * std::uint64_t{0x9e3779b97f4a7c15});
+    }
+    std::copy(edge_bits.begin(), edge_bits.end(), values.begin());
+    std::string const standard_path = path("bits.parquet");
+    std::string const nvcomp_path   = path("bits.nvcomp.parquet");
+    write_standard_parquet(standard_path,
+                           values,
+                           stream(),
+                           cudf::data_type{cudf_type},
+                           static_cast<cudf::size_type>(values.size()));
+    ASSERT_NO_FATAL_FAILURE(convert_to_nvcomp_parquet(standard_path, nvcomp_path, 128 * 1024));
+
+    Catalog catalog;
+    catalog.register_file_table("values", {{"value", type}}, {nvcomp_path});
+    io::FileTableMetadata const& metadata = catalog.get_file_metadata("values");
+    ASSERT_EQ(metadata.row_groups.size(), 1);
+    ASSERT_FALSE(metadata.row_groups[0].column_chunks[0].has_dictionary);
+    ParquetScanOperator scan{&catalog, "values", {0}, staging_pool};
+    std::unique_ptr<Table> output;
+    ASSERT_EQ(scan.execute(nullptr, output, stream(), mr()), OperatorState::finished);
+    ASSERT_NE(output, nullptr);
+    ASSERT_EQ(output->num_rows(), values.size());
+    EXPECT_EQ(read_column<WordType>(output->column(0), output->num_rows(), stream()), values);
+  };
+
+  check_round_trip(std::vector<std::uint32_t>{0, 1, 0x7fffffff, 0x80000000, 0xffffffff},
+                   cudf::type_id::INT32,
+                   DataType{DataType::INT32});
+  check_round_trip(
+    std::vector<std::uint64_t>{0, 1, 0x7fffffffffffffff, 0x8000000000000000, 0xffffffffffffffff},
+    cudf::type_id::INT64,
+    DataType{DataType::INT64});
+  // Positive/negative zero, subnormals, infinities, and quiet/signaling NaN payloads.
+  check_round_trip(
+    std::vector<std::uint32_t>{
+      0, 0x80000000, 1, 0x80000001, 0x7f800000, 0xff800000, 0x7fc01234, 0x7f801234},
+    cudf::type_id::FLOAT32,
+    DataType{DataType::FLOAT32});
+  check_round_trip(std::vector<std::uint64_t>{0,
+                                              0x8000000000000000,
+                                              1,
+                                              0x8000000000000001,
+                                              0x7ff0000000000000,
+                                              0xfff0000000000000,
+                                              0x7ff8000000001234,
+                                              0x7ff0000000001234},
+                   cudf::type_id::FLOAT64,
+                   DataType{DataType::FLOAT64});
+}
+
+TEST_F(DriverParquetTest, RejectsPreviousFramingVersionBeforeReadingPages)
+{
+  std::string const legacy_path = path("legacy.parquet");
+  write_standard_parquet(legacy_path,
+                         std::vector<int32_t>{1, 2, 3},
+                         stream(),
+                         cudf::data_type{cudf::type_id::INT32},
+                         512,
+                         {{"nvcomp.framing.version", "5"}});
+  Catalog catalog;
+  try {
+    catalog.register_file_table("values", {{"value", DataType{DataType::INT32}}}, {legacy_path});
+    FAIL() << "Expected the previous framing version to be rejected";
+  } catch (LogicError const& error) {
+    EXPECT_NE(std::string{error.what()}.find("re-encode the file with the current parquet_writer"),
+              std::string::npos);
+  }
 }
 
 TEST_F(DriverParquetTest, DispatchesFileScanAtExecutionAndUsesMultipleWorkers)

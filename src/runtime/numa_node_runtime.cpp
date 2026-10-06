@@ -22,6 +22,7 @@
 #include <mutex>
 
 namespace dbcompiler {
+
 struct NumaNodeRuntime::Impl {
   using Pool = rmm::mr::pool_memory_resource<THPHostMemoryResource>;
   Impl(CpuNumaNode selected, NumaNodeRuntimeOptions budgets)
@@ -36,6 +37,7 @@ struct NumaNodeRuntime::Impl {
     DBCOMPILER_EXPECTS(
       !topology.cpus.empty(), "CPU NUMA node has no allowed CPUs", NotImplementedError);
   }
+
   CpuNumaNode topology;
   NumaNodeRuntimeOptions options;
   std::mutex mutex;
@@ -43,7 +45,6 @@ struct NumaNodeRuntime::Impl {
   std::unique_ptr<THPHostMemoryResource> staging_resource;
   std::unique_ptr<Pool> host_pool;
   std::unique_ptr<Pool> staging_pool;
-  std::size_t staging_budget = 0;
   std::unique_ptr<io::IOCache> io_cache;
 };
 
@@ -85,26 +86,21 @@ rmm::host_device_async_resource_ref NumaNodeRuntime::staging_mr()
         ? std::min(std::size_t{8} << 30, impl_->topology.memory_bytes / 10)
         : impl_->options.staging_pool_bytes;
     DBCOMPILER_EXPECTS(requested >= alignment && requested <= impl_->topology.memory_bytes,
-                       "Staging budget must fit the CPU node and hold one huge page");
-    impl_->staging_budget   = requested / alignment * alignment;
+                       "Initial staging pool must fit the CPU node and hold one huge page");
     impl_->staging_resource = std::move(resource);
     impl_->staging_pool     = std::make_unique<Impl::Pool>(impl_->staging_resource.get(),
-                                                           requested / alignment * alignment,
                                                            requested / alignment * alignment);
   }
   return *impl_->staging_pool;
 }
+
 io::IOCache* NumaNodeRuntime::io_cache()
 {
-  auto config = io::io_cache_config_from_environment();
+  auto const config = io::io_cache_config_from_environment();
   if (!config.has_value()) { return nullptr; }
   auto staging = staging_mr();
   std::lock_guard const lock{impl_->mutex};
   if (impl_->io_cache == nullptr) {
-    // Leave staging space for concurrent cache misses and uncached transient I/O.
-    std::size_t const cache_limit = impl_->staging_budget / 2;
-    config->budget_bytes =
-      config->budget_bytes == 0 ? cache_limit : std::min(config->budget_bytes, cache_limit);
     impl_->io_cache = std::make_unique<io::IOCache>(*config, staging);
   }
   return impl_->io_cache.get();

@@ -12,14 +12,21 @@
 
 #include <dbcompiler/error.hpp>
 #include <dbcompiler/io/io_cache.hpp>
+#include <dbcompiler/runtime/numa_node_runtime.hpp>
+#include <dbcompiler/runtime/thp_host_memory_resource.hpp>
+
+#include <rmm/device_buffer.hpp>
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <optional>
 #include <string>
 #include <thread>
 #include <vector>
@@ -142,6 +149,82 @@ IOCacheConfig small_pool_config()
   config.initial_pool_bytes = std::size_t{1} << 20;
   return config;
 }
+
+class ScopedEnvironmentVariable {
+ public:
+  ScopedEnvironmentVariable(char const* name, std::string const& value) : name_{name}
+  {
+    if (char const* previous = std::getenv(name_)) { previous_value_ = previous; }
+    DBCOMPILER_EXPECTS(::setenv(name_, value.c_str(), 1) == 0,
+                       "Could not set test environment variable",
+                       dbcompiler::SystemError);
+  }
+  ~ScopedEnvironmentVariable()
+  {
+    if (previous_value_.has_value()) {
+      ::setenv(name_, previous_value_->c_str(), 1);
+    } else {
+      ::unsetenv(name_);
+    }
+  }
+  ScopedEnvironmentVariable(ScopedEnvironmentVariable const&)            = delete;
+  ScopedEnvironmentVariable& operator=(ScopedEnvironmentVariable const&) = delete;
+
+ private:
+  char const* name_;
+  std::optional<std::string> previous_value_;
+};
+
+class NumaIOCacheTest : public ::testing::TestWithParam<bool> {};
+
+TEST_P(NumaIOCacheTest, RetainsUnpinnedChunksBeyondInitialPoolSize)
+{
+  int device = 0;
+  DBCOMPILER_CUDA_TRY(cudaGetDevice(&device));
+  dbcompiler::MachineTopology const topology = dbcompiler::MachineTopology::discover();
+  auto const home                            = topology.host_node(dbcompiler::GPUDeviceId{device});
+  if (!home.has_value()) { GTEST_SKIP() << "Requires a known CPU NUMA home"; }
+  auto const& nodes = topology.cpu_topology().nodes;
+  auto const node =
+    std::find_if(nodes.begin(), nodes.end(), [&](dbcompiler::CpuNumaNode const& entry) {
+      return entry.id == *home;
+    });
+  ASSERT_NE(node, nodes.end());
+  dbcompiler::THPHostMemoryResource const sizing_resource{*home};
+  std::size_t const chunk_bytes = sizing_resource.huge_page_size();
+  ScopedEnvironmentVariable const enabled{"DBCOMPILER_IO_CACHE", "1"};
+  ScopedEnvironmentVariable const direct_io{"DBCOMPILER_IO_CACHE_DIRECT", "0"};
+  ScopedEnvironmentVariable const budget{"DBCOMPILER_IO_CACHE_BYTES",
+                                         GetParam() ? "0" : std::to_string(2 * chunk_bytes)};
+  dbcompiler::NumaNodeRuntime runtime{*node, {.staging_pool_bytes = chunk_bytes}};
+  PatternFile file(2 * chunk_bytes, "_numa_growth");
+  IOCache* const cache = runtime.io_cache();
+  ASSERT_NE(cache, nullptr);
+
+  // Release each handle before the next miss. Retention must follow the configured cache budget,
+  // even when keeping the chunks requires growing the pool beyond its initial allocation.
+  for (std::size_t chunk_idx = 0; chunk_idx < 2; ++chunk_idx) {
+    std::int64_t const offset     = static_cast<std::int64_t>(chunk_idx * chunk_bytes);
+    CachedColumnChunkHandle chunk = cache->get_chunk(file.path(), offset, chunk_bytes);
+    expect_pattern(chunk, offset, chunk_bytes);
+    EXPECT_EQ(dbcompiler::pointer_memory_location(chunk.data()).numa_node_id(), home);
+  }
+  EXPECT_EQ(cache->cached_bytes(), 2 * chunk_bytes);
+
+  // Transient staging shares the pool and must have room to grow without displacing cached data.
+  rmm::device_buffer staging{chunk_bytes, rmm::cuda_stream_default, runtime.staging_mr()};
+  EXPECT_EQ(dbcompiler::pointer_memory_location(staging.data()).numa_node_id(), home);
+  ASSERT_TRUE(std::filesystem::remove(file.path()));
+  for (std::size_t chunk_idx = 0; chunk_idx < 2; ++chunk_idx) {
+    std::int64_t const offset     = static_cast<std::int64_t>(chunk_idx * chunk_bytes);
+    CachedColumnChunkHandle chunk = cache->get_chunk(file.path(), offset, chunk_bytes);
+    expect_pattern(chunk, offset, chunk_bytes);
+  }
+}
+
+INSTANTIATE_TEST_SUITE_P(CacheBudgets, NumaIOCacheTest, ::testing::Bool(), [](auto const& info) {
+  return info.param ? "Unlimited" : "Finite";
+});
 
 TEST(IOCacheTest, LoadsAndHitsBufferedChunks)
 {

@@ -107,7 +107,9 @@ Execution dependencies and retained provenance continue to protect borrowed sour
 
 ## Host placement and scan work
 
-`GPURuntime` records its nearby CPU node and shares a `NumaNodeRuntime` with other enabled GPUs near that node. The node runtime owns host table storage, pinned staging, and an optional I/O cache. Pools are created on first use and reserve their configured capacity on that node. Host pool sizing uses that node’s RAM; `DBCOMPILER_HOST_POOL_BYTES` overrides the budget separately for each node. File-cache retention is capped at half the staging pool so cache misses and temporary reads have room.
+`GPURuntime` records its nearby CPU node and shares a `NumaNodeRuntime` with other enabled GPUs near that node. The node runtime owns host table storage, pinned staging, and an optional I/O cache. Pools are created on first use. The host-table pool reserves a fixed capacity on that node, defaulting to 80% of the node's RAM. `DBCOMPILER_HOST_POOL_BYTES` overrides that capacity separately for each node.
+
+The I/O cache and temporary staging buffers share a pinned pool that grows on demand on its owning node. `NumaNodeRuntimeOptions::staging_pool_bytes` sets its initial size, defaulting to the smaller of 8 GiB and 10% of the node's RAM. Cache retention has an independent eviction budget of 48 GiB per node by default. `DBCOMPILER_IO_CACHE_BYTES` overrides that budget for each node, and zero disables eviction. The cache budget is not limited by the pool's initial size.
 
 Node-bound allocation establishes placement before populating pages. `Buffer` captures that placement, including for pooled suballocations, and views keep the captured value. The catalog records each partition’s host home and any device storage. Unknown host homes remain unknown and cannot be used by NUMA-local scans.
 

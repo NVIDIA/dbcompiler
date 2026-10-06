@@ -58,7 +58,7 @@ void validate_framing_marker(parquet_format::FileMetaData const& footer)
   if (footer.__isset.key_value_metadata) {
     for (auto const& kv : footer.key_value_metadata) {
       if (kv.key == "nvcomp.framing.version") {
-        DBCOMPILER_EXPECTS(kv.__isset.value && kv.value == "5",
+        DBCOMPILER_EXPECTS(kv.__isset.value && kv.value == nvcomp_framing_version,
                            "read_file_table_metadata: unsupported nvcomp.framing.version; "
                            "re-encode the file with the current parquet_writer");
         has_framing_marker = true;

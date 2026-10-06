@@ -54,7 +54,7 @@ ctest --test-dir build -V -R FilterTest
 
 ## Building with NVCOMP-Parquet Support
 
-NVCOMP-Parquet support requires the Cascaded Next nvCOMP package used by the NVCOMP-Parquet codecs. Set `DBCOMPILER_NVCOMP_ROOT` to the package directory containing `include/` and `lib/libnvcomp.so`, then configure and build from the project root:
+NVCOMP-Parquet support requires nvCOMP 6.0 for CUDA 13. Set `DBCOMPILER_NVCOMP_ROOT` to the package directory containing `include/` and `lib/libnvcomp_static.a`, then configure and build from the project root:
 
 ```bash
 cmake -S . -B build \

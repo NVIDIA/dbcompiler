@@ -84,11 +84,30 @@ Each scan partitions work across instances, and each build instance receives eve
 
 The physical plan supplies the communication choices. Lowering validates local operator contracts but does not infer row distribution or choose a communication strategy. Local operators process their own instance's rows.
 
+`ShuffleNode` is a peer of `BroadcastNode` and `GatherNode`. Hash shuffle is a many-to-many exchange: every producer can send to every receiver, but each row goes to exactly one receiver. Both join inputs can therefore be co-partitioned instead of replicating one side:
+
+```python
+probe = dbc.TableScanNode("probe", probe_schema)
+build = dbc.TableScanNode("build", build_schema)
+probe = dbc.ShuffleNode(probe, dbc.HashPartitioner([probe.column("key")]))
+build = dbc.ShuffleNode(build, dbc.HashPartitioner([build.column("key")]))
+joined = dbc.InnerJoinNode(
+    probe, build,
+    left_keys=[probe.column("key")],
+    right_keys=[build.column("key")],
+)
+result = session.compile(dbc.GatherNode(joined)).execute(
+    gpus=[0, 1], num_instances=4, num_hash_partitions=257
+)
+```
+
+The runtime chooses the partition count independently of the compiled plan. Hash partition `p` is sent to instance `p % num_instances`, so equal keys meet even when `num_hash_partitions` and `num_instances` differ. The implementation stable-sorts compact `(partition ID, row index)` pairs by partition ID before gathering each partition into dense owning columns. This keeps payload writes contiguous, although gathering still performs indirect source reads. `SplitPartitioner()` instead gives every producer's complete input stream one near-equal contiguous piece per receiver, with piece sizes differing by at most one row. Split is for balancing value-independent work and does not co-locate equal keys. Both variants compact string data, produce self-contained output, and leave row order across producers and chunks unspecified. Range partitioning is not implemented.
+
 Materializing selected columns before broadcast lets the producer resolve them into dense buffers near their original host storage. Receivers can then copy the dense device values for their local join builds. For string payloads, `ReusableMaterializeNode` also compacts the selected character bytes into owned storage. Q10 uses it before the final gather to keep customer string compaction on each customer's producer GPU.
 
-The separate TPC-H plans in `queries/multi_gpu/` cover Q1–3, Q5–7, Q10–12, Q14–15, Q17, and Q19. Q1 and Q6 use ordinary aggregations around a gather to combine local sums and counts before any final arithmetic. Q19 broadcasts qualifying parts, while Q12 and Q14 broadcast qualifying lineitems; disjoint probe scans feed local aggregates, followed by gather and a final aggregation. Q2, Q15, and Q17 combine global minima, revenues, or quantity statistics before dependent joins. Q11 computes its threshold after combining part values. Q10 broadcasts merged revenue to disjoint customer scans.
+The separate TPC-H plans in `queries/multi_gpu/` cover Q1–7, Q10–12, Q14–15, Q17, and Q19. Q4 hash-shuffles filtered orders and lineitems by order key before a semi join. Q1 and Q6 use ordinary aggregations around a gather to combine local sums and counts before any final arithmetic. Q19 broadcasts qualifying parts, while Q12 and Q14 broadcast qualifying lineitems. In each case, disjoint probe scans feed local aggregates, followed by gather and a final aggregation. Q2, Q15, and Q17 combine global minima, revenues, or quantity statistics before dependent joins. Q11 computes its threshold after combining part values. Q10 broadcasts merged revenue to disjoint customer scans.
 
-The shared runner selects these plans with `--plan multi-gpu --gpus 0 1`; existing query plans remain the default. `--num-instances` defaults to the selected GPU count and must provide at least one instance per selected GPU. The total `--num-threads` budget configures execution independently of the plan. Shuffle remains a later milestone.
+The shared runner selects these plans with `--plan multi-gpu --gpus 0 1`. Existing query plans remain the default. `--num-instances` defaults to the selected GPU count and must provide at least one instance per selected GPU. The total `--num-threads` budget configures execution independently of the plan.
 
 ## A column's encoding is part of its schema
 

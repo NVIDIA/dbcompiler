@@ -333,6 +333,81 @@ class BroadcastNode(PlanNode):
         )
 
 
+class HashPartitioner:
+    """Partition rows by one or more non-NULL key expressions.
+
+    ``num_hash_partitions`` comes from the execution options. Logical partition ``p`` is delivered
+    to instance ``p % num_instances``. Preloading is a performance tuning choice only.
+    """
+
+    __slots__ = ("keys", "preload_columns", "tile_rows")
+
+    def __init__(
+        self,
+        keys: Iterable[Expression],
+        preload_columns: Iterable[str | int] | None = None,
+        tile_rows: int = DEFAULT_PRELOAD_TILE_ROWS,
+    ):
+        key_list = tuple(keys)
+        if not key_list:
+            raise ValueError("HashPartitioner requires at least one key")
+        if any(not isinstance(key, Expression) for key in key_list):
+            raise TypeError("HashPartitioner keys must be expressions")
+        self.keys = key_list
+        self.preload_columns = (
+            None if preload_columns is None else tuple(preload_columns)
+        )
+        self.tile_rows = _validate_tile_rows(tile_rows)
+
+
+class SplitPartitioner:
+    """Split every producer's complete input evenly across all receiving instances."""
+
+    __slots__ = ()
+
+
+class ShuffleNode(PlanNode):
+    """Redistribute rows many-to-many, delivering each row to exactly one instance.
+
+    Hash partitioning uses key values and the run-time hash partition count. Split partitioning
+    ignores values and divides each producer's rows into contiguous, near-equal pieces. Output
+    chunks are dense and self-contained. Order across producers and chunks is unspecified.
+    """
+
+    __slots__ = ()
+
+    def __init__(
+        self,
+        input: PlanNode,  # noqa: A002
+        partitioner: HashPartitioner | SplitPartitioner,
+    ):
+        if isinstance(partitioner, HashPartitioner):
+            expression_builder = _NativeExpressionBuilder(
+                {input: dbcompiler._native.ExpressionInputSide.UNSCOPED}
+            )
+            native_keys = [
+                expression_builder.build(
+                    key, f"shuffle hash key at position {key_idx}"
+                )
+                for key_idx, key in enumerate(partitioner.keys)
+            ]
+            native = dbcompiler._native.hash_shuffle_node(
+                input._native,
+                native_keys,
+                _resolve_preload_columns(
+                    input, partitioner.preload_columns, "preload_columns"
+                ),
+                partitioner.tile_rows,
+            )
+        elif isinstance(partitioner, SplitPartitioner):
+            native = dbcompiler._native.split_shuffle_node(input._native)
+        else:
+            raise TypeError(
+                "ShuffleNode partitioner must be HashPartitioner or SplitPartitioner"
+            )
+        super().__init__(native, input.output_columns)
+
+
 class GatherNode(PlanNode):
     """Send every input chunk to instance 0, on the first selected GPU.
 

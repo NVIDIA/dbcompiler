@@ -100,9 +100,9 @@ python queries/tpch.py <1|2|3|4|5|6|7|8|9|10|11|12|13|14|15|16|17|18|19|20|21|22
 
 Use `--input-location host` to keep input in host memory without caching, or `--input-location cache` to cache projected columns on the device across executions. Use `--input-location file` to stream a converted NVCOMP-Parquet dataset on every execution.
 
-The default `--plan single-gpu` uses the existing query plans with one selected GPU. Use `--plan multi-gpu` for the separate Q1–3, Q5–7, Q10–12, Q14–15, Q17, and Q19 plans in `queries/multi_gpu/`.
+The default `--plan single-gpu` uses the existing query plans with one selected GPU. Use `--plan multi-gpu` for the separate Q1–7, Q10–12, Q14–15, Q17, and Q19 plans in `queries/multi_gpu/`.
 
-Q1 and Q6 combine local aggregates through gather. Q19 broadcasts filtered parts, while Q12 and Q14 broadcast filtered lineitems; each join probes disjoint input and gathers local aggregates to finish the result. Plans with global minima, maxima, or thresholds gather and combine the required aggregates before dependent joins. Q10 broadcasts merged revenue to local customer scans. These plans work with one or several GPUs. For example:
+Q4 hash-shuffles filtered orders and lineitems by order key before a distributed semi join. Q1 and Q6 combine local aggregates through gather. Q19 broadcasts filtered parts, while Q12 and Q14 broadcast filtered lineitems; each join probes disjoint input and gathers local aggregates to finish the result. Plans with global minima, maxima, or thresholds gather and combine the required aggregates before dependent joins. Q10 broadcasts merged revenue to local customer scans. These plans work with one or several GPUs. For example:
 
 ```bash
 python queries/tpch.py 1 ~/dataset/sf1k_chunk1g ~/dataset/sf1k_reference \
@@ -112,9 +112,11 @@ python queries/tpch.py 1 ~/dataset/sf1k_chunk1g ~/dataset/sf1k_reference \
 
 `--gpus` selects the ordered GPU group for both loading and execution. Omitting it keeps the current CUDA device. IDs refer to the devices visible to CUDA, so `CUDA_VISIBLE_DEVICES` still filters and renumbers them when set. Host partitions rotate over the selected GPUs' nearby CPU NUMA nodes, and the runtime sets CPU affinity during loading and execution; `numactl` is not required. `--num-instances` defaults to the selected GPU count and must provide at least one instance per selected GPU. Instances map round-robin to the group, and the gathered result uses the first GPU. Reload input for each GPU group when comparing one- and two-GPU runs so scans retain local host storage.
 
-Python physical plans can also use `BroadcastNode` and `GatherNode` for cooperative multi-GPU joins. `query.execute` accepts `gpus`, `num_instances`, `num_hash_partitions`, and `num_threads`; plan nodes carry no GPU IDs. See [the Python interface](docs/python_wrapper.md) for an explicit broadcast-join example.
+Python physical plans can use `BroadcastNode`, `ShuffleNode`, and `GatherNode` for cooperative multi-GPU joins. Hash shuffle routes equal keys to the same instance without replicating payloads. Split shuffle balances each producer's rows without using their values. `query.execute` accepts `gpus`, `num_instances`, `num_hash_partitions`, and `num_threads`; plan nodes carry no GPU IDs. See [the Python interface](docs/python_wrapper.md) for explicit broadcast- and shuffle-join examples.
 
 `--scale-factor SF` names the dataset's TPC-H scale factor, which only Q11 depends on: its FRACTION substitution parameter is 0.0001 / SF, and the reference must be generated with the same scale factor (`scripts/gen_tpch_reference.py --scale-factor SF`).
+
+Q3 validation allows full rows to exchange positions only when the reference revenue and order date are exactly equal. Order keys, priorities, and row counts must still match, and revenue retains the usual numeric tolerance. If `LIMIT 10` selects different orders from a boundary tie, the runner uses DuckDB to read all tied boundary candidates from the input Parquet and validate the selected rows. This extra check runs after timing and does not change the reference files.
 
 `--num-threads N` sets the total execution thread budget, including the caller. It defaults to one thread per selected GPU and must provide at least that many. Increasing `--num-instances` does not create extra threads. For in-memory input, `--scan-chunk-rows N` sets the soft row limit for catalog partitions; it has no effect on file-backed input.
 

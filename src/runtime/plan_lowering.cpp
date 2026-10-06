@@ -25,6 +25,7 @@
 #include <dbcompiler/llvm/join.hpp>
 #include <dbcompiler/llvm/project.hpp>
 #include <dbcompiler/llvm/reduce.hpp>
+#include <dbcompiler/llvm/row_hash.hpp>
 #include <dbcompiler/ltoir_module.hpp>
 #include <dbcompiler/plan/aggregate.hpp>
 #include <dbcompiler/plan/anti_join.hpp>
@@ -861,7 +862,9 @@ class LoweringContext {
                                    std::vector<ColumnDescriptor> const& input_columns);
 
   [[nodiscard]] LoweredPlan lower_table_scan(TableScanNode const& scan);
-  [[nodiscard]] LoweredPlan lower_exchange(PlanNode const& input, ExchangePattern pattern);
+  [[nodiscard]] LoweredPlan lower_broadcast_or_gather(PlanNode const& input,
+                                                      BroadcastGatherMode mode);
+  [[nodiscard]] LoweredPlan lower_shuffle(ShuffleNode const& shuffle);
   void materialize_if_needed(LoweredPlan& input,
                              std::vector<MaterializeRequest> const& requests,
                              std::string_view consumer,
@@ -967,10 +970,13 @@ LoweringContext::LoweringContext(Catalog const& catalog) : catalog_{catalog} {}
 LoweredPlan LoweringContext::lower(PlanNode const& node)
 {
   if (BroadcastNode const* broadcast = dynamic_cast<BroadcastNode const*>(&node)) {
-    return lower_exchange(broadcast->input(), ExchangePattern::broadcast);
+    return lower_broadcast_or_gather(broadcast->input(), BroadcastGatherMode::broadcast);
   }
   if (GatherNode const* gather = dynamic_cast<GatherNode const*>(&node)) {
-    return lower_exchange(gather->input(), ExchangePattern::gather);
+    return lower_broadcast_or_gather(gather->input(), BroadcastGatherMode::gather);
+  }
+  if (ShuffleNode const* shuffle = dynamic_cast<ShuffleNode const*>(&node)) {
+    return lower_shuffle(*shuffle);
   }
   if (TableScanNode const* scan = dynamic_cast<TableScanNode const*>(&node)) {
     return lower_table_scan(*scan);
@@ -1104,7 +1110,8 @@ LoweredPlan LoweringContext::lower_table_scan(TableScanNode const& scan)
                      std::move(cached_buffer_provenance)};
 }
 
-LoweredPlan LoweringContext::lower_exchange(PlanNode const& child, ExchangePattern pattern)
+LoweredPlan LoweringContext::lower_broadcast_or_gather(PlanNode const& child,
+                                                       BroadcastGatherMode mode)
 {
   LoweredPlan input                    = ensure_open(lower(child));
   PipelineId const producer            = input.pipeline_id;
@@ -1112,12 +1119,48 @@ LoweredPlan LoweringContext::lower_exchange(PlanNode const& child, ExchangePatte
   // The sink retains whole chunks, including position lists and borrowed cache buffers. Every
   // receiving view depends on this endpoint, which in turn retains the older storage owners.
   promote_cached_buffers(input, CachedBufferReleaseClass::escaping);
-  finish_pipeline(input, std::make_unique<ExchangeSinkBlueprint>(pattern, owners), owners);
+  finish_pipeline(input, std::make_unique<BroadcastGatherSinkBlueprint>(mode, owners), owners);
   PipelineWidth const scope =
-    pattern == ExchangePattern::gather ? PipelineWidth::single : PipelineWidth::parallel;
+    mode == BroadcastGatherMode::gather ? PipelineWidth::single : PipelineWidth::parallel;
   input.pipeline_id = pipeline_builder_.start(std::make_unique<ExchangeSourceBlueprint>(producer),
                                               scope,
                                               /*requires_global_barrier_before=*/true);
+  input.column_provenance.assign(input.columns.size(), std::vector<PipelineId>{producer});
+  input.cached_buffer_provenance.clear();
+  return input;
+}
+
+LoweredPlan LoweringContext::lower_shuffle(ShuffleNode const& shuffle)
+{
+  LoweredPlan input         = ensure_open(lower(shuffle.input()));
+  PipelineId const producer = input.pipeline_id;
+  std::unique_ptr<OperatorBlueprint> sink;
+  if (auto const* hash = std::get_if<HashPartitioner>(&shuffle.partitioner())) {
+    ColumnRefCollector key_reads;
+    for (std::shared_ptr<Expression const> const& key : hash->keys()) {
+      validate_expression(*key, input.columns);
+      key_reads.collect(key.get());
+    }
+    prepare_columns_for_codegen(input, key_reads.column_indices(), "shuffle hash key");
+    validate_tma_preload(input, hash->preload(), key_reads.column_indices(), "hash shuffle");
+    std::vector<PipelineId> const owners = collect_input_dependencies(input);
+    sink                                 = std::make_unique<HashShuffleSinkBlueprint>(
+      emit_row_hash_bitcode(hash->keys(), input.columns, hash->preload().columns),
+      hash->preload().tile_rows,
+      owners);
+  } else if (std::holds_alternative<SplitPartitioner>(shuffle.partitioner())) {
+    sink = std::make_unique<SplitShuffleSinkBlueprint>(collect_input_dependencies(input));
+  } else {
+    throw NotImplementedError{"Unsupported shuffle partitioner"};
+  }
+
+  // Both partitioners materialize each emitted piece to canonical dense owning storage. Input
+  // owners therefore need only survive this producer pipeline's GPU work, not downstream reads.
+  finish_pipeline(input, std::move(sink), /*retained_provenance=*/{});
+  input.pipeline_id = pipeline_builder_.start(std::make_unique<ExchangeSourceBlueprint>(producer),
+                                              PipelineWidth::parallel,
+                                              /*requires_global_barrier_before=*/true);
+  input.columns     = plain_descriptors(column_types(input.columns));
   input.column_provenance.assign(input.columns.size(), std::vector<PipelineId>{producer});
   input.cached_buffer_provenance.clear();
   return input;
@@ -2144,8 +2187,8 @@ LoweredPlan LoweringContext::lower_left_outer_join(
                                                        /*append_null_output_row=*/preserve_probe),
                   /*retained_provenance=*/{});
 
-  std::vector<DataType> const probe_output_types     = column_types(probe.columns);
-  std::vector<PipelineId> const probe_dependencies   = collect_input_dependencies(probe);
+  std::vector<DataType> const probe_output_types   = column_types(probe.columns);
+  std::vector<PipelineId> const probe_dependencies = collect_input_dependencies(probe);
   std::unique_ptr<OperatorBlueprint> probe_blueprint =
     std::make_unique<OuterJoinProbeBlueprint>(std::move(bitcode.probe_hasher_source),
                                               std::move(bitcode.predicate_source),

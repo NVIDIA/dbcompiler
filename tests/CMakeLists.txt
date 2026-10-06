@@ -258,3 +258,7 @@ gtest_discover_tests(stage_execution_test WORKING_DIRECTORY ${CMAKE_RUNTIME_OUTP
 add_executable(exchange_test exchange_test.cpp)
 target_link_libraries(exchange_test PRIVATE dbcompiler GTest::gtest_main)
 gtest_discover_tests(exchange_test WORKING_DIRECTORY ${CMAKE_RUNTIME_OUTPUT_DIRECTORY})
+
+add_executable(shuffle_test shuffle_test.cpp)
+target_link_libraries(shuffle_test PRIVATE dbcompiler GTest::gtest_main)
+gtest_discover_tests(shuffle_test WORKING_DIRECTORY ${CMAKE_RUNTIME_OUTPUT_DIRECTORY})

@@ -189,6 +189,8 @@ add_library(dbcompiler
   src/operator/materialize/materialize.cpp
   src/operator/materialize/reusable_materialize.cpp
   src/operator/exchange/exchange.cpp
+  src/operator/shuffle/row_indices.cu
+  src/operator/shuffle/shuffle.cpp
   src/operator/project/project.cpp
   src/operator/rle_inner_join/rle_distinct_key_inner_join.cpp
   src/operator/rle_semi_join/rle_semi_join.cpp
@@ -321,6 +323,7 @@ set(DBCOMPILER_KERNEL_SOURCES
   src/operator/rle_semi_join/rle_semi_join_probe_kernel.cu
   src/operator/semi_join/semi_join_build_left_probe_kernel.cu
   src/operator/semi_join/semi_join_build_right_probe_kernel.cu
+  src/operator/shuffle/hash_partition_kernel.cu
   src/operator/singleton_join/singleton_join_probe_kernel.cu
   src/operator/local_groupby/local_groupby_accumulate_filtered_kernel.cu
   src/operator/local_groupby/local_groupby_accumulate_unfiltered_kernel.cu
@@ -362,6 +365,7 @@ function(set_kernel_object_paths variable_prefix source_path)
 endfunction()
 
 set_kernel_object_paths(FILTER_KERNEL src/operator/filter/filter_kernel.cu)
+set_kernel_object_paths(HASH_PARTITION_KERNEL src/operator/shuffle/hash_partition_kernel.cu)
 set_kernel_object_paths(PROJECT_KERNEL src/operator/project/project_kernel.cu)
 set_kernel_object_paths(REDUCE_FILTERED_KERNEL src/operator/reduce/reduce_kernel.cu)
 set_kernel_object_paths(REDUCE_UNFILTERED_KERNEL
@@ -422,6 +426,8 @@ set_kernel_object_paths(SORT_KERNEL src/operator/sort/sort_kernel.cu)
 target_compile_definitions(dbcompiler PRIVATE
   FILTER_KERNEL_LTOIR_PATH="${FILTER_KERNEL_LTOIR_PATH}"
   FILTER_KERNEL_RELOC_PATH="${FILTER_KERNEL_RELOC_PATH}"
+  HASH_PARTITION_KERNEL_LTOIR_PATH="${HASH_PARTITION_KERNEL_LTOIR_PATH}"
+  HASH_PARTITION_KERNEL_RELOC_PATH="${HASH_PARTITION_KERNEL_RELOC_PATH}"
   PROJECT_KERNEL_LTOIR_PATH="${PROJECT_KERNEL_LTOIR_PATH}"
   PROJECT_KERNEL_RELOC_PATH="${PROJECT_KERNEL_RELOC_PATH}"
   REDUCE_FILTERED_KERNEL_LTOIR_PATH="${REDUCE_FILTERED_KERNEL_LTOIR_PATH}"

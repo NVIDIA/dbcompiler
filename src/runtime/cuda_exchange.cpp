@@ -20,9 +20,11 @@
 
 #include <rmm/cuda_device.hpp>
 
+#include <algorithm>
 #include <atomic>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -52,6 +54,12 @@ class CUDAExchangeRuntime::Impl {
 
   class Publication final : public ExchangePublication {
    public:
+    struct PublishedChunk {
+      std::unique_ptr<Table> table;
+      /// Empty means every configured receiver.
+      std::optional<SizeType> receiver;
+    };
+
     Publication(Impl& runtime,
                 ExchangeId exchange,
                 SizeType producer,
@@ -74,12 +82,24 @@ class CUDAExchangeRuntime::Impl {
         if (exchange->second.empty()) { runtime_.publications_.erase(exchange); }
       }
     }
-    void append(std::unique_ptr<Table> chunk) override
+    void append_to_all(std::unique_ptr<Table> chunk) override
     {
       DBCOMPILER_EXPECTS(chunk != nullptr, "Exchange publication requires a table");
       std::lock_guard lock{mutex_};
       DBCOMPILER_EXPECTS(!finished_, "Cannot append after exchange finalization");
-      chunks_.push_back(std::move(chunk));
+      chunks_.push_back({std::move(chunk), std::nullopt});
+    }
+    void append_to(SizeType receiver, std::unique_ptr<Table> chunk) override
+    {
+      DBCOMPILER_EXPECTS(chunk != nullptr, "Exchange publication requires a table");
+      bool const configured = std::any_of(
+        destinations_.begin(), destinations_.end(), [receiver](auto const& destination) {
+          return destination->receiver == receiver;
+        });
+      DBCOMPILER_EXPECTS(configured, "Exchange publication receiver is not configured");
+      std::lock_guard lock{mutex_};
+      DBCOMPILER_EXPECTS(!finished_, "Cannot append after exchange finalization");
+      chunks_.push_back({std::move(chunk), receiver});
     }
     void finish() override
     {
@@ -102,10 +122,13 @@ class CUDAExchangeRuntime::Impl {
                                                : runtime_.fallback_transport_;
           destination->copies.reserve(chunks_.size());
           for (auto const& chunk : chunks_) {
-            destination->copies.push_back(chunk->copy(destination->resource.stream,
-                                                      destination->resource.mr,
-                                                      transport,
-                                                      *destination->context));
+            if (chunk.receiver.has_value() && *chunk.receiver != destination->receiver) {
+              continue;
+            }
+            destination->copies.push_back(chunk.table->copy(destination->resource.stream,
+                                                            destination->resource.mr,
+                                                            transport,
+                                                            *destination->context));
           }
         }
       }
@@ -116,7 +139,7 @@ class CUDAExchangeRuntime::Impl {
     SizeType producer_;
     StageCompletion& completion_;
     std::mutex mutex_;
-    std::vector<std::unique_ptr<Table>> chunks_;
+    std::vector<PublishedChunk> chunks_;
     std::vector<std::unique_ptr<Destination>> destinations_;
     bool finished_  = false;
     bool published_ = false;
@@ -205,7 +228,8 @@ std::unique_ptr<ExchangeInput> CUDAExchangeRuntime::make_input(ExchangeId exchan
       destination->claimed = true;
       if (impl_->borrow_accessible_) {
         for (auto const& chunk : publication->chunks_) {
-          input->chunks_.push_back({chunk.get(), nullptr});
+          if (chunk.receiver.has_value() && *chunk.receiver != receiver) { continue; }
+          input->chunks_.push_back({chunk.table.get(), nullptr});
         }
       } else {
         for (auto& chunk : destination->copies) {

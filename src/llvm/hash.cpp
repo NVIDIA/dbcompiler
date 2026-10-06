@@ -12,7 +12,15 @@
 
 #include "hash.hpp"
 
+#include "module.hpp"
 #include "table.hpp"
+
+#include <dbcompiler/codegen/access_plan.hpp>
+#include <dbcompiler/error.hpp>
+#include <dbcompiler/llvm/column_access.hpp>
+#include <dbcompiler/llvm/expression_compiler.hpp>
+#include <dbcompiler/llvm/row_hash.hpp>
+#include <dbcompiler/plan/expression.hpp>
 
 #include <llvm/IR/BasicBlock.h>
 #include <llvm/IR/Constants.h>
@@ -22,6 +30,8 @@
 #include <llvm/IR/Type.h>
 
 #include <cstdint>
+#include <memory>
+#include <vector>
 
 namespace dbcompiler {
 
@@ -152,7 +162,7 @@ llvm::Function* emit_string_key_hash_helper(llvm::Module& module)
   builder.CreateBr(merge);
 
   builder.SetInsertPoint(long_bb);
-  auto* varlen   = builder.CreateLoad(ptr_ty, varlen_slot_ptr, "varlen");
+  auto* varlen    = builder.CreateLoad(ptr_ty, varlen_slot_ptr, "varlen");
   auto* base      = builder.CreateInBoundsGEP(i8_ty, varlen, builder.CreateLShr(word, 16), "base");
   auto* num_words = builder.CreateTrunc(
     builder.CreateLShr(builder.CreateAdd(len, llvm::ConstantInt::get(i64_ty, 3)), 2),
@@ -188,6 +198,69 @@ llvm::Function* emit_string_key_hash_helper(llvm::Module& module)
   hash->addIncoming(hash_long, long_done);
   builder.CreateRet(hash);
   return func;
+}
+
+NvvmSource emit_row_hash_bitcode(std::vector<std::shared_ptr<Expression const>> const& keys,
+                                 std::vector<ColumnDescriptor> const& input_columns,
+                                 std::vector<SizeType> const& preload_columns)
+{
+  DBCOMPILER_EXPECTS(!keys.empty(), "row hash requires at least one key");
+  std::vector<std::optional<AccessPlan>> const access_plans =
+    make_access_plans(input_columns, preload_columns);
+
+  return emit_symbol_module("row_hash", preload_columns, [&](llvm::Module& module) {
+    llvm::LLVMContext& context = module.getContext();
+    llvm::Type* i32_ty         = llvm::Type::getInt32Ty(context);
+    llvm::PointerType* ptr_ty  = llvm::PointerType::get(context, /*AddrSpace=*/0);
+    llvm::FunctionType* function_type =
+      llvm::FunctionType::get(i32_ty, {ptr_ty, ptr_ty, i32_ty, i32_ty}, /*isVarArg=*/false);
+    llvm::Function* function =
+      llvm::Function::Create(function_type, llvm::Function::ExternalLinkage, "row_hash", &module);
+    llvm::Function::arg_iterator argument = function->arg_begin();
+    llvm::Value* columns                  = &*argument++;
+    columns->setName("cols");
+    llvm::Value* shared_base = &*argument++;
+    shared_base->setName("shared_base");
+    llvm::Value* local_idx = &*argument++;
+    local_idx->setName("local_idx");
+    llvm::Value* global_idx = &*argument++;
+    global_idx->setName("global_idx");
+
+    llvm::BasicBlock* entry = llvm::BasicBlock::Create(context, "entry", function);
+    llvm::IRBuilder<> builder{entry};
+    DualIndexAccess access{columns, shared_base, local_idx, global_idx, access_plans};
+    llvm::Function* string_hash_helper = nullptr;
+    llvm::Value* hash                  = llvm::ConstantInt::get(i32_ty, 0);
+    for (std::shared_ptr<Expression const> const& key : keys) {
+      DBCOMPILER_EXPECTS(key != nullptr, "row hash key must not be null");
+      DataType const type = key->type();
+      DBCOMPILER_EXPECTS(
+        !type.nullable(), "nullable row-hash keys are not supported", NotImplementedError);
+      DataType::TypeId const type_id = type.type_id();
+      DBCOMPILER_EXPECTS(type_id == DataType::INT32 || type_id == DataType::INT64 ||
+                           type_id == DataType::DATE || type_id == DataType::DECIMAL64 ||
+                           type_id == DataType::STRING,
+                         "row-hash key type is not supported",
+                         NotImplementedError);
+      if (type_id == DataType::STRING) {
+        ColumnRefExpression const* column = dynamic_cast<ColumnRefExpression const*>(key.get());
+        DBCOMPILER_EXPECTS(
+          column != nullptr, "derived STRING row-hash keys are not supported", NotImplementedError);
+        if (string_hash_helper == nullptr) {
+          string_hash_helper = emit_string_key_hash_helper(module);
+        }
+        llvm::Value* string_word = access.emit_column_data(builder, *column);
+        llvm::Value* varlen_slot = access.emit_column_varlen_slot_ptr(builder, *column);
+        hash                     = builder.CreateCall(
+          string_hash_helper, {string_word, varlen_slot, hash}, "string_key_hash");
+      } else {
+        ExpressionCompiler compiler{builder, access};
+        llvm::Value* value = compiler.compile(*key);
+        hash               = emit_xxhash32_value(builder, context, value, hash);
+      }
+    }
+    builder.CreateRet(hash);
+  });
 }
 
 }  // namespace dbcompiler

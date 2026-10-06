@@ -18,22 +18,23 @@
 
 namespace dbcompiler {
 
-ExchangeSinkOperator::ExchangeSinkOperator(std::unique_ptr<ExchangePublication> publication)
+BroadcastGatherSinkOperator::BroadcastGatherSinkOperator(
+  std::unique_ptr<ExchangePublication> publication)
   : publication_{std::move(publication)}
 {
 }
 
-OperatorState ExchangeSinkOperator::execute(std::unique_ptr<Table> input,
-                                            std::unique_ptr<Table>& output,
-                                            rmm::cuda_stream_view,
-                                            rmm::device_async_resource_ref)
+OperatorState BroadcastGatherSinkOperator::execute(std::unique_ptr<Table> input,
+                                                   std::unique_ptr<Table>& output,
+                                                   rmm::cuda_stream_view,
+                                                   rmm::device_async_resource_ref)
 {
-  publication_->append(std::move(input));
+  publication_->append_to_all(std::move(input));
   output.reset();
   return OperatorState::finished;
 }
 
-void ExchangeSinkOperator::finalize(rmm::cuda_stream_view, rmm::device_async_resource_ref)
+void BroadcastGatherSinkOperator::finalize(rmm::cuda_stream_view, rmm::device_async_resource_ref)
 { publication_->finish(); }
 
 ExchangeSourceOperator::ExchangeSourceOperator(std::unique_ptr<ExchangeInput> input)

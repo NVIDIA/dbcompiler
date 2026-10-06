@@ -14,19 +14,21 @@
 
 #include "operator_blueprint.hpp"
 
+#include <dbcompiler/operator/shuffle.hpp>
+
 namespace dbcompiler {
 
-enum class ExchangePattern { broadcast, gather };
+enum class BroadcastGatherMode { broadcast, gather };
 
-class ExchangeSinkBlueprint : public OperatorBlueprint {
+class BroadcastGatherSinkBlueprint : public OperatorBlueprint {
  public:
-  ExchangeSinkBlueprint(ExchangePattern pattern, std::vector<PipelineId> dependencies);
+  BroadcastGatherSinkBlueprint(BroadcastGatherMode mode, std::vector<PipelineId> dependencies);
   bool is_pipeline_sink() const override { return true; }
   std::vector<PipelineId> execution_dependencies() const override { return dependencies_; }
   std::unique_ptr<Operator> make_operator(RunContext const& context) const override;
 
  private:
-  ExchangePattern pattern_;
+  BroadcastGatherMode mode_;
   std::vector<PipelineId> dependencies_;
 };
 
@@ -38,6 +40,37 @@ class ExchangeSourceBlueprint : public OperatorBlueprint {
 
  private:
   PipelineId producer_;
+};
+
+class HashShuffleSinkBlueprint : public OperatorBlueprint {
+ public:
+  HashShuffleSinkBlueprint(NvvmSource row_hash_source,
+                           SizeType tile_rows,
+                           std::vector<PipelineId> dependencies);
+  bool is_pipeline_sink() const override { return true; }
+  CodeContainer* code_container() override { return code_.get(); }
+  std::vector<PipelineId> execution_dependencies() const override { return dependencies_; }
+  InputRetention input_retention(SizeType) const override { return InputRetention::none; }
+  std::unique_ptr<Operator> make_operator(RunContext const& context) const override;
+
+ private:
+  std::unique_ptr<HashPartitionCodeContainer> code_;
+  SizeType tile_rows_;
+  std::vector<PipelineId> dependencies_;
+};
+
+class SplitShuffleSinkBlueprint : public OperatorBlueprint {
+ public:
+  explicit SplitShuffleSinkBlueprint(std::vector<PipelineId> dependencies)
+    : dependencies_{std::move(dependencies)}
+  {
+  }
+  bool is_pipeline_sink() const override { return true; }
+  std::vector<PipelineId> execution_dependencies() const override { return dependencies_; }
+  std::unique_ptr<Operator> make_operator(RunContext const& context) const override;
+
+ private:
+  std::vector<PipelineId> dependencies_;
 };
 
 class CollectBlueprint : public OperatorBlueprint {

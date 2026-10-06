@@ -944,6 +944,28 @@ NB_MODULE(_native, m)
     },
     "input"_a);
   m.def(
+    "hash_shuffle_node",
+    [](PyPlanNode const& input,
+       std::vector<PyExpression> const& keys,
+       std::vector<SizeType> preload_columns,
+       SizeType tile_rows) {
+      return PyPlanNode{std::make_shared<dbcompiler::ShuffleNode>(
+        input.node,
+        dbcompiler::HashPartitioner{unwrap_expressions(keys),
+                                    make_preload_config(std::move(preload_columns), tile_rows)})};
+    },
+    "input"_a,
+    "keys"_a,
+    "preload_columns"_a = std::vector<SizeType>{},
+    "tile_rows"_a       = dbcompiler::default_preload_tile_rows);
+  m.def(
+    "split_shuffle_node",
+    [](PyPlanNode const& input) {
+      return PyPlanNode{
+        std::make_shared<dbcompiler::ShuffleNode>(input.node, dbcompiler::SplitPartitioner{})};
+    },
+    "input"_a);
+  m.def(
     "gather_node",
     [](PyPlanNode const& input) {
       return PyPlanNode{std::make_shared<dbcompiler::GatherNode>(input.node)};

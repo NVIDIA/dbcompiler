@@ -369,7 +369,7 @@ TEST_F(ExchangeTest, ConcurrentPublicationAndReceiverWorkersEmitEveryChunkOnce)
   for (int worker = 0; worker < 4; ++worker) {
     publishers.push_back(std::async(std::launch::async, [&, worker] {
       for (int chunk = worker; chunk < 80; chunk += 4) {
-        (chunk % 2 == 0 ? first : second)->append(std::move(chunks[chunk]));
+        (chunk % 2 == 0 ? first : second)->append_to_all(std::move(chunks[chunk]));
       }
     }));
   }
@@ -404,6 +404,30 @@ TEST_F(ExchangeTest, ConcurrentPublicationAndReceiverWorkersEmitEveryChunkOnce)
     std::vector<int> expected(80);
     std::iota(expected.begin(), expected.end(), 0);
     EXPECT_EQ(values, expected);
+  }
+}
+
+TEST_F(ExchangeTest, TargetedPublicationDeliversEachChunkOnlyToItsReceiver)
+{
+  for (bool borrow : {true, false}) {
+    CUDAExchangeRuntime exchange{delivery_resources(), borrow};
+    StageCompletion completion;
+    std::array receivers{SizeType{0}, SizeType{1}};
+    auto publication = exchange.make_publication(17, 0, receivers, completion);
+    publication->append_to(0, table(0, {10, 11}));
+    publication->append_to(1, table(0, {20, 21, 22}));
+    EXPECT_THROW(publication->append_to(2, table(0, {30})), LogicError);
+    publication->finish();
+    completion.wait();
+
+    for (SizeType receiver : receivers) {
+      auto source = exchange.make_input(17, receiver);
+      auto chunk  = source->next(runtimes[receiver]->stream());
+      ASSERT_NE(chunk, nullptr);
+      EXPECT_EQ(read(*chunk, receiver),
+                receiver == 0 ? (std::vector<int>{10, 11}) : (std::vector<int>{20, 21, 22}));
+      EXPECT_EQ(source->next(runtimes[receiver]->stream()), nullptr);
+    }
   }
 }
 
@@ -445,7 +469,7 @@ TEST_F(ExchangeTest, BorrowedPositionDescriptorsArePrivateAndCopiesOutliveThePub
     StageCompletion completion;
     std::array receivers{SizeType{0}, SizeType{1}};
     auto publication = exchange.make_publication(9, 0, receivers, completion);
-    publication->append(borrow ? original->view() : std::move(original));
+    publication->append_to_all(borrow ? original->view() : std::move(original));
     publication->finish();
     completion.wait();
     std::array<std::unique_ptr<Table>, 2> received;

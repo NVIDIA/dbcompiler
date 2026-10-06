@@ -21,10 +21,10 @@
 
 namespace dbcompiler {
 
-/// Retains published chunks through a sink-owned endpoint. Routing is configured by its blueprint.
-class ExchangeSinkOperator : public Operator {
+/// Publishes each complete input chunk to every receiver configured for broadcast or gather.
+class BroadcastGatherSinkOperator : public Operator {
  public:
-  explicit ExchangeSinkOperator(std::unique_ptr<ExchangePublication> publication);
+  explicit BroadcastGatherSinkOperator(std::unique_ptr<ExchangePublication> publication);
   OperatorState execute(std::unique_ptr<Table> input,
                         std::unique_ptr<Table>& output,
                         rmm::cuda_stream_view stream,

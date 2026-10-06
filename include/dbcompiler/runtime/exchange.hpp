@@ -26,15 +26,19 @@ using ExchangeId = SizeType;
 /**
  * @brief Sink-owned publication of immutable chunks and their delivery state.
  *
- * append() may be called concurrently. finish() is called once after publishing workers stop.
- * The stage barrier completes producer GPU work and required delivery before any source reads.
- * This endpoint and all borrowed input owners survive delivery and every downstream borrowed read.
+ * append_to_all() and append_to() may be called concurrently. finish() is called once after
+ * publishing workers stop. The stage barrier completes producer GPU work and required delivery
+ * before any source reads. This endpoint and all borrowed input owners survive delivery and every
+ * downstream borrowed read.
  */
 class ExchangePublication {
  public:
-  virtual ~ExchangePublication()                    = default;
-  virtual void append(std::unique_ptr<Table> chunk) = 0;
-  virtual void finish()                             = 0;
+  virtual ~ExchangePublication() = default;
+  /// Publishes one chunk to every receiver configured for this producer.
+  virtual void append_to_all(std::unique_ptr<Table> chunk) = 0;
+  /// Publishes one chunk only to `receiver`, which must be configured for this producer.
+  virtual void append_to(SizeType receiver, std::unique_ptr<Table> chunk) = 0;
+  virtual void finish()                                                   = 0;
 };
 
 /**

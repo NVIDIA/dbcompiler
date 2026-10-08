@@ -10,6 +10,7 @@
  * its affiliates is strictly prohibited.
  */
 
+#include "compile_utilities.hpp"
 #include "test_utils.hpp"
 
 #include <dbcompiler/error.hpp>
@@ -175,7 +176,7 @@ TEST_F(FilterTest, AllRowsPass)
 {
   constexpr dbcompiler::SizeType num_rows = 1000;
   dbcompiler::FilterCodeContainer code(make_predicate("return true;"));
-  code.compile();
+  dbcompiler::test::compile(code);
   print_jit_timings("AllRowsPass", code.jit_timings());
   dbcompiler::FilterOperator filter(&code);
 
@@ -206,7 +207,7 @@ TEST_F(FilterTest, NoRowsPass)
 {
   constexpr dbcompiler::SizeType num_rows = 1000;
   dbcompiler::FilterCodeContainer code(make_predicate("return false;"));
-  code.compile();
+  dbcompiler::test::compile(code);
   print_jit_timings("NoRowsPass", code.jit_timings());
   dbcompiler::FilterOperator filter(&code);
 
@@ -233,7 +234,7 @@ TEST_F(FilterTest, EvenRows)
   dbcompiler::FilterCodeContainer code(
     make_predicate("auto const* col0 = static_cast<int const*>(slot_ptr(cols, 0u));\n"
                    "  return col0[global_idx] % 2 == 0;"));
-  code.compile();
+  dbcompiler::test::compile(code);
   print_jit_timings("EvenRows", code.jit_timings());
   dbcompiler::FilterOperator filter(&code);
 
@@ -271,7 +272,7 @@ TEST_F(FilterTest, SkipsNullsOnComparison)
                    "  if (v && !v[global_idx]) return false;\n"
                    "  auto const* c = static_cast<int const*>(slot_ptr(cols, 0u));\n"
                    "  return c[global_idx] > 500;"));
-  code.compile();
+  dbcompiler::test::compile(code);
   print_jit_timings("SkipsNullsOnComparison", code.jit_timings());
   dbcompiler::FilterOperator filter(&code);
 
@@ -308,7 +309,7 @@ TEST_F(FilterTest, IsNullKeepsOnlyNulls)
   dbcompiler::FilterCodeContainer code(
     make_predicate("auto const* v = static_cast<signed char const*>(slot_ptr(cols, 1u));\n"
                    "  return v && !v[global_idx];"));
-  code.compile();
+  dbcompiler::test::compile(code);
   print_jit_timings("IsNullKeepsOnlyNulls", code.jit_timings());
   dbcompiler::FilterOperator filter(&code);
 
@@ -347,7 +348,7 @@ TEST_F(FilterTest, NullableNoMaskFastPath)
                    "  if (v && !v[global_idx]) return false;\n"
                    "  auto const* c = static_cast<int const*>(slot_ptr(cols, 0u));\n"
                    "  return c[global_idx] > 500;"));
-  code.compile();
+  dbcompiler::test::compile(code);
   print_jit_timings("NullableNoMaskFastPath", code.jit_timings());
   dbcompiler::FilterOperator filter(&code);
 
@@ -397,7 +398,7 @@ TEST_F(FilterTest, InlineStringEquals)
                    "                       ((unsigned short)row_bytes[1] << 8);\n"
                    "  if (len != 3) return false;\n"
                    "  return row_bytes[2] == 'a' && row_bytes[3] == 'b' && row_bytes[4] == 'c';"));
-  code.compile();
+  dbcompiler::test::compile(code);
   print_jit_timings("InlineStringEquals", code.jit_timings());
   dbcompiler::FilterOperator filter(&code);
 
@@ -433,7 +434,7 @@ TEST_F(FilterTest, LongStringPrefix)
     "  unsigned long long offset = 0;\n"
     "  for (int b = 0; b < 6; ++b) offset |= ((unsigned long long)row_bytes[2 + b]) << (8 * b);\n"
     "  return varlen[offset] == 'A';"));
-  code.compile();
+  dbcompiler::test::compile(code);
   print_jit_timings("LongStringPrefix", code.jit_timings());
   dbcompiler::FilterOperator filter(&code);
 
@@ -479,7 +480,7 @@ TEST_F(FilterTest, MixedShortAndLong)
     "    first = varlen[offset];\n"
     "  }\n"
     "  return first == 'a';"));
-  code.compile();
+  dbcompiler::test::compile(code);
   print_jit_timings("MixedShortAndLong", code.jit_timings());
   dbcompiler::FilterOperator filter(&code);
 
@@ -510,7 +511,7 @@ TEST_F(FilterTest, EmptyAndMaxLen)
                    "  unsigned short len = (unsigned short)row_bytes[0] |\n"
                    "                       ((unsigned short)row_bytes[1] << 8);\n"
                    "  return len > 0 && len < 65535;"));
-  code.compile();
+  dbcompiler::test::compile(code);
   print_jit_timings("EmptyAndMaxLen", code.jit_timings());
   dbcompiler::FilterOperator filter(&code);
 
@@ -546,7 +547,7 @@ TEST_F(FilterTest, SimpleGreaterThanViaAst)
   dbcompiler::BinaryExpression predicate{dbcompiler::BinaryOperator::GREATER, col0, lit_500};
 
   dbcompiler::FilterCodeContainer code{make_ast_predicate(predicate)};
-  code.compile();
+  dbcompiler::test::compile(code);
   print_jit_timings("SimpleGreaterThanViaAst", code.jit_timings());
   dbcompiler::FilterOperator filter(&code);
 
@@ -587,7 +588,7 @@ TEST_F(FilterTest, StringLiteralEqualityViaAst)
   BinaryExpression predicate{BinaryOperator::LOGICAL_OR, status_equal, nation_equal};
 
   FilterCodeContainer code{make_ast_predicate(predicate, string_type)};
-  code.compile();
+  dbcompiler::test::compile(code);
   FilterOperator filter(&code);
   std::vector<std::unique_ptr<Column>> columns;
   columns.push_back(make_string_column({"F", "O", "SAUDI ARABIA", "SAUDI", "X"}, stream()));
@@ -611,7 +612,7 @@ TEST_F(FilterTest, StringContainsLiteralViaAst)
   StringMatchExpression predicate{column, {"green"}};
 
   FilterCodeContainer code{make_ast_predicate(predicate, string_type)};
-  code.compile();
+  dbcompiler::test::compile(code);
   FilterOperator filter(&code);
   std::vector<std::unique_ptr<Column>> columns;
   columns.push_back(test::make_string_column(
@@ -658,7 +659,7 @@ TEST_F(FilterTest, StringMatchMatchesReferenceAcrossAlignmentsAndAllocationBound
     auto column = std::make_shared<ColumnRefExpression>(0u, DataType{DataType::STRING});
     StringMatchExpression const predicate{column, segments};
     FilterCodeContainer code{make_ast_predicate(predicate, DataType{DataType::STRING})};
-    code.compile();
+    dbcompiler::test::compile(code);
     FilterOperator filter{&code};
     std::string const adjacent = std::accumulate(segments.begin(), segments.end(), std::string{});
     std::string const reversed = std::accumulate(segments.rbegin(), segments.rend(), std::string{});
@@ -745,7 +746,7 @@ TEST_F(FilterTest, NotStringMatchComposesWithShortCircuitAndInlineSubstring)
   auto negated = std::make_shared<UnaryExpression>(UnaryOperator::LOGICAL_NOT, match);
   BinaryExpression const predicate{BinaryOperator::LOGICAL_AND, prefix, negated};
   FilterCodeContainer code{make_ast_predicate(predicate, DataType{DataType::STRING})};
-  code.compile();
+  dbcompiler::test::compile(code);
   FilterOperator filter{&code};
   std::vector<std::unique_ptr<Column>> columns;
   columns.push_back(test::make_string_column(
@@ -776,7 +777,7 @@ TEST_F(FilterTest, StringStartsWithLiteralShortAndLongInputsViaShortCircuitAst)
   std::vector<ColumnDescriptor> const input_columns{ColumnDescriptor{.type = int32_type},
                                                     ColumnDescriptor{.type = string_type}};
   FilterCodeContainer code{emit_filter_bitcode(predicate, input_columns)};
-  code.compile();
+  dbcompiler::test::compile(code);
   FilterOperator filter(&code);
   std::vector<std::unique_ptr<Column>> columns;
   columns.push_back(make_int32_column({1, 1, 1, 0, 1, 1, 1}, stream()));
@@ -807,7 +808,7 @@ TEST_F(FilterTest, DecimalCastUpscalesIntegerAndDownscalesTowardZero)
   std::vector<ColumnDescriptor> const integer_input_columns{
     ColumnDescriptor{.type = DataType{DataType::INT32}}};
   FilterCodeContainer integer_code{emit_filter_bitcode(integer_predicate, integer_input_columns)};
-  integer_code.compile();
+  dbcompiler::test::compile(integer_code);
   FilterOperator integer_filter(&integer_code);
   std::vector<std::unique_ptr<Column>> integer_columns;
   integer_columns.push_back(make_int32_column({-5, 4, 5, 6}, stream()));
@@ -831,7 +832,7 @@ TEST_F(FilterTest, DecimalCastUpscalesIntegerAndDownscalesTowardZero)
   std::vector<ColumnDescriptor> const decimal_input_columns{
     ColumnDescriptor{.type = DataType{DataType::DECIMAL64, /*scale=*/4}}};
   FilterCodeContainer decimal_code{emit_filter_bitcode(decimal_predicate, decimal_input_columns)};
-  decimal_code.compile();
+  dbcompiler::test::compile(decimal_code);
   FilterOperator decimal_filter(&decimal_code);
   std::vector<std::unique_ptr<Column>> decimal_columns;
   decimal_columns.push_back(
@@ -861,7 +862,7 @@ TEST_F(FilterTest, StringEndsWithLiteralShortAndLongInputsViaShortCircuitAst)
   std::vector<ColumnDescriptor> const input_columns{ColumnDescriptor{.type = int32_type},
                                                     ColumnDescriptor{.type = string_type}};
   FilterCodeContainer code{emit_filter_bitcode(predicate, input_columns)};
-  code.compile();
+  dbcompiler::test::compile(code);
   FilterOperator filter(&code);
   std::vector<std::unique_ptr<Column>> columns;
   columns.push_back(make_int32_column({15, 15, 15, 15, 10, 15, 15}, stream()));
@@ -907,8 +908,8 @@ TEST_F(FilterTest, BoundedRangeViaAstDifferentialVsNvrtc)
 
   dbcompiler::FilterCodeContainer ast_code{make_ast_predicate(ast_predicate)};
   dbcompiler::FilterCodeContainer src_code{source_predicate};
-  ast_code.compile();
-  src_code.compile();
+  dbcompiler::test::compile(ast_code);
+  dbcompiler::test::compile(src_code);
   print_jit_timings("AstPath", ast_code.jit_timings());
   print_jit_timings("NvrtcPath", src_code.jit_timings());
 
@@ -959,7 +960,7 @@ TEST_F(FilterTest, SkipsNullsOnComparisonViaAst)
   dbcompiler::BinaryExpression predicate{dbcompiler::BinaryOperator::LOGICAL_AND, is_not_null, gt};
 
   dbcompiler::FilterCodeContainer code{make_ast_predicate(predicate, nullable_int32_type)};
-  code.compile();
+  dbcompiler::test::compile(code);
   print_jit_timings("SkipsNullsOnComparisonViaAst", code.jit_timings());
   dbcompiler::FilterOperator filter(&code);
 
@@ -998,7 +999,7 @@ TEST_F(FilterTest, IsNullKeepsOnlyNullsViaAst)
   dbcompiler::UnaryExpression predicate{dbcompiler::UnaryOperator::IS_NULL, col0};
 
   dbcompiler::FilterCodeContainer code{make_ast_predicate(predicate, nullable_int32_type)};
-  code.compile();
+  dbcompiler::test::compile(code);
   print_jit_timings("IsNullKeepsOnlyNullsViaAst", code.jit_timings());
   dbcompiler::FilterOperator filter(&code);
 
@@ -1045,7 +1046,7 @@ TEST_F(FilterTest, NullableNoMaskFastPathViaAst)
   dbcompiler::BinaryExpression predicate{dbcompiler::BinaryOperator::LOGICAL_AND, is_not_null, gt};
 
   dbcompiler::FilterCodeContainer code{make_ast_predicate(predicate, nullable_int32_type)};
-  code.compile();
+  dbcompiler::test::compile(code);
   print_jit_timings("NullableNoMaskFastPathViaAst", code.jit_timings());
   dbcompiler::FilterOperator filter(&code);
 
@@ -1084,11 +1085,11 @@ TEST_F(FilterTest, JitTimingsAstColdAndWarm)
   dbcompiler::BinaryExpression ast_predicate{dbcompiler::BinaryOperator::GREATER, col0, lit_500};
 
   dbcompiler::FilterCodeContainer ast_cold{make_ast_predicate(ast_predicate)};
-  ast_cold.compile();
+  dbcompiler::test::compile(ast_cold);
   print_jit_timings("AST cold", ast_cold.jit_timings());
 
   dbcompiler::FilterCodeContainer ast_warm{make_ast_predicate(ast_predicate)};
-  ast_warm.compile();
+  dbcompiler::test::compile(ast_warm);
   print_jit_timings("AST warm", ast_warm.jit_timings());
 }
 
@@ -1103,11 +1104,11 @@ TEST_F(FilterTest, JitTimingsNvrtcColdAndWarm)
     "  return col0[global_idx] > 500;");
 
   dbcompiler::FilterCodeContainer nvrtc_cold{src};
-  nvrtc_cold.compile();
+  dbcompiler::test::compile(nvrtc_cold);
   print_jit_timings("NVRTC cold", nvrtc_cold.jit_timings());
 
   dbcompiler::FilterCodeContainer nvrtc_warm{src};
-  nvrtc_warm.compile();
+  dbcompiler::test::compile(nvrtc_warm);
   print_jit_timings("NVRTC warm", nvrtc_warm.jit_timings());
 }
 
@@ -1145,11 +1146,11 @@ TEST_F(FilterTest, ChainedFiltersComposePositionList)
 
   dbcompiler::FilterCodeContainer code1(
     make_predicate(make_threshold_predicate(">", 100, /*has_pos_list=*/false)));
-  code1.compile();
+  dbcompiler::test::compile(code1);
   print_jit_timings("Chained.Stage1", code1.jit_timings());
   dbcompiler::FilterCodeContainer code2(
     make_predicate(make_threshold_predicate("<", 800, /*has_pos_list=*/true)));
-  code2.compile();
+  dbcompiler::test::compile(code2);
   print_jit_timings("Chained.Stage2", code2.jit_timings());
   dbcompiler::FilterOperator filter1(&code1);
   dbcompiler::FilterOperator filter2(&code2);
@@ -1206,7 +1207,7 @@ TEST_F(FilterTest, BitpackedColumnGlobalDecodeAndMaterialize)
   dbcompiler::FilterCodeContainer code(
     make_predicate("return decode_for_bitpack_slot_i32(cols, slot_ptr(cols, 0u), 0u, global_idx)\n"
                    "         % 5 == 0;"));
-  code.compile();
+  dbcompiler::test::compile(code);
   print_jit_timings("BitpackedColumnGlobalDecodeAndMaterialize", code.jit_timings());
   dbcompiler::FilterOperator filter(&code);
 
@@ -1256,7 +1257,7 @@ TEST_F(FilterTest, BitpackedColumnPreloadedDecode)
     "return decode_for_bitpack_slot_i32(\n"
     "           cols, preload_slot_ptr(cols, shared_base, 0u), 0u, local_idx) % 5 == 0;",
     /*preload_columns=*/{0u}));
-  code.compile();
+  dbcompiler::test::compile(code);
   print_jit_timings("BitpackedColumnPreloadedDecode", code.jit_timings());
   dbcompiler::FilterOperator filter(&code);
 
@@ -1342,7 +1343,7 @@ TEST_F(FilterTest, LinearInt32ColumnGlobalDecode)
   std::vector<int32_t> const col_data = declining_under_noise(num_rows);
   FilterCodeContainer code{make_linear_ast_predicate(
     DataType{DataType::INT32}, BinaryOperator::GREATER, LiteralExpression{threshold_value})};
-  code.compile();
+  dbcompiler::test::compile(code);
   print_jit_timings("LinearInt32ColumnGlobalDecode", code.jit_timings());
   FilterOperator filter(&code);
 
@@ -1377,7 +1378,7 @@ TEST_F(FilterTest, LinearInt32ColumnStagedDecode)
                                                      BinaryOperator::GREATER,
                                                      LiteralExpression{threshold_value},
                                                      /*preload_columns=*/{0u})};
-  code.compile();
+  dbcompiler::test::compile(code);
   print_jit_timings("LinearInt32ColumnStagedDecode", code.jit_timings());
   FilterOperator filter(&code);
 
@@ -1415,7 +1416,7 @@ TEST_F(FilterTest, LinearInt64ExactLineGlobalDecode)
 
   FilterCodeContainer code{make_linear_ast_predicate(
     DataType{DataType::INT64}, BinaryOperator::LESS, LiteralExpression::int64(threshold_value))};
-  code.compile();
+  dbcompiler::test::compile(code);
   print_jit_timings("LinearInt64ExactLineGlobalDecode", code.jit_timings());
   FilterOperator filter(&code);
 
@@ -1449,7 +1450,7 @@ TEST_F(FilterTest, PreloadedDenseColumn)
                    "    static_cast<int const*>(preload_slot_ptr(cols, shared_base, 0u));\n"
                    "  return col0[local_idx] > 500;",
                    /*preload_columns=*/{0u}));
-  code.compile();
+  dbcompiler::test::compile(code);
   print_jit_timings("PreloadedDenseColumn", code.jit_timings());
   dbcompiler::FilterOperator filter(&code, /*tile_rows=*/512);
 

@@ -16,6 +16,7 @@
 // The device pool is deliberately small so that eviction, pinning, and the give-up path are
 // reachable without allocating gigabytes.
 
+#include "compile_utilities.hpp"
 #include "test_utils.hpp"
 
 #include <dbcompiler/catalog.hpp>
@@ -58,6 +59,7 @@
 namespace {
 
 using namespace dbcompiler;
+using dbcompiler::test::compile_plan;
 using dbcompiler::test::read_column;
 using dbcompiler::test::read_strings;
 

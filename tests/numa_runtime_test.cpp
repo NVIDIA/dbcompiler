@@ -10,6 +10,8 @@
  * its affiliates is strictly prohibited.
  */
 
+#include "compile_utilities.hpp"
+
 #include <dbcompiler/catalog.hpp>
 #include <dbcompiler/error.hpp>
 #include <dbcompiler/io/io_cache.hpp>
@@ -40,6 +42,7 @@
 
 namespace {
 using namespace dbcompiler;
+using dbcompiler::test::compile_plan;
 
 void expect_physical_home(void const* pointer, CpuNumaNodeId home)
 {

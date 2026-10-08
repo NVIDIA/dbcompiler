@@ -34,7 +34,6 @@ limit 100;
 #include <dbcompiler/operator/result_emitter.hpp>
 #include <dbcompiler/operator/sort.hpp>
 #include <dbcompiler/plan/column_descriptor.hpp>
-#include <dbcompiler/runtime/compile.hpp>
 #include <dbcompiler/runtime/execute.hpp>
 #include <dbcompiler/table/table.hpp>
 #include <dbcompiler/types.hpp>
@@ -309,11 +308,11 @@ int main(int argc, char** argv)
       make_quantity_update(lineitem_descriptors(), 1),
       make_qualifying_extract_source(/*use_kv_together=*/false));
   }
-  dbcompiler::compile_in_parallel({&qualifying_filter_code,
-                                   &build_col0_code,
-                                   &orders_qualified_code,
-                                   &orders_customer_code,
-                                   qualifying_groupby_code.get()});
+  dbcompiler::queries::compile_in_parallel({&qualifying_filter_code,
+                                            &build_col0_code,
+                                            &orders_qualified_code,
+                                            &orders_customer_code,
+                                            qualifying_groupby_code.get()});
   auto const jit_end = std::chrono::steady_clock::now();
 
   std::unique_ptr<dbcompiler::JoinBuildConcatenateOperator> customer_holder;

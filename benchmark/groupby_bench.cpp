@@ -24,8 +24,8 @@ Usage: groupby_bench <n_rows> <bound> [num_runs]
 #include <dbcompiler/error.hpp>
 #include <dbcompiler/operator/global_groupby.hpp>
 #include <dbcompiler/plan/column_descriptor.hpp>
-#include <dbcompiler/runtime/compile.hpp>
 #include <dbcompiler/runtime/execute.hpp>
+#include <dbcompiler/runtime/jit_compile_service.hpp>
 #include <dbcompiler/table/column.hpp>
 #include <dbcompiler/table/table.hpp>
 #include <dbcompiler/types.hpp>
@@ -242,7 +242,8 @@ int main(int argc, char** argv)
       make_update_source(),
       make_extract_source(/*use_kv_together=*/false));
   }
-  dbcompiler::compile_in_parallel({global_code.get()});
+  dbcompiler::JitCompileService compile_service;
+  compile_service.submit({global_code.get()}).wait();
   auto const jit_end = std::chrono::steady_clock::now();
 
   std::unique_ptr<dbcompiler::Table> result;

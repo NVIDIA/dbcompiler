@@ -30,9 +30,8 @@ class Expression;
  * @brief Bitcode fragments and execution metadata for the local groupby phase.
  *
  * Each `NvvmSource` contains one device symbol, allowing each link unit to consume only the
- * fragments its kernel references and allowing identical fragments to be deduplicated. When a
- * predicate is fused into the groupby, `has_filter` is true and `filter_source` defines
- * `filter_predicate`; otherwise `filter_source` is empty.
+ * fragments its kernel references. When a predicate is fused into the groupby, `has_filter` is
+ * true and `filter_source` defines `filter_predicate`; otherwise `filter_source` is empty.
  *
  * `state_size` is the number of aggregate-state bytes allocated per group. The key index and type
  * vectors describe each output key; a derived fixed-width key uses `no_key_input_column` because

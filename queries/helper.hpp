@@ -246,4 +246,19 @@ template <typename Fn>
  */
 void report_run_timings(double jit_ms, std::vector<double> const& exec_ms);
 
+/**
+ * @brief Compiles code containers on a temporary JitCompileService and waits for them.
+ *
+ * The service uses the calling thread's current CUDA context, so the kernels load on its GPU. Its
+ * worker threads start in this call and stop before it returns.
+ *
+ * @param[in] containers  Containers to compile, each in `CompileState::not_compiled`.
+ * @param[in] num_threads Maximum number of worker threads. Zero, the default, uses
+ *                        `std::thread::hardware_concurrency()`.
+ *
+ * @throw LogicError if the calling thread has no current CUDA context or a container is invalid.
+ * @throw The first compilation or link failure, after every started step has finished.
+ */
+void compile_in_parallel(std::vector<CodeContainer*> const& containers, SizeType num_threads = 0);
+
 }  // namespace dbcompiler::queries

@@ -43,6 +43,35 @@ class TableStorageStats(TypedDict):
     columns: list[ColumnStorageStats]
 
 
+class LinkUnitTimings(TypedDict):
+    """How long one link unit of a compiled query took to compile and link, and where it comes from.
+
+    A link unit is one nvJitLink invocation. Each operator that runs generated code owns one code
+    container, which holds one or more link units.
+    """
+
+    container_idx: int
+    """Index of the unit's container among the query's containers, by pipeline then operator."""
+    pipeline_idx: int
+    """Pipeline of the operator that owns the container, in execution order."""
+    operator_idx: int
+    """Position of that operator within its pipeline, where 0 is the pipeline's source."""
+    unit_idx: int
+    """Position of the unit within its container."""
+    kernel_names: list[str]
+    """Precompiled kernel objects the unit links, such as ``"project_kernel"``."""
+    compile_ms: float
+    """Sum of the unit's fragment compile times. Fragments may compile in parallel."""
+    fatbin_load_ms: float
+    jitlink_ms: float
+    """Elapsed time of the unit's nvJitLink call."""
+    module_load_ms: float
+    """Time spent loading the linked code, summed over the GPUs it was loaded on."""
+    ltoir_size: int
+    kernel_object_size: int
+    cubin_size: int
+
+
 class _ArrowDeviceArrayCapsules:
     """Minimal producer of the Arrow C device data interface PyCapsule protocol."""
 
@@ -134,6 +163,17 @@ class CompiledQuery:
         self._session = session
         self._core = core
 
+    @property
+    def link_timings(self) -> list[LinkUnitTimings]:
+        """How long each link unit took to compile and link, ordered by container and then unit.
+
+        A query cannot finish compiling before its slowest link, so the largest ``jitlink_ms`` is
+        a lower bound on its compile latency. The entries are durations of work, not a schedule.
+        A container's units may link in parallel, so summing entries gives host CPU time rather
+        than elapsed time.
+        """
+        return self._core.link_timings
+
     def execute(
         self,
         num_threads: int | None = None,
@@ -177,11 +217,43 @@ class CompiledQuery:
         )
 
 
-class Session:
-    """Owns a catalog, shared host pools per CPU NUMA node, and a GPURuntime per enabled GPU.
+class PendingQuery:
+    """A plan whose GPU code is still compiling, returned by :meth:`Session.compile_async`.
 
-    Each runtime owns its device pool, input cache, streams, and reusable host workers. Results and
-    exported cudf data retain the native resources they need after the session is released.
+    Compilation continues on the session's compile threads without any help from the caller. Call
+    ``result`` to wait for it and get the :class:`CompiledQuery`. Dropping a pending query without
+    calling ``result`` blocks until its compilation finishes and discards the outcome.
+    """
+
+    __slots__ = ("_session", "_core")
+
+    def __init__(self, session: Session, core):
+        self._session = session
+        self._core = core
+
+    def done(self) -> bool:
+        """Returns whether compilation has finished, successfully or not, without waiting."""
+        return self._core.done()
+
+    def result(self) -> CompiledQuery:
+        """Waits for compilation, loads the code on every enabled GPU, and returns the query.
+
+        Other Python threads keep running while this waits. Unlike
+        ``concurrent.futures.Future.result``, this can be called only once, even if compilation
+        failed.
+
+        Raises:
+            RuntimeError: If compiling or linking failed, or if the query was already retrieved.
+        """
+        return CompiledQuery(self._session, self._core.result())
+
+
+class Session:
+    """Owns a catalog, shared host pools per CPU NUMA node, and a GPURuntime per enabled GPU, and
+    a JIT compile service.
+
+    Results and exported cudf data retain the native resources they need after the session is
+    released.
     """
 
     __slots__ = ("_core",)
@@ -193,6 +265,7 @@ class Session:
         *,
         use_rmm_pool: bool = False,
         gpus: Iterable[int] | None = None,
+        compile_threads: int | None = None,
     ):
         """Configure the device-memory pool and input-cache budget.
 
@@ -208,12 +281,22 @@ class Session:
             gpus: Identical CUDA devices to enable, with mutual peer capability. Defaults to the
                 current device. Budgets apply separately to each GPU. Compilation links once and
                 prepares the same binary on every enabled GPU.
+            compile_threads: Maximum number of host threads that compile and link this session's
+                plans. Every pending compilation of the session shares them. Defaults to one per
+                hardware thread.
         """
+        if isinstance(compile_threads, bool) or (
+            compile_threads is not None and not isinstance(compile_threads, int)
+        ):
+            raise TypeError("compile_threads must be a positive integer or None")
+        if compile_threads is not None and compile_threads <= 0:
+            raise ValueError("compile_threads must be a positive integer or None")
         self._core = dbcompiler._native.Session(
             pool_percent_of_total_memory,
             device_cache_percent_of_pool,
             use_rmm_pool,
             None if gpus is None else list(gpus),
+            0 if compile_threads is None else compile_threads,
         )
 
     @property
@@ -317,6 +400,21 @@ class Session:
         """
         return self._core.table_storage_stats(table_name)
 
+    def compile_async(self, plan: PlanNode) -> PendingQuery:
+        """Starts compiling ``plan`` to GPU code and returns without waiting for the code.
+
+        The plan is validated and lowered before this returns, so a malformed plan raises here.
+        Compiling and linking, which take nearly all of the time, continue on the session's
+        compile threads. One Python thread can therefore keep several plans compiling at once.
+
+        Raises:
+            RuntimeError: If the plan does not match the registered schemas, for example because
+                it reads a column that its table does not have.
+            NotImplementedError: If the plan uses a node or column encoding that cannot be
+                compiled yet.
+        """
+        return PendingQuery(self, dbcompiler._native.compile_plan_async(self._core, plan._native))
+
     def compile(self, plan: PlanNode) -> CompiledQuery:
-        """Lowers ``plan`` to JIT-compiled GPU code (see ``compile_plan`` in the C++ driver)."""
-        return CompiledQuery(self, dbcompiler._native.compile_plan(self._core, plan._native))
+        """Compiles ``plan`` to GPU code and waits for it, like ``compile_async(plan).result()``."""
+        return self.compile_async(plan).result()

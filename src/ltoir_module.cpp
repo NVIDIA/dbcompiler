@@ -212,7 +212,7 @@ std::string dump_failed_source(std::string const& source, char const* program_na
     std::filesystem::path const directory = std::filesystem::temp_directory_path(error);
     if (error) { return "<no temporary directory: " + error.message() + ">"; }
     // Program names repeat across containers (`row_hash.cu`, `aggregate_update.cu`, ...), and
-    // `compile_in_parallel` compiles them from several threads of one process, so the pid alone
+    // `JitCompileService` compiles them from several threads of one process, so the pid alone
     // does not make the path unique. Two fragments failing at once would otherwise overwrite each
     // other and report source belonging to the wrong one, which is worse than no dump at all.
     static std::atomic<unsigned int> next_dump_sequence{0};
@@ -653,15 +653,12 @@ LTOIRModule::LTOIRModule(std::vector<LTOIRFragment> const& ltoir_fragments,
   auto const jitlink_end = std::chrono::steady_clock::now();
 
   // Sum host work across fragments rather than measuring wall time. Parallel compilation can make
-  // this total exceed elapsed time; cache hits contribute zero so each distinct compile is charged
-  // only to its producer.
-  double compile_ms        = 0.0;
-  size_t ltoir_size        = 0;
-  size_t deduped_fragments = 0;
+  // this total exceed elapsed time.
+  double compile_ms = 0.0;
+  size_t ltoir_size = 0;
   for (auto const& ltoir_fragment : ltoir_fragments) {
     compile_ms += ltoir_fragment.compile_ms;
     ltoir_size += ltoir_fragment.data.size();
-    if (ltoir_fragment.deduped) { ++deduped_fragments; }
   }
   size_t kernel_object_size = 0;
   for (auto const& kd : kernel_data) {
@@ -676,7 +673,6 @@ LTOIRModule::LTOIRModule(std::vector<LTOIRFragment> const& ltoir_fragments,
                      .ltoir_size         = ltoir_size,
                      .kernel_object_size = kernel_object_size,
                      .cubin_size         = cubin_size,
-                     .deduped_fragments  = deduped_fragments,
                      .link_count         = 1};
   int device      = 0;
   DBCOMPILER_CUDA_TRY(cudaGetDevice(&device));

@@ -12,6 +12,7 @@
 
 #include "../src/runtime/concrete_operator_blueprints.hpp"
 #include "../src/runtime/plan_lowering.hpp"
+#include "compile_utilities.hpp"
 #include "test_utils.hpp"
 
 #include <dbcompiler/catalog.hpp>
@@ -37,6 +38,7 @@
 namespace {
 
 using namespace dbcompiler;
+using dbcompiler::test::compile_plan;
 using dbcompiler::test::copy_host_to_device;
 using dbcompiler::test::make_int32_column;
 using dbcompiler::test::make_int64_column;

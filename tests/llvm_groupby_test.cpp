@@ -17,6 +17,7 @@
 // (staged + decoded). It also covers position-list-backed STRING keys whose StringView words must
 // be gathered after resolving their row indices.
 
+#include "compile_utilities.hpp"
 #include "test_utils.hpp"
 
 #include <dbcompiler/llvm/groupby.hpp>
@@ -102,7 +103,7 @@ class LlvmGroupbyTest : public dbcompiler::test::TestWithRmm {
                                    std::move(bitcode.update_source),
                                    std::move(bitcode.extract_source),
                                    use_preagg};
-    code.compile();
+    dbcompiler::test::compile(code);
     // Small tile (128 rows) so modest inputs still span several tiles (local_idx != global_idx).
     LocalGroupbyOperator op(&code,
                             bitcode.state_size,
@@ -147,7 +148,7 @@ class LlvmGroupbyTest : public dbcompiler::test::TestWithRmm {
                                    std::move(bitcode.init_source),
                                    std::move(bitcode.update_source),
                                    std::move(bitcode.extract_source)};
-    code.compile();
+    dbcompiler::test::compile(code);
     LocalGroupbyOperator op(&code,
                             bitcode.state_size,
                             bitcode.key_input_column_indices,
@@ -192,7 +193,7 @@ class LlvmGroupbyTest : public dbcompiler::test::TestWithRmm {
                                          std::move(local_bitcode.init_source),
                                          std::move(local_bitcode.update_source),
                                          std::move(local_bitcode.extract_source)};
-    local_code.compile();
+    dbcompiler::test::compile(local_code);
     LocalGroupbyOperator local_op(&local_code,
                                   local_bitcode.state_size,
                                   local_bitcode.key_input_column_indices,
@@ -210,7 +211,7 @@ class LlvmGroupbyTest : public dbcompiler::test::TestWithRmm {
                                               GlobalGroupbyInputMode::merge_partials);
     std::unique_ptr<GlobalGroupbyCodeContainer> global_code =
       make_global_groupby_code(global_bitcode);
-    global_code->compile();
+    dbcompiler::test::compile(*global_code);
     GlobalGroupbyResultOperator global_op(global_code.get(),
                                           global_bitcode.state_size,
                                           global_bitcode.key_input_column_indices,
@@ -263,7 +264,7 @@ class LlvmGroupbyTest : public dbcompiler::test::TestWithRmm {
     auto bitcode                                      = emit_global_groupby(
       keys, aggregates, input_columns, global_preload, GlobalGroupbyInputMode::fold_rows);
     std::unique_ptr<GlobalGroupbyCodeContainer> code = make_global_groupby_code(bitcode);
-    code->compile();
+    dbcompiler::test::compile(*code);
     GlobalGroupbyResultOperator op(code.get(),
                                    bitcode.state_size,
                                    bitcode.key_input_column_indices,
@@ -322,7 +323,7 @@ class LlvmGroupbyTest : public dbcompiler::test::TestWithRmm {
     GlobalGroupbyBitcode bitcode = emit_global_groupby(
       keys, aggregates, input_columns, global_preload, GlobalGroupbyInputMode::fold_rows);
     std::unique_ptr<GlobalGroupbyCodeContainer> code = make_global_groupby_code(bitcode);
-    code->compile();
+    dbcompiler::test::compile(*code);
     GlobalGroupbyResultOperator op(code.get(),
                                    bitcode.state_size,
                                    bitcode.key_input_column_indices,

@@ -10,6 +10,7 @@
  * its affiliates is strictly prohibited.
  */
 
+#include "compile_utilities.hpp"
 #include "test_utils.hpp"
 
 #include <dbcompiler/compression/rle.hpp>
@@ -95,7 +96,7 @@ class TmaPreloadTest : public dbcompiler::test::TestWithRmm {
         dbcompiler::NvrtcSource{sum_merge_source, "aggregate_merge.cu"},
         dbcompiler::NvrtcSource{sum_extract_source, "aggregate_extract.cu"});
     }
-    code->compile();
+    dbcompiler::test::compile(*code);
 
     dbcompiler::ReduceOperator reduce(code.get(),
                                       sizeof(int64_t),

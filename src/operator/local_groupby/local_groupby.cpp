@@ -368,8 +368,8 @@ void LocalGroupbyCodeContainer::add_preagg_units(std::vector<NvrtcSource> mappin
 }
 
 // The dict aggregate kernel references the same aggregate fragments as preagg_aggregate_kernel but
-// links in its own unit, so containers whose operators can never take the dict fast path skip its
-// link entirely. compile_in_parallel's fragment cache compiles the shared fragments only once.
+// links in its own unit. Containers whose operators can never take the dict fast path skip that
+// link entirely.
 void LocalGroupbyCodeContainer::add_dict_preagg_unit(std::vector<NvrtcSource> nvrtc_sources,
                                                      std::vector<NvvmSource> nvvm_sources,
                                                      bool has_filter)

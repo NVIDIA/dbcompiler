@@ -20,9 +20,12 @@
 #include <rmm/mr/per_device_resource.hpp>
 #include <rmm/resource_ref.hpp>
 
+#include <atomic>
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <optional>
+#include <string>
 #include <vector>
 
 namespace dbcompiler {
@@ -122,27 +125,34 @@ class Operator {
 };
 
 class CodeContainer;
-class FragmentCache;
+class JitCompileService;
 
-// Forward-declare here to be the friend of LinkUnit and CodeContainer. See runtime/compile.hpp
-// for the documentation.
-void compile_in_parallel(std::vector<CodeContainer*> const& containers, SizeType num_threads);
+/**
+ * @brief Where a code container is in its one-time compilation.
+ *
+ * Every container starts not compiled. Submitting it to a `JitCompileService` makes it compiling.
+ * When the submission finishes, the container becomes compiled if every one of its link units
+ * linked, and failed otherwise. Both outcomes are final, so a failed container cannot be submitted
+ * again.
+ */
+enum class CompileState : std::uint8_t { not_compiled, compiling, compiled, failed };
 
 /**
  * @brief Represents one nvJitLink invocation where the JIT fragments and kernel objects are linked
  * into one CUDA module.
  *
- * This class is the schedulable unit of JIT compilation. The constructor only captures the inputs
- * and compile() does the work, exactly once. Distinct units may compile concurrently on different
- * host threads. Units are created and owned by a CodeContainer via add_link_unit().
+ * This class is the schedulable unit of JIT compilation. The constructor only captures the inputs.
+ * A `JitCompileService` later compiles the sources and links the unit, exactly once, and distinct
+ * units may compile concurrently on different worker threads. Units are created and owned by a
+ * CodeContainer via add_link_unit().
  */
 class LinkUnit {
  public:
   /**
    * @brief Resolves kernel handles from the freshly linked module.
    *
-   * Runs exactly once, before the unit is marked compiled, on whichever thread performs the
-   * unit's link (a worker thread under compile_in_parallel()).
+   * Runs exactly once, before the unit is marked compiled, on the compile service worker that
+   * links the unit.
    */
   using ResolveFn = std::function<void(LTOIRModule const&)>;
 
@@ -164,40 +174,50 @@ class LinkUnit {
   LinkUnit(LinkUnit&&)                 = delete;
   LinkUnit& operator=(LinkUnit&&)      = delete;
 
-  /**
-   * @brief Compiles, links, and resolves this unit on the calling thread.
-   *
-   * Sources are compiled one at a time without a fragment cache, so duplicate inputs are compiled
-   * independently. Linking begins after every source has compiled. Requires a current CUDA context
-   * and throws `LogicError` if the unit is already compiled.
-   */
-  void compile();
+ private:
+  // The container prepares the unit and reads its timings. The compile service compiles the
+  // sources, links the unit, and checks the outcome.
+  friend class CodeContainer;
+  friend class JitCompileService;
 
-  /// Prepares device-specific modules and handles without compiling or linking again.
+  /**
+   * @brief Makes the unit's kernels launchable on `device` without compiling or linking again.
+   *
+   * This is mainly useful for multi-GPU. A loaded CUmodule and the CUfunction handles inside it
+   * belong to one GPU's CUDA context and can't be launched on another GPU.
+   *
+   * Preparing a device that is already prepared does nothing. The calling thread's current device
+   * is restored before returning.
+   *
+   * @param[in] device GPU on which to load the linked module and resolve the kernel handles.
+   *
+   * @throw LogicError if the unit has not been compiled.
+   * @throw NotImplementedError if `device` has a different architecture than the compiling GPU.
+   */
   void prepare(GPUDeviceId device) const;
 
   /**
-   * @brief Returns true once the unit is linked and resolved.
+   * @brief Reports whether the unit has finished compiling.
+   *
+   * @return True once the unit is linked and its resolve hook has run, false before that.
    */
   [[nodiscard]] bool is_compiled() const;
 
   /**
-   * @brief Returns the JIT compilation timing breakdown. Only valid once compiled.
+   * @brief Reports how long each phase of compiling and linking this unit took.
+   *
+   * @pre The unit is compiled, as reported by `is_compiled()`.
+   *
+   * @return The JIT compilation timing breakdown of this unit.
    */
   [[nodiscard]] JitTimings jit_timings() const;
-
- private:
-  // compile_in_parallel drives the per-source tasks below directly instead of calling compile().
-  friend void compile_in_parallel(std::vector<CodeContainer*> const& containers,
-                                  SizeType num_threads);
 
   // One task is created for each captured NVRTC or libNVVM source.
   [[nodiscard]] SizeType num_compile_tasks() const;
 
-  // Compiles source `task_idx` into the linker representation required by the active JIT mode.
-  // Distinct indices write to distinct fragment slots and may run concurrently. A non-null cache
-  // shares byte-identical inputs; a null cache always compiles the source.
-  void run_compile_task(SizeType task_idx, FragmentCache* fragment_cache);
+  // Compiles source `task_idx` into LTO-IR in the LTO mode, and SASS in the No-LTO mode.
+  // Distinct indices write to distinct fragment slots and may run concurrently.
+  void run_compile_task(SizeType task_idx);
 
   // Links the compiled fragments with the active kernel representations, loads the CUDA module,
   // and invokes the resolve hook. All compile tasks must be complete, and the calling thread must
@@ -221,9 +241,8 @@ class LinkUnit {
  * handles into the derived container. A derived container also records and is the authority for the
  * set of columns to TMA-preload into the shared tile.
  *
- * The compilation must be run exactly once. There are two ways to compile a code container.
- * Accessors do not guard against use before compilation. `compile()` runs the compilation serially,
- * while compile_in_parallel() (runtime/compile.hpp) runs the compilation and linking in parallel.
+ * A container is compiled once, by submitting it to a `JitCompileService`
+ * (runtime/jit_compile_service.hpp), and `compile_state()` reports how far that got.
  */
 class CodeContainer {
  public:
@@ -233,27 +252,57 @@ class CodeContainer {
   CodeContainer& operator=(CodeContainer const&) = delete;
 
   /**
-   * @brief Compiles every link unit serially on the calling thread.
+   * @brief Makes the container's kernels launchable on `device` without compiling or linking
+   * again.
    *
-   * Units do not share a fragment cache, so duplicate inputs are compiled independently. Requires
-   * a current CUDA context and throws `LogicError` if any unit is already compiled. Distinct
-   * containers may be compiled concurrently on separate host threads.
+   * This is mainly useful for multi-GPU. A loaded CUmodule and the CUfunction handles inside it
+   * belong to one GPU's CUDA context and can't be launched on another GPU.
+   *
+   * Preparing a device that is already prepared does nothing. The calling thread's current device
+   * is restored before returning.
+   *
+   * @param[in] device GPU on which to load every link unit's module and resolve the kernel handles.
+   *
+   * @throw LogicError if the container has not been compiled.
+   * @throw NotImplementedError if `device` has a different architecture than the compiling GPU.
    */
-  void compile();
-
-  /// Prepares device-specific modules and handles without compiling or linking again.
   void prepare(GPUDeviceId device) const;
 
   /**
-   * @brief Returns true once every link unit is compiled.
+   * @brief Returns where the container is in its compilation.
+   *
+   * Safe to call while the container is compiling.
+   */
+  [[nodiscard]] CompileState compile_state() const;
+
+  /**
+   * @brief Returns true once the container is compiled, which means that every link unit linked.
    */
   [[nodiscard]] bool is_compiled() const;
 
   /**
-   * @brief Returns the JIT compilation timing breakdown, summed over the link units. Only valid
-   * once compiled.
+   * @brief Returns the JIT compilation timing breakdown, summed over the link units.
+   *
+   * @throw LogicError if the container is not compiled.
    */
   [[nodiscard]] JitTimings jit_timings() const;
+
+  /**
+   * @brief Returns the JIT compilation timing breakdown of each link unit, in the order the units
+   * were added.
+   *
+   * @throw LogicError if the container is not compiled.
+   */
+  [[nodiscard]] std::vector<JitTimings> unit_timings() const;
+
+  /**
+   * @brief Returns the names of the precompiled kernel objects that each link unit links, in the
+   * order the units were added.
+   *
+   * The names, such as "project_kernel", tell which kind of operator a unit's code belongs to. The
+   * outer vector lines up with `unit_timings()`, and the names are available before compilation.
+   */
+  [[nodiscard]] std::vector<std::vector<std::string>> unit_kernel_names() const;
 
  protected:
   CodeContainer() = default;
@@ -263,17 +312,17 @@ class CodeContainer {
    *
    * See LinkUnit::ResolveFn for the resolve hook's contract.
    */
-  LinkUnit& add_link_unit(std::vector<NvrtcSource> nvrtc_sources,
-                          std::vector<NvvmSource> nvvm_sources,
-                          std::vector<KernelObject> kernel_objects,
-                          LinkUnit::ResolveFn resolve);
+  void add_link_unit(std::vector<NvrtcSource> nvrtc_sources,
+                     std::vector<NvvmSource> nvvm_sources,
+                     std::vector<KernelObject> kernel_objects,
+                     LinkUnit::ResolveFn resolve);
 
  private:
-  // compile_in_parallel schedules units_ directly instead of calling compile().
-  friend void compile_in_parallel(std::vector<CodeContainer*> const& containers,
-                                  SizeType num_threads);
+  // JitCompileService claims the container, schedules its units, and records the outcome.
+  friend class JitCompileService;
 
   std::vector<std::unique_ptr<LinkUnit>> units_;
+  std::atomic<CompileState> state_{CompileState::not_compiled};
 };
 
 }  // namespace dbcompiler

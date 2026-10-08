@@ -224,7 +224,7 @@ add_library(dbcompiler
   src/operator/reduce/reduce.cpp
   src/primitive/concatenate.cu
   src/primitive/hash_map.cpp
-  src/runtime/compile.cpp
+  src/runtime/jit_compile_service.cpp
   src/runtime/driver.cpp
   src/runtime/query_execution.cpp
   src/runtime/execute.cpp
@@ -235,7 +235,6 @@ add_library(dbcompiler
   src/runtime/numa_node_runtime.cpp
   src/runtime/scan_work_queue.cpp
   src/utilities/cpu_affinity.cpp
-  src/runtime/fragment_cache.cpp
   src/runtime/concrete_operator_blueprints.cpp
   src/runtime/plan_lowering.cpp
   src/runtime/thp_host_memory_resource.cpp

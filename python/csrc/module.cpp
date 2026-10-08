@@ -150,8 +150,9 @@ dbcompiler::TmaPreloadConfig make_preload_config(std::vector<SizeType> preload_c
 
 /// Shared with result handles and Arrow release callbacks, independently of Python object lifetime.
 struct SessionResources {
-  explicit SessionResources(std::vector<std::shared_ptr<dbcompiler::GPURuntime>> selected)
-    : runtimes{std::move(selected)}
+  SessionResources(std::vector<std::shared_ptr<dbcompiler::GPURuntime>> selected,
+                   SizeType compile_threads)
+    : runtimes{std::move(selected)}, compile_service{compile_threads}
   {
   }
 
@@ -172,6 +173,7 @@ struct SessionResources {
 
   std::vector<std::shared_ptr<dbcompiler::GPURuntime>> runtimes;
   dbcompiler::Catalog catalog;
+  dbcompiler::JitCompileService compile_service;
 };
 
 /// Python's session owns a catalog and shared host storage plus one core runtime per selected GPU.
@@ -180,7 +182,8 @@ class Session {
   Session(int32_t pool_percent_of_total_memory,
           int32_t device_cache_percent_of_pool,
           bool use_rmm_pool,
-          std::optional<std::vector<int>> const& gpus)
+          std::optional<std::vector<int>> const& gpus,
+          SizeType compile_threads)
   {
     std::vector<dbcompiler::GPUDeviceId> devices;
     if (gpus.has_value()) {
@@ -195,7 +198,7 @@ class Session {
     dbcompiler::GPURuntimeOptions const options{
       pool_percent_of_total_memory, device_cache_percent_of_pool, use_rmm_pool};
     resources_ = std::shared_ptr<SessionResources>{
-      new SessionResources{dbcompiler::GPURuntime::create_group(devices, options)},
+      new SessionResources{dbcompiler::GPURuntime::create_group(devices, options), compile_threads},
       [](SessionResources* resources) {
         rmm::cuda_set_device_raii const guard{
           rmm::cuda_device_id{resources->runtimes.front()->device().value}};
@@ -234,6 +237,8 @@ class Session {
   [[nodiscard]] std::shared_ptr<SessionResources> resources() const { return resources_; }
   [[nodiscard]] auto const& runtimes() const { return resources_->runtimes; }
   [[nodiscard]] dbcompiler::Catalog const& catalog() const { return resources_->catalog; }
+  [[nodiscard]] dbcompiler::JitCompileService& compile_service() const
+  { return resources_->compile_service; }
 
   void register_table(std::string const& table_name,
                       std::vector<dbcompiler::CatalogColumnSchema> schema)
@@ -360,6 +365,19 @@ struct PyTable {
 /// Move-only wrapper so the bound class follows the same wrapper pattern as the other bindings.
 struct PyCompiledQuery {
   dbcompiler::CompiledQuery query;
+};
+
+/**
+ * @brief A compilation that Python has not retrieved yet.
+ *
+ * Holding the session's resources keeps its compile service and GPUs alive until `result` prepares
+ * the code, even if the Python session is released first. `retrieved` is checked and set while the
+ * GIL is held, so two threads calling `result` at once cannot both reach `PendingQuery::get`.
+ */
+struct PyPendingQuery {
+  std::shared_ptr<SessionResources> session;
+  dbcompiler::PendingQuery pending;
+  bool retrieved = false;
 };
 
 /**
@@ -1077,11 +1095,13 @@ NB_MODULE(_native, m)
 
   // ----------------------------------------------------------------------------- Session / query
   nb::class_<Session>(m, "Session")
-    .def(nb::init<int32_t, int32_t, bool, std::optional<std::vector<int>> const&>(),
+    // A compile_threads of zero uses one compile thread per hardware thread.
+    .def(nb::init<int32_t, int32_t, bool, std::optional<std::vector<int>> const&, SizeType>(),
          "pool_percent_of_total_memory"_a = 90,
          "device_cache_percent_of_pool"_a = 80,
          "use_rmm_pool"_a                 = false,
-         "gpus"_a.none()                  = nb::none())
+         "gpus"_a.none()                  = nb::none(),
+         "compile_threads"_a              = 0)
     .def_prop_ro("gpus", &Session::gpus)
     .def(
       "cache_stats",
@@ -1213,13 +1233,49 @@ NB_MODULE(_native, m)
       "gpus"_a.none()                = nb::none(),
       "num_instances"_a.none()       = nb::none(),
       "num_hash_partitions"_a.none() = nb::none(),
-      nb::call_guard<nb::gil_scoped_release>());
+      nb::call_guard<nb::gil_scoped_release>())
+    .def_prop_ro("link_timings", [](PyCompiledQuery const& self) {
+      nb::list entries;
+      for (dbcompiler::LinkUnitTimings const& link_unit : self.query.link_unit_timings()) {
+        nb::dict entry;
+        entry["container_idx"]      = link_unit.container_idx;
+        entry["pipeline_idx"]       = link_unit.pipeline_idx;
+        entry["operator_idx"]       = link_unit.operator_idx;
+        entry["unit_idx"]           = link_unit.unit_idx;
+        entry["kernel_names"]       = link_unit.kernel_names;
+        entry["compile_ms"]         = link_unit.timings.compile_ms;
+        entry["fatbin_load_ms"]     = link_unit.timings.fatbin_load_ms;
+        entry["jitlink_ms"]         = link_unit.timings.jitlink_ms;
+        entry["module_load_ms"]     = link_unit.timings.module_load_ms;
+        entry["ltoir_size"]         = link_unit.timings.ltoir_size;
+        entry["kernel_object_size"] = link_unit.timings.kernel_object_size;
+        entry["cubin_size"]         = link_unit.timings.cubin_size;
+        entries.append(std::move(entry));
+      }
+      return entries;
+    });
 
+  nb::class_<PyPendingQuery>(m, "PendingQuery")
+    .def("done", [](PyPendingQuery const& self) { return self.pending.is_ready(); })
+    .def("result", [](PyPendingQuery& self) {
+      DBCOMPILER_EXPECTS(!self.retrieved, "PendingQuery.result: the query was already retrieved");
+      self.retrieved = true;
+      nb::gil_scoped_release release;
+      return PyCompiledQuery{self.pending.get()};
+    });
+
+  // Lowering runs before this returns, so plan errors are raised here. Compiling and linking
+  // continue on the session's compile service.
   m.def(
-    "compile_plan",
+    "compile_plan_async",
     [](Session& session, PyPlanNode const& plan) {
-      return PyCompiledQuery{
-        dbcompiler::compile_plan(*plan.node, session.catalog(), session.runtimes())};
+      std::vector<dbcompiler::GPUDeviceId> devices;
+      for (auto const& runtime : session.runtimes()) {
+        devices.push_back(runtime->device());
+      }
+      return PyPendingQuery{session.resources(),
+                            dbcompiler::compile_plan_async(
+                              *plan.node, session.catalog(), devices, session.compile_service())};
     },
     "session"_a,
     "plan"_a,

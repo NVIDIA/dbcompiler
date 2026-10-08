@@ -16,6 +16,7 @@
 #include <dbcompiler/ltoir_module.hpp>
 #include <dbcompiler/plan/base.hpp>
 #include <dbcompiler/runtime/device_input_cache.hpp>
+#include <dbcompiler/runtime/jit_compile_service.hpp>
 #include <dbcompiler/table/table.hpp>
 #include <dbcompiler/types.hpp>
 
@@ -24,12 +25,16 @@
 
 #include <memory>
 #include <optional>
+#include <span>
+#include <string>
 #include <vector>
 
 namespace dbcompiler {
 
 struct Pipeline;
 class BufferTransport;
+class CodeContainer;
+class PendingQuery;
 struct Stage;
 class GPURuntime;
 namespace io {
@@ -48,12 +53,8 @@ struct ExecuteOptions {
   std::optional<SizeType> num_threads;
   /// Pinned host resource used to stage file-backed data before copying it to the device.
   std::optional<rmm::host_device_async_resource_ref> staging_mr;
-  /**
-   * @brief Optional device input cache.
-   *
-   * It must be bound to the `mr` passed to `execute`, outlive the run, and be destroyed before the
-   * memory resource.
-   */
+  /// Optional device input cache. It must be bound to the `mr` passed to `execute`, outlive the
+  /// run, and be destroyed before the memory resource.
   DeviceInputCache* input_cache = nullptr;
   /// Optional node-local file cache. Its staging storage must outlive the run.
   io::IOCache* io_cache = nullptr;
@@ -69,9 +70,32 @@ struct ExecuteOptions {
 };
 
 /**
+ * @brief How long one link unit of a compiled query took to compile and link, and where the unit
+ * comes from.
+ *
+ * A link unit is one nvJitLink invocation. Each operator that runs generated code owns one code
+ * container, and a container holds one or more link units.
+ */
+struct LinkUnitTimings {
+  /// Index of the unit's container among the query's containers, counted in pipeline order and then
+  /// operator order.
+  SizeType container_idx;
+  /// Pipeline of the operator that owns the container, in execution order.
+  SizeType pipeline_idx;
+  /// Position of that operator within its pipeline, where 0 is the pipeline's source.
+  SizeType operator_idx;
+  /// Position of the unit within its container, in the order the container added its units.
+  SizeType unit_idx;
+  /// Names of the precompiled kernel objects the unit links, such as "project_kernel".
+  std::vector<std::string> kernel_names;
+  /// The unit's timings. `compile_ms` sums the unit's fragment compile times, which may overlap.
+  JitTimings timings;
+};
+
+/**
  * @brief A compiled plan, ready to execute as often as wanted.
  *
- * Produced by `compile_plan`. A compiled query is a program, not a running one: it holds the
+ * Produced by `compile_plan_async`. A compiled query is a program, not a running one: it holds the
  * generated GPU code and nothing that belongs to any single run, which is what lets one query be
  * timed over repeated runs or shared by runs on separate streams (safe as long as `mr` is
  * thread-safe). docs/runtime.md explains the reasoning behind that separation.
@@ -113,6 +137,9 @@ class CompiledQuery {
    * @param[in] options Per-run resources and tuning options.
    *
    * @return The result table.
+   *
+   * @throw LogicError if `options` is invalid, for example if it selects a GPU other than the
+   *        current device or asks for fewer instances or threads than selected GPUs.
    */
   [[nodiscard]] std::unique_ptr<Table> execute(Catalog const& catalog,
                                                rmm::cuda_stream_view stream,
@@ -120,41 +147,97 @@ class CompiledQuery {
                                                ExecuteOptions const& options = {}) const;
 
   /**
-   * @brief Runs on one runtime and returns a ready result.
+   * @brief Runs the query on one runtime and returns its result after all of its GPU work has
+   * finished.
    *
    * Serializes queries using this runtime while allowing its workers to process chunks
-   * concurrently. Different runtimes can execute this same compiled query concurrently. The catalog
-   * and runtime must remain alive while the result uses their storage. options.input_cache and
-   * options.transport must be null or refer to this runtime's corresponding resources. The
+   * concurrently. Different runtimes can execute this same compiled query concurrently. The
    * caller's selected device is restored on success and failure.
+   *
+   * @param[in] catalog Tables the query reads. Must remain alive while the result uses its storage.
+   * @param[in] runtime Runtime that supplies the GPU, stream, memory resource, workers, input
+   * cache, and transport. Must remain alive while the result uses its storage.
+   * @param[in] options Per-run options. `options.input_cache` and `options.transport` must be null
+   *                    or refer to this runtime's own cache and transport.
+   *
+   * @return The result table. The runtime's stream has been synchronized, so it is ready to read.
+   *
+   * @throw LogicError if `options` is invalid or refers to another runtime's cache or transport.
+   * @throw NotImplementedError if the query scans a file-backed table and the runtime's GPU has no
+   *        known CPU NUMA home.
    */
   [[nodiscard]] std::unique_ptr<Table> execute(Catalog const& catalog,
                                                GPURuntime& runtime,
                                                ExecuteOptions options = {}) const;
 
   /**
-   * @brief Runs stage templates on an ordered selection of a shared runtime group.
+   * @brief Runs the query across an ordered selection of GPUs from one runtime group.
    *
-   * Acquires each selected GPU once in device order. Workers share instances on their GPU within
-   * the total thread budget, and each GPU advances through local pipelines independently until a
-   * cross-instance stage boundary. The final pipeline must be single-instance. The selected
-   * runtimes and catalog must outlive the returned table. Plans without explicit parallel
-   * distribution reject cooperative runs. Per-device caches, staging pools, and transport come
-   * from the runtimes.
+   * Acquires each selected runtime once, in device order, so concurrent runs over overlapping
+   * selections cannot deadlock. Workers share instances on their GPU within the total thread
+   * budget, and each GPU advances through local pipelines independently until a cross-instance
+   * stage boundary. The final pipeline must be single-instance. Per-device caches, staging pools,
+   * and transport come from the runtimes.
+   *
+   * @param[in] catalog  Tables the query reads. Must outlive the returned table.
+   * @param[in] runtimes Runtimes to choose GPUs from. They must be non-null, use distinct GPUs, and
+   *                     belong to one group from `GPURuntime::create_group`. The selected runtimes
+   *                     must outlive the returned table.
+   * @param[in] options  Per-run options. `options.gpus` selects and orders a subset of `runtimes`.
+   *                     `options.input_cache` and `options.transport` must be null or be the
+   *                     resource that every selected runtime uses.
+   *
+   * @return The result table.
+   *
+   * @throw LogicError if a runtime is null, two runtimes share a GPU, the selected runtimes belong
+   *        to different groups, or `options` is invalid.
+   * @throw NotImplementedError if the query scans a file-backed table and a selected GPU has no
+   *        known CPU NUMA home.
    */
   [[nodiscard]] std::unique_ptr<Table> execute(
     Catalog const& catalog,
     std::span<std::shared_ptr<GPURuntime> const> runtimes,
     ExecuteOptions options = {}) const;
 
-  /// Loads shared cubins and resolves handles on these devices without recompiling or relinking.
+  /**
+   * @brief Loads the compiled code on each of the given GPUs.
+   *
+   * The code is compiled and linked once and shared by every GPU. This loads the shared cubins and
+   * resolves kernel handles on each GPU without recompiling or relinking, and skips GPUs that are
+   * already prepared. `execute` prepares the GPUs it runs on, so calling this beforehand only moves
+   * the loading cost out of the first run.
+   *
+   * @param[in] devices GPUs to load the code on. They must have the same architecture as the GPU
+   *                    the code was compiled for.
+   */
   void prepare(std::span<GPUDeviceId const> devices) const;
-  [[nodiscard]] JitTimings jit_timings() const;
+
+  /**
+   * @brief Reports how long each link unit of the query took to compile and link, and where each
+   * unit comes from.
+   *
+   * A query cannot finish compiling before its slowest link, so the largest `jitlink_ms` is a lower
+   * bound on its compile latency. The entries are durations of work, not a schedule. A unit's
+   * fragments may compile in parallel, and so may a container's units, so summing entries gives
+   * host CPU time rather than elapsed time.
+   *
+   * @return One entry per link unit, ordered by container and then by unit.
+   */
+  [[nodiscard]] std::vector<LinkUnitTimings> link_unit_timings() const;
 
  private:
-  friend CompiledQuery compile_plan(PlanNode const& root, Catalog const& catalog);
+  friend PendingQuery compile_plan_async(PlanNode const& root,
+                                         Catalog const& catalog,
+                                         std::span<GPUDeviceId const> devices,
+                                         JitCompileService& service);
 
   CompiledQuery() = default;
+
+  /// Lowers and validates `root` into pipelines whose code is not compiled yet.
+  [[nodiscard]] static CompiledQuery lower(PlanNode const& root, Catalog const& catalog);
+
+  /// Code containers of the operators that run generated code, in pipeline and operator order.
+  [[nodiscard]] std::vector<CodeContainer*> code_containers() const;
 
   /// Pipelines in execution order; the last one produces the query result.
   std::vector<Pipeline> pipelines_;
@@ -162,32 +245,121 @@ class CompiledQuery {
 };
 
 /**
- * @brief Compiles a plan into a query that can be executed repeatedly.
+ * @brief A plan whose generated code is still compiling.
+ *
+ * Returned by `compile_plan_async`. While the code compiles, the caller can submit more plans or
+ * run other queries, and then call `get` for the compiled query.
+ *
+ * Destroying a pending query that was never retrieved waits for its compilation to finish, because
+ * the compile workers write into the query's code until then.
+ */
+class PendingQuery {
+ public:
+  /**
+   * @brief Takes over another pending query's compilation.
+   *
+   * @param[in,out] other Pending query to take over. It is left empty. Its `is_ready` and `get`
+   *                      throw `LogicError`, and destroying it does not wait.
+   */
+  PendingQuery(PendingQuery&& other) noexcept;
+
+  /**
+   * @brief Waits for this query's unretrieved compilation, if any, then takes over `other`'s.
+   *
+   * The outcome of the replaced compilation is discarded, including any failure.
+   *
+   * @param[in,out] other Pending query to take over. It is left empty, as after move construction.
+   *
+   * @return This pending query.
+   */
+  PendingQuery& operator=(PendingQuery&& other) noexcept;
+
+  /**
+   * @brief Waits for compilation to finish if the query was never retrieved.
+   *
+   * The outcome is discarded, including any failure.
+   */
+  ~PendingQuery();
+
+  PendingQuery(PendingQuery const&)            = delete;
+  PendingQuery& operator=(PendingQuery const&) = delete;
+
+  /**
+   * @brief Returns whether compilation has finished, whether or not it succeeded.
+   *
+   * Does not block. Once this returns `true`, `get` no longer waits for compilation, but it still
+   * loads the code on every GPU.
+   *
+   * @return `true` once compilation has finished.
+   *
+   * @throw LogicError if this pending query was moved from.
+   */
+  [[nodiscard]] bool is_ready() const;
+
+  /**
+   * @brief Waits for compilation, prepares the code on every GPU passed to `compile_plan_async`,
+   * and returns the query.
+   *
+   * Preparation runs on the calling thread and restores its selected device. Like
+   * `std::future::get`, this can be called only once, even if compilation failed.
+   *
+   * @return The compiled query.
+   *
+   * @throw LogicError if the query was already retrieved or this pending query was moved from.
+   * @throw The first compilation or link failure, such as a `CUDAError`.
+   */
+  [[nodiscard]] CompiledQuery get();
+
+ private:
+  friend PendingQuery compile_plan_async(PlanNode const& root,
+                                         Catalog const& catalog,
+                                         std::span<GPUDeviceId const> devices,
+                                         JitCompileService& service);
+
+  PendingQuery(CompiledQuery query,
+               JitCompileService::Handle handle,
+               std::vector<GPUDeviceId> devices);
+
+  // Waits until the workers are done with an unretrieved query, ignoring the outcome.
+  void wait_quietly() noexcept;
+
+  std::optional<CompiledQuery> query_;  ///< Empty once retrieved or moved from.
+  JitCompileService::Handle handle_;
+  std::vector<GPUDeviceId> devices_;  ///< GPUs that get() prepares.
+};
+
+/**
+ * @brief Compiles a plan into a query that can be executed repeatedly, without waiting for the
+ * compilation.
  *
  * Compiling generates GPU code for the plan. Nothing about the compiled query depends on the data,
  * so a plan can be compiled before its tables are loaded, and only the registered schema is
- * consulted here. Column names are resolved and every column reference is type-checked while
- * compiling, so a malformed plan is rejected up front instead of producing wrong answers during
- * execution.
+ * consulted. Column names are resolved and every column reference is type-checked while lowering,
+ * so a malformed plan is rejected up front instead of producing wrong answers during execution.
  *
- * Requires an initialized CUDA context on the calling thread.
+ * Lowering, which also emits the LLVM IR, runs on the calling thread, so plan errors are thrown
+ * here. Compiling and linking then run on `service`, which links the code on the first GPU in
+ * `devices`. Plans pending compile at the same time, which keeps more host cores busy than
+ * compiling them one after another.
  *
  * @param[in] root    Root of the plan to compile.
  * @param[in] catalog Catalog registering the schemas the plan reads. Its tables do not need to
  *                    hold any data yet.
- * @return The compiled query.
+ * @param[in] devices GPUs the compiled query will run on. They must be nonempty and of one model.
+ *                    `PendingQuery::get` prepares the code on each of them.
+ * @param[in] service Service that compiles and links the code. Destroying it finishes the
+ *                    compilation first, so it may go away before the pending query.
  *
+ * @return The pending query. Compilation and link failures are reported by `PendingQuery::get`.
+ *
+ * @throw LogicError if `devices` is empty, a column name is not part of the table's schema, or a
+ *        column reference is out of range or mistyped against the schema it reads.
  * @throw NotImplementedError if the plan uses a node the driver cannot compile yet, or reads a
  *        column whose compression format it cannot handle yet.
- * @throw LogicError if a column name is not part of the table's schema, or a column reference is
- *        out of range or mistyped against the schema it reads.
  */
-[[nodiscard]] CompiledQuery compile_plan(PlanNode const& root, Catalog const& catalog);
-
-/// Compiles once on the first runtime and prepares the binary on every runtime in the group.
-/// Preserves the caller's selected device. The group must be nonempty and use identical GPUs.
-[[nodiscard]] CompiledQuery compile_plan(PlanNode const& root,
-                                         Catalog const& catalog,
-                                         std::span<std::shared_ptr<GPURuntime> const> runtimes);
+[[nodiscard]] PendingQuery compile_plan_async(PlanNode const& root,
+                                              Catalog const& catalog,
+                                              std::span<GPUDeviceId const> devices,
+                                              JitCompileService& service);
 
 }  // namespace dbcompiler

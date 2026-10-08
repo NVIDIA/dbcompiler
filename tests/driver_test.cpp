@@ -15,6 +15,7 @@
 // tests cover the plan shapes the driver rejects and the catalog validation of scan names and
 // column references.
 
+#include "compile_utilities.hpp"
 #include "test_utils.hpp"
 
 #include <dbcompiler/catalog.hpp>
@@ -48,6 +49,7 @@
 namespace {
 
 using namespace dbcompiler;
+using dbcompiler::test::compile_plan;
 using dbcompiler::test::make_decimal64_column;
 using dbcompiler::test::make_int32_column;
 using dbcompiler::test::make_int64_column;
@@ -1325,7 +1327,6 @@ TEST_F(DriverEncodingContractTest, WholeStreamDecodableCodesCanBeComposedAtCompi
     EXPECT_NO_THROW((void)compile_plan(plan, catalog));
   };
 
-  expect_filter_compiles(linear_spec());
   expect_filter_compiles(linear_spec());
 }
 

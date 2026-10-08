@@ -10,6 +10,7 @@
  * its affiliates is strictly prohibited.
  */
 
+#include "compile_utilities.hpp"
 #include "join_test_utils.hpp"
 
 #include <dbcompiler/error.hpp>
@@ -75,7 +76,7 @@ std::vector<std::vector<int32_t>> run_distinct_inner(
   SizeType tile_rows       = dbcompiler::default_tma_preload_tile_rows)
 {
   JoinBuildCodeContainer build_code(std::move(right_hasher), JoinBuildSide::right);
-  build_code.compile();
+  dbcompiler::test::compile(build_code);
   JoinBuildConcatenateOperator build(
     &build_code, std::move(build_output_cols), std::move(build_output_types), enable_bloom_filter);
   std::unique_ptr<Table> ignored;
@@ -85,7 +86,7 @@ std::vector<std::vector<int32_t>> run_distinct_inner(
   build.finalize(stream, mr);
 
   DistinctKeyInnerJoinProbeCodeContainer probe_code(std::move(left_hasher), std::move(predicate));
-  probe_code.compile();
+  dbcompiler::test::compile(probe_code);
   DistinctKeyInnerJoinProbeOperator probe(&probe_code, &build, tile_rows);
 
   std::vector<std::vector<int32_t>> gathered(gather_cols.size());
@@ -378,7 +379,7 @@ TEST_F(DistinctKeyInnerJoinTest, UnmatchedProbeRowsDropped)
 TEST_F(DistinctKeyInnerJoinTest, EmptyBuildOutputEmitsProbeColumnsOnly)
 {
   JoinBuildCodeContainer build_code(join::int32_right_hasher(), JoinBuildSide::right);
-  build_code.compile();
+  dbcompiler::test::compile(build_code);
   JoinBuildConcatenateOperator build(&build_code, /*build_output=*/{}, /*types=*/{});
   std::unique_ptr<Table> ignored;
   build.execute(
@@ -387,7 +388,7 @@ TEST_F(DistinctKeyInnerJoinTest, EmptyBuildOutputEmitsProbeColumnsOnly)
 
   DistinctKeyInnerJoinProbeCodeContainer probe_code(join::int32_left_hasher(),
                                                     join::int32_equality_predicate());
-  probe_code.compile();
+  dbcompiler::test::compile(probe_code);
   DistinctKeyInnerJoinProbeOperator probe(&probe_code, &build);
   std::unique_ptr<Table> output;
   OperatorState const state = probe.execute(
@@ -718,7 +719,7 @@ std::vector<Int32Pair> run_rle_distinct_inner(std::vector<int64_t> const& build_
 {
   JoinBuildCodeContainer build_code(NvrtcSource{rle_build_hasher_source, "row_hash_right.cu"},
                                     JoinBuildSide::right);
-  build_code.compile();
+  dbcompiler::test::compile(build_code);
   JoinBuildConcatenateOperator build(
     &build_code, /*build_output_column_indices=*/{1}, int32_type());
   std::vector<std::unique_ptr<Column>> build_columns;
@@ -744,7 +745,7 @@ std::vector<Int32Pair> run_rle_distinct_inner(std::vector<int64_t> const& build_
     NvrtcSource{rle_probe_hash_source, "rle_probe_hash.cu"},
     NvrtcSource{rle_no_residual_source, "rle_probe_residual.cu"},
     dbcompiler::CodecKind::plain);
-  probe_code.compile();
+  dbcompiler::test::compile(probe_code);
   RleDistinctKeyInnerJoinProbeOperator probe(&probe_code,
                                              &build,
                                              /*build_key_column_idx=*/0,

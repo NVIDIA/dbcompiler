@@ -10,6 +10,7 @@
  * its affiliates is strictly prohibited.
  */
 
+#include "compile_utilities.hpp"
 #include "join_test_utils.hpp"
 
 #include <dbcompiler/operator/anti_join.hpp>
@@ -63,7 +64,7 @@ std::vector<int32_t> run_anti(
   SizeType tile_rows       = dbcompiler::semi_join_default_tma_preload_tile_rows)
 {
   JoinBuildCodeContainer build_code(std::move(right_hasher), JoinBuildSide::right);
-  build_code.compile();
+  dbcompiler::test::compile(build_code);
   JoinBuildMultiChunkOperator build(&build_code, {}, {}, enable_bloom_filter);
   std::unique_ptr<Table> ignored;
   for (auto& chunk : right_chunks) {
@@ -72,7 +73,7 @@ std::vector<int32_t> run_anti(
   build.finalize(stream, mr);
 
   AntiJoinBuildRightProbeCodeContainer probe_code(std::move(left_hasher), std::move(predicate));
-  probe_code.compile();
+  dbcompiler::test::compile(probe_code);
   AntiJoinBuildRightProbeOperator probe(&probe_code, &build, tile_rows);
 
   std::vector<int32_t> survivors;

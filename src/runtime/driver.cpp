@@ -19,7 +19,6 @@
 #include <dbcompiler/catalog.hpp>
 #include <dbcompiler/error.hpp>
 #include <dbcompiler/ltoir_module.hpp>
-#include <dbcompiler/runtime/compile.hpp>
 #include <dbcompiler/runtime/driver.hpp>
 #include <dbcompiler/runtime/execute.hpp>
 #include <dbcompiler/runtime/gpu_runtime.hpp>
@@ -27,6 +26,7 @@
 #include <dbcompiler/utilities/device.hpp>
 
 #include <algorithm>
+#include <exception>
 #include <memory>
 #include <span>
 #include <utility>
@@ -185,43 +185,54 @@ std::unique_ptr<Table> CompiledQuery::execute(Catalog const& catalog,
   return result;
 }
 
+std::vector<CodeContainer*> CompiledQuery::code_containers() const
+{
+  std::vector<CodeContainer*> containers;
+  for (Pipeline const& pipeline : pipelines_) {
+    for (std::unique_ptr<OperatorBlueprint> const& blueprint : pipeline.operators) {
+      CodeContainer* const container = blueprint->code_container();
+      if (container != nullptr) { containers.push_back(container); }
+    }
+  }
+  return containers;
+}
+
 void CompiledQuery::prepare(std::span<GPUDeviceId const> devices) const
 {
-  for (Pipeline const& pipeline : pipelines_) {
-    for (auto const& blueprint : pipeline.operators) {
-      CodeContainer* container = blueprint->code_container();
-      if (container == nullptr) { continue; }
-      for (GPUDeviceId device : devices) {
-        container->prepare(device);
-      }
+  for (CodeContainer* container : code_containers()) {
+    for (GPUDeviceId device : devices) {
+      container->prepare(device);
     }
   }
 }
 
-JitTimings CompiledQuery::jit_timings() const
+std::vector<LinkUnitTimings> CompiledQuery::link_unit_timings() const
 {
-  JitTimings total{};
-  for (Pipeline const& pipeline : pipelines_) {
-    for (auto const& blueprint : pipeline.operators) {
-      CodeContainer* container = blueprint->code_container();
+  // Walks the operators in the same order as code_containers(), which defines container_idx.
+  std::vector<LinkUnitTimings> link_units;
+  SizeType container_idx = 0;
+  for (SizeType pipeline_idx = 0; pipeline_idx < pipelines_.size(); ++pipeline_idx) {
+    auto const& operators = pipelines_[pipeline_idx].operators;
+    for (SizeType operator_idx = 0; operator_idx < operators.size(); ++operator_idx) {
+      CodeContainer const* const container = operators[operator_idx]->code_container();
       if (container == nullptr) { continue; }
-      JitTimings const timings = container->jit_timings();
-      total.compile_ms += timings.compile_ms;
-      total.fatbin_load_ms += timings.fatbin_load_ms;
-      total.jitlink_ms += timings.jitlink_ms;
-      total.module_load_ms += timings.module_load_ms;
-      total.ltoir_size += timings.ltoir_size;
-      total.kernel_object_size += timings.kernel_object_size;
-      total.cubin_size += timings.cubin_size;
-      total.deduped_fragments += timings.deduped_fragments;
-      total.link_count += timings.link_count;
-      total.module_load_count += timings.module_load_count;
+      std::vector<JitTimings> const unit_timings              = container->unit_timings();
+      std::vector<std::vector<std::string>> unit_kernel_names = container->unit_kernel_names();
+      for (SizeType unit_idx = 0; unit_idx < unit_timings.size(); ++unit_idx) {
+        link_units.push_back(LinkUnitTimings{.container_idx = container_idx,
+                                             .pipeline_idx  = pipeline_idx,
+                                             .operator_idx  = operator_idx,
+                                             .unit_idx      = unit_idx,
+                                             .kernel_names = std::move(unit_kernel_names[unit_idx]),
+                                             .timings      = unit_timings[unit_idx]});
+      }
+      ++container_idx;
     }
   }
-  return total;
+  return link_units;
 }
 
-CompiledQuery compile_plan(PlanNode const& root, Catalog const& catalog)
+CompiledQuery CompiledQuery::lower(PlanNode const& root, Catalog const& catalog)
 {
   initialize_jit_compiler();
 
@@ -240,34 +251,78 @@ CompiledQuery compile_plan(PlanNode const& root, Catalog const& catalog)
   }
   DBCOMPILER_EXPECTS(query.pipelines_.back().operators.back()->is_result_sink(),
                      "compile_plan: the final pipeline must produce a table result");
-
-  // Compiling everything together lets the whole query's code build in parallel.
-  std::vector<CodeContainer*> containers;
-  for (Pipeline const& pipeline : query.pipelines_) {
-    for (std::unique_ptr<OperatorBlueprint> const& blueprint : pipeline.operators) {
-      CodeContainer* const container = blueprint->code_container();
-      if (container != nullptr) { containers.push_back(container); }
-    }
-  }
-  compile_in_parallel(containers);
-
   return query;
 }
 
-CompiledQuery compile_plan(PlanNode const& root,
-                           Catalog const& catalog,
-                           std::span<std::shared_ptr<GPURuntime> const> runtimes)
+PendingQuery::PendingQuery(CompiledQuery query,
+                           JitCompileService::Handle handle,
+                           std::vector<GPUDeviceId> devices)
+  : query_{std::move(query)}, handle_{std::move(handle)}, devices_{std::move(devices)}
 {
-  DBCOMPILER_EXPECTS(!runtimes.empty(), "compile_plan requires at least one GPU runtime");
-  std::vector<GPUDeviceId> devices;
-  for (auto const& runtime : runtimes) {
-    DBCOMPILER_EXPECTS(runtime != nullptr, "compile_plan requires non-null GPU runtimes");
-    devices.push_back(runtime->device());
+}
+
+PendingQuery::PendingQuery(PendingQuery&& other) noexcept
+  : query_{std::exchange(other.query_, std::nullopt)},
+    handle_{std::move(other.handle_)},
+    devices_{std::move(other.devices_)}
+{
+}
+
+PendingQuery& PendingQuery::operator=(PendingQuery&& other) noexcept
+{
+  if (this != &other) {
+    wait_quietly();
+    query_   = std::exchange(other.query_, std::nullopt);
+    handle_  = std::move(other.handle_);
+    devices_ = std::move(other.devices_);
   }
-  CUDADeviceGuard const guard{devices.front()};
-  CompiledQuery query = compile_plan(root, catalog);
-  query.prepare(devices);
+  return *this;
+}
+
+PendingQuery::~PendingQuery() { wait_quietly(); }
+
+void PendingQuery::wait_quietly() noexcept
+{
+  if (!query_.has_value()) { return; }
+  try {
+    handle_.wait();
+  } catch (...) {
+    // get() reports failures. A pending query destroyed without get() discards the outcome.
+  }
+}
+
+bool PendingQuery::is_ready() const { return handle_.is_ready(); }
+
+CompiledQuery PendingQuery::get()
+{
+  DBCOMPILER_EXPECTS(query_.has_value(), "PendingQuery::get: the query was already retrieved");
+  std::exception_ptr failure;
+  try {
+    handle_.wait();
+  } catch (...) {
+    failure = std::current_exception();
+  }
+  // The workers are done with the query, so it can leave this object even after a failure.
+  CompiledQuery query = std::move(*query_);
+  query_.reset();
+  if (failure) { std::rethrow_exception(failure); }
+  query.prepare(devices_);
   return query;
+}
+
+PendingQuery compile_plan_async(PlanNode const& root,
+                                Catalog const& catalog,
+                                std::span<GPUDeviceId const> devices,
+                                JitCompileService& service)
+{
+  DBCOMPILER_EXPECTS(!devices.empty(), "compile_plan_async requires at least one GPU");
+  // With the first GPU current, lowering validates the JIT target against it and the submission
+  // records its context, so the code links and first loads there.
+  CUDADeviceGuard const guard{devices.front()};
+  CompiledQuery query = CompiledQuery::lower(root, catalog);
+  std::vector<GPUDeviceId> device_list(devices.begin(), devices.end());
+  JitCompileService::Handle handle = service.submit(query.code_containers());
+  return PendingQuery{std::move(query), std::move(handle), std::move(device_list)};
 }
 
 }  // namespace dbcompiler

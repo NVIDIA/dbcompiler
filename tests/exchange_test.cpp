@@ -22,9 +22,9 @@
 #include <dbcompiler/plan/inner_join.hpp>
 #include <dbcompiler/plan/sort.hpp>
 #include <dbcompiler/plan/table_scan.hpp>
-#include <dbcompiler/runtime/compile.hpp>
 #include <dbcompiler/runtime/cuda_transport.hpp>
 #include <dbcompiler/runtime/gpu_runtime.hpp>
+#include <dbcompiler/runtime/jit_compile_service.hpp>
 #include <dbcompiler/utilities/device.hpp>
 
 #include <gtest/gtest.h>
@@ -263,7 +263,8 @@ TEST_F(ExchangeTest, BroadcastJoinAcceptsBorrowedAndOwningDeliveries)
       if (auto* container = blueprint->code_container()) { code.push_back(container); }
     }
   }
-  compile_in_parallel(code, 4);
+  JitCompileService service{4};
+  service.submit(code).wait();
   for (CodeContainer const* container : code) {
     for (auto const& runtime : runtimes) {
       container->prepare(runtime->device());

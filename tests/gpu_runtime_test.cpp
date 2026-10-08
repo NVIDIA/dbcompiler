@@ -10,6 +10,8 @@
  * its affiliates is strictly prohibited.
  */
 
+#include "compile_utilities.hpp"
+
 #include <dbcompiler/error.hpp>
 #include <dbcompiler/ltoir_module.hpp>
 #include <dbcompiler/plan/aggregate.hpp>
@@ -19,6 +21,7 @@
 #include <dbcompiler/plan/table_scan.hpp>
 #include <dbcompiler/runtime/driver.hpp>
 #include <dbcompiler/runtime/gpu_runtime.hpp>
+#include <dbcompiler/runtime/jit_compile_service.hpp>
 #include <dbcompiler/table/cudf_conversion.hpp>
 #include <dbcompiler/utilities/device.hpp>
 
@@ -34,11 +37,14 @@
 #include <condition_variable>
 #include <future>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <thread>
 
 namespace {
 using namespace dbcompiler;
+using dbcompiler::test::compile_plan;
+using dbcompiler::test::devices_of;
 
 int current_device()
 {
@@ -150,14 +156,11 @@ class GPURuntimeTest : public ::testing::Test {
   std::vector<Catalog> catalogs_;
 };
 
-TEST_F(GPURuntimeTest, AlternatingExecutionsShareLinksAndUseLocalInput)
+TEST_F(GPURuntimeTest, AlternatingExecutionsUseLocalInput)
 {
   DBCOMPILER_CUDA_TRY(cudaSetDevice(1));
   CompiledQuery query = compile_plan(*make_plan(), catalogs_[0], runtimes_);
   EXPECT_EQ(current_device(), 1);
-  JitTimings const prepared = query.jit_timings();
-  ASSERT_GT(prepared.link_count, 0);
-  EXPECT_EQ(prepared.module_load_count, 2 * prepared.link_count);
   for (int run = 0; run < 6; ++run) {
     int const device = run % 2;
     DBCOMPILER_CUDA_TRY(cudaSetDevice(1 - device));
@@ -166,11 +169,6 @@ TEST_F(GPURuntimeTest, AlternatingExecutionsShareLinksAndUseLocalInput)
     EXPECT_EQ(read_result(std::move(result), runtimes_[device]), expected_result(device));
     EXPECT_EQ(current_device(), 1 - device);
   }
-  JitTimings const repeated = query.jit_timings();
-  EXPECT_EQ(repeated.link_count, prepared.link_count);
-  EXPECT_EQ(repeated.module_load_count, prepared.module_load_count);
-  EXPECT_EQ(repeated.compile_ms, prepared.compile_ms);
-  EXPECT_EQ(repeated.jitlink_ms, prepared.jitlink_ms);
 }
 
 TEST_F(GPURuntimeTest, SameCompiledQueryExecutesConcurrentlyOnDifferentGPUs)
@@ -202,7 +200,6 @@ TEST_F(GPURuntimeTest, GroupedAggregationUsesPreparedKernelsOnBothGPUs)
     AggregationNode::Tuning{});
   SortNode plan{aggregate, std::vector<SortNode::Key>{{0}}};
   CompiledQuery query = compile_plan(plan, catalogs_[0], runtimes_);
-  EXPECT_EQ(query.jit_timings().module_load_count, 2 * query.jit_timings().link_count);
   for (int device = 0; device < 2; ++device) {
     auto result    = query.execute(catalogs_[device], *runtimes_[device], {.num_threads = 4});
     auto converted = to_cudf(std::move(result), *runtimes_[device]);
@@ -501,6 +498,101 @@ TEST_F(GPURuntimeTest, NVRTCModuleLinksOnceAndPreservesKernelAttributes)
     }
   }
   EXPECT_EQ(current_device(), 0);
+}
+
+TEST_F(GPURuntimeTest, AsyncCompiledQueryRunsOnEveryGPU)
+{
+  JitCompileService service;
+  DBCOMPILER_CUDA_TRY(cudaSetDevice(1));
+  PendingQuery pending =
+    compile_plan_async(*make_plan(), catalogs_[0], devices_of(runtimes_), service);
+  EXPECT_EQ(current_device(), 1);
+  while (!pending.is_ready()) {
+    std::this_thread::yield();
+  }
+  CompiledQuery query = pending.get();
+  EXPECT_EQ(current_device(), 1);
+  for (int device = 0; device < 2; ++device) {
+    auto result = query.execute(catalogs_[device], *runtimes_[device], {.num_threads = 4});
+    EXPECT_EQ(read_result(std::move(result), runtimes_[device]), expected_result(device));
+  }
+}
+
+TEST_F(GPURuntimeTest, OneServiceCompilesForPlansLedByEitherGPU)
+{
+  // Each submission links on its first selected GPU, so one worker serves the second GPU's context
+  // and then the first GPU's.
+  JitCompileService service{1};
+  std::array<std::shared_ptr<GPURuntime>, 2> const second_first{runtimes_[1], runtimes_[0]};
+  PendingQuery led_by_second =
+    compile_plan_async(*make_plan(), catalogs_[1], devices_of(second_first), service);
+  PendingQuery led_by_first =
+    compile_plan_async(*make_plan(), catalogs_[0], devices_of(runtimes_), service);
+  CompiledQuery const second_led = led_by_second.get();
+  CompiledQuery const first_led  = led_by_first.get();
+  for (CompiledQuery const* query : {&second_led, &first_led}) {
+    for (int device = 0; device < 2; ++device) {
+      auto result = query->execute(catalogs_[device], *runtimes_[device], {.num_threads = 4});
+      EXPECT_EQ(read_result(std::move(result), runtimes_[device]), expected_result(device));
+    }
+  }
+}
+
+// Unlike GPURuntimeTest, these cases need only one GPU.
+class SingleGPURuntimeTest : public ::testing::Test {
+ protected:
+  void SetUp() override
+  {
+    initial_device_ = current_device();
+    runtimes_       = GPURuntime::create_group(std::array{GPUDeviceId{0}}, small_pool());
+    catalog_.emplace(make_catalog(*runtimes_[0]));
+  }
+
+  void TearDown() override
+  {
+    runtimes_[0]->clear_input_cache();
+    catalog_.reset();
+    runtimes_.clear();
+    DBCOMPILER_CUDA_TRY(cudaSetDevice(initial_device_));
+  }
+
+  int initial_device_ = 0;
+  std::vector<std::shared_ptr<GPURuntime>> runtimes_;
+  std::optional<Catalog> catalog_;
+  JitCompileService service_;
+};
+
+TEST_F(SingleGPURuntimeTest, PendingQueriesCompileTogetherOnOneService)
+{
+  std::vector<PendingQuery> pending;
+  for (int query_idx = 0; query_idx < 3; ++query_idx) {
+    pending.push_back(compile_plan_async(*make_plan(), *catalog_, devices_of(runtimes_), service_));
+  }
+  for (PendingQuery& compiling : pending) {
+    CompiledQuery query = compiling.get();
+    EXPECT_TRUE(compiling.is_ready());
+    EXPECT_THROW((void)compiling.get(), LogicError);
+    auto result = query.execute(*catalog_, *runtimes_[0], {.num_threads = 2});
+    EXPECT_EQ(read_result(std::move(result), runtimes_[0]), expected_result(0));
+  }
+  EXPECT_EQ(current_device(), initial_device_);
+}
+
+TEST_F(SingleGPURuntimeTest, DroppedPendingQueryWaitsAndLeavesTheServiceUsable)
+{
+  {
+    PendingQuery dropped =
+      compile_plan_async(*make_plan(), *catalog_, devices_of(runtimes_), service_);
+    PendingQuery moved = std::move(dropped);
+  }
+  CompiledQuery reused =
+    compile_plan_async(*make_plan(), *catalog_, devices_of(runtimes_), service_).get();
+  EXPECT_EQ(read_result(reused.execute(*catalog_, *runtimes_[0], {.num_threads = 2}), runtimes_[0]),
+            expected_result(0));
+  // The synchronous overload compiles on a temporary service of its own.
+  CompiledQuery query = compile_plan(*make_plan(), *catalog_, runtimes_);
+  auto result         = query.execute(*catalog_, *runtimes_[0], {.num_threads = 2});
+  EXPECT_EQ(read_result(std::move(result), runtimes_[0]), expected_result(0));
 }
 
 }  // namespace

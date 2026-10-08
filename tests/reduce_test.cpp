@@ -10,6 +10,7 @@
  * its affiliates is strictly prohibited.
  */
 
+#include "compile_utilities.hpp"
 #include "test_utils.hpp"
 
 #include <dbcompiler/compression/codec_spec.hpp>
@@ -252,7 +253,7 @@ TEST_F(ReduceTest, SumInt32SingleChunk)
 {
   constexpr dbcompiler::SizeType num_rows = 1000;
   auto code                               = make_sum_int32_code();
-  code.compile();
+  dbcompiler::test::compile(code);
   dbcompiler::ReduceOperator reduce(
     &code, sizeof(int64_t), {dbcompiler::DataType{dbcompiler::DataType::INT64}}, stream(), mr());
 
@@ -294,7 +295,7 @@ extern "C" __device__ unsigned int filter_predicate(ColumnLayout const* cols,
 }
 )";
   auto code                    = make_sum_int32_code_with_filter(filter_src);
-  code.compile();
+  dbcompiler::test::compile(code);
   dbcompiler::ReduceOperator reduce(
     &code, sizeof(int64_t), {dbcompiler::DataType{dbcompiler::DataType::INT64}}, stream(), mr());
 
@@ -326,7 +327,7 @@ TEST_F(ReduceTest, SumInt32NvvmUnfiltered)
   auto bitcode = dbcompiler::emit_reduce(nullptr, aggregates, {{col_for_agg->type()}});
 
   dbcompiler::ReduceCodeContainer code{std::move(bitcode.aggregate_source)};
-  code.compile();
+  dbcompiler::test::compile(code);
   dbcompiler::ReduceOperator reduce(
     &code, bitcode.state_size, bitcode.output_column_types, stream(), mr());
 
@@ -355,7 +356,7 @@ TEST_F(ReduceTest, SumInt64NvvmUnfiltered)
   EXPECT_EQ(bitcode.output_column_types[0], dbcompiler::DataType{dbcompiler::DataType::INT64});
 
   dbcompiler::ReduceCodeContainer code{std::move(bitcode.aggregate_source)};
-  code.compile();
+  dbcompiler::test::compile(code);
   dbcompiler::ReduceOperator reduce(
     &code, bitcode.state_size, bitcode.output_column_types, stream(), mr());
 
@@ -388,7 +389,7 @@ TEST_F(ReduceTest, SumInt32ForBitpackGlobalNvvm)
     aggregates,
     {{.type = col_for_agg->type(), .value_spec = dbcompiler::for_bitpack_spec()}});
   dbcompiler::ReduceCodeContainer code{std::move(bitcode.aggregate_source)};
-  code.compile();
+  dbcompiler::test::compile(code);
   dbcompiler::ReduceOperator reduce(
     &code, bitcode.state_size, bitcode.output_column_types, stream(), mr());
 
@@ -430,7 +431,7 @@ TEST_F(ReduceTest, SumInt32ForBitpackPreloadNvvm)
     {{.type = col_for_agg->type(), .value_spec = dbcompiler::for_bitpack_spec()}},
     /*preload_columns=*/{0u});
   dbcompiler::ReduceCodeContainer code{std::move(bitcode.aggregate_source)};
-  code.compile();
+  dbcompiler::test::compile(code);
   dbcompiler::ReduceOperator reduce(
     &code, bitcode.state_size, bitcode.output_column_types, stream(), mr());
 
@@ -471,7 +472,7 @@ TEST_F(ReduceTest, SumDecimal64ForBitpackGlobalNvvm)
     aggregates,
     {{.type = col_for_agg->type(), .value_spec = dbcompiler::for_bitpack_spec()}});
   dbcompiler::ReduceCodeContainer code{std::move(bitcode.aggregate_source)};
-  code.compile();
+  dbcompiler::test::compile(code);
   dbcompiler::ReduceOperator reduce(
     &code, bitcode.state_size, bitcode.output_column_types, stream(), mr());
 
@@ -511,7 +512,7 @@ TEST_F(ReduceTest, SumDecimal64ForBitpackPreloadNvvm)
     {{.type = col_for_agg->type(), .value_spec = dbcompiler::for_bitpack_spec()}},
     /*preload_columns=*/{0u});
   dbcompiler::ReduceCodeContainer code{std::move(bitcode.aggregate_source)};
-  code.compile();
+  dbcompiler::test::compile(code);
   dbcompiler::ReduceOperator reduce(
     &code, bitcode.state_size, bitcode.output_column_types, stream(), mr());
 
@@ -574,7 +575,7 @@ TEST_F(ReduceTest, SumInt32DictForBitpackGlobalNvvm)
                                            .has_pos_list  = true,
                                            .pos_list_spec = dbcompiler::for_bitpack_spec()}});
   dbcompiler::ReduceCodeContainer code{std::move(bitcode.aggregate_source)};
-  code.compile();
+  dbcompiler::test::compile(code);
   dbcompiler::ReduceOperator reduce(
     &code, bitcode.state_size, bitcode.output_column_types, stream(), mr());
 
@@ -611,7 +612,7 @@ TEST_F(ReduceTest, SumInt32DictForBitpackPreloadNvvm)
                                            .pos_list_spec = dbcompiler::for_bitpack_spec()}},
                                          /*preload_columns=*/{0u});
   dbcompiler::ReduceCodeContainer code{std::move(bitcode.aggregate_source)};
-  code.compile();
+  dbcompiler::test::compile(code);
   dbcompiler::ReduceOperator reduce(
     &code, bitcode.state_size, bitcode.output_column_types, stream(), mr());
 
@@ -644,7 +645,7 @@ TEST_F(ReduceTest, SumInt32DictDensePreloadNvvm)
                                          {{.type = col_for_agg->type(), .has_pos_list = true}},
                                          /*preload_columns=*/{0u});
   dbcompiler::ReduceCodeContainer code{std::move(bitcode.aggregate_source)};
-  code.compile();
+  dbcompiler::test::compile(code);
   dbcompiler::ReduceOperator reduce(
     &code, bitcode.state_size, bitcode.output_column_types, stream(), mr());
 
@@ -695,7 +696,7 @@ TEST_F(ReduceTest, SumInt32WithPredicateNvvm)
 
   dbcompiler::ReduceCodeContainer code{std::move(bitcode.aggregate_source),
                                        std::move(bitcode.filter_source)};
-  code.compile();
+  dbcompiler::test::compile(code);
   dbcompiler::ReduceOperator reduce(
     &code, bitcode.state_size, bitcode.output_column_types, stream(), mr());
 
@@ -741,7 +742,7 @@ TEST_F(ReduceTest, SumDecimal64WithPredicateNvvm)
 
   dbcompiler::ReduceCodeContainer code{std::move(bitcode.aggregate_source),
                                        std::move(bitcode.filter_source)};
-  code.compile();
+  dbcompiler::test::compile(code);
   dbcompiler::ReduceOperator reduce(
     &code, bitcode.state_size, bitcode.output_column_types, stream(), mr());
 
@@ -803,7 +804,7 @@ TEST_F(ReduceTest, MultiAggregateNvvm)
 
   dbcompiler::ReduceCodeContainer code{std::move(bitcode.aggregate_source),
                                        std::move(bitcode.filter_source)};
-  code.compile();
+  dbcompiler::test::compile(code);
   dbcompiler::ReduceOperator reduce(
     &code, bitcode.state_size, bitcode.output_column_types, stream(), mr());
 
@@ -849,7 +850,7 @@ TEST_F(ReduceTest, MultiAggregateZeroMatchingRowsNvvm)
   auto bitcode = dbcompiler::emit_reduce(&predicate, aggregates, {{dec_type}});
   dbcompiler::ReduceCodeContainer code{std::move(bitcode.aggregate_source),
                                        std::move(bitcode.filter_source)};
-  code.compile();
+  dbcompiler::test::compile(code);
   dbcompiler::ReduceOperator reduce(
     &code, bitcode.state_size, bitcode.output_column_types, stream(), mr());
 
@@ -884,7 +885,7 @@ TEST_F(ReduceTest, DecimalExtremaNvvmAcrossChunks)
   EXPECT_EQ(bitcode.output_column_types[1], decimal_type);
 
   dbcompiler::ReduceCodeContainer code{std::move(bitcode.aggregate_source)};
-  code.compile();
+  dbcompiler::test::compile(code);
   dbcompiler::ReduceOperator reduce(
     &code, bitcode.state_size, bitcode.output_column_types, stream(), mr());
 
@@ -911,7 +912,7 @@ TEST_F(ReduceTest, DecimalExtremaNvvmAcrossChunks)
 TEST_F(ReduceTest, SumInt32MultiChunk)
 {
   auto code = make_sum_int32_code();
-  code.compile();
+  dbcompiler::test::compile(code);
   dbcompiler::ReduceOperator reduce(
     &code, sizeof(int64_t), {dbcompiler::DataType{dbcompiler::DataType::INT64}}, stream(), mr());
 
@@ -936,7 +937,7 @@ TEST_F(ReduceTest, SumInt32MultiChunk)
 TEST_F(ReduceTest, MultiAggregate)
 {
   auto code = make_multi_agg_code();
-  code.compile();
+  dbcompiler::test::compile(code);
   dbcompiler::ReduceOperator reduce(&code,
                                     sizeof(MultiAggState),
                                     {dbcompiler::DataType{dbcompiler::DataType::INT64},
@@ -969,7 +970,7 @@ TEST_F(ReduceTest, MultiAggregate)
 TEST_F(ReduceTest, EmptyChunks)
 {
   auto code = make_sum_int32_code();
-  code.compile();
+  dbcompiler::test::compile(code);
   dbcompiler::ReduceOperator reduce(
     &code, sizeof(int64_t), {dbcompiler::DataType{dbcompiler::DataType::INT64}}, stream(), mr());
 
@@ -992,7 +993,7 @@ TEST_F(ReduceTest, EmptyChunks)
 TEST_F(ReduceTest, ParallelExecute)
 {
   auto code = make_sum_int32_code();
-  code.compile();
+  dbcompiler::test::compile(code);
   dbcompiler::ReduceOperator reduce(
     &code, sizeof(int64_t), {dbcompiler::DataType{dbcompiler::DataType::INT64}}, stream(), mr());
   // Ensure the construction-time init kernel is done before threads start launching their own
@@ -1030,7 +1031,7 @@ TEST_F(ReduceTest, ParallelExecute)
 TEST_F(ReduceTest, LargeStateSizeRejected)
 {
   auto code = make_sum_int32_code();
-  code.compile();
+  dbcompiler::test::compile(code);
   // 1024 bytes exceeds the per-thread private-state cap (reduce_internal::max_private_state_bytes).
   constexpr dbcompiler::SizeType too_large = 1024;
   EXPECT_THROW(
@@ -1042,7 +1043,7 @@ TEST_F(ReduceTest, LargeStateSizeRejected)
 TEST_F(ReduceTest, FinalizeIsSingleUse)
 {
   auto code = make_sum_int32_code();
-  code.compile();
+  dbcompiler::test::compile(code);
   dbcompiler::ReduceOperator reduce(
     &code, sizeof(int64_t), {dbcompiler::DataType{dbcompiler::DataType::INT64}}, stream(), mr());
 
@@ -1077,7 +1078,7 @@ TEST_F(ReduceTest, CountNullablePositionedColumn)
   dbcompiler::ReduceBitcode bitcode =
     dbcompiler::emit_reduce(nullptr, aggregates, input->column_descriptors());
   dbcompiler::ReduceCodeContainer code{std::move(bitcode.aggregate_source)};
-  code.compile();
+  dbcompiler::test::compile(code);
   dbcompiler::ReduceOperator reduce(
     &code, bitcode.state_size, bitcode.output_column_types, stream(), mr());
 

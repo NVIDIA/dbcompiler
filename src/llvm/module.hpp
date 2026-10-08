@@ -50,10 +50,6 @@ namespace dbcompiler {
 /**
  * @brief Emits and serializes one independently linkable NVVM symbol module.
  *
- * Callers emitting equivalent fragments should pass the same symbol name if they want the
- * serialized bitcode to be identical and eligible for `FragmentCache` reuse. Passing different
- * names produces different bitcode even when the emitted functions are otherwise identical.
- *
  * `preload_columns` is recorded in the returned source; the helper does not verify that it matches
  * the access routes emitted by `emit_function`. Callers should pass exactly the columns the
  * fragment reads from the staged shared-memory tile, or an empty vector if it reads none.

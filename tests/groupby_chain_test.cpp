@@ -10,6 +10,7 @@
  * its affiliates is strictly prohibited.
  */
 
+#include "compile_utilities.hpp"
 #include "groupby_test_utils.hpp"
 
 #include <dbcompiler/error.hpp>
@@ -40,8 +41,8 @@ TEST_F(GroupbyChainTest, LocalThenGlobalSum)
 {
   auto local_code  = groupby_test::make_local_code();
   auto global_code = groupby_test::make_global_partial_code();
-  local_code.compile();
-  global_code.compile();
+  dbcompiler::test::compile(local_code);
+  dbcompiler::test::compile(global_code);
   dbcompiler::LocalGroupbyOperator local(&local_code,
                                          groupby_test::agg_state_size,
                                          groupby_test::key_input_column_indices(),
@@ -86,8 +87,8 @@ TEST_F(GroupbyChainTest, PreaggLocalThenGlobalSum)
 {
   auto local_code  = groupby_test::make_local_code(/*use_preagg=*/true);
   auto global_code = groupby_test::make_global_partial_code();
-  local_code.compile();
-  global_code.compile();
+  dbcompiler::test::compile(local_code);
+  dbcompiler::test::compile(global_code);
   dbcompiler::LocalGroupbyOperator local(&local_code,
                                          groupby_test::agg_state_size,
                                          groupby_test::key_input_column_indices(),
@@ -131,8 +132,8 @@ TEST_F(GroupbyChainTest, MappedStringKeyChain)
 {
   auto local_code  = groupby_test::make_mapped_string_local_code();
   auto global_code = groupby_test::make_string_global_partial_code();
-  local_code.compile();
-  global_code.compile();
+  dbcompiler::test::compile(local_code);
+  dbcompiler::test::compile(global_code);
   dbcompiler::LocalGroupbyOperator local(&local_code,
                                          groupby_test::agg_state_size,
                                          groupby_test::mapped_string_key_input_column_indices(),

@@ -10,6 +10,7 @@
  * its affiliates is strictly prohibited.
  */
 
+#include "compile_utilities.hpp"
 #include "test_utils.hpp"
 
 #include <dbcompiler/error.hpp>
@@ -140,7 +141,7 @@ TEST_F(ProjectOperatorTest, InterleavesMovedAndComputedColumns)
   auto sum  = std::make_shared<BinaryExpression>(BinaryOperator::ADD, col0, col1);
   std::vector<ColumnDescriptor> const input_columns = table->column_descriptors();
   ProjectCodeContainer code{emit_project_bitcode({sum}, input_columns)};
-  code.compile();
+  dbcompiler::test::compile(code);
 
   std::vector<ProjectColumn> const output_columns{
     MovedInputColumn{2u},
@@ -183,7 +184,7 @@ TEST_F(ProjectOperatorTest, ComputesFromPositionListBackedInput)
     std::make_shared<BinaryExpression>(BinaryOperator::ADD, input_value, input_value);
   std::vector<ColumnDescriptor> const input_columns = table->column_descriptors();
   ProjectCodeContainer code{emit_project_bitcode({doubled_value}, input_columns)};
-  code.compile();
+  dbcompiler::test::compile(code);
 
   std::vector<ProjectColumn> const output_columns{
     ComputedColumnPlan{int32_type, ComputedColumnPlan::Kind::fixed_width, std::nullopt}};
@@ -220,7 +221,7 @@ TEST_F(ProjectOperatorTest, TmaPreloadComputedExpressionAcrossMultipleTiles)
     auto sum = std::make_shared<BinaryExpression>(BinaryOperator::ADD, left_value, right_value);
     std::vector<ColumnDescriptor> const input_columns = table->column_descriptors();
     ProjectCodeContainer code{emit_project_bitcode({sum}, input_columns, preload_columns)};
-    code.compile();
+    dbcompiler::test::compile(code);
 
     std::vector<ProjectColumn> const output_columns{
       ComputedColumnPlan{int32_type, ComputedColumnPlan::Kind::fixed_width, std::nullopt}};

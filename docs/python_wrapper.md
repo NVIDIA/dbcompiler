@@ -178,6 +178,17 @@ customer_counts = dbc.DistinctBuildKeyGroupJoinNode(
 
 `Session.compile(plan)` validates the plan and performs the JIT compilation. The resulting `CompiledQuery` is a program, not a completed execution: it contains generated code and reusable metadata, but no table contents or mutable state from a run.
 
+Compiling has a quick part and a slow part. Validating and lowering the plan is quick, and it is the only part that reads the catalog. Compiling and linking the generated GPU code takes nearly all of the time. Each link runs on a single host thread, so one query keeps only a few cores busy. `Session.compile_async(plan)` finishes the quick part before it returns, so a malformed plan raises there. It then returns a `PendingQuery` while the slow part continues in the background. `PendingQuery.done()` reports whether compilation has finished without waiting. `PendingQuery.result()` waits, loads the code on every enabled GPU, and returns the `CompiledQuery`. It releases the GIL while it waits.
+
+Starting several compilations before waiting on any of them keeps more cores busy, and one Python thread is enough:
+
+```python
+pending = [session.compile_async(plan) for plan in plans]
+compiled = [query.result() for query in pending]
+```
+
+All of a session's compilations share one pool of host threads, so compiling many plans at once does not start more threads than the pool allows. `Session(compile_threads=N)` limits the pool to `N` threads. By default, it has one thread per hardware thread. Dropping a `PendingQuery` without calling `result()` blocks until its compilation finishes.
+
 `CompiledQuery.execute()` creates fresh execution state each time. This has three useful consequences:
 
 - A benchmark can report compilation and execution separately.

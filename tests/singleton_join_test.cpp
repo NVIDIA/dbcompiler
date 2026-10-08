@@ -10,6 +10,7 @@
  * its affiliates is strictly prohibited.
  */
 
+#include "compile_utilities.hpp"
 #include "join_test_utils.hpp"
 
 #include <dbcompiler/error.hpp>
@@ -89,7 +90,7 @@ std::vector<int32_t> run_singleton(
   build.finalize(stream, mr);
 
   SingletonJoinProbeCodeContainer probe_code(std::move(predicate));
-  probe_code.compile();
+  dbcompiler::test::compile(probe_code);
   SingletonJoinProbeOperator probe(&probe_code, &build, tile_rows);
 
   std::vector<int32_t> survivors;
@@ -208,7 +209,7 @@ TEST_F(SingletonJoinTest, HeldRowIsDenseAndOwningEvenWhenItArrivesBehindAPositio
             (std::vector<int32_t>{25}));
 
   SingletonJoinProbeCodeContainer probe_code(greater_than_held_value_predicate());
-  probe_code.compile();
+  dbcompiler::test::compile(probe_code);
   SingletonJoinProbeOperator probe(&probe_code, &build);
   std::unique_ptr<Table> output;
   probe.execute(

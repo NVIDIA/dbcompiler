@@ -16,18 +16,6 @@ After the dependencies are installed, we can enable the environment with
 conda activate dbcompiler
 ```
 
-## Environment Setup (with devcontainer)
-
-Follow the instruction [here](https://github.com/trailofbits/claude-code-devcontainer?tab=readme-ov-file#prerequisites) to set up Devcontainer with Claude Code.
-
-Then, run
-```
-devc rebuild
-devc shell
-```
-
-Note: if you wish to run Claude Code with unrestricted autorun in the devcontainer, please understand the consequences [here](https://agent-security-readiness.nvidia.com/devcontainer.html).
-
 ## Dataset Generation
 
 With the environment enabled, run the following command in the directory where the dataset should be stored. This generates a scale-factor 100 (SF100) TPC-H dataset in Parquet format with approximately 1 GB row groups. The dataset requires approximately 33 GB of disk space.
@@ -127,3 +115,7 @@ Q3 validation allows full rows to exchange positions only when the reference rev
 - [String Representation](docs/strings.md)
 - [Query Runtime and Operator Lifetime](docs/runtime.md)
 - [Python Wrapper](docs/python_wrapper.md)
+
+## Contributions
+
+This project is currently not accepting contributions.

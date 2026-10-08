@@ -180,7 +180,7 @@ The NVCOMP-Parquet writer compresses every integer stream with nvCOMP 6.0 Cascad
 
 Query assembly may select an encoding based on input residency. The compressed TPC-H queries keep device-resident RLE run ends plain and delta-bitpack host-resident run ends, which are restored to device memory before search. This policy is resolved to one `ColumnEncoding` before table registration, so the catalog, loader, and code generation remain residency-agnostic.
 
-`compile_plan` combines a projected scan column's registered type and encoding into a `ColumnDescriptor`, which is what code generation consumes.
+Plan compilation combines a projected scan column's registered type and encoding into a `ColumnDescriptor`, which is what code generation consumes.
 
 An in-memory scan cannot row-slice compressed values or position lists, so a projection containing either makes the scan emit each partition as one chunk.
 
@@ -223,7 +223,7 @@ A column-reference collector limits generated-expression demands to referenced c
 
 ## The run-oriented semi/anti join
 
-`compile_plan` uses the run-oriented probe for a build-left semi or anti join with one non-nullable `INT64` RLE probe key, no probe position list, plain or delta-bitpacked run ends, and supported run values. It materializes the key to `searchable`; other shapes use the generic probe.
+Plan compilation uses the run-oriented probe for a build-left semi or anti join with one non-nullable `INT64` RLE probe key, no probe position list, plain or delta-bitpacked run ends, and supported run values. It materializes the key to `searchable`; other shapes use the generic probe.
 
 The build and probe keys may be in any column.
 

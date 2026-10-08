@@ -28,15 +28,13 @@ namespace dbcompiler {
  * @brief Timing breakdown for the JIT compilation phases.
  */
 struct JitTimings {
-  double compile_ms;          ///< Source compilation to LTO IR across NVRTC/libNVVM inputs;
-                              ///< deduped fragments contribute zero (charged to the producer)
-  double fatbin_load_ms;      ///< Loading the kernel LTO IR object from disk
-  double jitlink_ms;          ///< nvJitLink linking of LTO IR inputs
-  double module_load_ms;      ///< Loading the linked cubin into a CUDA module
-  size_t ltoir_size;          ///< Total LTO IR bytes (sum of NVRTC and NVVM outputs)
-  size_t kernel_object_size;  ///< Total size of pre-compiled kernel objects in bytes
-  size_t cubin_size;          ///< Size of the linked cubin in bytes
-  size_t deduped_fragments;   ///< Fragments served from the batch FragmentCache instead of compiled
+  double compile_ms;             ///< Source compilation to LTO IR across NVRTC/libNVVM inputs
+  double fatbin_load_ms;         ///< Loading the kernel LTO IR object from disk
+  double jitlink_ms;             ///< nvJitLink linking of LTO IR inputs
+  double module_load_ms;         ///< Loading the linked cubin into a CUDA module
+  size_t ltoir_size;             ///< Total LTO IR bytes (sum of NVRTC and NVVM outputs)
+  size_t kernel_object_size;     ///< Total size of pre-compiled kernel objects in bytes
+  size_t cubin_size;             ///< Size of the linked cubin in bytes
   size_t link_count        = 0;  ///< Successful nvJitLink operations
   size_t module_load_count = 0;  ///< Device-specific modules loaded from the shared cubin
 };
@@ -95,8 +93,7 @@ struct KernelObject {
 struct LTOIRFragment {
   std::vector<char> data;  ///< LTO IR bytes in LTO mode, relocatable cubin in no-LTO mode
   std::string name;        ///< Name passed to nvJitLink (the source's program_name)
-  double compile_ms{0.0};  ///< Host time spent compiling this source; zero for deduped fragments
-  bool deduped{false};     ///< True when `data` was copied from a FragmentCache hit
+  double compile_ms{0.0};  ///< Host time spent compiling this source
 };
 
 /**

@@ -98,8 +98,8 @@ class AggregationNode : public PlanNode {
      *
      * Valid only when every group-by key column is dictionary-encoded: the fast path reads each
      * key column's position list as dictionary codes, so enabling it for a plain key silently
-     * yields wrong results instead of failing. `compile_plan` therefore refuses any plan it cannot
-     * show satisfies this. Requires `local_preagg_then_global`.
+     * yields wrong results instead of failing. Plan compilation therefore refuses any plan it
+     * cannot show satisfies this. Requires `local_preagg_then_global`.
      */
     bool use_dict_preagg = false;
     /**
@@ -112,7 +112,7 @@ class AggregationNode : public PlanNode {
     /**
      * @brief Catalog table whose row count bounds the final number of groups.
      *
-     * Empty uses the aggregate input's row count. When set, `compile_plan` resolves the named
+     * Empty uses the aggregate input's row count. When set, plan compilation resolves the named
      * table's current row count and passes it to the global group-by hash table. The caller must
      * guarantee that the table has at least as many rows as the aggregation has distinct groups.
      * This is helpful when we group by on a foreign key, so we know the upper bound is the number

@@ -10,6 +10,7 @@
  * its affiliates is strictly prohibited.
  */
 
+#include "compile_utilities.hpp"
 #include "test_utils.hpp"
 
 #include <dbcompiler/catalog.hpp>
@@ -46,6 +47,7 @@
 namespace {
 
 using namespace dbcompiler;
+using dbcompiler::test::compile_plan;
 using dbcompiler::test::make_decimal64_column;
 using dbcompiler::test::make_int32_column;
 using dbcompiler::test::make_int64_column;

@@ -51,7 +51,6 @@ order by
 #include <dbcompiler/operator/sort.hpp>
 #include <dbcompiler/operator/table_scan.hpp>
 #include <dbcompiler/plan/column_descriptor.hpp>
-#include <dbcompiler/runtime/compile.hpp>
 #include <dbcompiler/runtime/execute.hpp>
 #include <dbcompiler/table/table.hpp>
 #include <dbcompiler/types.hpp>
@@ -456,7 +455,7 @@ int main(int argc, char** argv)
     dbcompiler::NvrtcSource{init_src, "aggregate_init.cu"},
     make_global_update_source(),
     make_global_extract_source());
-  dbcompiler::compile_in_parallel({&local_code, &global_code});
+  dbcompiler::queries::compile_in_parallel({&local_code, &global_code});
   auto const jit_end = std::chrono::steady_clock::now();
 
   std::unique_ptr<dbcompiler::Table> result;

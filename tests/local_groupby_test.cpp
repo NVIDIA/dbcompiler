@@ -10,6 +10,7 @@
  * its affiliates is strictly prohibited.
  */
 
+#include "compile_utilities.hpp"
 #include "groupby_test_utils.hpp"
 
 #include <dbcompiler/error.hpp>
@@ -37,7 +38,7 @@ class LocalGroupbyTest : public dbcompiler::test::TestWithRmm {
 TEST_F(LocalGroupbyTest, SumInt32KeySingleChunk)
 {
   auto code = groupby_test::make_local_code();
-  code.compile();
+  dbcompiler::test::compile(code);
   dbcompiler::LocalGroupbyOperator local(&code,
                                          groupby_test::agg_state_size,
                                          groupby_test::key_input_column_indices(),
@@ -69,7 +70,7 @@ TEST_F(LocalGroupbyTest, SumInt32KeySingleChunk)
 TEST_F(LocalGroupbyTest, EmptyInputReturnsEmptySchema)
 {
   auto code = groupby_test::make_local_code();
-  code.compile();
+  dbcompiler::test::compile(code);
   dbcompiler::LocalGroupbyOperator local(&code,
                                          groupby_test::agg_state_size,
                                          groupby_test::key_input_column_indices(),
@@ -89,7 +90,7 @@ TEST_F(LocalGroupbyTest, EmptyInputReturnsEmptySchema)
 TEST_F(LocalGroupbyTest, RequiresKeyInputColumnMapping)
 {
   auto code = groupby_test::make_local_code();
-  code.compile();
+  dbcompiler::test::compile(code);
   EXPECT_THROW(dbcompiler::LocalGroupbyOperator(&code,
                                                 groupby_test::agg_state_size,
                                                 {},
@@ -101,7 +102,7 @@ TEST_F(LocalGroupbyTest, RequiresKeyInputColumnMapping)
 TEST_F(LocalGroupbyTest, RejectsMismatchedKeyInputColumnType)
 {
   auto code = groupby_test::make_local_code();
-  code.compile();
+  dbcompiler::test::compile(code);
   dbcompiler::LocalGroupbyOperator local(&code,
                                          groupby_test::agg_state_size,
                                          {1},
@@ -117,7 +118,7 @@ TEST_F(LocalGroupbyTest, RejectsMismatchedKeyInputColumnType)
 TEST_F(LocalGroupbyTest, FilterFusion)
 {
   auto code = groupby_test::make_filtered_local_code();
-  code.compile();
+  dbcompiler::test::compile(code);
   dbcompiler::LocalGroupbyOperator local(&code,
                                          groupby_test::agg_state_size,
                                          groupby_test::key_input_column_indices(),
@@ -145,7 +146,7 @@ TEST_F(LocalGroupbyTest, FilterFusion)
 TEST_F(LocalGroupbyTest, StringKeyUsesInputColumnMapping)
 {
   auto code = groupby_test::make_mapped_string_local_code();
-  code.compile();
+  dbcompiler::test::compile(code);
   dbcompiler::LocalGroupbyOperator local(&code,
                                          groupby_test::agg_state_size,
                                          groupby_test::mapped_string_key_input_column_indices(),

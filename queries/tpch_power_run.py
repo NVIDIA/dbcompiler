@@ -128,7 +128,7 @@ def parse_cmd_arguments(argv: Sequence[str] | None = None) -> argparse.Namespace
 
 
 def _build_queries(enable_device_cache: bool, scale_factor: float) -> dict[int, tpch.Query]:
-    factories = tpch._registered_query_factories()
+    factories = tpch.registered_query_factories()
     missing_queries = [
         query_number
         for query_number in workload_query_numbers

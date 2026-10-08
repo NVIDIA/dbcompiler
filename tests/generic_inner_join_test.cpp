@@ -11,6 +11,7 @@
  */
 
 #include "../src/operator/join_common/block_offsets_scan.hpp"
+#include "compile_utilities.hpp"
 #include "join_test_utils.hpp"
 
 #include <dbcompiler/operator/inner_join.hpp>
@@ -103,7 +104,7 @@ std::vector<std::vector<int32_t>> run_generic_inner(
   SizeType tile_rows       = dbcompiler::default_tma_preload_tile_rows)
 {
   JoinBuildCodeContainer build_code(std::move(right_hasher), JoinBuildSide::right);
-  build_code.compile();
+  dbcompiler::test::compile(build_code);
   JoinBuildConcatenateOperator build(
     &build_code, std::move(build_output_cols), std::move(build_output_types), enable_bloom_filter);
   std::unique_ptr<Table> ignored;
@@ -113,7 +114,7 @@ std::vector<std::vector<int32_t>> run_generic_inner(
   build.finalize(stream, mr);
 
   GenericInnerJoinProbeCodeContainer probe_code(std::move(left_hasher), std::move(predicate));
-  probe_code.compile();
+  dbcompiler::test::compile(probe_code);
   GenericInnerJoinProbeOperator probe(&probe_code, &build, tile_rows);
 
   std::vector<std::vector<int32_t>> gathered(gather_cols.size());
@@ -145,7 +146,7 @@ std::vector<std::vector<int32_t>> run_distinct_inner(
   rmm::device_async_resource_ref mr)
 {
   JoinBuildCodeContainer build_code(std::move(right_hasher), JoinBuildSide::right);
-  build_code.compile();
+  dbcompiler::test::compile(build_code);
   JoinBuildConcatenateOperator build(
     &build_code, std::move(build_output_cols), std::move(build_output_types), false);
   std::unique_ptr<Table> ignored;
@@ -155,7 +156,7 @@ std::vector<std::vector<int32_t>> run_distinct_inner(
   build.finalize(stream, mr);
 
   DistinctKeyInnerJoinProbeCodeContainer probe_code(std::move(left_hasher), std::move(predicate));
-  probe_code.compile();
+  dbcompiler::test::compile(probe_code);
   DistinctKeyInnerJoinProbeOperator probe(&probe_code, &build);
 
   std::vector<std::vector<int32_t>> gathered(gather_cols.size());

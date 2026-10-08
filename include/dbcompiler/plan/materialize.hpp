@@ -38,9 +38,6 @@ class MaterializeNode : public PlanNode {
   /**
    * @brief Constructs a relocation and materialization boundary over `input`.
    *
-   * Column positions are validated against the input schema by `compile_plan`, where that schema
-   * is available.
-   *
    * @param[in] input                   Input plan node.
    * @param[in] column_indices          Zero-based positions of columns to materialize.
    * @param[in] relocate_column_indices Zero-based positions of columns to relocate first.

@@ -8,16 +8,20 @@
 # without an express license agreement from NVIDIA CORPORATION or
 # its affiliates is strictly prohibited.
 
+# Operator tests compile their code containers through this helper.
+add_library(compile_utilities STATIC compile_utilities.cpp)
+target_link_libraries(compile_utilities PUBLIC dbcompiler)
+
 add_executable(filter_test filter_test.cpp)
-target_link_libraries(filter_test PRIVATE dbcompiler GTest::gtest_main)
+target_link_libraries(filter_test PRIVATE dbcompiler compile_utilities GTest::gtest_main)
 gtest_discover_tests(filter_test WORKING_DIRECTORY ${CMAKE_RUNTIME_OUTPUT_DIRECTORY})
 
-add_executable(compile_in_parallel_test compile_in_parallel_test.cpp)
-target_link_libraries(compile_in_parallel_test PRIVATE dbcompiler GTest::gtest_main)
-gtest_discover_tests(compile_in_parallel_test WORKING_DIRECTORY ${CMAKE_RUNTIME_OUTPUT_DIRECTORY})
+add_executable(jit_compile_service_test jit_compile_service_test.cpp)
+target_link_libraries(jit_compile_service_test PRIVATE dbcompiler GTest::gtest_main)
+gtest_discover_tests(jit_compile_service_test WORKING_DIRECTORY ${CMAKE_RUNTIME_OUTPUT_DIRECTORY})
 
 add_executable(sort_test sort_test.cpp)
-target_link_libraries(sort_test PRIVATE dbcompiler GTest::gtest_main)
+target_link_libraries(sort_test PRIVATE dbcompiler compile_utilities GTest::gtest_main)
 gtest_discover_tests(sort_test WORKING_DIRECTORY ${CMAKE_RUNTIME_OUTPUT_DIRECTORY})
 
 add_executable(expression_test expression_test.cpp)
@@ -60,63 +64,63 @@ gtest_discover_tests(nvvm_compile_test WORKING_DIRECTORY ${CMAKE_RUNTIME_OUTPUT_
 # reduce_test exercises emit_reduce end-to-end through the LLVM-free reduce API, so it
 # needs no LLVM headers of its own; the codegen symbols come from dbcompiler.
 add_executable(reduce_test reduce_test.cpp)
-target_link_libraries(reduce_test PRIVATE dbcompiler GTest::gtest_main)
+target_link_libraries(reduce_test PRIVATE dbcompiler compile_utilities GTest::gtest_main)
 gtest_discover_tests(reduce_test)
 
 add_executable(tma_preload_test tma_preload_test.cpp)
-target_link_libraries(tma_preload_test PRIVATE dbcompiler GTest::gtest_main)
+target_link_libraries(tma_preload_test PRIVATE dbcompiler compile_utilities GTest::gtest_main)
 gtest_discover_tests(tma_preload_test)
 
 add_executable(local_groupby_test local_groupby_test.cpp)
-target_link_libraries(local_groupby_test PRIVATE dbcompiler GTest::gtest_main)
+target_link_libraries(local_groupby_test PRIVATE dbcompiler compile_utilities GTest::gtest_main)
 gtest_discover_tests(local_groupby_test)
 
 add_executable(global_groupby_test global_groupby_test.cpp)
-target_link_libraries(global_groupby_test PRIVATE dbcompiler GTest::gtest_main)
+target_link_libraries(global_groupby_test PRIVATE dbcompiler compile_utilities GTest::gtest_main)
 gtest_discover_tests(global_groupby_test)
 
 add_executable(groupby_chain_test groupby_chain_test.cpp)
-target_link_libraries(groupby_chain_test PRIVATE dbcompiler GTest::gtest_main)
+target_link_libraries(groupby_chain_test PRIVATE dbcompiler compile_utilities GTest::gtest_main)
 gtest_discover_tests(groupby_chain_test)
 
 add_executable(group_join_test group_join_test.cpp)
-target_link_libraries(group_join_test PRIVATE dbcompiler GTest::gtest_main)
+target_link_libraries(group_join_test PRIVATE dbcompiler compile_utilities GTest::gtest_main)
 gtest_discover_tests(group_join_test)
 
 add_executable(llvm_groupby_test llvm_groupby_test.cpp)
-target_link_libraries(llvm_groupby_test PRIVATE dbcompiler GTest::gtest_main)
+target_link_libraries(llvm_groupby_test PRIVATE dbcompiler compile_utilities GTest::gtest_main)
 gtest_discover_tests(llvm_groupby_test)
 
 add_executable(semi_join_build_right_test semi_join_build_right_test.cpp)
-target_link_libraries(semi_join_build_right_test PRIVATE dbcompiler GTest::gtest_main)
+target_link_libraries(semi_join_build_right_test PRIVATE dbcompiler compile_utilities GTest::gtest_main)
 gtest_discover_tests(semi_join_build_right_test)
 
 add_executable(singleton_join_test singleton_join_test.cpp)
-target_link_libraries(singleton_join_test PRIVATE dbcompiler GTest::gtest_main)
+target_link_libraries(singleton_join_test PRIVATE dbcompiler compile_utilities GTest::gtest_main)
 gtest_discover_tests(singleton_join_test)
 
 add_executable(distinct_key_inner_join_test distinct_key_inner_join_test.cpp)
-target_link_libraries(distinct_key_inner_join_test PRIVATE dbcompiler GTest::gtest_main)
+target_link_libraries(distinct_key_inner_join_test PRIVATE dbcompiler compile_utilities GTest::gtest_main)
 gtest_discover_tests(distinct_key_inner_join_test)
 
 add_executable(generic_inner_join_test generic_inner_join_test.cpp)
-target_link_libraries(generic_inner_join_test PRIVATE dbcompiler GTest::gtest_main)
+target_link_libraries(generic_inner_join_test PRIVATE dbcompiler compile_utilities GTest::gtest_main)
 gtest_discover_tests(generic_inner_join_test)
 
 add_executable(semi_join_build_left_test semi_join_build_left_test.cpp)
-target_link_libraries(semi_join_build_left_test PRIVATE dbcompiler GTest::gtest_main)
+target_link_libraries(semi_join_build_left_test PRIVATE dbcompiler compile_utilities GTest::gtest_main)
 gtest_discover_tests(semi_join_build_left_test)
 
 add_executable(rle_semi_join_build_left_test rle_semi_join_build_left_test.cpp)
-target_link_libraries(rle_semi_join_build_left_test PRIVATE dbcompiler GTest::gtest_main)
+target_link_libraries(rle_semi_join_build_left_test PRIVATE dbcompiler compile_utilities GTest::gtest_main)
 gtest_discover_tests(rle_semi_join_build_left_test)
 
 add_executable(anti_join_build_right_test anti_join_build_right_test.cpp)
-target_link_libraries(anti_join_build_right_test PRIVATE dbcompiler GTest::gtest_main)
+target_link_libraries(anti_join_build_right_test PRIVATE dbcompiler compile_utilities GTest::gtest_main)
 gtest_discover_tests(anti_join_build_right_test)
 
 add_executable(anti_join_build_left_test anti_join_build_left_test.cpp)
-target_link_libraries(anti_join_build_left_test PRIVATE dbcompiler GTest::gtest_main)
+target_link_libraries(anti_join_build_left_test PRIVATE dbcompiler compile_utilities GTest::gtest_main)
 gtest_discover_tests(anti_join_build_left_test)
 
 add_executable(cudf_conversion_test cudf_conversion_test.cpp)
@@ -136,7 +140,7 @@ target_link_libraries(table_view_test PRIVATE dbcompiler GTest::gtest_main)
 gtest_discover_tests(table_view_test)
 
 add_executable(project_test project_test.cpp)
-target_link_libraries(project_test PRIVATE dbcompiler GTest::gtest_main)
+target_link_libraries(project_test PRIVATE dbcompiler compile_utilities GTest::gtest_main)
 gtest_discover_tests(project_test)
 
 add_executable(table_scan_test table_scan_test.cpp)
@@ -167,7 +171,7 @@ gtest_discover_tests(thp_host_memory_resource_test
 # End-to-end tests of the device input cache: eviction, pinning, fallback, and cached scans driven
 # through compile_plan against host-resident input.
 add_executable(device_input_cache_test device_input_cache_test.cpp)
-target_link_libraries(device_input_cache_test PRIVATE dbcompiler GTest::gtest_main)
+target_link_libraries(device_input_cache_test PRIVATE dbcompiler compile_utilities GTest::gtest_main)
 gtest_discover_tests(device_input_cache_test WORKING_DIRECTORY ${CMAKE_RUNTIME_OUTPUT_DIRECTORY})
 
 add_executable(materialize_test materialize_test.cpp)
@@ -214,12 +218,12 @@ target_link_libraries(layout_contract_test PRIVATE dbcompiler ${DBCOMPILER_LLVM_
 gtest_discover_tests(layout_contract_test WORKING_DIRECTORY ${CMAKE_RUNTIME_OUTPUT_DIRECTORY})
 
 add_executable(driver_test driver_test.cpp)
-target_link_libraries(driver_test PRIVATE dbcompiler GTest::gtest_main)
+target_link_libraries(driver_test PRIVATE dbcompiler compile_utilities GTest::gtest_main)
 gtest_discover_tests(driver_test WORKING_DIRECTORY ${CMAKE_RUNTIME_OUTPUT_DIRECTORY})
 
 if(DBCOMPILER_ENABLE_PARQUET)
   add_executable(driver_parquet_test driver_parquet_test.cpp)
-  target_link_libraries(driver_parquet_test PRIVATE dbcompiler GTest::gtest_main)
+  target_link_libraries(driver_parquet_test PRIVATE dbcompiler compile_utilities GTest::gtest_main)
   target_compile_definitions(driver_parquet_test PRIVATE
     DBCOMPILER_PARQUET_WRITER_PATH="$<TARGET_FILE:parquet_writer>")
   add_dependencies(driver_parquet_test parquet_writer)
@@ -227,7 +231,7 @@ if(DBCOMPILER_ENABLE_PARQUET)
 endif()
 
 add_executable(driver_join_test driver_join_test.cpp)
-target_link_libraries(driver_join_test PRIVATE dbcompiler GTest::gtest_main)
+target_link_libraries(driver_join_test PRIVATE dbcompiler compile_utilities GTest::gtest_main)
 gtest_discover_tests(driver_join_test WORKING_DIRECTORY ${CMAKE_RUNTIME_OUTPUT_DIRECTORY})
 
 add_executable(execute_test execute_test.cpp)
@@ -240,11 +244,11 @@ target_link_libraries(pipeline_lifetime_test PRIVATE dbcompiler GTest::gtest_mai
 gtest_discover_tests(pipeline_lifetime_test WORKING_DIRECTORY ${CMAKE_RUNTIME_OUTPUT_DIRECTORY})
 
 add_executable(gpu_runtime_test gpu_runtime_test.cpp)
-target_link_libraries(gpu_runtime_test PRIVATE dbcompiler GTest::gtest_main)
+target_link_libraries(gpu_runtime_test PRIVATE dbcompiler compile_utilities GTest::gtest_main)
 gtest_discover_tests(gpu_runtime_test WORKING_DIRECTORY ${CMAKE_RUNTIME_OUTPUT_DIRECTORY})
 
 add_executable(numa_runtime_test numa_runtime_test.cpp)
-target_link_libraries(numa_runtime_test PRIVATE dbcompiler GTest::gtest_main)
+target_link_libraries(numa_runtime_test PRIVATE dbcompiler compile_utilities GTest::gtest_main)
 gtest_discover_tests(numa_runtime_test WORKING_DIRECTORY ${CMAKE_RUNTIME_OUTPUT_DIRECTORY})
 
 add_executable(cuda_transport_test cuda_transport_test.cu)

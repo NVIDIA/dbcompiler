@@ -10,10 +10,11 @@
  * its affiliates is strictly prohibited.
  */
 
+#include "compile_utilities.hpp"
 #include "join_test_utils.hpp"
 
-#include <dbcompiler/compression/rle.hpp>
 #include <dbcompiler/compression/for_bitpack.hpp>
+#include <dbcompiler/compression/rle.hpp>
 #include <dbcompiler/operator/join_build.hpp>
 #include <dbcompiler/operator/materialize.hpp>
 #include <dbcompiler/operator/rle_semi_join.hpp>
@@ -117,7 +118,7 @@ std::unique_ptr<Table> make_rle_probe_chunk(std::vector<int64_t> const& keys,
                                             std::vector<int64_t> const& thresholds,
                                             rmm::cuda_stream_view stream,
                                             rmm::device_async_resource_ref mr,
-                                            bool delta_run_ends        = false,
+                                            bool delta_run_ends    = false,
                                             bool packed_run_values = false)
 {
   EXPECT_EQ(keys.size(), thresholds.size());
@@ -205,7 +206,7 @@ TEST_F(RleSemiJoinBuildLeftTest, ResidualUsesCompressionMetadataForMatchedBuildC
 {
   JoinBuildCodeContainer build_code(NvrtcSource{build_hasher_source, "row_hash_left.cu"},
                                     JoinBuildSide::left);
-  build_code.compile();
+  dbcompiler::test::compile(build_code);
   JoinBuildMultiChunkOperator build(
     &build_code, /*build_output_column_indices=*/{2u}, {DataType{DataType::INT32}});
 
@@ -230,7 +231,7 @@ TEST_F(RleSemiJoinBuildLeftTest, ResidualUsesCompressionMetadataForMatchedBuildC
     NvrtcSource{rle_probe_hash_source, "rle_probe_hash.cu"},
     NvrtcSource{compressed_build_residual_source, "rle_probe_residual.cu"},
     dbcompiler::CodecKind::plain);
-  probe_code.compile();
+  dbcompiler::test::compile(probe_code);
   RleSemiJoinBuildLeftProbeOperator probe(
     &probe_code, &build, build_key_column_idx, probe_key_column_idx);
 
@@ -252,7 +253,7 @@ TEST_F(RleSemiJoinBuildLeftTest, PackedRunValuesAndRunEndsProbeTheSameAsPlainOne
 {
   JoinBuildCodeContainer build_code(NvrtcSource{build_hasher_source, "row_hash_left.cu"},
                                     JoinBuildSide::left);
-  build_code.compile();
+  dbcompiler::test::compile(build_code);
   JoinBuildMultiChunkOperator build(
     &build_code, /*build_output_column_indices=*/{2u}, {DataType{DataType::INT32}});
 
@@ -271,7 +272,7 @@ TEST_F(RleSemiJoinBuildLeftTest, PackedRunValuesAndRunEndsProbeTheSameAsPlainOne
     NvrtcSource{rle_probe_hash_source, "rle_probe_hash.cu"},
     NvrtcSource{compressed_build_residual_source, "rle_probe_residual.cu"},
     dbcompiler::CodecKind::for_bitpack);
-  probe_code.compile();
+  dbcompiler::test::compile(probe_code);
   RleSemiJoinBuildLeftProbeOperator probe(
     &probe_code, &build, build_key_column_idx, probe_key_column_idx);
 

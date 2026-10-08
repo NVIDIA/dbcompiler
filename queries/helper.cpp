@@ -15,6 +15,7 @@
 #include <dbcompiler/codegen/fragment_builder.hpp>
 #include <dbcompiler/error.hpp>
 #include <dbcompiler/io/io_cache.hpp>
+#include <dbcompiler/runtime/jit_compile_service.hpp>
 #include <dbcompiler/table/cudf_conversion.hpp>
 #include <dbcompiler/utilities/helper.hpp>
 
@@ -211,6 +212,12 @@ void report_run_timings(double jit_ms, std::vector<double> const& exec_ms)
   }
   std::cout << "\n";
   std::cout << "exec_ms_min=" << *std::min_element(exec_ms.begin(), exec_ms.end()) << "\n";
+}
+
+void compile_in_parallel(std::vector<CodeContainer*> const& containers, SizeType num_threads)
+{
+  JitCompileService service{num_threads};
+  service.submit(containers).wait();
 }
 
 }  // namespace dbcompiler::queries

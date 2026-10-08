@@ -697,25 +697,21 @@ TEST(LlvmEmitterTest, JoinResidualRejectsUnscopedColumnReference)
     LogicError);
 }
 
-// aggregate_init depends only on the layout, so with symbol-named, deterministically emitted
-// modules it serializes to byte-identical bitcode in both phases -- the property that lets the
-// batch fragment cache compile it once. A regression here silently doubles compile work.
-TEST(LlvmEmitterTest, GroupbyInitBitcodeIdenticalAcrossPhases)
+// Emitting the same groupby twice must produce byte-identical bitcode. The CUDA compute cache
+// serves a link from disk only when its inputs match an earlier link, so nondeterministic emission
+// would make every warm compile as slow as a cold one.
+TEST(LlvmEmitterTest, LocalGroupbyBitcodeIsDeterministic)
 {
   using namespace dbcompiler;
-  auto const local = emit_local_groupby(
+  auto const first = emit_local_groupby(
     nullptr, extract_keys(), extract_aggregates(), extract_input_columns(), {}, {});
-  auto const global = emit_global_groupby(extract_keys(),
-                                          extract_aggregates(),
-                                          extract_partial_columns(),
-                                          {},
-                                          GlobalGroupbyInputMode::merge_partials);
-  EXPECT_EQ(local.init_source.bitcode, global.init_source.bitcode);
-  // Emission is also deterministic run to run.
-  auto const local_again = emit_local_groupby(
+  auto const second = emit_local_groupby(
     nullptr, extract_keys(), extract_aggregates(), extract_input_columns(), {}, {});
-  EXPECT_EQ(local.hasher_source.bitcode, local_again.hasher_source.bitcode);
-  EXPECT_EQ(local.update_source.bitcode, local_again.update_source.bitcode);
+  EXPECT_EQ(first.hasher_source.bitcode, second.hasher_source.bitcode);
+  EXPECT_EQ(first.comparator_source.bitcode, second.comparator_source.bitcode);
+  EXPECT_EQ(first.init_source.bitcode, second.init_source.bitcode);
+  EXPECT_EQ(first.update_source.bitcode, second.update_source.bitcode);
+  EXPECT_EQ(first.extract_source.bitcode, second.extract_source.bitcode);
 }
 
 // The local output puts keys at positions 0..num_keys-1, so the phase reading it must group on

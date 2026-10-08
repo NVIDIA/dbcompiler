@@ -20,8 +20,8 @@
 #include <dbcompiler/plan/exchange.hpp>
 #include <dbcompiler/plan/expression.hpp>
 #include <dbcompiler/plan/table_scan.hpp>
-#include <dbcompiler/runtime/compile.hpp>
 #include <dbcompiler/runtime/gpu_runtime.hpp>
+#include <dbcompiler/runtime/jit_compile_service.hpp>
 #include <dbcompiler/utilities/device.hpp>
 
 #include <gtest/gtest.h>
@@ -185,7 +185,12 @@ class ShuffleTest : public ::testing::Test {
         }
       }
     }
-    compile_in_parallel(containers, 4);
+    {
+      // The service links on the submitting thread's current GPU.
+      CUDADeviceGuard const guard{runtimes.front()->device()};
+      JitCompileService service{4};
+      service.submit(containers).wait();
+    }
     for (CodeContainer const* container : containers) {
       for (std::shared_ptr<GPURuntime> const& runtime : runtimes) {
         container->prepare(runtime->device());

@@ -35,7 +35,6 @@ where
 #include <dbcompiler/operator/reduce.hpp>
 #include <dbcompiler/operator/table_scan.hpp>
 #include <dbcompiler/plan/column_descriptor.hpp>
-#include <dbcompiler/runtime/compile.hpp>
 #include <dbcompiler/runtime/execute.hpp>
 #include <dbcompiler/types.hpp>
 
@@ -203,7 +202,7 @@ int main(int argc, char** argv)
                                        dbcompiler::NvrtcSource{merge_src, "aggregate_merge.cu"},
                                        dbcompiler::NvrtcSource{extract_src, "aggregate_extract.cu"},
                                        make_filter_source());
-  dbcompiler::compile_in_parallel({&code});
+  dbcompiler::queries::compile_in_parallel({&code});
   auto const jit_end = std::chrono::steady_clock::now();
 
   std::unique_ptr<dbcompiler::Table> result;

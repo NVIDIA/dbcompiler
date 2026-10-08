@@ -531,7 +531,8 @@ def make_query_builder(
 QueryFactory = Callable[[QueryBuilder], Query]
 
 
-def _registered_query_factories(plan: str = "single-gpu") -> dict[int, QueryFactory]:
+def registered_query_factories(plan: str = "single-gpu") -> dict[int, QueryFactory]:
+    """Return the factory of every query that the ``plan`` set defines, keyed by query number."""
     if plan not in supported_plans:
         raise ValueError(f"unsupported plan {plan!r}; choose one of {supported_plans}")
     if plan == "multi-gpu":
@@ -626,7 +627,7 @@ def _positive_int(text: str) -> int:
 
 def parse_cmd_arguments(argv: Sequence[str] | None = None) -> argparse.Namespace:
     """Parse the command line shared by all Python TPC-H queries."""
-    registered_queries = sorted(_registered_query_factories())
+    registered_queries = sorted(registered_query_factories())
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
@@ -997,7 +998,7 @@ def run_query(
             single-gpu family is asked to run with multiple GPUs or instances.
         RuntimeError: If the requested executions produce no result.
     """
-    factories = _registered_query_factories(plan)
+    factories = registered_query_factories(plan)
     if query_number not in factories:
         if plan == "multi-gpu":
             raise NotImplementedError(

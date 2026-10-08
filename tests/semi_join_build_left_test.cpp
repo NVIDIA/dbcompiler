@@ -10,6 +10,7 @@
  * its affiliates is strictly prohibited.
  */
 
+#include "compile_utilities.hpp"
 #include "join_test_utils.hpp"
 
 #include <dbcompiler/error.hpp>
@@ -76,7 +77,7 @@ std::vector<int32_t> run_semi(
   SizeType tile_rows       = dbcompiler::semi_join_default_tma_preload_tile_rows)
 {
   JoinBuildCodeContainer build_code(std::move(left_hasher), JoinBuildSide::left);
-  build_code.compile();
+  dbcompiler::test::compile(build_code);
   JoinBuildMultiChunkOperator build(
     &build_code, std::move(left_output_cols), std::move(left_output_types), enable_bloom_filter);
   std::unique_ptr<Table> ignored;
@@ -86,7 +87,7 @@ std::vector<int32_t> run_semi(
   build.finalize(stream, mr);
 
   SemiJoinBuildLeftProbeCodeContainer probe_code(std::move(right_hasher), std::move(predicate));
-  probe_code.compile();
+  dbcompiler::test::compile(probe_code);
   SemiJoinBuildLeftProbeOperator probe(&probe_code, &build, tile_rows);
   for (auto& chunk : right_chunks) {
     std::unique_ptr<Table> probe_output;
@@ -312,7 +313,7 @@ TEST_F(SemiJoinBuildLeftTest, StringKeys)
 TEST_F(SemiJoinBuildLeftTest, EmitSourceSequence)
 {
   JoinBuildCodeContainer build_code(join::int32_left_hasher(), JoinBuildSide::left);
-  build_code.compile();
+  dbcompiler::test::compile(build_code);
   JoinBuildMultiChunkOperator build(&build_code, {1}, int32_type());
   std::unique_ptr<Table> ignored;
   build.execute(join::make_int32_table({{1, 2}, {10, 20}}, stream()), ignored, stream(), mr());
@@ -322,7 +323,7 @@ TEST_F(SemiJoinBuildLeftTest, EmitSourceSequence)
 
   SemiJoinBuildLeftProbeCodeContainer probe_code(join::int32_right_hasher(),
                                                  join::int32_equality_predicate());
-  probe_code.compile();
+  dbcompiler::test::compile(probe_code);
   SemiJoinBuildLeftProbeOperator probe(&probe_code, &build);
   std::unique_ptr<Table> probe_output;
   probe.execute(join::make_int32_table({{2, 3, 5}}, stream()), probe_output, stream(), mr());
@@ -361,7 +362,7 @@ TEST_F(SemiJoinBuildLeftTest, EmitSourceSequence)
 TEST_F(SemiJoinBuildLeftTest, EmitStillWorksAfterExecutionStateRelease)
 {
   JoinBuildCodeContainer build_code(join::int32_left_hasher(), JoinBuildSide::left);
-  build_code.compile();
+  dbcompiler::test::compile(build_code);
   JoinBuildMultiChunkOperator build(&build_code, {1}, int32_type());
   std::unique_ptr<Table> ignored;
   build.execute(
@@ -370,7 +371,7 @@ TEST_F(SemiJoinBuildLeftTest, EmitStillWorksAfterExecutionStateRelease)
 
   SemiJoinBuildLeftProbeCodeContainer probe_code(join::int32_right_hasher(),
                                                  join::int32_equality_predicate());
-  probe_code.compile();
+  dbcompiler::test::compile(probe_code);
   SemiJoinBuildLeftProbeOperator probe(&probe_code, &build);
   std::unique_ptr<Table> probe_output;
   probe.execute(join::make_int32_table({{2, 4, 6}}, stream()), probe_output, stream(), mr());

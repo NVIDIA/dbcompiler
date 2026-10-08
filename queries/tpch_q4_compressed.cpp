@@ -10,6 +10,41 @@
  * its affiliates is strictly prohibited.
  */
 
+/*
+select
+        o_orderpriority,
+        count(*) as order_count
+from
+        orders
+where
+        o_orderdate >= date '1993-07-01'
+        and o_orderdate < date '1993-07-01' + interval '3' month
+        and exists (
+                select
+                        *
+                from
+                        lineitem
+                where
+                        l_orderkey = o_orderkey
+                        and l_commitdate < l_receiptdate
+        )
+group by
+        o_orderpriority
+order by
+        o_orderpriority
+
+The compressed form of Q4: l_orderkey is RLE over LINEAR run values, o_orderkey is referenced
+against a whole-column line, and o_orderdate keeps whole-column FOR.
+
+o_orderkey fits a line well: it is generated in order with a slope of roughly four, so its residuals
+need only 5 bits on SF100 (12.8x), whereas
+whole-column FOR leaves 30 (2.1x). The column is read once, through the gather the date filter's
+position list drives, so only the qualifying rows are decoded.
+
+o_orderdate keeps whole-column FOR because a local minimum buys it nothing: its absolute day number
+is wider than its column-wide range.
+*/
+
 #include "helper.hpp"
 #include "tpch_common.hpp"
 
@@ -29,7 +64,6 @@
 #include <dbcompiler/operator/sort.hpp>
 #include <dbcompiler/operator/table_scan.hpp>
 #include <dbcompiler/plan/column_descriptor.hpp>
-#include <dbcompiler/runtime/compile.hpp>
 #include <dbcompiler/runtime/execute.hpp>
 #include <dbcompiler/table/table.hpp>
 #include <dbcompiler/types.hpp>
@@ -345,7 +379,7 @@ int main(int argc, char** argv)
     make_global_update_source(),
     make_global_extract_source());
 
-  dbcompiler::compile_in_parallel(
+  dbcompiler::queries::compile_in_parallel(
     {&orders_filter_code, &build_code, &rle_probe_code, &local_code, &global_code});
 
   auto const jit_end = std::chrono::steady_clock::now();

@@ -10,6 +10,7 @@
  * its affiliates is strictly prohibited.
  */
 
+#include "compile_utilities.hpp"
 #include "test_utils.hpp"
 
 #include <dbcompiler/error.hpp>
@@ -89,7 +90,7 @@ TEST_F(SortTest, AscendingInt32ViaNvrtc)
   dbcompiler::SortCodeContainer code(
     make_comparator("auto const* col0 = static_cast<int const*>(slot_ptr(cols, 0u));\n"
                     "  return col0[lhs_row_idx] < col0[rhs_row_idx];"));
-  code.compile();
+  dbcompiler::test::compile(code);
   dbcompiler::SortOperator sort(&code);
 
   std::vector<int32_t> col_data(num_rows);

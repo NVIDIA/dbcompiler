@@ -1,0 +1,75 @@
+# Detailed Building and Running Instructions
+
+## Building
+
+```bash
+# Configure (only needed the first time, or after editing CMakeLists.txt / yml files)
+cmake -S . -B build
+
+# Build the library and all test binaries
+cmake --build build -j
+
+# Run all tests
+ctest --test-dir build
+
+# Run specific test with verbose output
+ctest --test-dir build -V -R FilterTest
+```
+
+## Building with NVCOMP-Parquet Support
+
+NVCOMP-Parquet support requires nvCOMP 6.0 for CUDA 13. Set `DBCOMPILER_NVCOMP_ROOT` to the package directory containing `include/` and `lib/libnvcomp_static.a`, then configure and build from the project root:
+
+```bash
+cmake -S . -B build \
+  -DDBCOMPILER_ENABLE_PARQUET=ON \
+  -DDBCOMPILER_NVCOMP_ROOT=/path/to/nvcomp_build
+cmake --build build -j
+```
+
+This also builds `build/parquet_writer`, which converts standard Parquet files to the NVCOMP-Parquet format consumed by the Parquet scan.
+
+## Converting a Dataset to NVCOMP-Parquet
+
+Run the conversion script from the project root after building with NVCOMP-Parquet support. It converts every Parquet file in the input dataset while preserving the original file names in a separate output directory.
+
+```bash
+./scripts/convert_to_nvcomp_parquet.sh /path/to/sf100_chunk1g /path/to/sf100_chunk1g_nvcomp
+```
+
+Run `./build/parquet_writer` without arguments to see its full usage, including the optional data-page-size argument.
+
+To enable NVCOMP-Parquet in the Python extension, pass the same CMake options used by the C++ build:
+
+```bash
+CMAKE_ARGS="-DDBCOMPILER_ENABLE_PARQUET=ON -DDBCOMPILER_NVCOMP_ROOT=/path/to/nvcomp_build" \
+  pip install --no-build-isolation -e .
+```
+
+## Run with Python
+
+Python query plans live in `queries/`. The shared TPC-H runner loads the required table projections, compiles and times the selected plan, and verifies it against the reference output:
+
+```bash
+python queries/tpch.py <1|2|3|4|5|6|7|8|9|10|11|12|13|14|15|16|17|18|19|20|21|22> <dataset_dir> <reference_dir>
+```
+
+Use `--input-location host` to keep input in host memory without caching, or `--input-location cache` to cache projected columns on the device across executions. Use `--input-location file` to stream a converted NVCOMP-Parquet dataset on every execution.
+
+The default `--plan single-gpu` uses the existing query plans with one selected GPU. Use `--plan multi-gpu` for the separate Q1–7, Q10–12, Q14–15, Q17, and Q19 plans in `queries/multi_gpu/`. For example:
+
+```bash
+python queries/tpch.py <query_number> <dataset_dir> <reference_dir> \
+  --plan multi-gpu --gpus 0 1 --input-location host --compression compressed \
+  --num-threads 8
+```
+
+`--gpus` selects the ordered GPU group for both loading and execution. Omitting it keeps the current CUDA device. IDs refer to the devices visible to CUDA, so `CUDA_VISIBLE_DEVICES` still filters and renumbers them when set. Host partitions rotate over the selected GPUs' nearby CPU NUMA nodes, and the runtime sets CPU affinity during loading and execution; `numactl` is not required. `--num-instances` defaults to the selected GPU count and must provide at least one instance per selected GPU. Instances map round-robin to the group, and the gathered result uses the first GPU. Reload input for each GPU group when comparing one- and two-GPU runs so scans retain local host storage.
+
+Python physical plans can use `BroadcastNode`, `ShuffleNode`, and `GatherNode` for cooperative multi-GPU joins. Hash shuffle routes equal keys to the same instance without replicating payloads. Split shuffle balances each producer's rows without using their values. `query.execute` accepts `gpus`, `num_instances`, `num_hash_partitions`, and `num_threads`; plan nodes carry no GPU IDs. See [the Python interface](python_wrapper.md) for explicit broadcast- and shuffle-join examples.
+
+`--scale-factor SF` names the dataset's TPC-H scale factor, which only Q11 depends on: its FRACTION substitution parameter is 0.0001 / SF, and the reference must be generated with the same scale factor (`scripts/gen_tpch_reference.py --scale-factor SF`).
+
+Q3 validation allows full rows to exchange positions only when the reference revenue and order date are exactly equal. Order keys, priorities, and row counts must still match, and revenue retains the usual numeric tolerance. If `LIMIT 10` selects different orders from a boundary tie, the runner uses DuckDB to read all tied boundary candidates from the input Parquet and validate the selected rows. This extra check runs after timing and does not change the reference files.
+
+`--num-threads N` sets the total execution thread budget, including the caller. It defaults to one thread per selected GPU and must provide at least that many. Increasing `--num-instances` does not create extra threads. For in-memory input, `--scan-chunk-rows N` sets the soft row limit for catalog partitions; it has no effect on file-backed input.

@@ -76,10 +76,12 @@ class HashPartitioner {
 };
 
 /**
- * @brief Splits every producer's complete input evenly across all receiving instances.
+ * @brief Splits every producer's complete input approximately evenly across receiving instances.
  *
- * Rows are divided into contiguous pieces after the producer has consumed all input chunks. Piece
- * sizes differ by at most one row. This partitioner does not inspect row values.
+ * Rows are divided into contiguous pieces after the producer has consumed all input chunks. Cuts
+ * within a chunk round up to multiples of 16 rows, preserving alignment for borrowed dense buffers.
+ * Chunk tails remain intact. Small inputs can leave receivers empty. Row values do not affect
+ * routing.
  */
 struct SplitPartitioner {};
 
@@ -89,8 +91,7 @@ using ShufflePartitioner = std::variant<HashPartitioner, SplitPartitioner>;
  * @brief Redistributes rows many-to-many according to a partitioner.
  *
  * Every input row is delivered to exactly one parallel receiving instance. The logical schema is
- * preserved, output chunks are dense and self-contained, and row order across producers and chunks
- * is unspecified.
+ * preserved, output chunks are dense, and row order across producers and chunks is unspecified.
  */
 class ShuffleNode : public PlanNode {
  public:

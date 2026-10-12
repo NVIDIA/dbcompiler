@@ -12,6 +12,8 @@
 
 #pragma once
 
+#include <dbcompiler/compression/codec_spec.hpp>
+#include <dbcompiler/compression/compression.hpp>
 #include <dbcompiler/compression/for_bitpack_device.cuh>
 #include <dbcompiler/compression/linear_device.cuh>
 #include <dbcompiler/types.hpp>
@@ -58,6 +60,32 @@ struct LinearValueReader {
     } else {
       return static_cast<T>(decode_linear_i32(
         payload, metadata.slope, metadata.intercept, metadata.bit_width, row_idx, row_idx));
+    }
+  }
+};
+
+/// Reads one value with device-side dispatch for a random-access codec.
+/// Supports plain, FOR_BITPACK, and LINEAR. One-byte values must be plain.
+/// Unsupported codecs for wider values trap on the device.
+template <typename Value>
+struct EncodedValueReader {
+  void const* data;
+  CodecKind kind;
+  CompressionMetadata metadata;
+
+  __device__ Value operator()(SizeType row_idx) const
+  {
+    if constexpr (sizeof(Value) == 1) {
+      return PlainValueReader<Value>{static_cast<Value const*>(data)}(row_idx);
+    } else {
+      switch (kind) {
+        case CodecKind::plain:
+          return PlainValueReader<Value>{static_cast<Value const*>(data)}(row_idx);
+        case CodecKind::for_bitpack:
+          return ForBitpackValueReader<Value>{data, metadata.packed}(row_idx);
+        case CodecKind::linear: return LinearValueReader<Value>{data, metadata.linear}(row_idx);
+        default: __trap(); return Value{};
+      }
     }
   }
 };

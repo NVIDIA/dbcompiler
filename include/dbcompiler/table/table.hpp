@@ -23,6 +23,7 @@
 
 #include <cstddef>
 #include <memory>
+#include <optional>
 #include <vector>
 
 namespace dbcompiler {
@@ -45,6 +46,15 @@ struct ColumnLayoutResult {
  */
 class Table {
  public:
+  /// Original row coordinates carried by aligned exchange fragments.
+  struct SourceRowRange {
+    std::size_t chunk_id;
+    SizeType offset;
+  };
+  /// Identity within one exchange input. Replicas share the same chunk ID and row order.
+  std::optional<std::size_t> exchange_chunk_id;
+  std::optional<SourceRowRange> source_row_range;
+
   /**
    * @brief Construct a table from a row count and a vector of columns.
    *

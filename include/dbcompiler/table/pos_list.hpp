@@ -213,8 +213,8 @@ class PositionList {
 /**
  * @brief Composes two position lists as `output[i] = existing[map[i]]`.
  *
- * `map` must be dense. `existing` may be dense, FOR-bitpacked, or delta-bitpacked. The result is
- * always dense.
+ * `map` must be dense. `existing` may be dense, FOR-bitpacked, LINEAR, or delta-bitpacked. Only
+ * delta-bitpacked indices require whole-stream decoding. The result is always dense.
  *
  * @throw NotImplementedError if `map` is compressed or `existing` uses an unsupported codec.
  *

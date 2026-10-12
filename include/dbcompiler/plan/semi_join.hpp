@@ -36,7 +36,8 @@ class SemiJoinNode : public EqualityJoinNode {
                std::shared_ptr<Expression const> residual_predicate = nullptr,
                JoinBuildStrategy build_strategy                     = JoinBuildStrategy::build_left,
                TmaPreloadConfig left_preload                        = {},
-               TmaPreloadConfig right_preload                       = {})
+               TmaPreloadConfig right_preload                       = {},
+               bool replicated_build                                = false)
     : EqualityJoinNode{"SemiJoinNode",
                        std::move(left),
                        std::move(right),
@@ -45,14 +46,20 @@ class SemiJoinNode : public EqualityJoinNode {
                        std::move(residual_predicate),
                        std::move(left_preload),
                        std::move(right_preload)},
-      build_strategy_{build_strategy}
+      build_strategy_{build_strategy},
+      replicated_build_{replicated_build}
   {
   }
 
   [[nodiscard]] JoinBuildStrategy build_strategy() const { return build_strategy_; }
 
+  /// Combine match masks across instances for a broadcast left input and emit each matched row
+  /// once.
+  [[nodiscard]] bool replicated_build() const { return replicated_build_; }
+
  private:
   JoinBuildStrategy build_strategy_;
+  bool replicated_build_;
 };
 
 }  // namespace dbcompiler

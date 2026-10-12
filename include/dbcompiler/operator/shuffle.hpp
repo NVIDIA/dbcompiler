@@ -24,24 +24,26 @@
 
 namespace dbcompiler {
 
-/// Compiled row hasher linked with the precompiled hash-partition kernel.
+/// Compiled row hasher linked with the precompiled hash-partition metadata kernel.
 class HashPartitionCodeContainer : public CodeContainer {
  public:
   explicit HashPartitionCodeContainer(NvvmSource row_hash_source);
 
-  [[nodiscard]] CUfunction kernel() const;
+  /// Computes the row routing shared by all columns during buffered hash partitioning.
+  [[nodiscard]] CUfunction partition_kernel() const;
   [[nodiscard]] SizeType max_dynamic_smem_bytes() const;
   [[nodiscard]] std::vector<SizeType> const& preload_columns() const;
 
  private:
   void resolve_kernel(LTOIRModule const& module);
 
-  DeviceKernel kernel_{};
+  DeviceKernel partition_kernel_{};
   SizeType max_dynamic_smem_bytes_{};
   std::vector<SizeType> preload_columns_;
 };
 
 /// Hash-partitions each input chunk and publishes dense owning partitions to their receivers.
+/// Counts above 65,536 logical partitions throw NotImplementedError during construction.
 class HashShuffleSinkOperator : public Operator {
  public:
   HashShuffleSinkOperator(HashPartitionCodeContainer const* code,
@@ -64,7 +66,9 @@ class HashShuffleSinkOperator : public Operator {
   std::unique_ptr<ExchangePublication> publication_;
 };
 
-/// Splits each producer's complete input evenly and publishes one logical piece per receiver.
+/// Splits each producer's complete input into approximately equal contiguous pieces.
+/// Cuts within each input chunk start at multiples of 16 rows, preserving TMA alignment.
+/// Aligned plain dense columns borrow input ranges. Other columns materialize into owning storage.
 class SplitShuffleSinkOperator : public Operator {
  public:
   SplitShuffleSinkOperator(SizeType num_instances,
@@ -78,6 +82,8 @@ class SplitShuffleSinkOperator : public Operator {
 
  private:
   SizeType num_instances_;
+  // Declared before publication_ so published descriptors are destroyed before their storage.
+  std::vector<std::unique_ptr<Column>> retained_columns_;
   std::unique_ptr<ExchangePublication> publication_;
   std::mutex mutex_;
   std::vector<std::unique_ptr<Table>> chunks_;

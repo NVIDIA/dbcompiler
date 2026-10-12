@@ -1135,6 +1135,7 @@ LoweredPlan LoweringContext::lower_shuffle(ShuffleNode const& shuffle)
   LoweredPlan input         = ensure_open(lower(shuffle.input()));
   PipelineId const producer = input.pipeline_id;
   std::unique_ptr<OperatorBlueprint> sink;
+  std::vector<PipelineId> retained_owners;
   if (auto const* hash = std::get_if<HashPartitioner>(&shuffle.partitioner())) {
     ColumnRefCollector key_reads;
     for (std::shared_ptr<Expression const> const& key : hash->keys()) {
@@ -1149,14 +1150,16 @@ LoweredPlan LoweringContext::lower_shuffle(ShuffleNode const& shuffle)
       hash->preload().tile_rows,
       owners);
   } else if (std::holds_alternative<SplitPartitioner>(shuffle.partitioner())) {
-    sink = std::make_unique<SplitShuffleSinkBlueprint>(collect_input_dependencies(input));
+    retained_owners = collect_input_dependencies(input);
+    promote_cached_buffers(input, CachedBufferReleaseClass::escaping);
+    sink = std::make_unique<SplitShuffleSinkBlueprint>(retained_owners);
   } else {
     throw NotImplementedError{"Unsupported shuffle partitioner"};
   }
 
-  // Both partitioners materialize each emitted piece to canonical dense owning storage. Input
-  // owners therefore need only survive this producer pipeline's GPU work, not downstream reads.
-  finish_pipeline(input, std::move(sink), /*retained_provenance=*/{});
+  // Split can borrow plain dense ranges, so their upstream owners and cache pins must survive
+  // downstream reads. Hash outputs own all storage and retain no input provenance.
+  finish_pipeline(input, std::move(sink), retained_owners);
   input.pipeline_id = pipeline_builder_.start(std::make_unique<ExchangeSourceBlueprint>(producer),
                                               PipelineWidth::parallel,
                                               /*requires_global_barrier_before=*/true);
@@ -1679,6 +1682,13 @@ BuildLeftProbeLowering LoweringContext::lower_rle_probe_side(LoweredPlan& right,
 LoweredPlan LoweringContext::lower_build_left_selection_join(
   EqualityJoinNode const& join, bool anti, std::vector<SizeType> const* projected_column_indices)
 {
+  SemiJoinNode const* semi     = dynamic_cast<SemiJoinNode const*>(&join);
+  bool const merge_match_masks = semi != nullptr && semi->replicated_build();
+  if (merge_match_masks) {
+    DBCOMPILER_EXPECTS(dynamic_cast<BroadcastNode const*>(&join.left()) != nullptr,
+                       "Match mask merging requires an immediate broadcast left input",
+                       NotImplementedError);
+  }
   LoweredPlan left  = ensure_open(lower(join.left()));
   LoweredPlan right = ensure_open(lower(join.right()));
   validate_join_inputs(join, left, right);
@@ -1759,16 +1769,28 @@ LoweredPlan LoweringContext::lower_build_left_selection_join(
                   /*retained_provenance=*/left_provenance);
   finish_pipeline(right, std::move(probe.probe_blueprint), /*retained_provenance=*/{});
 
+  std::optional<PipelineId> mask_exchange;
+  if (merge_match_masks) {
+    mask_exchange = pipeline_builder_.start(
+      std::make_unique<SemiJoinMatchMaskSourceBlueprint>(left.pipeline_id, right.pipeline_id),
+      pipeline_builder_.width(left.pipeline_id));
+    pipeline_builder_.finish(
+      *mask_exchange,
+      std::make_unique<SplitShuffleSinkBlueprint>(std::vector<PipelineId>{right.pipeline_id}),
+      /*retained_provenance=*/{right.pipeline_id});
+  }
   std::unique_ptr<OperatorBlueprint> emit_blueprint;
   if (anti) {
     emit_blueprint =
       std::make_unique<AntiJoinBuildLeftEmitBlueprint>(left.pipeline_id, right.pipeline_id);
   } else {
-    emit_blueprint =
-      std::make_unique<SemiJoinBuildLeftEmitBlueprint>(left.pipeline_id, right.pipeline_id);
+    emit_blueprint = std::make_unique<SemiJoinBuildLeftEmitBlueprint>(
+      left.pipeline_id, right.pipeline_id, mask_exchange);
   }
   PipelineId const emit_pipeline_id =
-    pipeline_builder_.start(std::move(emit_blueprint), pipeline_builder_.width(left.pipeline_id));
+    pipeline_builder_.start(std::move(emit_blueprint),
+                            pipeline_builder_.width(left.pipeline_id),
+                            /*requires_global_barrier_before=*/merge_match_masks);
   for (ColumnDescriptor& column : output_columns) {
     column.has_pos_list  = true;
     column.pos_list_spec = plain_spec();
@@ -1858,6 +1880,9 @@ LoweredPlan LoweringContext::lower_build_right_selection_join(EqualityJoinNode c
 LoweredPlan LoweringContext::lower_semi_join(SemiJoinNode const& semi_join)
 {
   if (semi_join.build_strategy() == JoinBuildStrategy::build_right) {
+    DBCOMPILER_EXPECTS(!semi_join.replicated_build(),
+                       "Replicated-build semi join requires build-left strategy",
+                       NotImplementedError);
     return lower_build_right_selection_join(semi_join, /*anti=*/false);
   }
   return lower_build_left_selection_join(semi_join, /*anti=*/false);

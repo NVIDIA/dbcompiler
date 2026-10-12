@@ -189,7 +189,7 @@ add_library(dbcompiler
   src/operator/materialize/materialize.cpp
   src/operator/materialize/reusable_materialize.cpp
   src/operator/exchange/exchange.cpp
-  src/operator/shuffle/row_indices.cu
+  src/operator/shuffle/partition_materialization.cu
   src/operator/shuffle/shuffle.cpp
   src/operator/project/project.cpp
   src/operator/rle_inner_join/rle_distinct_key_inner_join.cpp

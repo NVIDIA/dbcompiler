@@ -29,7 +29,11 @@ namespace {
 constexpr SizeType block_size    = 128;
 constexpr SizeType max_grid_size = 10000;
 
+template <bool merge_masks>
 __global__ void compact_mask_kernel(uint8_t const* __restrict__ mask,
+                                    uint8_t const* const* masks,
+                                    SizeType num_masks,
+                                    SizeType row_offset,
                                     SizeType num_rows,
                                     bool select_set,
                                     SizeType* __restrict__ out_indices,
@@ -44,8 +48,15 @@ __global__ void compact_mask_kernel(uint8_t const* __restrict__ mask,
     SizeType const row_idx = base_idx + threadIdx.x;
     bool selected          = false;
     if (row_idx < num_rows) {
-      bool const is_set = mask[row_idx] != 0;
-      selected          = select_set ? is_set : !is_set;
+      bool is_set = false;
+      if constexpr (merge_masks) {
+        for (SizeType mask_idx = 0; mask_idx < num_masks; ++mask_idx) {
+          if (masks[mask_idx] != nullptr) { is_set |= masks[mask_idx][row_idx] != 0; }
+        }
+      } else {
+        is_set = mask[row_idx] != 0;
+      }
+      selected = select_set ? is_set : !is_set;
     }
 
     SizeType thread_prefix;
@@ -58,7 +69,7 @@ __global__ void compact_mask_kernel(uint8_t const* __restrict__ mask,
     }
     __syncthreads();
 
-    if (selected) { out_indices[block_offset + thread_prefix] = row_idx; }
+    if (selected) { out_indices[block_offset + thread_prefix] = row_offset + row_idx; }
     __syncthreads();
   }
 }
@@ -74,8 +85,23 @@ void launch_compact_mask(uint8_t const* mask,
 {
   if (num_rows == 0 || mask == nullptr) { return; }
   SizeType const grid_size = std::min(divide_round_up(num_rows, block_size), max_grid_size);
-  compact_mask_kernel<<<grid_size, block_size, 0, stream.value()>>>(
-    mask, num_rows, polarity == MaskPolarity::match, out_indices, out_count);
+  compact_mask_kernel<false><<<grid_size, block_size, 0, stream.value()>>>(
+    mask, nullptr, 0, 0, num_rows, polarity == MaskPolarity::match, out_indices, out_count);
+  DBCOMPILER_CUDA_TRY(cudaGetLastError());
+}
+
+void launch_compact_merged_masks(uint8_t const* const* masks,
+                                 SizeType num_masks,
+                                 SizeType num_rows,
+                                 SizeType row_offset,
+                                 SizeType* out_indices,
+                                 SizeType* out_count,
+                                 rmm::cuda_stream_view stream)
+{
+  if (num_rows == 0) { return; }
+  SizeType const grid_size = std::min(divide_round_up(num_rows, block_size), max_grid_size);
+  compact_mask_kernel<true><<<grid_size, block_size, 0, stream.value()>>>(
+    nullptr, masks, num_masks, row_offset, num_rows, true, out_indices, out_count);
   DBCOMPILER_CUDA_TRY(cudaGetLastError());
 }
 

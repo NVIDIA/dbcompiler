@@ -61,6 +61,7 @@ class ExchangeInput {
  * Backends arrange receive allocation and delivery before consumer construction, register their
  * transfer work with the producer stage, and keep CUDA or network details outside operators.
  * Published storage is retained by endpoint dependencies rather than a second ownership graph.
+ * Backends preserve Table::source_row_range as control metadata alongside the column buffers.
  * The query coordinator serializes endpoint creation and destruction.
  */
 class ExchangeRuntime {

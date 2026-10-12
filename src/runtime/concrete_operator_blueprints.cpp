@@ -425,28 +425,46 @@ std::unique_ptr<Operator> RleSemiJoinBuildLeftProbeBlueprint::make_operator(
     code_.get(), build, build_key_column_idx_, probe_key_column_idx_);
 }
 
-SemiJoinBuildLeftEmitBlueprint::SemiJoinBuildLeftEmitBlueprint(PipelineId build_pipeline_id,
-                                                               PipelineId probe_pipeline_id)
-  : build_pipeline_id_{build_pipeline_id}, probe_pipeline_id_{probe_pipeline_id}
+std::unique_ptr<Operator> SemiJoinMatchMaskSourceBlueprint::make_operator(
+  RunContext const& context) const
+{
+  return std::make_unique<SemiJoinMatchMaskSourceOperator>(
+    dynamic_cast<JoinBuildMultiChunkOperator*>(&context.get_pipeline_endpoint(build_)),
+    dynamic_cast<MatchMaskSource*>(&context.get_pipeline_endpoint(probe_)));
+}
+
+SemiJoinBuildLeftEmitBlueprint::SemiJoinBuildLeftEmitBlueprint(
+  PipelineId build_pipeline_id,
+  PipelineId probe_pipeline_id,
+  std::optional<PipelineId> mask_exchange)
+  : build_pipeline_id_{build_pipeline_id},
+    probe_pipeline_id_{probe_pipeline_id},
+    mask_exchange_{mask_exchange}
 {
 }
 
 std::unique_ptr<Operator> SemiJoinBuildLeftEmitBlueprint::make_operator(
   RunContext const& context) const
 {
-  JoinBuildMultiChunkOperator const* const build =
+  JoinBuildMultiChunkOperator const* build =
     dynamic_cast<JoinBuildMultiChunkOperator*>(&context.get_pipeline_endpoint(build_pipeline_id_));
-  MatchMaskSource const* const probe =
+  DBCOMPILER_EXPECTS(build != nullptr, "Semi join build endpoint has the wrong type");
+  if (mask_exchange_.has_value()) {
+    DBCOMPILER_EXPECTS(context.exchange_runtime != nullptr,
+                       "Mask merge requires an exchange runtime");
+    return std::make_unique<SemiJoinBuildLeftEmitOperator>(
+      build,
+      context.exchange_runtime->make_input(*mask_exchange_, context.endpoint.instance),
+      context.num_instances,
+      context.stream);
+  }
+  MatchMaskSource const* probe =
     dynamic_cast<MatchMaskSource*>(&context.get_pipeline_endpoint(probe_pipeline_id_));
-  DBCOMPILER_EXPECTS(build != nullptr,
-                     "SemiJoinBuildLeftEmitBlueprint: build endpoint has the wrong type");
-  DBCOMPILER_EXPECTS(probe != nullptr,
-                     "SemiJoinBuildLeftEmitBlueprint: probe endpoint has the wrong type");
   return std::make_unique<SemiJoinBuildLeftEmitOperator>(build, probe);
 }
 
 std::vector<PipelineId> SemiJoinBuildLeftEmitBlueprint::execution_dependencies() const
-{ return {build_pipeline_id_, probe_pipeline_id_}; }
+{ return {build_pipeline_id_, mask_exchange_.value_or(probe_pipeline_id_)}; }
 
 AntiJoinBuildLeftEmitBlueprint::AntiJoinBuildLeftEmitBlueprint(PipelineId build_pipeline_id,
                                                                PipelineId probe_pipeline_id)

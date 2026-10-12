@@ -15,6 +15,7 @@
 #include <dbcompiler/ltoir_module.hpp>
 #include <dbcompiler/operator/base.hpp>
 #include <dbcompiler/operator/join_build.hpp>
+#include <dbcompiler/runtime/exchange.hpp>
 #include <dbcompiler/table/table.hpp>
 #include <dbcompiler/types.hpp>
 
@@ -162,10 +163,9 @@ class SemiJoinBuildLeftProbeCodeContainer : public CodeContainer {
  * @brief Read interface for a per-build-chunk semi-join match mask.
  *
  * A build-left probe sink marks which build (left) rows were matched into a byte mask and exposes
- * it one slice per build chunk. `SemiJoinBuildLeftEmitOperator` reads the mask through this
- * interface instead of a concrete probe type, so any probe that produces the same build-row match
- * mask -- the row-oriented `SemiJoinBuildLeftProbeOperator` or the run-oriented
- * `RleSemiJoinBuildLeftProbeOperator` -- can feed the same emit source.
+ * it one slice per build chunk. The local emit source or replicated-build mask source reads this
+ * interface instead of a concrete probe type, so either the row-oriented
+ * `SemiJoinBuildLeftProbeOperator` or run-oriented `RleSemiJoinBuildLeftProbeOperator` can feed it.
  */
 class MatchMaskSource {
  public:
@@ -174,8 +174,8 @@ class MatchMaskSource {
   /**
    * @brief Device pointer to build chunk `chunk_idx`'s slice of the match mask.
    *
-   * Returns nullptr if no chunk was ever probed (the mask was never allocated), which the emit
-   * source treats as "no matches".
+   * Returns nullptr if no chunk was ever probed (the mask was never allocated). Consumers treat
+   * this as "no matches".
    */
   [[nodiscard]] virtual uint8_t const* chunk_mask(SizeType chunk_idx) const = 0;
 };
@@ -216,8 +216,8 @@ class SemiJoinBuildLeftProbeOperator : public Operator, public MatchMaskSource {
   /**
    * @brief Device pointer to build chunk `chunk_idx`'s slice of the match mask.
    *
-   * Returns nullptr if no chunk was ever probed (the mask was never allocated), which the emit
-   * source treats as "no matches".
+   * Returns nullptr if no chunk was ever probed (the mask was never allocated). Consumers treat
+   * this as "no matches".
    */
   [[nodiscard]] uint8_t const* chunk_mask(SizeType chunk_idx) const override;
 
@@ -237,16 +237,30 @@ class SemiJoinBuildLeftProbeOperator : public Operator, public MatchMaskSource {
     chunk_mask_ptrs_;  ///< Per-chunk mask base pointers.
 };
 
+class SemiJoinMatchMaskSourceOperator : public Operator {
+ public:
+  /// Expose complete match masks with original row coordinates for ordinary split exchange.
+  SemiJoinMatchMaskSourceOperator(JoinBuildMultiChunkOperator const* build,
+                                  MatchMaskSource const* probe);
+  OperatorState execute(std::unique_ptr<Table> input,
+                        std::unique_ptr<Table>& output,
+                        rmm::cuda_stream_view stream,
+                        rmm::device_async_resource_ref mr) override;
+
+ private:
+  JoinBuildMultiChunkOperator const* build_;
+  MatchMaskSource const* probe_;
+  std::atomic<SizeType> next_chunk_{0};
+};
+
 /**
  * @brief Source operator that emits the matched build (left) rows after probing completes.
  *
- * Emits one output chunk per build chunk via `execute(nullptr, ...)`: it compacts that build
- * chunk's mask slice into local matched row indices and late-materializes them as a position list
- * over a non-owning view of the build chunk (projected to the build operator's output columns).
- * Returns `has_more_output` until the build chunks are exhausted, then `finished` with a null
- * output. It depends on both phases during emit -- the build columns and per-chunk row counts from
- * the `JoinBuildMultiChunkOperator`, and the match mask from a `MatchMaskSource` (the build-left
- * probe sink) -- both of which must outlive output consumption.
+ * With a local build, emits matched rows from each build chunk using its local match mask. With a
+ * replicated build, combines delivered mask fragments for each assigned row range and emits its
+ * matched rows once. Separate original rows remain separate even when their join keys are equal.
+ * The output references the projected build columns through a position list, so the build storage
+ * must outlive output consumption. Mask storage must remain valid until this operator finishes.
  */
 class SemiJoinBuildLeftEmitOperator : public Operator {
  public:
@@ -261,6 +275,12 @@ class SemiJoinBuildLeftEmitOperator : public Operator {
   SemiJoinBuildLeftEmitOperator(JoinBuildMultiChunkOperator const* build,
                                 MatchMaskSource const* probe);
 
+  /// Combine delivered mask fragments. The publishing endpoint retains borrowed mask storage.
+  SemiJoinBuildLeftEmitOperator(JoinBuildMultiChunkOperator const* build,
+                                std::unique_ptr<ExchangeInput> masks,
+                                SizeType num_instances,
+                                rmm::cuda_stream_view stream);
+
   /**
    * @brief Emits the next build chunk's matched rows. `input` must be null (source operator).
    *
@@ -274,6 +294,16 @@ class SemiJoinBuildLeftEmitOperator : public Operator {
  private:
   JoinBuildMultiChunkOperator const* build_;
   MatchMaskSource const* probe_;
+
+  struct MaskRange {
+    SizeType chunk_idx;
+    SizeType offset;
+    std::vector<std::unique_ptr<Table>> fragments;
+    std::unique_ptr<rmm::device_uvector<SizeType>> selected_indices;
+  };
+  std::vector<MaskRange> mask_ranges_;
+  std::once_flag prepare_masks_once_;
+  void prepare_mask_indices(rmm::cuda_stream_view stream, rmm::device_async_resource_ref mr);
 
   std::atomic<SizeType> next_chunk_{0};
 };

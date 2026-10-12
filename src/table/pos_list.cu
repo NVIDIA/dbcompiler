@@ -150,30 +150,22 @@ std::shared_ptr<PositionList> compose_pos_list(PositionList const* existing,
                      "compose_pos_list: the new map must be a dense index array",
                      NotImplementedError);
 
-  auto const num_elements = static_cast<SizeType>(map->size());
+  SizeType const num_elements = map->size();
   rmm::device_uvector<SizeType> output(num_elements, stream, mr);
 
   CodecKind const codec = existing->spec().kind();
   switch (codec) {
     case CodecKind::plain:
-      detail::launch_gather<SizeType>(detail::PlainValueReader<SizeType>{existing->indices()},
-                                      detail::PlainPositionReader{map->indices()},
-                                      output.data(),
-                                      num_elements,
-                                      stream);
-      break;
-    case CodecKind::for_bitpack: {
-      FixedWidthMetadata const packed = existing->metadata().packed;
+    case CodecKind::for_bitpack:
+    case CodecKind::linear:
       detail::launch_gather<SizeType>(
-        detail::ForBitpackValueReader<SizeType>{existing->raw_data(), packed},
+        detail::EncodedValueReader<SizeType>{existing->raw_data(), codec, existing->metadata()},
         detail::PlainPositionReader{map->indices()},
         output.data(),
         num_elements,
         stream);
       break;
-    }
-    case CodecKind::delta_bitpack:
-    case CodecKind::linear: {
+    case CodecKind::delta_bitpack: {
       if (num_elements == 0) { break; }
       Buffer decoded = decode_full_stream<SizeType>(
         codec, existing->sequence().slot(0), existing->size(), stream, mr);

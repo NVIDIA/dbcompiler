@@ -361,7 +361,11 @@ class HashPartitioner:
 
 
 class SplitPartitioner:
-    """Split every producer's complete input evenly across all receiving instances."""
+    """Split every producer's input into approximately equal contiguous pieces.
+
+    Cuts within an input chunk round up to multiples of 16 rows to preserve alignment
+    for borrowed dense buffers. Chunk tails remain intact; small inputs may leave receivers empty.
+    """
 
     __slots__ = ()
 
@@ -557,6 +561,9 @@ class SemiJoinNode(PlanNode):
 
     ``BUILD_RIGHT`` may stage ``left_preload_columns``; ``BUILD_LEFT`` may stage
     ``right_preload_columns``. Columns from the build side are rejected.
+
+    ``replicated_build`` requires a broadcast left input and ``BUILD_LEFT``. When enabled,
+    it combines per-row match masks across instances and emits each matched left row once.
     """
 
     __slots__ = ()
@@ -572,6 +579,7 @@ class SemiJoinNode(PlanNode):
         left_preload_columns: Iterable[str | int] | None = None,
         right_preload_columns: Iterable[str | int] | None = None,
         tile_rows: int = DEFAULT_PRELOAD_TILE_ROWS,
+        replicated_build: bool = False,
     ):
         native_left_keys, native_right_keys, native_predicate = _build_join_expressions(
             "SemiJoinNode",
@@ -593,6 +601,7 @@ class SemiJoinNode(PlanNode):
                 _resolve_preload_columns(left, left_preload_columns, "left_preload_columns"),
                 _resolve_preload_columns(right, right_preload_columns, "right_preload_columns"),
                 _validate_tile_rows(tile_rows),
+                replicated_build,
             ),
             left.output_columns,
         )

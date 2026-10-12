@@ -31,6 +31,59 @@
 
 namespace dbcompiler {
 
+namespace {
+
+bool is_dense_string_with_borrowed_chars(Column const& column)
+{
+  return column.type().type_id() == DataType::STRING && column.data_spec().is_plain() &&
+         column.pos_list() == nullptr && column.varlen_size() > 0 && !column.owns_varlen();
+}
+
+// Copies a table into receiver-owned storage. Plain dense strings with borrowed character
+// storage copy only their referenced characters; the receiver GPU must be able to read the source.
+std::unique_ptr<Table> copy_table_compacting_borrowed_strings(Table const& source,
+                                                              CUDAExchangeResource const& receiver,
+                                                              BufferTransport const& transport,
+                                                              TransferContext const& context)
+{
+  bool compact_borrowed_chars = false;
+  for (SizeType column_idx = 0; column_idx < source.num_columns(); ++column_idx) {
+    compact_borrowed_chars =
+      compact_borrowed_chars || is_dense_string_with_borrowed_chars(*source.column(column_idx));
+  }
+  if (!compact_borrowed_chars) {
+    return source.copy(receiver.stream, receiver.mr, transport, context);
+  }
+
+  std::vector<std::unique_ptr<Column>> output(source.num_columns());
+  std::vector<SizeType> copied_column_indices;
+  for (SizeType column_idx = 0; column_idx < source.num_columns(); ++column_idx) {
+    Column const& column = *source.column(column_idx);
+    if (!is_dense_string_with_borrowed_chars(column)) {
+      copied_column_indices.push_back(column_idx);
+      continue;
+    }
+    // A range view can reference a much larger character buffer. Copy its words and mask, then
+    // compact only the referenced characters on the receiver, whose GPU can access the source.
+    ColumnContents contents = column.view()->release();
+    contents.data           = contents.data.copy(receiver.stream, receiver.mr, transport, context);
+    contents.validity  = contents.validity.copy(receiver.stream, receiver.mr, transport, context);
+    output[column_idx] = std::make_unique<Column>(std::move(contents));
+    output[column_idx]->gather_varlen(receiver.stream, receiver.mr);
+  }
+  if (!copied_column_indices.empty()) {
+    std::unique_ptr<Table> copied =
+      source.view(copied_column_indices)->copy(receiver.stream, receiver.mr, transport, context);
+    std::vector<std::unique_ptr<Column>> columns = copied->release();
+    for (SizeType output_idx = 0; output_idx < copied_column_indices.size(); ++output_idx) {
+      output[copied_column_indices[output_idx]] = std::move(columns[output_idx]);
+    }
+  }
+  return std::make_unique<Table>(source.num_rows(), std::move(output));
+}
+
+}  // namespace
+
 class CUDAExchangeRuntime::Impl {
  public:
   struct Destination {
@@ -125,10 +178,9 @@ class CUDAExchangeRuntime::Impl {
             if (chunk.receiver.has_value() && *chunk.receiver != destination->receiver) {
               continue;
             }
-            destination->copies.push_back(chunk.table->copy(destination->resource.stream,
-                                                            destination->resource.mr,
-                                                            transport,
-                                                            *destination->context));
+            destination->copies.push_back(copy_table_compacting_borrowed_strings(
+              *chunk.table, destination->resource, transport, *destination->context));
+            destination->copies.back()->source_row_range = chunk.table->source_row_range;
           }
         }
       }
@@ -158,6 +210,8 @@ class CUDAExchangeRuntime::Impl {
       Chunk const& chunk = chunks_[chunk_idx];
       if (chunk.borrowed != nullptr) {
         std::unique_ptr<Table> output = chunk.borrowed->view();
+        output->source_row_range      = chunk.borrowed->source_row_range;
+        output->exchange_chunk_id     = chunk_idx;
         std::unordered_map<PositionList const*, std::shared_ptr<PositionList>> positions;
         for (SizeType column_idx = 0; column_idx < output->num_columns(); ++column_idx) {
           Column* column       = output->column(column_idx);
@@ -170,6 +224,7 @@ class CUDAExchangeRuntime::Impl {
         return output;
       }
       std::unique_ptr<Table> output = std::move(*chunk.owned);
+      output->exchange_chunk_id     = chunk_idx;
       // Copies belong exclusively to this receiver. Their allocation stream has completed at the
       // barrier, and downstream work now orders their eventual release on its worker stream.
       for (SizeType column_idx = 0; column_idx < output->num_columns(); ++column_idx) {

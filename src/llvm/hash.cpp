@@ -230,7 +230,7 @@ NvvmSource emit_row_hash_bitcode(std::vector<std::shared_ptr<Expression const>> 
     llvm::IRBuilder<> builder{entry};
     DualIndexAccess access{columns, shared_base, local_idx, global_idx, access_plans};
     llvm::Function* string_hash_helper = nullptr;
-    llvm::Value* hash                  = llvm::ConstantInt::get(i32_ty, 0);
+    llvm::Value* hash                  = llvm::ConstantInt::get(i32_ty, hash_partition_seed);
     for (std::shared_ptr<Expression const> const& key : keys) {
       DBCOMPILER_EXPECTS(key != nullptr, "row hash key must not be null");
       DataType const type = key->type();

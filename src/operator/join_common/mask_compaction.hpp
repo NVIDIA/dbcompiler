@@ -51,4 +51,15 @@ void launch_compact_mask(uint8_t const* mask,
                          MaskPolarity polarity,
                          rmm::cuda_stream_view stream);
 
+/// OR byte masks for the same row range and add row_offset to selected output indices.
+/// masks is a device array of num_masks device pointers, each with num_rows bytes. Null entries
+/// represent all zeros. out_indices has capacity for num_rows entries; out_count starts at zero.
+void launch_compact_merged_masks(uint8_t const* const* masks,
+                                 SizeType num_masks,
+                                 SizeType num_rows,
+                                 SizeType row_offset,
+                                 SizeType* out_indices,
+                                 SizeType* out_count,
+                                 rmm::cuda_stream_view stream);
+
 }  // namespace dbcompiler::join_common

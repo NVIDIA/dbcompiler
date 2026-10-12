@@ -773,7 +773,8 @@ NB_MODULE(_native, m)
        dbcompiler::JoinBuildStrategy build_strategy,
        std::vector<SizeType> left_preload_columns,
        std::vector<SizeType> right_preload_columns,
-       SizeType tile_rows) {
+       SizeType tile_rows,
+       bool replicated_build) {
       return PyPlanNode{std::make_shared<dbcompiler::SemiJoinNode>(
         left.node,
         right.node,
@@ -782,7 +783,8 @@ NB_MODULE(_native, m)
         residual_predicate ? residual_predicate->expression : nullptr,
         build_strategy,
         make_preload_config(std::move(left_preload_columns), tile_rows),
-        make_preload_config(std::move(right_preload_columns), tile_rows))};
+        make_preload_config(std::move(right_preload_columns), tile_rows),
+        replicated_build)};
     },
     "left"_a,
     "right"_a,
@@ -792,7 +794,8 @@ NB_MODULE(_native, m)
     "build_strategy"_a            = dbcompiler::JoinBuildStrategy::build_left,
     "left_preload_columns"_a      = std::vector<SizeType>{},
     "right_preload_columns"_a     = std::vector<SizeType>{},
-    "tile_rows"_a                 = dbcompiler::default_preload_tile_rows);
+    "tile_rows"_a                 = dbcompiler::default_preload_tile_rows,
+    "replicated_build"_a          = false);
 
   m.def(
     "anti_join_node",

@@ -42,6 +42,7 @@
 #include <dbcompiler/plan/join.hpp>
 
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -318,9 +319,8 @@ class SemiJoinBuildLeftProbeBlueprint : public OperatorBlueprint {
 };
 
 // Run-oriented replacement for `SemiJoinBuildLeftProbeBlueprint`, shared by semi and anti joins
-// because both only mark the build-side match mask. The emit stage is unchanged: the operator this
-// builds is a `MatchMaskSource` like the row-oriented probe, so `SemiJoinBuildLeftEmitBlueprint`
-// and `AntiJoinBuildLeftEmitBlueprint` read it without knowing which probe produced the mask.
+// because both only mark the build-side match mask. It provides the same `MatchMaskSource`
+// interface as the row-oriented probe, so mask exchange and local emit can use either probe.
 class RleSemiJoinBuildLeftProbeBlueprint : public OperatorBlueprint {
  public:
   /**
@@ -354,9 +354,25 @@ class RleSemiJoinBuildLeftProbeBlueprint : public OperatorBlueprint {
   std::unique_ptr<RleSemiJoinBuildLeftProbeCodeContainer> code_;
 };
 
+class SemiJoinMatchMaskSourceBlueprint : public OperatorBlueprint {
+ public:
+  SemiJoinMatchMaskSourceBlueprint(PipelineId build, PipelineId probe)
+    : build_{build}, probe_{probe}
+  {
+  }
+  std::vector<PipelineId> execution_dependencies() const override { return {build_, probe_}; }
+  std::unique_ptr<Operator> make_operator(RunContext const& context) const override;
+
+ private:
+  PipelineId build_;
+  PipelineId probe_;
+};
+
 class SemiJoinBuildLeftEmitBlueprint : public OperatorBlueprint {
  public:
-  SemiJoinBuildLeftEmitBlueprint(PipelineId build_pipeline_id, PipelineId probe_pipeline_id);
+  SemiJoinBuildLeftEmitBlueprint(PipelineId build_pipeline_id,
+                                 PipelineId probe_pipeline_id,
+                                 std::optional<PipelineId> mask_exchange = std::nullopt);
 
   [[nodiscard]] std::unique_ptr<Operator> make_operator(RunContext const& context) const override;
   [[nodiscard]] std::vector<PipelineId> execution_dependencies() const override;
@@ -364,6 +380,7 @@ class SemiJoinBuildLeftEmitBlueprint : public OperatorBlueprint {
  private:
   PipelineId build_pipeline_id_;
   PipelineId probe_pipeline_id_;
+  std::optional<PipelineId> mask_exchange_;
 };
 
 class AntiJoinBuildLeftEmitBlueprint : public OperatorBlueprint {

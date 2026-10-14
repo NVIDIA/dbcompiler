@@ -152,7 +152,7 @@ TEST_F(TmaPreloadTest, DualIndexSumAcrossTileBoundary)
 
   // Non-preloaded value column lives in global memory, so it is indexed with global_idx.
   std::string const update_src = R"(
-#include <dbcompiler/nvrtc/table.cuh>
+#include <dbcompiler/nvrtc/table.hpp>
 
 using namespace dbcompiler;
 
@@ -171,7 +171,7 @@ extern "C" __device__ void aggregate_update(ColumnLayout const* cols,
   // `% 3` keeps the kept-set sensitive to the actual preloaded value (tile_rows = 1024 is not a
   // multiple of 3), so loading the wrong tile would change which rows pass.
   std::string const filter_src = R"(
-#include <dbcompiler/nvrtc/table.cuh>
+#include <dbcompiler/nvrtc/table.hpp>
 
 using namespace dbcompiler;
 
@@ -223,7 +223,7 @@ TEST_F(TmaPreloadTest, DictStagedPosListSumAcrossTileBoundary)
   }
 
   std::string const update_src = R"(
-#include <dbcompiler/compression/for_bitpack_device.cuh>
+#include <dbcompiler/compression/for_bitpack_decode.hpp>
 
 using namespace dbcompiler;
 
@@ -279,7 +279,7 @@ TEST_F(TmaPreloadTest, SharedPosListStagedOnceAcrossAliasedColumns)
   }
 
   std::string const update_src = R"(
-#include <dbcompiler/nvrtc/table.cuh>
+#include <dbcompiler/nvrtc/table.hpp>
 
 using namespace dbcompiler;
 
@@ -394,7 +394,7 @@ TEST_F(TmaPreloadTest, Int64ForBitpackDataPreloadDecode)
   }
 
   std::string const update_src = R"(
-#include <dbcompiler/compression/for_bitpack_device.cuh>
+#include <dbcompiler/compression/for_bitpack_decode.hpp>
 
 using namespace dbcompiler;
 
@@ -434,7 +434,7 @@ TEST_F(TmaPreloadTest, LinearDataPreloadDecode)
   }
 
   std::string const update_src = R"(
-#include <dbcompiler/compression/linear_device.cuh>
+#include <dbcompiler/compression/linear_decode.hpp>
 
 using namespace dbcompiler;
 

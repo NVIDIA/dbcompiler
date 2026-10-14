@@ -12,10 +12,10 @@
 
 #pragma once
 
-#include <dbcompiler/compression/for_bitpack_device.cuh>
-#include <dbcompiler/compression/linear_device.cuh>
+#include <dbcompiler/compression/for_bitpack_decode.hpp>
+#include <dbcompiler/compression/linear_decode.hpp>
 #include <dbcompiler/compression/rle.hpp>
-#include <dbcompiler/nvrtc/table.cuh>
+#include <dbcompiler/nvrtc/table.hpp>
 #include <dbcompiler/types.hpp>
 
 // The run-oriented probe kernels all begin the same way: one warp claims `rle_runs_per_warp`

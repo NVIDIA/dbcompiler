@@ -13,7 +13,7 @@
 #include "varlen_gather.hpp"
 
 #include <dbcompiler/nvrtc/string_view.cuh>
-#include <dbcompiler/nvrtc/table.cuh>
+#include <dbcompiler/nvrtc/table.hpp>
 #include <dbcompiler/utilities/helper.hpp>
 
 #include <rmm/cuda_stream_view.hpp>

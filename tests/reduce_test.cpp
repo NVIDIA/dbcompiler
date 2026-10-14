@@ -100,7 +100,7 @@ extern "C" __device__ void aggregate_init(void* aggregate) {
 }
 )";
     std::string const update_src  = R"(
-#include <dbcompiler/nvrtc/table.cuh>
+#include <dbcompiler/nvrtc/table.hpp>
 
 using namespace dbcompiler;
 
@@ -150,7 +150,7 @@ extern "C" __device__ void aggregate_init(void* aggregate) {
 }
 )";
     std::string const update_src  = R"(
-#include <dbcompiler/nvrtc/table.cuh>
+#include <dbcompiler/nvrtc/table.hpp>
 
 using namespace dbcompiler;
 
@@ -199,7 +199,7 @@ extern "C" __device__ void aggregate_init(void* aggregate) {
 }
 )";
     std::string const update_src  = R"(
-#include <dbcompiler/nvrtc/table.cuh>
+#include <dbcompiler/nvrtc/table.hpp>
 
 using namespace dbcompiler;
 
@@ -282,7 +282,7 @@ TEST_F(ReduceTest, SumInt32SingleChunk)
 TEST_F(ReduceTest, SumInt32WithPredicateNvrtc)
 {
   std::string const filter_src = R"(
-#include <dbcompiler/nvrtc/table.cuh>
+#include <dbcompiler/nvrtc/table.hpp>
 
 using namespace dbcompiler;
 

@@ -13,7 +13,7 @@
 #include "../rle_join_common/run_tile.cuh"
 
 #include <dbcompiler/compression/rle.hpp>
-#include <dbcompiler/nvrtc/table.cuh>
+#include <dbcompiler/nvrtc/table.hpp>
 #include <dbcompiler/primitive/bloom_filter.cuh>
 #include <dbcompiler/primitive/hash_map.hpp>
 #include <dbcompiler/types.hpp>

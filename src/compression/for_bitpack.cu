@@ -11,7 +11,7 @@
  */
 
 #include <dbcompiler/compression/for_bitpack.hpp>
-#include <dbcompiler/compression/for_bitpack_device.cuh>
+#include <dbcompiler/compression/for_bitpack_decode.hpp>
 #include <dbcompiler/error.hpp>
 #include <dbcompiler/utilities/helper.hpp>
 

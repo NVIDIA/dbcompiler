@@ -80,7 +80,7 @@ dbcompiler::NvrtcSource make_hasher_source(bool use_kv_together)
   }
   return dbcompiler::NvrtcSource{R"(
 #include <dbcompiler/nvrtc/row_hasher.cuh>
-#include <dbcompiler/nvrtc/table.cuh>
+#include <dbcompiler/nvrtc/table.hpp>
 
 using namespace dbcompiler;
 

@@ -666,7 +666,7 @@ TEST_F(DistinctKeyInnerJoinTest, BloomFilterResidualPredicate)
 
 constexpr char rle_build_hasher_source[] = R"(
 #include <dbcompiler/nvrtc/row_hasher.cuh>
-#include <dbcompiler/nvrtc/table.cuh>
+#include <dbcompiler/nvrtc/table.hpp>
 
 using namespace dbcompiler;
 
@@ -692,7 +692,7 @@ extern "C" __device__ unsigned int rle_probe_hash(long long run_value) {
 /// Stands in for a query with no residual: the operator is told there is none, so the kernel takes
 /// the whole-run output path and never calls this.
 constexpr char rle_no_residual_source[] = R"(
-#include <dbcompiler/nvrtc/table.cuh>
+#include <dbcompiler/nvrtc/table.hpp>
 
 using namespace dbcompiler;
 

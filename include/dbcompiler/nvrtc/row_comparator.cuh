@@ -13,7 +13,7 @@
 #pragma once
 
 #include <dbcompiler/nvrtc/string_view.cuh>
-#include <dbcompiler/nvrtc/table.cuh>
+#include <dbcompiler/nvrtc/table.hpp>
 
 namespace dbcompiler {
 

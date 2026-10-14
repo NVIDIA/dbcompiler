@@ -65,7 +65,7 @@ inline std::string int32_hasher_source(unsigned int key_slot)
 {
   return std::format(R"(
 #include <dbcompiler/nvrtc/row_hasher.cuh>
-#include <dbcompiler/nvrtc/table.cuh>
+#include <dbcompiler/nvrtc/table.hpp>
 
 using namespace dbcompiler;
 
@@ -83,7 +83,7 @@ extern "C" __device__ unsigned int row_hash(ColumnLayout const* cols,
 inline std::string int32_comparator_source(unsigned int key_slot)
 {
   return std::format(R"(
-#include <dbcompiler/nvrtc/table.cuh>
+#include <dbcompiler/nvrtc/table.hpp>
 
 using namespace dbcompiler;
 
@@ -104,7 +104,7 @@ extern "C" __device__ unsigned int row_equal(ColumnLayout const* lhs_cols,
 // Common preamble prepended to every aggregate fragment: the table-access helpers plus the
 // AggState layout shared by aggregate_init, aggregate_update, and aggregate_extract.
 inline std::string const agg_preamble_source = R"(
-#include <dbcompiler/nvrtc/table.cuh>
+#include <dbcompiler/nvrtc/table.hpp>
 
 using namespace dbcompiler;
 
@@ -189,7 +189,7 @@ extern "C" __device__ void aggregate_extract(ColumnLayout const* input_cols,
 inline std::string even_key_filter_source(unsigned int key_slot)
 {
   return std::format(R"(
-#include <dbcompiler/nvrtc/table.cuh>
+#include <dbcompiler/nvrtc/table.hpp>
 
 using namespace dbcompiler;
 
@@ -208,7 +208,7 @@ inline std::string string_key_hasher_source(unsigned int key_slot, unsigned int 
 {
   return std::format(R"(
 #include <dbcompiler/nvrtc/row_hasher.cuh>
-#include <dbcompiler/nvrtc/table.cuh>
+#include <dbcompiler/nvrtc/table.hpp>
 
 using namespace dbcompiler;
 
@@ -229,7 +229,7 @@ inline std::string string_key_comparator_source(unsigned int key_slot, unsigned 
 {
   return std::format(R"(
 #include <dbcompiler/nvrtc/row_comparator.cuh>
-#include <dbcompiler/nvrtc/table.cuh>
+#include <dbcompiler/nvrtc/table.hpp>
 
 using namespace dbcompiler;
 

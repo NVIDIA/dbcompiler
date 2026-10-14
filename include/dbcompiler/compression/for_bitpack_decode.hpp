@@ -12,18 +12,19 @@
 
 #pragma once
 
-// Device-side bit-packed residual unpackers and whole-column FOR decoders, shared by precompiled
-// kernels and NVRTC fragments.
+// Bit-packed residual unpackers and whole-column FOR decoders, shared by GPU kernels, NVRTC
+// fragments, and host kernels.
 
-#include <dbcompiler/nvrtc/table.cuh>
+#include <dbcompiler/nvrtc/table.hpp>
+#include <dbcompiler/utilities/helper.hpp>
 
 namespace dbcompiler {
 
 /// Unpacks the residual at `idx` from a 32-bit-codec packed stream (LSB-first, `bit_width` bits
 /// per value). `packed_base` may point at shared (preload) or global (column start) memory.
-__device__ inline unsigned int unpack_bitpacked_residual_i32(void const* packed_base,
-                                                             unsigned int bit_width,
-                                                             unsigned int idx)
+DBCOMPILER_HOST_DEVICE inline unsigned int unpack_bitpacked_residual_i32(void const* packed_base,
+                                                                         unsigned int bit_width,
+                                                                         unsigned int idx)
 {
   if (bit_width == 0) { return 0u; }
   unsigned int const* words          = static_cast<unsigned int const*>(packed_base);
@@ -40,9 +41,8 @@ __device__ inline unsigned int unpack_bitpacked_residual_i32(void const* packed_
 /// Unpacks the residual at `idx` from a 64-bit-codec packed stream. A <=64-bit residual at any bit
 /// spans at most three 32-bit words; they are stitched with 64-bit arithmetic (no `__int128`): the
 /// low two words cover all but the top `bit_in_word` bits, which come from the third word.
-__device__ inline unsigned long long unpack_bitpacked_residual_i64(void const* packed_base,
-                                                                   unsigned int bit_width,
-                                                                   unsigned int idx)
+DBCOMPILER_HOST_DEVICE inline unsigned long long unpack_bitpacked_residual_i64(
+  void const* packed_base, unsigned int bit_width, unsigned int idx)
 {
   if (bit_width == 0) { return 0ull; }
   unsigned int const* words          = static_cast<unsigned int const*>(packed_base);
@@ -63,20 +63,20 @@ __device__ inline unsigned long long unpack_bitpacked_residual_i64(void const* p
 }
 
 /// Decodes the full 32-bit FOR-bitpacked value `min + delta` at `idx`.
-__device__ inline int decode_for_bitpack_i32(void const* packed_base,
-                                             long long min_val,
-                                             unsigned int bit_width,
-                                             unsigned int idx)
+DBCOMPILER_HOST_DEVICE inline int decode_for_bitpack_i32(void const* packed_base,
+                                                         long long min_val,
+                                                         unsigned int bit_width,
+                                                         unsigned int idx)
 {
   unsigned int const delta = unpack_bitpacked_residual_i32(packed_base, bit_width, idx);
   return static_cast<int>(static_cast<unsigned int>(static_cast<int>(min_val)) + delta);
 }
 
 /// Decodes the full 64-bit FOR-bitpacked value `min + delta` at `idx`.
-__device__ inline long long decode_for_bitpack_i64(void const* packed_base,
-                                                   long long min_val,
-                                                   unsigned int bit_width,
-                                                   unsigned int idx)
+DBCOMPILER_HOST_DEVICE inline long long decode_for_bitpack_i64(void const* packed_base,
+                                                               long long min_val,
+                                                               unsigned int bit_width,
+                                                               unsigned int idx)
 {
   unsigned long long const delta = unpack_bitpacked_residual_i64(packed_base, bit_width, idx);
   return static_cast<long long>(static_cast<unsigned long long>(min_val) + delta);
@@ -90,10 +90,10 @@ __device__ inline long long decode_for_bitpack_i64(void const* packed_base,
 
 /// Decodes the 32-bit FOR-bitpacked value at `idx` from `packed_base`, using slot `slot_idx`'s
 /// codec metadata.
-__device__ inline int decode_for_bitpack_slot_i32(ColumnLayout const* cols,
-                                                  void const* packed_base,
-                                                  unsigned int slot_idx,
-                                                  unsigned int idx)
+DBCOMPILER_HOST_DEVICE inline int decode_for_bitpack_slot_i32(ColumnLayout const* cols,
+                                                              void const* packed_base,
+                                                              unsigned int slot_idx,
+                                                              unsigned int idx)
 {
   CompressionMetadata const metadata = cols->comp_metadata[slot_idx];
   return decode_for_bitpack_i32(
@@ -102,10 +102,10 @@ __device__ inline int decode_for_bitpack_slot_i32(ColumnLayout const* cols,
 
 /// Decodes the 64-bit FOR-bitpacked value at `idx` from `packed_base`, using slot `slot_idx`'s
 /// codec metadata.
-__device__ inline long long decode_for_bitpack_slot_i64(ColumnLayout const* cols,
-                                                        void const* packed_base,
-                                                        unsigned int slot_idx,
-                                                        unsigned int idx)
+DBCOMPILER_HOST_DEVICE inline long long decode_for_bitpack_slot_i64(ColumnLayout const* cols,
+                                                                    void const* packed_base,
+                                                                    unsigned int slot_idx,
+                                                                    unsigned int idx)
 {
   CompressionMetadata const metadata = cols->comp_metadata[slot_idx];
   return decode_for_bitpack_i64(

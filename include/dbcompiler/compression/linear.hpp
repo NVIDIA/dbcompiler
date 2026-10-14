@@ -22,7 +22,7 @@
 
 namespace dbcompiler {
 
-// Whole-column LINEAR payload (little-endian); decode side in `compression/linear_device.cuh`.
+// Whole-column LINEAR payload (little-endian); decode side in `compression/linear_decode.hpp`.
 // FOR_BITPACK uses one constant reference, while LINEAR uses `slope * i + intercept` for row `i`.
 // Both store their residuals in the same bit-packed layout.
 //

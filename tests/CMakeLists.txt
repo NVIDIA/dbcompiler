@@ -266,3 +266,19 @@ gtest_discover_tests(exchange_test WORKING_DIRECTORY ${CMAKE_RUNTIME_OUTPUT_DIRE
 add_executable(shuffle_test shuffle_test.cpp)
 target_link_libraries(shuffle_test PRIVATE dbcompiler GTest::gtest_main)
 gtest_discover_tests(shuffle_test WORKING_DIRECTORY ${CMAKE_RUNTIME_OUTPUT_DIRECTORY})
+
+if(DBCOMPILER_ENABLE_CPU_BACKEND)
+  # Checks the host kernel bitcode and object files that clang builds for the CPU backend. Reading
+  # them with the runtime's LLVM also confirms that this LLVM accepts clang's bitcode. SYSTEM include
+  # keeps -Werror from firing on third-party LLVM headers.
+  llvm_map_components_to_libnames(host_kernel_build_test_llvm_libs bitreader core object support)
+  add_executable(host_kernel_build_test host_kernel_build_test.cpp)
+  target_include_directories(host_kernel_build_test SYSTEM PRIVATE ${LLVM_INCLUDE_DIRS})
+  target_link_libraries(host_kernel_build_test PRIVATE ${host_kernel_build_test_llvm_libs}
+                                                       GTest::gtest_main)
+  target_compile_definitions(host_kernel_build_test PRIVATE
+    FILTER_KERNEL_HOST_BITCODE_PATH="${FILTER_KERNEL_HOST_BITCODE_PATH}"
+    FILTER_KERNEL_HOST_OBJECT_PATH="${FILTER_KERNEL_HOST_OBJECT_PATH}")
+  add_dependencies(host_kernel_build_test dbcompiler_host_kernels)
+  gtest_discover_tests(host_kernel_build_test WORKING_DIRECTORY ${CMAKE_RUNTIME_OUTPUT_DIRECTORY})
+endif()

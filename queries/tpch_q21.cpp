@@ -218,7 +218,7 @@ dbcompiler::NvrtcSource make_lineitem_supplier_predicate_source()
 std::string const orders_f_equal_predicate_src = R"(
 #include <dbcompiler/nvrtc/row_hasher.cuh>
 #include <dbcompiler/nvrtc/string_view.cuh>
-#include <dbcompiler/nvrtc/table.cuh>
+#include <dbcompiler/nvrtc/table.hpp>
 
 using namespace dbcompiler;
 
@@ -240,7 +240,7 @@ extern "C" __device__ unsigned int row_predicate(ColumnLayout const* probe_cols,
 
 // Build-left EXISTS self-join; l2 is the probe.
 std::string const exists_predicate_src = R"(
-#include <dbcompiler/nvrtc/table.cuh>
+#include <dbcompiler/nvrtc/table.hpp>
 
 using namespace dbcompiler;
 
@@ -261,7 +261,7 @@ extern "C" __device__ unsigned int row_predicate(ColumnLayout const* probe_cols,
 
 // Build-left NOT EXISTS self-join; l3 is the probe.
 std::string const not_exists_predicate_src = R"(
-#include <dbcompiler/nvrtc/table.cuh>
+#include <dbcompiler/nvrtc/table.hpp>
 
 using namespace dbcompiler;
 

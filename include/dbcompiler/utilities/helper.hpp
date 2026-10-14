@@ -12,14 +12,20 @@
 
 #pragma once
 
-#include <cassert>
-#include <concepts>
-
+// `DBCOMPILER_HOST_DEVICE` marks a function that GPU kernels, NVRTC fragments, and host code all
+// compile. nvcc and NVRTC both define `__CUDACC__`.
 #if defined(__CUDACC__)
 #define DBCOMPILER_HOST_DEVICE __host__ __device__
 #else
 #define DBCOMPILER_HOST_DEVICE
 #endif
+
+// NVRTC fragments include this header only for the macro above. NVRTC cannot open standard library
+// headers, so it skips the rest of this file. Only NVRTC defines `__CUDACC_RTC__`.
+#if !defined(__CUDACC_RTC__)
+
+#include <cassert>
+#include <concepts>
 
 namespace dbcompiler {
 
@@ -58,3 +64,5 @@ DBCOMPILER_HOST_DEVICE constexpr Type1 align_up(Type1 value, Type2 alignment)
 { return divide_round_up(value, alignment) * alignment; }
 
 }  // namespace dbcompiler
+
+#endif  // !defined(__CUDACC_RTC__)

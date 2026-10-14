@@ -135,7 +135,7 @@ extern "C" __device__ void aggregate_merge(void* dst, void const* src) {
 )";
 
 std::string const extract_src = R"(
-#include <dbcompiler/nvrtc/table.cuh>
+#include <dbcompiler/nvrtc/table.hpp>
 
 using namespace dbcompiler;
 

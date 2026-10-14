@@ -101,6 +101,10 @@ endif()
 find_package(LLVM 21.1.0 EXACT REQUIRED CONFIG)
 llvm_map_components_to_libnames(DBCOMPILER_LLVM_LIBS core bitwriter support)
 
+# Whether to enable the CPU backend. The CPU backend's host kernels are compiled by clang.
+option(DBCOMPILER_ENABLE_CPU_BACKEND
+       "Build the CPU backend's host kernels (requires clang of the same major version as LLVM)" OFF)
+
 # libNVVM is installed alongside the CUDA toolkit but lives under a separate `nvvm/` prefix
 # (its own include and lib64 directories) and is not surfaced by find_package(CUDAToolkit).
 find_library(NVVM_LIB nvvm REQUIRED
@@ -494,6 +498,175 @@ target_compile_definitions(dbcompiler PRIVATE
   SORT_KERNEL_LTOIR_PATH="${SORT_KERNEL_LTOIR_PATH}"
   SORT_KERNEL_RELOC_PATH="${SORT_KERNEL_RELOC_PATH}")
 add_dependencies(dbcompiler dbcompiler_ltoir)
+
+# ##################################################################################################
+# * host kernels ----------------------------------------------------------------------------------
+#
+# The CPU backend's counterpart of the pre-compiled kernels. Clang compiles each host kernel twice:
+# into unoptimized LLVM bitcode, which the runtime links with the query's fragments and optimizes
+# so the fragments are inlined, and into an object file for the no-LTO mode, which calls the
+# separately compiled fragments. Both stay out of the library. The JIT loads them at runtime, and
+# the rest of the project stays compiled by GCC.
+
+if(DBCOMPILER_ENABLE_CPU_BACKEND)
+  # LLVM reads bitcode only from the same or an older release, so the clang that writes host kernel
+  # bitcode must come from the LLVM release the runtime links. The NAMES_PER_DIR CMake option lets
+  # LLVM's own bin directory win over any other clang on the PATH.
+  find_program(DBCOMPILER_HOST_KERNEL_CLANG
+    NAMES clang++-${LLVM_VERSION_MAJOR} clang++
+    NAMES_PER_DIR
+    HINTS ${LLVM_TOOLS_BINARY_DIR}
+    DOC "clang++ that compiles the CPU backend's host kernels")
+  if(NOT DBCOMPILER_HOST_KERNEL_CLANG)
+    message(FATAL_ERROR
+      "DBCOMPILER_ENABLE_CPU_BACKEND is ON but no clang++ was found. Install clang and clangxx "
+      "${LLVM_PACKAGE_VERSION} as in conda/env-*.yml, or set DBCOMPILER_HOST_KERNEL_CLANG.")
+  endif()
+  execute_process(COMMAND ${DBCOMPILER_HOST_KERNEL_CLANG} -dumpversion
+    OUTPUT_VARIABLE host_kernel_clang_version
+    OUTPUT_STRIP_TRAILING_WHITESPACE
+    COMMAND_ERROR_IS_FATAL ANY)
+  string(REGEX MATCH "^[0-9]+" host_kernel_clang_major "${host_kernel_clang_version}")
+  if(NOT host_kernel_clang_major STREQUAL LLVM_VERSION_MAJOR)
+    message(FATAL_ERROR
+      "DBCOMPILER_ENABLE_CPU_BACKEND is ON but ${DBCOMPILER_HOST_KERNEL_CLANG} is clang "
+      "${host_kernel_clang_version}, while the runtime links LLVM ${LLVM_PACKAGE_VERSION}. LLVM "
+      "reads bitcode only from the same or an older release, so the major versions must match. "
+      "Install clang and clangxx ${LLVM_PACKAGE_VERSION}, or set DBCOMPILER_HOST_KERNEL_CLANG.")
+  endif()
+  message(STATUS
+    "Compiling host kernels with ${DBCOMPILER_HOST_KERNEL_CLANG} (clang ${host_kernel_clang_version})")
+
+  # Make clang read the same libstdc++ and C library headers as the GCC that builds the library, so
+  # both compilers see the shared headers identically.
+  set(host_kernel_toolchain_flags "")
+  if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+    execute_process(COMMAND ${CMAKE_CXX_COMPILER} -print-libgcc-file-name
+      OUTPUT_VARIABLE gcc_libgcc_path
+      OUTPUT_STRIP_TRAILING_WHITESPACE
+      COMMAND_ERROR_IS_FATAL ANY)
+    get_filename_component(gcc_install_dir "${gcc_libgcc_path}" DIRECTORY)
+    list(APPEND host_kernel_toolchain_flags "--gcc-install-dir=${gcc_install_dir}")
+    execute_process(COMMAND ${CMAKE_CXX_COMPILER} -print-sysroot
+      OUTPUT_VARIABLE gcc_sysroot
+      OUTPUT_STRIP_TRAILING_WHITESPACE
+      COMMAND_ERROR_IS_FATAL ANY)
+    if(gcc_sysroot)
+      list(APPEND host_kernel_toolchain_flags "--sysroot=${gcc_sysroot}")
+    endif()
+  endif()
+
+  # The object file runs only on the machine that built it, so it targets the native CPU. The
+  # bitcode does not, because the runtime replaces its target attributes with the host's.
+  # `-mno-outline-atomics` keeps atomics as inline LSE instructions instead of calls to libgcc
+  # helpers that the JIT cannot resolve. It exists only on AArch64, and clang's x86-64 target
+  # rejects `-mcpu`, hence the per-processor selection.
+  if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)$")
+    set(host_kernel_processor_flags -mno-outline-atomics)
+    set(host_kernel_native_cpu_flags -mcpu=native)
+  elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
+    set(host_kernel_processor_flags "")
+    set(host_kernel_native_cpu_flags -march=native)
+  else()
+    message(FATAL_ERROR
+      "DBCOMPILER_ENABLE_CPU_BACKEND supports AArch64 and x86-64 hosts, not "
+      "${CMAKE_SYSTEM_PROCESSOR}.")
+  endif()
+
+  # Flags shared by both forms. The custom commands below do not inherit the project's compile
+  # options, so this list repeats the ones host kernels need, including the DBCOMPILER_*
+  # definitions and the NDEBUG that CMake's release configurations define.
+  # We can't use ordinary CMake target because there's no supported way to compile one target with
+  # clang while the rest of the project uses GCC. The trade-off is that this list has to be kept in
+  # sync by hand.
+  set(host_kernel_common_flags
+    ${host_kernel_toolchain_flags}
+    -std=c++20
+    -Wall
+    -Werror
+    -fno-exceptions
+    -fPIC
+    ${host_kernel_processor_flags}
+    "-I${CMAKE_CURRENT_LIST_DIR}/include"
+    -DDBCOMPILER_ENABLE_CPU_BACKEND
+    "$<$<CONFIG:Release,RelWithDebInfo,MinSizeRel>:-DNDEBUG>")
+  if(DBCOMPILER_ENABLE_PARQUET)
+    list(APPEND host_kernel_common_flags -DDBCOMPILER_ENABLE_PARQUET)
+  endif()
+
+  # Project headers that host kernels may include, relative to the project root. Each must be free
+  # of CUDA and rmm, and so must every project header it includes. Standard library headers are
+  # always allowed. cmake/check_host_kernel_headers.cmake enforces the list on every compile.
+  set(DBCOMPILER_HOST_KERNEL_HEADER_ALLOWLIST
+    include/dbcompiler/compression/codec_spec.hpp
+    include/dbcompiler/compression/column_encoding.hpp
+    include/dbcompiler/compression/compression.hpp
+    include/dbcompiler/compression/for_bitpack_decode.hpp
+    include/dbcompiler/compression/linear_decode.hpp
+    include/dbcompiler/compression/materialization_plan.hpp
+    include/dbcompiler/nvrtc/table.hpp
+    include/dbcompiler/types.hpp
+    include/dbcompiler/utilities/helper.hpp)
+  list(JOIN DBCOMPILER_HOST_KERNEL_HEADER_ALLOWLIST "," host_kernel_header_allowlist)
+  set(host_kernel_header_check "${CMAKE_CURRENT_LIST_DIR}/cmake/check_host_kernel_headers.cmake")
+
+  set(DBCOMPILER_HOST_KERNEL_OUTPUTS "")
+
+  # Adds the rules that compile the host kernel `source_path` into `<source_path>.bc` and
+  # `<source_path>.o` under host_kernels/ in the build directory, and sets
+  # `<variable_prefix>_HOST_BITCODE_PATH` and `<variable_prefix>_HOST_OBJECT_PATH` to them.
+  function(add_host_kernel variable_prefix source_path)
+    set(source "${CMAKE_CURRENT_LIST_DIR}/${source_path}")
+    set(bitcode_path "${CMAKE_CURRENT_BINARY_DIR}/host_kernels/${source_path}.bc")
+    set(object_path "${CMAKE_CURRENT_BINARY_DIR}/host_kernels/${source_path}.o")
+    get_filename_component(output_dir "${bitcode_path}" DIRECTORY)
+
+    # `-O2 -Xclang -disable-llvm-passes` keeps clang's -O2 code generation, such as type-based
+    # alias metadata and no `optnone`, but runs no LLVM pass. Loop passes would otherwise reshape
+    # the loop around the still-opaque fragment call before the runtime can inline the fragment.
+    set(bitcode_flags -O2 -Xclang -disable-llvm-passes -emit-llvm)
+    # The object is compiled from the source rather than from the bitcode, because clang keeps the
+    # bitcode's generic target attributes when it compiles IR, so `-mcpu=native` would not apply.
+    set(object_flags -O3 ${host_kernel_native_cpu_flags})
+
+    foreach(form bitcode object)
+      set(output "${${form}_path}")
+      add_custom_command(
+        OUTPUT ${output}
+        COMMAND ${CMAKE_COMMAND} -E make_directory ${output_dir}
+        COMMAND ${DBCOMPILER_HOST_KERNEL_CLANG} ${host_kernel_common_flags} ${${form}_flags}
+                -MMD -MT ${output} -MF ${output}.d -c ${source} -o ${output}
+        COMMAND ${CMAKE_COMMAND}
+                -DDEPFILE=${output}.d
+                -DOUTPUT=${output}
+                -DSOURCE=${source}
+                -DPROJECT_ROOT=${CMAKE_CURRENT_LIST_DIR}
+                -DALLOWLIST=${host_kernel_header_allowlist}
+                -P ${host_kernel_header_check}
+        MAIN_DEPENDENCY ${source}
+        DEPENDS ${host_kernel_header_check}
+        DEPFILE ${output}.d
+        COMMENT "Compiling host kernel ${form} ${source_path}"
+        COMMAND_EXPAND_LISTS
+        VERBATIM)
+    endforeach()
+
+    set(${variable_prefix}_HOST_BITCODE_PATH "${bitcode_path}" PARENT_SCOPE)
+    set(${variable_prefix}_HOST_OBJECT_PATH "${object_path}" PARENT_SCOPE)
+    set(DBCOMPILER_HOST_KERNEL_OUTPUTS ${DBCOMPILER_HOST_KERNEL_OUTPUTS} ${bitcode_path}
+        ${object_path} PARENT_SCOPE)
+  endfunction()
+
+  add_host_kernel(FILTER_KERNEL src/operator/filter/host_filter_kernel.cpp)
+
+  add_custom_target(dbcompiler_host_kernels DEPENDS ${DBCOMPILER_HOST_KERNEL_OUTPUTS})
+  add_dependencies(dbcompiler dbcompiler_host_kernels)
+  target_compile_definitions(dbcompiler
+    PUBLIC DBCOMPILER_ENABLE_CPU_BACKEND
+    PRIVATE
+      FILTER_KERNEL_HOST_BITCODE_PATH="${FILTER_KERNEL_HOST_BITCODE_PATH}"
+      FILTER_KERNEL_HOST_OBJECT_PATH="${FILTER_KERNEL_HOST_OBJECT_PATH}")
+endif()
 
 # ##################################################################################################
 # * tests -----------------------------------------------------------------------------------------

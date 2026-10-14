@@ -15,7 +15,7 @@
 #include "../tma_preload.cuh"
 #include "dict_preagg_types.hpp"
 
-#include <dbcompiler/compression/for_bitpack_device.cuh>
+#include <dbcompiler/compression/for_bitpack_decode.hpp>
 #include <dbcompiler/nvrtc/table.hpp>
 #include <dbcompiler/types.hpp>
 #include <dbcompiler/utilities/helper.hpp>

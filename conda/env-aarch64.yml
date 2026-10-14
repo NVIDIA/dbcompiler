@@ -25,6 +25,11 @@ dependencies:
   - snappy
   - libboost-headers
   - llvmdev=21.1.0
+  # The CPU backend compiles its host kernels to bitcode with clang and links that bitcode into
+  # the LLVM above at runtime. LLVM's bitcode reader accepts only bitcode from the same or an older
+  # release, so clang must stay on the same release as llvmdev.
+  - clang=21.1.0
+  - clangxx=21.1.0
   # LLVM 21's LLVMSupport CMake target has interface dependencies on ZLIB::ZLIB and
   # LibXml2::LibXml2, so the dev packages must be present for find_package(LLVM) to import.
   - zlib
@@ -34,6 +39,7 @@ dependencies:
   - polars
   # Python bindings (python/): build tooling and cudf result interop.
   - python
+  - pip
   - nanobind
   - scikit-build-core
   - ninja

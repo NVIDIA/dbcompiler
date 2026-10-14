@@ -14,8 +14,8 @@
 
 #include <dbcompiler/compression/codec_spec.hpp>
 #include <dbcompiler/compression/compression.hpp>
-#include <dbcompiler/compression/for_bitpack_device.cuh>
-#include <dbcompiler/compression/linear_device.cuh>
+#include <dbcompiler/compression/for_bitpack_decode.hpp>
+#include <dbcompiler/compression/linear_decode.hpp>
 #include <dbcompiler/types.hpp>
 #include <dbcompiler/utilities/helper.hpp>
 

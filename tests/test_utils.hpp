@@ -243,7 +243,7 @@ inline std::unique_ptr<Column> make_dict_int32_column(std::vector<int32_t> const
 }
 
 /// Host-side decode of a whole-column FOR-bitpack payload, mirroring the device unpack helpers in
-/// compression/for_bitpack_device.cuh. The blob is payload only; the compression metadata is passed
+/// compression/for_bitpack_decode.hpp. The blob is payload only; the compression metadata is passed
 /// in. Supports the 32- and 64-bit integer codecs.
 template <typename T>
 inline std::vector<T> host_decode_for_bitpack(std::vector<unsigned char> const& blob,

@@ -43,7 +43,7 @@ enum class ProbeSide { left, right };
 inline std::string const join_preamble = R"(
 #include <dbcompiler/nvrtc/row_comparator.cuh>
 #include <dbcompiler/nvrtc/row_hasher.cuh>
-#include <dbcompiler/nvrtc/table.cuh>
+#include <dbcompiler/nvrtc/table.hpp>
 
 using namespace dbcompiler;
 
@@ -97,7 +97,7 @@ inline std::string probe_row_slots(SlotMap const& probe, SizeType col_idx)
 // `join_preamble` plus the FOR-bitpack analog of `read_probe_row` for a dense column: staged
 // -> decode from the shared tile, else decode from the global packed blob.
 inline std::string const bitpack_join_preamble = join_preamble + R"(
-#include <dbcompiler/compression/for_bitpack_device.cuh>
+#include <dbcompiler/compression/for_bitpack_decode.hpp>
 
 template <typename T>
 __device__ inline T decode_slot(ColumnLayout const*, void const*, unsigned int, unsigned int);

@@ -19,9 +19,9 @@
 //
 // When adding a new NVRTC helper header, include it here so it joins the PCH.
 
-#include <dbcompiler/compression/for_bitpack_device.cuh>
+#include <dbcompiler/compression/for_bitpack_decode.hpp>
 #include <dbcompiler/nvrtc/datetime.cuh>
 #include <dbcompiler/nvrtc/row_comparator.cuh>
 #include <dbcompiler/nvrtc/row_hasher.cuh>
 #include <dbcompiler/nvrtc/string_view.cuh>
-#include <dbcompiler/nvrtc/table.cuh>
+#include <dbcompiler/nvrtc/table.hpp>

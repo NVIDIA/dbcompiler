@@ -11,7 +11,7 @@
  */
 
 #include <dbcompiler/compression/linear.hpp>
-#include <dbcompiler/compression/linear_device.cuh>
+#include <dbcompiler/compression/linear_decode.hpp>
 #include <dbcompiler/error.hpp>
 #include <dbcompiler/utilities/helper.hpp>
 

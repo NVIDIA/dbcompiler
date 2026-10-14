@@ -49,7 +49,7 @@ using dbcompiler::Table;
 
 constexpr char build_hasher_source[] = R"(
 #include <dbcompiler/nvrtc/row_hasher.cuh>
-#include <dbcompiler/nvrtc/table.cuh>
+#include <dbcompiler/nvrtc/table.hpp>
 
 using namespace dbcompiler;
 
@@ -73,8 +73,8 @@ extern "C" __device__ unsigned int rle_probe_hash(long long run_value) {
 )";
 
 constexpr char compressed_build_residual_source[] = R"(
-#include <dbcompiler/compression/for_bitpack_device.cuh>
-#include <dbcompiler/nvrtc/table.cuh>
+#include <dbcompiler/compression/for_bitpack_decode.hpp>
+#include <dbcompiler/nvrtc/table.hpp>
 
 using namespace dbcompiler;
 

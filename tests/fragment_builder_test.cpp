@@ -57,8 +57,8 @@ TEST(FragmentBuilderTest, PlainColumnReadsGlobalSlotAtGlobalRow)
             std::string::npos)
     << source;
   // Nothing is staged or encoded, so neither helper header is pulled in.
-  EXPECT_EQ(source.find("for_bitpack_device.cuh"), std::string::npos) << source;
-  EXPECT_NE(source.find("#include <dbcompiler/nvrtc/table.cuh>"), std::string::npos) << source;
+  EXPECT_EQ(source.find("for_bitpack_decode.hpp"), std::string::npos) << source;
+  EXPECT_NE(source.find("#include <dbcompiler/nvrtc/table.hpp>"), std::string::npos) << source;
 }
 
 TEST(FragmentBuilderTest, PreloadedColumnReadsStagedSliceAtLocalRow)
@@ -79,7 +79,7 @@ TEST(FragmentBuilderTest, BitpackedColumnDecodesThroughItsSlotMetadata)
                         "cols, slot_ptr(cols, 0u), 0u, global_idx);"),
             std::string::npos)
     << source;
-  EXPECT_NE(source.find("#include <dbcompiler/compression/for_bitpack_device.cuh>"),
+  EXPECT_NE(source.find("#include <dbcompiler/compression/for_bitpack_decode.hpp>"),
             std::string::npos)
     << source;
 }
@@ -107,7 +107,7 @@ TEST(FragmentBuilderTest, PreloadedLinearColumnDecodesTheStagedResidualAgainstTh
                         "local_idx, global_idx);"),
             std::string::npos)
     << source;
-  EXPECT_NE(source.find("#include <dbcompiler/compression/linear_device.cuh>"), std::string::npos)
+  EXPECT_NE(source.find("#include <dbcompiler/compression/linear_decode.hpp>"), std::string::npos)
     << source;
 }
 

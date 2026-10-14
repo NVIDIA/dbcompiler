@@ -21,7 +21,7 @@
 namespace dbcompiler {
 
 // Whole-column FOR + bit-packing payload (little-endian); decode side in
-// `compression/for_bitpack_device.cuh`. The blob is payload only: uint32 words of LSB-first
+// `compression/for_bitpack_decode.hpp`. The blob is payload only: uint32 words of LSB-first
 // `value - min` deltas from byte 0, plus a 16 B tail pad so the 64-bit unpack's 3-word read of the
 // last value stays in bounds. The (min_val, bit_width) live on the host in the leaf's
 // `EncodedSlot::metadata`. `bit_width == 0` means every value equals `min` and the region is

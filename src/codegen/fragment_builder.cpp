@@ -507,7 +507,7 @@ std::string FragmentBuilder::render_source() const
   // themselves, so a fragment never has to declare what its own column reads imply. This covers
   // every column of every side, not just the bound ones, because a body may read a column through
   // `value_expression` instead of binding it.
-  std::vector<std::string> includes{"<dbcompiler/nvrtc/table.cuh>"};
+  std::vector<std::string> includes{"<dbcompiler/nvrtc/table.hpp>"};
   bool any_bitpacked = false;
   bool any_linear    = false;
   bool any_string    = false;
@@ -521,8 +521,8 @@ std::string FragmentBuilder::render_source() const
       any_string = any_string || descriptor.type.type_id() == DataType::STRING;
     }
   }
-  if (any_bitpacked) { includes.emplace_back("<dbcompiler/compression/for_bitpack_device.cuh>"); }
-  if (any_linear) { includes.emplace_back("<dbcompiler/compression/linear_device.cuh>"); }
+  if (any_bitpacked) { includes.emplace_back("<dbcompiler/compression/for_bitpack_decode.hpp>"); }
+  if (any_linear) { includes.emplace_back("<dbcompiler/compression/linear_decode.hpp>"); }
   if (any_string) { includes.emplace_back("<dbcompiler/nvrtc/string_view.cuh>"); }
   for (std::string const& header_path : includes_) {
     includes.push_back(header_path);

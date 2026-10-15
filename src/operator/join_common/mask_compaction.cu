@@ -96,12 +96,20 @@ void launch_compact_merged_masks(uint8_t const* const* masks,
                                  SizeType row_offset,
                                  SizeType* out_indices,
                                  SizeType* out_count,
+                                 MaskPolarity polarity,
                                  rmm::cuda_stream_view stream)
 {
   if (num_rows == 0) { return; }
   SizeType const grid_size = std::min(divide_round_up(num_rows, block_size), max_grid_size);
-  compact_mask_kernel<true><<<grid_size, block_size, 0, stream.value()>>>(
-    nullptr, masks, num_masks, row_offset, num_rows, true, out_indices, out_count);
+  compact_mask_kernel<true>
+    <<<grid_size, block_size, 0, stream.value()>>>(nullptr,
+                                                   masks,
+                                                   num_masks,
+                                                   row_offset,
+                                                   num_rows,
+                                                   polarity == MaskPolarity::match,
+                                                   out_indices,
+                                                   out_count);
   DBCOMPILER_CUDA_TRY(cudaGetLastError());
 }
 

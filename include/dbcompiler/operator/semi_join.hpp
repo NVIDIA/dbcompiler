@@ -28,10 +28,12 @@
 #include <atomic>
 #include <cstdint>
 #include <memory>
-#include <mutex>
 #include <vector>
 
 namespace dbcompiler {
+namespace join_common {
+class MergedMaskEmitOperator;
+}
 
 /// Default number of streamed probe rows in one semi-join TMA tile, for either build strategy.
 inline constexpr SizeType semi_join_default_tma_preload_tile_rows = 1024;
@@ -275,6 +277,8 @@ class SemiJoinBuildLeftEmitOperator : public Operator {
   SemiJoinBuildLeftEmitOperator(JoinBuildMultiChunkOperator const* build,
                                 MatchMaskSource const* probe);
 
+  ~SemiJoinBuildLeftEmitOperator() override;
+
   /// Combine delivered mask fragments. The publishing endpoint retains borrowed mask storage.
   SemiJoinBuildLeftEmitOperator(JoinBuildMultiChunkOperator const* build,
                                 std::unique_ptr<ExchangeInput> masks,
@@ -282,7 +286,7 @@ class SemiJoinBuildLeftEmitOperator : public Operator {
                                 rmm::cuda_stream_view stream);
 
   /**
-   * @brief Emits the next build chunk's matched rows. `input` must be null (source operator).
+   * @brief Emits the next chunk of matched left rows. `input` must be null (source operator).
    *
    * Safe to call concurrently from multiple threads on distinct streams.
    */
@@ -295,15 +299,7 @@ class SemiJoinBuildLeftEmitOperator : public Operator {
   JoinBuildMultiChunkOperator const* build_;
   MatchMaskSource const* probe_;
 
-  struct MaskRange {
-    SizeType chunk_idx;
-    SizeType offset;
-    std::vector<std::unique_ptr<Table>> fragments;
-    std::unique_ptr<rmm::device_uvector<SizeType>> selected_indices;
-  };
-  std::vector<MaskRange> mask_ranges_;
-  std::once_flag prepare_masks_once_;
-  void prepare_mask_indices(rmm::cuda_stream_view stream, rmm::device_async_resource_ref mr);
+  std::unique_ptr<join_common::MergedMaskEmitOperator> merged_masks_;
 
   std::atomic<SizeType> next_chunk_{0};
 };

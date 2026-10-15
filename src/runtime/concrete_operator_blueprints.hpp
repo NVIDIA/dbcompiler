@@ -385,7 +385,9 @@ class SemiJoinBuildLeftEmitBlueprint : public OperatorBlueprint {
 
 class AntiJoinBuildLeftEmitBlueprint : public OperatorBlueprint {
  public:
-  AntiJoinBuildLeftEmitBlueprint(PipelineId build_pipeline_id, PipelineId probe_pipeline_id);
+  AntiJoinBuildLeftEmitBlueprint(PipelineId build_pipeline_id,
+                                 PipelineId probe_pipeline_id,
+                                 std::optional<PipelineId> mask_exchange = std::nullopt);
 
   [[nodiscard]] std::unique_ptr<Operator> make_operator(RunContext const& context) const override;
   [[nodiscard]] std::vector<PipelineId> execution_dependencies() const override;
@@ -393,6 +395,7 @@ class AntiJoinBuildLeftEmitBlueprint : public OperatorBlueprint {
  private:
   PipelineId build_pipeline_id_;
   PipelineId probe_pipeline_id_;
+  std::optional<PipelineId> mask_exchange_;
 };
 
 class InnerJoinProbeBlueprint : public OperatorBlueprint {

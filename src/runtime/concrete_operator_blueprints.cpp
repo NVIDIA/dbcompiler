@@ -466,9 +466,13 @@ std::unique_ptr<Operator> SemiJoinBuildLeftEmitBlueprint::make_operator(
 std::vector<PipelineId> SemiJoinBuildLeftEmitBlueprint::execution_dependencies() const
 { return {build_pipeline_id_, mask_exchange_.value_or(probe_pipeline_id_)}; }
 
-AntiJoinBuildLeftEmitBlueprint::AntiJoinBuildLeftEmitBlueprint(PipelineId build_pipeline_id,
-                                                               PipelineId probe_pipeline_id)
-  : build_pipeline_id_{build_pipeline_id}, probe_pipeline_id_{probe_pipeline_id}
+AntiJoinBuildLeftEmitBlueprint::AntiJoinBuildLeftEmitBlueprint(
+  PipelineId build_pipeline_id,
+  PipelineId probe_pipeline_id,
+  std::optional<PipelineId> mask_exchange)
+  : build_pipeline_id_{build_pipeline_id},
+    probe_pipeline_id_{probe_pipeline_id},
+    mask_exchange_{mask_exchange}
 {
 }
 
@@ -477,17 +481,26 @@ std::unique_ptr<Operator> AntiJoinBuildLeftEmitBlueprint::make_operator(
 {
   JoinBuildMultiChunkOperator const* const build =
     dynamic_cast<JoinBuildMultiChunkOperator*>(&context.get_pipeline_endpoint(build_pipeline_id_));
-  MatchMaskSource const* const probe =
-    dynamic_cast<MatchMaskSource*>(&context.get_pipeline_endpoint(probe_pipeline_id_));
   DBCOMPILER_EXPECTS(build != nullptr,
                      "AntiJoinBuildLeftEmitBlueprint: build endpoint has the wrong type");
+  if (mask_exchange_.has_value()) {
+    DBCOMPILER_EXPECTS(context.exchange_runtime != nullptr,
+                       "Mask merge requires an exchange runtime");
+    return std::make_unique<AntiJoinBuildLeftEmitOperator>(
+      build,
+      context.exchange_runtime->make_input(*mask_exchange_, context.endpoint.instance),
+      context.num_instances,
+      context.stream);
+  }
+  MatchMaskSource const* const probe =
+    dynamic_cast<MatchMaskSource*>(&context.get_pipeline_endpoint(probe_pipeline_id_));
   DBCOMPILER_EXPECTS(probe != nullptr,
                      "AntiJoinBuildLeftEmitBlueprint: probe endpoint has the wrong type");
   return std::make_unique<AntiJoinBuildLeftEmitOperator>(build, probe);
 }
 
 std::vector<PipelineId> AntiJoinBuildLeftEmitBlueprint::execution_dependencies() const
-{ return {build_pipeline_id_, probe_pipeline_id_}; }
+{ return {build_pipeline_id_, mask_exchange_.value_or(probe_pipeline_id_)}; }
 
 InnerJoinProbeBlueprint::InnerJoinProbeBlueprint(NvvmSource probe_hasher_source,
                                                  NvvmSource predicate_source,

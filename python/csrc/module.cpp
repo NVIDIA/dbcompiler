@@ -181,7 +181,7 @@ class Session {
  public:
   Session(int32_t pool_percent_of_total_memory,
           int32_t device_cache_percent_of_pool,
-          bool use_rmm_pool,
+          std::optional<bool> use_rmm_pool,
           std::optional<std::vector<int>> const& gpus,
           SizeType compile_threads)
   {
@@ -807,7 +807,8 @@ NB_MODULE(_native, m)
        dbcompiler::JoinBuildStrategy build_strategy,
        std::vector<SizeType> left_preload_columns,
        std::vector<SizeType> right_preload_columns,
-       SizeType tile_rows) {
+       SizeType tile_rows,
+       bool replicated_build) {
       return PyPlanNode{std::make_shared<dbcompiler::AntiJoinNode>(
         left.node,
         right.node,
@@ -816,7 +817,8 @@ NB_MODULE(_native, m)
         residual_predicate ? residual_predicate->expression : nullptr,
         build_strategy,
         make_preload_config(std::move(left_preload_columns), tile_rows),
-        make_preload_config(std::move(right_preload_columns), tile_rows))};
+        make_preload_config(std::move(right_preload_columns), tile_rows),
+        replicated_build)};
     },
     "left"_a,
     "right"_a,
@@ -826,7 +828,8 @@ NB_MODULE(_native, m)
     "build_strategy"_a            = dbcompiler::JoinBuildStrategy::build_right,
     "left_preload_columns"_a      = std::vector<SizeType>{},
     "right_preload_columns"_a     = std::vector<SizeType>{},
-    "tile_rows"_a                 = dbcompiler::default_preload_tile_rows);
+    "tile_rows"_a                 = dbcompiler::default_preload_tile_rows,
+    "replicated_build"_a          = false);
 
   m.def(
     "singleton_join_node",
@@ -1099,10 +1102,14 @@ NB_MODULE(_native, m)
   // ----------------------------------------------------------------------------- Session / query
   nb::class_<Session>(m, "Session")
     // A compile_threads of zero uses one compile thread per hardware thread.
-    .def(nb::init<int32_t, int32_t, bool, std::optional<std::vector<int>> const&, SizeType>(),
+    .def(nb::init<int32_t,
+                  int32_t,
+                  std::optional<bool>,
+                  std::optional<std::vector<int>> const&,
+                  SizeType>(),
          "pool_percent_of_total_memory"_a = 90,
          "device_cache_percent_of_pool"_a = 80,
-         "use_rmm_pool"_a                 = false,
+         "use_rmm_pool"_a.none()          = nb::none(),
          "gpus"_a.none()                  = nb::none(),
          "compile_threads"_a              = 0)
     .def_prop_ro("gpus", &Session::gpus)

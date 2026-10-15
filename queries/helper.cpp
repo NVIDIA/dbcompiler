@@ -132,7 +132,6 @@ MemoryResources make_query_mr(InputLocation input_location)
   GPURuntimeOptions options;
   options.pool_bytes                   = device_memory_pool_size();
   options.device_cache_percent_of_pool = 0;
-  options.use_rmm_pool                 = input_location == InputLocation::file;
   auto runtime                         = std::make_shared<GPURuntime>(GPUDeviceId{device}, options);
   rmm::device_async_resource_ref const scratch = runtime->mr();
   rmm::mr::set_current_device_resource_ref(scratch);

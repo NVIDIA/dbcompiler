@@ -19,6 +19,7 @@
 
 #include <dbcompiler/operator/exchange.hpp>
 #include <dbcompiler/operator/shuffle.hpp>
+#include <dbcompiler/plan/anti_join.hpp>
 #include <dbcompiler/plan/exchange.hpp>
 #include <dbcompiler/plan/inner_join.hpp>
 #include <dbcompiler/plan/semi_join.hpp>
@@ -704,6 +705,78 @@ TEST_F(ExchangeTest, ReplicatedSemiJoinUsesMaskExchangeWithBorrowedAndCopiedDeli
       EXPECT_EQ(read(*result), (std::vector<int>{0, 0, 16, 16, 32, 32, 66, 66}));
       // Broadcast, mask exchange, and final gather all use the runtime's input cursors.
       EXPECT_EQ(exchange.inputs, 2 * instances + 1);
+    }
+  }
+}
+TEST_F(ExchangeTest, ReplicatedAntiJoinUsesMaskExchangeWithEmptyInputs)
+{
+  for (int scenario = 0; scenario < 5; ++scenario) {
+    SCOPED_TRACE(scenario);
+    Catalog input;
+    input.register_table("build", {{"value", DataType{DataType::INT32}}});
+    input.register_table("probe", {{"value", DataType{DataType::INT32}}});
+    // Repeated keys are distinct build rows. Each probe device has unique and shared matches.
+    std::vector<int> build_values(67);
+    std::iota(build_values.begin(), build_values.end(), 0);
+    for (int gpu = 0; gpu < 2; ++gpu) {
+      if (scenario != 3) { input.append_partition("build", table(gpu, build_values)); }
+      if (scenario == 4) { input.append_partition("probe", table(gpu, build_values)); }
+      if (scenario == 0 || (scenario == 1 && gpu == 1)) {
+        input.append_partition(
+          "probe", table(gpu, gpu == 0 ? std::vector<int>{0, 32} : std::vector<int>{16, 32, 66}));
+      }
+    }
+    auto build_scan = std::make_shared<TableScanNode>("build", std::vector<std::string>{"value"});
+    auto probe_scan = std::make_shared<TableScanNode>("probe", std::vector<std::string>{"value"});
+    auto broadcast  = std::make_shared<BroadcastNode>(build_scan);
+    auto key        = std::make_shared<ColumnRefExpression>(0, DataType{DataType::INT32});
+    auto join = std::make_shared<AntiJoinNode>(broadcast,
+                                               probe_scan,
+                                               std::vector<std::shared_ptr<Expression const>>{key},
+                                               std::vector<std::shared_ptr<Expression const>>{key},
+                                               nullptr,
+                                               JoinBuildStrategy::build_left,
+                                               TmaPreloadConfig{},
+                                               TmaPreloadConfig{},
+                                               true);
+    std::vector<Pipeline> pipelines = PlanLowering{input}.lower(GatherNode{join});
+    CUDADeviceGuard const guard{GPUDeviceId{0}};
+    initialize_jit_compiler();
+    std::vector<CodeContainer*> code;
+    for (auto const& pipeline : pipelines) {
+      for (auto const& blueprint : pipeline.operators) {
+        if (auto* container = blueprint->code_container()) { code.push_back(container); }
+      }
+    }
+    JitCompileService service{4};
+    service.submit(code).wait();
+    for (CodeContainer const* container : code) {
+      for (auto const& runtime : runtimes) {
+        container->prepare(runtime->device());
+      }
+    }
+    for (bool const borrow : {true, false}) {
+      for (SizeType const instances : {2, 4, 8}) {
+        SCOPED_TRACE(borrow);
+        SCOPED_TRACE(instances);
+        ObservedExchange exchange{delivery_resources(), borrow};
+        auto result = run(pipelines, input, &exchange, instances, 4);
+        std::vector<int> expected;
+        if (scenario != 3) {
+          for (int value : build_values) {
+            bool const matched = scenario == 0
+                                   ? (value == 0 || value == 16 || value == 32 || value == 66)
+                                   : scenario == 1 && (value == 16 || value == 32 || value == 66);
+            if (!matched && scenario != 4) {
+              expected.push_back(value);
+              expected.push_back(value);
+            }
+          }
+        }
+        EXPECT_EQ(read(*result), expected);
+        // Broadcast, mask exchange, and final gather all use the runtime's input cursors.
+        EXPECT_EQ(exchange.inputs, 2 * instances + 1);
+      }
     }
   }
 }

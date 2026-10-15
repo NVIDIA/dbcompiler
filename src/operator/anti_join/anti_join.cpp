@@ -12,6 +12,7 @@
 
 #include "../join_common/join_config.hpp"
 #include "../join_common/mask_compaction.hpp"
+#include "../join_common/merged_mask_emit.hpp"
 #include "../join_common/routing_shim.hpp"
 #include "../preload_columns.hpp"
 
@@ -186,6 +187,19 @@ AntiJoinBuildLeftEmitOperator::AntiJoinBuildLeftEmitOperator(
   DBCOMPILER_EXPECTS(probe_ != nullptr, "AntiJoinBuildLeftEmitOperator: probe must not be null");
 }
 
+AntiJoinBuildLeftEmitOperator::~AntiJoinBuildLeftEmitOperator() = default;
+AntiJoinBuildLeftEmitOperator::AntiJoinBuildLeftEmitOperator(
+  JoinBuildMultiChunkOperator const* build,
+  std::unique_ptr<ExchangeInput> masks,
+  SizeType num_instances,
+  rmm::cuda_stream_view stream)
+  : build_{build},
+    probe_{nullptr},
+    merged_masks_{std::make_unique<join_common::MergedMaskEmitOperator>(
+      build, std::move(masks), num_instances, stream, join_common::MaskPolarity::no_match)}
+{
+}
+
 OperatorState AntiJoinBuildLeftEmitOperator::execute(std::unique_ptr<Table> input,
                                                      std::unique_ptr<Table>& output,
                                                      rmm::cuda_stream_view stream,
@@ -195,6 +209,7 @@ OperatorState AntiJoinBuildLeftEmitOperator::execute(std::unique_ptr<Table> inpu
     input == nullptr,
     "AntiJoinBuildLeftEmitOperator::execute: input must be null (source operator)");
 
+  if (merged_masks_) { return merged_masks_->execute(nullptr, output, stream, mr); }
   SizeType const num_chunks = build_->num_chunks();
   SizeType const chunk_idx  = next_chunk_.fetch_add(1, std::memory_order_relaxed);
   if (chunk_idx >= num_chunks) {

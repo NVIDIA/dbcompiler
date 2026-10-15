@@ -1682,8 +1682,10 @@ BuildLeftProbeLowering LoweringContext::lower_rle_probe_side(LoweredPlan& right,
 LoweredPlan LoweringContext::lower_build_left_selection_join(
   EqualityJoinNode const& join, bool anti, std::vector<SizeType> const* projected_column_indices)
 {
-  SemiJoinNode const* semi     = dynamic_cast<SemiJoinNode const*>(&join);
-  bool const merge_match_masks = semi != nullptr && semi->replicated_build();
+  SemiJoinNode const* semi      = dynamic_cast<SemiJoinNode const*>(&join);
+  AntiJoinNode const* anti_join = dynamic_cast<AntiJoinNode const*>(&join);
+  bool const merge_match_masks =
+    semi != nullptr ? semi->replicated_build() : anti_join->replicated_build();
   if (merge_match_masks) {
     DBCOMPILER_EXPECTS(dynamic_cast<BroadcastNode const*>(&join.left()) != nullptr,
                        "Match mask merging requires an immediate broadcast left input",
@@ -1691,6 +1693,13 @@ LoweredPlan LoweringContext::lower_build_left_selection_join(
   }
   LoweredPlan left  = ensure_open(lower(join.left()));
   LoweredPlan right = ensure_open(lower(join.right()));
+  if (merge_match_masks) {
+    // A single-width probe binds every replica to instance 0, whose mask follows instance 0's
+    // build chunk order, so the other replicas would attach those masks to the wrong rows.
+    DBCOMPILER_EXPECTS(pipeline_builder_.width(right.pipeline_id) == PipelineWidth::parallel,
+                       "Match mask merging requires a parallel right input",
+                       NotImplementedError);
+  }
   validate_join_inputs(join, left, right);
   if (projected_column_indices != nullptr) {
     validate_projection(*projected_column_indices, left.columns.size());
@@ -1781,8 +1790,8 @@ LoweredPlan LoweringContext::lower_build_left_selection_join(
   }
   std::unique_ptr<OperatorBlueprint> emit_blueprint;
   if (anti) {
-    emit_blueprint =
-      std::make_unique<AntiJoinBuildLeftEmitBlueprint>(left.pipeline_id, right.pipeline_id);
+    emit_blueprint = std::make_unique<AntiJoinBuildLeftEmitBlueprint>(
+      left.pipeline_id, right.pipeline_id, mask_exchange);
   } else {
     emit_blueprint = std::make_unique<SemiJoinBuildLeftEmitBlueprint>(
       left.pipeline_id, right.pipeline_id, mask_exchange);
@@ -1891,6 +1900,9 @@ LoweredPlan LoweringContext::lower_semi_join(SemiJoinNode const& semi_join)
 LoweredPlan LoweringContext::lower_anti_join(AntiJoinNode const& anti_join)
 {
   if (anti_join.build_strategy() == JoinBuildStrategy::build_right) {
+    DBCOMPILER_EXPECTS(!anti_join.replicated_build(),
+                       "Replicated-build anti join requires build-left strategy",
+                       NotImplementedError);
     return lower_build_right_selection_join(anti_join, /*anti=*/true);
   }
   return lower_build_left_selection_join(anti_join, /*anti=*/true);

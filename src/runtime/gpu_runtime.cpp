@@ -58,14 +58,14 @@ struct GPURuntime::Impl {
     std::size_t const pool_bytes =
       options.pool_bytes > 0 ? options.pool_bytes
                              : percent_of_total_device_memory(options.pool_percent_of_total_memory);
-    if (options.use_rmm_pool) {
+    cache_enabled = options.device_cache_percent_of_pool > 0;
+    if (options.use_rmm_pool.value_or(!cache_enabled)) {
       cuda_mr = std::make_unique<rmm::mr::cuda_memory_resource>();
       pool_mr = std::make_unique<rmm::mr::pool_memory_resource<rmm::mr::cuda_memory_resource>>(
         cuda_mr.get(), pool_bytes, pool_bytes);
     } else {
       pool_mr = std::make_unique<CappedCudaAsyncMemoryResource>(pool_bytes);
     }
-    cache_enabled = options.device_cache_percent_of_pool > 0;
     DeviceInputCacheConfig cache_config;
     cache_config.budget_bytes = pool_bytes / 100 * options.device_cache_percent_of_pool;
     cache_config.minimum_failure_eviction_bytes = pool_bytes / 5;

@@ -42,7 +42,7 @@ default_device_cache_percent_of_pool = 80
 reference_relative_tolerance = Decimal("0.01")
 reference_absolute_tolerance = Decimal("0.01")
 supported_plans = ("single-gpu", "multi-gpu")
-multi_gpu_query_numbers = (1, 2, 3, 4, 5, 6, 7, 10, 11, 12, 14, 15, 17, 19)
+multi_gpu_query_numbers = (1, 2, 3, 4, 5, 6, 7, 10, 11, 12, 14, 15, 17, 19, 21)
 supported_input_locations = ("device", "host", "cache", "file")
 supported_compressions = ("plain", "compressed")
 supported_probe_filter_modes = ("filter", "residual")
@@ -1060,7 +1060,6 @@ def run_query(
     )
     session = dbc.Session(
         device_cache_percent_of_pool=device_cache_percent_of_pool,
-        use_rmm_pool=input_location == "file",
         gpus=gpus,
     )
     print(f"plan={plan}", flush=True)

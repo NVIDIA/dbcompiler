@@ -25,6 +25,9 @@ namespace dbcompiler {
  *
  * The output schema is exactly the left input schema. `build_strategy` changes only the physical
  * pipeline shape; both strategies implement left anti / NOT EXISTS semantics.
+ * With `replicated_build`, the left input must be an immediate broadcast and the strategy must
+ * be build-left. Match masks are combined across instances before each globally unmatched left
+ * row is emitted once. Empty right input preserves all original left rows.
  */
 class AntiJoinNode : public EqualityJoinNode {
  public:
@@ -35,7 +38,8 @@ class AntiJoinNode : public EqualityJoinNode {
                std::shared_ptr<Expression const> residual_predicate = nullptr,
                JoinBuildStrategy build_strategy = JoinBuildStrategy::build_right,
                TmaPreloadConfig left_preload    = {},
-               TmaPreloadConfig right_preload   = {})
+               TmaPreloadConfig right_preload   = {},
+               bool replicated_build            = false)
     : EqualityJoinNode{"AntiJoinNode",
                        std::move(left),
                        std::move(right),
@@ -44,14 +48,19 @@ class AntiJoinNode : public EqualityJoinNode {
                        std::move(residual_predicate),
                        std::move(left_preload),
                        std::move(right_preload)},
-      build_strategy_{build_strategy}
+      build_strategy_{build_strategy},
+      replicated_build_{replicated_build}
   {
   }
 
   [[nodiscard]] JoinBuildStrategy build_strategy() const { return build_strategy_; }
 
+  /// Combine replica match masks and emit each globally unmatched left row once.
+  [[nodiscard]] bool replicated_build() const { return replicated_build_; }
+
  private:
   JoinBuildStrategy build_strategy_;
+  bool replicated_build_;
 };
 
 }  // namespace dbcompiler

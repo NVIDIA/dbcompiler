@@ -28,6 +28,8 @@
 #include <rmm/cuda_device.hpp>
 #include <rmm/device_buffer.hpp>
 
+#include <cuda.h>
+
 #include <gtest/gtest.h>
 
 #include <algorithm>
@@ -155,6 +157,32 @@ class GPURuntimeTest : public ::testing::Test {
   std::vector<std::shared_ptr<GPURuntime>> runtimes_;
   std::vector<Catalog> catalogs_;
 };
+
+TEST(GPURuntimeAllocatorTest, CacheBudgetSelectsPoolUnlessExplicitlyOverridden)
+{
+  for (int cache_percent : {0, 20}) {
+    for (std::optional<bool> use_rmm_pool :
+         {std::optional<bool>{}, std::optional<bool>{false}, std::optional<bool>{true}}) {
+      SCOPED_TRACE(cache_percent);
+      SCOPED_TRACE(use_rmm_pool.has_value() ? (*use_rmm_pool ? "RMM" : "CUDA async") : "auto");
+      GPURuntimeOptions options;
+      options.pool_bytes                   = 64 * 1024 * 1024;
+      options.device_cache_percent_of_pool = cache_percent;
+      options.use_rmm_pool                 = use_rmm_pool;
+      GPURuntime runtime{GPUDeviceId{current_device()}, options};
+      rmm::device_buffer buffer{1024, runtime.stream(), runtime.mr()};
+      runtime.stream().synchronize();
+      // CUDA pool allocations expose their pool handle. RMM suballocates cudaMalloc storage.
+      CUmemoryPool pool = nullptr;
+      ASSERT_EQ(
+        cuPointerGetAttribute(
+          &pool, CU_POINTER_ATTRIBUTE_MEMPOOL_HANDLE, reinterpret_cast<CUdeviceptr>(buffer.data())),
+        CUDA_SUCCESS);
+      bool const expected_rmm = use_rmm_pool.value_or(cache_percent == 0);
+      EXPECT_EQ(pool == nullptr, expected_rmm);
+    }
+  }
+}
 
 TEST_F(GPURuntimeTest, AlternatingExecutionsUseLocalInput)
 {

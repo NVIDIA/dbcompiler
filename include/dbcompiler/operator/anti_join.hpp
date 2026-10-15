@@ -134,10 +134,14 @@ using AntiJoinBuildLeftProbeOperator      = SemiJoinBuildLeftProbeOperator;
 /**
  * @brief Source operator that emits the unmatched build (left) rows after probing completes.
  *
- * The build-left anti counterpart of `SemiJoinBuildLeftEmitOperator`. Emits one output chunk per
- * build chunk via `execute(nullptr, ...)`: it compacts that build chunk's mask slice into the local
- * indices of the rows that were never matched (mask == 0) and late-materializes them as a position
- * list over a non-owning view of the build chunk (projected to the build operator's output
+ * With replicated input, combines delivered match masks and emits each assigned row only if no
+ * instance matched it. The publishing endpoint must retain borrowed mask storage until emit
+ * completes.
+ *
+ * The local build-left anti counterpart of `SemiJoinBuildLeftEmitOperator`. Emits one output chunk
+ * per build chunk via `execute(nullptr, ...)`: it compacts that build chunk's mask slice into the
+ * local indices of the rows that were never matched (mask == 0) and late-materializes them as a
+ * position list over a non-owning view of the build chunk (projected to the build operator's output
  * columns). Returns `has_more_output` until the build chunks are exhausted, then `finished` with a
  * null output.
  *
@@ -159,8 +163,15 @@ class AntiJoinBuildLeftEmitOperator : public Operator {
   AntiJoinBuildLeftEmitOperator(JoinBuildMultiChunkOperator const* build,
                                 MatchMaskSource const* probe);
 
+  /// Emit globally unmatched rows after combining delivered replica masks.
+  AntiJoinBuildLeftEmitOperator(JoinBuildMultiChunkOperator const* build,
+                                std::unique_ptr<ExchangeInput> masks,
+                                SizeType num_instances,
+                                rmm::cuda_stream_view stream);
+  ~AntiJoinBuildLeftEmitOperator() override;
+
   /**
-   * @brief Emits the next build chunk's unmatched rows. `input` must be null (source operator).
+   * @brief Emits the next chunk of unmatched left rows. `input` must be null (source operator).
    *
    * Safe to call concurrently from multiple threads on distinct streams.
    */
@@ -173,6 +184,7 @@ class AntiJoinBuildLeftEmitOperator : public Operator {
   JoinBuildMultiChunkOperator const* build_;
   MatchMaskSource const* probe_;
 
+  std::unique_ptr<join_common::MergedMaskEmitOperator> merged_masks_;
   std::atomic<SizeType> next_chunk_{0};
 };
 

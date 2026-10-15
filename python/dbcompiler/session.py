@@ -263,7 +263,7 @@ class Session:
         pool_percent_of_total_memory: int = 90,
         device_cache_percent_of_pool: int = 80,
         *,
-        use_rmm_pool: bool = False,
+        use_rmm_pool: bool | None = None,
         gpus: Iterable[int] | None = None,
         compile_threads: int | None = None,
     ):
@@ -276,8 +276,8 @@ class Session:
                 cached for :class:`~dbcompiler.plan.TableScanNode`. Set to 0 to disable caching.
                 Pinned entries cannot be evicted, so this value must leave enough pool capacity for
                 query scratch.
-            use_rmm_pool: Use RMM's pool_memory_resource. The TPC-H runner enables this only for
-                file input.
+            use_rmm_pool: None selects RMM's pool_memory_resource when the device cache budget
+                is zero and CUDA async otherwise. True forces RMM and False forces CUDA async.
             gpus: Identical CUDA devices to enable, with mutual peer capability. Defaults to the
                 current device. Budgets apply separately to each GPU. Compilation links once and
                 prepares the same binary on every enabled GPU.

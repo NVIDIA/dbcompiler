@@ -23,6 +23,7 @@
 #include <cstddef>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <span>
 #include <vector>
 
@@ -34,7 +35,9 @@ class BufferTransport;
 struct GPURuntimeOptions {
   int pool_percent_of_total_memory = 90;
   int device_cache_percent_of_pool = 80;
-  bool use_rmm_pool                = false;
+  /// Unset selects RMM when the device cache is disabled, otherwise CUDA async.
+  /// An explicit value overrides automatic selection.
+  std::optional<bool> use_rmm_pool = std::nullopt;
   std::size_t pool_bytes           = 0;
   NumaNodeRuntimeOptions host_options;
 };

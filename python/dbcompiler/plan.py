@@ -614,6 +614,10 @@ class AntiJoinNode(PlanNode):
     ``build_strategy`` selects between direct build-right probing and build-left match marking
     followed by unmatched-row emission.
 
+    ``replicated_build`` combines match masks across instances and emits each globally
+    unmatched left row once. The left input must be an immediate ``BroadcastNode``, and
+    ``build_strategy`` must be ``BUILD_LEFT``.
+
     ``BUILD_RIGHT`` may stage ``left_preload_columns``; ``BUILD_LEFT`` may stage
     ``right_preload_columns``. Columns from the build side are rejected.
     """
@@ -631,6 +635,7 @@ class AntiJoinNode(PlanNode):
         left_preload_columns: Iterable[str | int] | None = None,
         right_preload_columns: Iterable[str | int] | None = None,
         tile_rows: int = DEFAULT_PRELOAD_TILE_ROWS,
+        replicated_build: bool = False,
     ):
         native_left_keys, native_right_keys, native_predicate = _build_join_expressions(
             "AntiJoinNode",
@@ -651,6 +656,7 @@ class AntiJoinNode(PlanNode):
                 _resolve_preload_columns(left, left_preload_columns, "left_preload_columns"),
                 _resolve_preload_columns(right, right_preload_columns, "right_preload_columns"),
                 _validate_tile_rows(tile_rows),
+                replicated_build,
             ),
             left.output_columns,
         )

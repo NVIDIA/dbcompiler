@@ -53,6 +53,7 @@
 #include <cudf/table/table.hpp>
 
 #include <rmm/cuda_device.hpp>
+#include <rmm/mr/per_device_resource.hpp>
 #include <rmm/resource_ref.hpp>
 
 #include <cuda_runtime.h>
@@ -82,6 +83,35 @@ namespace {
 
 using dbcompiler::DataType;
 using dbcompiler::SizeType;
+
+// cuDF's explicit read resource covers returned columns, but some reader temporaries use the
+// per-device default. Use the runtime-owned resource so any retained buffers outlive this scope.
+// The mutex serializes Session loaders; unrelated RMM users must not change or use the defaults
+// concurrently with loading.
+std::mutex parquet_default_resource_mutex;
+
+class ScopedParquetResource {
+ public:
+  explicit ScopedParquetResource(dbcompiler::GPURuntime const& runtime)
+    : device_{runtime.device().value},
+      previous_pointer_{rmm::mr::get_per_device_resource(device_)},
+      previous_reference_{rmm::mr::get_per_device_resource_ref(device_)}
+  { rmm::mr::set_per_device_resource(device_, runtime.mr_ptr()); }
+
+  ~ScopedParquetResource()
+  {
+    rmm::mr::set_per_device_resource(device_, previous_pointer_);
+    rmm::mr::set_per_device_resource_ref(device_, previous_reference_);
+  }
+
+  ScopedParquetResource(ScopedParquetResource const&)            = delete;
+  ScopedParquetResource& operator=(ScopedParquetResource const&) = delete;
+
+ private:
+  rmm::cuda_device_id device_;
+  rmm::mr::device_memory_resource* previous_pointer_;
+  rmm::device_async_resource_ref previous_reference_;
+};
 
 /// Shared-ptr wrapper so the immutable expression AST crosses the binding boundary without
 /// exposing the C++ class hierarchy or const-holder subtleties to nanobind.
@@ -321,6 +351,11 @@ class Session {
         storage = candidate->host_runtime()->host_mr();
       }
       destinations.push_back({candidate->device(), candidate->stream(), candidate->mr(), storage});
+    }
+    std::lock_guard resource_lock{parquet_default_resource_mutex};
+    std::vector<std::unique_ptr<ScopedParquetResource>> resource_guards;
+    for (auto const& candidate : selected) {
+      resource_guards.push_back(std::make_unique<ScopedParquetResource>(*candidate));
     }
     dbcompiler::load_parquet_to_catalog(
       resources_->catalog, table_name, parquet_paths, column_names, soft_row_limit, destinations);

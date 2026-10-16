@@ -291,6 +291,8 @@ GlobalGroupbyOperator::GlobalGroupbyOperator(GlobalGroupbyCodeContainer const* c
   DBCOMPILER_EXPECTS(key_input_column_indices_.size() == key_column_types_.size(),
                      "GlobalGroupbyOperator: key_input_column_indices size must match key column "
                      "count");
+  DBCOMPILER_EXPECTS(!uses_rle_runs_ || key_input_column_indices_.size() == 1,
+                     "GlobalGroupbyOperator: RLE run folding requires exactly one grouping key");
   DBCOMPILER_EXPECTS(is_valid_preload_tile_rows(tile_rows_),
                      "GlobalGroupbyOperator: tile_rows must be a positive multiple of 128");
   DBCOMPILER_EXPECTS(output_mode_ == GlobalGroupbyOutputMode::materialize || kv_together_,
@@ -504,11 +506,7 @@ void GlobalGroupbyOperator::accumulate_chunk(Table const& chunk,
 
   // chunk_idx tags each new slot with the chunk holding its representative row, and `chunk_layouts`
   // lets the kernel read representatives from other chunks. The packed-key kernel ignores both.
-  SizeType input_count = chunk.num_rows();
-  if (uses_rle_runs_) {
-    input_count =
-      chunk.column(key_input_column_indices_.front())->data_metadata().rle.num_runs;
-  }
+  SizeType const input_count = accumulation_input_count(chunk);
   SizeType const grid_size =
     std::min(divide_round_up(input_count, tile_rows_), global_groupby_internal::max_grid_size);
   ColumnLayout const* chunk_layouts_ptr = chunk_layouts;
@@ -666,6 +664,18 @@ void GlobalGroupbyOperator::finalize_eager(rmm::cuda_stream_view stream,
   result_ = std::move(output);
 }
 
+SizeType GlobalGroupbyOperator::accumulation_input_count(Table const& chunk) const
+{
+  if (!uses_rle_runs_) { return chunk.num_rows(); }
+  Column const& key_column = *chunk.column(key_input_column_indices_.front());
+  DBCOMPILER_EXPECTS(key_column.data_spec().kind() == CodecKind::rle && !key_column.pos_list(),
+                     "GlobalGroupbyOperator: RLE run folding requires a dense RLE key column");
+  SizeType const num_runs = key_column.data_metadata().rle.num_runs;
+  DBCOMPILER_EXPECTS(num_runs > 0 && num_runs <= chunk.num_rows(),
+                     "GlobalGroupbyOperator: invalid RLE run count for a nonempty chunk");
+  return num_runs;
+}
+
 void GlobalGroupbyOperator::finalize_deferred(rmm::cuda_stream_view stream,
                                               rmm::device_async_resource_ref mr)
 {
@@ -694,11 +704,16 @@ void GlobalGroupbyOperator::finalize_deferred(rmm::cuda_stream_view stream,
     return;
   }
 
-  std::uint64_t total_rows = 0;
+  // Each run contains one complete grouping key. Repeated keys across runs or chunks can only
+  // overestimate the number of groups. Use the same input unit as the accumulation kernel.
+  std::uint64_t total_inputs = 0;
   for (auto const& chunk : valid_chunks) {
-    total_rows += chunk->num_rows();
+    SizeType const input_count = accumulation_input_count(*chunk);
+    DBCOMPILER_EXPECTS(input_count <= std::numeric_limits<std::uint64_t>::max() - total_inputs,
+                       "GlobalGroupbyOperator: accumulated input count exceeds uint64_t");
+    total_inputs += input_count;
   }
-  std::unique_ptr<HashTable> table = make_hash_table(hash_table_capacity(total_rows), stream, mr);
+  std::unique_ptr<HashTable> table = make_hash_table(hash_table_capacity(total_inputs), stream, mr);
 
   std::optional<SlotMap> chunk_slots;
   std::unique_ptr<rmm::device_uvector<ColumnLayout>> chunk_layouts_device;

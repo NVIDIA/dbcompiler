@@ -42,7 +42,7 @@ default_device_cache_percent_of_pool = 80
 reference_relative_tolerance = Decimal("0.01")
 reference_absolute_tolerance = Decimal("0.01")
 supported_plans = ("single-gpu", "multi-gpu")
-multi_gpu_query_numbers = (1, 2, 3, 4, 5, 6, 7, 10, 11, 12, 14, 15, 17, 19, 21)
+multi_gpu_query_numbers = tuple(range(1, 23))
 supported_input_locations = ("device", "host", "cache", "file")
 supported_compressions = ("plain", "compressed")
 supported_probe_filter_modes = ("filter", "residual")
@@ -854,6 +854,85 @@ def _compare_q3_rows(
     return num_mismatches
 
 
+
+def _q18_boundary_rows(dataset_dir: pathlib.Path, boundary_row: tuple) -> list[tuple]:
+    """Read all qualifying orders tied with Q18's LIMIT boundary."""
+    import duckdb
+
+    with duckdb.connect() as connection:
+        return connection.execute(
+            """
+            SELECT c_name, c_custkey, o_orderkey, o_orderdate, o_totalprice,
+                   sum(l_quantity)
+            FROM read_parquet(?) AS orders
+            JOIN read_parquet(?) AS customer ON c_custkey = o_custkey
+            JOIN read_parquet(?) AS lineitem ON l_orderkey = o_orderkey
+            WHERE o_orderdate = ? AND o_totalprice = ?
+            GROUP BY c_name, c_custkey, o_orderkey, o_orderdate, o_totalprice
+            HAVING sum(l_quantity) > 300
+            """,
+            [
+                str(dataset_dir / "orders.parquet"),
+                str(dataset_dir / "customer.parquet"),
+                str(dataset_dir / "lineitem.parquet"),
+                boundary_row[3],
+                boundary_row[4],
+            ],
+        ).fetchall()
+
+
+def _compare_q18_rows(
+    df, reference, dataset_dir: pathlib.Path | None, *, input_location: str
+) -> int:
+    """Compare complete Q18 rows within exact price/date ties, consuming each order once."""
+    expected_columns = [
+        "c_name", "c_custkey", "o_orderkey", "o_orderdate", "o_totalprice", "sum(l_quantity)"
+    ]
+    if list(df.columns) != expected_columns or list(reference.columns) != expected_columns:
+        print(f"Q18 requires columns {expected_columns} in that order")
+        return 1
+
+    got_rows = list(df.itertuples(index=False, name=None))
+    expected_rows = list(reference.itertuples(index=False, name=None))
+    num_mismatches = 0
+    group_start = 0
+    while group_start < len(expected_rows):
+        group_end = group_start + 1
+        sort_key = expected_rows[group_start][3:5]
+        while group_end < len(expected_rows) and expected_rows[group_end][3:5] == sort_key:
+            group_end += 1
+        candidates = expected_rows[group_start:group_end]
+        got_group = got_rows[group_start:group_end]
+        candidate_keys = {row[2] for row in candidates}
+        if (
+            group_end == len(expected_rows) == 100
+            and any(row[2] not in candidate_keys for row in got_group)
+        ):
+            if input_location == "file":
+                return num_mismatches
+            if dataset_dir is None:
+                print("Q18 LIMIT boundary needs dataset_dir to validate alternative tied orders")
+                return num_mismatches + 1
+            print("Q18: checking all LIMIT boundary ties with DuckDB", flush=True)
+            candidates = _q18_boundary_rows(dataset_dir, expected_rows[-1])
+
+        remaining = {row[2]: row for row in candidates}
+        for row_idx, got in enumerate(got_group, start=group_start):
+            expected = remaining.pop(got[2], None)
+            if expected is not None and (
+                got[:3] == expected[:3]
+                and _cells_match(got[3], expected[3])
+                and got[4] == expected[4]
+                and _cells_match(got[5], expected[5])
+            ):
+                continue
+            num_mismatches += 1
+            if num_mismatches <= 10:
+                print(f"Q18 mismatch at row {row_idx}: got {got}, expected {expected}")
+        group_start = group_end
+    return num_mismatches
+
+
 def compare_to_reference(
     df,
     reference_path: pathlib.Path,
@@ -869,7 +948,10 @@ def compare_to_reference(
     within equal revenue/date groups, with exact order keys and priorities. If LIMIT selects
     different boundary orders, ``dataset_dir`` supplies the complete tie candidates via DuckDB.
     With ``input_location="file"``, a boundary group containing alternative orders is silently
-    skipped because DuckDB cannot read the customized input. Other checks still apply.
+    skipped because DuckDB cannot read the customized input. Other checks still apply. Q18 also
+    permits permutations within exact price/date ties, checking full rows with exact customer and
+    order keys. Q18 uses the same file-mode boundary skip as Q3. Other input modes validate
+    alternative LIMIT boundary orders using standard Parquet input.
     """
     import pyarrow.parquet as pq
 
@@ -884,6 +966,9 @@ def compare_to_reference(
         return abs(len(df) - len(reference)) + 1
     if reference_path.stem == "q03":
         return _compare_q3_rows(df, reference, dataset_dir, input_location=input_location)
+
+    if reference_path.stem == "q18":
+        return _compare_q18_rows(df, reference, dataset_dir, input_location=input_location)
 
     max_listed_mismatches = 10
     num_mismatches = 0

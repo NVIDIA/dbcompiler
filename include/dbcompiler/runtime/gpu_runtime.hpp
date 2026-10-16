@@ -74,6 +74,8 @@ class GPURuntime {
   { return host_runtime_; }
   [[nodiscard]] rmm::cuda_stream_view stream() const;
   [[nodiscard]] rmm::device_async_resource_ref mr() const;
+  /// The same resource as mr(), for APIs requiring a legacy pointer. Valid for this runtime.
+  [[nodiscard]] rmm::mr::device_memory_resource* mr_ptr() const;
   [[nodiscard]] DeviceInputCache* input_cache() const;
   [[nodiscard]] DeviceInputCacheStats cache_stats() const;
   [[nodiscard]] ExecutionWorkers& workers() const;

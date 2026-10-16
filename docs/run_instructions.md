@@ -56,7 +56,7 @@ python queries/tpch.py <1|2|3|4|5|6|7|8|9|10|11|12|13|14|15|16|17|18|19|20|21|22
 
 Use `--input-location host` to keep input in host memory without caching, or `--input-location cache` to cache projected columns on the device across executions. Use `--input-location file` to stream a converted NVCOMP-Parquet dataset on every execution.
 
-The default `--plan single-gpu` uses the existing query plans with one selected GPU. Use `--plan multi-gpu` for the separate Q1–7, Q10–12, Q14–15, Q17, and Q19 plans in `queries/multi_gpu/`. For example:
+The default `--plan single-gpu` uses the existing query plans with one selected GPU. Use `--plan multi-gpu` for the separate Q1–22 plans in `queries/multi_gpu/`. For example:
 
 ```bash
 python queries/tpch.py <query_number> <dataset_dir> <reference_dir> \

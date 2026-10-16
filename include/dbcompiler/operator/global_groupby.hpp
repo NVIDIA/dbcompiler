@@ -295,7 +295,9 @@ class GlobalGroupbyOperator : public Operator {
   struct HashTable;
 
   [[nodiscard]] SizeType num_key_columns() const;
-  /// Number of slots for the bound, or for `total_rows` when the bound is zero.
+  /// Number of rows or single-key RLE runs processed by the accumulation kernel.
+  [[nodiscard]] SizeType accumulation_input_count(Table const& chunk) const;
+  /// Number of slots for the bound, or for `total_rows` input units when the bound is zero.
   [[nodiscard]] SizeType hash_table_capacity(std::uint64_t total_rows) const;
   /// Allocates the slots and initializes every aggregate state on `stream`.
   [[nodiscard]] std::unique_ptr<HashTable> make_hash_table(SizeType capacity,

@@ -180,6 +180,7 @@ MachineTopology const& GPURuntime::topology() const { return impl_->topology; }
 
 rmm::cuda_stream_view GPURuntime::stream() const { return impl_->stream.view(); }
 rmm::device_async_resource_ref GPURuntime::mr() const { return *impl_->device_mr; }
+rmm::mr::device_memory_resource* GPURuntime::mr_ptr() const { return impl_->device_mr.get(); }
 DeviceInputCache* GPURuntime::input_cache() const
 { return impl_->cache_enabled ? impl_->input_cache.get() : nullptr; }
 DeviceInputCacheStats GPURuntime::cache_stats() const { return impl_->input_cache->stats(); }

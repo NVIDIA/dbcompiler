@@ -366,6 +366,11 @@ class Session:
         rotation from the current partition count. Partition sizes still follow
         ``soft_row_limit``.
 
+        Loading temporarily routes the selected GPUs' default RMM allocations through this
+        session's pools, including cuDF reader scratch buffers. Defaults are restored on return
+        or failure. Session loads are serialized. Other threads must not allocate through or
+        change these GPUs' default RMM resources during loading.
+
         ``gpu`` is a compatibility shorthand for a one-element group. Specify at most one of
         ``gpu`` and ``gpus``. Executing a complete scan requires covering every partition's home;
         cooperative execution uses explicit exchange plans over the selected GPU group.

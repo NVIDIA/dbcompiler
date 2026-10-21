@@ -173,6 +173,7 @@ add_library(dbcompiler
   src/io/read.cpp
   src/ltoir_module.cpp
   src/operator/code_container.cpp
+  src/operator/string_id_mapping/string_id_mapping.cpp
   src/operator/preload_columns.cpp
   src/operator/filter/filter.cpp
   src/operator/anti_join/anti_join.cpp
@@ -228,6 +229,7 @@ add_library(dbcompiler
   src/llvm/types.cpp
   src/operator/reduce/reduce.cpp
   src/primitive/concatenate.cu
+  src/primitive/global_dictionary.cu
   src/primitive/hash_map.cpp
   src/runtime/jit_compile_service.cpp
   src/runtime/driver.cpp

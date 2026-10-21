@@ -316,6 +316,22 @@ class Session:
         """Declares a table from :data:`SchemaEntry` columns."""
         self._core.register_table(table_name, list(schema))
 
+    def maintain_dictionaries(self, *, max_cardinality: int = 65536) -> None:
+        """Automatically globalize low-cardinality local STRING dictionaries after loading.
+
+        Scans every registered table. The limit applies to the union of partition dictionaries,
+        not to each partition independently. Over-limit columns remain local. Plain strings,
+        unsupported encodings, file-backed tables, and empty tables are skipped.
+        Run after loading and before the first compile or compile_async call on this session.
+        Once compilation starts, maintenance is rejected, even if compilation fails.
+        Other errors propagate; columns already completed in this call remain global.
+        """
+        if isinstance(max_cardinality, bool) or not isinstance(max_cardinality, int):
+            raise TypeError("max_cardinality must be a positive integer")
+        if max_cardinality <= 0:
+            raise ValueError("max_cardinality must be a positive integer")
+        self._core.maintain_dictionaries(max_cardinality)
+
     def unregister_table(self, table_name: str) -> None:
         """Removes a table and releases its catalog storage.
 

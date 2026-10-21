@@ -27,6 +27,8 @@
 
 namespace dbcompiler {
 
+struct ParquetLoadDestination;
+
 /**
  * @brief Schema entry: a column name, its data type, and how its data is encoded.
  *
@@ -38,6 +40,8 @@ struct CatalogColumnSchema {
   std::string name;
   DataType type;
   ColumnEncoding encoding;
+  /// Set by maintenance when all partition dictionaries use the same IDs.
+  bool dict_is_global = false;
 };
 
 /**
@@ -98,6 +102,12 @@ struct CatalogPartitionPlacement {
 class Catalog {
  public:
   Catalog() = default;
+
+  /// Globalizes supported local string dictionaries within the cardinality limit.
+  /// Unsupported and over-limit columns stay unchanged. Errors propagate; columns already
+  /// converted remain global.
+  void maintain_dictionaries(std::vector<ParquetLoadDestination> const& devices,
+                             SizeType max_cardinality = 65536);
 
   Catalog(Catalog const&)            = delete;
   Catalog& operator=(Catalog const&) = delete;
@@ -243,6 +253,11 @@ class Catalog {
     std::optional<io::FileTableMetadata> file_metadata;
     std::vector<CatalogPartitionPlacement> placements;
   };
+  // Called for supported local dictionary columns. Over-limit columns remain unchanged.
+  void try_globalize_dictionary(Entry& entry,
+                                SizeType column_idx,
+                                std::vector<ParquetLoadDestination> const& devices,
+                                SizeType max_cardinality);
   std::unordered_map<std::string, Entry> tables_;
 };
 

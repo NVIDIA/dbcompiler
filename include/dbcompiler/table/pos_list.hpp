@@ -193,6 +193,15 @@ class PositionList {
    */
   void set_stream(rmm::cuda_stream_view stream) { data_.set_stream(stream); }
 
+  /**
+   * @brief Overwrites owned storage without changing its address or allocation size.
+   *
+   * The source must have the same codec and fit in this buffer. Updates the logical count and
+   * codec metadata after the copy completes. The caller must ensure exclusive access to the
+   * destination bytes, including any borrowed views.
+   */
+  void overwrite(PositionList const& source, rmm::cuda_stream_view stream);
+
   /// Orders the release of owned index storage after pending reads on stream.
   void order_release_after(rmm::cuda_stream_view stream) { data_.order_release_after(stream); }
 

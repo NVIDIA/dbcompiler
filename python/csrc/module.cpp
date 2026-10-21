@@ -38,6 +38,7 @@
 #include <dbcompiler/plan/semi_join.hpp>
 #include <dbcompiler/plan/singleton_join.hpp>
 #include <dbcompiler/plan/sort.hpp>
+#include <dbcompiler/plan/string_id_mapping.hpp>
 #include <dbcompiler/plan/table_scan.hpp>
 #include <dbcompiler/plan/tma_preload.hpp>
 #include <dbcompiler/runtime/device_input_cache.hpp>
@@ -305,6 +306,26 @@ class Session {
     resources_->catalog.unregister_table(table_name);
   }
 
+  void maintain_dictionaries(SizeType max_cardinality)
+  {
+    std::lock_guard phase_lock{setup_mutex_};
+    DBCOMPILER_EXPECTS(!compilation_started_,
+                       "Dictionary maintenance must run before the first query compilation");
+    std::vector<dbcompiler::ParquetLoadDestination> devices;
+    for (auto const& candidate : runtimes()) {
+      devices.push_back(
+        {candidate->device(), candidate->stream(), candidate->mr(), candidate->mr()});
+    }
+    resources_->catalog.maintain_dictionaries(devices, max_cardinality);
+  }
+
+  // Closing setup is irreversible, including when compilation later fails.
+  void begin_compilation()
+  {
+    std::lock_guard phase_lock{setup_mutex_};
+    compilation_started_ = true;
+  }
+
   void load_parquet(std::string const& table_name,
                     std::vector<std::string> const& parquet_paths,
                     std::size_t soft_row_limit,
@@ -312,6 +333,7 @@ class Session {
                     std::optional<int> gpu,
                     std::optional<std::vector<int>> const& gpus)
   {
+    std::lock_guard phase_lock{setup_mutex_};
     DBCOMPILER_EXPECTS(!(gpu.has_value() && gpus.has_value()), "Specify either gpu or gpus");
     DBCOMPILER_EXPECTS(residency == "host" || residency == "device",
                        "load_parquet: residency must be 'device' or 'host'");
@@ -373,6 +395,9 @@ class Session {
 
  private:
   std::shared_ptr<SessionResources> resources_;
+  // Serialize loading, maintenance, and the transition into query compilation.
+  std::mutex setup_mutex_;
+  bool compilation_started_ = false;
 };
 
 /// Result-table handle. `table` becomes null once the handle is consumed by the Arrow export.
@@ -1031,6 +1056,28 @@ NB_MODULE(_native, m)
     },
     "input"_a);
 
+  for (bool to_string : {false, true}) {
+    m.def(
+      to_string ? "id_to_string_node" : "string_to_id_node",
+      [to_string](PyPlanNode const& input,
+                  std::vector<SizeType> const& indices,
+                  std::string const& table_name,
+                  std::vector<std::string> const& names) {
+        DBCOMPILER_EXPECTS(indices.size() == names.size(),
+                           "Dictionary column names must match indices");
+        std::vector<dbcompiler::StringIdMappingColumn> columns;
+        for (SizeType mapping_idx = 0; mapping_idx < indices.size(); ++mapping_idx) {
+          columns.push_back({indices[mapping_idx], table_name, names[mapping_idx]});
+        }
+        return PyPlanNode{
+          std::make_shared<dbcompiler::StringIdMappingNode>(input.node, columns, to_string)};
+      },
+      "input"_a,
+      "indices"_a,
+      "table_name"_a,
+      "names"_a);
+  }
+
   m.def(
     "materialize_node",
     [](PyPlanNode const& input,
@@ -1211,6 +1258,32 @@ NB_MODULE(_native, m)
         return locations;
       },
       "table_name"_a)
+    .def("maintain_dictionaries",
+         &Session::maintain_dictionaries,
+         "max_cardinality"_a = 65536,
+         nb::call_guard<nb::gil_scoped_release>())
+    .def(
+      "dictionary_info",
+      [](Session const& self, std::string const& table_name, std::string const& column_name) {
+        auto const& schema = self.catalog().get_schema(table_name);
+        auto column        = std::find_if(schema.begin(), schema.end(), [&](auto const& candidate) {
+          return candidate.name == column_name;
+        });
+        DBCOMPILER_EXPECTS(column != schema.end(), "Unknown dictionary column");
+        nb::dict info;
+        info["scope"] =
+          column->encoding.has_pos_list ? (column->dict_is_global ? "global" : "local") : "none";
+        info["cardinality"] = nb::none();
+        if (column->dict_is_global) {
+          auto const& partitions    = self.catalog().get_partitions(table_name);
+          SizeType const column_idx = std::distance(schema.begin(), column);
+          info["cardinality"] =
+            nb::cast(partitions.front()->column(column_idx)->data_size() / sizeof(uint64_t));
+        }
+        return info;
+      },
+      "table_name"_a,
+      "column_name"_a)
     .def("table_schema", &Session::table_schema, "table_name"_a)
     .def(
       "table_storage_stats",
@@ -1314,6 +1387,7 @@ NB_MODULE(_native, m)
   m.def(
     "compile_plan_async",
     [](Session& session, PyPlanNode const& plan) {
+      session.begin_compilation();
       std::vector<dbcompiler::GPUDeviceId> devices;
       for (auto const& runtime : session.runtimes()) {
         devices.push_back(runtime->device());

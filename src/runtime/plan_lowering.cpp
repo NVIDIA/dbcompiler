@@ -244,7 +244,7 @@ class ColumnRefCollector : public RecursiveExpressionVisitor {
  *
  * The descriptors are the registered schema's own type and encoding, in the scan's projection
  * order. Whether a consumer can read a shape is checked where that consumer is lowered, not here: a
- * query may project a column no fragment could decode as long as nothing reads it.
+ * query may project a column no fragment could to_string as long as nothing reads it.
  *
  * Throws LogicError for a name missing from the registered schema.
  */
@@ -893,6 +893,7 @@ class LoweringContext {
   [[nodiscard]] static LoweredPlan select_columns(LoweredPlan input,
                                                   std::vector<SizeType> const& column_indices);
   [[nodiscard]] LoweredPlan lower_project(ProjectNode const& project);
+  [[nodiscard]] LoweredPlan lower_string_id_mapping(StringIdMappingNode const& node);
 
   // Join validation, materialization, and lowering.
   static SizeType key_column_index(std::shared_ptr<Expression const> const& key,
@@ -977,6 +978,9 @@ LoweredPlan LoweringContext::lower(PlanNode const& node)
   }
   if (ShuffleNode const* shuffle = dynamic_cast<ShuffleNode const*>(&node)) {
     return lower_shuffle(*shuffle);
+  }
+  if (auto const* mapping = dynamic_cast<StringIdMappingNode const*>(&node)) {
+    return lower_string_id_mapping(*mapping);
   }
   if (TableScanNode const* scan = dynamic_cast<TableScanNode const*>(&node)) {
     return lower_table_scan(*scan);
@@ -1418,6 +1422,78 @@ LoweredPlan LoweringContext::select_columns(LoweredPlan input,
                      std::move(output_provenance),
                      select_column_names(input.column_names, column_indices),
                      std::move(output_cached_buffer_provenance)};
+}
+
+namespace {
+std::pair<std::string, std::string> string_id_mapping_origin(PlanNode const& node,
+                                                             SizeType column_idx)
+{
+  if (auto const* scan = dynamic_cast<TableScanNode const*>(&node)) {
+    DBCOMPILER_EXPECTS(column_idx < scan->column_names().size(), "Dictionary column out of range");
+    return {scan->table_name(), scan->column_names()[column_idx]};
+  }
+  if (auto const* filter = dynamic_cast<FilterNode const*>(&node)) {
+    return string_id_mapping_origin(filter->input(), column_idx);
+  }
+  if (auto const* project = dynamic_cast<ProjectNode const*>(&node)) {
+    DBCOMPILER_EXPECTS(column_idx < project->projections().size(),
+                       "Dictionary column out of range");
+    auto const* source_idx = std::get_if<SizeType>(&project->projections()[column_idx]);
+    DBCOMPILER_EXPECTS(source_idx != nullptr,
+                       "Cannot extract codes from a computed expression",
+                       NotImplementedError);
+    return string_id_mapping_origin(project->input(), *source_idx);
+  }
+  throw NotImplementedError{"StringToIdNode must follow scans, filters, or index projections"};
+}
+}  // namespace
+LoweredPlan LoweringContext::lower_string_id_mapping(StringIdMappingNode const& node)
+{
+  LoweredPlan input = ensure_open(lower(node.input()));
+  std::vector<SizeType> indices;
+  std::vector<Column const*> dictionaries;
+  for (StringIdMappingColumn const& column : node.columns()) {
+    DBCOMPILER_EXPECTS(column.column_idx < input.columns.size(), "Dictionary column out of range");
+    DBCOMPILER_EXPECTS(
+      std::find(indices.begin(), indices.end(), column.column_idx) == indices.end(),
+      "Duplicate dictionary conversion column");
+    indices.push_back(column.column_idx);
+    auto const& schema = catalog_.get_schema(column.table_name);
+    auto source_column = std::find_if(schema.begin(), schema.end(), [&](auto const& candidate) {
+      return candidate.name == column.column_name;
+    });
+    DBCOMPILER_EXPECTS(source_column != schema.end(), "Unknown dictionary column");
+    DBCOMPILER_EXPECTS(source_column->dict_is_global,
+                       "Run global dictionary maintenance before compiling this plan");
+    auto const& partitions = catalog_.get_partitions(column.table_name);
+    DBCOMPILER_EXPECTS(!partitions.empty(), "Dictionary conversion requires a loaded partition");
+    SizeType const source_idx = std::distance(schema.begin(), source_column);
+    dictionaries.push_back(partitions.front()->column(source_idx));
+    ColumnDescriptor const& descriptor = input.columns[column.column_idx];
+    if (node.to_string()) {
+      DBCOMPILER_EXPECTS(descriptor.type == DataType{DataType::INT32},
+                         "IdToStringNode requires non-nullable INT32");
+    } else {
+      DBCOMPILER_EXPECTS(descriptor.type == DataType{DataType::STRING} && descriptor.has_pos_list,
+                         "StringToIdNode requires a non-nullable dictionary string column");
+      auto const origin = string_id_mapping_origin(node.input(), column.column_idx);
+      DBCOMPILER_EXPECTS(origin.first == column.table_name && origin.second == column.column_name,
+                         "StringToIdNode references the wrong catalog dictionary");
+    }
+  }
+  append_operator(
+    input,
+    std::make_unique<StringIdMappingBlueprint>(node.columns(), node.to_string(), dictionaries));
+  for (SizeType column_idx : indices) {
+    input.columns[column_idx] =
+      ColumnDescriptor{.type = DataType{node.to_string() ? DataType::STRING : DataType::INT32},
+                       .has_pos_list = node.to_string()};
+    input.column_provenance[column_idx].clear();
+    if (!input.cached_buffer_provenance.empty()) {
+      input.cached_buffer_provenance[column_idx].clear();
+    }
+  }
+  return input;
 }
 
 LoweredPlan LoweringContext::lower_project(ProjectNode const& project)

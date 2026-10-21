@@ -40,6 +40,7 @@
 #include <dbcompiler/operator/sort.hpp>
 #include <dbcompiler/operator/table_scan.hpp>
 #include <dbcompiler/plan/join.hpp>
+#include <dbcompiler/plan/string_id_mapping.hpp>
 
 #include <memory>
 #include <optional>
@@ -169,6 +170,24 @@ class MaterializeBlueprint : public OperatorBlueprint {
   std::vector<MaterializeRequest> materialize_requests_;
   std::vector<BufferRelocationRequest> relocation_requests_;
   std::vector<PipelineId> input_storage_dependencies_;
+};
+
+class StringIdMappingBlueprint : public OperatorBlueprint {
+ public:
+  StringIdMappingBlueprint(std::vector<StringIdMappingColumn> columns,
+                           bool to_string,
+                           std::vector<Column const*> dictionaries)
+    : columns_{std::move(columns)}, to_string_{to_string}, dictionaries_{std::move(dictionaries)}
+  {
+  }
+  [[nodiscard]] InputRetention input_retention(SizeType /*input_column_idx*/) const override
+  { return InputRetention::none; }
+  std::unique_ptr<Operator> make_operator(RunContext const& context) const override;
+
+ private:
+  std::vector<StringIdMappingColumn> columns_;
+  bool to_string_;
+  std::vector<Column const*> dictionaries_;
 };
 
 class ProjectBlueprint : public OperatorBlueprint {

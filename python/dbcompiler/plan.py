@@ -164,6 +164,39 @@ class TableScanNode(PlanNode):
         )
 
 
+class StringToIdNode(PlanNode):
+    """Expose global dictionary codes as INT32 after a scan/filter/index projection.
+
+    Each selected output keeps its name. ``table_name`` and those names must identify its
+    source dictionary in the catalog. Maintenance must finish before compilation.
+    """
+
+    def __init__(self, input: PlanNode, table_name: str, columns: Sequence[str]):
+        from dbcompiler._types import int32
+        indices = [input.column_index(name) for name in columns]
+        super().__init__(
+            dbcompiler._native.string_to_id_node(input._native, indices, table_name, list(columns)),
+            [OutputColumn(column.name, int32() if column_idx in indices else column.data_type)
+             for column_idx, column in enumerate(input.output_columns)],
+        )
+
+
+class IdToStringNode(PlanNode):
+    """Restore a dictionary string column from INT32 IDs using the named global dictionary.
+
+    Codes must belong to this dictionary. Out-of-range indices are rejected at execution.
+    """
+
+    def __init__(self, input: PlanNode, table_name: str, columns: Sequence[str]):
+        from dbcompiler._types import string
+        indices = [input.column_index(name) for name in columns]
+        super().__init__(
+            dbcompiler._native.id_to_string_node(input._native, indices, table_name, list(columns)),
+            [OutputColumn(column.name, string() if column_idx in indices else column.data_type)
+             for column_idx, column in enumerate(input.output_columns)],
+        )
+
+
 class Aggregate:
     """One aggregate descriptor with an optional output alias."""
 

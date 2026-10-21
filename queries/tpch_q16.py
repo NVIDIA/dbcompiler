@@ -48,6 +48,11 @@ def build_query(builder: tpch.QueryBuilder) -> tpch.Query:
         & ~part_scan.column("p_type").starts_with("MEDIUM POLISHED"),
         preload_columns=["p_size"] if compressed else (),
     )
+    if compressed:
+        qualifying_parts = dbc.StringToIdNode(
+            qualifying_parts, "part", ["p_brand", "p_type"]
+        )
+
     partsupp = builder.scan("partsupp", ["ps_partkey", "ps_suppkey"])
     part_join = dbc.InnerJoinNode(
         left=partsupp,
@@ -81,6 +86,10 @@ def build_query(builder: tpch.QueryBuilder) -> tpch.Query:
         aggregates=[dbc.count().alias("supplier_cnt")],
         strategy=dbc.GroupbyStrategy.GLOBAL_ONLY,
     )
+    if compressed:
+        supplier_counts = dbc.IdToStringNode(
+            supplier_counts, "part", ["p_brand", "p_type"]
+        )
     result = dbc.SortNode(
         supplier_counts,
         [dbc.SortKey("supplier_cnt", ascending=False), *group_names],

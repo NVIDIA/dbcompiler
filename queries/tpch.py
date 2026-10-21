@@ -185,11 +185,16 @@ def _encoding_policies() -> dict[str, dict[str, str | ColumnEncodingPolicy]]:
         },
         "customer": {
             "c_custkey": "linear",
+            "c_mktsegment": "dict(for_bitpack)",
             "c_nationkey": "for_bitpack",
             "c_acctbal": "for_bitpack",
         },
         "part": {
             "p_partkey": "linear",
+            "p_mfgr": "dict(for_bitpack)",
+            "p_brand": "dict(for_bitpack)",
+            "p_type": "dict(for_bitpack)",
+            "p_container": "dict(for_bitpack)",
             "p_size": "for_bitpack",
             "p_retailprice": "for_bitpack",
         },
@@ -1168,6 +1173,9 @@ def run_query(
         compression,
         soft_row_limit,
     )
+
+    if compression == "compressed":
+        session.maintain_dictionaries()
 
     jit_start = time.perf_counter()
     compiled = session.compile(query.plan)

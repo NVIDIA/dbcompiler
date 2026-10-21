@@ -10,8 +10,8 @@
 
 """Benchmark repeated TPC-H rounds over host-resident compressed input.
 
-The workload loads compressed input into host memory, compiles each query once, and runs four
-rounds of all 22 queries in numeric order by default. Scans read host memory directly through
+The workload loads compressed input into host memory, maintains dictionaries, compiles each query
+once, and runs four rounds of all 22 queries in numeric order by default. Scans read host memory directly through
 zero-copy on every round, or share one device input cache with ``--input-location cache``. Timed
 results are released without conversion or reference validation.
 
@@ -317,6 +317,8 @@ def run_workload(
     print("compression=compressed")
     load_ms = _load_compressed_host_inputs(session, inputs, dataset_dir, soft_row_limit)
     print(f"load_ms={load_ms:.3f}")
+
+    session.maintain_dictionaries()
 
     compiled_queries, jit_ms = _compile_queries(session, queries)
     query_samples, round_samples = _run_rounds(

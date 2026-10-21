@@ -15,6 +15,7 @@
 #include <dbcompiler/catalog.hpp>
 #include <dbcompiler/error.hpp>
 #include <dbcompiler/types.hpp>
+#include <dbcompiler/utilities/parquet_loader.hpp>
 
 #include <rmm/device_buffer.hpp>
 
@@ -347,3 +348,66 @@ TEST_F(CatalogTest, QueriesForMissingTableThrow)
 }
 
 }  // namespace
+
+TEST_F(CatalogTest, MaintenanceReusesOnlyExclusiveCodesThatFit)
+{
+  struct TestCase {
+    char const* name;
+    bool compressed;
+    bool shared_codes;
+    std::vector<std::string> dictionary;
+    bool reuse_codes;
+  };
+  std::vector<TestCase> const cases{
+    {"plain overwrite", false, false, {"z", "a"}, true},
+    {"FOR minimum changes", true, false, {"z", "y"}, true},
+    {"FOR buffer grows", true, false, {"z", "a"}, false},
+    {"shared codes stay unchanged", false, true, {"z", "a"}, false},
+  };
+  for (TestCase const& test_case : cases) {
+    SCOPED_TRACE(test_case.name);
+    dbcompiler::Catalog catalog;
+    std::vector<dbcompiler::SizeType> codes(256);
+    std::vector<std::string> expected;
+    for (std::size_t row_idx = 0; row_idx < codes.size(); ++row_idx) {
+      codes[row_idx] = row_idx % 2;
+      expected.push_back(test_case.dictionary[codes[row_idx]]);
+    }
+    auto column = dbcompiler::test::make_string_column(test_case.dictionary, stream(), mr());
+    column->reindex(test_case.compressed
+                      ? dbcompiler::test::make_for_bitpack_pos_list(codes, stream(), mr())
+                      : dbcompiler::test::make_pos_list(codes, stream(), mr()));
+    void const* original_address = column->pos_list()->raw_data();
+    std::shared_ptr<dbcompiler::PositionList> shared;
+    if (test_case.shared_codes) { shared = column->pos_list(); }
+    catalog.register_table("t", {{"label", column->type(), column->encoding()}});
+    catalog.append_partition("t", make_partition(std::move(column)));
+    auto other = dbcompiler::test::make_string_column({"a", "b"}, stream(), mr());
+    other->reindex(test_case.compressed
+                     ? dbcompiler::test::make_for_bitpack_pos_list(codes, stream(), mr())
+                     : dbcompiler::test::make_pos_list(codes, stream(), mr()));
+    catalog.append_partition("t", make_partition(std::move(other)));
+    catalog.maintain_dictionaries({{dbcompiler::GPUDeviceId{0}, stream(), mr(), mr()}}, 10);
+    Column const& result = *catalog.get_partitions("t")[0]->column(0);
+    EXPECT_EQ(result.pos_list()->raw_data() == original_address, test_case.reuse_codes);
+    EXPECT_TRUE(catalog.get_schema("t")[0].dict_is_global);
+    auto materialized = result.view();
+    materialized->materialize(stream(),
+                              mr(),
+                              dbcompiler::MaterializationTarget{dbcompiler::AccessClass::plain,
+                                                                dbcompiler::RowLayout::dense});
+    EXPECT_EQ(
+      dbcompiler::test::read_strings(materialized.get(), materialized->num_rows(), stream(), mr()),
+      expected);
+    if (shared) {
+      std::vector<dbcompiler::SizeType> actual(codes.size());
+      DBCOMPILER_CUDA_TRY(cudaMemcpyAsync(actual.data(),
+                                          shared->indices(),
+                                          actual.size() * sizeof(dbcompiler::SizeType),
+                                          cudaMemcpyDeviceToHost,
+                                          stream()));
+      stream().synchronize();
+      EXPECT_EQ(actual, codes);
+    }
+  }
+}

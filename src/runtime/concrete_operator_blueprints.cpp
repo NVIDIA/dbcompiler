@@ -14,10 +14,12 @@
 
 #include <dbcompiler/catalog.hpp>
 #include <dbcompiler/error.hpp>
+#include <dbcompiler/operator/string_id_mapping.hpp>
 #ifdef DBCOMPILER_ENABLE_PARQUET
 #include <dbcompiler/operator/parquet_scan.hpp>
 #endif
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -201,6 +203,27 @@ std::unique_ptr<Operator> MaterializeBlueprint::make_operator(RunContext const& 
 
 std::vector<PipelineId> MaterializeBlueprint::execution_dependencies() const
 { return input_storage_dependencies_; }
+
+std::unique_ptr<Operator> StringIdMappingBlueprint::make_operator(RunContext const& context) const
+{
+  std::vector<SizeType> indices;
+  for (SizeType mapping_idx = 0; mapping_idx < columns_.size(); ++mapping_idx) {
+    auto const& column = columns_[mapping_idx];
+    auto const& schema = context.catalog->get_schema(column.table_name);
+    auto source_column = std::find_if(schema.begin(), schema.end(), [&](auto const& candidate) {
+      return candidate.name == column.column_name;
+    });
+    DBCOMPILER_EXPECTS(source_column != schema.end() && source_column->dict_is_global,
+                       "Catalog dictionary changed; recompile the query");
+    auto const& partitions    = context.catalog->get_partitions(column.table_name);
+    SizeType const source_idx = std::distance(schema.begin(), source_column);
+    DBCOMPILER_EXPECTS(
+      !partitions.empty() && partitions.front()->column(source_idx) == dictionaries_[mapping_idx],
+      "Catalog dictionary changed; recompile the query");
+    indices.push_back(column.column_idx);
+  }
+  return std::make_unique<StringIdMappingOperator>(indices, dictionaries_, to_string_);
+}
 
 ProjectBlueprint::ProjectBlueprint(std::vector<SizeType> column_indices)
   : tile_rows_{project_default_tma_preload_tile_rows}

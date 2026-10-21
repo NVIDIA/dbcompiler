@@ -12,7 +12,9 @@
 
 Each plan compiles the way ``Session.compile`` compiles it in production: lowering to LLVM IR on
 the calling thread, then compiling and linking on the session's compile threads. Compiling reads
-only table schemas, so the script registers the TPC-H schemas and never loads data.
+table schemas and, for string/ID mapping, global dictionaries. The script registers schemas and
+loads a one-row part fixture only for compressed Q16. Fixture loading and dictionary maintenance
+finish before compilation is timed. This benchmark does not execute queries.
 
 The CUDA driver caches linked code in the user's home directory, which turns a compile of a few
 hundred milliseconds into one of about ten. The script measures cold compiles only, so it sets
@@ -62,7 +64,7 @@ import tpch  # noqa: E402
 supported_modes = ("sequential", "pipelined", "batch")
 supported_output_formats = ("table", "csv")
 default_in_flight = 8
-# Compiling allocates no table data, so a small device pool is enough.
+# Only a one-row dictionary fixture is loaded, so a small device pool is enough.
 pool_percent_of_total_memory = 1
 
 
@@ -210,7 +212,7 @@ def build_queries(
 def register_schemas(
     session: dbc.Session, queries: dict[int, tpch.Query], compression: str
 ) -> None:
-    """Register each table once, with every column that any selected query reads."""
+    """Register merged schemas and prepare the dictionaries needed to compile Q16."""
     table_columns: dict[str, dict[str, tpch.TableColumn]] = {}
     for query_number, query in queries.items():
         for query_input in query.inputs:
@@ -224,7 +226,21 @@ def register_schemas(
     for table_name, columns in table_columns.items():
         merged_input = tpch.QueryInput(table_name, tuple(columns.items()))
         session.register_table(table_name, merged_input.schema(compression, residency="device"))
+        if table_name == "part" and compression == "compressed" and 16 in queries:
+            import tempfile
 
+            import pyarrow as pa
+            import pyarrow.parquet as pq
+
+            # Q16 mapping needs a loaded dictionary. These placeholders are never queried.
+            data = {name: ["sample" if column.data_type == dbc.string() else 1]
+                    for name, column in columns.items()}
+            with tempfile.TemporaryDirectory() as directory:
+                path = pathlib.Path(directory) / "part.parquet"
+                pq.write_table(pa.table(data), path)
+                session.load_parquet("part", [str(path)])
+    if compression == "compressed" and 16 in queries:
+        session.maintain_dictionaries()
 
 def _process_cpu_s() -> float:
     usage = resource.getrusage(resource.RUSAGE_SELF)

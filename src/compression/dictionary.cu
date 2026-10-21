@@ -28,7 +28,6 @@
 #include <cuda/atomic>
 
 #include <cstdint>
-#include <limits>
 #include <memory>
 #include <utility>
 
@@ -51,12 +50,12 @@ struct build_dict_args_t {
   uint32_t* __restrict hash_table;
   unsigned n_slots;
   uint32_t* __restrict dict_ctr;
-  uint32_t* __restrict dict_varlen_ctr;
+  unsigned long long* __restrict dict_varlen_ctr;
   void* __restrict dict_data;
   char* __restrict dict_varlen_data;
   uint32_t* __restrict new_pos_list;
   uint32_t cardinality_upper_bound;
-  uint32_t chars_upper_bound;
+  unsigned long long chars_upper_bound;
 };
 
 static constexpr uint32_t empty_sentinel    = UINT32_MAX;
@@ -68,7 +67,8 @@ __global__ void build_dict_kernel(build_dict_args_t args)
   int lin_tidx = blockIdx.x * blockDim.x + threadIdx.x;
   if (lin_tidx >= args.n_rows) { return; }
 
-  using slot_ref = cuda::atomic_ref<uint32_t, cuda::thread_scope_device>;
+  using slot_ref       = cuda::atomic_ref<uint32_t, cuda::thread_scope_device>;
+  using byte_count_ref = cuda::atomic_ref<unsigned long long, cuda::thread_scope_device>;
 
   const fixed_width_t* data = static_cast<const fixed_width_t*>(args.data);
   fixed_width_t* dict_data  = static_cast<fixed_width_t*>(args.dict_data);
@@ -132,9 +132,9 @@ __global__ void build_dict_kernel(build_dict_args_t args)
       unsigned slen;
       if (is_string && (slen = string_length(read_val)) > short_string_inline_max_len) {
         // varlen data to write.
-        unsigned padded_sz = align_varlen_size(slen);
-        unsigned new_offs =
-          slot_ref{*args.dict_varlen_ctr}.fetch_add(padded_sz, cuda::memory_order_relaxed);
+        unsigned long long const padded_sz = align_varlen_size(slen);
+        unsigned long long const new_offs =
+          byte_count_ref{*args.dict_varlen_ctr}.fetch_add(padded_sz, cuda::memory_order_relaxed);
         assert(new_offs + padded_sz <= args.chars_upper_bound);
 
         fixed_width_t new_offs_f = new_offs;
@@ -168,14 +168,16 @@ DictionaryEncoding encode_dictionary(Column const& column,
                      "encode_dictionary: validity masks are not supported");
   DBCOMPILER_EXPECTS(column.data_spec().is_plain(),
                      "encode_dictionary: the value stream must be plain");
-  DBCOMPILER_EXPECTS(column.varlen_size() <= std::numeric_limits<uint32_t>::max(),
-                     "encode_dictionary: string varlen storage exceeds the supported range",
-                     NotImplementedError);
+  DBCOMPILER_EXPECTS(
+    column.varlen_size() <= (1ULL << 48),
+    "encode_dictionary: string varlen storage exceeds the 48-bit StringView offset range",
+    NotImplementedError);
 
   SizeType const cardinality_upper_bound = column.num_rows();
-  uint32_t const chars_upper_bound       = static_cast<uint32_t>(column.varlen_size());
-  unsigned int const element_width       = fixed_element_size(column.type().type_id());
-  bool const is_string                   = column.type().type_id() == DataType::STRING;
+  // StringView offsets are 48-bit, so byte counts must not truncate at 4 GiB.
+  unsigned long long const chars_upper_bound = column.varlen_size();
+  unsigned int const element_width           = fixed_element_size(column.type().type_id());
+  bool const is_string                       = column.type().type_id() == DataType::STRING;
 
   DBCOMPILER_EXPECTS(element_width == 4 || element_width == 8,
                      "encode_dictionary: only 4-byte and 8-byte values are supported",
@@ -200,7 +202,7 @@ DictionaryEncoding encode_dictionary(Column const& column,
     reinterpret_cast<CUdeviceptr>(hash_table.data()), empty_sentinel, n_slots, stream.value()));
 
   rmm::device_scalar<uint32_t> dict_ctr(0, stream, mr);
-  rmm::device_scalar<uint32_t> dict_varlen_ctr(0, stream, mr);
+  rmm::device_scalar<unsigned long long> dict_varlen_ctr(0, stream, mr);
 
   build_dict_args_t args = {
     column.num_rows(),
@@ -232,7 +234,7 @@ DictionaryEncoding encode_dictionary(Column const& column,
   dictionary_values->resize(static_cast<std::size_t>(cardinality) * element_width, stream);
   dictionary_values->shrink_to_fit(stream);
 
-  uint32_t const dictionary_varlen_bytes = dict_varlen_ctr.value(stream);
+  unsigned long long const dictionary_varlen_bytes = dict_varlen_ctr.value(stream);
   dictionary_varlen->resize(dictionary_varlen_bytes, stream);
   dictionary_varlen->shrink_to_fit(stream);
 

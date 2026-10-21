@@ -55,6 +55,23 @@ PositionList::PositionList(EncodedSequence data, SizeType count)
   }
 }
 
+void PositionList::overwrite(PositionList const& source, rmm::cuda_stream_view stream)
+{
+  DBCOMPILER_EXPECTS(
+    owns() && spec().kind() == source.spec().kind() && byte_size() >= source.byte_size(),
+    "Position-list overwrite requires owned storage, matching codec and capacity");
+  if (source.byte_size() != 0) {
+    DBCOMPILER_CUDA_TRY(cudaMemcpyAsync(data_.slot(0).buffer.mutable_data(),
+                                        source.raw_data(),
+                                        source.byte_size(),
+                                        cudaMemcpyDefault,
+                                        stream));
+  }
+  stream.synchronize();
+  data_.slot(0).metadata = source.metadata();
+  count_                 = source.size();
+}
+
 std::shared_ptr<PositionList> PositionList::from_device_uvector(
   rmm::device_uvector<SizeType> indices)
 {

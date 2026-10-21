@@ -282,3 +282,7 @@ if(DBCOMPILER_ENABLE_CPU_BACKEND)
   add_dependencies(host_kernel_build_test dbcompiler_host_kernels)
   gtest_discover_tests(host_kernel_build_test WORKING_DIRECTORY ${CMAKE_RUNTIME_OUTPUT_DIRECTORY})
 endif()
+
+add_executable(string_id_mapping_test string_id_mapping_test.cpp)
+target_link_libraries(string_id_mapping_test PRIVATE dbcompiler GTest::gtest_main)
+gtest_discover_tests(string_id_mapping_test WORKING_DIRECTORY ${CMAKE_RUNTIME_OUTPUT_DIRECTORY})

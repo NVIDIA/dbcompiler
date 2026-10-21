@@ -14,8 +14,13 @@
 #include <dbcompiler/compression/column_encoding.hpp>
 #include <dbcompiler/error.hpp>
 #include <dbcompiler/plan/column_descriptor.hpp>
+#include <dbcompiler/primitive/global_dictionary.hpp>
+#include <dbcompiler/utilities/device.hpp>
+#include <dbcompiler/utilities/parquet_loader.hpp>
 
+#include <algorithm>
 #include <limits>
+#include <map>
 #include <string>
 #include <unordered_set>
 #include <utility>
@@ -52,6 +57,9 @@ void add_bytes(std::uint64_t& total, std::size_t bytes)
 void Catalog::register_table(std::string table_name, std::vector<CatalogColumnSchema> schema)
 {
   validate_schema(schema);
+  for (CatalogColumnSchema& column : schema) {
+    column.dict_is_global = false;
+  }
   auto const [_, inserted] =
     tables_.emplace(std::move(table_name), Entry{std::move(schema), {}, std::nullopt, {}});
   DBCOMPILER_EXPECTS(inserted, "Catalog::register_table: table name already registered");
@@ -67,6 +75,9 @@ void Catalog::register_file_table(std::string table_name,
     "scan; reconfigure with -DDBCOMPILER_ENABLE_PARQUET=ON"};
 #else
   validate_schema(schema);
+  for (CatalogColumnSchema& column : schema) {
+    column.dict_is_global = false;
+  }
 
   std::vector<std::string> column_names;
   std::vector<DataType> column_types;
@@ -167,6 +178,10 @@ void Catalog::append_partition(std::string const& table_name, std::unique_ptr<Ta
   } catch (...) {
     entry_it->second.placements.pop_back();
     throw;
+  }
+  // A new partition may use different dictionary IDs. Existing physical dictionaries stay valid.
+  for (CatalogColumnSchema& column : entry_it->second.schema) {
+    column.dict_is_global = false;
   }
 }
 
@@ -275,6 +290,118 @@ io::FileTableMetadata const& Catalog::get_file_metadata(std::string const& table
   DBCOMPILER_EXPECTS(entry_it->second.file_metadata.has_value(),
                      "Catalog::get_file_metadata: table is not file-backed");
   return *entry_it->second.file_metadata;
+}
+
+void Catalog::maintain_dictionaries(std::vector<ParquetLoadDestination> const& devices,
+                                    SizeType max_cardinality)
+{
+  DBCOMPILER_EXPECTS(max_cardinality > 0, "Maintenance cardinality limit must be positive");
+  for (auto& [table_name, entry] : tables_) {
+    if (entry.file_metadata || entry.partitions.empty()) { continue; }
+    for (SizeType column_idx = 0; column_idx < entry.schema.size(); ++column_idx) {
+      CatalogColumnSchema const& column = entry.schema[column_idx];
+      if (column.type != DataType{DataType::STRING} || !column.encoding.has_pos_list ||
+          column.dict_is_global) {
+        continue;
+      }
+      if (!column.encoding.value_spec->is_plain() ||
+          (column.encoding.pos_list_spec->kind() != CodecKind::plain &&
+           column.encoding.pos_list_spec->kind() != CodecKind::for_bitpack)) {
+        continue;
+      }
+      try_globalize_dictionary(entry, column_idx, devices, max_cardinality);
+    }
+  }
+}
+
+void Catalog::try_globalize_dictionary(Entry& entry,
+                                       SizeType column_idx,
+                                       std::vector<ParquetLoadDestination> const& devices,
+                                       SizeType max_cardinality)
+{
+  DBCOMPILER_EXPECTS(!devices.empty(), "Dictionary maintenance needs an execution GPU");
+  auto destination = [&](SizeType partition_idx) -> ParquetLoadDestination const& {
+    auto const device = entry.placements[partition_idx].device;
+    if (!device) { return devices.front(); }
+    auto found = std::find_if(devices.begin(), devices.end(), [&](auto const& context) {
+      return context.device == *device;
+    });
+    DBCOMPILER_EXPECTS(found != devices.end(), "Partition GPU is not enabled for maintenance");
+    return *found;
+  };
+  std::vector<std::vector<std::string>> local_values;
+  std::map<std::string, SizeType> unique_values;
+  for (SizeType partition_idx = 0; partition_idx < entry.partitions.size(); ++partition_idx) {
+    auto const& context = destination(partition_idx);
+    CUDADeviceGuard const guard{context.device};
+    Column const& source = *entry.partitions[partition_idx]->column(column_idx);
+    if (source.data_size() / sizeof(uint64_t) > max_cardinality) { return; }
+    local_values.push_back(read_string_dictionary(source, context.stream, context.scratch_mr));
+    for (std::string const& value : local_values.back()) {
+      unique_values.emplace(value, 0);
+      if (unique_values.size() > max_cardinality ||
+          unique_values.size() > std::numeric_limits<int32_t>::max()) {
+        return;
+      }
+    }
+  }
+  std::vector<std::string> values;
+  for (auto& [value, code] : unique_values) {
+    code = values.size();
+    values.push_back(value);
+  }
+  // Build the physical dictionary once. Each partition receives its own copy.
+  auto const& dictionary_context = destination(0);
+  CUDADeviceGuard const dictionary_guard{dictionary_context.device};
+  auto dictionary =
+    make_string_dictionary(values, dictionary_context.stream, dictionary_context.scratch_mr);
+  std::vector<std::unique_ptr<Column>> replacements;
+  for (SizeType partition_idx = 0; partition_idx < entry.partitions.size(); ++partition_idx) {
+    auto const& context = destination(partition_idx);
+    CUDADeviceGuard const guard{context.device};
+    Column const& source = *entry.partitions[partition_idx]->column(column_idx);
+    std::vector<SizeType> mapping;
+    for (std::string const& value : local_values[partition_idx]) {
+      mapping.push_back(unique_values.at(value));
+    }
+    auto rewritten =
+      remap_string_dictionary(source, *dictionary, mapping, context.stream, context.scratch_mr);
+    ColumnContents contents = rewritten->release();
+    if (contents.data.slot(0).buffer.memory_resource() != source.data_memory_resource()) {
+      contents.data = contents.data.copy(context.stream, source.data_memory_resource());
+    }
+    rmm::device_async_resource_ref const varlen_mr =
+      source.varlen_size() ? source.varlen_memory_resource() : source.data_memory_resource();
+    if (!contents.varlen.empty() && contents.varlen.memory_resource() != varlen_mr) {
+      contents.varlen = contents.varlen.copy(context.stream, varlen_mr);
+    }
+    if (contents.pos_list->memory_resource() != source.pos_list()->memory_resource()) {
+      contents.pos_list =
+        contents.pos_list->copy(context.stream, source.pos_list()->memory_resource());
+    }
+    context.stream.synchronize();
+    replacements.push_back(std::make_unique<Column>(std::move(contents)));
+  }
+  // All allocations and remapping complete before publishing the new dictionaries.
+  for (SizeType partition_idx = 0; partition_idx < entry.partitions.size(); ++partition_idx) {
+    auto const& context = destination(partition_idx);
+    CUDADeviceGuard const guard{context.device};
+    // Tables were appended as mutable allocations and are exposed as const to query readers.
+    Table* partition = const_cast<Table*>(entry.partitions[partition_idx].get());
+    // Preserve the codes allocation when it is exclusively owned and large enough. The new
+    // dictionary can change FOR parameters, so overwrite also updates the encoding metadata.
+    auto const& original_codes  = partition->column(column_idx)->pos_list();
+    auto const& rewritten_codes = replacements[partition_idx]->pos_list();
+    if (original_codes.use_count() == 1 && original_codes->owns() &&
+        original_codes->byte_size() >= rewritten_codes->byte_size()) {
+      original_codes->overwrite(*rewritten_codes, context.stream);
+      replacements[partition_idx]->reindex(original_codes);
+    }
+    auto columns        = partition->release();
+    columns[column_idx] = std::move(replacements[partition_idx]);
+    *partition          = Table{partition->num_rows(), std::move(columns)};
+  }
+  entry.schema[column_idx].dict_is_global = true;
 }
 
 bool Catalog::has_table(std::string const& table_name) const

@@ -416,6 +416,39 @@ class LlvmGroupbyTest : public dbcompiler::test::TestWithRmm {
   }
 };
 
+TEST_F(LlvmGroupbyTest, RunAggregationEmitsOnlyConsumedFragments)
+{
+  using namespace dbcompiler;
+  DataType const type{DataType::INT64};
+  std::vector<ColumnDescriptor> const input_columns{
+    ColumnDescriptor{.type = type, .value_spec = rle_spec(plain_spec(), plain_spec())},
+    ColumnDescriptor{.type = type}};
+  std::vector<std::shared_ptr<Expression const>> const keys{
+    std::make_shared<ColumnRefExpression>(0, type)};
+  std::vector<AggregationNode::Aggregate> const aggregates{
+    {std::make_shared<ColumnRefExpression>(1, type), AggregationNode::AggregateFunction::SUM}};
+  GlobalGroupbyBitcode const run = emit_rle_run_aggregate(keys, aggregates, input_columns);
+  EXPECT_TRUE(run.hasher_source.bitcode.empty());
+  EXPECT_TRUE(run.comparator_source.bitcode.empty());
+  EXPECT_TRUE(run.init_source.bitcode.empty());
+  EXPECT_FALSE(run.run_source.bitcode.empty());
+  EXPECT_TRUE(run.update_source.bitcode.empty());
+  EXPECT_TRUE(run.row_pack_source.bitcode.empty());
+  EXPECT_TRUE(run.row_unpack_source.bitcode.empty());
+  EXPECT_TRUE(run.extract_source.bitcode.empty());
+  EXPECT_TRUE(run.uses_rle_runs);
+  EXPECT_TRUE(run.has_row_pack);
+
+  GlobalGroupbyBitcode const hash =
+    emit_global_groupby(keys, aggregates, input_columns, {}, GlobalGroupbyInputMode::fold_rle_runs);
+  EXPECT_FALSE(hash.hasher_source.bitcode.empty());
+  EXPECT_FALSE(hash.comparator_source.bitcode.empty());
+  EXPECT_FALSE(hash.init_source.bitcode.empty());
+  EXPECT_EQ(run.key_column_types, hash.key_column_types);
+  EXPECT_EQ(run.final_column_types, hash.final_column_types);
+  EXPECT_EQ(run.state_size, hash.state_size);
+}
+
 // Dense, nothing staged: every column read from global memory at global_idx.
 TEST_F(LlvmGroupbyTest, DenseNoPreload)
 {

@@ -21,6 +21,7 @@
 #include <dbcompiler/catalog.hpp>
 #include <dbcompiler/error.hpp>
 #include <dbcompiler/plan/aggregate.hpp>
+#include <dbcompiler/plan/exchange.hpp>
 #include <dbcompiler/plan/expression.hpp>
 #include <dbcompiler/plan/filter.hpp>
 #include <dbcompiler/plan/materialize.hpp>
@@ -782,6 +783,192 @@ TEST_F(DriverTest, CompilesAndExecutesKeylessAggregate)
       << "run " << run_idx;
     EXPECT_EQ(read_column<int64_t>(result->column(1), 1, stream())[0], expected_count)
       << "run " << run_idx;
+  }
+}
+
+TEST_F(DriverTest, ExplicitRunPartialPreservesDuplicatesAndHashFinalMergesThem)
+{
+  using Algorithm = AggregationNode::Algorithm;
+  using Function  = AggregationNode::AggregateFunction;
+  Catalog catalog;
+  DataType const type{DataType::INT64};
+  catalog.register_table(
+    "runs",
+    {{"key", type, ColumnEncoding{.value_spec = rle_spec(plain_spec(), plain_spec())}},
+     {"amount", type}});
+  std::vector<int64_t> keys;
+  for (int64_t key : {1, 2, 1}) {
+    keys.insert(keys.end(), 64, key);
+  }
+  for (int partition_idx = 0; partition_idx < 2; ++partition_idx) {
+    std::vector<std::unique_ptr<Column>> columns;
+    columns.push_back(dbcompiler::test::make_rle_int64_column(keys, stream(), mr()));
+    columns.push_back(make_int64_column(std::vector<int64_t>(keys.size(), 3), stream()));
+    catalog.append_partition("runs", dbcompiler::test::make_table(std::move(columns)));
+  }
+  auto scan   = std::make_shared<TableScanNode>("runs", std::vector<std::string>{"key", "amount"});
+  auto key    = std::make_shared<ColumnRefExpression>(0, type);
+  auto amount = std::make_shared<ColumnRefExpression>(1, type);
+  for (AggregationNode::GroupbyStrategy strategy :
+       {AggregationNode::GroupbyStrategy::local_preagg_then_global,
+        AggregationNode::GroupbyStrategy::local_then_global,
+        AggregationNode::GroupbyStrategy::global_only}) {
+    AggregationNode::Tuning tuning;
+    tuning.strategy  = strategy;
+    tuning.algorithm = Algorithm::rle_run;
+    auto partial     = std::make_shared<AggregationNode>(
+      scan,
+      nullptr,
+      std::vector<AggregationNode::Aggregate>{{amount, Function::SUM}, {nullptr, Function::COUNT}},
+      std::vector<std::shared_ptr<Expression const>>{key},
+      tuning);
+    // A different RLE column does not make a plain grouping key eligible.
+    AggregationNode wrong_key{scan, nullptr, {{nullptr, Function::COUNT}}, {amount}, tuning};
+    EXPECT_THROW((void)compile_plan(wrong_key, catalog), NotImplementedError);
+    CompiledQuery partial_query = compile_plan(SortNode{partial, {{.column_idx = 0}}}, catalog);
+    auto partial_result         = partial_query.execute(catalog, stream(), mr());
+    ASSERT_EQ(partial_result->num_rows(), 6);
+    EXPECT_EQ(read_logical_column<int64_t>(*partial_result, 0),
+              (std::vector<int64_t>{1, 1, 1, 1, 2, 2}));
+    EXPECT_EQ(read_logical_column<int64_t>(*partial_result, 1), std::vector<int64_t>(6, 192));
+    EXPECT_EQ(read_logical_column<int64_t>(*partial_result, 2), std::vector<int64_t>(6, 64));
+    for (bool exchange : {false, true}) {
+      std::shared_ptr<PlanNode const> input = partial;
+      if (exchange) {
+        input = std::make_shared<ShuffleNode>(
+          partial, HashPartitioner{std::vector<std::shared_ptr<Expression const>>{key}});
+      }
+      tuning.algorithm = Algorithm::hash;
+      tuning.strategy  = AggregationNode::GroupbyStrategy::global_only;
+      auto final       = std::make_shared<AggregationNode>(
+        input,
+        nullptr,
+        std::vector<AggregationNode::Aggregate>{
+          {amount, Function::SUM}, {std::make_shared<ColumnRefExpression>(2, type), Function::SUM}},
+        std::vector<std::shared_ptr<Expression const>>{key},
+        tuning);
+      CompiledQuery query =
+        compile_plan(SortNode{std::make_shared<GatherNode>(final), {{.column_idx = 0}}}, catalog);
+      auto result = query.execute(catalog, stream(), mr());
+      ASSERT_EQ(result->num_rows(), 2);
+      EXPECT_EQ(read_logical_column<int64_t>(*result, 1), (std::vector<int64_t>{768, 384}));
+      EXPECT_EQ(read_logical_column<int64_t>(*result, 2), (std::vector<int64_t>{256, 128}));
+    }
+    // HASH must execute directly even when the input key is RLE encoded.
+    AggregationNode hash_plan{scan, nullptr, {{amount, Function::SUM}}, {key}, tuning};
+    CompiledQuery hash_query = compile_plan(hash_plan, catalog);
+    for (LinkUnitTimings const& unit : hash_query.link_unit_timings()) {
+      for (std::string const& name : unit.kernel_names) {
+        EXPECT_NE(name, "rle_run_aggregate_kernel");
+      }
+    }
+    auto hash_result = hash_query.execute(catalog, stream(), mr());
+    EXPECT_EQ(hash_result->num_rows(), 2);
+  }
+}
+
+TEST_F(DriverTest, ExplicitAggregateExecutionRejectsUnsupportedContracts)
+{
+  using Algorithm = AggregationNode::Algorithm;
+  using Function  = AggregationNode::AggregateFunction;
+  Catalog catalog = make_sales_catalog({{1, 1}}, {{2, 3}});
+  auto scan = std::make_shared<TableScanNode>("sales", std::vector<std::string>{"store", "amount"});
+  auto key  = std::make_shared<ColumnRefExpression>(0, DataType{DataType::INT32});
+  auto amount = std::make_shared<ColumnRefExpression>(1, DataType{DataType::INT32});
+  AggregationNode::Tuning tuning;
+  tuning.strategy = AggregationNode::GroupbyStrategy::global_only;
+  auto make_plan  = [&](Function function = Function::SUM) {
+    return AggregationNode{scan, nullptr, {{amount, function}}, {key}, tuning};
+  };
+  tuning.algorithm = Algorithm::rle_run;
+  EXPECT_THROW((void)make_plan(Function::AVG), NotImplementedError);
+  EXPECT_THROW((void)compile_plan(make_plan(), catalog), NotImplementedError);  // Plain key.
+  tuning.strategy = AggregationNode::GroupbyStrategy::local_then_global;
+  EXPECT_NO_THROW((void)make_plan());
+  EXPECT_THROW((void)compile_plan(make_plan(), catalog), NotImplementedError);
+}
+
+TEST_F(DriverTest, StandaloneEncodedRunReductionMergesBeforeHaving)
+{
+  using Function = AggregationNode::AggregateFunction;
+  Catalog catalog;
+  DataType const key_type{DataType::INT64};
+  catalog.register_table(
+    "measurements",
+    {{"key", key_type, ColumnEncoding{.value_spec = rle_spec(plain_spec(), delta_bitpack_spec())}},
+     {"value", key_type}});
+  std::vector<int64_t> keys;
+  std::vector<int64_t> values;
+  for (int64_t key : {-1, 2, -1, 3}) {
+    keys.insert(keys.end(), 64, key);
+    values.insert(values.end(), 64, key == -1 ? -2 : 5);
+  }
+  for (int partition_idx = 0; partition_idx < 2; ++partition_idx) {
+    std::vector<std::unique_ptr<Column>> columns;
+    columns.push_back(dbcompiler::test::make_rle_int64_column(keys, stream(), mr(), true));
+    columns.push_back(make_int64_column(values, stream()));
+    catalog.append_partition("measurements", dbcompiler::test::make_table(std::move(columns)));
+  }
+  for (bool use_run_reduction : {false, true}) {
+    auto scan =
+      std::make_shared<TableScanNode>("measurements", std::vector<std::string>{"key", "value"});
+    auto key   = std::make_shared<ColumnRefExpression>(0, key_type);
+    auto value = std::make_shared<ColumnRefExpression>(1, key_type);
+    AggregationNode::Tuning tuning;
+    tuning.strategy                      = AggregationNode::GroupbyStrategy::global_only;
+    tuning.cardinality_upper_bound_table = "measurements";
+    auto grouped                         = std::make_shared<AggregationNode>(
+      scan,
+      nullptr,
+      std::vector<AggregationNode::Aggregate>{{value, Function::SUM}, {nullptr, Function::COUNT}},
+      std::vector<std::shared_ptr<Expression const>>{key},
+      tuning);
+    if (use_run_reduction) {
+      tuning.algorithm = AggregationNode::Algorithm::rle_run;
+      auto partial     = std::make_shared<AggregationNode>(
+        scan,
+        nullptr,
+        std::vector<AggregationNode::Aggregate>{{value, Function::SUM}, {nullptr, Function::COUNT}},
+        std::vector<std::shared_ptr<Expression const>>{key},
+        tuning);
+      tuning.algorithm = AggregationNode::Algorithm::hash;
+      grouped          = std::make_shared<AggregationNode>(
+        partial,
+        nullptr,
+        std::vector<AggregationNode::Aggregate>{
+          {value, Function::SUM},
+          {std::make_shared<ColumnRefExpression>(2, key_type), Function::SUM}},
+        std::vector<std::shared_ptr<Expression const>>{key},
+        tuning);
+    }
+    auto filtered = std::make_shared<FilterNode>(
+      grouped,
+      std::make_shared<BinaryExpression>(
+        BinaryOperator::GREATER,
+        value,
+        std::make_shared<LiteralExpression>(LiteralExpression::int64(500))));
+    CompiledQuery query      = compile_plan(SortNode{filtered, {{.column_idx = 0}}}, catalog);
+    bool has_filter          = false;
+    bool has_run_source      = false;
+    int hash_aggregate_count = 0;
+    for (LinkUnitTimings const& unit : query.link_unit_timings()) {
+      for (std::string const& name : unit.kernel_names) {
+        has_filter |= name == "filter_kernel";
+        has_run_source |= name == "rle_run_aggregate_kernel";
+        if (name == "global_groupby_accumulate_kernel") { ++hash_aggregate_count; }
+      }
+    }
+    EXPECT_TRUE(has_filter);
+    EXPECT_EQ(has_run_source, use_run_reduction);
+    EXPECT_EQ(hash_aggregate_count, 1);
+    for (int repeat = 0; repeat < 2; ++repeat) {
+      std::unique_ptr<Table> result = query.execute(catalog, stream(), mr());
+      ASSERT_EQ(result->num_rows(), 2);
+      EXPECT_EQ(read_logical_column<int64_t>(*result, 0), (std::vector<int64_t>{2, 3}));
+      // Each individual run contributes only 320, below HAVING's threshold.
+      EXPECT_EQ(read_logical_column<int64_t>(*result, 1), (std::vector<int64_t>{640, 640}));
+      EXPECT_EQ(read_logical_column<int64_t>(*result, 2), (std::vector<int64_t>{128, 128}));
+    }
   }
 }
 

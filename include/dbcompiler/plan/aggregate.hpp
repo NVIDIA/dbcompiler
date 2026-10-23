@@ -40,6 +40,17 @@ class AggregationNode : public PlanNode {
     MAX,
   };
 
+  /// How a grouped aggregation combines input rows.
+  enum class Algorithm {
+    /// Combine all rows with equal grouping keys within this execution instance.
+    /// GroupbyStrategy selects the hash aggregation implementation.
+    hash,
+    /// Combine rows within each encoded run of the grouping key.
+    /// Emit one row per run. Equal keys in separate runs remain separate.
+    /// The plan must merge these results to obtain complete groups.
+    rle_run,
+  };
+
   struct Aggregate {
     std::shared_ptr<Expression const> expression_;
     AggregateFunction function_;
@@ -66,12 +77,13 @@ class AggregationNode : public PlanNode {
     /// a global-memory hash table, skipping preaggregation's setup and shared-memory budget when
     /// its table would overflow anyway.
     local_then_global,
-    /// No local phase: raw chunks accumulate straight into one device-wide hash table. Suits a
-    /// high group count, where a local phase emits close to one row per input row and so buys
-    /// little for the hash build and materialization it costs. In exchange, every raw chunk stays
-    /// resident until the merge, so memory pressure can be higher. Setting
-    /// `cardinality_upper_bound_table` avoids this for packed keys: each chunk is then folded in
-    /// and dropped as it arrives.
+    /// One device-wide hash table. Input chunks accumulate directly. A preceding explicit
+    /// run aggregation node can reduce dense RLE runs first. Suits a high group count, where local
+    /// hashing removes few rows relative to its hash build and materialization costs.
+    /// Without a cardinality bound, direct accumulation retains raw chunks until the merge,
+    /// while run reduction retains only the run results. Setting `cardinality_upper_bound_table`
+    /// enables eager accumulation for packed keys, so each raw or reduced chunk is folded into
+    /// the hash table and dropped as it arrives.
     global_only,
   };
 
@@ -88,10 +100,11 @@ class AggregationNode : public PlanNode {
   /**
    * @brief Physical settings for carrying out this aggregation.
    *
-   * These choose between implementations that all produce the same result when their documented
-   * preconditions hold.
+   * The algorithm specifies execution and the output contract. Other fields tune the
+   * implementation without changing that contract.
    */
   struct Tuning {
+    /// Hash implementation strategy. Ignored by rle_run.
     GroupbyStrategy strategy = GroupbyStrategy::local_preagg_then_global;
     /**
      * @brief Preaggregate on dictionary codes rather than on key values.
@@ -126,6 +139,7 @@ class AggregationNode : public PlanNode {
     std::vector<SizeType> aggregate_preload_columns;
     /// Rows staged per bulk copy. Must be a positive multiple of `preload_tile_row_alignment`.
     SizeType preload_tile_rows = default_preload_tile_rows;
+    Algorithm algorithm        = Algorithm::hash;
   };
 
   /**
@@ -149,7 +163,10 @@ class AggregationNode : public PlanNode {
       aggregates_{std::move(aggregates)},
       key_expressions_{std::move(key_expressions)},
       tuning_{std::move(tuning)}
-  { DBCOMPILER_EXPECTS(input_ != nullptr, "AggregationNode input must not be null"); }
+  {
+    DBCOMPILER_EXPECTS(input_ != nullptr, "AggregationNode input must not be null");
+    validate_execution();
+  }
 
   [[nodiscard]] PlanNode const& input() const { return *input_; }
 
@@ -164,6 +181,22 @@ class AggregationNode : public PlanNode {
   [[nodiscard]] Tuning const& tuning() const { return tuning_; }
 
  private:
+  void validate_execution() const
+  {
+    if (tuning_.algorithm == Algorithm::hash) { return; }
+    DBCOMPILER_EXPECTS(tuning_.algorithm == Algorithm::rle_run,
+                       "Unsupported aggregation algorithm",
+                       NotImplementedError);
+    DBCOMPILER_EXPECTS(key_expressions_.size() == 1 && predicate_ == nullptr,
+                       "RLE run aggregation requires one key and no predicate",
+                       NotImplementedError);
+    for (Aggregate const& aggregate : aggregates_) {
+      DBCOMPILER_EXPECTS(aggregate.function_ != AggregateFunction::AVG,
+                         "RLE run AVG requires sum/count state output and is not implemented",
+                         NotImplementedError);
+    }
+  }
+
   std::shared_ptr<PlanNode const> input_;
   std::shared_ptr<Expression const> predicate_;
   std::vector<Aggregate> aggregates_;

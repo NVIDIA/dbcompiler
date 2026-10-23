@@ -29,10 +29,11 @@ def build_query(builder: tpch.QueryBuilder) -> tpch.Query:
     lineitem = builder.scan("lineitem", ["l_orderkey", "l_quantity"])
 
     sum_quantity_name = "sum(l_quantity)"
-    # RLE direct aggregation sizes each instance's table from its received key runs.
+    # Explicit physical plan: reduce encoded runs before exchanging partial sums.
     # Plain input still reduces chunks first to avoid sizing the table from all lineitem rows.
     order_totals = dbc.AggregationNode(
         input=lineitem,
+        algorithm=(dbc.AggregateAlgorithm.RLE_RUN if compressed else dbc.AggregateAlgorithm.HASH),
         keys=[lineitem.column("l_orderkey")],
         aggregates=[dbc.sum(lineitem.column("l_quantity")).alias(sum_quantity_name)],
         strategy=(
@@ -50,6 +51,7 @@ def build_query(builder: tpch.QueryBuilder) -> tpch.Query:
     )
     order_totals = dbc.AggregationNode(
         input=order_totals,
+        algorithm=dbc.AggregateAlgorithm.HASH,
         keys=[order_totals.column("l_orderkey")],
         aggregates=[dbc.sum(order_totals.column(sum_quantity_name)).alias(sum_quantity_name)],
         strategy=dbc.GroupbyStrategy.GLOBAL_ONLY,

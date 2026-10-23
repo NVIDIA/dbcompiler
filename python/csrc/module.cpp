@@ -752,6 +752,10 @@ NB_MODULE(_native, m)
     .value("LOCAL_THEN_GLOBAL", dbcompiler::AggregationNode::GroupbyStrategy::local_then_global)
     .value("GLOBAL_ONLY", dbcompiler::AggregationNode::GroupbyStrategy::global_only);
 
+  nb::enum_<dbcompiler::AggregationNode::Algorithm>(m, "AggregateAlgorithm")
+    .value("HASH", dbcompiler::AggregationNode::Algorithm::hash)
+    .value("RLE_RUN", dbcompiler::AggregationNode::Algorithm::rle_run);
+
   nb::enum_<dbcompiler::AggregationNode::HashFunction>(m, "GroupbyHashFunction")
     .value("XXHASH32", dbcompiler::AggregationNode::HashFunction::xxhash32)
     .value("IDENTITY", dbcompiler::AggregationNode::HashFunction::identity);
@@ -1135,7 +1139,8 @@ NB_MODULE(_native, m)
        std::optional<std::string> cardinality_upper_bound_table,
        std::vector<SizeType> mapping_preload_columns,
        std::vector<SizeType> aggregate_preload_columns,
-       SizeType tile_rows) {
+       SizeType tile_rows,
+       dbcompiler::AggregationNode::Algorithm algorithm) {
       std::vector<dbcompiler::AggregationNode::Aggregate> core_aggregates;
       core_aggregates.reserve(aggregates.size());
       for (PyAggregate const& aggregate : aggregates) {
@@ -1154,6 +1159,7 @@ NB_MODULE(_native, m)
       tuning.mapping_preload_columns       = std::move(mapping_preload_columns);
       tuning.aggregate_preload_columns     = std::move(aggregate_preload_columns);
       tuning.preload_tile_rows             = tile_rows;
+      tuning.algorithm                     = algorithm;
       return PyPlanNode{
         std::make_shared<dbcompiler::AggregationNode>(input.node,
                                                       predicate ? predicate->expression : nullptr,
@@ -1171,7 +1177,8 @@ NB_MODULE(_native, m)
     "cardinality_upper_bound_table"_a.none() = nb::none(),
     "mapping_preload_columns"_a              = std::vector<SizeType>{},
     "aggregate_preload_columns"_a            = std::vector<SizeType>{},
-    "tile_rows"_a                            = dbcompiler::default_preload_tile_rows);
+    "tile_rows"_a                            = dbcompiler::default_preload_tile_rows,
+    "algorithm"_a                            = dbcompiler::AggregationNode::Algorithm::hash);
 
   m.def(
     "sort_node",

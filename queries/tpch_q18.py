@@ -33,6 +33,7 @@ def build_query(builder: tpch.QueryBuilder) -> tpch.Query:
     # order keys.
     order_totals = dbc.AggregationNode(
         input=lineitem,
+        algorithm=(dbc.AggregateAlgorithm.RLE_RUN if compressed else dbc.AggregateAlgorithm.HASH),
         keys=[lineitem.column("l_orderkey")],
         aggregates=[dbc.sum(lineitem.column("l_quantity")).alias(sum_quantity_name)],
         strategy=dbc.GroupbyStrategy.GLOBAL_ONLY,
@@ -41,6 +42,17 @@ def build_query(builder: tpch.QueryBuilder) -> tpch.Query:
         mapping_preload_columns=["l_orderkey"] if compressed else (),
         aggregate_preload_columns=["l_quantity"] if compressed else (),
     )
+    if compressed:
+        # Explicit physical plan: run output can repeat keys across runs and scan chunks.
+        order_totals = dbc.AggregationNode(
+            input=order_totals,
+            keys=[order_totals.column("l_orderkey")],
+            aggregates=[dbc.sum(order_totals.column(sum_quantity_name)).alias(sum_quantity_name)],
+            algorithm=dbc.AggregateAlgorithm.HASH,
+            strategy=dbc.GroupbyStrategy.GLOBAL_ONLY,
+            hash_function=dbc.GroupbyHashFunction.IDENTITY,
+            cardinality_upper_bound=orders,
+        )
     qualifying_order_totals = dbc.FilterNode(
         order_totals,
         order_totals.column(sum_quantity_name) > dbc.lit_decimal64(30_000, 2),
@@ -78,14 +90,16 @@ def build_query(builder: tpch.QueryBuilder) -> tpch.Query:
         ],
     )
 
+    # Build from the qualifying orders and probe with customer, matching the multi-path plan.
+    # Several orders can share a customer key, so the build side requires the generic join.
     orders_customer_join = dbc.InnerJoinNode(
-        left=qualified_orders,
-        right=customer,
-        left_keys=[qualified_orders.column("o_custkey")],
-        right_keys=[customer.column("c_custkey")],
-        strategy=dbc.InnerJoinStrategy.DISTINCT_RIGHT_KEYS,
+        left=customer,
+        right=qualified_orders,
+        left_keys=[customer.column("c_custkey")],
+        right_keys=[qualified_orders.column("o_custkey")],
+        strategy=dbc.InnerJoinStrategy.GENERIC,
     )
-    # The inner aggregate and both unique-key joins leave exactly one row per qualifying order, so
+    # The aggregate and joins leave exactly one row per qualifying order, so
     # the SQL query's outer group-by would only sum one already-finalized quantity value.
     result = dbc.ProjectNode(
         orders_customer_join,

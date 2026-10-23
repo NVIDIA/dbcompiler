@@ -958,6 +958,8 @@ class LoweringContext {
                                                       AggregationNode::Tuning const& tuning,
                                                       GlobalGroupbyInputMode input_mode);
   [[nodiscard]] LoweredPlan lower_aggregation(AggregationNode const& aggregation);
+  [[nodiscard]] LoweredPlan lower_run_aggregation(AggregationNode const& aggregation,
+                                                  LoweredPlan input);
   [[nodiscard]] LoweredPlan lower_sort(SortNode const& sort);
 
   Catalog const& catalog_;
@@ -2426,7 +2428,8 @@ std::optional<SizeType> LoweringContext::choose_rle_global_groupby_key(
   AggregationNode::Tuning const& tuning,
   LoweredPlan const& input)
 {
-  if (tuning.strategy != AggregationNode::GroupbyStrategy::global_only ||
+  if ((tuning.algorithm != AggregationNode::Algorithm::rle_run &&
+       tuning.strategy != AggregationNode::GroupbyStrategy::global_only) ||
       aggregation.key_expressions().size() != 1) {
     return std::nullopt;
   }
@@ -2925,6 +2928,13 @@ LoweredPlan LoweringContext::lower_aggregation(AggregationNode const& aggregatio
                        empty_column_provenance(output_types.size())};
   }
 
+  if (tuning.algorithm == AggregationNode::Algorithm::rle_run) {
+    DBCOMPILER_EXPECTS(
+      rle_key_column_idx.has_value() && !input.columns[*rle_key_column_idx].type.nullable(),
+      "RLE run aggregation requires a supported dense non-nullable RLE key",
+      NotImplementedError);
+    return lower_run_aggregation(aggregation, std::move(input));
+  }
   validate_groupby_tuning(aggregation, tuning, input);
   if (tuning.strategy == AggregationNode::GroupbyStrategy::global_only) {
     GlobalGroupbyInputMode const input_mode = rle_key_column_idx.has_value()
@@ -2933,6 +2943,22 @@ LoweredPlan LoweringContext::lower_aggregation(AggregationNode const& aggregatio
     return lower_global_only_groupby(aggregation, std::move(input), tuning, input_mode);
   }
   return lower_two_phase_groupby(aggregation, std::move(input), tuning);
+}
+
+LoweredPlan LoweringContext::lower_run_aggregation(AggregationNode const& aggregation,
+                                                   LoweredPlan input)
+{
+  GlobalGroupbyBitcode bitcode =
+    emit_rle_run_aggregate(aggregation.key_expressions(), aggregation.aggregates(), input.columns);
+  std::vector<DataType> output_types = bitcode.key_column_types;
+  output_types.insert(
+    output_types.end(), bitcode.final_column_types.begin(), bitcode.final_column_types.end());
+  append_operator(input,
+                  std::make_unique<RleRunAggregateBlueprint>(std::move(bitcode),
+                                                             collect_input_dependencies(input)));
+  return LoweredPlan{input.pipeline_id,
+                     plain_descriptors(output_types),
+                     empty_column_provenance(output_types.size())};
 }
 
 LoweredPlan LoweringContext::lower_sort(SortNode const& sort)

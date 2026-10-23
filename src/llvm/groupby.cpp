@@ -67,11 +67,11 @@ std::vector<std::optional<AccessPlan>> strip_preload(
 // i32 global_idx)`, folding one input row into the partial aggregate state. With
 // `rle_run_ends_slot`, `global_idx` is a run index and the emitted function instead folds every
 // logical row in that run.
-void emit_groupby_aggregate_update(
-  llvm::Module& module,
-  AggregateLayout const& layout,
-  std::vector<std::optional<AccessPlan>> const& access_info,
-  std::optional<unsigned int> rle_run_ends_slot = std::nullopt)
+void emit_groupby_aggregate_update(llvm::Module& module,
+                                   AggregateLayout const& layout,
+                                   std::vector<std::optional<AccessPlan>> const& access_info,
+                                   std::optional<unsigned int> rle_run_ends_slot = std::nullopt,
+                                   bool private_run_state                        = false)
 {
   auto& context = module.getContext();
   auto* void_ty = llvm::Type::getVoidTy(context);
@@ -101,7 +101,7 @@ void emit_groupby_aggregate_update(
     llvm::Value* one = llvm::ConstantInt::get(i64_ty, 1);
     for (SizeType idx = 0; idx < static_cast<SizeType>(layout.partials.size()); ++idx) {
       PartialAccumulator const& partial = layout.partials[idx];
-      llvm::Value* slot = aggregate_partial_slot_ptr(builder, state, idx);
+      llvm::Value* slot                 = aggregate_partial_slot_ptr(builder, state, idx);
       switch (partial.kind) {
         case PartialAccumulator::Kind::count:
           if (partial.input == nullptr) {
@@ -140,11 +140,11 @@ void emit_groupby_aggregate_update(
     return;
   }
 
-  llvm::BasicBlock* loop = llvm::BasicBlock::Create(context, "run_rows", func);
-  llvm::BasicBlock* done = llvm::BasicBlock::Create(context, "done", func);
+  llvm::BasicBlock* loop      = llvm::BasicBlock::Create(context, "run_rows", func);
+  llvm::BasicBlock* done      = llvm::BasicBlock::Create(context, "done", func);
   llvm::StructType* layout_ty = column_layout_struct_type(context);
-  llvm::Value* zero = llvm::ConstantInt::get(i32_ty, 0);
-  llvm::Value* run_ends_slot = llvm::ConstantInt::get(i32_ty, *rle_run_ends_slot);
+  llvm::Value* zero           = llvm::ConstantInt::get(i32_ty, 0);
+  llvm::Value* run_ends_slot  = llvm::ConstantInt::get(i32_ty, *rle_run_ends_slot);
   llvm::Value* run_ends_slot_ptr =
     builder.CreateInBoundsGEP(layout_ty, cols, {zero, zero, run_ends_slot}, "run_ends_slot_ptr");
   llvm::Value* run_ends = builder.CreateLoad(ptr_ty, run_ends_slot_ptr, "run_ends");
@@ -160,12 +160,10 @@ void emit_groupby_aggregate_update(
   run_partials.reserve(layout.partials.size());
   for (SizeType idx = 0; idx < static_cast<SizeType>(layout.partials.size()); ++idx) {
     PartialAccumulator const& partial = layout.partials[idx];
-    llvm::Value* initial_value = nullptr;
+    llvm::Value* initial_value        = nullptr;
     switch (partial.kind) {
       case PartialAccumulator::Kind::count:
-      case PartialAccumulator::Kind::sum:
-        initial_value = llvm::ConstantInt::get(i64_ty, 0);
-        break;
+      case PartialAccumulator::Kind::sum: initial_value = llvm::ConstantInt::get(i64_ty, 0); break;
       case PartialAccumulator::Kind::min:
         initial_value = llvm::ConstantInt::getSigned(i64_ty, std::numeric_limits<int64_t>::max());
         break;
@@ -182,7 +180,7 @@ void emit_groupby_aggregate_update(
   builder.SetInsertPoint(loop);
   llvm::PHINode* row_idx = builder.CreatePHI(i32_ty, 2, "row_idx");
   row_idx->addIncoming(run_begin, entry);
-  llvm::Value* has_row = builder.CreateICmpULT(row_idx, run_end, "has_row");
+  llvm::Value* has_row   = builder.CreateICmpULT(row_idx, run_end, "has_row");
   llvm::BasicBlock* body = llvm::BasicBlock::Create(context, "run_row", func);
   builder.CreateCondBr(has_row, body, done);
 
@@ -191,7 +189,7 @@ void emit_groupby_aggregate_update(
   for (SizeType idx = 0; idx < static_cast<SizeType>(layout.partials.size()); ++idx) {
     PartialAccumulator const& partial = layout.partials[idx];
     llvm::Value* current_value = builder.CreateLoad(i64_ty, run_partials[idx], "run_partial");
-    llvm::Value* next_value = nullptr;
+    llvm::Value* next_value    = nullptr;
     switch (partial.kind) {
       case PartialAccumulator::Kind::count:
         if (partial.input == nullptr) {
@@ -203,23 +201,23 @@ void emit_groupby_aggregate_update(
                              "COUNT(expr) currently requires a bare column reference",
                              NotImplementedError);
           llvm::Value* is_valid = access.emit_column_validity(builder, *column);
-          next_value = builder.CreateAdd(
+          next_value            = builder.CreateAdd(
             current_value, builder.CreateZExt(is_valid, i64_ty, "count_contribution"));
         }
         break;
       case PartialAccumulator::Kind::sum:
-        next_value = builder.CreateAdd(
-          current_value, emit_sum_partial_value(builder, access, partial, i64_ty));
+        next_value = builder.CreateAdd(current_value,
+                                       emit_sum_partial_value(builder, access, partial, i64_ty));
         break;
       case PartialAccumulator::Kind::min: {
         llvm::Value* input_value = emit_extremum_partial_value(builder, access, partial);
-        next_value = builder.CreateSelect(
+        next_value               = builder.CreateSelect(
           builder.CreateICmpSLT(input_value, current_value), input_value, current_value);
         break;
       }
       case PartialAccumulator::Kind::max: {
         llvm::Value* input_value = emit_extremum_partial_value(builder, access, partial);
-        next_value = builder.CreateSelect(
+        next_value               = builder.CreateSelect(
           builder.CreateICmpSGT(input_value, current_value), input_value, current_value);
         break;
       }
@@ -233,8 +231,12 @@ void emit_groupby_aggregate_update(
 
   builder.SetInsertPoint(done);
   for (SizeType idx = 0; idx < static_cast<SizeType>(layout.partials.size()); ++idx) {
-    llvm::Value* run_partial = builder.CreateLoad(i64_ty, run_partials[idx], "final_run_partial");
+    llvm::Value* run_partial   = builder.CreateLoad(i64_ty, run_partials[idx], "final_run_partial");
     llvm::Value* state_partial = aggregate_partial_slot_ptr(builder, state, idx);
+    if (private_run_state) {
+      builder.CreateStore(run_partial, state_partial);
+      continue;
+    }
     switch (layout.partials[idx].kind) {
       case PartialAccumulator::Kind::count:
       case PartialAccumulator::Kind::sum:
@@ -796,6 +798,60 @@ void emit_groupby_global_extract(llvm::Module& module,
   builder.CreateRetVoid();
 }
 
+void emit_groupby_aggregate_run(llvm::Module& module,
+                                std::vector<GroupbyKey> const& groupby_keys,
+                                AggregateLayout const& layout,
+                                std::vector<std::optional<AccessPlan>> const& access_info,
+                                unsigned int run_ends_slot)
+{
+  emit_groupby_aggregate_update(module, layout, access_info, run_ends_slot, true);
+  emit_groupby_row_pack(module, groupby_keys, access_info);
+  emit_groupby_row_unpack(module, groupby_keys, layout);
+  emit_groupby_global_extract(module, groupby_keys, layout, access_info, false);
+
+  // Keep the state layout and all uses in one generated module. The precompiled kernel only
+  // passes a run index, so it needs neither a fixed state limit nor runtime-sized storage.
+  auto& context = module.getContext();
+  llvm::IRBuilder<> builder{context};
+  auto* ptr_type   = llvm::PointerType::get(context, 0);
+  auto* row_type   = llvm::Type::getInt32Ty(context);
+  auto* state_type = llvm::Type::getInt64Ty(context);
+  auto* function_type =
+    llvm::FunctionType::get(llvm::Type::getVoidTy(context), {ptr_type, row_type, ptr_type}, false);
+  auto* function = llvm::Function::Create(
+    function_type, llvm::Function::ExternalLinkage, "aggregate_run", &module);
+  llvm::Value* input_cols  = function->getArg(0);
+  llvm::Value* run_idx     = function->getArg(1);
+  llvm::Value* output_cols = function->getArg(2);
+  input_cols->setName("input_cols");
+  run_idx->setName("run_idx");
+  output_cols->setName("output_cols");
+  builder.SetInsertPoint(llvm::BasicBlock::Create(context, "entry", function));
+  auto* state = builder.CreateAlloca(
+    llvm::ArrayType::get(state_type, layout.partials.size()), nullptr, "run_state");
+  state->setAlignment(llvm::Align(alignof(int64_t)));
+  llvm::Value* no_preload = llvm::ConstantPointerNull::get(ptr_type);
+  builder.CreateCall(module.getFunction("aggregate_update"),
+                     {state, input_cols, no_preload, run_idx, run_idx});
+  llvm::Value* packed_key =
+    builder.CreateCall(module.getFunction("row_pack"), {input_cols, no_preload, run_idx, run_idx});
+  builder.CreateCall(module.getFunction("row_unpack"), {packed_key, output_cols, run_idx});
+  // Key output is already written. Extract reads only the private aggregate state.
+  builder.CreateCall(module.getFunction("aggregate_extract"),
+                     {no_preload,
+                      llvm::ConstantInt::get(row_type, 0),
+                      state,
+                      output_cols,
+                      run_idx,
+                      llvm::ConstantInt::get(llvm::Type::getInt16Ty(context), 0)});
+  builder.CreateRetVoid();
+  for (char const* name : {"aggregate_update", "row_pack", "row_unpack", "aggregate_extract"}) {
+    llvm::Function* helper = module.getFunction(name);
+    helper->setLinkage(llvm::Function::InternalLinkage);
+    helper->addFnAttr(llvm::Attribute::AlwaysInline);
+  }
+}
+
 }  // namespace
 
 namespace {
@@ -910,15 +966,20 @@ PackedGroupbyKeyBitcode emit_packed_groupby_keys(
   return result;
 }
 
-GlobalGroupbyBitcode emit_global_groupby(std::vector<std::shared_ptr<Expression const>> const& keys,
-                                         std::vector<AggregationNode::Aggregate> const& aggregates,
-                                         std::vector<ColumnDescriptor> const& input_columns,
-                                         std::vector<SizeType> const& preload_columns,
-                                         GlobalGroupbyInputMode input_mode,
-                                         AggregationNode::HashFunction hash_function)
+namespace {
+
+GlobalGroupbyBitcode emit_groupby_fragments(
+  std::vector<std::shared_ptr<Expression const>> const& keys,
+  std::vector<AggregationNode::Aggregate> const& aggregates,
+  std::vector<ColumnDescriptor> const& input_columns,
+  std::vector<SizeType> const& preload_columns,
+  GlobalGroupbyInputMode input_mode,
+  std::optional<AggregationNode::HashFunction> hash_function)
 {
   std::vector<GroupbyKey> const groupby_keys = groupby_keys_from_expressions(keys);
-  bool const use_rle_groupby = input_mode == GlobalGroupbyInputMode::fold_rle_runs;
+  bool const use_rle_groupby                 = input_mode == GlobalGroupbyInputMode::fold_rle_runs;
+  // Without a hash function, emit only the fragments used by independent run aggregation.
+  bool const private_run_state = !hash_function.has_value();
   std::optional<SizeType> const rle_key_column_idx =
     use_rle_groupby ? std::optional<SizeType>{groupby_keys.front().input_column_idx} : std::nullopt;
   std::vector<std::optional<AccessPlan>> access_info =
@@ -926,19 +987,18 @@ GlobalGroupbyBitcode emit_global_groupby(std::vector<std::shared_ptr<Expression 
   if (use_rle_groupby) {
     ColumnDescriptor const& key = input_columns[*rle_key_column_idx];
     RleSpec const& runs         = std::get<RleSpec>(key.value_spec->node());
-    DBCOMPILER_EXPECTS(runs.run_ends->is_plain(),
-                       "RLE global groupby requires plain run ends",
-                       NotImplementedError);
-    SlotMap const slots          = make_slot_map(input_columns);
+    DBCOMPILER_EXPECTS(
+      runs.run_ends->is_plain(), "RLE global groupby requires plain run ends", NotImplementedError);
+    SlotMap const slots = make_slot_map(input_columns);
     unsigned int const run_values_slot =
       slots.columns[*rle_key_column_idx].data + rle_run_values_offset;
-    access_info[*rle_key_column_idx] = AccessPlan{.route = AccessRoute::direct,
-                                                   .row_slot = {.slot_idx = run_values_slot,
+    access_info[*rle_key_column_idx] = AccessPlan{.route     = AccessRoute::direct,
+                                                  .row_slot  = {.slot_idx  = run_values_slot,
                                                                 .preloaded = false,
                                                                 .codec = runs.run_values->kind()},
-                                                   .data_slot = run_values_slot};
+                                                  .data_slot = run_values_slot};
   }
-  AggregateLayout const layout               = build_aggregate_layout(aggregates);
+  AggregateLayout const layout = build_aggregate_layout(aggregates);
   // Merging and folding are the same accumulate loop; they differ only in what each slot reads, so
   // the choice is made by rewriting the layout rather than by a second emitter.
   AggregateLayout const update_layout =
@@ -949,49 +1009,86 @@ GlobalGroupbyBitcode emit_global_groupby(std::vector<std::shared_ptr<Expression 
 
   GlobalGroupbyBitcode result;
   result.uses_rle_runs = use_rle_groupby;
-  result.hasher_source = emit_symbol_module("row_hash", preload_columns, [&](llvm::Module& module) {
-    emit_groupby_row_hash(module, groupby_keys, access_info, hash_function);
-  });
-  result.comparator_source =
-    emit_symbol_module("row_equal", preload_columns, [&](llvm::Module& module) {
-      emit_groupby_row_equal(module, groupby_keys, access_info);
-    });
-  if (use_packed_keys) {
-    result.row_pack_source =
-      emit_symbol_module("row_pack", preload_columns, [&](llvm::Module& module) {
-        emit_groupby_row_pack(module, groupby_keys, access_info);
-      });
-    result.row_unpack_source =
-      emit_symbol_module("row_unpack", preload_columns, [&](llvm::Module& module) {
-        emit_groupby_row_unpack(module, groupby_keys, layout);
-      });
+  if (private_run_state) {
+    DBCOMPILER_EXPECTS(use_rle_groupby && use_packed_keys && groupby_keys.size() == 1,
+                       "Run aggregation requires one packable RLE key",
+                       NotImplementedError);
     result.has_row_pack = true;
-  }
-  result.init_source = emit_symbol_module(
-    "aggregate_init", {}, [&](llvm::Module& module) { emit_aggregate_init(module, layout); });
-  if (use_rle_groupby) {
     SlotMap const slots = make_slot_map(input_columns);
     unsigned int const run_ends_slot =
-      slots.columns[*rle_key_column_idx].data + rle_run_ends_offset;
-    result.update_source = emit_symbol_module("aggregate_update", {}, [&](llvm::Module& module) {
-      emit_groupby_aggregate_update(module, update_layout, access_info, run_ends_slot);
+      slots.columns[groupby_keys.front().input_column_idx].data + rle_run_ends_offset;
+    result.run_source = emit_symbol_module("aggregate_run", {}, [&](llvm::Module& module) {
+      emit_groupby_aggregate_run(module, groupby_keys, layout, access_info, run_ends_slot);
     });
   } else {
-    result.update_source =
-      emit_symbol_module("aggregate_update", preload_columns, [&](llvm::Module& module) {
-        emit_groupby_aggregate_update(module, update_layout, access_info);
+    result.hasher_source =
+      emit_symbol_module("row_hash", preload_columns, [&](llvm::Module& module) {
+        emit_groupby_row_hash(module, groupby_keys, access_info, *hash_function);
       });
+    result.comparator_source =
+      emit_symbol_module("row_equal", preload_columns, [&](llvm::Module& module) {
+        emit_groupby_row_equal(module, groupby_keys, access_info);
+      });
+    if (use_packed_keys) {
+      result.row_pack_source =
+        emit_symbol_module("row_pack", preload_columns, [&](llvm::Module& module) {
+          emit_groupby_row_pack(module, groupby_keys, access_info);
+        });
+      result.row_unpack_source =
+        emit_symbol_module("row_unpack", preload_columns, [&](llvm::Module& module) {
+          emit_groupby_row_unpack(module, groupby_keys, layout);
+        });
+      result.has_row_pack = true;
+    }
+    result.init_source = emit_symbol_module(
+      "aggregate_init", {}, [&](llvm::Module& module) { emit_aggregate_init(module, layout); });
+    if (use_rle_groupby) {
+      SlotMap const slots = make_slot_map(input_columns);
+      unsigned int const run_ends_slot =
+        slots.columns[*rle_key_column_idx].data + rle_run_ends_offset;
+      result.update_source = emit_symbol_module("aggregate_update", {}, [&](llvm::Module& module) {
+        emit_groupby_aggregate_update(
+          module, update_layout, access_info, run_ends_slot, private_run_state);
+      });
+    } else {
+      result.update_source =
+        emit_symbol_module("aggregate_update", preload_columns, [&](llvm::Module& module) {
+          emit_groupby_aggregate_update(module, update_layout, access_info);
+        });
+    }
+    result.extract_source = emit_symbol_module("aggregate_extract", {}, [&](llvm::Module& module) {
+      emit_groupby_global_extract(module, groupby_keys, layout, access_info, !use_packed_keys);
+    });
   }
-  result.extract_source = emit_symbol_module("aggregate_extract", {}, [&](llvm::Module& module) {
-    emit_groupby_global_extract(module, groupby_keys, layout, access_info, !use_packed_keys);
-  });
-  result.state_size     = layout.state_size_bytes;
+  result.state_size = layout.state_size_bytes;
   result.final_column_types.reserve(layout.outputs.size());
   for (AggregateOutput const& output : layout.outputs) {
     result.final_column_types.push_back(output.output_type);
   }
   fill_key_metadata(groupby_keys, result.key_input_column_indices, result.key_column_types);
   return result;
+}
+
+}  // namespace
+
+GlobalGroupbyBitcode emit_global_groupby(std::vector<std::shared_ptr<Expression const>> const& keys,
+                                         std::vector<AggregationNode::Aggregate> const& aggregates,
+                                         std::vector<ColumnDescriptor> const& input_columns,
+                                         std::vector<SizeType> const& preload_columns,
+                                         GlobalGroupbyInputMode input_mode,
+                                         AggregationNode::HashFunction hash_function)
+{
+  return emit_groupby_fragments(
+    keys, aggregates, input_columns, preload_columns, input_mode, hash_function);
+}
+
+GlobalGroupbyBitcode emit_rle_run_aggregate(
+  std::vector<std::shared_ptr<Expression const>> const& keys,
+  std::vector<AggregationNode::Aggregate> const& aggregates,
+  std::vector<ColumnDescriptor> const& input_columns)
+{
+  return emit_groupby_fragments(
+    keys, aggregates, input_columns, {}, GlobalGroupbyInputMode::fold_rle_runs, std::nullopt);
 }
 
 }  // namespace dbcompiler

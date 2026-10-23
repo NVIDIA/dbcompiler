@@ -182,6 +182,7 @@ add_library(dbcompiler
   src/operator/inner_join/probe_output.cpp
   src/operator/outer_join/outer_join.cpp
   src/operator/global_groupby/global_groupby.cpp
+  src/operator/global_groupby/rle_run_aggregate.cpp
   src/operator/group_join/preaggregated_group_join.cpp
   src/operator/group_join/group_join.cpp
   src/operator/groupby_common/helper.cpp
@@ -316,6 +317,7 @@ set(DBCOMPILER_KERNEL_SOURCES
   src/operator/global_groupby/global_groupby_accumulate_kernel_kv.cu
   src/operator/global_groupby/global_groupby_extract_kernel.cu
   src/operator/global_groupby/global_groupby_extract_kernel_kv.cu
+  src/operator/global_groupby/rle_run_aggregate_kernel.cu
   src/operator/group_join/preaggregated_group_join_probe_kernel.cu
   src/operator/group_join/group_join_extract_kernel.cu
   src/operator/group_join/group_join_probe_kernel.cu
@@ -398,6 +400,8 @@ set_kernel_object_paths(GLOBAL_GROUPBY_ACCUMULATE
                         src/operator/global_groupby/global_groupby_accumulate_kernel.cu)
 set_kernel_object_paths(GLOBAL_GROUPBY_ACCUMULATE_KV
                         src/operator/global_groupby/global_groupby_accumulate_kernel_kv.cu)
+set_kernel_object_paths(RLE_RUN_AGGREGATE
+                        src/operator/global_groupby/rle_run_aggregate_kernel.cu)
 set_kernel_object_paths(GLOBAL_GROUPBY_EXTRACT
                         src/operator/global_groupby/global_groupby_extract_kernel.cu)
 set_kernel_object_paths(GLOBAL_GROUPBY_EXTRACT_KV
@@ -466,6 +470,8 @@ target_compile_definitions(dbcompiler PRIVATE
   GLOBAL_GROUPBY_ACCUMULATE_RELOC_PATH="${GLOBAL_GROUPBY_ACCUMULATE_RELOC_PATH}"
   GLOBAL_GROUPBY_ACCUMULATE_KV_LTOIR_PATH="${GLOBAL_GROUPBY_ACCUMULATE_KV_LTOIR_PATH}"
   GLOBAL_GROUPBY_ACCUMULATE_KV_RELOC_PATH="${GLOBAL_GROUPBY_ACCUMULATE_KV_RELOC_PATH}"
+  RLE_RUN_AGGREGATE_LTOIR_PATH="${RLE_RUN_AGGREGATE_LTOIR_PATH}"
+  RLE_RUN_AGGREGATE_RELOC_PATH="${RLE_RUN_AGGREGATE_RELOC_PATH}"
   GLOBAL_GROUPBY_EXTRACT_LTOIR_PATH="${GLOBAL_GROUPBY_EXTRACT_LTOIR_PATH}"
   GLOBAL_GROUPBY_EXTRACT_RELOC_PATH="${GLOBAL_GROUPBY_EXTRACT_RELOC_PATH}"
   GLOBAL_GROUPBY_EXTRACT_KV_LTOIR_PATH="${GLOBAL_GROUPBY_EXTRACT_KV_LTOIR_PATH}"

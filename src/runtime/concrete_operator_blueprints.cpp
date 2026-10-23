@@ -763,6 +763,22 @@ std::unique_ptr<Operator> LocalGroupbyBlueprint::make_operator(
                                                 tile_rows_);
 }
 
+RleRunAggregateBlueprint::RleRunAggregateBlueprint(
+  GlobalGroupbyBitcode bitcode, std::vector<PipelineId> input_storage_dependencies)
+  : key_column_idx_{bitcode.key_input_column_indices.front()},
+    key_types_{std::move(bitcode.key_column_types)},
+    aggregate_types_{std::move(bitcode.final_column_types)},
+    input_storage_dependencies_{std::move(input_storage_dependencies)},
+    code_{std::make_unique<RleRunAggregateCodeContainer>(std::move(bitcode))}
+{
+}
+
+std::unique_ptr<Operator> RleRunAggregateBlueprint::make_operator(RunContext const&) const
+{
+  return std::make_unique<RleRunAggregateOperator>(
+    code_.get(), key_column_idx_, key_types_, aggregate_types_);
+}
+
 GlobalGroupbyBlueprint::GlobalGroupbyBlueprint(GlobalGroupbyBitcode bitcode,
                                                std::vector<PipelineId> input_storage_dependencies,
                                                SizeType cardinality_upper_bound,

@@ -34,6 +34,7 @@
 #include <dbcompiler/operator/result_emitter.hpp>
 #include <dbcompiler/operator/reusable_materialize.hpp>
 #include <dbcompiler/operator/rle_inner_join.hpp>
+#include <dbcompiler/operator/rle_run_aggregate.hpp>
 #include <dbcompiler/operator/rle_semi_join.hpp>
 #include <dbcompiler/operator/semi_join.hpp>
 #include <dbcompiler/operator/singleton_join.hpp>
@@ -594,6 +595,26 @@ class LocalGroupbyBlueprint : public OperatorBlueprint {
   std::vector<DataType> partial_column_types_;
   std::vector<PipelineId> input_storage_dependencies_;
   SizeType tile_rows_;
+};
+
+/// Run-local reduction whose outputs require a subsequent compatible grouped merge.
+class RleRunAggregateBlueprint : public OperatorBlueprint {
+ public:
+  RleRunAggregateBlueprint(GlobalGroupbyBitcode bitcode,
+                           std::vector<PipelineId> input_storage_dependencies);
+  [[nodiscard]] CodeContainer* code_container() override { return code_.get(); }
+  [[nodiscard]] InputRetention input_retention(SizeType) const override
+  { return InputRetention::none; }
+  [[nodiscard]] std::vector<PipelineId> execution_dependencies() const override
+  { return input_storage_dependencies_; }
+  [[nodiscard]] std::unique_ptr<Operator> make_operator(RunContext const&) const override;
+
+ private:
+  SizeType key_column_idx_;
+  std::vector<DataType> key_types_;
+  std::vector<DataType> aggregate_types_;
+  std::vector<PipelineId> input_storage_dependencies_;
+  std::unique_ptr<RleRunAggregateCodeContainer> code_;
 };
 
 class GlobalGroupbyBlueprint : public OperatorBlueprint {

@@ -29,6 +29,7 @@ InnerJoinStrategy = dbcompiler._native.InnerJoinStrategy
 OuterJoinStrategy = dbcompiler._native.OuterJoinStrategy
 GroupJoinStrategy = dbcompiler._native.GroupJoinStrategy
 GroupbyHashFunction = dbcompiler._native.GroupbyHashFunction
+AggregateAlgorithm = dbcompiler._native.AggregateAlgorithm
 
 #: Rows a node stages per bulk copy when it does not ask for a different tile size.
 DEFAULT_PRELOAD_TILE_ROWS = dbcompiler._native.default_preload_tile_rows
@@ -947,16 +948,26 @@ class SingletonJoinNode(PlanNode):
 class AggregationNode(PlanNode):
     """Aggregation over an input plan node, with optional group-by keys and fused predicate.
 
+    ``HASH`` is the default and performs complete aggregation within an instance.
+    ``RLE_RUN`` emits one SUM/COUNT/MIN/MAX value per run and may repeat keys.
+    A consumer must merge partial values before treating them as complete groups.
+    RLE run AVG is not implemented.
+
     ``strategy``, ``use_dict_preagg``, and ``hash_function`` choose how a grouped aggregation is
-    carried out. ``cardinality_upper_bound`` may name a table scan whose catalog row count bounds
+    carried out when ``algorithm=HASH``. ``cardinality_upper_bound`` may name a table scan whose catalog row count bounds
     the number of final groups. These settings affect only cost, never the result. A keyless
-    aggregation lowers to a single reduce and ignores all of them.
+    aggregation lowers to a single reduce and ignores all of them. ``strategy`` is ignored
+    for ``RLE_RUN``.
 
     ``mapping_preload_columns`` stages keys and predicate inputs;
     ``aggregate_preload_columns`` stages aggregate inputs.
     """
 
-    __slots__ = ()
+    __slots__ = ("_algorithm",)
+
+    @property
+    def algorithm(self) -> AggregateAlgorithm:
+        return self._algorithm
 
     def __init__(
         self,
@@ -973,7 +984,9 @@ class AggregationNode(PlanNode):
         mapping_preload_columns: Iterable[str | int] | None = None,
         aggregate_preload_columns: Iterable[str | int] | None = None,
         tile_rows: int = DEFAULT_PRELOAD_TILE_ROWS,
+        algorithm: AggregateAlgorithm = AggregateAlgorithm.HASH,
     ):
+        self._algorithm = algorithm
         aggregate_list = list(aggregates)
         key_list = list(keys)
         if cardinality_upper_bound is not None and not isinstance(
@@ -1026,6 +1039,7 @@ class AggregationNode(PlanNode):
                     input, aggregate_preload_columns, "aggregate_preload_columns"
                 ),
                 _validate_tile_rows(tile_rows),
+                algorithm,
             ),
             [OutputColumn(key.name, key.data_type) for key in key_list]
             + [

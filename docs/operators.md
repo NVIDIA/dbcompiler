@@ -27,6 +27,27 @@ After the source is exhausted, the driver visits operators from source to sink. 
 
 Every operator's `execute()` must tolerate the concurrency with which its pipeline is driven. Multi-thread execution may call source, streaming, and sink operators concurrently on distinct streams. After all worker streams complete, `drain()` and `finalize()` run serially on the main stream. Each method is synchronous to its calling thread.
 
+## Encoded run reduction
+
+A grouped aggregation with a dense RLE key can reduce each encoded run into one key and its aggregate values before hashing. Each thread owns a run's state, so this streaming step needs no hash table or atomic updates. A standalone aggregation then merges these rows in its normal hash table, preserving one result per key across all runs and chunks. HAVING remains a separate filter on the complete result.
+
+Plans explicitly select run reduction through `AggregationNode` parameters. A single-path plan uses `rle_run → hash`; a distributed plan uses `rle_run → hash shuffle → hash`. Lowering executes these nodes without inserting, removing, or choosing aggregation stages. The compressed Q18 Python plans spell out these physical choices as the output a future optimizer could produce. They do not assume unique run keys or disjoint partitions, and the multi-path plan is the same for one or multiple GPUs.
+
+Run reduction requires one non-nullable fixed-width dense RLE key that supports the existing packed-key representation. Run ends must use plain encoding. The hash implementation `strategy` does not apply to run reduction. It supports `SUM`, `COUNT`, `MIN`, and `MAX` without an input predicate, provided their expressions do not read the RLE key. Unsupported input layouts and run AVG throw `NotImplementedError` instead of falling back to hash aggregation.
+
+`AggregationNode` selects how rows are combined through its algorithm:
+
+| Algorithm | Contract |
+|---|---|
+| `hash` | Default. Combine equal grouping keys across all input chunks within this execution instance. `GroupbyStrategy` selects the hash implementation. |
+| `rle_run` | Emit one aggregate row per encoded key run. Equal keys in separate runs remain separate. |
+
+The plan author or future optimizer must merge run results before treating them as complete groups: use SUM for run SUM or COUNT values, MIN for run MIN, and MAX for run MAX. A hash node evaluates these expressions normally; it does not infer a merge function from the preceding node. A distributed plan still needs key partitioning or a gather/merge to establish global uniqueness.
+
+Python selects run reduction with `algorithm=dbc.AggregateAlgorithm.RLE_RUN` and the merge with `algorithm=dbc.AggregateAlgorithm.HASH`. This change does not implement an optimizer or cost model. Repeated keys spread across many runs can increase shuffle volume compared with hashing locally, and very long runs may offer insufficient parallelism.
+
+The run operator follows the same compilation model as the other aggregation operators: CMake builds `rle_run_aggregate_kernel.cu` into LTO IR and relocatable objects, and runtime linking combines the selected object with the LLVM-generated `aggregate_run` function. The kernel assigns runs to threads. The generated function allocates typed private state whose size is determined at compile time by the query's aggregate layout, then writes the key and aggregate values.
+
 ## Column pointer passing
 
 There are two column-addressing ABIs, and they index differently. The dual-index kernels take a `ColumnLayout` by value, whose arrays are indexed by **slot**: a column contributes only the slots it needs, so there is no stride to multiply by and the host resolves every index through `make_slot_map` (see [JIT](jit.md)). Everything below is the other ABI, the interleaved pointer array, which is unaffected by that and stays four entries per column.

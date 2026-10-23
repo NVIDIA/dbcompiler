@@ -57,8 +57,11 @@ struct LocalGroupbyBitcode {
  * @brief Assembled GLOBAL-phase groupby code + metadata. Same shape as the local variant but
  * `aggregate_extract` writes finals and there is no filter. `aggregate_update` behavior is chosen
  * by `input_mode`. `final_column_types` are the final output's aggregate columns.
+ * Independent run aggregation populates only `run_source` and metadata. Its aggregate columns
+ * contain per-run values rather than complete groups.
  */
 struct GlobalGroupbyBitcode {
+  NvvmSource run_source;         ///< Defines `aggregate_run` only for independent run aggregation.
   NvvmSource hasher_source;      ///< Defines `row_hash`.
   NvvmSource comparator_source;  ///< Defines 32-bit `row_equal`.
   NvvmSource row_pack_source;    ///< Defines `row_pack` when the query enables packed keys.
@@ -182,5 +185,18 @@ enum class GlobalGroupbyInputMode {
   std::vector<SizeType> const& preload_columns,
   GlobalGroupbyInputMode input_mode,
   AggregationNode::HashFunction hash_function = AggregationNode::HashFunction::xxhash32);
+
+/**
+ * @brief Emits fragments that produce one aggregate row per dense RLE key run.
+ *
+ * The key must be one non-nullable, packable column with plain run ends. Aggregate expressions
+ * must not read the key, and AVG is not supported. Equal keys in different runs remain separate.
+ * Only `run_source` and metadata are populated. The generated function owns a private state,
+ * reduces one run without atomics, and writes its key and aggregate values to the output row.
+ */
+[[nodiscard]] GlobalGroupbyBitcode emit_rle_run_aggregate(
+  std::vector<std::shared_ptr<Expression const>> const& keys,
+  std::vector<AggregationNode::Aggregate> const& aggregates,
+  std::vector<ColumnDescriptor> const& input_columns);
 
 }  // namespace dbcompiler

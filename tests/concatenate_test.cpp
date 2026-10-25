@@ -18,9 +18,10 @@
 #include <dbcompiler/table/table.hpp>
 #include <dbcompiler/types.hpp>
 
-#include <rmm/cuda_stream_view.hpp>
 #include <rmm/device_buffer.hpp>
 #include <rmm/resource_ref.hpp>
+
+#include <cuda/stream_ref>
 
 #include <gtest/gtest.h>
 

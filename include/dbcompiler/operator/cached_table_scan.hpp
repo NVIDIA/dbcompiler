@@ -20,8 +20,9 @@
 #include <dbcompiler/table/table.hpp>
 #include <dbcompiler/types.hpp>
 
-#include <rmm/cuda_stream_view.hpp>
 #include <rmm/resource_ref.hpp>
+
+#include <cuda/stream_ref>
 
 #include <array>
 #include <cstdint>
@@ -119,11 +120,11 @@ class CachedTableScanOperator : public Operator {
    */
   OperatorState execute(std::unique_ptr<Table> input,
                         std::unique_ptr<Table>& output,
-                        rmm::cuda_stream_view stream,
+                        cuda::stream_ref stream,
                         rmm::device_async_resource_ref mr) override;
 
   /// Releases each worker's final streaming pins.
-  void finalize(rmm::cuda_stream_view stream, rmm::device_async_resource_ref mr) override;
+  void finalize(cuda::stream_ref stream, rmm::device_async_resource_ref mr) override;
 
  private:
   std::vector<Table const*> partitions_;

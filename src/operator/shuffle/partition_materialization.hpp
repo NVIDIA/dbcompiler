@@ -14,9 +14,10 @@
 
 #include "partition_metadata.hpp"
 
-#include <rmm/cuda_stream_view.hpp>
 #include <rmm/device_uvector.hpp>
 #include <rmm/resource_ref.hpp>
+
+#include <cuda/stream_ref>
 
 #include <memory>
 #include <span>
@@ -30,7 +31,7 @@ class Table;
 /// Whole-stream decoding and RLE resolution can be reused across all output partitions.
 /// Random-access codecs stay compressed. Shared position-list descriptors keep their encoding.
 void prepare_partition_input(Table& input,
-                             rmm::cuda_stream_view stream,
+                             cuda::stream_ref stream,
                              rmm::device_async_resource_ref mr);
 
 /// Materializes dense, owning partitions from packed row routing and per-batch output ranges.
@@ -42,7 +43,7 @@ void prepare_partition_input(Table& input,
   rmm::device_uvector<BatchPartitionRange> batch_ranges,
   rmm::device_uvector<SizeType> batch_partition_counts,
   rmm::device_uvector<SizeType> partition_counts,
-  rmm::cuda_stream_view stream,
+  cuda::stream_ref stream,
   rmm::device_async_resource_ref mr);
 
 /// Creates a dense output partition from a nonempty logical row range prepared for random reads.
@@ -52,7 +53,7 @@ void prepare_partition_input(Table& input,
   Table const& input,
   SizeType start,
   SizeType count,
-  rmm::cuda_stream_view stream,
+  cuda::stream_ref stream,
   rmm::device_async_resource_ref mr,
   std::span<SizeType const> borrowed_columns = {});
 

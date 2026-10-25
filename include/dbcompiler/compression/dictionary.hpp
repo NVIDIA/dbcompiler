@@ -15,10 +15,11 @@
 #include <dbcompiler/table/column.hpp>
 #include <dbcompiler/types.hpp>
 
-#include <rmm/cuda_stream_view.hpp>
 #include <rmm/device_buffer.hpp>
 #include <rmm/device_uvector.hpp>
 #include <rmm/resource_ref.hpp>
+
+#include <cuda/stream_ref>
 
 #include <memory>
 
@@ -54,7 +55,7 @@ struct DictionaryEncoding {
  * @throw NotImplementedError if the column's fixed-width representation is not 4 or 8 bytes.
  */
 [[nodiscard]] DictionaryEncoding encode_dictionary(Column const& column,
-                                                   rmm::cuda_stream_view stream,
+                                                   cuda::stream_ref stream,
                                                    rmm::device_async_resource_ref mr);
 
 /**
@@ -69,6 +70,6 @@ struct DictionaryEncoding {
  * @param[in] stream     CUDA stream the gather kernel + allocations run on.
  * @param[in] mr         Device memory resource for the new buffers.
  */
-void build_dict(Column* col, rmm::cuda_stream_view stream, rmm::device_async_resource_ref mr);
+void build_dict(Column* col, cuda::stream_ref stream, rmm::device_async_resource_ref mr);
 
 }  // namespace dbcompiler

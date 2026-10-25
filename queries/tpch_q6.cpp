@@ -38,9 +38,9 @@ where
 #include <dbcompiler/runtime/execute.hpp>
 #include <dbcompiler/types.hpp>
 
-#include <rmm/cuda_stream_view.hpp>
 #include <rmm/resource_ref.hpp>
 
+#include <cuda/stream_ref>
 #include <cuda_runtime.h>
 
 #include <chrono>
@@ -160,7 +160,7 @@ int main(int argc, char** argv)
   if (!cmd_arguments) { return 1; }
 
   // Force the primary CUDA context to initialize before any driver-API calls for LTOIRModule.
-  rmm::cuda_stream_view stream = rmm::cuda_stream_default;
+  cuda::stream_ref stream{cudaStream_t{nullptr}};
   dbcompiler::queries::MemoryResources memory_resources =
     dbcompiler::queries::make_query_mr(cmd_arguments->input_location);
   rmm::device_async_resource_ref mr         = memory_resources.scratch;
@@ -192,7 +192,7 @@ int main(int argc, char** argv)
                                            stream,
                                            mr,
                                            storage_mr);
-  stream.synchronize();
+  stream.sync();
 
   // 2. JIT compile the four aggregate fragments and the filter predicate.
   dbcompiler::initialize_nvrtc_compiler();
@@ -217,7 +217,7 @@ int main(int argc, char** argv)
     dbcompiler::queries::execute_pipeline(
       pipeline_ops, cmd_arguments->num_threads, stream, *memory_resources.runtime);
     result = reduce.release_result();
-    stream.synchronize();
+    stream.sync();
   });
 
   dbcompiler::queries::write_table_to_parquet(

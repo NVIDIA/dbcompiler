@@ -115,7 +115,7 @@ Execution dependencies and retained provenance continue to protect borrowed sour
 
 ## Host placement and scan work
 
-`GPURuntime` records its nearby CPU node and shares a `NumaNodeRuntime` with other enabled GPUs near that node. The node runtime owns host table storage, pinned staging, and an optional I/O cache. Pools are created on first use. The host-table pool reserves a fixed capacity on that node, defaulting to 80% of the node's RAM. `DBCOMPILER_HOST_POOL_BYTES` overrides that capacity separately for each node.
+`GPURuntime::create_group` creates one `NumaNodeRuntime` for each CPU node nearest a selected GPU and shares it among the GPUs near that node. The node runtime owns host table storage, pinned staging, and an optional I/O cache. Pools are created on first use. The host-table pool reserves a fixed capacity on that node, defaulting to 80% of the node's RAM. `DBCOMPILER_HOST_POOL_BYTES` overrides that capacity separately for each node.
 
 The I/O cache and temporary staging buffers share a pinned pool that grows on demand on its owning node. `NumaNodeRuntimeOptions::staging_pool_bytes` sets its initial size, defaulting to the smaller of 8 GiB and 10% of the node's RAM. Cache retention has an independent eviction budget of 48 GiB per node by default. `DBCOMPILER_IO_CACHE_BYTES` overrides that budget for each node, and zero disables eviction. The cache budget is not limited by the pool's initial size.
 

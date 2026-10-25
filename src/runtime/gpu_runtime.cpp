@@ -25,10 +25,13 @@
 #include <rmm/mr/pool_memory_resource.hpp>
 
 #include <map>
+#include <optional>
 #include <string_view>
 
 namespace dbcompiler {
+
 namespace {
+
 std::shared_ptr<NumaNodeRuntime> make_host_runtime(MachineTopology const& topology,
                                                    GPUDeviceId device,
                                                    NumaNodeRuntimeOptions options)
@@ -40,11 +43,17 @@ std::shared_ptr<NumaNodeRuntime> make_host_runtime(MachineTopology const& topolo
   }
   throw NotImplementedError{"GPU affinity does not identify a CPU NUMA node"};
 }
+
+DevicePoolKind resolve_pool_kind(DevicePoolKind requested, bool cache_enabled)
+{
+  if (requested != DevicePoolKind::automatic) { return requested; }
+  return cache_enabled ? DevicePoolKind::cuda_async : DevicePoolKind::rmm;
+}
+
 }  // namespace
 
 struct GPURuntime::Impl {
-  using CacheEvictingResource =
-    rmm::mr::failure_callback_resource_adaptor<rmm::mr::device_memory_resource>;
+  using CacheEvictingResource = rmm::mr::failure_callback_resource_adaptor<>;
 
   Impl(GPUDeviceId device,
        GPURuntimeOptions const& options,
@@ -59,19 +68,20 @@ struct GPURuntime::Impl {
       options.pool_bytes > 0 ? options.pool_bytes
                              : percent_of_total_device_memory(options.pool_percent_of_total_memory);
     cache_enabled = options.device_cache_percent_of_pool > 0;
-    if (options.use_rmm_pool.value_or(!cache_enabled)) {
-      cuda_mr = std::make_unique<rmm::mr::cuda_memory_resource>();
-      pool_mr = std::make_unique<rmm::mr::pool_memory_resource<rmm::mr::cuda_memory_resource>>(
-        cuda_mr.get(), pool_bytes, pool_bytes);
-    } else {
-      pool_mr = std::make_unique<CappedCudaAsyncMemoryResource>(pool_bytes);
-    }
     DeviceInputCacheConfig cache_config;
     cache_config.budget_bytes = pool_bytes / 100 * options.device_cache_percent_of_pool;
     cache_config.minimum_failure_eviction_bytes = pool_bytes / 5;
     input_cache                                 = std::make_unique<DeviceInputCache>(cache_config);
-    device_mr                                   = std::make_unique<CacheEvictingResource>(
-      pool_mr.get(), &evict_on_allocation_failure, input_cache.get());
+    // The adaptor shares ownership of its upstream pool.
+    if (resolve_pool_kind(options.pool_kind, cache_enabled) == DevicePoolKind::rmm) {
+      device_mr.emplace(
+        rmm::mr::pool_memory_resource{rmm::mr::cuda_memory_resource{}, pool_bytes, pool_bytes},
+        &evict_on_allocation_failure,
+        input_cache.get());
+    } else {
+      async_pool.emplace(pool_bytes);
+      device_mr.emplace(*async_pool, &evict_on_allocation_failure, input_cache.get());
+    }
     input_cache->bind_memory_resource(*device_mr);
   }
 
@@ -86,9 +96,18 @@ struct GPURuntime::Impl {
 
   MachineTopology topology;
   std::mutex execution_mutex;
-  std::unique_ptr<rmm::mr::cuda_memory_resource> cuda_mr;
-  std::unique_ptr<rmm::mr::device_memory_resource> pool_mr;
-  std::unique_ptr<CacheEvictingResource> device_mr;
+  // Set when the runtime uses a CUDA async pool, whose peer access is granted per pool.
+  std::optional<CudaAsyncMemoryResource> async_pool;
+  // Whether or not the cache is enabled, device_mr always wraps the pool in CacheEvictingResource.
+  // What the wrapper does when the cache is disabled:
+  // - A successful allocation passes straight through to the pool.
+  // - A failed allocation happens when the pool throws rmm::out_of_memory. The adaptor then calls
+  // evict_on_allocation_failure, which locks the cache's mutex and runs evict_at_least. With an
+  // empty cache, that loop finds nothing to evict and returns false. The adaptor then rethrows the
+  // original out_of_memory, so callers see the same error they would get from the pool without the
+  // wrapper.
+  // So the behavior matches the unwrapped pool, and the overhead should be negligible.
+  std::optional<CacheEvictingResource> device_mr;
   rmm::cuda_stream stream;
   ExecutionWorkers workers;
   std::unique_ptr<DeviceInputCache> input_cache;
@@ -104,12 +123,9 @@ GPURuntime::GPURuntime(GPUDeviceId device,
   DBCOMPILER_CUDA_TRY(cudaFree(nullptr));
   initialize_jit_compiler();
   MachineTopology const topology = MachineTopology::discover();
-  if (host_runtime_ == nullptr) {
-    host_runtime_ = make_host_runtime(topology, device, options.host_options);
-  } else {
-    DBCOMPILER_EXPECTS(topology.host_node(device) == host_runtime_->node(),
-                       "GPURuntime: host runtime is not near its GPU");
-  }
+  DBCOMPILER_EXPECTS(
+    host_runtime_ == nullptr || topology.host_node(device) == host_runtime_->node(),
+    "GPURuntime: host runtime is not near its GPU");
   impl_ =
     std::make_unique<Impl>(device,
                            options,
@@ -125,7 +141,9 @@ GPURuntime::~GPURuntime()
 }
 
 std::vector<std::shared_ptr<GPURuntime>> GPURuntime::create_group(
-  std::span<GPUDeviceId const> devices, GPURuntimeOptions const& options)
+  std::span<GPUDeviceId const> devices,
+  GPURuntimeOptions const& options,
+  NumaNodeRuntimeOptions const& host_options)
 {
   MachineTopology const topology = MachineTopology::discover();
   topology.require_mutual_peer_access(devices);
@@ -145,7 +163,7 @@ std::vector<std::shared_ptr<GPURuntime>> GPURuntime::create_group(
     std::shared_ptr<NumaNodeRuntime> host;
     if (auto const home = topology.host_node(device)) {
       auto& shared = host_runtimes[home->value];
-      if (shared == nullptr) { shared = make_host_runtime(topology, device, options.host_options); }
+      if (shared == nullptr) { shared = make_host_runtime(topology, device, host_options); }
       host = shared;
     }
     runtimes.push_back(std::make_shared<GPURuntime>(device, options, std::move(host)));
@@ -153,9 +171,8 @@ std::vector<std::shared_ptr<GPURuntime>> GPURuntime::create_group(
   // Pool permissions belong to each allocation pool. cudaDeviceEnablePeerAccess alone does not
   // grant access to CUDA async pools. Traditional cudaMalloc-backed pools use device peer access.
   for (auto const& runtime : runtimes) {
-    if (CappedCudaAsyncMemoryResource* async_pool =
-          dynamic_cast<CappedCudaAsyncMemoryResource*>(runtime->impl_->pool_mr.get())) {
-      async_pool->enable_access(devices);
+    if (runtime->impl_->async_pool.has_value()) {
+      runtime->impl_->async_pool->enable_access(devices);
     } else {
       for (GPUDeviceId reader : devices) {
         if (reader == runtime->device()) { continue; }
@@ -178,9 +195,8 @@ std::vector<std::shared_ptr<GPURuntime>> GPURuntime::create_group(
 
 MachineTopology const& GPURuntime::topology() const { return impl_->topology; }
 
-rmm::cuda_stream_view GPURuntime::stream() const { return impl_->stream.view(); }
+cuda::stream_ref GPURuntime::stream() const { return impl_->stream; }
 rmm::device_async_resource_ref GPURuntime::mr() const { return *impl_->device_mr; }
-rmm::mr::device_memory_resource* GPURuntime::mr_ptr() const { return impl_->device_mr.get(); }
 DeviceInputCache* GPURuntime::input_cache() const
 { return impl_->cache_enabled ? impl_->input_cache.get() : nullptr; }
 DeviceInputCacheStats GPURuntime::cache_stats() const { return impl_->input_cache->stats(); }

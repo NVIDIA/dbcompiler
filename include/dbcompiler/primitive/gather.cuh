@@ -19,7 +19,7 @@
 #include <dbcompiler/types.hpp>
 #include <dbcompiler/utilities/helper.hpp>
 
-#include <rmm/cuda_stream_view.hpp>
+#include <cuda/stream_ref>
 
 namespace dbcompiler::detail {
 
@@ -135,13 +135,12 @@ void launch_gather(ValueReader values,
                    PositionReader positions,
                    T* output,
                    SizeType num_rows,
-                   rmm::cuda_stream_view stream)
+                   cuda::stream_ref stream)
 {
   if (num_rows == 0) { return; }
   constexpr SizeType block_size = 128;
   SizeType const grid_size      = divide_round_up(num_rows, block_size);
-  gather_kernel<T>
-    <<<grid_size, block_size, 0, stream.value()>>>(values, positions, output, num_rows);
+  gather_kernel<T><<<grid_size, block_size, 0, stream.get()>>>(values, positions, output, num_rows);
 }
 
 }  // namespace dbcompiler::detail

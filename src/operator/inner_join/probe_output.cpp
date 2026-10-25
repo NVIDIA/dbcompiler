@@ -25,7 +25,7 @@ std::unique_ptr<Table> compose_probe_output(std::unique_ptr<Table> probe_input,
                                             rmm::device_uvector<SizeType> probe_indices,
                                             rmm::device_uvector<SizeType> build_indices,
                                             JoinBuildConcatenateOperator const& build,
-                                            rmm::cuda_stream_view stream,
+                                            cuda::stream_ref stream,
                                             rmm::device_async_resource_ref mr)
 {
   SizeType const num_matched = static_cast<SizeType>(probe_indices.size());

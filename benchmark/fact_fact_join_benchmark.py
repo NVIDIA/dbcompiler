@@ -111,7 +111,8 @@ def main():
     if min(instances, threads) < len(args.gpus):
         parser.error("instances and threads must be at least the GPU count")
 
-    session = dbc.Session(gpus=args.gpus, device_cache_percent_of_pool=0, use_rmm_pool=False)
+    session = dbc.Session(gpus=args.gpus, device_cache_percent_of_pool=0,
+                          pool_kind=dbc.DevicePoolKind.CUDA_ASYNC)
     with tempfile.TemporaryDirectory(prefix="fact-fact-") as directory:
         build_schema = load_input(session, "build", args.build_rows,
                                   args.build_rows // args.fanout, args, Path(directory))

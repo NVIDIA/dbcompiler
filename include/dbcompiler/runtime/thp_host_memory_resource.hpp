@@ -14,10 +14,10 @@
 
 #include <dbcompiler/runtime/memory_location.hpp>
 
-#include <rmm/cuda_stream_view.hpp>
-#include <rmm/mr/device_memory_resource.hpp>
+#include <rmm/aligned.hpp>
 
 #include <cuda/memory_resource>
+#include <cuda/stream_ref>
 
 #include <cstddef>
 
@@ -45,7 +45,7 @@ namespace dbcompiler {
  * This resource requires Unified Virtual Addressing (UVA) so that allocations are valid on the
  * device at the same address as on the host.
  */
-class THPHostMemoryResource final : public rmm::mr::device_memory_resource {
+class THPHostMemoryResource final {
  public:
   /**
    * @brief Constructs a device-accessible host memory resource with THP.
@@ -73,7 +73,7 @@ class THPHostMemoryResource final : public rmm::mr::device_memory_resource {
                                  std::size_t huge_page_size = 0,
                                  bool force_registration    = false);
 
-  ~THPHostMemoryResource() override                              = default;
+  ~THPHostMemoryResource()                                       = default;
   THPHostMemoryResource(THPHostMemoryResource const&)            = default;
   THPHostMemoryResource(THPHostMemoryResource&&)                 = default;
   THPHostMemoryResource& operator=(THPHostMemoryResource const&) = default;
@@ -84,14 +84,48 @@ class THPHostMemoryResource final : public rmm::mr::device_memory_resource {
    */
   [[nodiscard]] std::size_t huge_page_size() const { return huge_page_size_; }
 
+  /**
+   * @brief Allocates host memory that is ready for use on return, so `stream` is not used.
+   *
+   * Allocations start on a huge-page boundary, which satisfies any `alignment` up to the huge-page
+   * size.
+   *
+   * @throw LogicError if `alignment` is not a power of two or exceeds the huge-page size.
+   */
+  [[nodiscard]] void* allocate(cuda::stream_ref stream,
+                               std::size_t bytes,
+                               std::size_t alignment = rmm::CUDA_ALLOCATION_ALIGNMENT);
+
+  /**
+   * @brief Releases memory after work already enqueued on `stream` has finished.
+   */
+  void deallocate(cuda::stream_ref stream,
+                  void* ptr,
+                  std::size_t bytes,
+                  std::size_t alignment = rmm::CUDA_ALLOCATION_ALIGNMENT) noexcept;
+
+  /**
+   * @brief Allocates host memory. See `allocate`.
+   */
+  [[nodiscard]] void* allocate_sync(std::size_t bytes,
+                                    std::size_t alignment = rmm::CUDA_ALLOCATION_ALIGNMENT);
+
+  /**
+   * @brief Releases memory immediately. No device work may still be using it.
+   */
+  void deallocate_sync(void* ptr,
+                       std::size_t bytes,
+                       std::size_t alignment = rmm::CUDA_ALLOCATION_ALIGNMENT) noexcept;
+
+  /**
+   * @brief Returns whether memory from either resource can be released by the other.
+   *
+   * Release needs the same registration mode and huge-page size so it unregisters and unmaps
+   * exactly the allocated region. The NUMA node does not matter.
+   */
+  [[nodiscard]] bool operator==(THPHostMemoryResource const& other) const noexcept;
+
  private:
-  void* do_allocate(std::size_t bytes, rmm::cuda_stream_view stream) override;
-
-  void do_deallocate(void* ptr, std::size_t bytes, rmm::cuda_stream_view stream) noexcept override;
-
-  [[nodiscard]] bool do_is_equal(
-    rmm::mr::device_memory_resource const& other) const noexcept override;
-
   /**
    * @brief Enables the `cuda::mr::device_accessible` property.
    */

@@ -14,10 +14,11 @@
 
 #include <dbcompiler/runtime/memory_location.hpp>
 
-#include <rmm/cuda_stream_view.hpp>
 #include <rmm/device_buffer.hpp>
 #include <rmm/mr/per_device_resource.hpp>
 #include <rmm/resource_ref.hpp>
+
+#include <cuda/stream_ref>
 
 #include <cstddef>
 #include <memory>
@@ -149,11 +150,11 @@ class Buffer {
    * buffer. The caller orders producer writes before the copy and retains the source storage and
    * its resource until the stream has finished reading it.
    */
-  [[nodiscard]] Buffer copy(rmm::cuda_stream_view stream, rmm::device_async_resource_ref mr) const;
+  [[nodiscard]] Buffer copy(cuda::stream_ref stream, rmm::device_async_resource_ref mr) const;
 
   /// Copies using the supplied transport. stream must match the context's allocation ordering.
   /// The caller retains this buffer and its resource until the context has finished reading it.
-  [[nodiscard]] Buffer copy(rmm::cuda_stream_view stream,
+  [[nodiscard]] Buffer copy(cuda::stream_ref stream,
                             rmm::device_async_resource_ref mr,
                             BufferTransport const& transport,
                             TransferContext const& context) const;
@@ -165,7 +166,7 @@ class Buffer {
    * as a pending `copy` on `stream`. No-op for non-owning and empty buffers, which have no
    * storage to release.
    */
-  void set_stream(rmm::cuda_stream_view stream)
+  void set_stream(cuda::stream_ref stream)
   {
     if (storage_) { storage_->set_stream(stream); }
   }
@@ -180,7 +181,7 @@ class Buffer {
   /// Orders imminent destruction of owned storage after reads submitted on stream.
   /// Keeps a remote GPU allocation's deallocation on its original GPU stream. Directly owned
   /// host storage is drained before release. Borrowed buffers are unaffected.
-  void order_release_after(rmm::cuda_stream_view stream);
+  void order_release_after(cuda::stream_ref stream);
 
  private:
   std::unique_ptr<rmm::device_buffer> storage_;  ///< nullptr <-> non-owning.

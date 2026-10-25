@@ -28,6 +28,7 @@
 #include <dbcompiler/utilities/device.hpp>
 #include <dbcompiler/utilities/helper.hpp>
 
+#include <rmm/aligned.hpp>
 #include <rmm/cuda_stream.hpp>
 #include <rmm/mr/callback_memory_resource.hpp>
 
@@ -89,8 +90,10 @@ class ShuffleTest : public ::testing::Test {
     GPURuntimeOptions options;
     options.pool_bytes                   = std::size_t{128} << 20;
     options.device_cache_percent_of_pool = 10;
-    options.host_options                 = {std::size_t{1} << 30, std::size_t{1} << 30};
-    runtimes_ = GPURuntime::create_group(std::array{GPUDeviceId{0}, GPUDeviceId{1}}, options);
+    NumaNodeRuntimeOptions const host_options{.host_pool_bytes    = std::size_t{1} << 30,
+                                              .staging_pool_bytes = std::size_t{1} << 30};
+    runtimes_ =
+      GPURuntime::create_group(std::array{GPUDeviceId{0}, GPUDeviceId{1}}, options, host_options);
   }
 
   void TearDown() override
@@ -114,7 +117,7 @@ class ShuffleTest : public ::testing::Test {
     } else {
       storage = std::make_unique<rmm::device_buffer>(
         values.data(), values.size() * sizeof(int), runtime->stream(), runtime->mr());
-      runtime->stream().synchronize();
+      runtime->stream().sync();
     }
     std::vector<std::unique_ptr<Column>> columns;
     columns.push_back(std::make_unique<Column>(
@@ -248,7 +251,7 @@ class BufferedShuffleTest : public dbcompiler::test::TestWithRmm {
     rmm::device_uvector<SizeType> batch_counts(num_batches, stream(), mr());
     rmm::device_uvector<SizeType> partition_counts(num_partitions, stream(), mr());
     DBCOMPILER_CUDA_TRY(cudaMemsetAsync(
-      partition_counts.data(), 0, num_partitions * sizeof(SizeType), stream().value()));
+      partition_counts.data(), 0, num_partitions * sizeof(SizeType), stream().get()));
     SizeType* row_metadata_ptr            = row_metadata.data();
     BatchPartitionRange* batch_ranges_ptr = batch_ranges.data();
     SizeType* batch_counts_ptr            = batch_counts.data();
@@ -269,15 +272,15 @@ class BufferedShuffleTest : public dbcompiler::test::TestWithRmm {
                                      1,
                                      1,
                                      static_cast<unsigned int>(layout.tile_buffer_bytes),
-                                     stream().value(),
+                                     stream().get(),
                                      arguments,
                                      nullptr));
     DBCOMPILER_CUDA_TRY(cudaMemcpyAsync(metadata.data(),
                                         row_metadata.data(),
                                         metadata.size() * sizeof(SizeType),
                                         cudaMemcpyDeviceToHost,
-                                        stream().value()));
-    stream().synchronize();
+                                        stream().get()));
+    stream().sync();
     for (SizeType& packed : metadata) {
       packed = unpack_partition(packed);
     }
@@ -397,7 +400,7 @@ TEST_F(BufferedShuffleTest, MetadataStoresGlobalPartitionIdsAndSharedPositions)
     rmm::device_uvector<SizeType> batch_partition_counts(num_batches, stream(), mr());
     rmm::device_uvector<SizeType> partition_counts(num_partitions, stream(), mr());
     DBCOMPILER_CUDA_TRY(cudaMemsetAsync(
-      partition_counts.data(), 0, num_partitions * sizeof(SizeType), stream().value()));
+      partition_counts.data(), 0, num_partitions * sizeof(SizeType), stream().get()));
     SizeType* row_metadata_ptr            = row_metadata.data();
     BatchPartitionRange* batch_ranges_ptr = batch_ranges.data();
     SizeType* batch_partition_counts_ptr  = batch_partition_counts.data();
@@ -418,7 +421,7 @@ TEST_F(BufferedShuffleTest, MetadataStoresGlobalPartitionIdsAndSharedPositions)
                                      1,
                                      1,
                                      0,
-                                     stream().value(),
+                                     stream().get(),
                                      arguments,
                                      nullptr));
     std::vector<SizeType> host_metadata(num_rows);
@@ -426,8 +429,8 @@ TEST_F(BufferedShuffleTest, MetadataStoresGlobalPartitionIdsAndSharedPositions)
                                         row_metadata.data(),
                                         host_metadata.size() * sizeof(SizeType),
                                         cudaMemcpyDeviceToHost,
-                                        stream().value()));
-    stream().synchronize();
+                                        stream().get()));
+    stream().sync();
     std::vector<unsigned int> shared_occurrences(num_rows, 0);
     for (SizeType row_idx = 0; row_idx < num_rows; ++row_idx) {
       EXPECT_EQ(unpack_partition(host_metadata[row_idx]), expected[row_idx]);
@@ -836,13 +839,13 @@ TEST_F(BufferedShuffleTest, SplitShuffleDecodesValueStreamsOncePerChunk)
       SizeType full_decode_allocations = 0;
       rmm::device_async_resource_ref upstream = mr();
       rmm::mr::callback_memory_resource counted_resource{
-        [&](std::size_t bytes, rmm::cuda_stream_view allocation_stream, void*) {
+        [&](std::size_t bytes, cuda::stream_ref allocation_stream, void*) {
           // RMM may round allocations up for alignment, and delta decode adds tail padding.
           if (bytes >= decoded_bytes && bytes < decoded_bytes + 256) { ++full_decode_allocations; }
-          return upstream.allocate(allocation_stream, bytes);
+          return upstream.allocate(allocation_stream, bytes, rmm::CUDA_ALLOCATION_ALIGNMENT);
         },
-        [&](void* pointer, std::size_t bytes, rmm::cuda_stream_view allocation_stream, void*) {
-          upstream.deallocate(allocation_stream, pointer, bytes);
+        [&](void* pointer, std::size_t bytes, cuda::stream_ref allocation_stream, void*) {
+          upstream.deallocate(allocation_stream, pointer, bytes, rmm::CUDA_ALLOCATION_ALIGNMENT);
         }};
       auto state = std::make_shared<RecordedPublicationState>(num_receivers);
       SplitShuffleSinkOperator split{num_receivers, std::make_unique<RecordedPublication>(state)};
@@ -853,7 +856,7 @@ TEST_F(BufferedShuffleTest, SplitShuffleDecodesValueStreamsOncePerChunk)
       std::unique_ptr<Table> output;
       split.execute(dbcompiler::test::make_table(std::move(columns)), output, stream(), mr());
       split.finalize(stream(), counted_resource);
-      stream().synchronize();
+      stream().sync();
       EXPECT_EQ(full_decode_allocations, 1);
       SizeType source_row = 0;
       for (auto const& chunks : state->chunks) {
@@ -890,12 +893,12 @@ TEST_F(BufferedShuffleTest, SplitShuffleReadsRangesWithoutAllocatingRowIndices)
     SizeType column_sized_allocations       = 0;
     rmm::device_async_resource_ref upstream = mr();
     rmm::mr::callback_memory_resource counted_resource{
-      [&](std::size_t bytes, rmm::cuda_stream_view allocation_stream, void*) {
+      [&](std::size_t bytes, cuda::stream_ref allocation_stream, void*) {
         if (bytes >= column_bytes && bytes < column_bytes + 256) { ++column_sized_allocations; }
-        return upstream.allocate(allocation_stream, bytes);
+        return upstream.allocate(allocation_stream, bytes, rmm::CUDA_ALLOCATION_ALIGNMENT);
       },
-      [&](void* pointer, std::size_t bytes, rmm::cuda_stream_view allocation_stream, void*) {
-        upstream.deallocate(allocation_stream, pointer, bytes);
+      [&](void* pointer, std::size_t bytes, cuda::stream_ref allocation_stream, void*) {
+        upstream.deallocate(allocation_stream, pointer, bytes, rmm::CUDA_ALLOCATION_ALIGNMENT);
       }};
     auto state = std::make_shared<RecordedPublicationState>(1);
     SplitShuffleSinkOperator split{1, std::make_unique<RecordedPublication>(state)};
@@ -908,7 +911,7 @@ TEST_F(BufferedShuffleTest, SplitShuffleReadsRangesWithoutAllocatingRowIndices)
     std::unique_ptr<Table> output;
     split.execute(dbcompiler::test::make_table(std::move(columns)), output, stream(), mr());
     split.finalize(stream(), counted_resource);
-    stream().synchronize();
+    stream().sync();
     EXPECT_EQ(column_sized_allocations, kind == CodecKind::plain ? 0 : 1);
     ASSERT_EQ(state->chunks[0].size(), 1);
     Column const* column = state->chunks[0][0]->column(0);
@@ -936,15 +939,16 @@ TEST_F(BufferedShuffleTest, SplitShuffleBorrowsDenseValuesMasksAndStringsUntilCo
   SizeType allocations                    = 0;
   rmm::device_async_resource_ref upstream = mr();
   rmm::mr::callback_memory_resource counted_resource{
-    [&](std::size_t bytes, rmm::cuda_stream_view allocation_stream, void*) {
-      void* allocation = upstream.allocate(allocation_stream, bytes);
+    [&](std::size_t bytes, cuda::stream_ref allocation_stream, void*) {
+      void* allocation =
+        upstream.allocate(allocation_stream, bytes, rmm::CUDA_ALLOCATION_ALIGNMENT);
       live_buffers.insert(allocation);
       ++allocations;
       return allocation;
     },
-    [&](void* pointer, std::size_t bytes, rmm::cuda_stream_view allocation_stream, void*) {
+    [&](void* pointer, std::size_t bytes, cuda::stream_ref allocation_stream, void*) {
       EXPECT_EQ(live_buffers.erase(pointer), 1);
-      upstream.deallocate(allocation_stream, pointer, bytes);
+      upstream.deallocate(allocation_stream, pointer, bytes, rmm::CUDA_ALLOCATION_ALIGNMENT);
     }};
   std::vector<std::unique_ptr<Column>> columns;
   columns.push_back(std::make_unique<Column>(
@@ -968,7 +972,7 @@ TEST_F(BufferedShuffleTest, SplitShuffleBorrowsDenseValuesMasksAndStringsUntilCo
                                                 input->column(1)->validity()};
   void const* source_chars         = input->column(1)->varlen();
   std::size_t const source_buffers = live_buffers.size();
-  stream().synchronize();
+  stream().sync();
   allocations = 0;
   auto state  = std::make_shared<RecordedPublicationState>(receivers);
   auto split  = std::make_unique<SplitShuffleSinkOperator>(
@@ -1012,7 +1016,7 @@ TEST_F(BufferedShuffleTest, SplitShuffleBorrowsDenseValuesMasksAndStringsUntilCo
   EXPECT_EQ(start, num_rows);
   state->chunks.clear();
   split.reset();
-  stream().synchronize();
+  stream().sync();
   EXPECT_TRUE(live_buffers.empty());
 }
 
@@ -1060,7 +1064,7 @@ TEST_F(BufferedShuffleTest, PartitionSlicesPreserveRowsWithEncodedRleRunValues)
     constexpr SizeType count         = 701;
     std::unique_ptr<Table> partition = make_split_partition(*input, start, count, stream(), mr());
     input.reset();
-    stream().synchronize();
+    stream().sync();
     EXPECT_EQ(dbcompiler::test::read_int32_column(partition->column(0), count, stream()),
               (std::vector<int32_t>{keys.begin() + start, keys.begin() + start + count}));
     std::vector<int64_t> expected;
@@ -1087,8 +1091,9 @@ TEST_F(BufferedShuffleTest, SplitShuffleReleasesDecodedChunksBeforePreparingTheN
   std::size_t peak_decoded_buffers        = 0;
   rmm::device_async_resource_ref upstream = mr();
   rmm::mr::callback_memory_resource counted_resource{
-    [&](std::size_t bytes, rmm::cuda_stream_view allocation_stream, void*) {
-      void* allocation                = upstream.allocate(allocation_stream, bytes);
+    [&](std::size_t bytes, cuda::stream_ref allocation_stream, void*) {
+      void* allocation =
+        upstream.allocate(allocation_stream, bytes, rmm::CUDA_ALLOCATION_ALIGNMENT);
       std::size_t const decoded_bytes = chunk_rows * sizeof(int32_t);
       if (bytes >= decoded_bytes && bytes < decoded_bytes + 256) {
         decoded_buffers.insert(allocation);
@@ -1097,11 +1102,11 @@ TEST_F(BufferedShuffleTest, SplitShuffleReleasesDecodedChunksBeforePreparingTheN
       }
       return allocation;
     },
-    [&](void* pointer, std::size_t bytes, rmm::cuda_stream_view allocation_stream, void*) {
+    [&](void* pointer, std::size_t bytes, cuda::stream_ref allocation_stream, void*) {
       if (decoded_buffers.erase(pointer) != 0) {
-        EXPECT_EQ(allocation_stream, split_stream.view());
+        EXPECT_EQ(allocation_stream, cuda::stream_ref{split_stream});
       }
-      upstream.deallocate(allocation_stream, pointer, bytes);
+      upstream.deallocate(allocation_stream, pointer, bytes, rmm::CUDA_ALLOCATION_ALIGNMENT);
     }};
   auto state = std::make_shared<RecordedPublicationState>(num_receivers);
   SplitShuffleSinkOperator split{num_receivers, std::make_unique<RecordedPublication>(state)};
@@ -1131,7 +1136,7 @@ TEST_F(BufferedShuffleTest, SplitShuffleReleasesDecodedChunksBeforePreparingTheN
     split.execute(dbcompiler::test::make_table(std::move(columns)), output, stream(), mr());
     split.execute(dbcompiler::test::make_table({}), output, stream(), mr());
   }
-  split.finalize(split_stream.view(), counted_resource);
+  split.finalize(cuda::stream_ref{split_stream}, counted_resource);
   split_stream.synchronize();
   EXPECT_TRUE(state->finished);
   EXPECT_EQ(decode_allocations, num_chunks);
@@ -1141,13 +1146,13 @@ TEST_F(BufferedShuffleTest, SplitShuffleReleasesDecodedChunksBeforePreparingTheN
   for (auto const& chunks : state->chunks) {
     for (std::unique_ptr<Table> const& chunk : chunks) {
       std::vector<int32_t> const values = dbcompiler::test::read_int32_column(
-        chunk->column(0), chunk->num_rows(), split_stream.view());
+        chunk->column(0), chunk->num_rows(), cuda::stream_ref{split_stream});
       std::vector<int32_t> const nullable_values = dbcompiler::test::read_int32_column(
-        chunk->column(1), chunk->num_rows(), split_stream.view());
-      std::vector<uint8_t> const validity =
-        dbcompiler::test::read_validity(chunk->column(1), chunk->num_rows(), split_stream.view());
+        chunk->column(1), chunk->num_rows(), cuda::stream_ref{split_stream});
+      std::vector<uint8_t> const validity = dbcompiler::test::read_validity(
+        chunk->column(1), chunk->num_rows(), cuda::stream_ref{split_stream});
       std::vector<std::string> const labels = dbcompiler::test::read_strings(
-        chunk->column(2), chunk->num_rows(), split_stream.view(), mr());
+        chunk->column(2), chunk->num_rows(), cuda::stream_ref{split_stream}, mr());
       for (SizeType row_idx = 0; row_idx < chunk->num_rows(); ++row_idx) {
         EXPECT_EQ(values[row_idx], expected_values[source_row]);
         EXPECT_EQ(nullable_values[row_idx], expected_values[source_row]);
@@ -1216,7 +1221,7 @@ TEST_F(BufferedShuffleTest, SplitShuffleReadsNullableStringsThroughDenseAndEncod
     std::unique_ptr<Table> output;
     split.execute(dbcompiler::test::make_table(std::move(columns)), output, stream(), mr());
     split.finalize(stream(), mr());
-    stream().synchronize();
+    stream().sync();
     if (positioned) { EXPECT_EQ(indices->spec().kind(), kind); }
     SizeType source_row = 0;
     for (auto const& chunks : state->chunks) {
@@ -1275,13 +1280,13 @@ TEST_F(BufferedShuffleTest, SplitShuffleReusesSharedDecodedPositionLists)
     SizeType full_decode_allocations        = 0;
     rmm::device_async_resource_ref upstream = mr();
     rmm::mr::callback_memory_resource counted_resource{
-      [&](std::size_t bytes, rmm::cuda_stream_view allocation_stream, void*) {
+      [&](std::size_t bytes, cuda::stream_ref allocation_stream, void*) {
         std::size_t const decoded_bytes = num_rows * sizeof(SizeType);
         if (bytes >= decoded_bytes && bytes < decoded_bytes + 256) { ++full_decode_allocations; }
-        return upstream.allocate(allocation_stream, bytes);
+        return upstream.allocate(allocation_stream, bytes, rmm::CUDA_ALLOCATION_ALIGNMENT);
       },
-      [&](void* pointer, std::size_t bytes, rmm::cuda_stream_view allocation_stream, void*) {
-        upstream.deallocate(allocation_stream, pointer, bytes);
+      [&](void* pointer, std::size_t bytes, cuda::stream_ref allocation_stream, void*) {
+        upstream.deallocate(allocation_stream, pointer, bytes, rmm::CUDA_ALLOCATION_ALIGNMENT);
       }};
     constexpr SizeType num_receivers = 5;
     auto state                       = std::make_shared<RecordedPublicationState>(num_receivers);
@@ -1295,7 +1300,7 @@ TEST_F(BufferedShuffleTest, SplitShuffleReusesSharedDecodedPositionLists)
     std::unique_ptr<Table> output;
     split.execute(dbcompiler::test::make_table(std::move(columns)), output, stream(), mr());
     split.finalize(stream(), counted_resource);
-    stream().synchronize();
+    stream().sync();
     EXPECT_EQ(full_decode_allocations, kind == CodecKind::delta_bitpack ? 1 : 0);
     EXPECT_EQ(original->spec().kind(), kind);
     EXPECT_EQ(original->raw_data(), original_data);
@@ -1372,7 +1377,7 @@ TEST_F(BufferedShuffleTest, PartitionersPreparePositionedRleWithoutChangingShare
         split.execute(std::move(input), output, stream(), mr());
         split.finalize(stream(), mr());
       }
-      stream().synchronize();
+      stream().sync();
       EXPECT_EQ(original->spec().kind(), CodecKind::for_bitpack);
       EXPECT_EQ(original->raw_data(), original_data);
       std::vector<std::pair<int32_t, int64_t>> expected;

@@ -19,10 +19,10 @@
 #include <dbcompiler/table/table.hpp>
 #include <dbcompiler/types.hpp>
 
-#include <rmm/cuda_stream_view.hpp>
 #include <rmm/resource_ref.hpp>
 
 #include <cuda.h>
+#include <cuda/stream_ref>
 
 #include <atomic>
 #include <memory>
@@ -115,7 +115,7 @@ class AntiJoinBuildRightProbeOperator : public Operator {
    */
   OperatorState execute(std::unique_ptr<Table> input,
                         std::unique_ptr<Table>& output,
-                        rmm::cuda_stream_view stream,
+                        cuda::stream_ref stream,
                         rmm::device_async_resource_ref mr) override;
 
  private:
@@ -167,7 +167,7 @@ class AntiJoinBuildLeftEmitOperator : public Operator {
   AntiJoinBuildLeftEmitOperator(JoinBuildMultiChunkOperator const* build,
                                 std::unique_ptr<ExchangeInput> masks,
                                 SizeType num_instances,
-                                rmm::cuda_stream_view stream);
+                                cuda::stream_ref stream);
   ~AntiJoinBuildLeftEmitOperator() override;
 
   /**
@@ -177,7 +177,7 @@ class AntiJoinBuildLeftEmitOperator : public Operator {
    */
   OperatorState execute(std::unique_ptr<Table> input,
                         std::unique_ptr<Table>& output,
-                        rmm::cuda_stream_view stream,
+                        cuda::stream_ref stream,
                         rmm::device_async_resource_ref mr) override;
 
  private:

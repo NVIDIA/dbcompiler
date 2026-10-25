@@ -152,8 +152,8 @@ class DriverTest : public dbcompiler::test::TestWithRmm {
                                         pos_list->indices(),
                                         positions.size() * sizeof(SizeType),
                                         cudaMemcpyDeviceToHost,
-                                        stream().value()));
-    stream().synchronize();
+                                        stream().get()));
+    stream().sync();
 
     std::vector<T> logical_values;
     logical_values.reserve(positions.size());
@@ -194,7 +194,7 @@ TEST_F(DriverTest, CompilesAndExecutesFilteredGroupedAggregate)
     ExecuteOptions options;
     options.num_threads           = num_threads;
     std::unique_ptr<Table> result = query.execute(catalog, stream(), mr(), options);
-    stream().synchronize();
+    stream().sync();
     ASSERT_NE(result, nullptr);
     ASSERT_EQ(result->num_columns(), 3u);
     std::map<int32_t, GroupExpectation> const groups = read_result(*result);
@@ -236,7 +236,7 @@ TEST_F(DriverTest, MaterializesSelectedFilteredColumns)
 
   CompiledQuery query           = compile_plan(plan, catalog);
   std::unique_ptr<Table> result = query.execute(catalog, stream(), mr());
-  stream().synchronize();
+  stream().sync();
   ASSERT_NE(result, nullptr);
 
   std::vector<int32_t> keys = read_column<int32_t>(result->column(0), result->num_rows(), stream());
@@ -266,7 +266,7 @@ TEST_F(DriverTest, UnfilteredAggregateCompiles)
 
   CompiledQuery query           = compile_plan(plan, catalog);
   std::unique_ptr<Table> result = query.execute(catalog, stream(), mr());
-  stream().synchronize();
+  stream().sync();
   ASSERT_NE(result, nullptr);
   std::vector<int32_t> keys = read_column<int32_t>(result->column(0), result->num_rows(), stream());
   std::vector<int64_t> sums = read_column<int64_t>(result->column(1), result->num_rows(), stream());
@@ -315,7 +315,7 @@ TEST_F(DriverTest, GroupsByYearDerivedFromDateAcrossChunks)
 
   CompiledQuery query           = compile_plan(plan, catalog);
   std::unique_ptr<Table> result = query.execute(catalog, stream(), mr());
-  stream().synchronize();
+  stream().sync();
   ASSERT_NE(result, nullptr);
 
   std::vector<int64_t> years =
@@ -357,7 +357,7 @@ TEST_F(DriverTest, SortsAggregateResultInAContinuationPipeline)
   CompiledQuery query = compile_plan(plan, catalog);
   for (int run_idx = 0; run_idx < 2; ++run_idx) {
     std::unique_ptr<Table> result = query.execute(catalog, stream(), mr());
-    stream().synchronize();
+    stream().sync();
 
     ASSERT_NE(result, nullptr);
     ASSERT_EQ(result->num_rows(), 3u);
@@ -395,7 +395,7 @@ TEST_F(DriverTest, ProjectsExpressionsAfterAnAggregate)
 
   CompiledQuery query           = compile_plan(plan, catalog);
   std::unique_ptr<Table> result = query.execute(catalog, stream(), mr());
-  stream().synchronize();
+  stream().sync();
 
   ASSERT_NE(result, nullptr);
   ASSERT_EQ(result->num_rows(), 1u);
@@ -412,7 +412,7 @@ TEST_F(DriverTest, ProjectsExpressionsAfterAnAggregate)
 //   grouped result emit -> sort sink
 // Phone numbers with two-character country codes, as in TPC-H Q22, plus a few short strings so both
 // the inline and the out-of-line source paths of the substring are exercised.
-Catalog make_customer_catalog(rmm::cuda_stream_view stream, rmm::device_async_resource_ref mr)
+Catalog make_customer_catalog(cuda::stream_ref stream, rmm::device_async_resource_ref mr)
 {
   Catalog catalog;
   catalog.register_table("customer",
@@ -452,7 +452,7 @@ TEST_F(DriverTest, FiltersOnASubstringOfStringColumns)
   SortNode const prefix_plan{std::make_shared<FilterNode>(scan, is_thirteen), {{.column_idx = 0}}};
   CompiledQuery prefix_query    = compile_plan(prefix_plan, catalog);
   std::unique_ptr<Table> result = prefix_query.execute(catalog, stream(), mr());
-  stream().synchronize();
+  stream().sync();
   ASSERT_EQ(result->num_rows(), 3u);
   EXPECT_EQ(read_logical_column<int32_t>(*result, 0), (std::vector<int32_t>{1, 3, 5}));
 
@@ -464,7 +464,7 @@ TEST_F(DriverTest, FiltersOnASubstringOfStringColumns)
   SortNode const inner_plan{std::make_shared<FilterNode>(scan, is_dash_zero), {{.column_idx = 0}}};
   CompiledQuery inner_query = compile_plan(inner_plan, catalog);
   result                    = inner_query.execute(catalog, stream(), mr());
-  stream().synchronize();
+  stream().sync();
   ASSERT_EQ(result->num_rows(), 1u);
   EXPECT_EQ(read_logical_column<int32_t>(*result, 0), (std::vector<int32_t>{3}));
 
@@ -476,7 +476,7 @@ TEST_F(DriverTest, FiltersOnASubstringOfStringColumns)
   SortNode const nested_plan{std::make_shared<FilterNode>(scan, nested), {{.column_idx = 0}}};
   CompiledQuery nested_query = compile_plan(nested_plan, catalog);
   result                     = nested_query.execute(catalog, stream(), mr());
-  stream().synchronize();
+  stream().sync();
   ASSERT_EQ(result->num_rows(), 1u);
   EXPECT_EQ(read_logical_column<int32_t>(*result, 0), (std::vector<int32_t>{1}));
 
@@ -489,7 +489,7 @@ TEST_F(DriverTest, FiltersOnASubstringOfStringColumns)
   SortNode const empty_plan{std::make_shared<FilterNode>(scan, is_empty), {{.column_idx = 0}}};
   CompiledQuery empty_query = compile_plan(empty_plan, catalog);
   result                    = empty_query.execute(catalog, stream(), mr());
-  stream().synchronize();
+  stream().sync();
   ASSERT_EQ(result->num_rows(), 3u);
   EXPECT_EQ(read_logical_column<int32_t>(*result, 0), (std::vector<int32_t>{4, 5, 6}));
 }
@@ -528,7 +528,7 @@ TEST_F(DriverTest, GroupsByAProjectedSubstring)
 
   CompiledQuery query           = compile_plan(plan, catalog);
   std::unique_ptr<Table> result = query.execute(catalog, stream(), mr());
-  stream().synchronize();
+  stream().sync();
   ASSERT_EQ(result->num_rows(), 2u);
   EXPECT_EQ(read_strings(result->column(0), 2, stream(), mr()),
             (std::vector<std::string>{"13", "23"}));
@@ -562,7 +562,7 @@ TEST_F(DriverTest, ProjectsLongSubstringsIntoAnOwningColumn)
 
   CompiledQuery query           = compile_plan(plan, catalog);
   std::unique_ptr<Table> result = query.execute(catalog, stream(), mr());
-  stream().synchronize();
+  stream().sync();
   ASSERT_EQ(result->num_rows(), 4u);
   EXPECT_EQ(read_strings(result->column(1), 4, stream(), mr()),
             (std::vector<std::string>{"abcdefgh", "01234567", "tiny", "seven77"}));
@@ -604,7 +604,7 @@ TEST_F(DriverTest, ExecutesBuildLeftSemiJoinThroughPhysicalPipelines)
   auto make_date_column = [&](std::vector<int32_t> const& dates) {
     std::unique_ptr<rmm::device_buffer> buffer =
       dbcompiler::test::copy_host_to_device(dates, stream());
-    stream().synchronize();
+    stream().sync();
     return std::make_unique<Column>(
       DataType{DataType::DATE}, static_cast<SizeType>(dates.size()), Buffer{std::move(buffer)});
   };
@@ -686,7 +686,7 @@ TEST_F(DriverTest, ExecutesBuildLeftSemiJoinThroughPhysicalPipelines)
   CompiledQuery query = compile_plan(plan, catalog);
   for (int run_idx = 0; run_idx < 2; ++run_idx) {
     std::unique_ptr<Table> result = query.execute(catalog, stream(), mr());
-    stream().synchronize();
+    stream().sync();
     ASSERT_NE(result, nullptr);
     ASSERT_EQ(result->num_rows(), 2);
     result->column(0)->materialize(stream(),
@@ -709,7 +709,7 @@ TEST_F(DriverTest, ExecutesBuildLeftSemiJoinThroughPhysicalPipelines)
   SortNode direct_result_plan{semi_join, {{.column_idx = 0}}};
   CompiledQuery direct_result_query    = compile_plan(direct_result_plan, catalog);
   std::unique_ptr<Table> direct_result = direct_result_query.execute(catalog, stream(), mr());
-  stream().synchronize();
+  stream().sync();
   ASSERT_NE(direct_result, nullptr);
   ASSERT_EQ(direct_result->num_rows(), 3);
   for (SizeType column_idx = 0; column_idx < direct_result->num_columns(); ++column_idx) {
@@ -775,7 +775,7 @@ TEST_F(DriverTest, CompilesAndExecutesKeylessAggregate)
   // partial states from both partition chunks.
   for (int run_idx = 0; run_idx < 2; ++run_idx) {
     std::unique_ptr<Table> result = query.execute(catalog, stream(), mr());
-    stream().synchronize();
+    stream().sync();
     ASSERT_NE(result, nullptr);
     ASSERT_EQ(result->num_rows(), 1u);
     ASSERT_EQ(result->num_columns(), 2u);
@@ -1022,7 +1022,7 @@ TEST_F(DriverTest, GroupbyStrategiesProduceTheSameGroups)
     // Both partitions hold every key, so every strategy has to merge groups seen in more than one
     // chunk.
     std::unique_ptr<Table> result = query.execute(catalog, stream(), mr());
-    stream().synchronize();
+    stream().sync();
     ASSERT_NE(result, nullptr);
     ASSERT_EQ(result->num_columns(), 3u);
 
@@ -1075,7 +1075,7 @@ TEST_F(DriverTest, DecimalMinGroupbyStrategiesProduceTheSameGroups)
 
     CompiledQuery query           = compile_plan(plan, catalog);
     std::unique_ptr<Table> result = query.execute(catalog, stream(), mr());
-    stream().synchronize();
+    stream().sync();
     ASSERT_NE(result, nullptr);
     ASSERT_EQ(result->num_columns(), 2u);
     EXPECT_EQ(result->column(1)->type(), decimal_type);
@@ -1131,7 +1131,7 @@ TEST_F(DriverTest, DecimalMaxGroupbyStrategiesProduceTheSameGroups)
 
     CompiledQuery query           = compile_plan(plan, catalog);
     std::unique_ptr<Table> result = query.execute(catalog, stream(), mr());
-    stream().synchronize();
+    stream().sync();
     ASSERT_NE(result, nullptr);
     ASSERT_EQ(result->num_columns(), 2u);
     EXPECT_EQ(result->column(1)->type(), decimal_type);
@@ -1322,7 +1322,7 @@ TEST_F(DriverEncodingContractTest, ReducesEncodedColumnsWithoutDecodingThemFirst
 
   CompiledQuery query           = compile_plan(plan, catalog);
   std::unique_ptr<Table> result = query.execute(catalog, stream(), mr(), ExecuteOptions{});
-  stream().synchronize();
+  stream().sync();
   ASSERT_NE(result, nullptr);
   EXPECT_EQ(read_column<int64_t>(result->column(0), 1, stream())[0], 19);
 }
@@ -1350,7 +1350,7 @@ TEST_F(DriverEncodingContractTest, GroupbyMaterializesUnreadableColumns)
 
   CompiledQuery query           = compile_plan(plan, catalog);
   std::unique_ptr<Table> result = query.execute(catalog, stream(), mr(), ExecuteOptions{});
-  stream().synchronize();
+  stream().sync();
   ASSERT_NE(result, nullptr);
 
   std::vector<int32_t> const keys =
@@ -1379,7 +1379,7 @@ TEST_F(DriverEncodingContractTest, GroupbyMaterializesUnreadableColumns)
   CompiledQuery filtered_query = compile_plan(filtered_plan, catalog);
   std::unique_ptr<Table> filtered_result =
     filtered_query.execute(catalog, stream(), mr(), ExecuteOptions{});
-  stream().synchronize();
+  stream().sync();
   ASSERT_NE(filtered_result, nullptr);
   ASSERT_EQ(filtered_result->num_rows(), 1u);
   EXPECT_EQ(read_column<int32_t>(filtered_result->column(0), 1, stream())[0], 2);
@@ -1405,7 +1405,7 @@ TEST_F(DriverEncodingContractTest, ReusableMaterializationResolvesEncodedColumns
 
   CompiledQuery query           = compile_plan(plan, catalog);
   std::unique_ptr<Table> result = query.execute(catalog, stream(), mr(), ExecuteOptions{});
-  stream().synchronize();
+  stream().sync();
   ASSERT_NE(result, nullptr);
   ASSERT_EQ(result->num_rows(), 3u);
   EXPECT_EQ(read_logical_column<int32_t>(*result, 0), (std::vector<int32_t>{10, 20, 30}));
@@ -1432,7 +1432,7 @@ TEST_F(DriverEncodingContractTest, FiltersThroughDictionaryCodesWithoutGathering
 
   CompiledQuery query           = compile_plan(plan, catalog);
   std::unique_ptr<Table> result = query.execute(catalog, stream(), mr(), ExecuteOptions{});
-  stream().synchronize();
+  stream().sync();
   ASSERT_NE(result, nullptr);
   // Logical stores are {10, 20, 30, 20}, so the rows below 30 carry amounts 5, 6 and 8.
   EXPECT_EQ(read_column<int64_t>(result->column(0), 1, stream())[0], 19);

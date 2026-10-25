@@ -59,7 +59,7 @@ CachedTableScanOperator::CachedTableScanOperator(
 
 OperatorState CachedTableScanOperator::execute(std::unique_ptr<Table> input,
                                                std::unique_ptr<Table>& output,
-                                               rmm::cuda_stream_view stream,
+                                               cuda::stream_ref stream,
                                                rmm::device_async_resource_ref mr)
 {
   DBCOMPILER_EXPECTS(input == nullptr,
@@ -141,7 +141,7 @@ OperatorState CachedTableScanOperator::execute(std::unique_ptr<Table> input,
   return work_.has_more() ? OperatorState::has_more_output : OperatorState::finished;
 }
 
-void CachedTableScanOperator::finalize(rmm::cuda_stream_view /*stream*/,
+void CachedTableScanOperator::finalize(cuda::stream_ref /*stream*/,
                                        rmm::device_async_resource_ref /*mr*/)
 { streaming_pins_.clear(); }
 

@@ -48,16 +48,16 @@ Buffer make_values(GPURuntime const& runtime, std::vector<int> const& values)
   CUDADeviceGuard const guard{runtime.device()};
   Buffer result{std::make_unique<rmm::device_buffer>(
     values.data(), values.size() * sizeof(int), runtime.stream(), runtime.mr())};
-  runtime.stream().synchronize();
+  runtime.stream().sync();
   return result;
 }
 
-std::vector<int> read_values(Buffer const& buffer, rmm::cuda_stream_view stream)
+std::vector<int> read_values(Buffer const& buffer, cuda::stream_ref stream)
 {
   std::vector<int> result(buffer.size() / sizeof(int));
   DBCOMPILER_CUDA_TRY(cudaMemcpyAsync(
-    result.data(), buffer.data(), buffer.size(), cudaMemcpyDeviceToHost, stream.value()));
-  stream.synchronize();
+    result.data(), buffer.data(), buffer.size(), cudaMemcpyDeviceToHost, stream.get()));
+  stream.sync();
   return result;
 }
 
@@ -68,10 +68,10 @@ BufferRange range(Buffer const& buffer, std::size_t offset, std::size_t bytes)
 // scope exit, including when a test assertion returns early.
 class StreamGate {
  public:
-  explicit StreamGate(rmm::cuda_stream_view stream) : stream_{stream}
+  explicit StreamGate(cuda::stream_ref stream) : stream_{stream}
   {
     DBCOMPILER_CUDA_TRY(cudaLaunchHostFunc(
-      stream.value(),
+      stream.get(),
       [](void* state) {
         auto* gate = static_cast<StreamGate*>(state);
         while (!gate->open_.load()) {
@@ -83,12 +83,12 @@ class StreamGate {
   ~StreamGate()
   {
     open();
-    stream_.synchronize_no_throw();
+    static_cast<void>(cudaStreamSynchronize(stream_.get()));
   }
   void open() { open_.store(true); }
 
  private:
-  rmm::cuda_stream_view stream_;
+  cuda::stream_ref stream_;
   std::atomic<bool> open_{false};
 };
 
@@ -120,7 +120,7 @@ class FailingTransport final : public BufferTransport {
   BufferTransport const& backend_;
 };
 
-class CUDATransportTest : public ::testing::TestWithParam<bool> {
+class CUDATransportTest : public ::testing::TestWithParam<DevicePoolKind> {
  protected:
   void SetUp() override
   {
@@ -136,11 +136,12 @@ class CUDATransportTest : public ::testing::TestWithParam<bool> {
       GTEST_SKIP() << "Requires two mutually peer-accessible GPUs";
     }
     GPURuntimeOptions options;
-    options.pool_bytes                      = 64u << 20;
-    options.use_rmm_pool                    = GetParam();
-    options.host_options.host_pool_bytes    = std::size_t{1} << 30;
-    options.host_options.staging_pool_bytes = std::size_t{1} << 30;
-    runtimes_ = GPURuntime::create_group(std::array{GPUDeviceId{0}, GPUDeviceId{1}}, options);
+    options.pool_bytes = 64u << 20;
+    options.pool_kind  = GetParam();
+    NumaNodeRuntimeOptions const host_options{.host_pool_bytes    = std::size_t{1} << 30,
+                                              .staging_pool_bytes = std::size_t{1} << 30};
+    runtimes_ =
+      GPURuntime::create_group(std::array{GPUDeviceId{0}, GPUDeviceId{1}}, options, host_options);
   }
   void TearDown() override
   {
@@ -170,7 +171,7 @@ TEST_P(CUDATransportTest, PoolPeerReadsAndCopiesWorkInBothDirections)
                                 context);
     EXPECT_EQ(copied.location(), MemoryLocation::device(destination_runtime->device()));
     EXPECT_EQ(read_values(copied, destination_runtime->stream()), values);
-    add_one<<<1, 32, 0, destination_runtime->stream().value()>>>(
+    add_one<<<1, 32, 0, destination_runtime->stream().get()>>>(
       static_cast<int const*>(source.data()), static_cast<int*>(copied.mutable_data()), 4);
     DBCOMPILER_CUDA_TRY(cudaGetLastError());
     EXPECT_EQ(read_values(copied, destination_runtime->stream()),
@@ -185,7 +186,7 @@ TEST_P(CUDATransportTest, ContextOrdersDelayedProducerCopyAndConsumer)
   // Lazy kernel loading can synchronize the context. Load this test kernel before the gate.
   for (auto const& runtime : runtimes_) {
     CUDADeviceGuard const guard{runtime->device()};
-    add_one<<<1, 1, 0, runtime->stream().value()>>>(nullptr, nullptr, 0);
+    add_one<<<1, 1, 0, runtime->stream().get()>>>(nullptr, nullptr, 0);
     DBCOMPILER_CUDA_TRY(cudaGetLastError());
     runtime->synchronize();
   }
@@ -194,7 +195,7 @@ TEST_P(CUDATransportTest, ContextOrdersDelayedProducerCopyAndConsumer)
   CUDADeviceGuard const source_guard{source_runtime->device()};
   CUDATransferContext producer{source_runtime->device(), source_runtime->stream()};
   StreamGate gate{source_runtime->stream()};
-  add_one<<<1, 32, 0, source_runtime->stream().value()>>>(
+  add_one<<<1, 32, 0, source_runtime->stream().get()>>>(
     static_cast<int const*>(source.data()), static_cast<int*>(source.mutable_data()), 3);
   DBCOMPILER_CUDA_TRY(cudaGetLastError());
   auto ready = producer.completion();
@@ -204,7 +205,7 @@ TEST_P(CUDATransportTest, ContextOrdersDelayedProducerCopyAndConsumer)
   destination_runtime->transport().copy_async(std::span{&copy, 1}, receiver);
   {
     CUDADeviceGuard const destination_guard{destination_runtime->device()};
-    add_one<<<1, 32, 0, destination_runtime->stream().value()>>>(
+    add_one<<<1, 32, 0, destination_runtime->stream().get()>>>(
       static_cast<int const*>(destination.data()),
       static_cast<int*>(destination.mutable_data()),
       3);
@@ -252,7 +253,7 @@ TEST_P(CUDATransportTest, HostRangesRoundTripAndInvalidBatchesSubmitNothing)
   EXPECT_EQ(host.location().numa_node_id(), runtime->host_runtime()->node());
 
   DBCOMPILER_CUDA_TRY(
-    cudaMemsetAsync(device.mutable_data(), 0, device.size(), runtime->stream().value()));
+    cudaMemsetAsync(device.mutable_data(), 0, device.size(), runtime->stream().get()));
   BufferCopy invalid         = copy;
   invalid.destination.offset = device.size();
   std::array batch{copy, invalid};
@@ -312,7 +313,7 @@ std::unique_ptr<Table> encoded_table(GPURuntime const& runtime, bool compressed_
   for (std::unique_ptr<Column>& column : columns) {
     column->reindex(positions);
   }
-  runtime.stream().synchronize();
+  runtime.stream().sync();
   return test::make_table(std::move(columns));
 }
 
@@ -391,7 +392,7 @@ TEST_P(CUDATransportTest, LocalBorrowedBuffersAreReusedAcrossAllocators)
   auto source        = encoded_table(*runtimes_[0]);
   auto const& target = runtimes_[0];
   CUDADeviceGuard const guard{target->device()};
-  CappedCudaAsyncMemoryResource other_pool{4u << 20};
+  CudaAsyncMemoryResource other_pool{4u << 20};
   CountingTransport transport{target->transport()};
   MaterializeOperator relocate{{{0, all_buffers}, {2, all_buffers}}, {}, {}, &transport};
   std::unique_ptr<Table> output;
@@ -433,11 +434,11 @@ TEST_P(CUDATransportTest, SeveralHostWorkersSubmitIndependentCopies)
       auto const& runtime       = runtimes_[destination_idx];
       CUDADeviceGuard const guard{runtime->device()};
       rmm::cuda_stream stream;
-      CUDATransferContext context{runtime->device(), stream.view()};
+      CUDATransferContext context{runtime->device(), cuda::stream_ref{stream}};
       for (int iteration = 0; iteration < 12; ++iteration) {
         Buffer copied = sources[1 - destination_idx].copy(
-          stream.view(), runtime->mr(), runtime->transport(), context);
-        EXPECT_EQ(read_values(copied, stream.view()), (std::vector<int>{2, 7, 11, 19}));
+          cuda::stream_ref{stream}, runtime->mr(), runtime->transport(), context);
+        EXPECT_EQ(read_values(copied, cuda::stream_ref{stream}), (std::vector<int>{2, 7, 11, 19}));
       }
       context.synchronize();
     }));
@@ -543,11 +544,13 @@ TEST_P(CUDATransportTest, SubmissionFailureDrainsBeforeOwnedStorageIsReleased)
   EXPECT_THROW(relocate.execute(std::move(input), output, receiver->stream(), receiver->mr()),
                LogicError);
   EXPECT_EQ(output, nullptr);
-  EXPECT_EQ(cudaStreamQuery(receiver->stream().value()), cudaSuccess);
+  EXPECT_EQ(cudaStreamQuery(receiver->stream().get()), cudaSuccess);
   int selected_device = -1;
   DBCOMPILER_CUDA_TRY(cudaGetDevice(&selected_device));
   EXPECT_EQ(selected_device, receiver->device().value);
 }
 
-INSTANTIATE_TEST_SUITE_P(PoolKinds, CUDATransportTest, ::testing::Bool());
+INSTANTIATE_TEST_SUITE_P(PoolKinds,
+                         CUDATransportTest,
+                         ::testing::Values(DevicePoolKind::cuda_async, DevicePoolKind::rmm));
 }  // namespace

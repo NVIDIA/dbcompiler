@@ -15,8 +15,9 @@
 #include <dbcompiler/compression/encoded_sequence.hpp>
 #include <dbcompiler/types.hpp>
 
-#include <rmm/cuda_stream_view.hpp>
 #include <rmm/resource_ref.hpp>
+
+#include <cuda/stream_ref>
 
 #include <cstddef>
 
@@ -58,7 +59,7 @@ namespace dbcompiler {
 template <typename T>
 EncodedSequence encode_linear(T const* d_values,
                               SizeType num_rows,
-                              rmm::cuda_stream_view stream,
+                              cuda::stream_ref stream,
                               rmm::device_async_resource_ref mr);
 
 /**
@@ -87,7 +88,7 @@ template <typename T>
 [[nodiscard]] Buffer decode_linear(void const* payload,
                                    LinearMetadata metadata,
                                    SizeType num_rows,
-                                   rmm::cuda_stream_view stream,
+                                   cuda::stream_ref stream,
                                    rmm::device_async_resource_ref mr);
 
 }  // namespace dbcompiler

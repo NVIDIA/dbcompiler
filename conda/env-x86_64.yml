@@ -4,15 +4,15 @@ channels:
   - nvidia
   - conda-forge
 dependencies:
-  - libcudf=26.04
-  - librmm=26.04
+  - libcudf=26.10
+  - librmm=26.10
   - cuda-cccl
   - cuda-cudart
   - cuda-cudart-dev
   - cuda-nvcc
   - cuda-nvrtc-dev
   - cuda-version=13.2
-  - libnvjitlink-dev
+  - libnvjitlink-dev>=13
   - cmake
   - c-compiler
   - cxx-compiler
@@ -43,5 +43,5 @@ dependencies:
   - nanobind
   - scikit-build-core
   - ninja
-  - cudf=26.04
+  - cudf=26.10
   - pyarrow

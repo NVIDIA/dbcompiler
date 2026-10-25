@@ -14,9 +14,10 @@
 
 #include <dbcompiler/types.hpp>
 
-#include <rmm/cuda_stream_view.hpp>
 #include <rmm/device_buffer.hpp>
 #include <rmm/resource_ref.hpp>
+
+#include <cuda/stream_ref>
 
 #include <cstdint>
 #include <memory>
@@ -37,7 +38,7 @@ namespace dbcompiler {
  */
 std::unique_ptr<rmm::device_buffer> pack_validity_to_bitmask(void const* d_validity,
                                                              SizeType num_rows,
-                                                             rmm::cuda_stream_view stream,
+                                                             cuda::stream_ref stream,
                                                              rmm::device_async_resource_ref mr);
 
 /**
@@ -54,7 +55,7 @@ std::unique_ptr<rmm::device_buffer> pack_validity_to_bitmask(void const* d_valid
  */
 std::unique_ptr<rmm::device_buffer> unpack_bitmask_to_validity(void const* d_bitmask,
                                                                SizeType num_rows,
-                                                               rmm::cuda_stream_view stream,
+                                                               cuda::stream_ref stream,
                                                                rmm::device_async_resource_ref mr);
 
 /**
@@ -65,7 +66,7 @@ std::unique_ptr<rmm::device_buffer> unpack_bitmask_to_validity(void const* d_bit
  * @param[in] stream     CUDA stream
  * @return The number of null entries
  */
-SizeType count_nulls(void const* d_validity, SizeType num_rows, rmm::cuda_stream_view stream);
+SizeType count_nulls(void const* d_validity, SizeType num_rows, cuda::stream_ref stream);
 
 /**
  * @brief Sets null rows in a data buffer to the type-specific sentinel value on the GPU.
@@ -84,6 +85,6 @@ void fill_sentinels(void* d_data,
                     void const* d_validity,
                     SizeType num_rows,
                     DataType::TypeId type_id,
-                    rmm::cuda_stream_view stream);
+                    cuda::stream_ref stream);
 
 }  // namespace dbcompiler

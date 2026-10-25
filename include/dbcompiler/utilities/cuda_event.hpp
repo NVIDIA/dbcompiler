@@ -12,8 +12,7 @@
 
 #pragma once
 
-#include <rmm/cuda_stream_view.hpp>
-
+#include <cuda/stream_ref>
 #include <cuda_runtime_api.h>
 
 namespace dbcompiler {
@@ -49,12 +48,12 @@ class CudaEvent {
   /**
    * @brief Records the event after the work currently enqueued on `stream`.
    */
-  void record(rmm::cuda_stream_view stream) const;
+  void record(cuda::stream_ref stream) const;
 
   /**
    * @brief Makes work enqueued on `stream` after this call wait for the last recorded work.
    */
-  void stream_wait(rmm::cuda_stream_view stream) const;
+  void stream_wait(cuda::stream_ref stream) const;
 
   /**
    * @brief Blocks the calling thread until the last recorded work has completed.

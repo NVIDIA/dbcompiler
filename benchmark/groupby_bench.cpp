@@ -30,9 +30,9 @@ Usage: groupby_bench <n_rows> <bound> [num_runs]
 #include <dbcompiler/table/table.hpp>
 #include <dbcompiler/types.hpp>
 
-#include <rmm/cuda_stream_view.hpp>
 #include <rmm/resource_ref.hpp>
 
+#include <cuda/stream_ref>
 #include <thrust/device_ptr.h>
 #include <thrust/execution_policy.h>
 #include <thrust/random.h>
@@ -185,7 +185,7 @@ int main(int argc, char** argv)
 
   int const num_runs = argc > 3 ? static_cast<int>(std::stoull(argv[3])) : 5;
 
-  rmm::cuda_stream_view stream = rmm::cuda_stream_default;
+  cuda::stream_ref stream{cudaStream_t{nullptr}};
   dbcompiler::queries::MemoryResources memory_resources =
     dbcompiler::queries::make_query_mr(dbcompiler::queries::InputLocation::device);
   rmm::device_async_resource_ref mr = memory_resources.scratch;
@@ -199,7 +199,7 @@ int main(int argc, char** argv)
   auto* vals_ptr = static_cast<uint32_t*>(val_col->mutable_data());
 
   thrust::tabulate(
-    thrust::cuda::par.on(stream.value()),
+    thrust::cuda::par.on(stream.get()),
     thrust::device_ptr<uint32_t>(keys_ptr),
     thrust::device_ptr<uint32_t>(keys_ptr + n_rows),
     [bound] __device__(int row_idx) {
@@ -207,7 +207,7 @@ int main(int argc, char** argv)
       return thrust::uniform_int_distribution<uint32_t>{0u, bound - 1u}(rng);
     });
   thrust::tabulate(
-    thrust::cuda::par.on(stream.value()),
+    thrust::cuda::par.on(stream.get()),
     thrust::device_ptr<uint32_t>(vals_ptr),
     thrust::device_ptr<uint32_t>(vals_ptr + n_rows),
     [] __device__(int row_idx) {
@@ -220,7 +220,7 @@ int main(int argc, char** argv)
   columns.push_back(std::move(val_col));
   auto input_table = std::make_unique<dbcompiler::Table>(n_rows, std::move(columns));
 
-  stream.synchronize();
+  stream.sync();
 
   dbcompiler::initialize_nvrtc_compiler();
   auto const jit_start = std::chrono::steady_clock::now();
@@ -261,7 +261,7 @@ int main(int argc, char** argv)
     global_groupby.finalize(stream, mr);
     result = global_groupby.release_result();
 
-    stream.synchronize();
+    stream.sync();
   });
 
   dbcompiler::queries::write_table_to_parquet(

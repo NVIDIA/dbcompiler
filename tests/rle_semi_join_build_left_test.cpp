@@ -101,7 +101,7 @@ constexpr SizeType probe_key_column_idx = 1;
 std::unique_ptr<Table> make_build_chunk(std::vector<int64_t> const& keys,
                                         std::vector<int64_t> const& values,
                                         std::vector<int32_t> const& ids,
-                                        rmm::cuda_stream_view stream,
+                                        cuda::stream_ref stream,
                                         rmm::device_async_resource_ref mr)
 {
   EXPECT_EQ(keys.size(), values.size());
@@ -116,7 +116,7 @@ std::unique_ptr<Table> make_build_chunk(std::vector<int64_t> const& keys,
 
 std::unique_ptr<Table> make_rle_probe_chunk(std::vector<int64_t> const& keys,
                                             std::vector<int64_t> const& thresholds,
-                                            rmm::cuda_stream_view stream,
+                                            cuda::stream_ref stream,
                                             rmm::device_async_resource_ref mr,
                                             bool delta_run_ends    = false,
                                             bool packed_run_values = false)
@@ -151,7 +151,7 @@ std::unique_ptr<Table> make_rle_probe_chunk(std::vector<int64_t> const& keys,
         stream,
         mr));
   }
-  stream.synchronize();
+  stream.sync();
 
   std::vector<std::unique_ptr<Column>> columns;
   columns.push_back(dbcompiler::test::make_int64_column(thresholds, stream));
@@ -184,7 +184,7 @@ std::pair<std::vector<int64_t>, std::vector<int64_t>> make_probe_scenario()
 
 /// Drains the emit operator, returning the ids of the build rows the probe marked, in order.
 std::vector<int32_t> drain_matched_ids(RleSemiJoinBuildLeftEmitOperator& emit,
-                                       rmm::cuda_stream_view stream,
+                                       cuda::stream_ref stream,
                                        rmm::device_async_resource_ref mr)
 {
   std::vector<int32_t> matched_ids;

@@ -107,12 +107,12 @@ __global__ void pack_residual_kernel(uint32_t* packed,
 }
 
 template <typename T>
-T element_at(T const* d_values, SizeType idx, rmm::cuda_stream_view stream)
+T element_at(T const* d_values, SizeType idx, cuda::stream_ref stream)
 {
   T value{};
   DBCOMPILER_CUDA_TRY(
-    cudaMemcpyAsync(&value, d_values + idx, sizeof(T), cudaMemcpyDeviceToHost, stream.value()));
-  stream.synchronize();
+    cudaMemcpyAsync(&value, d_values + idx, sizeof(T), cudaMemcpyDeviceToHost, stream.get()));
+  stream.sync();
   return value;
 }
 
@@ -163,17 +163,17 @@ std::vector<std::int64_t> candidate_slopes(std::int64_t first_value,
 template <typename T>
 EncodedSequence encode_linear(T const* d_values,
                               SizeType num_rows,
-                              rmm::cuda_stream_view stream,
+                              cuda::stream_ref stream,
                               rmm::device_async_resource_ref mr)
 {
   DBCOMPILER_EXPECTS(num_rows > 0, "encode_linear: num_rows must be positive");
 
-  T const column_min = thrust::reduce(thrust::cuda::par_nosync.on(stream.value()),
+  T const column_min = thrust::reduce(thrust::cuda::par_nosync.on(stream.get()),
                                       d_values,
                                       d_values + num_rows,
                                       std::numeric_limits<T>::max(),
                                       thrust::minimum<T>{});
-  T const column_max = thrust::reduce(thrust::cuda::par_nosync.on(stream.value()),
+  T const column_max = thrust::reduce(thrust::cuda::par_nosync.on(stream.get()),
                                       d_values,
                                       d_values + num_rows,
                                       std::numeric_limits<T>::lowest(),
@@ -221,21 +221,21 @@ EncodedSequence encode_linear(T const* d_values,
   std::size_t const total_blob_bytes = linear_payload_bytes(num_rows, best.bit_width);
   auto blob = std::make_unique<rmm::device_buffer>(total_blob_bytes, stream, mr);
   // The packing kernel ORs each residual into place, so the words it touches must start at zero.
-  DBCOMPILER_CUDA_TRY(cudaMemsetAsync(blob->data(), 0, total_blob_bytes, stream.value()));
+  DBCOMPILER_CUDA_TRY(cudaMemsetAsync(blob->data(), 0, total_blob_bytes, stream.get()));
 
   if (best.bit_width != 0u) {
     uint32_t* const packed   = static_cast<uint32_t*>(blob->data());
     uint32_t const grid_size = static_cast<uint32_t>(std::min<std::size_t>(
       divide_round_up<std::size_t>(num_rows, encode_block_size), max_grid_size));
     pack_residual_kernel<T>
-      <<<grid_size, encode_block_size, 0, stream.value()>>>(packed,
-                                                            d_values,
-                                                            num_rows,
-                                                            static_cast<long long>(best.slope),
-                                                            static_cast<long long>(best.intercept),
-                                                            best.bit_width);
+      <<<grid_size, encode_block_size, 0, stream.get()>>>(packed,
+                                                          d_values,
+                                                          num_rows,
+                                                          static_cast<long long>(best.slope),
+                                                          static_cast<long long>(best.intercept),
+                                                          best.bit_width);
   }
-  stream.synchronize();
+  stream.sync();
   return make_leaf_sequence(
     linear_spec(),
     Buffer{std::move(blob)},
@@ -246,18 +246,18 @@ EncodedSequence encode_linear(T const* d_values,
 
 template EncodedSequence encode_linear<int32_t>(int32_t const*,
                                                 SizeType,
-                                                rmm::cuda_stream_view,
+                                                cuda::stream_ref,
                                                 rmm::device_async_resource_ref);
 template EncodedSequence encode_linear<int64_t>(int64_t const*,
                                                 SizeType,
-                                                rmm::cuda_stream_view,
+                                                cuda::stream_ref,
                                                 rmm::device_async_resource_ref);
 
 template <typename T>
 Buffer decode_linear(void const* payload,
                      LinearMetadata metadata,
                      SizeType num_rows,
-                     rmm::cuda_stream_view stream,
+                     cuda::stream_ref stream,
                      rmm::device_async_resource_ref mr)
 {
   DBCOMPILER_EXPECTS(payload != nullptr, "decode_linear: payload must not be null");
@@ -270,22 +270,22 @@ Buffer decode_linear(void const* payload,
   uint32_t const grid_size = static_cast<uint32_t>(std::min<std::size_t>(
     divide_round_up<std::size_t>(num_rows, decode_block_size), max_grid_size));
   decode_kernel<T>
-    <<<grid_size, decode_block_size, 0, stream.value()>>>(static_cast<T*>(decoded->data()),
-                                                          payload,
-                                                          metadata.slope,
-                                                          metadata.intercept,
-                                                          metadata.bit_width,
-                                                          num_rows);
+    <<<grid_size, decode_block_size, 0, stream.get()>>>(static_cast<T*>(decoded->data()),
+                                                        payload,
+                                                        metadata.slope,
+                                                        metadata.intercept,
+                                                        metadata.bit_width,
+                                                        num_rows);
   DBCOMPILER_CUDA_TRY(cudaGetLastError());
 
   return Buffer{std::move(decoded)};
 }
 
 template Buffer decode_linear<int32_t>(
-  void const*, LinearMetadata, SizeType, rmm::cuda_stream_view, rmm::device_async_resource_ref);
+  void const*, LinearMetadata, SizeType, cuda::stream_ref, rmm::device_async_resource_ref);
 template Buffer decode_linear<int64_t>(
-  void const*, LinearMetadata, SizeType, rmm::cuda_stream_view, rmm::device_async_resource_ref);
+  void const*, LinearMetadata, SizeType, cuda::stream_ref, rmm::device_async_resource_ref);
 template Buffer decode_linear<SizeType>(
-  void const*, LinearMetadata, SizeType, rmm::cuda_stream_view, rmm::device_async_resource_ref);
+  void const*, LinearMetadata, SizeType, cuda::stream_ref, rmm::device_async_resource_ref);
 
 }  // namespace dbcompiler

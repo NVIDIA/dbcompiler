@@ -63,7 +63,7 @@ using dbcompiler::test::single_col_table;
 // based on physical GPU placement rather than allocator identity.
 class MaterializeOperatorTest : public dbcompiler::test::TestWithRmm {
  protected:
-  CappedCudaAsyncMemoryResource pool_{1u << 20};
+  CudaAsyncMemoryResource pool_{1u << 20};
 
   rmm::device_async_resource_ref pool_ref() { return pool_; }
 };
@@ -86,7 +86,7 @@ TEST_F(MaterializeOperatorTest, MaterializeNodeFetchesOnlySelectedColumnBuffers)
     columns.push_back(make_string_column(comments, stream(), mr()));
     std::unique_ptr<Table> partition = dbcompiler::test::make_table(std::move(columns));
     if (host_input) { partition = partition->copy(stream(), host_mr); }
-    stream().synchronize();
+    stream().sync();
     Table const* const source = partition.get();
     Catalog catalog;
     catalog.register_table(
@@ -115,7 +115,7 @@ TEST_F(MaterializeOperatorTest, MaterializeNodeFetchesOnlySelectedColumnBuffers)
           std::unique_ptr<Table> input = std::move(output);
           ASSERT_EQ(op->execute(std::move(input), output, stream(), mr()), OperatorState::finished);
         }
-        stream().synchronize();
+        stream().sync();
         ASSERT_NE(output, nullptr);
         EXPECT_EQ(output->column(0)->data(), source->column(0)->data());
         Column const* const comment = output->column(1);
@@ -150,7 +150,7 @@ TEST_F(MaterializeOperatorTest, MaterializeNodeRelocatesAndResolvesIndependentSe
   columns.push_back(make_string_column(comments, stream(), mr()));
   std::unique_ptr<Table> partition = dbcompiler::test::make_table(std::move(columns));
   partition                        = partition->copy(stream(), host_mr);
-  stream().synchronize();
+  stream().sync();
   Table const* const source = partition.get();
   Catalog catalog;
   catalog.register_table(
@@ -191,7 +191,7 @@ TEST_F(MaterializeOperatorTest, MaterializeNodeRelocatesAndResolvesIndependentSe
         break;
       }
     }
-    stream().synchronize();
+    stream().sync();
     ASSERT_TRUE(reached_materialize);
     ASSERT_NE(output, nullptr);
     EXPECT_EQ(output->column(0)->data(), source->column(0)->data());
@@ -223,14 +223,14 @@ TEST_F(MaterializeOperatorTest, RelocationMovesHostColumnOntoExecuteGpu)
   THPHostMemoryResource host_mr{std::size_t{2} << 20};
   std::unique_ptr<Table> input = single_col_table(make_int32_column(values, stream()));
   input                        = input->copy(stream(), host_mr);
-  stream().synchronize();
+  stream().sync();
   ASSERT_FALSE(input->column(0)->data_memory_resource() == pool_ref());
 
   MaterializeOperator op(/*relocation_requests=*/{{.column_idx = 0u, .buffers = all_buffers}},
                          /*materialize_requests=*/{});
   std::unique_ptr<Table> output;
   ASSERT_EQ(op.execute(std::move(input), output, stream(), pool_ref()), OperatorState::finished);
-  stream().synchronize();
+  stream().sync();
 
   EXPECT_TRUE(output->column(0)->data_memory_resource() == pool_ref());
   EXPECT_EQ(read_int32_column(output->column(0), static_cast<SizeType>(values.size()), stream()),
@@ -267,7 +267,7 @@ TEST_F(MaterializeOperatorTest, RelocateThenResolveYieldsDenseValuesInExecuteRes
     single_col_table(make_dict_for_bitpack_int32_column(dictionary, codes, stream(), mr()));
   THPHostMemoryResource host_mr{std::size_t{2} << 20};
   input = input->copy(stream(), host_mr);
-  stream().synchronize();
+  stream().sync();
   ASSERT_NE(input->column(0)->pos_list(), nullptr);
 
   MaterializeOperator op(
@@ -277,7 +277,7 @@ TEST_F(MaterializeOperatorTest, RelocateThenResolveYieldsDenseValuesInExecuteRes
                                                                  dbcompiler::RowLayout::dense}}});
   std::unique_ptr<Table> output;
   ASSERT_EQ(op.execute(std::move(input), output, stream(), pool_ref()), OperatorState::finished);
-  stream().synchronize();
+  stream().sync();
 
   EXPECT_EQ(output->column(0)->pos_list(), nullptr);
   EXPECT_TRUE(output->column(0)->data_memory_resource() == pool_ref());
@@ -296,7 +296,7 @@ TEST_F(MaterializeOperatorTest, RelocationRequestLeavesPositionListInPlace)
   std::unique_ptr<Table> input =
     single_col_table(make_dict_for_bitpack_int32_column(dictionary, codes, stream(), mr()));
   input = input->copy(stream(), host_mr);
-  stream().synchronize();
+  stream().sync();
   std::shared_ptr<PositionList> const pos_list_before = input->column(0)->pos_list();
 
   MaterializeOperator op(
@@ -304,7 +304,7 @@ TEST_F(MaterializeOperatorTest, RelocationRequestLeavesPositionListInPlace)
     /*materialize_requests=*/{});
   std::unique_ptr<Table> output;
   ASSERT_EQ(op.execute(std::move(input), output, stream(), pool_ref()), OperatorState::finished);
-  stream().synchronize();
+  stream().sync();
 
   EXPECT_TRUE(output->column(0)->data_memory_resource() == pool_ref());
   EXPECT_EQ(output->column(0)->pos_list(), pos_list_before);
@@ -323,7 +323,7 @@ TEST_F(MaterializeOperatorTest, RelocateDictionaryThenResolveYieldsDenseValues)
     single_col_table(make_dict_for_bitpack_int32_column(dictionary, codes, stream(), mr()));
   THPHostMemoryResource host_mr{std::size_t{2} << 20};
   input = input->copy(stream(), host_mr);
-  stream().synchronize();
+  stream().sync();
 
   MaterializeOperator op(
     /*relocation_requests=*/{{.column_idx = 0u, .buffers = dictionary_buffers}},
@@ -332,7 +332,7 @@ TEST_F(MaterializeOperatorTest, RelocateDictionaryThenResolveYieldsDenseValues)
                                                                  dbcompiler::RowLayout::dense}}});
   std::unique_ptr<Table> output;
   ASSERT_EQ(op.execute(std::move(input), output, stream(), pool_ref()), OperatorState::finished);
-  stream().synchronize();
+  stream().sync();
 
   EXPECT_EQ(output->column(0)->pos_list(), nullptr);
   EXPECT_TRUE(output->column(0)->data_memory_resource() == pool_ref());
@@ -358,7 +358,7 @@ TEST_F(MaterializeOperatorTest, ResolveOnlyMaterializesIntoExecuteResource)
                                                                  dbcompiler::RowLayout::dense}}});
   std::unique_ptr<Table> output;
   ASSERT_EQ(op.execute(std::move(input), output, stream(), pool_ref()), OperatorState::finished);
-  stream().synchronize();
+  stream().sync();
 
   EXPECT_EQ(output->column(0)->pos_list(), nullptr);
   EXPECT_TRUE(output->column(0)->data_memory_resource() == pool_ref());
@@ -381,7 +381,7 @@ TEST_F(MaterializeOperatorTest, ResolveStringLeavesVarlenBorrowedUnlessGatherIsE
                                                                  dbcompiler::RowLayout::dense}}});
   std::unique_ptr<Table> output;
   ASSERT_EQ(op.execute(std::move(input), output, stream(), pool_ref()), OperatorState::finished);
-  stream().synchronize();
+  stream().sync();
 
   EXPECT_EQ(output->column(0)->pos_list(), nullptr);
   EXPECT_TRUE(output->column(0)->owns_data());
@@ -419,7 +419,7 @@ TEST_F(MaterializeOperatorTest, ExplicitVarlenGatherMakesBorrowedStringSelfConta
                          /*gather_varlen_columns=*/{0u});
   std::unique_ptr<Table> output;
   ASSERT_EQ(op.execute(std::move(input), output, stream(), pool_ref()), OperatorState::finished);
-  stream().synchronize();
+  stream().sync();
 
   Column const* const output_column = output->column(0);
   EXPECT_EQ(output_column->pos_list(), nullptr);
@@ -457,7 +457,7 @@ TEST_F(MaterializeOperatorTest, ExplicitVarlenGatherCopiesDenseBorrowedStringBuf
                          /*gather_varlen_columns=*/{0u});
   std::unique_ptr<Table> output;
   ASSERT_EQ(op.execute(std::move(input), output, stream(), pool_ref()), OperatorState::finished);
-  stream().synchronize();
+  stream().sync();
 
   EXPECT_TRUE(output->column(0)->owns_data());
   EXPECT_TRUE(output->column(0)->owns_varlen());
@@ -486,7 +486,7 @@ TEST_F(MaterializeOperatorTest, ResolveRestoresASequentialLeafWhereverItSits)
   std::unique_ptr<Table> value_output;
   ASSERT_EQ(op.execute(std::move(value_input), value_output, stream(), pool_ref()),
             OperatorState::finished);
-  stream().synchronize();
+  stream().sync();
 
   EXPECT_TRUE(value_output->column(0)->data_spec().is_plain());
   EXPECT_EQ(
@@ -503,7 +503,7 @@ TEST_F(MaterializeOperatorTest, ResolveRestoresASequentialLeafWhereverItSits)
   ASSERT_EQ(
     op.execute(single_col_table(std::move(selected)), selected_output, stream(), pool_ref()),
     OperatorState::finished);
-  stream().synchronize();
+  stream().sync();
 
   EXPECT_TRUE(selected_output->column(0)->data_spec().is_plain());
   EXPECT_EQ(selected_output->column(0)->pos_list(), nullptr);
@@ -521,7 +521,7 @@ TEST_F(MaterializeOperatorTest, ResolveRestoresASequentialLeafWhereverItSits)
   std::unique_ptr<Table> codes_output;
   ASSERT_EQ(op.execute(std::move(codes_input), codes_output, stream(), pool_ref()),
             OperatorState::finished);
-  stream().synchronize();
+  stream().sync();
 
   EXPECT_EQ(codes_output->column(0)->pos_list(), nullptr);
   EXPECT_EQ(
@@ -558,7 +558,7 @@ TEST_F(MaterializeOperatorTest, ResolveRestoresForBitpackedAndLinearPositionList
                         mr(),
                         dbcompiler::MaterializationTarget{dbcompiler::AccessClass::plain,
                                                           dbcompiler::RowLayout::dense});
-    stream().synchronize();
+    stream().sync();
 
     EXPECT_EQ(column->pos_list(), nullptr);
     EXPECT_EQ(read_int32_column(column.get(), static_cast<SizeType>(codes.size()), stream()),
@@ -595,7 +595,7 @@ TEST_F(MaterializeOperatorTest, ResolveHandlesACompressedStreamBehindCompressedC
   std::unique_ptr<Table> output;
   ASSERT_EQ(op.execute(single_col_table(std::move(column)), output, stream(), pool_ref()),
             OperatorState::finished);
-  stream().synchronize();
+  stream().sync();
 
   EXPECT_TRUE(output->column(0)->data_spec().is_plain());
   EXPECT_EQ(output->column(0)->pos_list(), nullptr);
@@ -621,7 +621,7 @@ TEST_F(MaterializeOperatorTest, ResolveGathersLinearValuesThroughForBitpackedPos
                              mr(),
                              dbcompiler::MaterializationTarget{dbcompiler::AccessClass::plain,
                                                                dbcompiler::RowLayout::dense});
-  stream().synchronize();
+  stream().sync();
   EXPECT_EQ(read_int64_column(linear_values.get(), 4u, stream()),
             (std::vector<int64_t>{111, 100, 108, 102}));
 }
@@ -641,7 +641,7 @@ TEST_F(MaterializeOperatorTest, ResolveDecodesADenseLinearValueStream)
                                                                  dbcompiler::RowLayout::dense}}});
   std::unique_ptr<Table> output;
   ASSERT_EQ(op.execute(std::move(input), output, stream(), pool_ref()), OperatorState::finished);
-  stream().synchronize();
+  stream().sync();
 
   EXPECT_TRUE(output->column(0)->data_spec().is_plain());
   EXPECT_TRUE(output->column(0)->data_memory_resource() == pool_ref());
@@ -676,7 +676,7 @@ TEST_F(MaterializeOperatorTest, ReusableSinkSupportsIndependentMultiChunkBorrowe
   push_chunk({10, 20, 30}, {"first-long-label", "middle", "third-long-label"}, {2u, 0u});
   push_chunk({40}, {"fourth-long-label"}, {});
   sink.finalize(stream(), mr());
-  stream().synchronize();
+  stream().sync();
   ASSERT_EQ(sink.num_result_chunks(), 2u);
 
   auto verify_borrower = [&] {
@@ -721,7 +721,7 @@ TEST_F(MaterializeOperatorTest, ReusableSinkCollectsChunksFromConcurrentWorkers)
   workers.reserve(num_workers);
   for (SizeType worker_idx = 0; worker_idx < num_workers; ++worker_idx) {
     workers.emplace_back([&, worker_idx] {
-      rmm::cuda_stream_view const worker_stream = worker_streams[worker_idx].view();
+      cuda::stream_ref const worker_stream{worker_streams[worker_idx]};
       for (SizeType chunk_idx = 0; chunk_idx < chunks_per_worker; ++chunk_idx) {
         int32_t const value = static_cast<int32_t>(worker_idx * chunks_per_worker + chunk_idx);
         std::vector<std::unique_ptr<Column>> columns;
@@ -740,7 +740,7 @@ TEST_F(MaterializeOperatorTest, ReusableSinkCollectsChunksFromConcurrentWorkers)
   }
 
   sink.finalize(stream(), mr());
-  stream().synchronize();
+  stream().sync();
   ASSERT_EQ(sink.num_result_chunks(), total_chunks);
 
   // Chunks are stored in arrival order, so compare the collected values as a set.

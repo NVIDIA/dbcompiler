@@ -157,7 +157,7 @@ struct DeviceKeyDescriptors {
 /// Validates the sort keys, constructs their descriptors, and copies them to device memory.
 DeviceKeyDescriptors make_device_key_descriptors(Table const& input,
                                                  std::vector<SortKey> const& keys,
-                                                 rmm::cuda_stream_view stream,
+                                                 cuda::stream_ref stream,
                                                  rmm::device_async_resource_ref mr)
 {
   std::vector<SortKeyDescriptor> host_descriptors(keys.size());
@@ -195,17 +195,17 @@ void run_merge_sort(SortKeyDescriptor const* device_descriptors,
                     int num_keys,
                     SizeType* row_indices,
                     SizeType num_rows,
-                    rmm::cuda_stream_view stream,
+                    cuda::stream_ref stream,
                     rmm::device_async_resource_ref mr)
 {
   RowLessComparator<has_nulls> const comparator{device_descriptors, num_keys};
 
   std::size_t temp_storage_bytes = 0;
   DBCOMPILER_CUDA_TRY(cub::DeviceMergeSort::SortKeys(
-    nullptr, temp_storage_bytes, row_indices, num_rows, comparator, stream.value()));
+    nullptr, temp_storage_bytes, row_indices, num_rows, comparator, stream.get()));
   rmm::device_buffer temp_storage(temp_storage_bytes, stream, mr);
   DBCOMPILER_CUDA_TRY(cub::DeviceMergeSort::SortKeys(
-    temp_storage.data(), temp_storage_bytes, row_indices, num_rows, comparator, stream.value()));
+    temp_storage.data(), temp_storage_bytes, row_indices, num_rows, comparator, stream.get()));
 }
 
 void validate_sort_keys(std::vector<SortKey> const& keys)
@@ -218,7 +218,7 @@ PrecompiledSortOperator::PrecompiledSortOperator(std::vector<SortKey> keys) : ke
 
 OperatorState PrecompiledSortOperator::execute(std::unique_ptr<Table> input,
                                                std::unique_ptr<Table>& output,
-                                               rmm::cuda_stream_view stream,
+                                               cuda::stream_ref stream,
                                                rmm::device_async_resource_ref mr)
 {
   SizeType const num_rows = input->num_rows();
@@ -254,7 +254,7 @@ PrecompiledGlobalSortOperator::PrecompiledGlobalSortOperator(std::vector<SortKey
 OperatorState PrecompiledGlobalSortOperator::execute(
   std::unique_ptr<Table> input,
   std::unique_ptr<Table>& output,
-  [[maybe_unused]] rmm::cuda_stream_view stream,
+  [[maybe_unused]] cuda::stream_ref stream,
   [[maybe_unused]] rmm::device_async_resource_ref mr)
 {
   // All device work is deferred to finalize(). execute() only buffers the chunk. output is always
@@ -269,7 +269,7 @@ OperatorState PrecompiledGlobalSortOperator::execute(
   return OperatorState::finished;
 }
 
-void PrecompiledGlobalSortOperator::finalize(rmm::cuda_stream_view stream,
+void PrecompiledGlobalSortOperator::finalize(cuda::stream_ref stream,
                                              rmm::device_async_resource_ref mr)
 {
   // Take the buffered chunks under the lock.
@@ -292,7 +292,7 @@ void PrecompiledGlobalSortOperator::finalize(rmm::cuda_stream_view stream,
   PrecompiledSortOperator sort_op(keys_);
   sort_op.execute(std::move(concatenated), result_, stream, mr);
 
-  stream.synchronize();
+  stream.sync();
   finalized_ = true;
 }
 

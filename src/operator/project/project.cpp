@@ -138,7 +138,7 @@ ProjectOperator::ProjectOperator(ProjectCodeContainer const* code,
 
 OperatorState ProjectOperator::execute(std::unique_ptr<Table> input,
                                        std::unique_ptr<Table>& output,
-                                       rmm::cuda_stream_view stream,
+                                       cuda::stream_ref stream,
                                        rmm::device_async_resource_ref mr)
 {
   DBCOMPILER_EXPECTS(input != nullptr, "ProjectOperator::execute requires non-null input");
@@ -192,7 +192,7 @@ OperatorState ProjectOperator::execute(std::unique_ptr<Table> input,
                                        1,
                                        1,
                                        static_cast<unsigned int>(smem_bytes),
-                                       stream.value(),
+                                       stream.get(),
                                        arguments,
                                        nullptr));
     }

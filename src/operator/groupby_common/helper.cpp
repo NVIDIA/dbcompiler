@@ -58,7 +58,7 @@ void validate_key_input_column_indices(std::vector<SizeType> const& key_input_co
 std::unique_ptr<Table> make_output_table(std::vector<DataType> const& key_column_types,
                                          std::vector<DataType> const& output_agg_column_types,
                                          SizeType num_rows,
-                                         rmm::cuda_stream_view stream,
+                                         cuda::stream_ref stream,
                                          rmm::device_async_resource_ref mr)
 {
   std::vector<std::unique_ptr<Column>> columns;
@@ -86,7 +86,7 @@ std::unique_ptr<Table> make_output_table(std::vector<DataType> const& key_column
 std::unique_ptr<rmm::device_buffer> alloc_init_agg_states(CUfunction init_kernel,
                                                           SizeType capacity,
                                                           SizeType agg_state_size,
-                                                          rmm::cuda_stream_view stream,
+                                                          cuda::stream_ref stream,
                                                           rmm::device_async_resource_ref mr)
 {
   auto agg_states = std::make_unique<rmm::device_buffer>(
@@ -100,8 +100,8 @@ std::unique_ptr<rmm::device_buffer> alloc_init_agg_states(CUfunction init_kernel
   SizeType capacity_arg         = capacity;
   SizeType state_size_arg       = agg_state_size;
   void* args[]                  = {&agg_ptr, &capacity_arg, &state_size_arg};
-  DBCOMPILER_CU_TRY(cuLaunchKernel(
-    init_kernel, grid_size, 1, 1, block_size, 1, 1, 0, stream.value(), args, nullptr));
+  DBCOMPILER_CU_TRY(
+    cuLaunchKernel(init_kernel, grid_size, 1, 1, block_size, 1, 1, 0, stream.get(), args, nullptr));
   return agg_states;
 }
 

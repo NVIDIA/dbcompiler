@@ -116,7 +116,7 @@ SemiJoinBuildRightProbeOperator::SemiJoinBuildRightProbeOperator(
 
 OperatorState SemiJoinBuildRightProbeOperator::execute(std::unique_ptr<Table> input,
                                                        std::unique_ptr<Table>& output,
-                                                       rmm::cuda_stream_view stream,
+                                                       cuda::stream_ref stream,
                                                        rmm::device_async_resource_ref mr)
 {
   DBCOMPILER_EXPECTS(input != nullptr,
@@ -132,7 +132,7 @@ OperatorState SemiJoinBuildRightProbeOperator::execute(std::unique_ptr<Table> in
 
   // Worst case every probe row matches, so size the output to num_rows.
   rmm::device_uvector<SizeType> output_indices(num_rows, stream, mr);
-  rmm::device_scalar<SizeType> output_count(0, stream, mr);
+  rmm::device_scalar<SizeType> output_count = zeroed_device_scalar<SizeType>(stream, mr);
 
   if (num_rows > 0) {
     SizeType const grid_size =
@@ -167,7 +167,7 @@ OperatorState SemiJoinBuildRightProbeOperator::execute(std::unique_ptr<Table> in
                                      1,
                                      1,
                                      static_cast<unsigned int>(smem_bytes),
-                                     stream.value(),
+                                     stream.get(),
                                      args,
                                      nullptr));
   }
@@ -254,7 +254,7 @@ SemiJoinBuildLeftProbeOperator::SemiJoinBuildLeftProbeOperator(
     "128 and >= block_size");
 }
 
-void SemiJoinBuildLeftProbeOperator::initialize_byte_mask(rmm::cuda_stream_view stream,
+void SemiJoinBuildLeftProbeOperator::initialize_byte_mask(cuda::stream_ref stream,
                                                           rmm::device_async_resource_ref mr)
 {
   std::lock_guard<std::mutex> lock(init_mutex_);
@@ -265,7 +265,7 @@ void SemiJoinBuildLeftProbeOperator::initialize_byte_mask(rmm::cuda_stream_view 
   SizeType const total_build_rows = build_->total_build_rows();
   byte_mask_ = std::make_unique<rmm::device_uvector<uint8_t>>(total_build_rows, stream, mr);
   if (total_build_rows > 0) {
-    DBCOMPILER_CUDA_TRY(cudaMemsetAsync(byte_mask_->data(), 0, total_build_rows, stream.value()));
+    DBCOMPILER_CUDA_TRY(cudaMemsetAsync(byte_mask_->data(), 0, total_build_rows, stream.get()));
   }
 
   SizeType const num_chunks = build_->num_chunks();
@@ -280,13 +280,13 @@ void SemiJoinBuildLeftProbeOperator::initialize_byte_mask(rmm::cuda_stream_view 
   chunk_mask_ptrs_ = copy_to_device(host_mask_ptrs, stream, mr);
   // Publish only after the zeroed mask and pointer array are visible to all streams; without the
   // sync, a concurrent execute() on another stream could mark matches the memset then wipes.
-  stream.synchronize();
+  stream.sync();
   initialized_ = true;
 }
 
 OperatorState SemiJoinBuildLeftProbeOperator::execute(std::unique_ptr<Table> input,
                                                       std::unique_ptr<Table>& output,
-                                                      rmm::cuda_stream_view stream,
+                                                      cuda::stream_ref stream,
                                                       rmm::device_async_resource_ref mr)
 {
   DBCOMPILER_EXPECTS(input != nullptr,
@@ -331,7 +331,7 @@ OperatorState SemiJoinBuildLeftProbeOperator::execute(std::unique_ptr<Table> inp
                                      1,
                                      1,
                                      static_cast<unsigned int>(smem_bytes),
-                                     stream.value(),
+                                     stream.get(),
                                      args,
                                      nullptr));
   }
@@ -363,7 +363,7 @@ SemiJoinMatchMaskSourceOperator::SemiJoinMatchMaskSourceOperator(
 
 OperatorState SemiJoinMatchMaskSourceOperator::execute(std::unique_ptr<Table> input,
                                                        std::unique_ptr<Table>& output,
-                                                       rmm::cuda_stream_view stream,
+                                                       cuda::stream_ref stream,
                                                        rmm::device_async_resource_ref mr)
 {
   DBCOMPILER_EXPECTS(input == nullptr, "Match mask source does not accept input");
@@ -384,8 +384,7 @@ OperatorState SemiJoinMatchMaskSourceOperator::execute(std::unique_ptr<Table> in
     columns.push_back(
       Column::create_fixed_width_column(DataType{DataType::BOOL}, rows, stream, mr));
     if (rows > 0) {
-      DBCOMPILER_CUDA_TRY(
-        cudaMemsetAsync(columns.front()->mutable_data(), 0, rows, stream.value()));
+      DBCOMPILER_CUDA_TRY(cudaMemsetAsync(columns.front()->mutable_data(), 0, rows, stream.get()));
     }
   }
   output                   = std::make_unique<Table>(rows, std::move(columns));
@@ -399,7 +398,7 @@ SemiJoinBuildLeftEmitOperator::SemiJoinBuildLeftEmitOperator(
   JoinBuildMultiChunkOperator const* build,
   std::unique_ptr<ExchangeInput> masks,
   SizeType num_instances,
-  rmm::cuda_stream_view stream)
+  cuda::stream_ref stream)
   : build_{build},
     probe_{nullptr},
     merged_masks_{std::make_unique<join_common::MergedMaskEmitOperator>(
@@ -409,7 +408,7 @@ SemiJoinBuildLeftEmitOperator::SemiJoinBuildLeftEmitOperator(
 
 OperatorState SemiJoinBuildLeftEmitOperator::execute(std::unique_ptr<Table> input,
                                                      std::unique_ptr<Table>& output,
-                                                     rmm::cuda_stream_view stream,
+                                                     cuda::stream_ref stream,
                                                      rmm::device_async_resource_ref mr)
 {
   DBCOMPILER_EXPECTS(
@@ -429,7 +428,7 @@ OperatorState SemiJoinBuildLeftEmitOperator::execute(std::unique_ptr<Table> inpu
   // position list over a non-owning view of the build chunk (which the build operator still owns).
   SizeType const chunk_rows = build_chunk->num_rows();
   rmm::device_uvector<SizeType> local_indices(chunk_rows, stream, mr);
-  rmm::device_scalar<SizeType> match_count(0, stream, mr);
+  rmm::device_scalar<SizeType> match_count = zeroed_device_scalar<SizeType>(stream, mr);
   join_common::launch_compact_mask(probe_->chunk_mask(chunk_idx),
                                    chunk_rows,
                                    local_indices.data(),

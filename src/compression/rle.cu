@@ -13,6 +13,7 @@
 #include <dbcompiler/compression/rle.hpp>
 #include <dbcompiler/error.hpp>
 #include <dbcompiler/utilities/helper.hpp>
+#include <dbcompiler/utilities/memory.hpp>
 
 #include <rmm/device_buffer.hpp>
 #include <rmm/device_scalar.hpp>
@@ -119,7 +120,7 @@ __global__ void rle_decode_kernel(SizeType const* __restrict__ run_ends,
 template <typename T>
 EncodedSequence encode_rle(T const* d_values,
                            SizeType num_rows,
-                           rmm::cuda_stream_view stream,
+                           cuda::stream_ref stream,
                            rmm::device_async_resource_ref mr)
 {
   DBCOMPILER_EXPECTS(num_rows > 0, "encode_rle: num_rows must be positive");
@@ -137,7 +138,7 @@ EncodedSequence encode_rle(T const* d_values,
   // 1. Run-length-encode the column into scratch sized for the worst case (all rows distinct).
   rmm::device_uvector<T> run_values_scratch(num_rows, stream, mr);
   rmm::device_uvector<SizeType> run_lengths_scratch(num_rows, stream, mr);
-  rmm::device_scalar<SizeType> num_runs_scalar(0, stream, mr);
+  rmm::device_scalar<SizeType> num_runs_scalar = zeroed_device_scalar<SizeType>(stream, mr);
   run_cub([&](void* d_temp, std::size_t& temp_bytes) {
     return cub::DeviceRunLengthEncode::Encode(d_temp,
                                               temp_bytes,
@@ -146,7 +147,7 @@ EncodedSequence encode_rle(T const* d_values,
                                               run_lengths_scratch.data(),
                                               num_runs_scalar.data(),
                                               num_rows,
-                                              stream.value());
+                                              stream.get());
   });
 
   SizeType const num_runs = num_runs_scalar.value(stream);  // syncs the stream
@@ -176,14 +177,14 @@ EncodedSequence encode_rle(T const* d_values,
                                          run_lengths_scratch.data(),
                                          run_ends_scratch.data(),
                                          num_runs,
-                                         stream.value());
+                                         stream.get());
   });
   // ExclusiveSum writes entries [0, num_runs); set the sentinel at num_runs to num_rows.
   DBCOMPILER_CUDA_TRY(cudaMemcpyAsync(run_ends_scratch.data() + num_runs,
                                       &num_rows,
                                       sizeof(SizeType),
                                       cudaMemcpyHostToDevice,
-                                      stream.value()));
+                                      stream.get()));
 
   // 4. Copy each stream into a right-sized buffer of its own. The scratch vectors are sized for the
   // worst case (run_values) or lack the tail pad (run_ends), so neither can simply be released.
@@ -195,13 +196,13 @@ EncodedSequence encode_rle(T const* d_values,
                                       run_values_scratch.data(),
                                       run_values_bytes,
                                       cudaMemcpyDeviceToDevice,
-                                      stream.value()));
+                                      stream.get()));
   DBCOMPILER_CUDA_TRY(cudaMemcpyAsync(run_ends->data(),
                                       run_ends_scratch.data(),
                                       run_ends_bytes,
                                       cudaMemcpyDeviceToDevice,
-                                      stream.value()));
-  stream.synchronize();
+                                      stream.get()));
+  stream.sync();
 
   // 5. Assemble the tree: the interior node carries the run count and no payload of its own, then
   // the two streams in the spec's pre-order.
@@ -218,14 +219,14 @@ EncodedSequence encode_rle(T const* d_values,
 
 template EncodedSequence encode_rle<int64_t>(int64_t const*,
                                              SizeType,
-                                             rmm::cuda_stream_view,
+                                             cuda::stream_ref,
                                              rmm::device_async_resource_ref);
 
 rmm::device_uvector<SizeType> gather_rle_run_indices(SizeType const* run_ends,
                                                      unsigned int num_runs,
                                                      SizeType const* row_indices,
                                                      SizeType count,
-                                                     rmm::cuda_stream_view stream,
+                                                     cuda::stream_ref stream,
                                                      rmm::device_async_resource_ref mr)
 {
   DBCOMPILER_EXPECTS(run_ends != nullptr, "gather_rle_run_indices: run_ends must not be null");
@@ -234,7 +235,7 @@ rmm::device_uvector<SizeType> gather_rle_run_indices(SizeType const* run_ends,
   if (count == 0) { return out; }
 
   SizeType const grid = divide_round_up(count, static_cast<SizeType>(gather_block_size));
-  rle_gather_run_index_kernel<<<grid, gather_block_size, 0, stream.value()>>>(
+  rle_gather_run_index_kernel<<<grid, gather_block_size, 0, stream.get()>>>(
     run_ends, num_runs, row_indices, count, out.data());
   DBCOMPILER_CUDA_TRY(cudaGetLastError());
 
@@ -246,7 +247,7 @@ Buffer decode_rle(SizeType const* run_ends,
                   T const* run_values,
                   SizeType num_runs,
                   SizeType num_rows,
-                  rmm::cuda_stream_view stream,
+                  cuda::stream_ref stream,
                   rmm::device_async_resource_ref mr)
 {
   DBCOMPILER_EXPECTS(run_ends != nullptr && run_values != nullptr,
@@ -262,7 +263,7 @@ Buffer decode_rle(SizeType const* run_ends,
   SizeType const runs_per_block  = std::clamp(
     decode_target_rows_per_block / mean_run_length, SizeType{1}, decode_max_runs_per_block);
   SizeType const grid = divide_round_up(num_runs, runs_per_block);
-  rle_decode_kernel<T><<<grid, decode_block_size, 0, stream.value()>>>(
+  rle_decode_kernel<T><<<grid, decode_block_size, 0, stream.get()>>>(
     run_ends, run_values, num_runs, runs_per_block, static_cast<T*>(expanded->data()));
   DBCOMPILER_CUDA_TRY(cudaGetLastError());
 
@@ -273,7 +274,7 @@ template Buffer decode_rle<int64_t>(SizeType const*,
                                     int64_t const*,
                                     SizeType,
                                     SizeType,
-                                    rmm::cuda_stream_view,
+                                    cuda::stream_ref,
                                     rmm::device_async_resource_ref);
 
 }  // namespace dbcompiler

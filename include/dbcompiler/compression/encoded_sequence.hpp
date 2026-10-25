@@ -16,8 +16,9 @@
 #include <dbcompiler/compression/compression.hpp>
 #include <dbcompiler/table/buffer.hpp>
 
-#include <rmm/cuda_stream_view.hpp>
 #include <rmm/resource_ref.hpp>
+
+#include <cuda/stream_ref>
 
 #include <memory>
 #include <vector>
@@ -166,11 +167,11 @@ class EncodedSequence {
   /**
    * @brief Copies every slot's bytes into `mr`, sharing the shape and preserving the metadata.
    */
-  [[nodiscard]] EncodedSequence copy(rmm::cuda_stream_view stream,
+  [[nodiscard]] EncodedSequence copy(cuda::stream_ref stream,
                                      rmm::device_async_resource_ref mr) const;
 
   /// Deep-copies through the selected transport. The caller retains sources through completion.
-  [[nodiscard]] EncodedSequence copy(rmm::cuda_stream_view stream,
+  [[nodiscard]] EncodedSequence copy(cuda::stream_ref stream,
                                      rmm::device_async_resource_ref mr,
                                      BufferTransport const& transport,
                                      TransferContext const& context) const;
@@ -187,10 +188,10 @@ class EncodedSequence {
    *
    * Use this to order the release of the payloads after asynchronous work still reading them.
    */
-  void set_stream(rmm::cuda_stream_view stream);
+  void set_stream(cuda::stream_ref stream);
 
   /// Orders release of owned slots after reads, including on another GPU.
-  void order_release_after(rmm::cuda_stream_view stream);
+  void order_release_after(cuda::stream_ref stream);
 
  private:
   std::shared_ptr<CodecSpec const> spec_;  ///< Immutable, shared; null only when empty.

@@ -100,8 +100,10 @@ class NumaRuntimeTest : public ::testing::Test {
     GPURuntimeOptions options;
     options.pool_bytes                   = std::size_t{64} << 20;
     options.device_cache_percent_of_pool = 10;
-    options.host_options                 = {std::size_t{1} << 30, std::size_t{1} << 30};
-    runtimes = GPURuntime::create_group(std::array{GPUDeviceId{0}, GPUDeviceId{1}}, options);
+    NumaNodeRuntimeOptions const host_options{.host_pool_bytes    = std::size_t{1} << 30,
+                                              .staging_pool_bytes = std::size_t{1} << 30};
+    runtimes =
+      GPURuntime::create_group(std::array{GPUDeviceId{0}, GPUDeviceId{1}}, options, host_options);
     ASSERT_NE(runtimes[0]->host_runtime(), nullptr);
     ASSERT_NE(runtimes[1]->host_runtime(), nullptr);
   }
@@ -138,7 +140,7 @@ TEST_F(NumaRuntimeTest, HostAndPinnedPoolBuffersHaveTheirActualHome)
       CUDADeviceGuard const other_gpu{GPUDeviceId{1 - runtime->device().value}};
       copied = buffer.copy(runtime->stream(), host->host_mr());
     }
-    runtime->stream().synchronize();
+    runtime->stream().sync();
     EXPECT_EQ(copied.location(), buffer.location());
     expect_physical_home(copied.data(), host->node());
 
@@ -204,7 +206,7 @@ class AffinitySource : public Operator {
  public:
   OperatorState execute(std::unique_ptr<Table>,
                         std::unique_ptr<Table>& output,
-                        rmm::cuda_stream_view,
+                        cuda::stream_ref,
                         rmm::device_async_resource_ref) override
   {
     output.reset();
@@ -308,8 +310,11 @@ TEST(ScanWorkAssignmentTest, SeveralGPUsAndWorkersClaimEachPartitionOnce)
       std::vector<int> claimed;
       while (true) {
         std::unique_ptr<Table> result;
-        OperatorState const state = scans[device_idx]->execute(
-          nullptr, result, rmm::cuda_stream_default, rmm::mr::get_current_device_resource_ref());
+        OperatorState const state =
+          scans[device_idx]->execute(nullptr,
+                                     result,
+                                     cuda::stream_ref{cudaStream_t{nullptr}},
+                                     rmm::mr::get_current_device_resource_ref());
         if (result != nullptr) {
           int const value = *static_cast<int const*>(result->column(0)->data());
           EXPECT_EQ(value % 3 == 2, device_idx == 2);

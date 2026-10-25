@@ -26,12 +26,12 @@
 #include <dbcompiler/types.hpp>
 #include <dbcompiler/utilities/memory.hpp>
 
-#include <rmm/cuda_stream_view.hpp>
 #include <rmm/device_buffer.hpp>
 #include <rmm/device_uvector.hpp>
 #include <rmm/mr/per_device_resource.hpp>
 #include <rmm/resource_ref.hpp>
 
+#include <cuda/stream_ref>
 #include <cuda_runtime.h>
 
 #include <gtest/gtest.h>
@@ -49,7 +49,7 @@ namespace dbcompiler::test {
 
 template <typename T>
 std::unique_ptr<rmm::device_buffer> copy_host_to_device(std::vector<T> const& host_data,
-                                                        rmm::cuda_stream_view stream)
+                                                        cuda::stream_ref stream)
 {
   if (host_data.empty()) { return std::make_unique<rmm::device_buffer>(0, stream); }
   return std::make_unique<rmm::device_buffer>(
@@ -58,30 +58,30 @@ std::unique_ptr<rmm::device_buffer> copy_host_to_device(std::vector<T> const& ho
 
 /// Builds an owning int32 Column from a host vector.
 inline std::unique_ptr<Column> make_int32_column(std::vector<int32_t> const& host_data,
-                                                 rmm::cuda_stream_view stream)
+                                                 cuda::stream_ref stream)
 {
   std::unique_ptr<rmm::device_buffer> buffer = copy_host_to_device(host_data, stream);
-  stream.synchronize();
+  stream.sync();
   return std::make_unique<Column>(
     DataType{DataType::INT32}, static_cast<SizeType>(host_data.size()), Buffer{std::move(buffer)});
 }
 
 /// Builds an owning int64 Column from a host vector.
 inline std::unique_ptr<Column> make_int64_column(std::vector<int64_t> const& host_data,
-                                                 rmm::cuda_stream_view stream)
+                                                 cuda::stream_ref stream)
 {
   std::unique_ptr<rmm::device_buffer> buffer = copy_host_to_device(host_data, stream);
-  stream.synchronize();
+  stream.sync();
   return std::make_unique<Column>(
     DataType{DataType::INT64}, static_cast<SizeType>(host_data.size()), Buffer{std::move(buffer)});
 }
 
 /// Builds an owning FLOAT64 Column from a host vector.
 inline std::unique_ptr<Column> make_float64_column(std::vector<double> const& host_data,
-                                                   rmm::cuda_stream_view stream)
+                                                   cuda::stream_ref stream)
 {
   std::unique_ptr<rmm::device_buffer> buffer = copy_host_to_device(host_data, stream);
-  stream.synchronize();
+  stream.sync();
   return std::make_unique<Column>(DataType{DataType::FLOAT64},
                                   static_cast<SizeType>(host_data.size()),
                                   Buffer{std::move(buffer)});
@@ -89,10 +89,10 @@ inline std::unique_ptr<Column> make_float64_column(std::vector<double> const& ho
 
 /// Builds an owning BOOL column (1 byte per row) from a host vector.
 inline std::unique_ptr<Column> make_bool_column(std::vector<uint8_t> const& host_data,
-                                                rmm::cuda_stream_view stream)
+                                                cuda::stream_ref stream)
 {
   std::unique_ptr<rmm::device_buffer> buffer = copy_host_to_device(host_data, stream);
-  stream.synchronize();
+  stream.sync();
   return std::make_unique<Column>(
     DataType{DataType::BOOL}, static_cast<SizeType>(host_data.size()), Buffer{std::move(buffer)});
 }
@@ -100,10 +100,10 @@ inline std::unique_ptr<Column> make_bool_column(std::vector<uint8_t> const& host
 /// Builds an owning DECIMAL64 column (int64 storage) with the given scale from a host vector.
 inline std::unique_ptr<Column> make_decimal64_column(std::vector<int64_t> const& host_data,
                                                      int32_t scale,
-                                                     rmm::cuda_stream_view stream)
+                                                     cuda::stream_ref stream)
 {
   std::unique_ptr<rmm::device_buffer> buffer = copy_host_to_device(host_data, stream);
-  stream.synchronize();
+  stream.sync();
   return std::make_unique<Column>(DataType{DataType::DECIMAL64, scale},
                                   static_cast<SizeType>(host_data.size()),
                                   Buffer{std::move(buffer)});
@@ -112,11 +112,11 @@ inline std::unique_ptr<Column> make_decimal64_column(std::vector<int64_t> const&
 template <typename T>
 inline std::unique_ptr<Column> make_for_bitpack_column(std::vector<T> const& host_data,
                                                        DataType data_type,
-                                                       rmm::cuda_stream_view stream,
+                                                       cuda::stream_ref stream,
                                                        rmm::device_async_resource_ref mr)
 {
   std::unique_ptr<rmm::device_buffer> d_values = copy_host_to_device(host_data, stream);
-  stream.synchronize();
+  stream.sync();
   return std::make_unique<Column>(data_type,
                                   static_cast<SizeType>(host_data.size()),
                                   encode_for_bitpack<T>(static_cast<T const*>(d_values->data()),
@@ -127,18 +127,16 @@ inline std::unique_ptr<Column> make_for_bitpack_column(std::vector<T> const& hos
 
 /// Builds an owning INT32 Column whose data buffer is FOR-bitpack encoded.
 inline std::unique_ptr<Column> make_for_bitpack_int32_column(std::vector<int32_t> const& host_data,
-                                                             rmm::cuda_stream_view stream,
+                                                             cuda::stream_ref stream,
                                                              rmm::device_async_resource_ref mr)
 { return make_for_bitpack_column(host_data, DataType{DataType::INT32}, stream, mr); }
 
 /// Builds an owning INT32 Column whose data buffer is adjacent-delta bit-packed.
 inline std::unique_ptr<Column> make_delta_bitpack_int32_column(
-  std::vector<int32_t> const& host_data,
-  rmm::cuda_stream_view stream,
-  rmm::device_async_resource_ref mr)
+  std::vector<int32_t> const& host_data, cuda::stream_ref stream, rmm::device_async_resource_ref mr)
 {
   std::unique_ptr<rmm::device_buffer> d_values = copy_host_to_device(host_data, stream);
-  stream.synchronize();
+  stream.sync();
   return std::make_unique<Column>(
     DataType{DataType::INT32},
     static_cast<SizeType>(host_data.size()),
@@ -154,11 +152,11 @@ inline std::unique_ptr<Column> make_delta_bitpack_int32_column(
 template <typename T>
 inline std::unique_ptr<Column> make_linear_column(std::vector<T> const& host_data,
                                                   DataType data_type,
-                                                  rmm::cuda_stream_view stream,
+                                                  cuda::stream_ref stream,
                                                   rmm::device_async_resource_ref mr)
 {
   std::unique_ptr<rmm::device_buffer> d_values = copy_host_to_device(host_data, stream);
-  stream.synchronize();
+  stream.sync();
   return std::make_unique<Column>(data_type,
                                   static_cast<SizeType>(host_data.size()),
                                   encode_linear<T>(static_cast<T const*>(d_values->data()),
@@ -169,23 +167,23 @@ inline std::unique_ptr<Column> make_linear_column(std::vector<T> const& host_dat
 
 /// Builds an owning INT32 Column whose data buffer is LINEAR encoded.
 inline std::unique_ptr<Column> make_linear_int32_column(std::vector<int32_t> const& host_data,
-                                                        rmm::cuda_stream_view stream,
+                                                        cuda::stream_ref stream,
                                                         rmm::device_async_resource_ref mr)
 { return make_linear_column(host_data, DataType{DataType::INT32}, stream, mr); }
 
 /// Builds an owning INT64 Column whose data buffer is LINEAR encoded.
 inline std::unique_ptr<Column> make_linear_int64_column(std::vector<int64_t> const& host_data,
-                                                        rmm::cuda_stream_view stream,
+                                                        cuda::stream_ref stream,
                                                         rmm::device_async_resource_ref mr)
 { return make_linear_column(host_data, DataType{DataType::INT64}, stream, mr); }
 
 inline std::unique_ptr<Column> make_rle_int64_column(std::vector<int64_t> const& host_data,
-                                                     rmm::cuda_stream_view stream,
+                                                     cuda::stream_ref stream,
                                                      rmm::device_async_resource_ref mr,
                                                      bool delta_run_ends = false)
 {
   std::unique_ptr<rmm::device_buffer> d_values = copy_host_to_device(host_data, stream);
-  stream.synchronize();
+  stream.sync();
   EncodedSequence encoded = encode_rle<int64_t>(static_cast<int64_t const*>(d_values->data()),
                                                 static_cast<SizeType>(host_data.size()),
                                                 stream,
@@ -208,7 +206,7 @@ inline std::unique_ptr<Column> make_rle_int64_column(std::vector<int64_t> const&
 inline std::unique_ptr<Column> make_for_bitpack_decimal64_column(
   std::vector<int64_t> const& host_data,
   int32_t scale,
-  rmm::cuda_stream_view stream,
+  cuda::stream_ref stream,
   rmm::device_async_resource_ref mr)
 { return make_for_bitpack_column(host_data, DataType{DataType::DECIMAL64, scale}, stream, mr); }
 
@@ -218,7 +216,7 @@ inline std::unique_ptr<Column> make_for_bitpack_decimal64_column(
 inline std::unique_ptr<Column> make_dict_int32_column(std::vector<int32_t> const& dict_values,
                                                       std::vector<SizeType> const& codes,
                                                       bool bitpack_codes,
-                                                      rmm::cuda_stream_view stream,
+                                                      cuda::stream_ref stream,
                                                       rmm::device_async_resource_ref mr)
 {
   std::unique_ptr<rmm::device_buffer> dict_buffer = copy_host_to_device(dict_values, stream);
@@ -233,7 +231,7 @@ inline std::unique_ptr<Column> make_dict_int32_column(std::vector<int32_t> const
   } else {
     pos_list = PositionList::from_device_uvector(std::move(*codes_device));
   }
-  stream.synchronize();
+  stream.sync();
   return std::make_unique<Column>(DataType{DataType::INT32},
                                   num_rows,
                                   Buffer{std::move(dict_buffer)},
@@ -309,11 +307,11 @@ inline std::vector<T> host_decode_for_bitpack(std::vector<unsigned char> const& 
 inline std::unique_ptr<Column> make_int32_column_with_validity(
   std::vector<int32_t> const& host_data,
   std::vector<uint8_t> const& host_validity,
-  rmm::cuda_stream_view stream)
+  cuda::stream_ref stream)
 {
   std::unique_ptr<rmm::device_buffer> data_buf     = copy_host_to_device(host_data, stream);
   std::unique_ptr<rmm::device_buffer> validity_buf = copy_host_to_device(host_validity, stream);
-  stream.synchronize();
+  stream.sync();
   return std::make_unique<Column>(DataType{DataType::INT32, /*nullable=*/true},
                                   static_cast<SizeType>(host_data.size()),
                                   Buffer{std::move(data_buf)},
@@ -322,10 +320,10 @@ inline std::unique_ptr<Column> make_int32_column_with_validity(
 
 /// Builds an owning int32 Column with a nullable schema but no materialized validity mask.
 inline std::unique_ptr<Column> make_int32_column_nullable_no_mask(
-  std::vector<int32_t> const& host_data, rmm::cuda_stream_view stream)
+  std::vector<int32_t> const& host_data, cuda::stream_ref stream)
 {
   std::unique_ptr<rmm::device_buffer> data_buf = copy_host_to_device(host_data, stream);
-  stream.synchronize();
+  stream.sync();
   return std::make_unique<Column>(DataType{DataType::INT32, /*nullable=*/true},
                                   static_cast<SizeType>(host_data.size()),
                                   Buffer{std::move(data_buf)});
@@ -333,7 +331,7 @@ inline std::unique_ptr<Column> make_int32_column_nullable_no_mask(
 
 /// Builds an owning STRING column from host strings via the library offsets->StringView path.
 inline std::unique_ptr<Column> make_string_column(std::vector<std::string> const& strings,
-                                                  rmm::cuda_stream_view stream,
+                                                  cuda::stream_ref stream,
                                                   rmm::device_async_resource_ref mr)
 {
   SizeType const num_rows = static_cast<SizeType>(strings.size());
@@ -350,11 +348,11 @@ inline std::unique_ptr<Column> make_string_column(std::vector<std::string> const
 
   auto d_offsets = copy_to_device(host_offsets, stream, mr);
   auto d_chars   = copy_to_device(host_chars, stream, mr);
-  stream.synchronize();
+  stream.sync();
 
   ColumnContents contents = convert_offsets_to_string_column<int32_t>(
     d_offsets->data(), d_chars->data(), num_rows, stream, mr);
-  stream.synchronize();
+  stream.sync();
   return std::make_unique<Column>(std::move(contents));
 }
 
@@ -362,17 +360,17 @@ inline std::unique_ptr<Column> make_string_column(std::vector<std::string> const
 /// `indices.size()` entries; TMA staging rounds its copy up to 16B and relies on the allocation's
 /// tail slack for the over-read (see `preload_tile_bytes`).
 inline std::shared_ptr<PositionList> make_pos_list(std::vector<SizeType> const& indices,
-                                                   rmm::cuda_stream_view stream,
+                                                   cuda::stream_ref stream,
                                                    rmm::device_async_resource_ref mr)
 { return PositionList::from_device_uvector(std::move(*copy_to_device(indices, stream, mr))); }
 
 inline std::shared_ptr<PositionList> make_for_bitpack_pos_list(std::vector<SizeType> const& indices,
-                                                               rmm::cuda_stream_view stream,
+                                                               cuda::stream_ref stream,
                                                                rmm::device_async_resource_ref mr)
 {
   std::vector<int32_t> indices_i32(indices.begin(), indices.end());
   std::unique_ptr<rmm::device_buffer> d_indices = copy_host_to_device(indices_i32, stream);
-  stream.synchronize();
+  stream.sync();
   EncodedSequence encoded =
     encode_for_bitpack<int32_t>(static_cast<int32_t const*>(d_indices->data()),
                                 static_cast<SizeType>(indices.size()),
@@ -387,7 +385,7 @@ inline std::shared_ptr<PositionList> make_for_bitpack_pos_list(std::vector<SizeT
 inline std::unique_ptr<Column> make_dict_for_bitpack_int32_column(
   std::vector<int32_t> const& dictionary,
   std::vector<SizeType> const& codes,
-  rmm::cuda_stream_view stream,
+  cuda::stream_ref stream,
   rmm::device_async_resource_ref mr)
 {
   std::unique_ptr<rmm::device_buffer> dict_buf = copy_host_to_device(dictionary, stream);
@@ -395,7 +393,7 @@ inline std::unique_ptr<Column> make_dict_for_bitpack_int32_column(
   // FOR-bitpack codec (the same view the loader uses).
   std::vector<int32_t> codes_i32(codes.begin(), codes.end());
   std::unique_ptr<rmm::device_buffer> d_codes = copy_host_to_device(codes_i32, stream);
-  stream.synchronize();
+  stream.sync();
   EncodedSequence encoded = encode_for_bitpack<int32_t>(
     static_cast<int32_t const*>(d_codes->data()), static_cast<SizeType>(codes.size()), stream, mr);
   std::shared_ptr<PositionList> pos_list =
@@ -413,12 +411,12 @@ inline std::unique_ptr<Column> make_dict_for_bitpack_int32_column(
 inline std::unique_ptr<Column> make_dict_delta_bitpack_int32_column(
   std::vector<int32_t> const& dictionary,
   std::vector<SizeType> const& codes,
-  rmm::cuda_stream_view stream,
+  cuda::stream_ref stream,
   rmm::device_async_resource_ref mr)
 {
   std::unique_ptr<rmm::device_buffer> dict_buf = copy_host_to_device(dictionary, stream);
   std::unique_ptr<rmm::device_buffer> d_codes  = copy_host_to_device(codes, stream);
-  stream.synchronize();
+  stream.sync();
   EncodedSequence encoded = encode_delta_bitpack<SizeType>(
     static_cast<SizeType const*>(d_codes->data()), static_cast<SizeType>(codes.size()), stream, mr);
   std::shared_ptr<PositionList> pos_list =
@@ -433,7 +431,7 @@ inline std::unique_ptr<Column> make_dict_delta_bitpack_int32_column(
 
 /// Builds a single-column int32 input table.
 inline std::unique_ptr<Table> make_int32_table(std::vector<int32_t> const& host_data,
-                                               rmm::cuda_stream_view stream)
+                                               cuda::stream_ref stream)
 {
   std::vector<std::unique_ptr<Column>> columns;
   columns.push_back(make_int32_column(host_data, stream));
@@ -444,7 +442,7 @@ inline std::unique_ptr<Table> make_int32_table(std::vector<int32_t> const& host_
 /// `start..start + num_rows - 1`.
 inline std::unique_ptr<Table> make_int32_partition(SizeType start,
                                                    SizeType num_rows,
-                                                   rmm::cuda_stream_view stream)
+                                                   cuda::stream_ref stream)
 {
   std::vector<int32_t> data(num_rows);
   std::iota(data.begin(), data.end(), static_cast<int32_t>(start));
@@ -468,45 +466,42 @@ inline std::unique_ptr<Table> single_col_table(std::unique_ptr<Column> column)
 }
 
 template <typename T>
-std::vector<T> read_column(Column const* column, SizeType num_rows, rmm::cuda_stream_view stream)
+std::vector<T> read_column(Column const* column, SizeType num_rows, cuda::stream_ref stream)
 {
   if (num_rows == 0) { return {}; }
   std::vector<T> host_data(num_rows);
-  DBCOMPILER_CUDA_TRY(cudaMemcpyAsync(host_data.data(),
-                                      column->data(),
-                                      num_rows * sizeof(T),
-                                      cudaMemcpyDeviceToHost,
-                                      stream.value()));
-  stream.synchronize();
+  DBCOMPILER_CUDA_TRY(cudaMemcpyAsync(
+    host_data.data(), column->data(), num_rows * sizeof(T), cudaMemcpyDeviceToHost, stream.get()));
+  stream.sync();
   return host_data;
 }
 
 inline std::vector<int32_t> read_int32_column(Column const* column,
                                               SizeType num_rows,
-                                              rmm::cuda_stream_view stream)
+                                              cuda::stream_ref stream)
 { return read_column<int32_t>(column, num_rows, stream); }
 
 inline std::vector<int64_t> read_int64_column(Column const* column,
                                               SizeType num_rows,
-                                              rmm::cuda_stream_view stream)
+                                              cuda::stream_ref stream)
 { return read_column<int64_t>(column, num_rows, stream); }
 
 inline std::vector<uint8_t> read_validity(Column const* column,
                                           SizeType num_rows,
-                                          rmm::cuda_stream_view stream)
+                                          cuda::stream_ref stream)
 {
   if (num_rows == 0 || !column->has_validity_mask()) { return {}; }
   std::vector<uint8_t> host_validity(num_rows);
   DBCOMPILER_CUDA_TRY(cudaMemcpyAsync(
-    host_validity.data(), column->validity(), num_rows, cudaMemcpyDeviceToHost, stream.value()));
-  stream.synchronize();
+    host_validity.data(), column->validity(), num_rows, cudaMemcpyDeviceToHost, stream.get()));
+  stream.sync();
   return host_validity;
 }
 
 /// Reads a materialized (position-list-free) STRING column back into host strings.
 inline std::vector<std::string> read_strings(Column const* column,
                                              SizeType num_rows,
-                                             rmm::cuda_stream_view stream,
+                                             cuda::stream_ref stream,
                                              rmm::device_async_resource_ref mr)
 {
   if (num_rows == 0) { return {}; }
@@ -522,16 +517,16 @@ inline std::vector<std::string> read_strings(Column const* column,
                                       buffers.offsets->data(),
                                       (num_rows + 1) * sizeof(int32_t),
                                       cudaMemcpyDeviceToHost,
-                                      stream.value()));
+                                      stream.get()));
   std::vector<char> host_chars(buffers.total_chars);
   if (buffers.total_chars > 0) {
     DBCOMPILER_CUDA_TRY(cudaMemcpyAsync(host_chars.data(),
                                         buffers.chars->data(),
                                         buffers.total_chars,
                                         cudaMemcpyDeviceToHost,
-                                        stream.value()));
+                                        stream.get()));
   }
-  stream.synchronize();
+  stream.sync();
 
   std::vector<std::string> result(num_rows);
   for (SizeType row_idx = 0; row_idx < num_rows; ++row_idx) {
@@ -543,7 +538,11 @@ inline std::vector<std::string> read_strings(Column const* column,
 
 class TestWithRmm : public ::testing::Test {
  protected:
-  rmm::cuda_stream_view stream() const { return rmm::cuda_stream_default; }
+  // `cuda::stream_ref::sync()` goes through the driver API, which cannot resolve the default stream
+  // until a CUDA context is current. Create it up front, as `GPURuntime` does.
+  TestWithRmm() { DBCOMPILER_CUDA_TRY(cudaFree(nullptr)); }
+
+  cuda::stream_ref stream() const { return cuda::stream_ref{cudaStream_t{nullptr}}; }
   rmm::device_async_resource_ref mr() const { return rmm::mr::get_current_device_resource_ref(); }
 };
 

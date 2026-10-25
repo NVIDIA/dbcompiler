@@ -14,8 +14,9 @@
 
 #include <dbcompiler/table/table.hpp>
 
-#include <rmm/cuda_stream_view.hpp>
 #include <rmm/resource_ref.hpp>
+
+#include <cuda/stream_ref>
 
 #include <memory>
 #include <vector>
@@ -56,7 +57,7 @@ namespace dbcompiler {
  * @return A table containing all rows from the inputs in order.
  */
 std::unique_ptr<Table> concatenate(std::vector<std::unique_ptr<Table>> tables,
-                                   rmm::cuda_stream_view stream,
+                                   cuda::stream_ref stream,
                                    rmm::device_async_resource_ref mr);
 
 }  // namespace dbcompiler

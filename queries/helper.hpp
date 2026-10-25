@@ -21,8 +21,9 @@
 #include <dbcompiler/utilities/cpu_affinity.hpp>
 #include <dbcompiler/utilities/nvtx.hpp>
 
-#include <rmm/cuda_stream_view.hpp>
 #include <rmm/resource_ref.hpp>
+
+#include <cuda/stream_ref>
 
 #include <chrono>
 #include <cstddef>
@@ -163,7 +164,7 @@ struct MemoryResources {
 void write_table_to_parquet(std::unique_ptr<Table> table,
                             std::string const& path,
                             std::vector<std::string> const& column_names,
-                            rmm::cuda_stream_view stream,
+                            cuda::stream_ref stream,
                             rmm::device_async_resource_ref mr,
                             std::optional<SizeType> limit = std::nullopt);
 
@@ -180,14 +181,14 @@ void write_table_to_parquet(std::unique_ptr<Table> table,
 void write_cudf_table_to_parquet(std::unique_ptr<cudf::table> table,
                                  std::string const& path,
                                  std::vector<std::string> const& column_names,
-                                 rmm::cuda_stream_view stream);
+                                 cuda::stream_ref stream);
 
 /**
  * @brief Drives one pipeline using the runtime's reusable workers when num_threads > 1.
  */
 inline void execute_pipeline(std::span<dbcompiler::Operator* const> pipeline,
                              SizeType num_threads,
-                             rmm::cuda_stream_view stream,
+                             cuda::stream_ref stream,
                              GPURuntime& runtime)
 {
   dbcompiler::CPUAffinityGuard const affinity{

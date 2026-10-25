@@ -225,7 +225,7 @@ Column::Column(ColumnContents contents)
 
 std::unique_ptr<Column> Column::create_fixed_width_column(DataType type,
                                                           SizeType num_rows,
-                                                          rmm::cuda_stream_view stream,
+                                                          cuda::stream_ref stream,
                                                           rmm::device_async_resource_ref mr)
 {
   auto data_buffer = std::make_unique<rmm::device_buffer>(
@@ -250,7 +250,7 @@ void* Column::mutable_data()
   return data_.slot(0).buffer.mutable_data();
 }
 
-void Column::decode_rle_run_ends(rmm::cuda_stream_view stream, rmm::device_async_resource_ref mr)
+void Column::decode_rle_run_ends(cuda::stream_ref stream, rmm::device_async_resource_ref mr)
 {
   DBCOMPILER_EXPECTS(data_.spec().kind() == CodecKind::rle,
                      "Column::decode_rle_run_ends: column is not RLE-encoded");
@@ -273,7 +273,7 @@ void Column::decode_rle_run_ends(rmm::cuda_stream_view stream, rmm::device_async
   data_.replace_subtree(rle_run_ends_offset, std::move(boundaries));
 }
 
-void Column::decode_rle_run_values(rmm::cuda_stream_view stream,
+void Column::decode_rle_run_values(cuda::stream_ref stream,
                                    rmm::device_async_resource_ref mr,
                                    AccessClass readable_at)
 {
@@ -303,7 +303,7 @@ void Column::reindex(std::shared_ptr<PositionList> pos_list)
   pos_list_ = std::move(pos_list);
 }
 
-void Column::gather_varlen_dense(rmm::cuda_stream_view stream, rmm::device_async_resource_ref mr)
+void Column::gather_varlen_dense(cuda::stream_ref stream, rmm::device_async_resource_ref mr)
 {
   DBCOMPILER_EXPECTS(type_.type_id() == DataType::STRING,
                      "Column::gather_varlen_dense requires a STRING column");
@@ -326,7 +326,7 @@ void Column::gather_varlen_dense(rmm::cuda_stream_view stream, rmm::device_async
 }
 
 void Column::relocate_buffers_to_gpu(GPUDeviceId target,
-                                     rmm::cuda_stream_view stream,
+                                     cuda::stream_ref stream,
                                      rmm::device_async_resource_ref mr,
                                      BufferMask buffers,
                                      BufferTransport const& transport,
@@ -351,9 +351,9 @@ void Column::relocate_buffers_to_gpu(GPUDeviceId target,
   if ((buffers & varlen_buffer) != 0) { relocate_buffer(varlen_); }
 }
 
-void Column::set_stream(rmm::cuda_stream_view stream) { set_stream(stream, all_buffers); }
+void Column::set_stream(cuda::stream_ref stream) { set_stream(stream, all_buffers); }
 
-void Column::set_stream(rmm::cuda_stream_view stream, BufferMask buffers)
+void Column::set_stream(cuda::stream_ref stream, BufferMask buffers)
 {
   if ((buffers & data_buffer) != 0) { data_.set_stream(stream); }
   if ((buffers & varlen_buffer) != 0) { varlen_.set_stream(stream); }

@@ -35,11 +35,11 @@ class MergedMaskEmitOperator : public Operator {
   MergedMaskEmitOperator(JoinBuildMultiChunkOperator const* build,
                          std::unique_ptr<ExchangeInput> masks,
                          SizeType num_instances,
-                         rmm::cuda_stream_view stream,
+                         cuda::stream_ref stream,
                          MaskPolarity polarity);
   OperatorState execute(std::unique_ptr<Table> input,
                         std::unique_ptr<Table>& output,
-                        rmm::cuda_stream_view stream,
+                        cuda::stream_ref stream,
                         rmm::device_async_resource_ref mr) override;
 
  private:
@@ -53,7 +53,7 @@ class MergedMaskEmitOperator : public Operator {
   };
   std::vector<MaskRange> mask_ranges_;
   std::once_flag prepare_masks_once_;
-  void prepare_mask_indices(rmm::cuda_stream_view stream, rmm::device_async_resource_ref mr);
+  void prepare_mask_indices(cuda::stream_ref stream, rmm::device_async_resource_ref mr);
 
   std::atomic<SizeType> next_chunk_{0};
 };

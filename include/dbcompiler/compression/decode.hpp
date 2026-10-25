@@ -16,8 +16,9 @@
 #include <dbcompiler/compression/encoded_sequence.hpp>
 #include <dbcompiler/types.hpp>
 
-#include <rmm/cuda_stream_view.hpp>
 #include <rmm/resource_ref.hpp>
+
+#include <cuda/stream_ref>
 
 namespace dbcompiler {
 
@@ -32,7 +33,7 @@ template <typename T>
 [[nodiscard]] Buffer decode_full_stream(CodecKind kind,
                                         EncodedSlot const& encoded,
                                         SizeType count,
-                                        rmm::cuda_stream_view stream,
+                                        cuda::stream_ref stream,
                                         rmm::device_async_resource_ref mr);
 
 /// Restores a complete encoded column leaf using the physical type underlying `type`.
@@ -40,7 +41,7 @@ template <typename T>
                                         EncodedSlot const& encoded,
                                         DataType type,
                                         SizeType count,
-                                        rmm::cuda_stream_view stream,
+                                        cuda::stream_ref stream,
                                         rmm::device_async_resource_ref mr);
 
 }  // namespace dbcompiler

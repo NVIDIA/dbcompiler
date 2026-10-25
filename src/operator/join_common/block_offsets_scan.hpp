@@ -14,8 +14,9 @@
 
 #include <dbcompiler/types.hpp>
 
-#include <rmm/cuda_stream_view.hpp>
 #include <rmm/resource_ref.hpp>
+
+#include <cuda/stream_ref>
 
 #include <cstdint>
 
@@ -39,7 +40,7 @@ namespace dbcompiler::join_common {
 void launch_block_offsets_scan(uint64_t const* block_output_counts,
                                SizeType num_blocks,
                                uint64_t* block_output_offsets,
-                               rmm::cuda_stream_view stream,
+                               cuda::stream_ref stream,
                                rmm::device_async_resource_ref mr);
 
 }  // namespace dbcompiler::join_common

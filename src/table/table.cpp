@@ -38,7 +38,7 @@ constexpr std::uintptr_t tma_bulk_alignment = 16;
 std::shared_ptr<PositionList> copy_pos_list(
   std::shared_ptr<PositionList> const& pos_list,
   std::unordered_map<PositionList const*, std::shared_ptr<PositionList>>& copied_by_original,
-  rmm::cuda_stream_view stream,
+  cuda::stream_ref stream,
   rmm::device_async_resource_ref mr,
   BufferTransport const& transport,
   TransferContext const& context)
@@ -74,7 +74,7 @@ Table::Table(SizeType num_rows, std::vector<std::unique_ptr<Column>> columns)
 }
 
 std::unique_ptr<rmm::device_uvector<void*>> Table::mutable_column_layout(
-  rmm::cuda_stream_view stream, rmm::device_async_resource_ref mr)
+  cuda::stream_ref stream, rmm::device_async_resource_ref mr)
 {
   // Throws when the assignment does not fit `column_layout_max_slots`.
   SlotMap const slot_map = this->slot_map();
@@ -126,7 +126,7 @@ SlotMap Table::slot_map() const { return make_slot_map(column_descriptors()); }
 
 ColumnLayoutResult Table::column_layout(std::vector<SizeType> const& preload_columns,
                                         SizeType tile_rows,
-                                        rmm::cuda_stream_view stream) const
+                                        cuda::stream_ref stream) const
 {
   SizeType const num_cols = num_columns();
   // Throws when the assignment does not fit `column_layout_max_slots`.
@@ -365,15 +365,14 @@ std::unique_ptr<Table> Table::view(SizeType start_idx,
   return std::make_unique<Table>(slice_rows, std::move(view_columns));
 }
 
-std::unique_ptr<Table> Table::copy(rmm::cuda_stream_view stream,
-                                   rmm::device_async_resource_ref mr) const
+std::unique_ptr<Table> Table::copy(cuda::stream_ref stream, rmm::device_async_resource_ref mr) const
 {
   CUDATransport const transport;
   CUDATransferContext const context{stream};
   return copy(stream, mr, transport, context);
 }
 
-std::unique_ptr<Table> Table::copy(rmm::cuda_stream_view stream,
+std::unique_ptr<Table> Table::copy(cuda::stream_ref stream,
                                    rmm::device_async_resource_ref mr,
                                    BufferTransport const& transport,
                                    TransferContext const& context) const
@@ -432,7 +431,7 @@ std::unique_ptr<Table> Table::copy(rmm::cuda_stream_view stream,
 
 void Table::relocate_to_gpu(std::span<BufferRelocationRequest const> requests,
                             GPUDeviceId target,
-                            rmm::cuda_stream_view stream,
+                            cuda::stream_ref stream,
                             rmm::device_async_resource_ref mr,
                             BufferTransport const& transport,
                             TransferContext const& context)

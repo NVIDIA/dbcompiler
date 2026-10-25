@@ -130,7 +130,7 @@ static_assert(reduce_block_size >= 32 && reduce_block_size % 32 == 0 &&
 ReduceOperator::ReduceOperator(ReduceCodeContainer const* code,
                                SizeType agg_state_size,
                                std::vector<DataType> output_column_types,
-                               rmm::cuda_stream_view stream,
+                               cuda::stream_ref stream,
                                rmm::device_async_resource_ref mr,
                                SizeType tile_rows)
   : code_{code},
@@ -152,13 +152,13 @@ ReduceOperator::ReduceOperator(ReduceCodeContainer const* code,
   auto state_ptr = global_state_.data();
   void* args[]   = {&state_ptr};
   DBCOMPILER_CU_TRY(
-    cuLaunchKernel(code_->init_kernel(), 1, 1, 1, 1, 1, 1, 0, stream.value(), args, nullptr));
-  stream.synchronize();
+    cuLaunchKernel(code_->init_kernel(), 1, 1, 1, 1, 1, 1, 0, stream.get(), args, nullptr));
+  stream.sync();
 }
 
 OperatorState ReduceOperator::execute(std::unique_ptr<Table> input,
                                       std::unique_ptr<Table>& output,
-                                      rmm::cuda_stream_view stream,
+                                      cuda::stream_ref stream,
                                       rmm::device_async_resource_ref mr)
 {
   DBCOMPILER_EXPECTS(!finalized_, "ReduceOperator::execute called after finalize()");
@@ -172,7 +172,7 @@ OperatorState ReduceOperator::execute(std::unique_ptr<Table> input,
 
 void ReduceOperator::launch(std::unique_ptr<Table> input,
                             SizeType num_rows,
-                            rmm::cuda_stream_view stream,
+                            cuda::stream_ref stream,
                             rmm::device_async_resource_ref mr)
 {
   // Build the per-launch descriptor passed to the kernel as a __grid_constant__ parameter so it is
@@ -219,13 +219,13 @@ void ReduceOperator::launch(std::unique_ptr<Table> input,
                                    1,
                                    1,
                                    static_cast<unsigned int>(smem_bytes),
-                                   stream.value(),
+                                   stream.get(),
                                    args,
                                    nullptr));
-  stream.synchronize();
+  stream.sync();
 }
 
-void ReduceOperator::finalize(rmm::cuda_stream_view stream, rmm::device_async_resource_ref mr)
+void ReduceOperator::finalize(cuda::stream_ref stream, rmm::device_async_resource_ref mr)
 {
   DBCOMPILER_EXPECTS(!finalized_, "ReduceOperator::finalize already called");
 
@@ -243,8 +243,8 @@ void ReduceOperator::finalize(rmm::cuda_stream_view stream, rmm::device_async_re
   void* args[]              = {&state_ptr, &out_cols};
 
   DBCOMPILER_CU_TRY(
-    cuLaunchKernel(code_->extract_kernel(), 1, 1, 1, 1, 1, 1, 0, stream.value(), args, nullptr));
-  stream.synchronize();
+    cuLaunchKernel(code_->extract_kernel(), 1, 1, 1, 1, 1, 1, 0, stream.get(), args, nullptr));
+  stream.sync();
 
   finalized_ = true;
   result_    = std::move(output_table);

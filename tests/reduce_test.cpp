@@ -26,11 +26,11 @@
 #include <dbcompiler/types.hpp>
 
 #include <rmm/cuda_stream.hpp>
-#include <rmm/cuda_stream_view.hpp>
 #include <rmm/device_buffer.hpp>
 #include <rmm/mr/per_device_resource.hpp>
 #include <rmm/resource_ref.hpp>
 
+#include <cuda/stream_ref>
 #include <cuda_runtime.h>
 
 #include <gtest/gtest.h>
@@ -54,22 +54,22 @@ using dbcompiler::test::make_for_bitpack_int32_column;
 using dbcompiler::test::make_int32_table;
 
 /// Copies the int64 scalar in row 0 of `column` back to the host.
-int64_t read_int64_scalar(dbcompiler::Column const* column, rmm::cuda_stream_view stream)
+int64_t read_int64_scalar(dbcompiler::Column const* column, cuda::stream_ref stream)
 {
   int64_t host_value = 0;
   DBCOMPILER_CUDA_TRY(cudaMemcpyAsync(
-    &host_value, column->data(), sizeof(int64_t), cudaMemcpyDeviceToHost, stream.value()));
-  stream.synchronize();
+    &host_value, column->data(), sizeof(int64_t), cudaMemcpyDeviceToHost, stream.get()));
+  stream.sync();
   return host_value;
 }
 
 /// Copies the int32 scalar in row 0 of `column` back to the host.
-int32_t read_int32_scalar(dbcompiler::Column const* column, rmm::cuda_stream_view stream)
+int32_t read_int32_scalar(dbcompiler::Column const* column, cuda::stream_ref stream)
 {
   int32_t host_value = 0;
   DBCOMPILER_CUDA_TRY(cudaMemcpyAsync(
-    &host_value, column->data(), sizeof(int32_t), cudaMemcpyDeviceToHost, stream.value()));
-  stream.synchronize();
+    &host_value, column->data(), sizeof(int32_t), cudaMemcpyDeviceToHost, stream.get()));
+  stream.sync();
   return host_value;
 }
 
@@ -751,7 +751,7 @@ TEST_F(ReduceTest, SumDecimal64WithPredicateNvvm)
   std::vector<int64_t> const input_raw = {100, 200, 300, 400, 500};
   std::size_t const bytes              = input_raw.size() * sizeof(int64_t);
   auto input_buffer = std::make_unique<rmm::device_buffer>(input_raw.data(), bytes, stream());
-  stream().synchronize();
+  stream().sync();
   std::vector<std::unique_ptr<dbcompiler::Column>> input_columns;
   input_columns.push_back(
     std::make_unique<dbcompiler::Column>(dec_type,
@@ -998,7 +998,7 @@ TEST_F(ReduceTest, ParallelExecute)
     &code, sizeof(int64_t), {dbcompiler::DataType{dbcompiler::DataType::INT64}}, stream(), mr());
   // Ensure the construction-time init kernel is done before threads start launching their own
   // streams.
-  stream().synchronize();
+  stream().sync();
 
   constexpr int num_threads             = 4;
   constexpr dbcompiler::SizeType chunk  = 5000;
@@ -1013,8 +1013,10 @@ TEST_F(ReduceTest, ParallelExecute)
       std::iota(data.begin(), data.end(), 0);  // 0..chunk-1
       (void)thread_idx;
       std::unique_ptr<dbcompiler::Table> dummy_output;
-      reduce.execute(
-        make_int32_table(data, local_stream.view()), dummy_output, local_stream.view(), this->mr());
+      reduce.execute(make_int32_table(data, cuda::stream_ref{local_stream}),
+                     dummy_output,
+                     cuda::stream_ref{local_stream},
+                     this->mr());
       local_stream.synchronize();
     });
   }

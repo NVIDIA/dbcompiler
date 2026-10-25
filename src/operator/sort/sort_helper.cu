@@ -1,10 +1,11 @@
 
-#include "sort_config.hpp"
 #include "helper.hpp"
+#include "sort_config.hpp"
 
-#include <dbcompiler/utilities/helper.hpp>
 #include <dbcompiler/types.hpp>
-#include <rmm/cuda_stream_view.hpp>
+#include <dbcompiler/utilities/helper.hpp>
+
+#include <cuda/stream_ref>
 
 namespace dbcompiler {
 
@@ -25,11 +26,12 @@ void launch_init_indices(SizeType* indices,
                          SizeType num_rows,
                          SizeType pad_n_rows,
                          SizeType sentinel,
-                         rmm::cuda_stream_view stream)
+                         cuda::stream_ref stream)
 {
   auto const init_grid = 
     divide_round_up(pad_n_rows, static_cast<SizeType>(sort_internal::block_size));
-  sort_init_indices<<<init_grid, sort_internal::block_size, 0, stream.value()>>>(indices, num_rows, pad_n_rows, sentinel);
+  sort_init_indices<<<init_grid, sort_internal::block_size, 0, stream.get()>>>(
+    indices, num_rows, pad_n_rows, sentinel);
 }
 
 }  // namespace dbcompiler

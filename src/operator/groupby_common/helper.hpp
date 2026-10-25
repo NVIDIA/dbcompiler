@@ -15,11 +15,11 @@
 #include <dbcompiler/table/table.hpp>
 #include <dbcompiler/types.hpp>
 
-#include <rmm/cuda_stream_view.hpp>
 #include <rmm/device_buffer.hpp>
 #include <rmm/resource_ref.hpp>
 
 #include <cuda.h>
+#include <cuda/stream_ref>
 
 #include <memory>
 #include <string>
@@ -62,7 +62,7 @@ void validate_key_input_column_indices(std::vector<SizeType> const& key_input_co
 std::unique_ptr<Table> make_output_table(std::vector<DataType> const& key_column_types,
                                          std::vector<DataType> const& output_agg_column_types,
                                          SizeType num_rows,
-                                         rmm::cuda_stream_view stream,
+                                         cuda::stream_ref stream,
                                          rmm::device_async_resource_ref mr);
 
 /**
@@ -78,7 +78,7 @@ std::unique_ptr<Table> make_output_table(std::vector<DataType> const& key_column
 std::unique_ptr<rmm::device_buffer> alloc_init_agg_states(CUfunction init_kernel,
                                                           SizeType capacity,
                                                           SizeType agg_state_size,
-                                                          rmm::cuda_stream_view stream,
+                                                          cuda::stream_ref stream,
                                                           rmm::device_async_resource_ref mr);
 
 }  // namespace dbcompiler::groupby

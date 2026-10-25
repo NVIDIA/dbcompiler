@@ -14,7 +14,7 @@
 
 #include <dbcompiler/types.hpp>
 
-#include <rmm/cuda_stream_view.hpp>
+#include <cuda/stream_ref>
 
 #include <cstdint>
 
@@ -49,7 +49,7 @@ void launch_compact_mask(uint8_t const* mask,
                          SizeType* out_indices,
                          SizeType* out_count,
                          MaskPolarity polarity,
-                         rmm::cuda_stream_view stream);
+                         cuda::stream_ref stream);
 
 /// OR byte masks for the same row range, select by polarity, and add row_offset to output indices.
 /// masks is a device array of num_masks device pointers, each with num_rows bytes. Null entries
@@ -61,6 +61,6 @@ void launch_compact_merged_masks(uint8_t const* const* masks,
                                  SizeType* out_indices,
                                  SizeType* out_count,
                                  MaskPolarity polarity,
-                                 rmm::cuda_stream_view stream);
+                                 cuda::stream_ref stream);
 
 }  // namespace dbcompiler::join_common

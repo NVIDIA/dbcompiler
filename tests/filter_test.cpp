@@ -22,12 +22,12 @@
 #include <dbcompiler/table/table.hpp>
 #include <dbcompiler/types.hpp>
 
-#include <rmm/cuda_stream_view.hpp>
 #include <rmm/device_buffer.hpp>
 #include <rmm/device_uvector.hpp>
 #include <rmm/mr/per_device_resource.hpp>
 #include <rmm/resource_ref.hpp>
 
+#include <cuda/stream_ref>
 #include <cuda_runtime.h>
 
 #include <gtest/gtest.h>
@@ -108,7 +108,7 @@ void print_jit_timings(std::string const& label, dbcompiler::JitTimings const& t
 /// Each row occupies exactly 8 bytes: 2-byte little-endian length followed by either inline
 /// characters (len <= 6) or a 6-byte little-endian offset into the varlen buffer (len > 6).
 std::unique_ptr<dbcompiler::Column> make_string_column(std::vector<std::string> const& host_strings,
-                                                       rmm::cuda_stream_view stream)
+                                                       cuda::stream_ref stream)
 {
   auto const num_rows = host_strings.size();
   std::vector<uint8_t> host_data(num_rows * 8, 0);
@@ -138,7 +138,7 @@ std::unique_ptr<dbcompiler::Column> make_string_column(std::vector<std::string> 
       std::make_unique<rmm::device_buffer>(host_varlen.data(), host_varlen.size(), stream);
     varlen_buffer = dbcompiler::Buffer{std::move(varlen_buf)};
   }
-  stream.synchronize();
+  stream.sync();
   return std::make_unique<dbcompiler::Column>(dbcompiler::DataType{dbcompiler::DataType::STRING},
                                               static_cast<dbcompiler::SizeType>(num_rows),
                                               dbcompiler::Buffer{std::move(data_buf)},
@@ -148,7 +148,7 @@ std::unique_ptr<dbcompiler::Column> make_string_column(std::vector<std::string> 
 
 /// Copies a column's position list to host. Returns an empty vector when no list is attached.
 std::vector<dbcompiler::SizeType> get_pos_list(dbcompiler::Column const* column,
-                                               rmm::cuda_stream_view stream)
+                                               cuda::stream_ref stream)
 {
   auto const& pos_list = column->pos_list();
   if (!pos_list || pos_list->size() == 0) { return {}; }
@@ -157,8 +157,8 @@ std::vector<dbcompiler::SizeType> get_pos_list(dbcompiler::Column const* column,
                                       pos_list->indices(),
                                       pos_list->size() * sizeof(dbcompiler::SizeType),
                                       cudaMemcpyDeviceToHost,
-                                      stream.value()));
-  stream.synchronize();
+                                      stream.get()));
+  stream.sync();
   return host_pos_list;
 }
 

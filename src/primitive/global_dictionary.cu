@@ -15,6 +15,7 @@
 #include <dbcompiler/primitive/gather.cuh>
 #include <dbcompiler/primitive/global_dictionary.hpp>
 #include <dbcompiler/table/string_conversion.hpp>
+#include <dbcompiler/utilities/memory.hpp>
 
 #include <rmm/device_scalar.hpp>
 
@@ -54,7 +55,7 @@ detail::EncodedValueReader<SizeType> code_reader(Column const& source)
 }
 }  // namespace
 std::vector<std::string> read_string_dictionary(Column const& column,
-                                                rmm::cuda_stream_view stream,
+                                                cuda::stream_ref stream,
                                                 rmm::device_async_resource_ref mr)
 {
   DBCOMPILER_EXPECTS(column.type() == DataType{DataType::STRING} && column.data_spec().is_plain() &&
@@ -83,12 +84,12 @@ std::vector<std::string> read_string_dictionary(Column const& column,
                                       converted.offsets->data(),
                                       offsets.size() * sizeof(int64_t),
                                       cudaMemcpyDefault,
-                                      stream));
+                                      stream.get()));
   if (!bytes.empty()) {
     DBCOMPILER_CUDA_TRY(cudaMemcpyAsync(
-      bytes.data(), converted.chars->data(), bytes.size(), cudaMemcpyDefault, stream));
+      bytes.data(), converted.chars->data(), bytes.size(), cudaMemcpyDefault, stream.get()));
   }
-  stream.synchronize();
+  stream.sync();
   std::vector<std::string> result;
   for (SizeType entry_idx = 0; entry_idx < count; ++entry_idx) {
     result.emplace_back(bytes.empty() ? "" : bytes.data() + offsets[entry_idx],
@@ -97,7 +98,7 @@ std::vector<std::string> read_string_dictionary(Column const& column,
   return result;
 }
 std::unique_ptr<Column> make_string_dictionary(std::vector<std::string> const& values,
-                                               rmm::cuda_stream_view stream,
+                                               cuda::stream_ref stream,
                                                rmm::device_async_resource_ref mr)
 {
   DBCOMPILER_EXPECTS(values.size() <= std::numeric_limits<int32_t>::max(),
@@ -124,18 +125,18 @@ std::unique_ptr<Column> make_string_dictionary(std::vector<std::string> const& v
                                               values.size(),
                                               stream,
                                               mr));
-  stream.synchronize();  // Keep host upload buffers alive until their copies complete.
+  stream.sync();  // Keep host upload buffers alive until their copies complete.
   return output;
 }
 std::unique_ptr<Column> string_to_ids(Column const& source,
-                                      rmm::cuda_stream_view stream,
+                                      cuda::stream_ref stream,
                                       rmm::device_async_resource_ref mr)
 {
   auto reader = code_reader(source);
   auto output =
     Column::create_fixed_width_column(DataType{DataType::INT32}, source.num_rows(), stream, mr);
   if (source.num_rows()) {
-    map_codes<<<(source.num_rows() + 255) / 256, 256, 0, stream>>>(
+    map_codes<<<(source.num_rows() + 255) / 256, 256, 0, stream.get()>>>(
       reader, source.num_rows(), nullptr, static_cast<SizeType*>(output->mutable_data()));
     DBCOMPILER_CUDA_TRY(cudaGetLastError());
   }
@@ -144,7 +145,7 @@ std::unique_ptr<Column> string_to_ids(Column const& source,
 std::unique_ptr<Column> remap_string_dictionary(Column const& source,
                                                 Column const& global_dictionary,
                                                 std::vector<SizeType> const& mapping,
-                                                rmm::cuda_stream_view stream,
+                                                cuda::stream_ref stream,
                                                 rmm::device_async_resource_ref mr)
 {
   Buffer data     = global_dictionary.data_sequence().slot(0).buffer.copy(stream, mr);
@@ -161,7 +162,7 @@ std::unique_ptr<Column> remap_string_dictionary(Column const& source,
   rmm::device_buffer device_mapping(mapping.data(), mapping.size() * sizeof(SizeType), stream, mr);
   rmm::device_uvector<SizeType> codes(source.num_rows(), stream, mr);
   if (source.num_rows()) {
-    map_codes<<<(source.num_rows() + 255) / 256, 256, 0, stream>>>(
+    map_codes<<<(source.num_rows() + 255) / 256, 256, 0, stream.get()>>>(
       code_reader(source),
       source.num_rows(),
       static_cast<SizeType const*>(device_mapping.data()),
@@ -178,18 +179,18 @@ std::unique_ptr<Column> remap_string_dictionary(Column const& source,
     positions = PositionList::from_device_uvector(std::move(codes));
   }
   dictionary->reindex(std::move(positions));
-  stream.synchronize();
+  stream.sync();
   return dictionary;
 }
 std::unique_ptr<Column> ids_to_strings(Column& indices,
                                        Column const& dictionary,
-                                       rmm::cuda_stream_view stream,
+                                       cuda::stream_ref stream,
                                        rmm::device_async_resource_ref mr)
 {
   indices.materialize(stream, mr, {AccessClass::plain, RowLayout::dense});
   if (indices.num_rows()) {
-    rmm::device_scalar<int> invalid{0, stream, mr};
-    check_codes<<<(indices.num_rows() + 255) / 256, 256, 0, stream>>>(
+    rmm::device_scalar<int> invalid = zeroed_device_scalar<int>(stream, mr);
+    check_codes<<<(indices.num_rows() + 255) / 256, 256, 0, stream.get()>>>(
       static_cast<int32_t const*>(indices.data()),
       indices.num_rows(),
       dictionary.data_size() / sizeof(uint64_t),
@@ -210,7 +211,7 @@ std::unique_ptr<Column> ids_to_strings(Column& indices,
                                         indices.data(),
                                         positions.size() * sizeof(SizeType),
                                         cudaMemcpyDefault,
-                                        stream));
+                                        stream.get()));
   }
   auto output = std::make_unique<Column>(DataType{DataType::STRING},
                                          dictionary.data_size() / sizeof(uint64_t),

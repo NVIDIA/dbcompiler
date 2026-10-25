@@ -70,7 +70,7 @@ std::vector<std::vector<int32_t>> run_distinct_inner(
   std::vector<std::unique_ptr<Table>> build_chunks,
   std::vector<std::unique_ptr<Table>> probe_chunks,
   std::vector<SizeType> gather_cols,
-  rmm::cuda_stream_view stream,
+  cuda::stream_ref stream,
   rmm::device_async_resource_ref mr,
   bool enable_bloom_filter = false,
   SizeType tile_rows       = dbcompiler::default_tma_preload_tile_rows)
@@ -714,7 +714,7 @@ constexpr SizeType rle_rows_per_run = 8;
 std::vector<Int32Pair> run_rle_distinct_inner(std::vector<int64_t> const& build_keys,
                                               std::vector<int32_t> const& build_values,
                                               std::vector<int64_t> const& run_keys,
-                                              rmm::cuda_stream_view stream,
+                                              cuda::stream_ref stream,
                                               rmm::device_async_resource_ref mr)
 {
   JoinBuildCodeContainer build_code(NvrtcSource{rle_build_hasher_source, "row_hash_right.cu"},

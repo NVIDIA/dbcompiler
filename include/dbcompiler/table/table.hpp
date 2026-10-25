@@ -17,9 +17,10 @@
 #include <dbcompiler/plan/column_descriptor.hpp>
 #include <dbcompiler/table/column.hpp>
 
-#include <rmm/cuda_stream_view.hpp>
 #include <rmm/device_uvector.hpp>
 #include <rmm/resource_ref.hpp>
+
+#include <cuda/stream_ref>
 
 #include <cstddef>
 #include <memory>
@@ -106,7 +107,7 @@ class Table {
    * @return Device vector of `slot_map().num_slots` writable buffer pointers, indexed by slot.
    */
   [[nodiscard]] std::unique_ptr<rmm::device_uvector<void*>> mutable_column_layout(
-    rmm::cuda_stream_view stream, rmm::device_async_resource_ref mr);
+    cuda::stream_ref stream, rmm::device_async_resource_ref mr);
 
   /**
    * @brief Describes this table's columns as the code generators see them.
@@ -147,7 +148,7 @@ class Table {
    */
   [[nodiscard]] ColumnLayoutResult column_layout(std::vector<SizeType> const& preload_columns,
                                                  SizeType tile_rows,
-                                                 rmm::cuda_stream_view stream) const;
+                                                 cuda::stream_ref stream) const;
 
   /**
    * @brief Creates a non-owning view of this table.
@@ -203,11 +204,11 @@ class Table {
    * @param[in] stream CUDA stream used for async copies.
    * @param[in] mr     Device memory resource used for copied buffers.
    */
-  [[nodiscard]] std::unique_ptr<Table> copy(rmm::cuda_stream_view stream,
+  [[nodiscard]] std::unique_ptr<Table> copy(cuda::stream_ref stream,
                                             rmm::device_async_resource_ref mr) const;
 
   /// Deep-copies through the selected transport. The caller retains sources through completion.
-  [[nodiscard]] std::unique_ptr<Table> copy(rmm::cuda_stream_view stream,
+  [[nodiscard]] std::unique_ptr<Table> copy(cuda::stream_ref stream,
                                             rmm::device_async_resource_ref mr,
                                             BufferTransport const& transport,
                                             TransferContext const& context) const;
@@ -227,7 +228,7 @@ class Table {
   /// must allocate there. Copies and consumers must be ordered through context.
   void relocate_to_gpu(std::span<BufferRelocationRequest const> requests,
                        GPUDeviceId target,
-                       rmm::cuda_stream_view stream,
+                       cuda::stream_ref stream,
                        rmm::device_async_resource_ref mr,
                        BufferTransport const& transport,
                        TransferContext const& context);

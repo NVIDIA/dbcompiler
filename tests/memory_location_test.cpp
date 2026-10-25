@@ -119,7 +119,7 @@ TEST_F(MemoryLocationTest, CopiesUseDestinationPlacementAndPreserveBytes)
   std::memset(host.mutable_data(), 0x5a, host.size());
   Buffer device      = host.copy(stream(), mr());
   Buffer copied_host = device.copy(stream(), host_mr());
-  stream().synchronize();
+  stream().sync();
 
   EXPECT_EQ(device.location(), device_location());
   EXPECT_EQ(copied_host.location(), MemoryLocation::host());
@@ -193,7 +193,7 @@ TEST_F(MemoryLocationTest, TableViewsPreserveEachBufferAndSharedPositionList)
   EXPECT_EQ(sliced->column(0)->pos_list()->location(), device_location());
 
   auto copied = indexed.copy(stream(), mr());
-  stream().synchronize();
+  stream().sync();
   EXPECT_EQ(copied->column(0)->data_location(), device_location());
   EXPECT_EQ(copied->column(0)->validity_location(), device_location());
   EXPECT_EQ(copied->column(0)->varlen_location(), device_location());
@@ -218,8 +218,8 @@ TEST_F(MemoryLocationTest, EncodedViewsPreserveIndependentSlotPlacement)
                                       run_values.data(),
                                       run_values.size(),
                                       cudaMemcpyDefault,
-                                      stream().value()));
-  stream().synchronize();
+                                      stream().get()));
+  stream().sync();
   MemoryLocation const host_location = host_values.location();
   run_values                         = std::move(host_values);
   Column column{std::move(contents)};

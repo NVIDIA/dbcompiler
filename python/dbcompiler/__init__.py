@@ -87,6 +87,7 @@ from dbcompiler.plan import (
 from dbcompiler.session import (
     ColumnStorageStats,
     CompiledQuery,
+    DevicePoolKind,
     LinkUnitTimings,
     PendingQuery,
     SchemaEntry,
@@ -108,6 +109,7 @@ __all__ = [
     "DEFAULT_PRELOAD_TILE_ROWS",
     "CompiledQuery",
     "DataType",
+    "DevicePoolKind",
     "DistinctBuildKeyGroupJoinNode",
     "Expression",
     "FilterNode",

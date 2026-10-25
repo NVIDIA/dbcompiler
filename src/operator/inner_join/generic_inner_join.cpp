@@ -116,7 +116,7 @@ GenericInnerJoinProbeOperator::GenericInnerJoinProbeOperator(
 
 OperatorState GenericInnerJoinProbeOperator::execute(std::unique_ptr<Table> input,
                                                      std::unique_ptr<Table>& output,
-                                                     rmm::cuda_stream_view stream,
+                                                     cuda::stream_ref stream,
                                                      rmm::device_async_resource_ref mr)
 {
   DBCOMPILER_EXPECTS(input != nullptr,
@@ -174,7 +174,7 @@ OperatorState GenericInnerJoinProbeOperator::execute(std::unique_ptr<Table> inpu
                                      1,
                                      1,
                                      static_cast<unsigned int>(smem_bytes),
-                                     stream.value(),
+                                     stream.get(),
                                      count_args,
                                      nullptr));
 
@@ -218,7 +218,7 @@ OperatorState GenericInnerJoinProbeOperator::execute(std::unique_ptr<Table> inpu
                                        1,
                                        1,
                                        static_cast<unsigned int>(smem_bytes),
-                                       stream.value(),
+                                       stream.get(),
                                        emit_args,
                                        nullptr));
     }

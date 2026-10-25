@@ -130,6 +130,17 @@ class CompileAsyncTest(unittest.TestCase):
             with self.assertRaises(error):
                 dbc.Session(compile_threads=compile_threads)
 
+    def test_every_pool_kind_executes_and_other_values_raise(self):
+        for pool_kind in dbc.DevicePoolKind:
+            with self.subTest(pool_kind=pool_kind):
+                session = self.session(pool_kind=pool_kind)
+                self.assertEqual(self.values(session.compile(self.plan(2))), self.expected(2))
+                del session
+                gc.collect()
+        for pool_kind in (True, False, 1, None):
+            with self.subTest(pool_kind=pool_kind), self.assertRaises(TypeError):
+                dbc.Session(pool_kind=pool_kind)
+
 
 if __name__ == "__main__":
     unittest.main()

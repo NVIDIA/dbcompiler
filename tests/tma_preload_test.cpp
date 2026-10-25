@@ -21,8 +21,7 @@
 #include <dbcompiler/table/table.hpp>
 #include <dbcompiler/types.hpp>
 
-#include <rmm/cuda_stream_view.hpp>
-
+#include <cuda/stream_ref>
 #include <cuda_runtime.h>
 
 #include <gtest/gtest.h>
@@ -341,7 +340,7 @@ TEST_F(TmaPreloadTest, ColumnLayoutFillsMetadataForNonPreloadedRleColumn)
   }
   std::unique_ptr<rmm::device_buffer> d_values =
     dbcompiler::test::copy_host_to_device(host_values, stream());
-  stream().synchronize();
+  stream().sync();
   dbcompiler::EncodedSequence rle_data = dbcompiler::encode_rle<int64_t>(
     static_cast<int64_t const*>(d_values->data()), 16, stream(), mr());
   ASSERT_EQ(rle_data.spec().kind(), dbcompiler::CodecKind::rle);

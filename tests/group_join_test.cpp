@@ -150,12 +150,12 @@ class GroupJoinTest : public dbcompiler::test::TestWithRmm {
     ExecuteOptions options;
     options.num_threads           = 2;
     std::unique_ptr<Table> result = query.execute(catalog, stream(), mr(), options);
-    stream().synchronize();
+    stream().sync();
     for (SizeType column_idx = 0; column_idx < result->num_columns(); ++column_idx) {
       result->column(column_idx)
         ->materialize(stream(), mr(), MaterializationTarget{AccessClass::plain, RowLayout::dense});
     }
-    stream().synchronize();
+    stream().sync();
     return result;
   }
 
@@ -167,7 +167,7 @@ class GroupJoinTest : public dbcompiler::test::TestWithRmm {
                        "nullable test values and validity must have equal length");
     std::unique_ptr<rmm::device_buffer> data = copy_host_to_device(values, stream());
     std::unique_ptr<rmm::device_buffer> mask = copy_host_to_device(validity, stream());
-    stream().synchronize();
+    stream().sync();
     return std::make_unique<Column>(DataType{DataType::INT32, /*nullable=*/true},
                                     static_cast<SizeType>(values.size()),
                                     Buffer{std::move(data)},

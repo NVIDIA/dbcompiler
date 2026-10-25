@@ -142,7 +142,7 @@ std::vector<ChunkDescriptor> build_chunk_descriptors(
 std::unique_ptr<cudf::table> read_chunk(ChunkDescriptor const& chunk,
                                         std::vector<std::string> const& parquet_paths,
                                         std::vector<std::string> const& column_names,
-                                        rmm::cuda_stream_view stream,
+                                        cuda::stream_ref stream,
                                         rmm::device_async_resource_ref mr)
 {
   std::vector<std::string> chunk_paths;
@@ -174,7 +174,7 @@ std::unique_ptr<cudf::table> read_chunk(ChunkDescriptor const& chunk,
 // flag after `from_cudf`, where a nullable type without a validity mask is a legal state.
 std::unique_ptr<cudf::table> cast_and_strip_columns(std::unique_ptr<cudf::table> cudf_table,
                                                     std::vector<CatalogColumnSchema> const& schema,
-                                                    rmm::cuda_stream_view stream,
+                                                    cuda::stream_ref stream,
                                                     rmm::device_async_resource_ref mr)
 {
   auto columns = cudf_table->release();
@@ -230,7 +230,7 @@ std::unique_ptr<Table> bump_nullability_to_match_catalog(
 // device pointers directly (no D2H/H2D); unsupported cases fail loudly.
 std::unique_ptr<Table> compress_partition(std::unique_ptr<Table> partition,
                                           std::vector<CatalogColumnSchema> const& schema,
-                                          rmm::cuda_stream_view stream,
+                                          cuda::stream_ref stream,
                                           rmm::device_async_resource_ref mr)
 {
   auto const requests_encoding = [](CatalogColumnSchema const& column_schema) {
@@ -370,7 +370,7 @@ void load_parquet_to_catalog(Catalog& catalog,
                              std::vector<std::string> const& parquet_paths,
                              std::vector<std::string> const& column_names,
                              std::size_t soft_row_limit,
-                             rmm::cuda_stream_view stream,
+                             cuda::stream_ref stream,
                              rmm::device_async_resource_ref scratch_mr,
                              rmm::device_async_resource_ref storage_mr)
 {
@@ -424,7 +424,7 @@ void load_parquet_to_catalog(Catalog& catalog,
       if (topology.host_node(destination.device) == node.id) { cpus = node.cpus; }
     }
     CPUAffinityGuard const affinity{cpus};
-    rmm::cuda_stream_view const stream              = destination.stream;
+    cuda::stream_ref const stream                   = destination.stream;
     rmm::device_async_resource_ref const scratch_mr = destination.scratch_mr;
     rmm::device_async_resource_ref const storage_mr = destination.storage_mr;
     try {
@@ -434,11 +434,11 @@ void load_parquet_to_catalog(Catalog& catalog,
       partition       = bump_nullability_to_match_catalog(std::move(partition), schema);
       partition       = compress_partition(std::move(partition), schema, stream, scratch_mr);
       if (storage_mr != scratch_mr) { partition = partition->copy(stream, storage_mr); }
-      stream.synchronize();
+      stream.sync();
       catalog.append_partition(table_name, std::move(partition));
       ++partition_count;
     } catch (...) {
-      stream.synchronize_no_throw();
+      static_cast<void>(cudaStreamSynchronize(stream.get()));
       throw;
     }
   }

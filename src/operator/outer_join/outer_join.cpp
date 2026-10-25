@@ -24,6 +24,7 @@
 #include <dbcompiler/table/pos_list.hpp>
 #include <dbcompiler/utilities/device.hpp>
 #include <dbcompiler/utilities/helper.hpp>
+#include <dbcompiler/utilities/memory.hpp>
 
 #include <rmm/device_buffer.hpp>
 #include <rmm/device_scalar.hpp>
@@ -82,7 +83,7 @@ std::unique_ptr<Table> make_empty_columns(std::vector<DataType> const& types, bo
 }
 
 std::unique_ptr<Table> make_null_row(std::vector<DataType> const& types,
-                                     rmm::cuda_stream_view stream,
+                                     cuda::stream_ref stream,
                                      rmm::device_async_resource_ref mr)
 {
   std::vector<std::unique_ptr<Column>> columns;
@@ -91,7 +92,7 @@ std::unique_ptr<Table> make_null_row(std::vector<DataType> const& types,
     DataType const nullable_type = type.with_nullability(true);
     std::unique_ptr<Column> column =
       Column::create_fixed_width_column(nullable_type, /*num_rows=*/1, stream, mr);
-    DBCOMPILER_CUDA_TRY(cudaMemsetAsync(column->mutable_validity(), 0, 1, stream.value()));
+    DBCOMPILER_CUDA_TRY(cudaMemsetAsync(column->mutable_validity(), 0, 1, stream.get()));
     fill_sentinels(column->mutable_data(), column->validity(), 1, nullable_type.type_id(), stream);
     columns.push_back(std::move(column));
   }
@@ -103,7 +104,7 @@ std::unique_ptr<Table> compose_outer_probe_output(std::unique_ptr<Table> probe_i
                                                   rmm::device_uvector<SizeType> build_indices,
                                                   JoinBuildConcatenateOperator const& build,
                                                   bool preserve_probe,
-                                                  rmm::cuda_stream_view stream,
+                                                  cuda::stream_ref stream,
                                                   rmm::device_async_resource_ref mr)
 {
   SizeType const num_rows = static_cast<SizeType>(probe_indices.size());
@@ -228,7 +229,7 @@ OuterJoinProbeOperator::OuterJoinProbeOperator(OuterJoinProbeCodeContainer const
     "OuterJoinProbeOperator: tile_rows must be a positive multiple of 128 and >= block_size");
 }
 
-void OuterJoinProbeOperator::initialize_match_mask(rmm::cuda_stream_view stream,
+void OuterJoinProbeOperator::initialize_match_mask(cuda::stream_ref stream,
                                                    rmm::device_async_resource_ref mr)
 {
   std::lock_guard<std::mutex> lock(state_mutex_);
@@ -236,15 +237,15 @@ void OuterJoinProbeOperator::initialize_match_mask(rmm::cuda_stream_view stream,
   SizeType const num_build_rows = build_->total_build_rows();
   match_mask_ = std::make_unique<rmm::device_uvector<uint8_t>>(num_build_rows, stream, mr);
   if (num_build_rows > 0) {
-    DBCOMPILER_CUDA_TRY(cudaMemsetAsync(match_mask_->data(), 0, num_build_rows, stream.value()));
+    DBCOMPILER_CUDA_TRY(cudaMemsetAsync(match_mask_->data(), 0, num_build_rows, stream.get()));
   }
-  stream.synchronize();
+  stream.sync();
   mask_initialized_ = true;
 }
 
 OperatorState OuterJoinProbeOperator::execute(std::unique_ptr<Table> input,
                                               std::unique_ptr<Table>& output,
-                                              rmm::cuda_stream_view stream,
+                                              cuda::stream_ref stream,
                                               rmm::device_async_resource_ref mr)
 {
   DBCOMPILER_EXPECTS(input != nullptr, "OuterJoinProbeOperator::execute: input must not be null");
@@ -305,7 +306,7 @@ OperatorState OuterJoinProbeOperator::execute(std::unique_ptr<Table> input,
                                        1,
                                        1,
                                        static_cast<unsigned int>(smem_bytes),
-                                       stream.value(),
+                                       stream.get(),
                                        count_args,
                                        nullptr));
 
@@ -345,7 +346,7 @@ OperatorState OuterJoinProbeOperator::execute(std::unique_ptr<Table> input,
                                          1,
                                          1,
                                          static_cast<unsigned int>(smem_bytes),
-                                         stream.value(),
+                                         stream.get(),
                                          emit_args,
                                          nullptr));
       }
@@ -354,7 +355,8 @@ OperatorState OuterJoinProbeOperator::execute(std::unique_ptr<Table> input,
       build_indices.resize(num_rows, stream);
       std::unique_ptr<rmm::device_scalar<SizeType>> output_count;
       if (!preserve_probe_) {
-        output_count = std::make_unique<rmm::device_scalar<SizeType>>(0, stream, mr);
+        output_count = std::make_unique<rmm::device_scalar<SizeType>>(
+          zeroed_device_scalar<SizeType>(stream, mr));
       }
       SizeType* probe_indices_ptr = probe_indices.data();
       SizeType* build_indices_ptr = build_indices.data();
@@ -382,7 +384,7 @@ OperatorState OuterJoinProbeOperator::execute(std::unique_ptr<Table> input,
                                        1,
                                        1,
                                        static_cast<unsigned int>(smem_bytes),
-                                       stream.value(),
+                                       stream.get(),
                                        distinct_args,
                                        nullptr));
       if (preserve_probe_) {
@@ -407,7 +409,7 @@ OperatorState OuterJoinProbeOperator::execute(std::unique_ptr<Table> input,
 }
 
 std::unique_ptr<Table> OuterJoinProbeOperator::compose_unmatched_output(
-  rmm::cuda_stream_view stream, rmm::device_async_resource_ref mr)
+  cuda::stream_ref stream, rmm::device_async_resource_ref mr)
 {
   SizeType const num_build_rows = build_->total_build_rows();
   uint8_t const* match_mask     = match_mask_ ? match_mask_->data() : nullptr;
@@ -415,13 +417,13 @@ std::unique_ptr<Table> OuterJoinProbeOperator::compose_unmatched_output(
   if (match_mask == nullptr) {
     empty_mask = std::make_unique<rmm::device_uvector<uint8_t>>(num_build_rows, stream, mr);
     if (num_build_rows > 0) {
-      DBCOMPILER_CUDA_TRY(cudaMemsetAsync(empty_mask->data(), 0, num_build_rows, stream.value()));
+      DBCOMPILER_CUDA_TRY(cudaMemsetAsync(empty_mask->data(), 0, num_build_rows, stream.get()));
     }
     match_mask = empty_mask->data();
   }
 
   rmm::device_uvector<SizeType> build_indices(num_build_rows, stream, mr);
-  rmm::device_scalar<SizeType> output_count(0, stream, mr);
+  rmm::device_scalar<SizeType> output_count = zeroed_device_scalar<SizeType>(stream, mr);
   join_common::launch_compact_mask(match_mask,
                                    num_build_rows,
                                    build_indices.data(),
@@ -435,7 +437,7 @@ std::unique_ptr<Table> OuterJoinProbeOperator::compose_unmatched_output(
   rmm::device_uvector<SizeType> null_indices(num_unmatched, stream, mr);
   if (num_unmatched > 0) {
     DBCOMPILER_CUDA_TRY(
-      cudaMemsetAsync(null_indices.data(), 0, num_unmatched * sizeof(SizeType), stream.value()));
+      cudaMemsetAsync(null_indices.data(), 0, num_unmatched * sizeof(SizeType), stream.get()));
   }
   std::unique_ptr<Table> probe_table =
     compose_table_pos_list(std::move(null_probe_row),
@@ -465,7 +467,7 @@ std::unique_ptr<Table> OuterJoinProbeOperator::compose_unmatched_output(
 }
 
 OperatorState OuterJoinProbeOperator::drain(std::unique_ptr<Table>& output,
-                                            rmm::cuda_stream_view stream,
+                                            cuda::stream_ref stream,
                                             rmm::device_async_resource_ref mr)
 {
   if (!preserve_probe_) {

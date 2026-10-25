@@ -19,8 +19,7 @@
 #include <dbcompiler/table/table.hpp>
 #include <dbcompiler/types.hpp>
 
-#include <rmm/cuda_stream_view.hpp>
-
+#include <cuda/stream_ref>
 #include <cuda_runtime.h>
 
 #include <gtest/gtest.h>
@@ -49,7 +48,7 @@ dbcompiler::NvrtcSource make_comparator(std::string const& body)
 }
 
 std::vector<dbcompiler::SizeType> get_pos_list(dbcompiler::Column const* column,
-                                               rmm::cuda_stream_view stream)
+                                               cuda::stream_ref stream)
 {
   auto const& pos_list = column->pos_list();
   if (!pos_list || pos_list->size() == 0) { return {}; }
@@ -58,8 +57,8 @@ std::vector<dbcompiler::SizeType> get_pos_list(dbcompiler::Column const* column,
                                       pos_list->indices(),
                                       pos_list->size() * sizeof(dbcompiler::SizeType),
                                       cudaMemcpyDeviceToHost,
-                                      stream.value()));
-  stream.synchronize();
+                                      stream.get()));
+  stream.sync();
   return host_pos_list;
 }
 
@@ -119,7 +118,7 @@ TEST_F(SortTest, AscendingInt32ViaNvrtc)
 std::vector<dbcompiler::SizeType> run_precompiled_sort(
   std::vector<std::unique_ptr<dbcompiler::Column>> columns,
   std::vector<dbcompiler::SortKey> keys,
-  rmm::cuda_stream_view stream,
+  cuda::stream_ref stream,
   rmm::device_async_resource_ref mr)
 {
   dbcompiler::PrecompiledSortOperator sort(std::move(keys));

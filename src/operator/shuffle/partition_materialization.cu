@@ -19,6 +19,7 @@
 #include <dbcompiler/table/string_conversion.hpp>
 #include <dbcompiler/table/table.hpp>
 #include <dbcompiler/utilities/helper.hpp>
+#include <dbcompiler/utilities/memory.hpp>
 
 #include <rmm/device_scalar.hpp>
 
@@ -85,13 +86,13 @@ void launch_range_gather(Column const& source,
                          void* validity,
                          SizeType start,
                          SizeType count,
-                         rmm::cuda_stream_view stream)
+                         cuda::stream_ref stream)
 {
   constexpr SizeType block_size = 128;
   SizeType const grid_size      = divide_round_up(count, block_size);
   detail::EncodedValueReader<Value> const reader{
     source.data(), source.data_spec().kind(), source.data_metadata()};
-  gather_range_kernel<Value><<<grid_size, block_size, 0, stream.value()>>>(
+  gather_range_kernel<Value><<<grid_size, block_size, 0, stream.get()>>>(
     reader,
     partition_position_reader(source),
     static_cast<std::uint8_t const*>(source.validity()),
@@ -115,7 +116,7 @@ Buffer dense_validity_view(Column const& source, SizeType start, SizeType count)
 std::unique_ptr<Column> extract_column_range(Column const& source,
                                              SizeType start,
                                              SizeType count,
-                                             rmm::cuda_stream_view stream,
+                                             cuda::stream_ref stream,
                                              rmm::device_async_resource_ref mr,
                                              bool borrow)
 {
@@ -142,7 +143,8 @@ std::unique_ptr<Column> extract_column_range(Column const& source,
 
     // Compact directly from the source range. Scatter writes both words and characters, avoiding
     // a separate copy of the words and any explicit row-index array.
-    rmm::device_scalar<unsigned long long> total_size{0, stream, mr};
+    rmm::device_scalar<unsigned long long> total_size =
+      zeroed_device_scalar<unsigned long long>(stream, mr);
     rmm::device_uvector<unsigned long long> block_offsets = plan_compact_varlen(
       source_values.data(), nullptr, count, validity.data(), total_size.data(), stream, mr);
     std::size_t const varlen_bytes = static_cast<std::size_t>(total_size.value(stream));
@@ -268,7 +270,7 @@ void scatter_column(Column const& input,
                     BatchPartitionRange const* batch_ranges,
                     SizeType const* batch_partition_counts,
                     SizeType partition_capacity,
-                    rmm::cuda_stream_view stream)
+                    cuda::stream_ref stream)
 {
   detail::EncodedValueReader<Value> const values{
     input.data(), input.data_spec().kind(), input.data_metadata()};
@@ -277,7 +279,7 @@ void scatter_column(Column const& input,
                                       hash_partition_max_grid_size);
   std::size_t const shared_bytes = partition_capacity * sizeof(BatchPartitionRange);
   copy_block_partitions<Value>
-    <<<grid_size, hash_partition_block_size, shared_bytes, stream.value()>>>(
+    <<<grid_size, hash_partition_block_size, shared_bytes, stream.get()>>>(
       values,
       positions,
       static_cast<std::uint8_t const*>(input.validity()),
@@ -298,7 +300,7 @@ void scatter_columns(Table const& input,
                      SizeType const* row_metadata,
                      BatchPartitionRange const* batch_ranges,
                      SizeType const* batch_partition_counts,
-                     rmm::cuda_stream_view stream)
+                     cuda::stream_ref stream)
 {
   SizeType const partition_capacity = batch_partition_capacity(num_partitions);
   for (SizeType column_idx = 0; column_idx < input.num_columns(); ++column_idx) {
@@ -340,7 +342,7 @@ void scatter_columns(Table const& input,
 }  // namespace
 
 void prepare_partition_input(Table& input,
-                             rmm::cuda_stream_view stream,
+                             cuda::stream_ref stream,
                              rmm::device_async_resource_ref mr)
 {
   std::unordered_map<void const*, std::shared_ptr<PositionList>> decoded_indices;
@@ -375,7 +377,7 @@ std::vector<std::unique_ptr<Table>> materialize_partitions(
   rmm::device_uvector<BatchPartitionRange> batch_ranges,
   rmm::device_uvector<SizeType> batch_partition_counts,
   rmm::device_uvector<SizeType> partition_counts,
-  rmm::cuda_stream_view stream,
+  cuda::stream_ref stream,
   rmm::device_async_resource_ref mr)
 {
   SizeType const num_partitions = static_cast<SizeType>(partition_counts.size());
@@ -399,8 +401,8 @@ std::vector<std::unique_ptr<Table>> materialize_partitions(
                                       partition_counts.data(),
                                       counts.size() * sizeof(SizeType),
                                       cudaMemcpyDeviceToHost,
-                                      stream.value()));
-  stream.synchronize();
+                                      stream.get()));
+  stream.sync();
 
   prepare_partition_input(input, stream, mr);
 
@@ -439,7 +441,7 @@ std::vector<std::unique_ptr<Table>> materialize_partitions(
                                       host_pointers.data(),
                                       host_pointers.size() * sizeof(void*),
                                       cudaMemcpyHostToDevice,
-                                      stream.value()));
+                                      stream.get()));
   scatter_columns(input,
                   device_pointers.data(),
                   pointer_stride,
@@ -456,14 +458,14 @@ std::vector<std::unique_ptr<Table>> materialize_partitions(
     }
   }
   // Keep the host pointer array alive until its upload and all output writes have completed.
-  stream.synchronize();
+  stream.sync();
   return output;
 }
 
 std::unique_ptr<Table> make_split_partition(Table const& input,
                                             SizeType start,
                                             SizeType count,
-                                            rmm::cuda_stream_view stream,
+                                            cuda::stream_ref stream,
                                             rmm::device_async_resource_ref mr,
                                             std::span<SizeType const> borrowed_columns)
 {

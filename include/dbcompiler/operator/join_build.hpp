@@ -18,11 +18,11 @@
 #include <dbcompiler/table/table.hpp>
 #include <dbcompiler/types.hpp>
 
-#include <rmm/cuda_stream_view.hpp>
 #include <rmm/device_uvector.hpp>
 #include <rmm/resource_ref.hpp>
 
 #include <cuda.h>
+#include <cuda/stream_ref>
 
 #include <cstdint>
 #include <memory>
@@ -100,7 +100,7 @@ class JoinBuildOperator : public Operator {
    */
   OperatorState execute(std::unique_ptr<Table> input,
                         std::unique_ptr<Table>& output,
-                        rmm::cuda_stream_view stream,
+                        cuda::stream_ref stream,
                         rmm::device_async_resource_ref mr) final;
 
   /**
@@ -109,7 +109,7 @@ class JoinBuildOperator : public Operator {
    * Not thread-safe with execute(): callers must ensure no execute() call is in flight when
    * finalize() starts.
    */
-  void finalize(rmm::cuda_stream_view stream, rmm::device_async_resource_ref mr) final;
+  void finalize(cuda::stream_ref stream, rmm::device_async_resource_ref mr) final;
 
   /**
    * @brief Releases the probe lookup structures while preserving the build rows.
@@ -206,7 +206,7 @@ class JoinBuildOperator : public Operator {
    * addressing state it owns.
    */
   virtual void build_hash_table(std::vector<std::unique_ptr<Table>> buffered,
-                                rmm::cuda_stream_view stream,
+                                cuda::stream_ref stream,
                                 rmm::device_async_resource_ref mr) = 0;
 
   /**
@@ -220,14 +220,14 @@ class JoinBuildOperator : public Operator {
   void launch_build_kernel(ColumnLayout const& cols,
                            SizeType num_rows,
                            uint16_t chunk_idx,
-                           rmm::cuda_stream_view stream);
+                           cuda::stream_ref stream);
 
   /**
    * @brief Allocates and zeros the Bloom filter.
    *
    * No-op when the filter is disabled or the build is empty (leaving `bloom_filter()` null).
    */
-  void alloc_bloom_filter(rmm::cuda_stream_view stream, rmm::device_async_resource_ref mr);
+  void alloc_bloom_filter(cuda::stream_ref stream, rmm::device_async_resource_ref mr);
 
   // Shared hash table, sized and filled by build_hash_table() in the subclass.
   std::unique_ptr<rmm::device_uvector<hash_map::Slot>> slots_;
@@ -291,7 +291,7 @@ class JoinBuildMultiChunkOperator : public JoinBuildOperator {
 
  protected:
   void build_hash_table(std::vector<std::unique_ptr<Table>> buffered,
-                        rmm::cuda_stream_view stream,
+                        cuda::stream_ref stream,
                         rmm::device_async_resource_ref mr) override;
 
  private:
@@ -340,7 +340,7 @@ class JoinBuildConcatenateOperator : public JoinBuildOperator {
 
  protected:
   void build_hash_table(std::vector<std::unique_ptr<Table>> buffered,
-                        rmm::cuda_stream_view stream,
+                        cuda::stream_ref stream,
                         rmm::device_async_resource_ref mr) override;
 
  private:

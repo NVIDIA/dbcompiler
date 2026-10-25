@@ -15,8 +15,7 @@
 #include <dbcompiler/runtime/numa_node_runtime.hpp>
 #include <dbcompiler/runtime/thp_host_memory_resource.hpp>
 #include <dbcompiler/utilities/cpu_affinity.hpp>
-
-#include <rmm/mr/pool_memory_resource.hpp>
+#include <dbcompiler/utilities/memory.hpp>
 
 #include <algorithm>
 #include <mutex>
@@ -24,7 +23,7 @@
 namespace dbcompiler {
 
 struct NumaNodeRuntime::Impl {
-  using Pool = rmm::mr::pool_memory_resource<THPHostMemoryResource>;
+  using Pool = HostDevicePoolMemoryResource;
   Impl(CpuNumaNode selected, NumaNodeRuntimeOptions budgets)
     : topology{std::move(selected)}, options{budgets}
   {
@@ -41,8 +40,6 @@ struct NumaNodeRuntime::Impl {
   CpuNumaNode topology;
   NumaNodeRuntimeOptions options;
   std::mutex mutex;
-  std::unique_ptr<THPHostMemoryResource> host_resource;
-  std::unique_ptr<THPHostMemoryResource> staging_resource;
   std::unique_ptr<Pool> host_pool;
   std::unique_ptr<Pool> staging_pool;
   std::unique_ptr<io::IOCache> io_cache;
@@ -60,17 +57,15 @@ rmm::device_async_resource_ref NumaNodeRuntime::host_mr()
 {
   std::lock_guard const lock{impl_->mutex};
   if (impl_->host_pool == nullptr) {
-    auto resource               = std::make_unique<THPHostMemoryResource>(node());
-    std::size_t const alignment = resource->huge_page_size();
+    THPHostMemoryResource const resource{node()};
+    std::size_t const alignment = resource.huge_page_size();
     std::size_t const requested = impl_->options.host_pool_bytes == 0
                                     ? host_memory_pool_size(alignment, node())
                                     : impl_->options.host_pool_bytes;
     DBCOMPILER_EXPECTS(requested >= alignment && requested <= impl_->topology.memory_bytes,
                        "Host pool budget must fit the CPU node and hold one huge page");
-    impl_->host_resource = std::move(resource);
-    impl_->host_pool     = std::make_unique<Impl::Pool>(impl_->host_resource.get(),
-                                                        requested / alignment * alignment,
-                                                        requested / alignment * alignment);
+    impl_->host_pool = std::make_unique<Impl::Pool>(
+      resource, requested / alignment * alignment, requested / alignment * alignment);
   }
   return *impl_->host_pool;
 }
@@ -79,17 +74,15 @@ rmm::host_device_async_resource_ref NumaNodeRuntime::staging_mr()
 {
   std::lock_guard const lock{impl_->mutex};
   if (impl_->staging_pool == nullptr) {
-    auto resource               = std::make_unique<THPHostMemoryResource>(node(), 0, true);
-    std::size_t const alignment = resource->huge_page_size();
+    THPHostMemoryResource const resource{node(), 0, true};
+    std::size_t const alignment = resource.huge_page_size();
     std::size_t const requested =
       impl_->options.staging_pool_bytes == 0
         ? std::min(std::size_t{8} << 30, impl_->topology.memory_bytes / 10)
         : impl_->options.staging_pool_bytes;
     DBCOMPILER_EXPECTS(requested >= alignment && requested <= impl_->topology.memory_bytes,
                        "Initial staging pool must fit the CPU node and hold one huge page");
-    impl_->staging_resource = std::move(resource);
-    impl_->staging_pool     = std::make_unique<Impl::Pool>(impl_->staging_resource.get(),
-                                                           requested / alignment * alignment);
+    impl_->staging_pool = std::make_unique<Impl::Pool>(resource, requested / alignment * alignment);
   }
   return *impl_->staging_pool;
 }

@@ -27,6 +27,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdlib>
 #include <iostream>
@@ -132,9 +133,10 @@ MemoryResources make_query_mr(InputLocation input_location)
   GPURuntimeOptions options;
   options.pool_bytes                   = device_memory_pool_size();
   options.device_cache_percent_of_pool = 0;
-  auto runtime                         = std::make_shared<GPURuntime>(GPUDeviceId{device}, options);
+  std::shared_ptr<GPURuntime> runtime =
+    GPURuntime::create_group(std::array{GPUDeviceId{device}}, options).front();
   rmm::device_async_resource_ref const scratch = runtime->mr();
-  rmm::mr::set_current_device_resource_ref(scratch);
+  rmm::mr::set_current_device_resource(scratch);
 
   rmm::device_async_resource_ref storage = scratch;
   std::optional<rmm::host_device_async_resource_ref> staging;
@@ -156,7 +158,7 @@ MemoryResources make_query_mr(InputLocation input_location)
 void write_cudf_table_to_parquet(std::unique_ptr<cudf::table> table,
                                  std::string const& path,
                                  std::vector<std::string> const& column_names,
-                                 rmm::cuda_stream_view stream)
+                                 cuda::stream_ref stream)
 {
   DBCOMPILER_EXPECTS(table != nullptr, "write_cudf_table_to_parquet: table must not be null");
   DBCOMPILER_EXPECTS(
@@ -178,7 +180,7 @@ void write_cudf_table_to_parquet(std::unique_ptr<cudf::table> table,
 void write_table_to_parquet(std::unique_ptr<Table> table,
                             std::string const& path,
                             std::vector<std::string> const& column_names,
-                            rmm::cuda_stream_view stream,
+                            cuda::stream_ref stream,
                             rmm::device_async_resource_ref mr,
                             std::optional<SizeType> limit)
 {

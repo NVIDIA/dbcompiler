@@ -141,7 +141,7 @@ class QueryExecution {
       for (auto const& resource : resources_) {
         try {
           CUDADeviceGuard guard{resource.device};
-          resource.stream.synchronize();
+          resource.stream.sync();
         } catch (...) {
         }
         try {
@@ -357,7 +357,7 @@ class QueryExecution {
     ExecutionWorkers::run(
       std::span{&worker_group, 1},
       num_threads,
-      [&](SizeType, SizeType worker_idx, rmm::cuda_stream_view stream) {
+      [&](SizeType, SizeType worker_idx, cuda::stream_ref stream) {
         std::size_t next = worker_idx % instances.size();
         try {
           while (!cancelled.load(std::memory_order_relaxed)) {
@@ -386,9 +386,7 @@ class QueryExecution {
 
     std::atomic<std::size_t> next_finalize{0};
     ExecutionWorkers::run(
-      std::span{&worker_group, 1},
-      num_threads,
-      [&](SizeType, SizeType, rmm::cuda_stream_view stream) {
+      std::span{&worker_group, 1}, num_threads, [&](SizeType, SizeType, cuda::stream_ref stream) {
         try {
           while (!cancelled.load(std::memory_order_relaxed)) {
             std::size_t const next = next_finalize.fetch_add(1, std::memory_order_relaxed);
@@ -421,7 +419,7 @@ class QueryExecution {
       std::vector<PipelineInstance*> instances = construct_gpu_instances(pipeline_id, 0);
       for (PipelineInstance* instance : instances) {
         execute_single_thread(instance->operator_view, resource.stream, resource.mr);
-        resource.stream.synchronize();
+        resource.stream.sync();
         instance->state.store(PipelineInstanceState::finishing, std::memory_order_relaxed);
       }
       publish_pipeline_instances(pipeline_id, instances);

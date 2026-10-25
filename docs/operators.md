@@ -13,11 +13,11 @@ There are three kinds of operators: **source** operators start a pipeline (no in
 ```cpp
 OperatorState execute(std::unique_ptr<Table> input,
                       std::unique_ptr<Table>& output,
-                      rmm::cuda_stream_view stream,
+                      cuda::stream_ref stream,
                       rmm::device_async_resource_ref mr);
 
 OperatorState drain(std::unique_ptr<Table>& output,
-                    rmm::cuda_stream_view stream,
+                    cuda::stream_ref stream,
                     rmm::device_async_resource_ref mr);
 ```
 

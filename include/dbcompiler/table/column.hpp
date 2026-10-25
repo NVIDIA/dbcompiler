@@ -18,10 +18,11 @@
 #include <dbcompiler/table/pos_list.hpp>
 #include <dbcompiler/types.hpp>
 
-#include <rmm/cuda_stream_view.hpp>
 #include <rmm/device_uvector.hpp>
 #include <rmm/mr/per_device_resource.hpp>
 #include <rmm/resource_ref.hpp>
+
+#include <cuda/stream_ref>
 
 #include <cstdint>
 #include <memory>
@@ -124,7 +125,7 @@ class Column {
   [[nodiscard]] static std::unique_ptr<Column> create_fixed_width_column(
     DataType type,
     SizeType num_rows,
-    rmm::cuda_stream_view stream,
+    cuda::stream_ref stream,
     rmm::device_async_resource_ref mr = rmm::mr::get_current_device_resource_ref());
 
   /**
@@ -328,7 +329,7 @@ class Column {
    * @param[in] mr     Device memory resource used to allocate the rewritten buffers.
    * @param[in] target Codec-access and row-layout requirements of the consumer.
    */
-  void materialize(rmm::cuda_stream_view stream,
+  void materialize(cuda::stream_ref stream,
                    rmm::device_async_resource_ref mr,
                    MaterializationTarget target);
 
@@ -347,7 +348,7 @@ class Column {
    * @param[in] stream CUDA stream used for kernels and allocations.
    * @param[in] mr     Device memory resource used for the replacement buffers.
    */
-  void gather_varlen(rmm::cuda_stream_view stream, rmm::device_async_resource_ref mr);
+  void gather_varlen(cuda::stream_ref stream, rmm::device_async_resource_ref mr);
 
   /**
    * @brief Retargets this column's same-device deallocation to `stream`.
@@ -359,7 +360,7 @@ class Column {
    *
    * @param[in] stream CUDA stream on which the owning storage will be deallocated.
    */
-  void set_stream(rmm::cuda_stream_view stream);
+  void set_stream(cuda::stream_ref stream);
 
   /**
    * @brief Makes selected owning buffers deallocate on a same-device `stream`.
@@ -370,7 +371,7 @@ class Column {
    * @param[in] stream  CUDA stream on which selected owning storage will be deallocated.
    * @param[in] buffers Buffer groups to retarget.
    */
-  void set_stream(rmm::cuda_stream_view stream, BufferMask buffers);
+  void set_stream(cuda::stream_ref stream, BufferMask buffers);
 
   /**
    * @brief Transfers the column's buffers out as `ColumnContents`.
@@ -390,7 +391,7 @@ class Column {
   /// Table::relocate_to_gpu handles shared position lists. Borrowed owners remain the caller's
   /// duty.
   void relocate_buffers_to_gpu(GPUDeviceId target,
-                               rmm::cuda_stream_view stream,
+                               cuda::stream_ref stream,
                                rmm::device_async_resource_ref mr,
                                BufferMask buffers,
                                BufferTransport const& transport,
@@ -406,7 +407,7 @@ class Column {
    * @throw NotImplementedError if the boundary codec is unsupported or run values form a
    *        multi-node subtree.
    */
-  void decode_rle_run_ends(rmm::cuda_stream_view stream, rmm::device_async_resource_ref mr);
+  void decode_rle_run_ends(cuda::stream_ref stream, rmm::device_async_resource_ref mr);
 
   /**
    * @brief Restores this RLE column's run values in place, leaving the runs standing.
@@ -421,7 +422,7 @@ class Column {
    * @throw LogicError if the column is not RLE or its payload is too small for the run count.
    * @throw NotImplementedError if the run-values codec has no whole-stream decode here.
    */
-  void decode_rle_run_values(rmm::cuda_stream_view stream,
+  void decode_rle_run_values(cuda::stream_ref stream,
                              rmm::device_async_resource_ref mr,
                              AccessClass readable_at = AccessClass::random);
 
@@ -430,7 +431,7 @@ class Column {
    *
    * Preparation may preserve the current layout or make a following dense gather possible.
    */
-  void execute_codec_recipe(rmm::cuda_stream_view stream,
+  void execute_codec_recipe(cuda::stream_ref stream,
                             rmm::device_async_resource_ref mr,
                             MaterializationTarget target,
                             std::span<CodecAccessAction const> recipe);
@@ -441,7 +442,7 @@ class Column {
    * @throw LogicError if the column is not RLE.
    * @throw NotImplementedError if the column is not INT64 or a run stream cannot be restored.
    */
-  void dispatch_rle_strategy(rmm::cuda_stream_view stream,
+  void dispatch_rle_strategy(cuda::stream_ref stream,
                              rmm::device_async_resource_ref mr,
                              MaterializationTarget target);
 
@@ -451,14 +452,14 @@ class Column {
    * Binary-searches the run boundaries for every named row. The run values stay in place. Requires
    * an existing position list and an INT64 column.
    */
-  void binary_search_rle(rmm::cuda_stream_view stream, rmm::device_async_resource_ref mr);
+  void binary_search_rle(cuda::stream_ref stream, rmm::device_async_resource_ref mr);
 
   /**
    * @brief Expands every physical RLE row into a plain value stream.
    *
    * Any position list remains in place over the expanded values.
    */
-  void direct_decode_rle(rmm::cuda_stream_view stream, rmm::device_async_resource_ref mr);
+  void direct_decode_rle(cuda::stream_ref stream, rmm::device_async_resource_ref mr);
 
   /**
    * @brief Restores the whole value stream, leaving any position list over it in place.
@@ -470,16 +471,16 @@ class Column {
    * @throw NotImplementedError if the value stream's codec has no whole-stream decode here.
    * @throw LogicError if the encoding does not record a length its payload covers.
    */
-  void decode_value_stream(rmm::cuda_stream_view stream, rmm::device_async_resource_ref mr);
+  void decode_value_stream(cuda::stream_ref stream, rmm::device_async_resource_ref mr);
 
   /// Gathers prepared random-access value and position streams into dense plain values.
-  void gather_to_dense(rmm::cuda_stream_view stream, rmm::device_async_resource_ref mr);
+  void gather_to_dense(cuda::stream_ref stream, rmm::device_async_resource_ref mr);
 
   // Copies borrowed StringView and validity buffers when needed, compacts the referenced
   // long-string bytes into an owning varlen buffer, and rewrites their offsets in place.
   // Already-owning buffers are preserved where no rewrite is required. Requires plain, directly
   // indexed StringView data (without position list or compression).
-  void gather_varlen_dense(rmm::cuda_stream_view stream, rmm::device_async_resource_ref mr);
+  void gather_varlen_dense(cuda::stream_ref stream, rmm::device_async_resource_ref mr);
 
   DataType type_;
   SizeType num_rows_ = 0;

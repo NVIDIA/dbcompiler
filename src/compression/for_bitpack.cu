@@ -92,7 +92,7 @@ __global__ void decode_kernel(T* __restrict__ values,
 template <typename T>
 EncodedSequence encode_for_bitpack(T const* d_values,
                                    SizeType num_rows,
-                                   rmm::cuda_stream_view stream,
+                                   cuda::stream_ref stream,
                                    rmm::device_async_resource_ref mr)
 {
   DBCOMPILER_EXPECTS(num_rows > 0, "encode_for_bitpack: num_rows must be positive");
@@ -102,12 +102,12 @@ EncodedSequence encode_for_bitpack(T const* d_values,
   // Whole-column reference and width: reduce the column min/max on the device (the results are
   // returned to the host, which sizes the blob and derives the bit width). The reduction identities
   // are the type extrema, so the result is correct for any value distribution.
-  T const min_val = thrust::reduce(thrust::cuda::par_nosync.on(stream.value()),
+  T const min_val = thrust::reduce(thrust::cuda::par_nosync.on(stream.get()),
                                    d_values,
                                    d_values + num_rows,
                                    std::numeric_limits<T>::max(),
                                    thrust::minimum<T>{});
-  T const max_val = thrust::reduce(thrust::cuda::par_nosync.on(stream.value()),
+  T const max_val = thrust::reduce(thrust::cuda::par_nosync.on(stream.get()),
                                    d_values,
                                    d_values + num_rows,
                                    std::numeric_limits<T>::lowest(),
@@ -122,16 +122,16 @@ EncodedSequence encode_for_bitpack(T const* d_values,
   std::size_t const total_blob_bytes = packed_words * 4 + 16;
 
   auto blob = std::make_unique<rmm::device_buffer>(total_blob_bytes, stream, mr);
-  DBCOMPILER_CUDA_TRY(cudaMemsetAsync(blob->data(), 0, total_blob_bytes, stream.value()));
+  DBCOMPILER_CUDA_TRY(cudaMemsetAsync(blob->data(), 0, total_blob_bytes, stream.get()));
 
   if (bit_width != 0u) {
     uint32_t* const packed   = static_cast<uint32_t*>(blob->data());
     uint32_t const grid_size = static_cast<uint32_t>(std::min<std::size_t>(
       divide_round_up<std::size_t>(num_rows, encode_block_size), encode_max_grid));
-    pack_kernel<T><<<grid_size, encode_block_size, 0, stream.value()>>>(
+    pack_kernel<T><<<grid_size, encode_block_size, 0, stream.get()>>>(
       packed, d_values, num_rows, min_val, bit_width);
   }
-  stream.synchronize();
+  stream.sync();
   // The int32 codec stores its min sign-extended into the int64 metadata field.
   return make_leaf_sequence(
     for_bitpack_spec(),
@@ -142,18 +142,18 @@ EncodedSequence encode_for_bitpack(T const* d_values,
 
 template EncodedSequence encode_for_bitpack<int32_t>(int32_t const*,
                                                      SizeType,
-                                                     rmm::cuda_stream_view,
+                                                     cuda::stream_ref,
                                                      rmm::device_async_resource_ref);
 template EncodedSequence encode_for_bitpack<int64_t>(int64_t const*,
                                                      SizeType,
-                                                     rmm::cuda_stream_view,
+                                                     cuda::stream_ref,
                                                      rmm::device_async_resource_ref);
 
 template <typename T>
 Buffer decode_for_bitpack(void const* payload,
                           FixedWidthMetadata metadata,
                           SizeType num_rows,
-                          rmm::cuda_stream_view stream,
+                          cuda::stream_ref stream,
                           rmm::device_async_resource_ref mr)
 {
   DBCOMPILER_EXPECTS(payload != nullptr, "decode_for_bitpack: payload must not be null");
@@ -165,7 +165,7 @@ Buffer decode_for_bitpack(void const* payload,
     static_cast<std::size_t>(num_rows) * sizeof(T), stream, mr);
   uint32_t const grid_size = static_cast<uint32_t>(std::min<std::size_t>(
     divide_round_up<std::size_t>(num_rows, decode_block_size), encode_max_grid));
-  decode_kernel<T><<<grid_size, decode_block_size, 0, stream.value()>>>(
+  decode_kernel<T><<<grid_size, decode_block_size, 0, stream.get()>>>(
     static_cast<T*>(decoded->data()), payload, metadata.min_val, metadata.bit_width, num_rows);
   DBCOMPILER_CUDA_TRY(cudaGetLastError());
 
@@ -173,11 +173,11 @@ Buffer decode_for_bitpack(void const* payload,
 }
 
 template Buffer decode_for_bitpack<int32_t>(
-  void const*, FixedWidthMetadata, SizeType, rmm::cuda_stream_view, rmm::device_async_resource_ref);
+  void const*, FixedWidthMetadata, SizeType, cuda::stream_ref, rmm::device_async_resource_ref);
 template Buffer decode_for_bitpack<int64_t>(
-  void const*, FixedWidthMetadata, SizeType, rmm::cuda_stream_view, rmm::device_async_resource_ref);
+  void const*, FixedWidthMetadata, SizeType, cuda::stream_ref, rmm::device_async_resource_ref);
 // Position-list indices, which `PositionList::decode_indices` restores through the 32-bit unpack.
 template Buffer decode_for_bitpack<SizeType>(
-  void const*, FixedWidthMetadata, SizeType, rmm::cuda_stream_view, rmm::device_async_resource_ref);
+  void const*, FixedWidthMetadata, SizeType, cuda::stream_ref, rmm::device_async_resource_ref);
 
 }  // namespace dbcompiler

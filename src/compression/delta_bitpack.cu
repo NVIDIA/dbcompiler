@@ -184,7 +184,7 @@ struct DeltaElement {
 template <typename T>
 EncodedSequence encode_delta_bitpack(T const* d_values,
                                      SizeType count,
-                                     rmm::cuda_stream_view stream,
+                                     cuda::stream_ref stream,
                                      rmm::device_async_resource_ref mr)
 {
   DBCOMPILER_EXPECTS(count > 0, "encode_delta_bitpack: count must be positive");
@@ -195,7 +195,7 @@ EncodedSequence encode_delta_bitpack(T const* d_values,
   // to zero.
   SizeType const num_deltas = count - 1;
   unsigned int const bit_width =
-    thrust::transform_reduce(thrust::cuda::par_nosync.on(stream.value()),
+    thrust::transform_reduce(thrust::cuda::par_nosync.on(stream.get()),
                              thrust::counting_iterator<SizeType>{0},
                              thrust::counting_iterator<SizeType>{num_deltas},
                              DeltaFieldWidth<T>{d_values},
@@ -205,7 +205,7 @@ EncodedSequence encode_delta_bitpack(T const* d_values,
   // Enqueue the base transfer before packing; the final synchronization completes both operations.
   T base = 0;
   DBCOMPILER_CUDA_TRY(
-    cudaMemcpyAsync(&base, d_values, sizeof(T), cudaMemcpyDeviceToHost, stream.value()));
+    cudaMemcpyAsync(&base, d_values, sizeof(T), cudaMemcpyDeviceToHost, stream.get()));
 
   std::size_t const payload_bytes = delta_bitpack_payload_bytes(count, bit_width);
   auto payload                    = std::make_unique<rmm::device_buffer>(payload_bytes, stream, mr);
@@ -216,16 +216,16 @@ EncodedSequence encode_delta_bitpack(T const* d_values,
   DBCOMPILER_CUDA_TRY(cudaMemsetAsync(static_cast<std::byte*>(payload->data()) + packed_bytes,
                                       0,
                                       delta_bitpack_tail_pad,
-                                      stream.value()));
+                                      stream.get()));
 
   if (bit_width != 0u) {
     uint32_t const grid_size = static_cast<uint32_t>(std::min<std::size_t>(
       divide_round_up<std::size_t>(num_deltas, encode_block_size), encode_max_grid));
-    pack_kernel<T><<<grid_size, encode_block_size, 0, stream.value()>>>(
+    pack_kernel<T><<<grid_size, encode_block_size, 0, stream.get()>>>(
       static_cast<uint32_t*>(payload->data()), d_values, num_deltas, bit_width);
     DBCOMPILER_CUDA_TRY(cudaGetLastError());
   }
-  stream.synchronize();
+  stream.sync();
 
   return make_leaf_sequence(
     delta_bitpack_spec(),
@@ -238,22 +238,22 @@ EncodedSequence encode_delta_bitpack(T const* d_values,
 
 template EncodedSequence encode_delta_bitpack<int32_t>(int32_t const*,
                                                        SizeType,
-                                                       rmm::cuda_stream_view,
+                                                       cuda::stream_ref,
                                                        rmm::device_async_resource_ref);
 template EncodedSequence encode_delta_bitpack<int64_t>(int64_t const*,
                                                        SizeType,
-                                                       rmm::cuda_stream_view,
+                                                       cuda::stream_ref,
                                                        rmm::device_async_resource_ref);
 template EncodedSequence encode_delta_bitpack<SizeType>(SizeType const*,
                                                         SizeType,
-                                                        rmm::cuda_stream_view,
+                                                        cuda::stream_ref,
                                                         rmm::device_async_resource_ref);
 
 template <typename T>
 Buffer decode_delta_bitpack(void const* payload,
                             DeltaBitpackMetadata metadata,
                             SizeType count,
-                            rmm::cuda_stream_view stream,
+                            cuda::stream_ref stream,
                             rmm::device_async_resource_ref mr)
 {
   DBCOMPILER_EXPECTS(payload != nullptr, "decode_delta_bitpack: payload must not be null");
@@ -278,28 +278,19 @@ Buffer decode_delta_bitpack(void const* payload,
   // Query CUB's temporary-storage size, then run the scan.
   std::size_t temp_bytes = 0;
   DBCOMPILER_CUDA_TRY(
-    cub::DeviceScan::InclusiveSum(nullptr, temp_bytes, elements, out, count, stream.value()));
+    cub::DeviceScan::InclusiveSum(nullptr, temp_bytes, elements, out, count, stream.get()));
   rmm::device_buffer temp(temp_bytes, stream, mr);
   DBCOMPILER_CUDA_TRY(
-    cub::DeviceScan::InclusiveSum(temp.data(), temp_bytes, elements, out, count, stream.value()));
+    cub::DeviceScan::InclusiveSum(temp.data(), temp_bytes, elements, out, count, stream.get()));
 
   return Buffer{std::move(decoded)};
 }
 
-template Buffer decode_delta_bitpack<int32_t>(void const*,
-                                              DeltaBitpackMetadata,
-                                              SizeType,
-                                              rmm::cuda_stream_view,
-                                              rmm::device_async_resource_ref);
-template Buffer decode_delta_bitpack<int64_t>(void const*,
-                                              DeltaBitpackMetadata,
-                                              SizeType,
-                                              rmm::cuda_stream_view,
-                                              rmm::device_async_resource_ref);
-template Buffer decode_delta_bitpack<SizeType>(void const*,
-                                               DeltaBitpackMetadata,
-                                               SizeType,
-                                               rmm::cuda_stream_view,
-                                               rmm::device_async_resource_ref);
+template Buffer decode_delta_bitpack<int32_t>(
+  void const*, DeltaBitpackMetadata, SizeType, cuda::stream_ref, rmm::device_async_resource_ref);
+template Buffer decode_delta_bitpack<int64_t>(
+  void const*, DeltaBitpackMetadata, SizeType, cuda::stream_ref, rmm::device_async_resource_ref);
+template Buffer decode_delta_bitpack<SizeType>(
+  void const*, DeltaBitpackMetadata, SizeType, cuda::stream_ref, rmm::device_async_resource_ref);
 
 }  // namespace dbcompiler

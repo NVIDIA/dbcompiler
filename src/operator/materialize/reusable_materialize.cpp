@@ -47,7 +47,7 @@ ReusableMaterializeSinkOperator::ReusableMaterializeSinkOperator(
 
 OperatorState ReusableMaterializeSinkOperator::execute(std::unique_ptr<Table> input,
                                                        std::unique_ptr<Table>& output,
-                                                       rmm::cuda_stream_view stream,
+                                                       cuda::stream_ref stream,
                                                        rmm::device_async_resource_ref mr)
 {
   DBCOMPILER_EXPECTS(input != nullptr && input->num_columns() == num_columns_,
@@ -67,7 +67,7 @@ OperatorState ReusableMaterializeSinkOperator::execute(std::unique_ptr<Table> in
   return OperatorState::finished;
 }
 
-void ReusableMaterializeSinkOperator::finalize([[maybe_unused]] rmm::cuda_stream_view stream,
+void ReusableMaterializeSinkOperator::finalize([[maybe_unused]] cuda::stream_ref stream,
                                                [[maybe_unused]] rmm::device_async_resource_ref mr)
 {
   std::lock_guard<std::mutex> lock(chunks_mutex_);

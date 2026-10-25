@@ -15,13 +15,14 @@
 #include <dbcompiler/nvrtc/string_view.cuh>
 #include <dbcompiler/nvrtc/table.hpp>
 #include <dbcompiler/utilities/helper.hpp>
+#include <dbcompiler/utilities/memory.hpp>
 
-#include <rmm/cuda_stream_view.hpp>
 #include <rmm/device_scalar.hpp>
 #include <rmm/device_uvector.hpp>
 
 #include <cub/block/block_reduce.cuh>
 #include <cub/block/block_scan.cuh>
+#include <cuda/stream_ref>
 
 #include <algorithm>
 #include <memory>
@@ -188,12 +189,13 @@ std::unique_ptr<rmm::device_buffer> gather_varlen(ColumnLayout const* chunk_layo
   // points at the new offset. Short strings were finalized in pass 1 and are skipped.
 
   if (num_rows == 0) { return nullptr; }
-  rmm::cuda_stream_view const cuda_stream{stream};
+  cuda::stream_ref const cuda_stream{stream};
   SizeType const grid_size = std::min(divide_round_up(num_rows, static_cast<SizeType>(block_size)),
                                       static_cast<SizeType>(max_grid_size));
 
   rmm::device_uvector<unsigned long long> block_offsets(grid_size, cuda_stream, mr);
-  rmm::device_scalar<unsigned long long> total_output_size(0, cuda_stream, mr);
+  rmm::device_scalar<unsigned long long> total_output_size =
+    zeroed_device_scalar<unsigned long long>(cuda_stream, mr);
 
   gather_string_plan_kernel<<<grid_size, block_size, 0, stream>>>(
     chunk_layouts,

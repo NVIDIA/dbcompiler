@@ -33,7 +33,7 @@ struct RunPlacement {
 /// Borrowed resources in the same order as RunPlacement::gpus. The caller holds each query lease.
 struct ExecutionResource {
   GPUDeviceId device;
-  rmm::cuda_stream_view stream;
+  cuda::stream_ref stream;
   rmm::device_async_resource_ref mr;
   ExecutionWorkers* workers;
   std::vector<int> cpus;

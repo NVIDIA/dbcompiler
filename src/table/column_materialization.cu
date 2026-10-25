@@ -19,6 +19,7 @@
 #include <dbcompiler/table/column.hpp>
 #include <dbcompiler/table/pos_list.hpp>
 #include <dbcompiler/table/string_conversion.hpp>
+#include <dbcompiler/utilities/memory.hpp>
 
 #include <rmm/device_buffer.hpp>
 #include <rmm/device_scalar.hpp>
@@ -41,7 +42,7 @@ void dispatch_gather_by_value_codec(CodecKind value_kind,
                                     PositionReader positions,
                                     T* output,
                                     SizeType num_rows,
-                                    rmm::cuda_stream_view stream)
+                                    cuda::stream_ref stream)
 {
   switch (value_kind) {
     case CodecKind::plain:
@@ -76,7 +77,7 @@ void dispatch_gather_by_width(CodecKind value_kind,
                               PositionReader positions,
                               void* output,
                               SizeType num_rows,
-                              rmm::cuda_stream_view stream)
+                              cuda::stream_ref stream)
 {
   if (width == 1) {
     DBCOMPILER_EXPECTS(value_kind == CodecKind::plain,
@@ -143,7 +144,7 @@ ColumnEncoding Column::encoding() const
 
 AccessClass Column::codec_access_class() const { return encoding().codec_access_class(); }
 
-void Column::materialize(rmm::cuda_stream_view stream,
+void Column::materialize(cuda::stream_ref stream,
                          rmm::device_async_resource_ref mr,
                          MaterializationTarget target)
 {
@@ -160,7 +161,7 @@ void Column::materialize(rmm::cuda_stream_view stream,
   }
 }
 
-void Column::execute_codec_recipe(rmm::cuda_stream_view stream,
+void Column::execute_codec_recipe(cuda::stream_ref stream,
                                   rmm::device_async_resource_ref mr,
                                   MaterializationTarget target,
                                   std::span<CodecAccessAction const> recipe)
@@ -180,7 +181,7 @@ void Column::execute_codec_recipe(rmm::cuda_stream_view stream,
   }
 }
 
-void Column::dispatch_rle_strategy(rmm::cuda_stream_view stream,
+void Column::dispatch_rle_strategy(cuda::stream_ref stream,
                                    rmm::device_async_resource_ref mr,
                                    MaterializationTarget target)
 {
@@ -206,7 +207,7 @@ void Column::dispatch_rle_strategy(rmm::cuda_stream_view stream,
   direct_decode_rle(stream, mr);
 }
 
-void Column::binary_search_rle(rmm::cuda_stream_view stream, rmm::device_async_resource_ref mr)
+void Column::binary_search_rle(cuda::stream_ref stream, rmm::device_async_resource_ref mr)
 {
   DBCOMPILER_EXPECTS(data_.spec().kind() == CodecKind::rle,
                      "Column::binary_search_rle: column is not RLE-encoded");
@@ -242,7 +243,7 @@ void Column::binary_search_rle(rmm::cuda_stream_view stream, rmm::device_async_r
   pos_list_ = std::move(run_index_pos_list);
 }
 
-void Column::direct_decode_rle(rmm::cuda_stream_view stream, rmm::device_async_resource_ref mr)
+void Column::direct_decode_rle(cuda::stream_ref stream, rmm::device_async_resource_ref mr)
 {
   DBCOMPILER_EXPECTS(data_.spec().kind() == CodecKind::rle,
                      "Column::direct_decode_rle: column is not RLE-encoded");
@@ -271,7 +272,7 @@ void Column::direct_decode_rle(rmm::cuda_stream_view stream, rmm::device_async_r
   data_ = EncodedSequence{std::move(values)};
 }
 
-void Column::decode_value_stream(rmm::cuda_stream_view stream, rmm::device_async_resource_ref mr)
+void Column::decode_value_stream(cuda::stream_ref stream, rmm::device_async_resource_ref mr)
 {
   DBCOMPILER_EXPECTS(data_.spec().num_nodes() == 1 && !data_.spec().is_plain(),
                      "Column::materialize: whole-stream decode requires one encoded leaf",
@@ -292,7 +293,7 @@ void Column::decode_value_stream(rmm::cuda_stream_view stream, rmm::device_async
   data_.replace_subtree(0, std::move(values));
 }
 
-void Column::gather_to_dense(rmm::cuda_stream_view stream, rmm::device_async_resource_ref mr)
+void Column::gather_to_dense(cuda::stream_ref stream, rmm::device_async_resource_ref mr)
 {
   DBCOMPILER_EXPECTS(pos_list_ != nullptr,
                      "Column::gather_to_dense requires a position-list-backed column");
@@ -348,7 +349,7 @@ void Column::gather_to_dense(rmm::cuda_stream_view stream, rmm::device_async_res
   pos_list_ = nullptr;
 }
 
-void Column::gather_varlen(rmm::cuda_stream_view stream, rmm::device_async_resource_ref mr)
+void Column::gather_varlen(cuda::stream_ref stream, rmm::device_async_resource_ref mr)
 {
   DBCOMPILER_EXPECTS(type_.type_id() == DataType::STRING,
                      "Column::gather_varlen requires a STRING column");
@@ -385,7 +386,8 @@ void Column::gather_varlen(rmm::cuda_stream_view stream, rmm::device_async_resou
   }
 
   // Plan and then scatter against the source words through the position list.
-  rmm::device_scalar<unsigned long long> total_size(0, stream, mr);
+  rmm::device_scalar<unsigned long long> total_size =
+    zeroed_device_scalar<unsigned long long>(stream, mr);
   rmm::device_uvector<unsigned long long> block_offsets = plan_compact_varlen(
     data(), indices, num_rows_, materialized_validity.data(), total_size.data(), stream, mr);
   std::size_t const compacted_size = static_cast<std::size_t>(total_size.value(stream));

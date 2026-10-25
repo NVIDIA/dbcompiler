@@ -73,7 +73,7 @@ class ParquetLoaderTest : public dbcompiler::test::TestWithRmm {
 template <typename T>
 std::unique_ptr<cudf::column> make_cudf_column_from_host(std::vector<T> const& host_data,
                                                          cudf::data_type type,
-                                                         rmm::cuda_stream_view stream)
+                                                         cuda::stream_ref stream)
 {
   auto column = cudf::make_fixed_width_column(
     type, static_cast<cudf::size_type>(host_data.size()), cudf::mask_state::UNALLOCATED, stream);
@@ -81,8 +81,8 @@ std::unique_ptr<cudf::column> make_cudf_column_from_host(std::vector<T> const& h
                                       host_data.data(),
                                       host_data.size() * sizeof(T),
                                       cudaMemcpyHostToDevice,
-                                      stream.value()));
-  stream.synchronize();
+                                      stream.get()));
+  stream.sync();
   return column;
 }
 
@@ -90,7 +90,7 @@ void write_table_parquet(std::string const& path,
                          cudf::table_view const& table_view,
                          std::string const& column_name,
                          cudf::size_type row_group_size_rows,
-                         rmm::cuda_stream_view stream)
+                         cuda::stream_ref stream)
 {
   cudf::io::table_input_metadata input_metadata{table_view};
   input_metadata.column_metadata[0].set_name(column_name);
@@ -108,7 +108,7 @@ void write_single_column_parquet(std::string const& path,
                                  cudf::data_type column_type,
                                  std::vector<T> const& host_data,
                                  cudf::size_type row_group_size_rows,
-                                 rmm::cuda_stream_view stream)
+                                 cuda::stream_ref stream)
 {
   std::vector<std::unique_ptr<cudf::column>> columns;
   columns.push_back(make_cudf_column_from_host(host_data, column_type, stream));
@@ -126,7 +126,7 @@ void write_single_nullable_column_parquet(std::string const& path,
                                           std::vector<T> const& host_data,
                                           std::vector<uint8_t> const& host_validity,
                                           cudf::size_type row_group_size_rows,
-                                          rmm::cuda_stream_view stream)
+                                          cuda::stream_ref stream)
 {
   auto const num_rows = static_cast<cudf::size_type>(host_data.size());
 
@@ -143,7 +143,7 @@ void write_single_nullable_column_parquet(std::string const& path,
   }
   rmm::device_buffer mask_buffer{
     host_bitmask.data(), host_bitmask.size() * sizeof(cudf::bitmask_type), stream};
-  stream.synchronize();
+  stream.sync();
 
   auto column = cudf::make_fixed_width_column(
     column_type, num_rows, std::move(mask_buffer), null_count, stream);
@@ -151,8 +151,8 @@ void write_single_nullable_column_parquet(std::string const& path,
                                       host_data.data(),
                                       host_data.size() * sizeof(T),
                                       cudaMemcpyHostToDevice,
-                                      stream.value()));
-  stream.synchronize();
+                                      stream.get()));
+  stream.sync();
 
   std::vector<std::unique_ptr<cudf::column>> columns;
   columns.push_back(std::move(column));
@@ -164,7 +164,7 @@ template <typename T>
 std::vector<T> read_all_partition_values(dbcompiler::Catalog const& catalog,
                                          std::string const& table_name,
                                          SizeType column_idx,
-                                         rmm::cuda_stream_view stream)
+                                         cuda::stream_ref stream)
 {
   std::vector<T> all_values;
   for (auto const& partition : catalog.get_partitions(table_name)) {
@@ -584,7 +584,7 @@ TEST_F(ParquetLoaderTest, RelocatesForBitpackToDistinctStorageResource)
 
   dbcompiler::load_parquet_to_catalog(
     catalog, "t", {path}, {"col"}, /*soft_row_limit=*/100, stream(), mr(), storage_mr);
-  stream().synchronize();
+  stream().sync();
 
   std::vector<int32_t> round_tripped;
   for (auto const& partition : catalog.get_partitions("t")) {
@@ -609,7 +609,7 @@ TEST_F(ParquetLoaderTest, EncodeDictionaryReturnsIndependentBuffersWithoutModify
   void const* source_data = source->data();
 
   dbcompiler::DictionaryEncoding encoding = dbcompiler::encode_dictionary(*source, stream(), mr());
-  stream().synchronize();
+  stream().sync();
 
   EXPECT_EQ(source->data(), source_data);
   EXPECT_EQ(source->pos_list(), nullptr);
@@ -626,13 +626,13 @@ TEST_F(ParquetLoaderTest, EncodeDictionaryReturnsIndependentBuffersWithoutModify
                                       encoding.dictionary_values->data(),
                                       dictionary.size() * sizeof(int32_t),
                                       cudaMemcpyDeviceToHost,
-                                      stream().value()));
+                                      stream().get()));
   DBCOMPILER_CUDA_TRY(cudaMemcpyAsync(codes.data(),
                                       encoding.codes.data(),
                                       codes.size() * sizeof(SizeType),
                                       cudaMemcpyDeviceToHost,
-                                      stream().value()));
-  stream().synchronize();
+                                      stream().get()));
+  stream().sync();
 
   std::vector<int32_t> reconstructed(input_values.size());
   for (std::size_t row_idx = 0; row_idx < input_values.size(); ++row_idx) {
@@ -694,8 +694,8 @@ TEST_F(ParquetLoaderTest, DictForBitpackEncodesAndRoundTrips)
                                         column->pos_list()->raw_data(),
                                         blob.size(),
                                         cudaMemcpyDeviceToHost,
-                                        stream().value()));
-    stream().synchronize();
+                                        stream().get()));
+    stream().sync();
     auto const codes = dbcompiler::test::host_decode_for_bitpack<int32_t>(
       blob, column->pos_list()->metadata(), num_rows);
     for (SizeType row = 0; row < num_rows; ++row) {
@@ -731,7 +731,7 @@ TEST_F(ParquetLoaderTest, DeltaBitpackAppliesWhereverTheCatalogAsksForIt)
     catalog.register_table("t", {std::move(schema)});
     dbcompiler::load_parquet_to_catalog(
       catalog, "t", {path}, {"col"}, /*soft_row_limit=*/10'000, stream(), mr(), mr());
-    stream().synchronize();
+    stream().sync();
     ASSERT_EQ(catalog.num_rows("t"), input_values.size());
     for (auto const& partition : catalog.get_partitions("t")) {
       check(partition->column(0), partition->num_rows());
@@ -750,8 +750,8 @@ TEST_F(ParquetLoaderTest, DeltaBitpackAppliesWhereverTheCatalogAsksForIt)
                                           decoded.data(),
                                           chunk.size() * sizeof(int64_t),
                                           cudaMemcpyDeviceToHost,
-                                          stream().value()));
-      stream().synchronize();
+                                          stream().get()));
+      stream().sync();
       round_tripped.insert(round_tripped.end(), chunk.begin(), chunk.end());
     });
   EXPECT_EQ(round_tripped, input_values);

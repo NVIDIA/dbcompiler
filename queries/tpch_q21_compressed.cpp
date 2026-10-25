@@ -82,9 +82,9 @@ supplier.s_suppkey also uses LINEAR and is gather-decoded through the nation joi
 #include <dbcompiler/table/table.hpp>
 #include <dbcompiler/types.hpp>
 
-#include <rmm/cuda_stream_view.hpp>
 #include <rmm/resource_ref.hpp>
 
+#include <cuda/stream_ref>
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -452,7 +452,7 @@ int main(int argc, char** argv)
 
   DBCOMPILER_CUDA_TRY(cudaFree(nullptr));
 
-  rmm::cuda_stream_view stream = rmm::cuda_stream_default;
+  cuda::stream_ref stream{cudaStream_t{nullptr}};
   dbcompiler::queries::MemoryResources memory_resources =
     dbcompiler::queries::make_query_mr(cmd_arguments->input_location);
   rmm::device_async_resource_ref mr         = memory_resources.scratch;
@@ -521,7 +521,7 @@ int main(int argc, char** argv)
     stream,
     mr,
     storage_mr);
-  stream.synchronize();
+  stream.sync();
 
   dbcompiler::initialize_nvrtc_compiler();
   auto const jit_start = std::chrono::steady_clock::now();
@@ -783,7 +783,7 @@ int main(int argc, char** argv)
       // build_supplier owns the bytes s_name's words reference, so move it into the holder to keep
       // them alive for the write below.
       build_supplier_holder = std::move(build_supplier);
-      stream.synchronize();
+      stream.sync();
     });
 
   dbcompiler::queries::write_table_to_parquet(std::move(result),

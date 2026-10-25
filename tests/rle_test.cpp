@@ -21,10 +21,10 @@
 #include <dbcompiler/table/column.hpp>
 #include <dbcompiler/table/pos_list.hpp>
 
-#include <rmm/cuda_stream_view.hpp>
 #include <rmm/device_buffer.hpp>
 #include <rmm/device_uvector.hpp>
 
+#include <cuda/stream_ref>
 #include <cuda_runtime.h>
 
 #include <gtest/gtest.h>
@@ -48,18 +48,18 @@ class RleTest : public dbcompiler::test::TestWithRmm {};
 
 /// Reads `count` elements of a payload buffer back to the host.
 template <typename T>
-std::vector<T> read_back(void const* device_data, std::size_t count, rmm::cuda_stream_view stream)
+std::vector<T> read_back(void const* device_data, std::size_t count, cuda::stream_ref stream)
 {
   std::vector<T> host(count);
   DBCOMPILER_CUDA_TRY(cudaMemcpyAsync(
-    host.data(), device_data, count * sizeof(T), cudaMemcpyDeviceToHost, stream.value()));
-  stream.synchronize();
+    host.data(), device_data, count * sizeof(T), cudaMemcpyDeviceToHost, stream.get()));
+  stream.sync();
   return host;
 }
 
 /// Encodes `values` as RLE and optionally packs either child stream.
 EncodedSequence encode(std::vector<int64_t> const& values,
-                       rmm::cuda_stream_view stream,
+                       cuda::stream_ref stream,
                        rmm::device_async_resource_ref mr,
                        bool delta_run_ends    = false,
                        bool packed_run_values = false,
@@ -67,7 +67,7 @@ EncodedSequence encode(std::vector<int64_t> const& values,
 {
   std::unique_ptr<rmm::device_buffer> device_values =
     dbcompiler::test::copy_host_to_device(values, stream);
-  stream.synchronize();
+  stream.sync();
   EncodedSequence encoded =
     dbcompiler::encode_rle<int64_t>(static_cast<int64_t const*>(device_values->data()),
                                     static_cast<SizeType>(values.size()),
@@ -119,7 +119,7 @@ std::vector<int64_t> make_runs(SizeType num_runs, SizeType run_length)
 
 /// Builds an owning dense position list, which outlives the buffer the host indices came from.
 std::shared_ptr<PositionList> make_pos_list(std::vector<SizeType> const& rows,
-                                            rmm::cuda_stream_view stream,
+                                            cuda::stream_ref stream,
                                             rmm::device_async_resource_ref mr)
 {
   rmm::device_uvector<SizeType> indices(rows.size(), stream, mr);
@@ -127,8 +127,8 @@ std::shared_ptr<PositionList> make_pos_list(std::vector<SizeType> const& rows,
                                       rows.data(),
                                       rows.size() * sizeof(SizeType),
                                       cudaMemcpyHostToDevice,
-                                      stream.value()));
-  stream.synchronize();
+                                      stream.get()));
+  stream.sync();
   return PositionList::from_device_uvector(std::move(indices));
 }
 
@@ -146,7 +146,7 @@ std::vector<SizeType> first_rows(SizeType count)
 /// `num_stored_values` excludes any tail padding in the value buffer.
 std::vector<int64_t> resolved_values(Column const& column,
                                      SizeType num_stored_values,
-                                     rmm::cuda_stream_view stream)
+                                     cuda::stream_ref stream)
 {
   std::vector<int64_t> const values = read_back<int64_t>(column.data(), num_stored_values, stream);
   std::vector<SizeType> const indices =
@@ -216,7 +216,7 @@ TEST_F(RleTest, GatherMapsEachRowToTheRunContainingIt)
   std::vector<SizeType> const rows = {0, 4, 5, 7, 8, 11, 12, 19};
   std::unique_ptr<rmm::device_buffer> device_rows =
     dbcompiler::test::copy_host_to_device(rows, stream());
-  stream().synchronize();
+  stream().sync();
 
   rmm::device_uvector<SizeType> run_indices = dbcompiler::gather_rle_run_indices(
     static_cast<SizeType const*>(encoded.slot(dbcompiler::rle_run_ends_offset).buffer.data()),
@@ -298,7 +298,7 @@ TEST_F(RleTest, MaterializingForAGatherMeetsAtTheThresholdAndAgreesOnTheValues)
                           mr(),
                           dbcompiler::MaterializationTarget{dbcompiler::AccessClass::random,
                                                             dbcompiler::RowLayout::positioned});
-      stream().synchronize();
+      stream().sync();
       // Generated code is compiled against the planned shape before either branch has been chosen,
       // so whichever one ran has to have landed on it.
       EXPECT_EQ(column->encoding(), plan.result);
@@ -353,7 +353,7 @@ TEST_F(RleTest, WholeLinearRleUsesDirectDecodeForRandomAccess)
   EXPECT_EQ(plan.result, dbcompiler::ColumnEncoding{});
 
   column->materialize(stream(), mr(), target);
-  stream().synchronize();
+  stream().sync();
 
   EXPECT_EQ(column->encoding(), plan.result);
   EXPECT_EQ(column->pos_list(), nullptr);
@@ -393,7 +393,7 @@ TEST_F(RleTest, PeelingRefusesATreeWhoseOwnStreamsAreEncoded)
   }
   std::unique_ptr<rmm::device_buffer> device_rows =
     dbcompiler::test::copy_host_to_device(rows, stream());
-  stream().synchronize();
+  stream().sync();
   column->reindex(PositionList::borrow(
     static_cast<SizeType const*>(device_rows->data()), static_cast<SizeType>(rows.size()), mr()));
 
@@ -432,7 +432,7 @@ TEST_F(RleTest, DeltaBitpackedBoundariesRestoreToThePlainOnes)
                       mr(),
                       dbcompiler::MaterializationTarget{dbcompiler::AccessClass::searchable,
                                                         dbcompiler::RowLayout::dense});
-  stream().synchronize();
+  stream().sync();
 
   // What comes back is an ordinary RLE tree, boundaries and all, and its sibling stream never
   // moved.
@@ -458,7 +458,7 @@ TEST_F(RleTest, SequentialRunValuesAreRestoredWhereTheyAreRatherThanUnrolledPerR
                       mr(),
                       dbcompiler::MaterializationTarget{dbcompiler::AccessClass::searchable,
                                                         dbcompiler::RowLayout::dense});
-  stream().synchronize();
+  stream().sync();
 
   EXPECT_EQ(column->data_spec().serialize(), "rle(plain,plain)");
   EXPECT_EQ(column->data_sequence().slot(dbcompiler::rle_node_offset).metadata.rle.num_runs, 4u);
@@ -486,7 +486,7 @@ TEST_F(RleTest, DenseGatherAgreesOnBothSidesOfTheThreshold)
     std::vector<SizeType> const selected_rows(rows.begin(), rows.begin() + named_rows);
     std::unique_ptr<rmm::device_buffer> device_rows =
       dbcompiler::test::copy_host_to_device(selected_rows, stream());
-    stream().synchronize();
+    stream().sync();
     column->reindex(
       PositionList::borrow(static_cast<SizeType const*>(device_rows->data()), named_rows, mr()));
 
@@ -494,7 +494,7 @@ TEST_F(RleTest, DenseGatherAgreesOnBothSidesOfTheThreshold)
                         mr(),
                         dbcompiler::MaterializationTarget{dbcompiler::AccessClass::plain,
                                                           dbcompiler::RowLayout::dense});
-    stream().synchronize();
+    stream().sync();
 
     std::vector<int64_t> expected;
     expected.reserve(named_rows);
@@ -534,7 +534,7 @@ TEST_F(RleTest, PeelingRunValuesOutMovesTheirBufferRatherThanCopyingIt)
                       mr(),
                       dbcompiler::MaterializationTarget{dbcompiler::AccessClass::random,
                                                         dbcompiler::RowLayout::positioned});
-  stream().synchronize();
+  stream().sync();
 
   EXPECT_TRUE(column->data_spec().is_plain());
   EXPECT_EQ(column->data_sequence().num_slots(), 1u);
@@ -546,7 +546,7 @@ TEST_F(RleTest, PeelingRunValuesOutMovesTheirBufferRatherThanCopyingIt)
                       mr(),
                       dbcompiler::MaterializationTarget{dbcompiler::AccessClass::plain,
                                                         dbcompiler::RowLayout::dense});
-  stream().synchronize();
+  stream().sync();
   EXPECT_EQ(column->pos_list(), nullptr);
   EXPECT_EQ(column->num_rows(), selected_rows.size());
   EXPECT_EQ(read_back<int64_t>(column->data(), selected_rows.size(), stream()),
@@ -572,7 +572,7 @@ TEST_P(RleTargetTest, ThePredictedShapeIsTheShapeMaterializeLeavesBehind)
   std::vector<SizeType> const rows = {0, 4, 5, 7, 8, 11, 12, 19};
   std::unique_ptr<rmm::device_buffer> device_rows =
     dbcompiler::test::copy_host_to_device(rows, stream());
-  stream().synchronize();
+  stream().sync();
   column->reindex(PositionList::borrow(
     static_cast<SizeType const*>(device_rows->data()), static_cast<SizeType>(rows.size()), mr()));
 
@@ -580,7 +580,7 @@ TEST_P(RleTargetTest, ThePredictedShapeIsTheShapeMaterializeLeavesBehind)
     column->type(), column->encoding(), GetParam(), "RleTargetTest");
 
   column->materialize(stream(), mr(), GetParam());
-  stream().synchronize();
+  stream().sync();
 
   EXPECT_EQ(column->encoding(), plan.result);
 
@@ -589,7 +589,7 @@ TEST_P(RleTargetTest, ThePredictedShapeIsTheShapeMaterializeLeavesBehind)
                       mr(),
                       dbcompiler::MaterializationTarget{dbcompiler::AccessClass::plain,
                                                         dbcompiler::RowLayout::dense});
-  stream().synchronize();
+  stream().sync();
   EXPECT_EQ(read_back<int64_t>(column->data(), rows.size(), stream()),
             (std::vector<int64_t>{7, 7, 9, 9, 4, 4, 9, 9}));
 }

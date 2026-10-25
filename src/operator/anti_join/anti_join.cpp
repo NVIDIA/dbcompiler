@@ -22,6 +22,7 @@
 #include <dbcompiler/table/pos_list.hpp>
 #include <dbcompiler/utilities/device.hpp>
 #include <dbcompiler/utilities/helper.hpp>
+#include <dbcompiler/utilities/memory.hpp>
 
 #include <rmm/device_scalar.hpp>
 #include <rmm/device_uvector.hpp>
@@ -114,7 +115,7 @@ AntiJoinBuildRightProbeOperator::AntiJoinBuildRightProbeOperator(
 
 OperatorState AntiJoinBuildRightProbeOperator::execute(std::unique_ptr<Table> input,
                                                        std::unique_ptr<Table>& output,
-                                                       rmm::cuda_stream_view stream,
+                                                       cuda::stream_ref stream,
                                                        rmm::device_async_resource_ref mr)
 {
   DBCOMPILER_EXPECTS(input != nullptr,
@@ -130,7 +131,7 @@ OperatorState AntiJoinBuildRightProbeOperator::execute(std::unique_ptr<Table> in
 
   // Worst case every probe row is a non-match and is emitted, so size the output to num_rows.
   rmm::device_uvector<SizeType> output_indices(num_rows, stream, mr);
-  rmm::device_scalar<SizeType> output_count(0, stream, mr);
+  rmm::device_scalar<SizeType> output_count = zeroed_device_scalar<SizeType>(stream, mr);
 
   if (num_rows > 0) {
     SizeType const grid_size =
@@ -165,7 +166,7 @@ OperatorState AntiJoinBuildRightProbeOperator::execute(std::unique_ptr<Table> in
                                      1,
                                      1,
                                      static_cast<unsigned int>(smem_bytes),
-                                     stream.value(),
+                                     stream.get(),
                                      args,
                                      nullptr));
   }
@@ -192,7 +193,7 @@ AntiJoinBuildLeftEmitOperator::AntiJoinBuildLeftEmitOperator(
   JoinBuildMultiChunkOperator const* build,
   std::unique_ptr<ExchangeInput> masks,
   SizeType num_instances,
-  rmm::cuda_stream_view stream)
+  cuda::stream_ref stream)
   : build_{build},
     probe_{nullptr},
     merged_masks_{std::make_unique<join_common::MergedMaskEmitOperator>(
@@ -202,7 +203,7 @@ AntiJoinBuildLeftEmitOperator::AntiJoinBuildLeftEmitOperator(
 
 OperatorState AntiJoinBuildLeftEmitOperator::execute(std::unique_ptr<Table> input,
                                                      std::unique_ptr<Table>& output,
-                                                     rmm::cuda_stream_view stream,
+                                                     cuda::stream_ref stream,
                                                      rmm::device_async_resource_ref mr)
 {
   DBCOMPILER_EXPECTS(
@@ -228,7 +229,7 @@ OperatorState AntiJoinBuildLeftEmitOperator::execute(std::unique_ptr<Table> inpu
     // same late-materialized output representation as every other build-left anti result.
     empty_probe_mask = std::make_unique<rmm::device_uvector<uint8_t>>(chunk_rows, stream, mr);
     if (chunk_rows > 0) {
-      DBCOMPILER_CUDA_TRY(cudaMemsetAsync(empty_probe_mask->data(), 0, chunk_rows, stream.value()));
+      DBCOMPILER_CUDA_TRY(cudaMemsetAsync(empty_probe_mask->data(), 0, chunk_rows, stream.get()));
     }
     mask = empty_probe_mask->data();
   }
@@ -236,7 +237,7 @@ OperatorState AntiJoinBuildLeftEmitOperator::execute(std::unique_ptr<Table> inpu
   // Compact this chunk's mask slice into the local indices of the unmatched rows (mask == 0), then
   // late-materialize them as a position list over a non-owning view of the build chunk.
   rmm::device_uvector<SizeType> local_indices(chunk_rows, stream, mr);
-  rmm::device_scalar<SizeType> emit_count(0, stream, mr);
+  rmm::device_scalar<SizeType> emit_count = zeroed_device_scalar<SizeType>(stream, mr);
 
   join_common::launch_compact_mask(mask,
                                    chunk_rows,

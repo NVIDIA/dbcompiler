@@ -19,10 +19,10 @@
 #include <dbcompiler/types.hpp>
 #include <dbcompiler/utilities/cuda_event.hpp>
 
-#include <rmm/cuda_stream_view.hpp>
 #include <rmm/resource_ref.hpp>
 
 #include <cuda.h>
+#include <cuda/stream_ref>
 
 #include <cstdint>
 #include <memory>
@@ -256,7 +256,7 @@ class GlobalGroupbyOperator : public Operator {
    */
   OperatorState execute(std::unique_ptr<Table> input,
                         std::unique_ptr<Table>& output,
-                        rmm::cuda_stream_view stream,
+                        cuda::stream_ref stream,
                         rmm::device_async_resource_ref mr) override;
 
   /**
@@ -272,7 +272,7 @@ class GlobalGroupbyOperator : public Operator {
    * @param[in] stream CUDA stream on which merge and extract kernels are launched.
    * @param[in] mr     Device memory resource used for temporary and result allocations.
    */
-  void finalize(rmm::cuda_stream_view stream, rmm::device_async_resource_ref mr) override;
+  void finalize(cuda::stream_ref stream, rmm::device_async_resource_ref mr) override;
 
   void release_execution_state() override;
 
@@ -289,7 +289,7 @@ class GlobalGroupbyOperator : public Operator {
   [[nodiscard]] void const* packed_slot_storage() const;
   [[nodiscard]] SizeType packed_slot_capacity() const;
   [[nodiscard]] SizeType aggregate_state_size() const;
-  void wait_for_packed_table(rmm::cuda_stream_view stream) const;
+  void wait_for_packed_table(cuda::stream_ref stream) const;
 
  private:
   struct HashTable;
@@ -301,7 +301,7 @@ class GlobalGroupbyOperator : public Operator {
   [[nodiscard]] SizeType hash_table_capacity(std::uint64_t total_rows) const;
   /// Allocates the slots and initializes every aggregate state on `stream`.
   [[nodiscard]] std::unique_ptr<HashTable> make_hash_table(SizeType capacity,
-                                                           rmm::cuda_stream_view stream,
+                                                           cuda::stream_ref stream,
                                                            rmm::device_async_resource_ref mr) const;
   /// Launches the accumulate kernel for one chunk. `chunk_layouts` lets the kernel read the
   /// representative rows of earlier chunks and is unused with packed keys.
@@ -310,15 +310,15 @@ class GlobalGroupbyOperator : public Operator {
                         ColumnLayoutResult& layout,
                         ColumnLayout const* chunk_layouts,
                         HashTable& table,
-                        rmm::cuda_stream_view stream) const;
+                        cuda::stream_ref stream) const;
   /// Writes one output row per occupied slot into a new table of `output_cardinality` rows.
   [[nodiscard]] std::unique_ptr<Table> extract_groups(HashTable const& table,
                                                       SizeType output_cardinality,
                                                       ColumnLayout const* chunk_layouts,
-                                                      rmm::cuda_stream_view stream,
+                                                      cuda::stream_ref stream,
                                                       rmm::device_async_resource_ref mr) const;
-  void finalize_eager(rmm::cuda_stream_view stream, rmm::device_async_resource_ref mr);
-  void finalize_deferred(rmm::cuda_stream_view stream, rmm::device_async_resource_ref mr);
+  void finalize_eager(cuda::stream_ref stream, rmm::device_async_resource_ref mr);
+  void finalize_deferred(cuda::stream_ref stream, rmm::device_async_resource_ref mr);
 
   GlobalGroupbyCodeContainer const* code_;
   SizeType agg_state_size_;

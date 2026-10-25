@@ -17,10 +17,10 @@
 #include <dbcompiler/table/table.hpp>
 #include <dbcompiler/types.hpp>
 
-#include <rmm/cuda_stream_view.hpp>
 #include <rmm/resource_ref.hpp>
 
 #include <cuda.h>
+#include <cuda/stream_ref>
 
 #include <memory>
 #include <mutex>
@@ -58,7 +58,7 @@ class SingletonBuildOperator : public Operator {
    */
   OperatorState execute(std::unique_ptr<Table> input,
                         std::unique_ptr<Table>& output,
-                        rmm::cuda_stream_view stream,
+                        cuda::stream_ref stream,
                         rmm::device_async_resource_ref mr) override;
 
   /**
@@ -68,7 +68,7 @@ class SingletonBuildOperator : public Operator {
    * @throw LogicError if the right input produced zero rows or more than one row, meaning the
    *        plan's singleton guarantee was violated.
    */
-  void finalize(rmm::cuda_stream_view stream, rmm::device_async_resource_ref mr) override;
+  void finalize(cuda::stream_ref stream, rmm::device_async_resource_ref mr) override;
 
   /**
    * @brief Non-owning access to the one right row, a dense table that owns all its buffers.
@@ -156,7 +156,7 @@ class SingletonJoinProbeOperator : public Operator {
    */
   OperatorState execute(std::unique_ptr<Table> input,
                         std::unique_ptr<Table>& output,
-                        rmm::cuda_stream_view stream,
+                        cuda::stream_ref stream,
                         rmm::device_async_resource_ref mr) override;
 
  private:

@@ -81,11 +81,11 @@ void launch_compact_mask(uint8_t const* mask,
                          SizeType* out_indices,
                          SizeType* out_count,
                          MaskPolarity polarity,
-                         rmm::cuda_stream_view stream)
+                         cuda::stream_ref stream)
 {
   if (num_rows == 0 || mask == nullptr) { return; }
   SizeType const grid_size = std::min(divide_round_up(num_rows, block_size), max_grid_size);
-  compact_mask_kernel<false><<<grid_size, block_size, 0, stream.value()>>>(
+  compact_mask_kernel<false><<<grid_size, block_size, 0, stream.get()>>>(
     mask, nullptr, 0, 0, num_rows, polarity == MaskPolarity::match, out_indices, out_count);
   DBCOMPILER_CUDA_TRY(cudaGetLastError());
 }
@@ -97,19 +97,19 @@ void launch_compact_merged_masks(uint8_t const* const* masks,
                                  SizeType* out_indices,
                                  SizeType* out_count,
                                  MaskPolarity polarity,
-                                 rmm::cuda_stream_view stream)
+                                 cuda::stream_ref stream)
 {
   if (num_rows == 0) { return; }
   SizeType const grid_size = std::min(divide_round_up(num_rows, block_size), max_grid_size);
   compact_mask_kernel<true>
-    <<<grid_size, block_size, 0, stream.value()>>>(nullptr,
-                                                   masks,
-                                                   num_masks,
-                                                   row_offset,
-                                                   num_rows,
-                                                   polarity == MaskPolarity::match,
-                                                   out_indices,
-                                                   out_count);
+    <<<grid_size, block_size, 0, stream.get()>>>(nullptr,
+                                                 masks,
+                                                 num_masks,
+                                                 row_offset,
+                                                 num_rows,
+                                                 polarity == MaskPolarity::match,
+                                                 out_indices,
+                                                 out_count);
   DBCOMPILER_CUDA_TRY(cudaGetLastError());
 }
 

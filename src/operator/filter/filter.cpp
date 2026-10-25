@@ -18,6 +18,7 @@
 #include <dbcompiler/table/pos_list.hpp>
 #include <dbcompiler/utilities/device.hpp>
 #include <dbcompiler/utilities/helper.hpp>
+#include <dbcompiler/utilities/memory.hpp>
 
 #include <rmm/device_scalar.hpp>
 #include <rmm/device_uvector.hpp>
@@ -79,7 +80,7 @@ FilterOperator::FilterOperator(FilterCodeContainer const* code, SizeType tile_ro
 
 OperatorState FilterOperator::execute(std::unique_ptr<Table> input,
                                       std::unique_ptr<Table>& output,
-                                      rmm::cuda_stream_view stream,
+                                      cuda::stream_ref stream,
                                       rmm::device_async_resource_ref mr)
 {
   SizeType const num_rows   = input->num_rows();
@@ -87,7 +88,7 @@ OperatorState FilterOperator::execute(std::unique_ptr<Table> input,
 
   // Allocate output indices (worst case = num_rows) and counter.
   rmm::device_uvector<SizeType> output_indices(num_rows, stream, mr);
-  rmm::device_scalar<SizeType> device_output_count(0, stream, mr);
+  rmm::device_scalar<SizeType> device_output_count = zeroed_device_scalar<SizeType>(stream, mr);
 
   // Launch kernel.
   if (num_rows > 0) {
@@ -117,7 +118,7 @@ OperatorState FilterOperator::execute(std::unique_ptr<Table> input,
                                      1,
                                      1,
                                      static_cast<unsigned int>(dynamic_smem_bytes),
-                                     stream.value(),
+                                     stream.get(),
                                      args,
                                      nullptr));
   }

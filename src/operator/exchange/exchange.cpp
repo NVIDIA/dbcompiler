@@ -26,7 +26,7 @@ BroadcastGatherSinkOperator::BroadcastGatherSinkOperator(
 
 OperatorState BroadcastGatherSinkOperator::execute(std::unique_ptr<Table> input,
                                                    std::unique_ptr<Table>& output,
-                                                   rmm::cuda_stream_view,
+                                                   cuda::stream_ref,
                                                    rmm::device_async_resource_ref)
 {
   publication_->append_to_all(std::move(input));
@@ -34,7 +34,7 @@ OperatorState BroadcastGatherSinkOperator::execute(std::unique_ptr<Table> input,
   return OperatorState::finished;
 }
 
-void BroadcastGatherSinkOperator::finalize(rmm::cuda_stream_view, rmm::device_async_resource_ref)
+void BroadcastGatherSinkOperator::finalize(cuda::stream_ref, rmm::device_async_resource_ref)
 { publication_->finish(); }
 
 ExchangeSourceOperator::ExchangeSourceOperator(std::unique_ptr<ExchangeInput> input)
@@ -44,7 +44,7 @@ ExchangeSourceOperator::ExchangeSourceOperator(std::unique_ptr<ExchangeInput> in
 
 OperatorState ExchangeSourceOperator::execute(std::unique_ptr<Table>,
                                               std::unique_ptr<Table>& output,
-                                              rmm::cuda_stream_view stream,
+                                              cuda::stream_ref stream,
                                               rmm::device_async_resource_ref)
 {
   output = input_->next(stream);
@@ -55,7 +55,7 @@ CollectOperator::CollectOperator(std::vector<DataType> types) : types_{std::move
 
 OperatorState CollectOperator::execute(std::unique_ptr<Table> input,
                                        std::unique_ptr<Table>& output,
-                                       rmm::cuda_stream_view,
+                                       cuda::stream_ref,
                                        rmm::device_async_resource_ref)
 {
   std::lock_guard lock{mutex_};
@@ -64,7 +64,7 @@ OperatorState CollectOperator::execute(std::unique_ptr<Table> input,
   return OperatorState::finished;
 }
 
-void CollectOperator::finalize(rmm::cuda_stream_view stream, rmm::device_async_resource_ref mr)
+void CollectOperator::finalize(cuda::stream_ref stream, rmm::device_async_resource_ref mr)
 {
   if (chunks_.empty()) {
     std::vector<std::unique_ptr<Column>> columns;

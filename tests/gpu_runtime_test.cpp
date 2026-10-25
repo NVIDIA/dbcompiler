@@ -55,12 +55,12 @@ int current_device()
   return device;
 }
 
-GPURuntimeOptions small_pool(bool use_rmm_pool = false)
+GPURuntimeOptions small_pool(DevicePoolKind pool_kind = DevicePoolKind::cuda_async)
 {
   GPURuntimeOptions options;
   options.pool_bytes                   = 64 * 1024 * 1024;
   options.device_cache_percent_of_pool = 20;
-  options.use_rmm_pool                 = use_rmm_pool;
+  options.pool_kind                    = pool_kind;
   return options;
 }
 
@@ -74,7 +74,7 @@ Catalog make_catalog(GPURuntime const& runtime)
       partition_idx + runtime.device().value, 20, -1 - runtime.device().value};
     auto storage = std::make_unique<rmm::device_buffer>(
       values.data(), sizeof(values), runtime.stream(), runtime.mr());
-    runtime.stream().synchronize();
+    runtime.stream().sync();
     std::vector<std::unique_ptr<Column>> columns;
     columns.push_back(
       std::make_unique<Column>(DataType{DataType::INT32}, 3, Buffer{std::move(storage)}));
@@ -114,7 +114,7 @@ std::vector<int32_t> read_result(std::unique_ptr<Table> result,
                                       converted->view().column(0).data<int32_t>(),
                                       values.size() * sizeof(int32_t),
                                       cudaMemcpyDeviceToHost,
-                                      runtime->stream().value()));
+                                      runtime->stream().get()));
   runtime->synchronize();
   return values;
 }
@@ -161,24 +161,27 @@ class GPURuntimeTest : public ::testing::Test {
 TEST(GPURuntimeAllocatorTest, CacheBudgetSelectsPoolUnlessExplicitlyOverridden)
 {
   for (int cache_percent : {0, 20}) {
-    for (std::optional<bool> use_rmm_pool :
-         {std::optional<bool>{}, std::optional<bool>{false}, std::optional<bool>{true}}) {
+    for (DevicePoolKind pool_kind :
+         {DevicePoolKind::automatic, DevicePoolKind::cuda_async, DevicePoolKind::rmm}) {
       SCOPED_TRACE(cache_percent);
-      SCOPED_TRACE(use_rmm_pool.has_value() ? (*use_rmm_pool ? "RMM" : "CUDA async") : "auto");
+      SCOPED_TRACE(pool_kind == DevicePoolKind::automatic ? "automatic"
+                   : pool_kind == DevicePoolKind::rmm     ? "RMM"
+                                                          : "CUDA async");
       GPURuntimeOptions options;
       options.pool_bytes                   = 64 * 1024 * 1024;
       options.device_cache_percent_of_pool = cache_percent;
-      options.use_rmm_pool                 = use_rmm_pool;
-      GPURuntime runtime{GPUDeviceId{current_device()}, options};
+      options.pool_kind                    = pool_kind;
+      GPURuntime runtime{GPUDeviceId{current_device()}, options, nullptr};
       rmm::device_buffer buffer{1024, runtime.stream(), runtime.mr()};
-      runtime.stream().synchronize();
+      runtime.stream().sync();
       // CUDA pool allocations expose their pool handle. RMM suballocates cudaMalloc storage.
       CUmemoryPool pool = nullptr;
       ASSERT_EQ(
         cuPointerGetAttribute(
           &pool, CU_POINTER_ATTRIBUTE_MEMPOOL_HANDLE, reinterpret_cast<CUdeviceptr>(buffer.data())),
         CUDA_SUCCESS);
-      bool const expected_rmm = use_rmm_pool.value_or(cache_percent == 0);
+      bool const expected_rmm = pool_kind == DevicePoolKind::rmm ||
+                                (pool_kind == DevicePoolKind::automatic && cache_percent == 0);
       EXPECT_EQ(pool == nullptr, expected_rmm);
     }
   }
@@ -259,7 +262,8 @@ TEST_F(GPURuntimeTest, LegacyExecutionRetiresCacheWorkerStreams)
   CUDADeviceGuard const guard{GPUDeviceId{1}};
   // A separate allocation resource on the same GPU makes the scan populate its cache. The cache
   // uses CUDA's asynchronous allocator, whose frees require a live stream even after a run ends.
-  auto runtime        = std::make_shared<GPURuntime>(GPUDeviceId{1}, small_pool());
+  auto runtime =
+    std::make_shared<GPURuntime>(GPUDeviceId{1}, small_pool(), runtimes_[1]->host_runtime());
   CompiledQuery query = compile_plan(*make_plan(true), catalogs_[1]);
   ExecuteOptions options;
   options.num_threads = 3;
@@ -343,7 +347,7 @@ class ConcurrentSource : public Operator {
   ConcurrentSource(Rendezvous& rendezvous, int device) : rendezvous_{rendezvous}, device_{device} {}
   OperatorState execute(std::unique_ptr<Table>,
                         std::unique_ptr<Table>& output,
-                        rmm::cuda_stream_view stream,
+                        cuda::stream_ref stream,
                         rmm::device_async_resource_ref mr) override
   {
     CUcontext context{};
@@ -352,7 +356,7 @@ class ConcurrentSource : public Operator {
     EXPECT_EQ(current_device(), device_);
     {
       std::unique_lock<std::mutex> lock(rendezvous_.mutex);
-      streams_.insert(stream.value());
+      streams_.insert(stream.get());
       ++rendezvous_.arrived;
       rendezvous_.ready.notify_all();
       if (!rendezvous_.ready.wait_for(
@@ -361,7 +365,7 @@ class ConcurrentSource : public Operator {
       }
     }
     auto storage = std::make_unique<rmm::device_buffer>(sizeof(int32_t), stream, mr);
-    DBCOMPILER_CUDA_TRY(cudaMemsetAsync(storage->data(), device_, sizeof(int32_t), stream.value()));
+    DBCOMPILER_CUDA_TRY(cudaMemsetAsync(storage->data(), device_, sizeof(int32_t), stream.get()));
     std::vector<std::unique_ptr<Column>> columns;
     columns.push_back(
       std::make_unique<Column>(DataType{DataType::INT32}, 1, Buffer{std::move(storage)}));
@@ -379,13 +383,13 @@ class CountingSink : public Operator {
  public:
   OperatorState execute(std::unique_ptr<Table> input,
                         std::unique_ptr<Table>&,
-                        rmm::cuda_stream_view,
+                        cuda::stream_ref,
                         rmm::device_async_resource_ref) override
   {
     rows.fetch_add(input->num_rows());
     return OperatorState::finished;
   }
-  void finalize(rmm::cuda_stream_view, rmm::device_async_resource_ref) override
+  void finalize(cuda::stream_ref, rmm::device_async_resource_ref) override
   {
     finalized_device = current_device();
     ++finalized;
@@ -424,13 +428,13 @@ class ThrowingSource : public Operator {
  public:
   OperatorState execute(std::unique_ptr<Table>,
                         std::unique_ptr<Table>&,
-                        rmm::cuda_stream_view stream,
+                        cuda::stream_ref stream,
                         rmm::device_async_resource_ref mr) override
   {
     rmm::device_buffer storage{4096, stream, mr};
-    DBCOMPILER_CUDA_TRY(cudaMemsetAsync(storage.data(), 1, storage.size(), stream.value()));
+    DBCOMPILER_CUDA_TRY(cudaMemsetAsync(storage.data(), 1, storage.size(), stream.get()));
     DBCOMPILER_CUDA_TRY(cudaLaunchHostFunc(
-      stream.value(),
+      stream.get(),
       [](void* state) { static_cast<std::atomic<int>*>(state)->fetch_add(1); },
       &completed));
     throw std::runtime_error("Injected worker failure");
@@ -461,10 +465,11 @@ TEST_F(GPURuntimeTest, FailedWorkersDrainSubmittedWorkAndCanRunAgain)
 TEST_F(GPURuntimeTest, RepeatedConstructionAndDestructionRestoresDevice)
 {
   DBCOMPILER_CUDA_TRY(cudaSetDevice(0));
-  for (bool use_rmm_pool : {false, true}) {
+  for (DevicePoolKind pool_kind : {DevicePoolKind::cuda_async, DevicePoolKind::rmm}) {
     for (int iteration = 0; iteration < 3; ++iteration) {
       {
-        auto runtime = std::make_shared<GPURuntime>(GPUDeviceId{1}, small_pool(use_rmm_pool));
+        std::shared_ptr<GPURuntime> runtime =
+          GPURuntime::create_group(std::array{GPUDeviceId{1}}, small_pool(pool_kind)).front();
         EXPECT_EQ(current_device(), 0);
         rmm::cuda_set_device_raii const guard{rmm::cuda_device_id{1}};
         auto allocation =
@@ -477,7 +482,7 @@ TEST_F(GPURuntimeTest, RepeatedConstructionAndDestructionRestoresDevice)
   }
   GPURuntimeOptions invalid            = small_pool();
   invalid.device_cache_percent_of_pool = 101;
-  EXPECT_THROW(GPURuntime(GPUDeviceId{1}, invalid), LogicError);
+  EXPECT_THROW((void)GPURuntime::create_group(std::array{GPUDeviceId{1}}, invalid), LogicError);
   EXPECT_EQ(current_device(), 0);
   EXPECT_THROW(
     (void)GPURuntime::create_group(std::array{GPUDeviceId{0}, GPUDeviceId{0}}, small_pool()),
@@ -514,13 +519,13 @@ TEST_F(GPURuntimeTest, NVRTCModuleLinksOnceAndPreservesKernelAttributes)
       int value    = 42;
       void* arguments[]{&output, &value};
       DBCOMPILER_CU_TRY(cuLaunchKernel(
-        kernel.get(), 1, 1, 1, 1, 1, 1, 0, runtimes_[1]->stream().value(), arguments, nullptr));
+        kernel.get(), 1, 1, 1, 1, 1, 1, 0, runtimes_[1]->stream().get(), arguments, nullptr));
       int actual = 0;
       DBCOMPILER_CUDA_TRY(cudaMemcpyAsync(&actual,
                                           storage.data(),
                                           sizeof(actual),
                                           cudaMemcpyDeviceToHost,
-                                          runtimes_[1]->stream().value()));
+                                          runtimes_[1]->stream().get()));
       runtimes_[1]->synchronize();
       EXPECT_EQ(actual, value);
     }

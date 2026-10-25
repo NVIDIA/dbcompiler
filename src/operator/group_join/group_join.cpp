@@ -43,7 +43,7 @@ namespace {
 char const* probe_hasher_name(JoinBuildSide probe_side)
 { return probe_side == JoinBuildSide::left ? "row_hash_left" : "row_hash_right"; }
 
-void order_release_after(Table& input, rmm::cuda_stream_view stream)
+void order_release_after(Table& input, cuda::stream_ref stream)
 {
   for (SizeType column_idx = 0; column_idx < input.num_columns(); ++column_idx) {
     input.column(column_idx)->set_stream(stream);
@@ -172,7 +172,7 @@ GroupJoinOperator::GroupJoinOperator(GroupJoinCodeContainer const* code,
 GroupJoinOperator::~GroupJoinOperator() = default;
 
 std::unique_ptr<GroupJoinOperator::State> GroupJoinOperator::make_state(
-  rmm::cuda_stream_view stream, rmm::device_async_resource_ref mr) const
+  cuda::stream_ref stream, rmm::device_async_resource_ref mr) const
 {
   SizeType const num_build_rows = build_->total_build_rows();
   DBCOMPILER_EXPECTS(static_cast<std::size_t>(num_build_rows) <=
@@ -192,7 +192,7 @@ std::unique_ptr<GroupJoinOperator::State> GroupJoinOperator::make_state(
 
 OperatorState GroupJoinOperator::execute(std::unique_ptr<Table> input,
                                          std::unique_ptr<Table>& output,
-                                         rmm::cuda_stream_view stream,
+                                         cuda::stream_ref stream,
                                          rmm::device_async_resource_ref mr)
 {
   DBCOMPILER_EXPECTS(input != nullptr, "GroupJoinOperator::execute input must not be null");
@@ -260,19 +260,19 @@ OperatorState GroupJoinOperator::execute(std::unique_ptr<Table> input,
                                    1,
                                    1,
                                    static_cast<unsigned int>(layout.tile_buffer_bytes),
-                                   stream.value(),
+                                   stream.get(),
                                    args,
                                    nullptr));
 
-  cudaError_t const record_error = cudaEventRecord(accumulated->get(), stream.value());
+  cudaError_t const record_error = cudaEventRecord(accumulated->get(), stream.get());
   if (record_error != cudaSuccess) {
-    static_cast<void>(cudaStreamSynchronize(stream.value()));
+    static_cast<void>(cudaStreamSynchronize(stream.get()));
     DBCOMPILER_CUDA_TRY(record_error);
   }
   return OperatorState::finished;
 }
 
-void GroupJoinOperator::finalize(rmm::cuda_stream_view stream, rmm::device_async_resource_ref mr)
+void GroupJoinOperator::finalize(cuda::stream_ref stream, rmm::device_async_resource_ref mr)
 {
   std::unique_ptr<State> state;
   {
@@ -314,12 +314,12 @@ void GroupJoinOperator::finalize(rmm::cuda_stream_view stream, rmm::device_async
                                      1,
                                      1,
                                      0,
-                                     stream.value(),
+                                     stream.get(),
                                      args,
                                      nullptr));
   }
 
-  stream.synchronize();
+  stream.sync();
 }
 
 std::unique_ptr<Table> GroupJoinOperator::release_result()

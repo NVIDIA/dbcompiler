@@ -379,7 +379,7 @@ void Catalog::try_globalize_dictionary(Entry& entry,
       contents.pos_list =
         contents.pos_list->copy(context.stream, source.pos_list()->memory_resource());
     }
-    context.stream.synchronize();
+    context.stream.sync();
     replacements.push_back(std::make_unique<Column>(std::move(contents)));
   }
   // All allocations and remapping complete before publishing the new dictionaries.

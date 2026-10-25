@@ -55,7 +55,7 @@ PositionList::PositionList(EncodedSequence data, SizeType count)
   }
 }
 
-void PositionList::overwrite(PositionList const& source, rmm::cuda_stream_view stream)
+void PositionList::overwrite(PositionList const& source, cuda::stream_ref stream)
 {
   DBCOMPILER_EXPECTS(
     owns() && spec().kind() == source.spec().kind() && byte_size() >= source.byte_size(),
@@ -65,9 +65,9 @@ void PositionList::overwrite(PositionList const& source, rmm::cuda_stream_view s
                                         source.raw_data(),
                                         source.byte_size(),
                                         cudaMemcpyDefault,
-                                        stream));
+                                        stream.get()));
   }
-  stream.synchronize();
+  stream.sync();
   data_.slot(0).metadata = source.metadata();
   count_                 = source.size();
 }
@@ -104,7 +104,7 @@ SizeType const* PositionList::indices() const
   return static_cast<SizeType const*>(raw_data());
 }
 
-void PositionList::decode_indices(rmm::cuda_stream_view stream, rmm::device_async_resource_ref mr)
+void PositionList::decode_indices(cuda::stream_ref stream, rmm::device_async_resource_ref mr)
 {
   CodecKind const kind = data_.spec().kind();
   if (kind == CodecKind::plain) { return; }
@@ -119,7 +119,7 @@ void PositionList::decode_indices(rmm::cuda_stream_view stream, rmm::device_asyn
 std::shared_ptr<PositionList> PositionList::view() const
 { return std::shared_ptr<PositionList>(new PositionList(data_.view(), count_)); }
 
-std::shared_ptr<PositionList> PositionList::copy(rmm::cuda_stream_view stream,
+std::shared_ptr<PositionList> PositionList::copy(cuda::stream_ref stream,
                                                  rmm::device_async_resource_ref mr) const
 {
   CUDATransport const transport;
@@ -127,7 +127,7 @@ std::shared_ptr<PositionList> PositionList::copy(rmm::cuda_stream_view stream,
   return copy(stream, mr, transport, context);
 }
 
-std::shared_ptr<PositionList> PositionList::copy(rmm::cuda_stream_view stream,
+std::shared_ptr<PositionList> PositionList::copy(cuda::stream_ref stream,
                                                  rmm::device_async_resource_ref mr,
                                                  BufferTransport const& transport,
                                                  TransferContext const& context) const
@@ -158,7 +158,7 @@ std::shared_ptr<PositionList> PositionList::from_encoded(EncodedSequence indices
 
 std::shared_ptr<PositionList> compose_pos_list(PositionList const* existing,
                                                PositionList const* map,
-                                               rmm::cuda_stream_view stream,
+                                               cuda::stream_ref stream,
                                                rmm::device_async_resource_ref mr)
 {
   DBCOMPILER_EXPECTS(existing != nullptr, "compose_pos_list expects non-null existing");
@@ -203,7 +203,7 @@ std::shared_ptr<PositionList> compose_pos_list(PositionList const* existing,
 
 std::unique_ptr<Table> compose_table_pos_list(std::unique_ptr<Table> input,
                                               std::shared_ptr<PositionList> const& new_indices,
-                                              rmm::cuda_stream_view stream,
+                                              cuda::stream_ref stream,
                                               rmm::device_async_resource_ref mr)
 {
   DBCOMPILER_EXPECTS(input != nullptr, "compose_table_pos_list expects non-null input");

@@ -51,7 +51,7 @@ class ExchangePublication {
 class ExchangeInput {
  public:
   virtual ~ExchangeInput()                                                        = default;
-  [[nodiscard]] virtual std::unique_ptr<Table> next(rmm::cuda_stream_view stream) = 0;
+  [[nodiscard]] virtual std::unique_ptr<Table> next(cuda::stream_ref stream)      = 0;
 };
 
 /**

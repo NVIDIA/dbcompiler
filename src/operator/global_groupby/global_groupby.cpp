@@ -214,7 +214,7 @@ namespace {
 
 /// Makes every owned buffer of `chunk` deallocate on `stream`, so the chunk can be dropped right
 /// after a kernel on `stream` that reads it.
-void order_release_after(Table& chunk, rmm::cuda_stream_view stream)
+void order_release_after(Table& chunk, cuda::stream_ref stream)
 {
   for (SizeType col_idx = 0; col_idx < chunk.num_columns(); ++col_idx) {
     chunk.column(col_idx)->set_stream(stream);
@@ -225,8 +225,8 @@ void order_release_after(Table& chunk, rmm::cuda_stream_view stream)
 
 // The open-addressed hash table every chunk accumulates into
 struct GlobalGroupbyOperator::HashTable {
-  HashTable(SizeType capacity_arg, rmm::cuda_stream_view stream, rmm::device_async_resource_ref mr)
-    : capacity{capacity_arg}, cardinality{0, stream, mr}
+  HashTable(SizeType capacity_arg, cuda::stream_ref stream, rmm::device_async_resource_ref mr)
+    : capacity{capacity_arg}, cardinality{zeroed_device_scalar<SizeType>(stream, mr)}
   {
   }
 
@@ -362,7 +362,7 @@ SizeType GlobalGroupbyOperator::num_key_columns() const
 
 OperatorState GlobalGroupbyOperator::execute(std::unique_ptr<Table> input,
                                              std::unique_ptr<Table>& output,
-                                             rmm::cuda_stream_view stream,
+                                             cuda::stream_ref stream,
                                              rmm::device_async_resource_ref mr)
 {
   // execute() never emits a table. finalize() produces the result.
@@ -407,9 +407,9 @@ OperatorState GlobalGroupbyOperator::execute(std::unique_ptr<Table> input,
 
   // Without a recorded marker nothing could wait for the kernel, so if recording fails, wait for
   // the kernel here before reporting the error.
-  cudaError_t const record_error = cudaEventRecord(accumulated->get(), stream.value());
+  cudaError_t const record_error = cudaEventRecord(accumulated->get(), stream.get());
   if (record_error != cudaSuccess) {
-    static_cast<void>(cudaStreamSynchronize(stream.value()));
+    static_cast<void>(cudaStreamSynchronize(stream.get()));
     DBCOMPILER_CUDA_TRY(record_error);
   }
   return OperatorState::finished;
@@ -447,7 +447,7 @@ SizeType GlobalGroupbyOperator::hash_table_capacity(std::uint64_t total_rows) co
 }
 
 std::unique_ptr<GlobalGroupbyOperator::HashTable> GlobalGroupbyOperator::make_hash_table(
-  SizeType capacity, rmm::cuda_stream_view stream, rmm::device_async_resource_ref mr) const
+  SizeType capacity, cuda::stream_ref stream, rmm::device_async_resource_ref mr) const
 {
   auto table = std::make_unique<HashTable>(capacity, stream, mr);
   if (kv_together_) {
@@ -476,7 +476,7 @@ std::unique_ptr<GlobalGroupbyOperator::HashTable> GlobalGroupbyOperator::make_ha
                                      1,
                                      1,
                                      0,
-                                     stream.value(),
+                                     stream.get(),
                                      args,
                                      nullptr));
   } else {
@@ -492,7 +492,7 @@ void GlobalGroupbyOperator::accumulate_chunk(Table const& chunk,
                                              ColumnLayoutResult& layout,
                                              ColumnLayout const* chunk_layouts,
                                              HashTable& table,
-                                             rmm::cuda_stream_view stream) const
+                                             cuda::stream_ref stream) const
 {
   // The accumulate kernel's dynamic shared-memory opt-in is set once at compilation; here we only
   // validate that this chunk's tile fits within it.
@@ -536,7 +536,7 @@ void GlobalGroupbyOperator::accumulate_chunk(Table const& chunk,
                                    1,
                                    1,
                                    static_cast<unsigned int>(layout.tile_buffer_bytes),
-                                   stream.value(),
+                                   stream.get(),
                                    args,
                                    nullptr));
 }
@@ -545,7 +545,7 @@ std::unique_ptr<Table> GlobalGroupbyOperator::extract_groups(
   HashTable const& table,
   SizeType output_cardinality,
   ColumnLayout const* chunk_layouts,
-  rmm::cuda_stream_view stream,
+  cuda::stream_ref stream,
   rmm::device_async_resource_ref mr) const
 {
   // One output row per occupied slot. The kernel block-scans occupied slots to assign compact row
@@ -555,7 +555,7 @@ std::unique_ptr<Table> GlobalGroupbyOperator::extract_groups(
     key_column_types_, output_agg_column_types_, output_cardinality, stream, mr);
   auto const output_cols_owner = output->mutable_column_layout(stream, mr);
   void* const* output_cols     = output_cols_owner->data();
-  rmm::device_scalar<SizeType> output_count(0, stream, mr);
+  rmm::device_scalar<SizeType> output_count = zeroed_device_scalar<SizeType>(stream, mr);
   SizeType const slot_storage_capacity = kv_together_ ? table.capacity + 1 : table.capacity;
 
   SizeType const grid_size =
@@ -582,7 +582,7 @@ std::unique_ptr<Table> GlobalGroupbyOperator::extract_groups(
                                    1,
                                    1,
                                    0,
-                                   stream.value(),
+                                   stream.get(),
                                    args,
                                    nullptr));
 
@@ -594,8 +594,7 @@ std::unique_ptr<Table> GlobalGroupbyOperator::extract_groups(
   return output;
 }
 
-void GlobalGroupbyOperator::finalize(rmm::cuda_stream_view stream,
-                                     rmm::device_async_resource_ref mr)
+void GlobalGroupbyOperator::finalize(cuda::stream_ref stream, rmm::device_async_resource_ref mr)
 {
   if (accumulate_eagerly_) {
     finalize_eager(stream, mr);
@@ -604,7 +603,7 @@ void GlobalGroupbyOperator::finalize(rmm::cuda_stream_view stream,
   }
 }
 
-void GlobalGroupbyOperator::finalize_eager(rmm::cuda_stream_view stream,
+void GlobalGroupbyOperator::finalize_eager(cuda::stream_ref stream,
                                            rmm::device_async_resource_ref mr)
 {
   if (output_mode_ == GlobalGroupbyOutputMode::retain_packed_table) {
@@ -660,7 +659,7 @@ void GlobalGroupbyOperator::finalize_eager(rmm::cuda_stream_view stream,
 
   // The hash table may have been created on another stream, so finish reading it on `stream` before
   // it goes out of scope.
-  stream.synchronize();
+  stream.sync();
   result_ = std::move(output);
 }
 
@@ -676,7 +675,7 @@ SizeType GlobalGroupbyOperator::accumulation_input_count(Table const& chunk) con
   return num_runs;
 }
 
-void GlobalGroupbyOperator::finalize_deferred(rmm::cuda_stream_view stream,
+void GlobalGroupbyOperator::finalize_deferred(cuda::stream_ref stream,
                                               rmm::device_async_resource_ref mr)
 {
   // Build one hash table over every buffered chunk, accumulate them all, then retain or extract.
@@ -801,7 +800,7 @@ void GlobalGroupbyOperator::finalize_deferred(rmm::cuda_stream_view stream,
                                                      source_slots.varlen,
                                                      output->column(col_idx)->mutable_data(),
                                                      output_cardinality,
-                                                     stream.value(),
+                                                     stream.get(),
                                                      mr);
   }
 
@@ -820,7 +819,7 @@ void GlobalGroupbyOperator::finalize_deferred(rmm::cuda_stream_view stream,
     output = std::make_unique<Table>(output_cardinality, std::move(output_columns));
   }
 
-  stream.synchronize();
+  stream.sync();
   result_ = std::move(output);
 }
 
@@ -856,7 +855,7 @@ SizeType GlobalGroupbyOperator::packed_slot_capacity() const
 
 SizeType GlobalGroupbyOperator::aggregate_state_size() const { return agg_state_size_; }
 
-void GlobalGroupbyOperator::wait_for_packed_table(rmm::cuda_stream_view stream) const
+void GlobalGroupbyOperator::wait_for_packed_table(cuda::stream_ref stream) const
 {
   DBCOMPILER_EXPECTS(finalized_, "wait_for_packed_table called before finalize()");
   DBCOMPILER_EXPECTS(output_mode_ == GlobalGroupbyOutputMode::retain_packed_table,

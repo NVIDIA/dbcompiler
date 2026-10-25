@@ -18,8 +18,7 @@
 #include <dbcompiler/error.hpp>
 #include <dbcompiler/table/buffer.hpp>
 
-#include <rmm/cuda_stream_view.hpp>
-
+#include <cuda/stream_ref>
 #include <cuda_runtime.h>
 
 #include <gtest/gtest.h>
@@ -47,19 +46,19 @@ using dbcompiler::rle_spec;
 class EncodedSequenceTest : public dbcompiler::test::TestWithRmm {};
 
 /// An owning device buffer holding `values`.
-Buffer device_buffer(std::vector<int64_t> const& values, rmm::cuda_stream_view stream)
+Buffer device_buffer(std::vector<int64_t> const& values, cuda::stream_ref stream)
 {
   Buffer buffer{dbcompiler::test::copy_host_to_device(values, stream)};
-  stream.synchronize();
+  stream.sync();
   return buffer;
 }
 
-std::vector<int64_t> read_back(Buffer const& buffer, rmm::cuda_stream_view stream)
+std::vector<int64_t> read_back(Buffer const& buffer, cuda::stream_ref stream)
 {
   std::vector<int64_t> host(buffer.size() / sizeof(int64_t));
   DBCOMPILER_CUDA_TRY(cudaMemcpyAsync(
-    host.data(), buffer.data(), buffer.size(), cudaMemcpyDeviceToHost, stream.value()));
-  stream.synchronize();
+    host.data(), buffer.data(), buffer.size(), cudaMemcpyDeviceToHost, stream.get()));
+  stream.sync();
   return host;
 }
 
@@ -69,7 +68,7 @@ std::vector<int64_t> read_back(Buffer const& buffer, rmm::cuda_stream_view strea
  * The buffers hold arbitrary bytes; these tests are about the slot-to-node correspondence, which is
  * what everything downstream indexes with.
  */
-EncodedSequence make_rle_sequence(rmm::cuda_stream_view stream)
+EncodedSequence make_rle_sequence(cuda::stream_ref stream)
 {
   std::vector<EncodedSlot> slots;
   // The interior node holds the run count and no payload of its own.

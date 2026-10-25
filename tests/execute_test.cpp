@@ -37,7 +37,7 @@ class MarkerSource final : public Operator {
 
   OperatorState execute(std::unique_ptr<Table> input,
                         std::unique_ptr<Table>& output,
-                        rmm::cuda_stream_view,
+                        cuda::stream_ref,
                         rmm::device_async_resource_ref) override
   {
     DBCOMPILER_EXPECTS(input == nullptr, "MarkerSource input must be null");
@@ -64,7 +64,7 @@ class TailOperator final : public Operator {
 
   OperatorState execute(std::unique_ptr<Table> input,
                         std::unique_ptr<Table>& output,
-                        rmm::cuda_stream_view,
+                        cuda::stream_ref,
                         rmm::device_async_resource_ref) override
   {
     DBCOMPILER_EXPECTS(input != nullptr, "TailOperator input must not be null");
@@ -74,7 +74,7 @@ class TailOperator final : public Operator {
   }
 
   OperatorState drain(std::unique_ptr<Table>& output,
-                      rmm::cuda_stream_view,
+                      cuda::stream_ref,
                       rmm::device_async_resource_ref) override
   {
     if (next_tail_ >= tail_markers_.size()) {
@@ -99,7 +99,7 @@ class RecordingSink final : public Operator {
  public:
   OperatorState execute(std::unique_ptr<Table> input,
                         std::unique_ptr<Table>& output,
-                        rmm::cuda_stream_view,
+                        cuda::stream_ref,
                         rmm::device_async_resource_ref) override
   {
     DBCOMPILER_EXPECTS(input != nullptr, "RecordingSink input must not be null");

@@ -22,7 +22,7 @@ namespace dbcompiler {
 
 struct CUDAExchangeResource {
   GPUDeviceId device;
-  rmm::cuda_stream_view stream;
+  cuda::stream_ref stream;
   rmm::device_async_resource_ref mr;
   BufferTransport const* transport = nullptr;
 };

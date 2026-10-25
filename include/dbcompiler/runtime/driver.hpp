@@ -20,8 +20,9 @@
 #include <dbcompiler/table/table.hpp>
 #include <dbcompiler/types.hpp>
 
-#include <rmm/cuda_stream_view.hpp>
 #include <rmm/resource_ref.hpp>
+
+#include <cuda/stream_ref>
 
 #include <memory>
 #include <optional>
@@ -142,7 +143,7 @@ class CompiledQuery {
    *        current device or asks for fewer instances or threads than selected GPUs.
    */
   [[nodiscard]] std::unique_ptr<Table> execute(Catalog const& catalog,
-                                               rmm::cuda_stream_view stream,
+                                               cuda::stream_ref stream,
                                                rmm::device_async_resource_ref mr,
                                                ExecuteOptions const& options = {}) const;
 

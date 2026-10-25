@@ -78,7 +78,7 @@ class ObservedTransport : public BufferTransport {
     auto const& cuda_context = dynamic_cast<CUDATransferContext const&>(context);
     if (delay && submission == 1) {
       DBCOMPILER_CUDA_TRY(cudaLaunchHostFunc(
-        cuda_context.stream().value(),
+        cuda_context.stream().get(),
         [](void* state) {
           std::this_thread::sleep_for(75ms);
           static_cast<ObservedTransport*>(state)->delayed_work_finished.store(true);
@@ -106,8 +106,10 @@ class ExchangeTest : public ::testing::Test {
     GPURuntimeOptions options;
     options.pool_bytes                   = std::size_t{64} << 20;
     options.device_cache_percent_of_pool = 10;
-    options.host_options                 = {std::size_t{1} << 30, std::size_t{1} << 30};
-    runtimes = GPURuntime::create_group(std::array{GPUDeviceId{0}, GPUDeviceId{1}}, options);
+    NumaNodeRuntimeOptions const host_options{.host_pool_bytes    = std::size_t{1} << 30,
+                                              .staging_pool_bytes = std::size_t{1} << 30};
+    runtimes =
+      GPURuntime::create_group(std::array{GPUDeviceId{0}, GPUDeviceId{1}}, options, host_options);
   }
   void TearDown() override
   {
@@ -140,7 +142,7 @@ class ExchangeTest : public ::testing::Test {
     } else {
       storage = std::make_unique<rmm::device_buffer>(
         values.data(), values.size() * sizeof(int), runtime->stream(), runtime->mr());
-      runtime->stream().synchronize();
+      runtime->stream().sync();
     }
     std::vector<std::unique_ptr<Column>> columns;
     columns.push_back(std::make_unique<Column>(

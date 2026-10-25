@@ -17,13 +17,13 @@
 #include <dbcompiler/runtime/memory_location.hpp>
 #include <dbcompiler/runtime/numa_node_runtime.hpp>
 
-#include <rmm/cuda_stream_view.hpp>
 #include <rmm/resource_ref.hpp>
+
+#include <cuda/stream_ref>
 
 #include <cstddef>
 #include <memory>
 #include <mutex>
-#include <optional>
 #include <span>
 #include <vector>
 
@@ -31,15 +31,20 @@ namespace dbcompiler {
 
 class BufferTransport;
 
-/// Per-GPU budgets. An explicit byte budget overrides pool_percent_of_total_memory.
+/**
+ * @brief Selects the allocator behind a GPU runtime's device memory pool.
+ *
+ * `rmm` uses RMM's `pool_memory_resource`.
+ * `cuda_async` uses a CUDA stream-ordered memory pool.
+ * `automatic` picks `rmm` when the device input cache is disabled and `cuda_async` otherwise.
+ */
+enum class DevicePoolKind { automatic, rmm, cuda_async };
+
 struct GPURuntimeOptions {
   int pool_percent_of_total_memory = 90;
   int device_cache_percent_of_pool = 80;
-  /// Unset selects RMM when the device cache is disabled, otherwise CUDA async.
-  /// An explicit value overrides automatic selection.
-  std::optional<bool> use_rmm_pool = std::nullopt;
-  std::size_t pool_bytes           = 0;
-  NumaNodeRuntimeOptions host_options;
+  DevicePoolKind pool_kind         = DevicePoolKind::automatic;
+  std::size_t pool_bytes = 0;  /// An explicit byte budget overrides pool_percent_of_total_memory.
 };
 
 /**
@@ -54,28 +59,56 @@ struct GPURuntimeOptions {
  */
 class GPURuntime {
  public:
-  explicit GPURuntime(GPUDeviceId device,
-                      GPURuntimeOptions const& options              = {},
-                      std::shared_ptr<NumaNodeRuntime> host_runtime = {});
+  /**
+   * @brief Creates a runtime for one GPU that uses an existing host runtime.
+   *
+   * Most callers use `create_group`, which also creates the host runtimes and uses a shared
+   * transport over every device in the group. A runtime created here works only on its own: it
+   * cannot copy to or from other GPUs or join a multi-GPU execution.
+   *
+   * @param[in] device       GPU to manage.
+   * @param[in] options      Device pool and input cache budgets.
+   * @param[in] host_runtime Host memory on the CPU NUMA node nearest `device`, possibly shared with
+   *                         other GPU runtimes. Null leaves the runtime without host memory, so it
+   *                         cannot run queries that read host-resident tables or files.
+   *
+   * @throw LogicError if `options.device_cache_percent_of_pool` is outside [0, 100] or
+   *        `host_runtime` is not on the CPU NUMA node nearest `device`.
+   */
+  GPURuntime(GPUDeviceId device,
+             GPURuntimeOptions const& options,
+             std::shared_ptr<NumaNodeRuntime> host_runtime);
+
   ~GPURuntime();
   GPURuntime(GPURuntime const&)            = delete;
   GPURuntime& operator=(GPURuntime const&) = delete;
 
-  /// Validates mutual peer capability and identical GPU models before allocating any pools.
-  /// Enables access to every runtime pool from every selected device and shares one transport.
+  /**
+   * @brief Creates one runtime per GPU in `devices`, in the same order.
+   *
+   * Validates mutual peer capability and identical GPU models before allocating any pools. Creates
+   * one host runtime for each CPU NUMA node nearest a selected GPU, shared by the GPUs near that
+   * node. A GPU whose nearest node is unknown gets no host runtime. Enables access to every
+   * runtime pool from every selected device and shares one transport.
+   *
+   * @param[in] devices      Distinct GPUs to manage. A single GPU is a valid group.
+   * @param[in] options      Device budgets, applied separately to each GPU.
+   * @param[in] host_options Host pool sizes, applied separately to each CPU NUMA node. GPUs near
+   *                         the same node share that node's pools.
+   */
   [[nodiscard]] static std::vector<std::shared_ptr<GPURuntime>> create_group(
-    std::span<GPUDeviceId const> devices, GPURuntimeOptions const& options = {});
+    std::span<GPUDeviceId const> devices,
+    GPURuntimeOptions const& options           = {},
+    NumaNodeRuntimeOptions const& host_options = {});
 
   [[nodiscard]] GPUDeviceId device() const { return device_; }
   /// Topology captured at runtime construction and reused by query setup.
   [[nodiscard]] MachineTopology const& topology() const;
-  /// Shared CPU home, or null when the GPU's NUMA affinity is unknown.
+  /// Shared CPU home, or null when the GPU's NUMA affinity is unknown or none was supplied.
   [[nodiscard]] std::shared_ptr<NumaNodeRuntime> const& host_runtime() const
   { return host_runtime_; }
-  [[nodiscard]] rmm::cuda_stream_view stream() const;
+  [[nodiscard]] cuda::stream_ref stream() const;
   [[nodiscard]] rmm::device_async_resource_ref mr() const;
-  /// The same resource as mr(), for APIs requiring a legacy pointer. Valid for this runtime.
-  [[nodiscard]] rmm::mr::device_memory_resource* mr_ptr() const;
   [[nodiscard]] DeviceInputCache* input_cache() const;
   [[nodiscard]] DeviceInputCacheStats cache_stats() const;
   [[nodiscard]] ExecutionWorkers& workers() const;

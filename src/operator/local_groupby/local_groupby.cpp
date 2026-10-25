@@ -452,7 +452,7 @@ bool LocalGroupbyOperator::is_preagg_enabled() const
 
 OperatorState LocalGroupbyOperator::execute(std::unique_ptr<Table> input,
                                             std::unique_ptr<Table>& output,
-                                            rmm::cuda_stream_view stream,
+                                            cuda::stream_ref stream,
                                             rmm::device_async_resource_ref mr)
 {
   DBCOMPILER_EXPECTS(input != nullptr, "LocalGroupbyOperator::execute input must not be null");
@@ -637,7 +637,7 @@ OperatorState LocalGroupbyOperator::execute(std::unique_ptr<Table> input,
         stream,
         mr);
       // Records whether any block exceeded the preaggregation cardinality threshold.
-      rmm::device_scalar<SizeType> spilled_flag(0, stream, mr);
+      rmm::device_scalar<SizeType> spilled_flag = zeroed_device_scalar<SizeType>(stream, mr);
 
       SizeType const shared_memory_hash_map_capacity = 2 * cardinality_threshold;
       if (!do_dict_opt) {
@@ -671,7 +671,7 @@ OperatorState LocalGroupbyOperator::execute(std::unique_ptr<Table> input,
                                          1,
                                          1,
                                          mapping_shared_bytes,
-                                         stream.value(),
+                                         stream.get(),
                                          args,
                                          nullptr));
       }
@@ -682,7 +682,7 @@ OperatorState LocalGroupbyOperator::execute(std::unique_ptr<Table> input,
           key_column_types_, output_agg_column_types_, max_preagg_rows, stream, mr);
         auto const output_cols_owner = output->mutable_column_layout(stream, mr);
         void* const* output_cols     = output_cols_owner->data();
-        rmm::device_scalar<SizeType> output_count(0, stream, mr);
+        rmm::device_scalar<SizeType> output_count = zeroed_device_scalar<SizeType>(stream, mr);
 
         // For the dict path, dynamic shared memory also holds rep_rows (one SizeType per group).
         std::size_t const dict_active_overhead =
@@ -740,7 +740,7 @@ OperatorState LocalGroupbyOperator::execute(std::unique_ptr<Table> input,
                                            1,
                                            1,
                                            aggregate_shared_bytes,
-                                           stream.value(),
+                                           stream.get(),
                                            args.data(),
                                            nullptr));
         }
@@ -754,7 +754,7 @@ OperatorState LocalGroupbyOperator::execute(std::unique_ptr<Table> input,
 
         rebuild_table_row_count(output, preagg_count);
         fixup_string_varlen(preagg_count, num_rows);
-        stream.synchronize();
+        stream.sync();
         return OperatorState::finished;
       }
     }
@@ -775,7 +775,7 @@ OperatorState LocalGroupbyOperator::execute(std::unique_ptr<Table> input,
   auto slots              = hash_map::alloc_init_hash_map(capacity, stream, mr);
   auto agg_states =
     groupby::alloc_init_agg_states(code_->init_kernel(), capacity, agg_state_size_, stream, mr);
-  rmm::device_scalar<SizeType> cardinality(0, stream, mr);
+  rmm::device_scalar<SizeType> cardinality = zeroed_device_scalar<SizeType>(stream, mr);
 
   std::size_t const accumulate_smem_bytes = union_layout.tile_buffer_bytes;
   if (accumulate_smem_bytes > 0) {
@@ -814,7 +814,7 @@ OperatorState LocalGroupbyOperator::execute(std::unique_ptr<Table> input,
                                      1,
                                      1,
                                      static_cast<unsigned int>(accumulate_smem_bytes),
-                                     stream.value(),
+                                     stream.get(),
                                      args,
                                      nullptr));
   }
@@ -829,7 +829,7 @@ OperatorState LocalGroupbyOperator::execute(std::unique_ptr<Table> input,
     key_column_types_, output_agg_column_types_, output_cardinality, stream, mr);
   auto const output_cols_owner = output->mutable_column_layout(stream, mr);
   void* const* output_cols     = output_cols_owner->data();
-  rmm::device_scalar<SizeType> output_count(0, stream, mr);
+  rmm::device_scalar<SizeType> output_count = zeroed_device_scalar<SizeType>(stream, mr);
 
   {
     SizeType const grid_size =
@@ -855,7 +855,7 @@ OperatorState LocalGroupbyOperator::execute(std::unique_ptr<Table> input,
                                      1,
                                      1,
                                      0,
-                                     stream.value(),
+                                     stream.get(),
                                      args,
                                      nullptr));
   }
@@ -866,7 +866,7 @@ OperatorState LocalGroupbyOperator::execute(std::unique_ptr<Table> input,
 #endif
 
   fixup_string_varlen(output_cardinality, num_rows);
-  stream.synchronize();
+  stream.sync();
   return OperatorState::finished;
 }
 

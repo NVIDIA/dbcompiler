@@ -62,12 +62,12 @@ void launch_copy_rebased_string_views(void const* source_views,
                                       void* views,
                                       SizeType num_rows,
                                       std::size_t varlen_base,
-                                      rmm::cuda_stream_view stream)
+                                      cuda::stream_ref stream)
 {
   if (num_rows == 0) { return; }
   constexpr SizeType block_size = 128;
   SizeType const grid_size      = divide_round_up(num_rows, block_size);
-  copy_rebased_string_views_kernel<<<grid_size, block_size, 0, stream.value()>>>(
+  copy_rebased_string_views_kernel<<<grid_size, block_size, 0, stream.get()>>>(
     static_cast<unsigned long long const*>(source_views),
     static_cast<unsigned long long*>(views),
     num_rows,
@@ -82,7 +82,7 @@ void gather_fixed_width(void const* src,
                         void* dst,
                         SizeType num_rows,
                         std::size_t width,
-                        rmm::cuda_stream_view stream)
+                        cuda::stream_ref stream)
 {
   detail::PlainPositionReader const positions{indices};
   switch (width) {
@@ -139,7 +139,7 @@ struct ChunkPlacement {
 // Builds one canonical output column by appending each chunk's rows in input order.
 std::unique_ptr<Column> materialize_column(std::vector<Column const*> const& chunks,
                                            SizeType total_rows,
-                                           rmm::cuda_stream_view stream,
+                                           cuda::stream_ref stream,
                                            rmm::device_async_resource_ref mr)
 {
   DataType const type     = chunks[0]->type();
@@ -183,7 +183,7 @@ std::unique_ptr<Column> materialize_column(std::vector<Column const*> const& chu
                                             chunk->data(),
                                             static_cast<std::size_t>(chunk_rows) * width,
                                             cudaMemcpyDeviceToDevice,
-                                            stream.value()));
+                                            stream.get()));
       }
     }
 
@@ -206,11 +206,11 @@ std::unique_ptr<Column> materialize_column(std::vector<Column const*> const& chu
                                               chunk->validity(),
                                               static_cast<std::size_t>(chunk_rows),
                                               cudaMemcpyDeviceToDevice,
-                                              stream.value()));
+                                              stream.get()));
         }
       } else {
         DBCOMPILER_CUDA_TRY(
-          cudaMemsetAsync(validity_dst, 1, static_cast<std::size_t>(chunk_rows), stream.value()));
+          cudaMemsetAsync(validity_dst, 1, static_cast<std::size_t>(chunk_rows), stream.get()));
       }
     }
 
@@ -241,7 +241,7 @@ std::unique_ptr<Column> materialize_column(std::vector<Column const*> const& chu
     std::vector<unsigned long long> host_totals(num_compact);
     if (num_compact > 0) {
       DBCOMPILER_CUDA_TRY(cudaMemsetAsync(
-        chunk_totals.data(), 0, num_compact * sizeof(unsigned long long), stream.value()));
+        chunk_totals.data(), 0, num_compact * sizeof(unsigned long long), stream.get()));
       for (std::size_t placement_idx = 0; placement_idx < placements.size(); ++placement_idx) {
         if (!compact_flags[placement_idx]) { continue; }
         ChunkPlacement const& placement = placements[placement_idx];
@@ -259,8 +259,8 @@ std::unique_ptr<Column> materialize_column(std::vector<Column const*> const& chu
                                           chunk_totals.data(),
                                           num_compact * sizeof(unsigned long long),
                                           cudaMemcpyDeviceToHost,
-                                          stream.value()));
-      DBCOMPILER_CUDA_TRY(cudaStreamSynchronize(stream.value()));
+                                          stream.get()));
+      DBCOMPILER_CUDA_TRY(cudaStreamSynchronize(stream.get()));
     }
 
     // Assign each chunk a 4-byte aligned region of the output varlen: the scatter moves payload
@@ -308,7 +308,7 @@ std::unique_ptr<Column> materialize_column(std::vector<Column const*> const& chu
                                             chunk->varlen(),
                                             chunk_sizes[placement_idx],
                                             cudaMemcpyDeviceToDevice,
-                                            stream.value()));
+                                            stream.get()));
       }
       // A chunk at the base of the buffer keeps its offsets and needs only the plain word copy.
       if (chunk_bases[placement_idx] > 0) {
@@ -322,7 +322,7 @@ std::unique_ptr<Column> materialize_column(std::vector<Column const*> const& chu
                                             chunk->data(),
                                             static_cast<std::size_t>(placement.num_rows) * width,
                                             cudaMemcpyDeviceToDevice,
-                                            stream.value()));
+                                            stream.get()));
       }
     }
   }
@@ -339,7 +339,7 @@ std::unique_ptr<Column> materialize_column(std::vector<Column const*> const& chu
 }  // namespace
 
 std::unique_ptr<Table> concatenate(std::vector<std::unique_ptr<Table>> tables,
-                                   rmm::cuda_stream_view stream,
+                                   cuda::stream_ref stream,
                                    rmm::device_async_resource_ref mr)
 {
   // Empty input: an empty table with no columns.
@@ -396,7 +396,7 @@ std::unique_ptr<Table> concatenate(std::vector<std::unique_ptr<Table>> tables,
       // A prior column may already have queued reads from input_columns. Preserve the original
       // failure, but drain those reads before unwinding destroys their inputs.
       try {
-        DBCOMPILER_CUDA_TRY(cudaStreamSynchronize(stream.value()));
+        DBCOMPILER_CUDA_TRY(cudaStreamSynchronize(stream.get()));
       } catch (...) {
       }
       throw;
@@ -404,7 +404,7 @@ std::unique_ptr<Table> concatenate(std::vector<std::unique_ptr<Table>> tables,
     // Rebuilt columns read the violating input columns asynchronously on `stream`, and those
     // columns are freed when `input_columns` goes out of scope. Synchronize while they are still
     // alive.
-    if (rebuilt_any) { DBCOMPILER_CUDA_TRY(cudaStreamSynchronize(stream.value())); }
+    if (rebuilt_any) { DBCOMPILER_CUDA_TRY(cudaStreamSynchronize(stream.get())); }
     return std::make_unique<Table>(total_rows, std::move(output_columns));
   }
 
@@ -422,7 +422,7 @@ std::unique_ptr<Table> concatenate(std::vector<std::unique_ptr<Table>> tables,
   } catch (...) {
     // Keep every input alive until reads submitted for earlier columns have finished.
     try {
-      DBCOMPILER_CUDA_TRY(cudaStreamSynchronize(stream.value()));
+      DBCOMPILER_CUDA_TRY(cudaStreamSynchronize(stream.get()));
     } catch (...) {
     }
     throw;
@@ -432,7 +432,7 @@ std::unique_ptr<Table> concatenate(std::vector<std::unique_ptr<Table>> tables,
   // are freed when this function returns. RMM deallocation is ordered on each buffer's own stream,
   // which may differ from `stream`. Synchronize here, while the inputs are still alive, to make the
   // input frees safe regardless of their stream.
-  DBCOMPILER_CUDA_TRY(cudaStreamSynchronize(stream.value()));
+  DBCOMPILER_CUDA_TRY(cudaStreamSynchronize(stream.get()));
 
   return std::make_unique<Table>(total_rows, std::move(output_columns));
 }

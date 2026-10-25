@@ -44,7 +44,7 @@ TableScanOperator::TableScanOperator(Catalog const* catalog,
 
 OperatorState TableScanOperator::execute(std::unique_ptr<Table> input,
                                          std::unique_ptr<Table>& output,
-                                         rmm::cuda_stream_view /*stream*/,
+                                         cuda::stream_ref /*stream*/,
                                          rmm::device_async_resource_ref /*mr*/)
 {
   DBCOMPILER_EXPECTS(input == nullptr,

@@ -310,7 +310,7 @@ TEST_F(CatalogTest, AppendMismatchedDecimalScaleThrows)
   std::vector<int64_t> data{1, 2, 3, 4};
   auto buffer =
     std::make_unique<rmm::device_buffer>(data.data(), data.size() * sizeof(int64_t), stream());
-  stream().synchronize();
+  stream().sync();
   auto col = std::make_unique<Column>(
     DataType{DataType::DECIMAL64, /*scale=*/3}, 4u, dbcompiler::Buffer{std::move(buffer)});
   std::vector<std::unique_ptr<Column>> columns;
@@ -405,8 +405,8 @@ TEST_F(CatalogTest, MaintenanceReusesOnlyExclusiveCodesThatFit)
                                           shared->indices(),
                                           actual.size() * sizeof(dbcompiler::SizeType),
                                           cudaMemcpyDeviceToHost,
-                                          stream()));
-      stream().synchronize();
+                                          stream().get()));
+      stream().sync();
       EXPECT_EQ(actual, codes);
     }
   }

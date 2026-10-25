@@ -158,7 +158,7 @@ CachedDeviceColumnHandle::CachedDeviceColumnHandle(CachedDeviceColumnHandle&& ot
 {
   other.cache_  = nullptr;
   other.entry_  = nullptr;
-  other.stream_ = {};
+  other.stream_ = cuda::stream_ref{cudaStream_t{nullptr}};
 }
 
 CachedDeviceColumnHandle& CachedDeviceColumnHandle::operator=(
@@ -171,7 +171,7 @@ CachedDeviceColumnHandle& CachedDeviceColumnHandle::operator=(
     stream_       = other.stream_;
     other.cache_  = nullptr;
     other.entry_  = nullptr;
-    other.stream_ = {};
+    other.stream_ = cuda::stream_ref{cudaStream_t{nullptr}};
   }
   return *this;
 }
@@ -183,7 +183,7 @@ void CachedDeviceColumnHandle::reset() noexcept
   if (entry_ != nullptr) { cache_->release_pin(entry_, stream_); }
   cache_  = nullptr;
   entry_  = nullptr;
-  stream_ = {};
+  stream_ = cuda::stream_ref{cudaStream_t{nullptr}};
 }
 
 Column const* CachedDeviceColumnHandle::column() const
@@ -226,7 +226,7 @@ bool DeviceInputCache::is_bound_to(rmm::device_async_resource_ref mr) const
 CachedDeviceColumnHandle DeviceInputCache::get_or_copy(Table const* partition,
                                                        SizeType column_idx,
                                                        BufferMask buffer,
-                                                       rmm::cuda_stream_view stream)
+                                                       cuda::stream_ref stream)
 {
   DBCOMPILER_EXPECTS(partition != nullptr, "DeviceInputCache: partition must not be null");
   DBCOMPILER_EXPECTS(column_idx < partition->num_columns(),
@@ -246,11 +246,11 @@ CachedDeviceColumnHandle DeviceInputCache::get_or_copy(Table const* partition,
     if (entry_it == entries_.end()) { break; }
     detail::DeviceInputCacheEntry& entry = *entry_it->second;
     if (entry.ready) {
-      register_reader_stream(entry, stream.value());
+      register_reader_stream(entry, stream.get());
       ++entry.pin_count;
       ++hits_;
       lru_.splice(lru_.end(), lru_, entry.lru_pos);
-      bool const copied_elsewhere   = entry.copy_stream != stream.value();
+      bool const copied_elsewhere   = entry.copy_stream != stream.get();
       cudaEvent_t const ready_event = entry.ready_event.get();
       // Acquire the handle before waiting so an exception still releases the pin.
       // For example, if cudaStreamWaitEvent() returns an error, DBCOMPILER_CUDA_TRY throws. Stack
@@ -261,7 +261,7 @@ CachedDeviceColumnHandle DeviceInputCache::get_or_copy(Table const* partition,
       lock.unlock();
       // Other streams must wait for the asynchronous copy.
       if (copied_elsewhere) {
-        DBCOMPILER_CUDA_TRY(cudaStreamWaitEvent(stream.value(), ready_event, 0));
+        DBCOMPILER_CUDA_TRY(cudaStreamWaitEvent(stream.get(), ready_event, 0));
       }
       return handle;
     }
@@ -286,7 +286,7 @@ CachedDeviceColumnHandle DeviceInputCache::get_or_copy(Table const* partition,
   entry->charged_bytes                       = footprint.bytes;
   entry->copied_buffer                       = footprint.copied_buffer;
   entry->pin_count                           = 1;
-  entry->copy_stream                         = stream.value();
+  entry->copy_stream                         = stream.get();
   entries_.emplace(key, std::move(entry_owner));
   resident_bytes_ += footprint.bytes;
   ++misses_;
@@ -314,7 +314,7 @@ CachedDeviceColumnHandle DeviceInputCache::get_or_copy(Table const* partition,
     entry->ready_event.record(stream);
     std::vector<std::unique_ptr<Column>> shadow_columns = shadow->release();
     entry->shadow                                       = std::move(shadow_columns.front());
-    register_reader_stream(*entry, stream.value());
+    register_reader_stream(*entry, stream.get());
 
     lock.lock();
     entry->ready   = true;
@@ -385,14 +385,14 @@ void DeviceInputCache::clear()
   }
 }
 
-void DeviceInputCache::retarget_unpinned_entries(rmm::cuda_stream_view stream) noexcept
+void DeviceInputCache::retarget_unpinned_entries(cuda::stream_ref stream) noexcept
 {
   std::lock_guard<std::mutex> const lock(mutex_);
   for (auto const& key_and_entry : entries_) {
     auto const& entry = key_and_entry.second;
     if (entry->ready && entry->pin_count == 0) {
       entry->shadow->set_stream(stream, entry->copied_buffer);
-      entry->deallocation_stream = stream.value();
+      entry->deallocation_stream = stream.get();
     }
   }
 }
@@ -405,23 +405,23 @@ DeviceInputCacheStats DeviceInputCache::stats() const
 }
 
 void DeviceInputCache::release_pin(detail::DeviceInputCacheEntry* entry,
-                                   rmm::cuda_stream_view stream) noexcept
+                                   cuda::stream_ref stream) noexcept
 {
   std::lock_guard<std::mutex> const lock(mutex_);
   auto const reader_stream = std::find_if(
     entry->reader_streams.begin(),
     entry->reader_streams.end(),
-    [stream](detail::ReaderStreamState const& item) { return item.stream == stream.value(); });
+    [stream](detail::ReaderStreamState const& item) { return item.stream == stream.get(); });
   // reset() cannot throw, so synchronize if the release event cannot be recorded.
   if (reader_stream == entry->reader_streams.end() ||
-      cudaEventRecord(reader_stream->release_event.get(), stream.value()) != cudaSuccess) {
-    static_cast<void>(cudaStreamSynchronize(stream.value()));
+      cudaEventRecord(reader_stream->release_event.get(), stream.get()) != cudaSuccess) {
+    static_cast<void>(cudaStreamSynchronize(stream.get()));
   }
   --entry->pin_count;
   if (entry->pin_count == 0) {
     // Retarget the copied buffer after the last reader releases it.
     entry->shadow->set_stream(stream, entry->copied_buffer);
-    entry->deallocation_stream = stream.value();
+    entry->deallocation_stream = stream.get();
   }
 }
 
@@ -505,7 +505,7 @@ void CachedColumnPinSet::add(CachedDeviceColumnHandle handle)
 {
   if (!handle) { return; }
   std::lock_guard<std::mutex> const lock(mutex_);
-  handles_by_stream_[handle.stream_.value()].push_back(std::move(handle));
+  handles_by_stream_[handle.stream_.get()].push_back(std::move(handle));
 }
 
 void CachedColumnPinSet::add(std::vector<CachedDeviceColumnHandle> handles)
@@ -513,11 +513,11 @@ void CachedColumnPinSet::add(std::vector<CachedDeviceColumnHandle> handles)
   std::lock_guard<std::mutex> const lock(mutex_);
   for (CachedDeviceColumnHandle& handle : handles) {
     if (!handle) { continue; }
-    handles_by_stream_[handle.stream_.value()].push_back(std::move(handle));
+    handles_by_stream_[handle.stream_.get()].push_back(std::move(handle));
   }
 }
 
-void CachedColumnPinSet::release_for_stream(rmm::cuda_stream_view stream) noexcept
+void CachedColumnPinSet::release_for_stream(cuda::stream_ref stream) noexcept
 {
   // Moves ownership of the handles into the local `released` vector. At function exit, released is
   // destroyed and releases the cache pin. This deliberately happens after mutex_ is unlocked,
@@ -525,7 +525,7 @@ void CachedColumnPinSet::release_for_stream(rmm::cuda_stream_view stream) noexce
   std::vector<CachedDeviceColumnHandle> released;
   {
     std::lock_guard<std::mutex> const lock(mutex_);
-    auto const stream_it = handles_by_stream_.find(stream.value());
+    auto const stream_it = handles_by_stream_.find(stream.get());
     if (stream_it != handles_by_stream_.end()) { released.swap(stream_it->second); }
   }
 }

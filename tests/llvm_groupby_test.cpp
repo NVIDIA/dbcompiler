@@ -32,8 +32,8 @@
 #include <dbcompiler/types.hpp>
 
 #include <rmm/cuda_stream.hpp>
-#include <rmm/cuda_stream_view.hpp>
 
+#include <cuda/stream_ref>
 #include <cuda_runtime.h>
 
 #include <gtest/gtest.h>
@@ -277,13 +277,13 @@ class LlvmGroupbyTest : public dbcompiler::test::TestWithRmm {
     // The chunks were uploaded on the fixture stream, which a non-blocking second stream does not
     // wait for.
     rmm::cuda_stream second_stream;
-    if (alternate_streams) { stream().synchronize(); }
+    if (alternate_streams) { stream().sync(); }
     for (std::size_t chunk_idx = 0; chunk_idx < chunks.size(); ++chunk_idx) {
       std::unique_ptr<Table> ignored;
       bool const use_second_stream = alternate_streams && chunk_idx % 2 == 1;
       op.execute(std::move(chunks[chunk_idx]),
                  ignored,
-                 use_second_stream ? second_stream.view() : stream(),
+                 use_second_stream ? cuda::stream_ref{second_stream} : stream(),
                  mr());
     }
     op.finalize(stream(), mr());

@@ -16,9 +16,9 @@
 #include <dbcompiler/compression/delta_bitpack.hpp>
 #include <dbcompiler/error.hpp>
 
-#include <rmm/cuda_stream_view.hpp>
 #include <rmm/device_buffer.hpp>
 
+#include <cuda/stream_ref>
 #include <cuda_runtime.h>
 
 #include <gtest/gtest.h>
@@ -40,12 +40,12 @@ class DeltaBitpackTest : public dbcompiler::test::TestWithRmm {};
 
 template <typename T>
 EncodedSequence encode(std::vector<T> const& values,
-                       rmm::cuda_stream_view stream,
+                       cuda::stream_ref stream,
                        rmm::device_async_resource_ref mr)
 {
   std::unique_ptr<rmm::device_buffer> device_values =
     dbcompiler::test::copy_host_to_device(values, stream);
-  stream.synchronize();
+  stream.sync();
   return dbcompiler::encode_delta_bitpack<T>(
     static_cast<T const*>(device_values->data()), static_cast<SizeType>(values.size()), stream, mr);
 }
@@ -54,7 +54,7 @@ EncodedSequence encode(std::vector<T> const& values,
 /// chose so a case can additionally assert what it picked.
 template <typename T>
 DeltaBitpackMetadata round_trip(std::vector<T> const& values,
-                                rmm::cuda_stream_view stream,
+                                cuda::stream_ref stream,
                                 rmm::device_async_resource_ref mr)
 {
   SizeType const count          = static_cast<SizeType>(values.size());
@@ -73,8 +73,8 @@ DeltaBitpackMetadata round_trip(std::vector<T> const& values,
     dbcompiler::decode_delta_bitpack<T>(encoded.slot(0).buffer.data(), params, count, stream, mr);
   std::vector<T> host(count);
   DBCOMPILER_CUDA_TRY(cudaMemcpyAsync(
-    host.data(), decoded.data(), count * sizeof(T), cudaMemcpyDeviceToHost, stream.value()));
-  stream.synchronize();
+    host.data(), decoded.data(), count * sizeof(T), cudaMemcpyDeviceToHost, stream.get()));
+  stream.sync();
   EXPECT_EQ(host, values);
   return params;
 }

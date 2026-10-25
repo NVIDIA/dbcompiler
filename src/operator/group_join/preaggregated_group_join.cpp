@@ -95,7 +95,7 @@ PreaggregatedGroupJoinProbeOperator::PreaggregatedGroupJoinProbeOperator(
 
 OperatorState PreaggregatedGroupJoinProbeOperator::execute(std::unique_ptr<Table> input,
                                                            std::unique_ptr<Table>& output,
-                                                           rmm::cuda_stream_view stream,
+                                                           cuda::stream_ref stream,
                                                            rmm::device_async_resource_ref mr)
 {
   DBCOMPILER_EXPECTS(input != nullptr,
@@ -120,7 +120,7 @@ OperatorState PreaggregatedGroupJoinProbeOperator::execute(std::unique_ptr<Table
   SizeType const capacity        = preaggregation_->packed_slot_capacity();
   if (num_rows > 0 && capacity == 0) {
     DBCOMPILER_CUDA_TRY(cudaMemsetAsync(
-      output_counts, 0, static_cast<std::size_t>(num_rows) * sizeof(int64_t), stream.value()));
+      output_counts, 0, static_cast<std::size_t>(num_rows) * sizeof(int64_t), stream.get()));
   } else if (num_rows > 0) {
     std::vector<SizeType> const& preload_columns = code_->preload_columns();
     SizeType const kernel_tile_rows =
@@ -156,7 +156,7 @@ OperatorState PreaggregatedGroupJoinProbeOperator::execute(std::unique_ptr<Table
                                      1,
                                      1,
                                      static_cast<unsigned int>(layout.tile_buffer_bytes),
-                                     stream.value(),
+                                     stream.get(),
                                      args,
                                      nullptr));
   }

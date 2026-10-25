@@ -145,7 +145,7 @@ class DriverJoinTest : public dbcompiler::test::TestWithRmm {
     ExecuteOptions options;
     options.num_threads           = num_threads;
     std::unique_ptr<Table> result = query.execute(catalog, stream(), mr(), options);
-    stream().synchronize();
+    stream().sync();
     for (SizeType column_idx = 0; column_idx < result->num_columns(); ++column_idx) {
       result->column(column_idx)
         ->materialize(stream(),
@@ -153,7 +153,7 @@ class DriverJoinTest : public dbcompiler::test::TestWithRmm {
                       dbcompiler::MaterializationTarget{dbcompiler::AccessClass::plain,
                                                         dbcompiler::RowLayout::dense});
     }
-    stream().synchronize();
+    stream().sync();
     return result;
   }
 
@@ -710,7 +710,7 @@ TEST_F(DriverJoinTest, SingleChunkJoinToSortDetachesOperatorOwnedStringVarlen)
 
   CompiledQuery query           = compile_plan(plan, catalog);
   std::unique_ptr<Table> result = query.execute(catalog, stream(), mr());
-  stream().synchronize();
+  stream().sync();
 
   ASSERT_NE(result, nullptr);
   ASSERT_EQ(result->num_rows(), 2u);

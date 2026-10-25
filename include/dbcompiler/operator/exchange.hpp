@@ -27,9 +27,9 @@ class BroadcastGatherSinkOperator : public Operator {
   explicit BroadcastGatherSinkOperator(std::unique_ptr<ExchangePublication> publication);
   OperatorState execute(std::unique_ptr<Table> input,
                         std::unique_ptr<Table>& output,
-                        rmm::cuda_stream_view stream,
+                        cuda::stream_ref stream,
                         rmm::device_async_resource_ref mr) override;
-  void finalize(rmm::cuda_stream_view stream, rmm::device_async_resource_ref mr) override;
+  void finalize(cuda::stream_ref stream, rmm::device_async_resource_ref mr) override;
 
  private:
   std::unique_ptr<ExchangePublication> publication_;
@@ -41,7 +41,7 @@ class ExchangeSourceOperator : public Operator {
   explicit ExchangeSourceOperator(std::unique_ptr<ExchangeInput> input);
   OperatorState execute(std::unique_ptr<Table> input,
                         std::unique_ptr<Table>& output,
-                        rmm::cuda_stream_view stream,
+                        cuda::stream_ref stream,
                         rmm::device_async_resource_ref mr) override;
 
  private:
@@ -55,9 +55,9 @@ class CollectOperator : public Operator, public ResultSink {
   explicit CollectOperator(std::vector<DataType> types);
   OperatorState execute(std::unique_ptr<Table> input,
                         std::unique_ptr<Table>& output,
-                        rmm::cuda_stream_view stream,
+                        cuda::stream_ref stream,
                         rmm::device_async_resource_ref mr) override;
-  void finalize(rmm::cuda_stream_view stream, rmm::device_async_resource_ref mr) override;
+  void finalize(cuda::stream_ref stream, rmm::device_async_resource_ref mr) override;
   std::unique_ptr<Table> release_result() override;
 
  private:

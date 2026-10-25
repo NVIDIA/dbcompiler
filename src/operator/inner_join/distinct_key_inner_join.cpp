@@ -22,6 +22,7 @@
 #include <dbcompiler/table/column.hpp>
 #include <dbcompiler/utilities/device.hpp>
 #include <dbcompiler/utilities/helper.hpp>
+#include <dbcompiler/utilities/memory.hpp>
 
 #include <rmm/device_scalar.hpp>
 #include <rmm/device_uvector.hpp>
@@ -116,7 +117,7 @@ DistinctKeyInnerJoinProbeOperator::DistinctKeyInnerJoinProbeOperator(
 
 OperatorState DistinctKeyInnerJoinProbeOperator::execute(std::unique_ptr<Table> input,
                                                          std::unique_ptr<Table>& output,
-                                                         rmm::cuda_stream_view stream,
+                                                         cuda::stream_ref stream,
                                                          rmm::device_async_resource_ref mr)
 {
   DBCOMPILER_EXPECTS(input != nullptr,
@@ -150,7 +151,7 @@ OperatorState DistinctKeyInnerJoinProbeOperator::execute(std::unique_ptr<Table> 
   // Worst case every probe row matches its one build row, so size both index arrays to num_rows.
   rmm::device_uvector<SizeType> probe_indices(num_rows, stream, mr);
   rmm::device_uvector<SizeType> build_indices(num_rows, stream, mr);
-  rmm::device_scalar<SizeType> output_count(0, stream, mr);
+  rmm::device_scalar<SizeType> output_count = zeroed_device_scalar<SizeType>(stream, mr);
 
   if (num_rows > 0) {
     ColumnLayoutResult layout    = input->column_layout(preload_columns, tile_rows_, stream);
@@ -199,7 +200,7 @@ OperatorState DistinctKeyInnerJoinProbeOperator::execute(std::unique_ptr<Table> 
                                      1,
                                      1,
                                      static_cast<unsigned int>(smem_bytes),
-                                     stream.value(),
+                                     stream.get(),
                                      args,
                                      nullptr));
   }

@@ -14,7 +14,7 @@
 
 #include <dbcompiler/runtime/buffer_transport.hpp>
 
-#include <rmm/cuda_stream_view.hpp>
+#include <cuda/stream_ref>
 
 #include <vector>
 
@@ -23,18 +23,18 @@ namespace dbcompiler {
 /// Borrows a CUDA stream on the specified device. Entry points restore the caller's device.
 class CUDATransferContext final : public TransferContext {
  public:
-  CUDATransferContext(GPUDeviceId device, rmm::cuda_stream_view stream);
+  CUDATransferContext(GPUDeviceId device, cuda::stream_ref stream);
   /// Uses the stream's GPU. Default streams use the calling thread's current GPU.
-  explicit CUDATransferContext(rmm::cuda_stream_view stream);
+  explicit CUDATransferContext(cuda::stream_ref stream);
   [[nodiscard]] GPUDeviceId device() const { return device_; }
-  [[nodiscard]] rmm::cuda_stream_view stream() const { return stream_; }
+  [[nodiscard]] cuda::stream_ref stream() const { return stream_; }
   [[nodiscard]] std::unique_ptr<TransferCompletion> completion() const override;
   void wait_on(TransferCompletion const& dependency) const override;
   void synchronize() const override;
 
  private:
   GPUDeviceId device_;
-  rmm::cuda_stream_view stream_;
+  cuda::stream_ref stream_;
 };
 
 /**

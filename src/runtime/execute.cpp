@@ -55,7 +55,7 @@ void validate_pipeline(std::span<Operator* const> pipeline)
 void process_chunk_from(std::span<Operator* const> pipeline,
                         std::size_t first_operator_idx,
                         std::unique_ptr<Table> table,
-                        rmm::cuda_stream_view stream,
+                        cuda::stream_ref stream,
                         rmm::device_async_resource_ref mr)
 {
   DBCOMPILER_EXPECTS(first_operator_idx < pipeline.size(),
@@ -80,7 +80,7 @@ void process_chunk_from(std::span<Operator* const> pipeline,
 // Drains and finalizes operators from source to sink. An operator's drained output passes through
 // the not-yet-drained suffix, so downstream state sees every upstream tail before it is closed.
 void drain_and_finalize(std::span<Operator* const> pipeline,
-                        rmm::cuda_stream_view stream,
+                        cuda::stream_ref stream,
                         rmm::device_async_resource_ref mr)
 {
   for (std::size_t op_idx = 0; op_idx < pipeline.size(); ++op_idx) {
@@ -190,7 +190,7 @@ class WorkerTeam {
 
 // Pulls the source until it reports finished, processing every emitted chunk.
 void run_pull_loop(std::span<Operator* const> pipeline,
-                   rmm::cuda_stream_view stream,
+                   cuda::stream_ref stream,
                    rmm::device_async_resource_ref mr)
 {
   while (execute_pipeline_chunk(pipeline, stream, mr)) {}
@@ -199,12 +199,12 @@ void run_pull_loop(std::span<Operator* const> pipeline,
 }  // namespace
 
 void drain_and_finalize_pipeline(std::span<Operator* const> pipeline,
-                                 rmm::cuda_stream_view stream,
+                                 cuda::stream_ref stream,
                                  rmm::device_async_resource_ref mr)
 { drain_and_finalize(pipeline, stream, mr); }
 
 bool execute_pipeline_chunk(std::span<Operator* const> pipeline,
-                            rmm::cuda_stream_view stream,
+                            cuda::stream_ref stream,
                             rmm::device_async_resource_ref mr)
 {
   std::unique_ptr<Table> table;
@@ -216,7 +216,7 @@ bool execute_pipeline_chunk(std::span<Operator* const> pipeline,
 }
 
 void execute_single_thread(std::span<Operator* const> pipeline,
-                           rmm::cuda_stream_view stream,
+                           cuda::stream_ref stream,
                            rmm::device_async_resource_ref mr)
 {
   DBCOMPILER_FUNC_RANGE();
@@ -268,7 +268,7 @@ void ExecutionWorkers::synchronize()
 
 void ExecutionWorkers::execute(std::span<Operator* const> pipeline,
                                SizeType num_threads,
-                               rmm::cuda_stream_view stream,
+                               cuda::stream_ref stream,
                                rmm::device_async_resource_ref mr)
 {
   DBCOMPILER_FUNC_RANGE();
@@ -276,18 +276,16 @@ void ExecutionWorkers::execute(std::span<Operator* const> pipeline,
   DBCOMPILER_EXPECTS(num_threads >= 1, "ExecutionWorkers: num_threads must be positive");
   CUDADeviceGuard const guard{device_};
   WorkerGroup const group{this, stream};
-  ExecutionWorkers::run(std::span{&group, 1},
-                        num_threads,
-                        [&](SizeType, SizeType, rmm::cuda_stream_view worker_stream) {
-                          run_pull_loop(pipeline, worker_stream, mr);
-                        });
+  ExecutionWorkers::run(
+    std::span{&group, 1}, num_threads, [&](SizeType, SizeType, cuda::stream_ref worker_stream) {
+      run_pull_loop(pipeline, worker_stream, mr);
+    });
   drain_and_finalize_pipeline(pipeline, stream, mr);
 }
 
-void ExecutionWorkers::run(
-  std::span<WorkerGroup const> groups,
-  SizeType num_threads,
-  std::function<void(SizeType, SizeType, rmm::cuda_stream_view)> const& task)
+void ExecutionWorkers::run(std::span<WorkerGroup const> groups,
+                           SizeType num_threads,
+                           std::function<void(SizeType, SizeType, cuda::stream_ref)> const& task)
 {
   DBCOMPILER_EXPECTS(!groups.empty() && num_threads >= groups.size(),
                      "ExecutionWorkers requires at least one thread per GPU");
@@ -316,7 +314,8 @@ void ExecutionWorkers::run(
       }
       workers.impl_->upstream_ready.record(groups[group_idx].upstream);
       for (SizeType worker_idx = 0; worker_idx < count; ++worker_idx) {
-        workers.impl_->upstream_ready.stream_wait(workers.impl_->streams[worker_idx].view());
+        workers.impl_->upstream_ready.stream_wait(
+          cuda::stream_ref{workers.impl_->streams[worker_idx]});
       }
     }
     std::vector<int> const allowed_cpus = current_cpu_affinity();
@@ -326,7 +325,7 @@ void ExecutionWorkers::run(
       ExecutionWorkers& workers = *groups[group_idx].workers;
       CUDADeviceGuard const guard{workers.device_};
       CPUAffinityGuard const affinity{workers.impl_->cpus, allowed_cpus};
-      rmm::cuda_stream_view const stream = workers.impl_->streams[local_idx].view();
+      cuda::stream_ref const stream{workers.impl_->streams[local_idx]};
       std::exception_ptr error;
       try {
         task(group_idx, local_idx, stream);
@@ -334,7 +333,7 @@ void ExecutionWorkers::run(
         error = std::current_exception();
       }
       try {
-        stream.synchronize();
+        stream.sync();
       } catch (...) {
         if (!error) { error = std::current_exception(); }
       }

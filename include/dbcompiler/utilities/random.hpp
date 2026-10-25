@@ -14,7 +14,7 @@
 
 #include <dbcompiler/types.hpp>
 
-#include <rmm/cuda_stream_view.hpp>
+#include <cuda/stream_ref>
 
 #include <cstdint>
 
@@ -34,6 +34,6 @@ namespace dbcompiler {
  * @param[in]  stream    CUDA stream on which the generator kernel is launched.
  */
 void generate_uniform_int32(
-  int32_t* out, SizeType num_rows, int32_t max_value, uint64_t seed, rmm::cuda_stream_view stream);
+  int32_t* out, SizeType num_rows, int32_t max_value, uint64_t seed, cuda::stream_ref stream);
 
 }  // namespace dbcompiler

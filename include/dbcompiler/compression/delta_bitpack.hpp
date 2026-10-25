@@ -16,8 +16,9 @@
 #include <dbcompiler/table/buffer.hpp>
 #include <dbcompiler/types.hpp>
 
-#include <rmm/cuda_stream_view.hpp>
 #include <rmm/resource_ref.hpp>
+
+#include <cuda/stream_ref>
 
 #include <cstddef>
 
@@ -86,7 +87,7 @@ constexpr std::size_t delta_bitpack_tail_pad = 16;
 template <typename T>
 [[nodiscard]] EncodedSequence encode_delta_bitpack(T const* d_values,
                                                    SizeType count,
-                                                   rmm::cuda_stream_view stream,
+                                                   cuda::stream_ref stream,
                                                    rmm::device_async_resource_ref mr);
 
 /**
@@ -117,7 +118,7 @@ template <typename T>
 [[nodiscard]] Buffer decode_delta_bitpack(void const* payload,
                                           DeltaBitpackMetadata metadata,
                                           SizeType count,
-                                          rmm::cuda_stream_view stream,
+                                          cuda::stream_ref stream,
                                           rmm::device_async_resource_ref mr);
 
 }  // namespace dbcompiler

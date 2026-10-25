@@ -18,11 +18,11 @@
 #include <dbcompiler/table/table.hpp>
 #include <dbcompiler/types.hpp>
 
-#include <rmm/cuda_stream_view.hpp>
 #include <rmm/device_buffer.hpp>
 #include <rmm/resource_ref.hpp>
 
 #include <cuda.h>
+#include <cuda/stream_ref>
 
 #include <cstddef>
 #include <memory>
@@ -187,7 +187,7 @@ class ReduceOperator : public Operator, public ResultSink {
   ReduceOperator(ReduceCodeContainer const* code,
                  SizeType agg_state_size,
                  std::vector<DataType> output_column_types,
-                 rmm::cuda_stream_view stream,
+                 cuda::stream_ref stream,
                  rmm::device_async_resource_ref mr,
                  SizeType tile_rows = reduce_default_tile_rows);
 
@@ -205,7 +205,7 @@ class ReduceOperator : public Operator, public ResultSink {
    */
   OperatorState execute(std::unique_ptr<Table> input,
                         std::unique_ptr<Table>& output,
-                        rmm::cuda_stream_view stream,
+                        cuda::stream_ref stream,
                         rmm::device_async_resource_ref mr) override;
 
   /**
@@ -222,7 +222,7 @@ class ReduceOperator : public Operator, public ResultSink {
    * @param[in] stream CUDA stream on which the extract kernel is launched
    * @param[in] mr     Device memory resource used to allocate the result table
    */
-  void finalize(rmm::cuda_stream_view stream, rmm::device_async_resource_ref mr) override;
+  void finalize(cuda::stream_ref stream, rmm::device_async_resource_ref mr) override;
 
   /**
    * @brief Releases the one-row result table produced by `finalize()`.
@@ -235,7 +235,7 @@ class ReduceOperator : public Operator, public ResultSink {
  private:
   void launch(std::unique_ptr<Table> input,
               SizeType num_rows,
-              rmm::cuda_stream_view stream,
+              cuda::stream_ref stream,
               rmm::device_async_resource_ref mr);
 
   ReduceCodeContainer const* code_;

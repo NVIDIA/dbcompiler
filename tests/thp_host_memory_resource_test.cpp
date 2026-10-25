@@ -34,8 +34,9 @@ TEST(THPHostMemoryResourceTest, AllocationUsesStrictCpuNumaPolicy)
 
   dbcompiler::THPHostMemoryResource memory_resource{static_cast<std::size_t>(system_page_size)};
   rmm::device_async_resource_ref memory_resource_ref{memory_resource};
-  rmm::device_buffer allocation{
-    static_cast<std::size_t>(system_page_size), rmm::cuda_stream_default, memory_resource_ref};
+  rmm::device_buffer allocation{static_cast<std::size_t>(system_page_size),
+                                cuda::stream_ref{cudaStream_t{nullptr}},
+                                memory_resource_ref};
 
   int policy_mode = -1;
   long const policy_status =

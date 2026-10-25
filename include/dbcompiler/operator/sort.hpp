@@ -19,10 +19,10 @@
 #include <dbcompiler/table/table.hpp>
 #include <dbcompiler/types.hpp>
 
-#include <rmm/cuda_stream_view.hpp>
 #include <rmm/resource_ref.hpp>
 
 #include <cuda.h>
+#include <cuda/stream_ref>
 
 #include <memory>
 #include <mutex>
@@ -102,7 +102,7 @@ class SortOperator : public Operator {
    */
   OperatorState execute(std::unique_ptr<Table> input,
                         std::unique_ptr<Table>& output,
-                        rmm::cuda_stream_view stream,
+                        cuda::stream_ref stream,
                         rmm::device_async_resource_ref mr) override;
 
  private:
@@ -142,7 +142,7 @@ class GlobalSortOperator : public Operator, public ResultSink {
    */
   OperatorState execute(std::unique_ptr<Table> input,
                         std::unique_ptr<Table>& output,
-                        rmm::cuda_stream_view stream,
+                        cuda::stream_ref stream,
                         rmm::device_async_resource_ref mr) override;
 
   /**
@@ -153,7 +153,7 @@ class GlobalSortOperator : public Operator, public ResultSink {
    * @param[in] stream CUDA stream on which concatenation and the sort kernel are launched.
    * @param[in] mr     Device memory resource used for temporary and result allocations.
    */
-  void finalize(rmm::cuda_stream_view stream, rmm::device_async_resource_ref mr) override;
+  void finalize(cuda::stream_ref stream, rmm::device_async_resource_ref mr) override;
 
   /**
    * @brief Releases the sorted result table produced by finalize().
@@ -222,7 +222,7 @@ class PrecompiledSortOperator : public Operator {
    */
   OperatorState execute(std::unique_ptr<Table> input,
                         std::unique_ptr<Table>& output,
-                        rmm::cuda_stream_view stream,
+                        cuda::stream_ref stream,
                         rmm::device_async_resource_ref mr) override;
 
  private:
@@ -261,7 +261,7 @@ class PrecompiledGlobalSortOperator : public Operator, public ResultSink {
    */
   OperatorState execute(std::unique_ptr<Table> input,
                         std::unique_ptr<Table>& output,
-                        rmm::cuda_stream_view stream,
+                        cuda::stream_ref stream,
                         rmm::device_async_resource_ref mr) override;
 
   /**
@@ -272,7 +272,7 @@ class PrecompiledGlobalSortOperator : public Operator, public ResultSink {
    * @param[in] stream CUDA stream on which concatenation and the sort are launched.
    * @param[in] mr     Device memory resource used for temporary and result allocations.
    */
-  void finalize(rmm::cuda_stream_view stream, rmm::device_async_resource_ref mr) override;
+  void finalize(cuda::stream_ref stream, rmm::device_async_resource_ref mr) override;
 
   /**
    * @brief Releases the sorted result table produced by finalize().

@@ -65,7 +65,6 @@ the gather first becomes slower than full decode) is reported per ordering and p
 #include <dbcompiler/utilities/memory.hpp>
 #include <dbcompiler/utilities/parquet_loader.hpp>
 
-#include <rmm/cuda_stream_view.hpp>
 #include <rmm/device_buffer.hpp>
 #include <rmm/device_scalar.hpp>
 #include <rmm/device_uvector.hpp>
@@ -75,6 +74,7 @@ the gather first becomes slower than full decode) is reported per ordering and p
 #include <cub/block/block_scan.cuh>
 #include <cub/device/device_run_length_encode.cuh>
 #include <cub/device/device_scan.cuh>
+#include <cuda/stream_ref>
 #include <cuda_runtime.h>
 #include <thrust/scan.h>
 #include <thrust/sequence.h>
@@ -140,19 +140,19 @@ __device__ inline long long rle_run_value(void const* blob, unsigned int run_idx
 // fields -- num_runs to size arrays and launch grids, and the section byte offsets to reach the
 // run_lengths / run_values / run_offsets sections directly -- so they are copied straight from
 // their header slots.
-SizeType read_header_u32(void const* blob, unsigned int field_offset, rmm::cuda_stream_view stream)
+SizeType read_header_u32(void const* blob, unsigned int field_offset, cuda::stream_ref stream)
 {
   SizeType value = 0;
   DBCOMPILER_CUDA_TRY(cudaMemcpyAsync(&value,
                                       static_cast<unsigned char const*>(blob) + field_offset,
                                       sizeof(SizeType),
                                       cudaMemcpyDeviceToHost,
-                                      stream.value()));
-  stream.synchronize();
+                                      stream.get()));
+  stream.sync();
   return value;
 }
 
-SizeType read_num_runs(void const* blob, rmm::cuda_stream_view stream)
+SizeType read_num_runs(void const* blob, cuda::stream_ref stream)
 { return read_header_u32(blob, rle_num_runs_offset, stream); }
 
 // ------------------------------------------------------------------------------------------------
@@ -216,7 +216,7 @@ __global__ void length_anchor_kernel(SizeType const* full_offsets,
 // paths, so the timed length gather sees the same blob it always did.
 std::unique_ptr<rmm::device_buffer> encode_rle_length(int64_t const* d_values,
                                                       SizeType num_rows,
-                                                      rmm::cuda_stream_view stream,
+                                                      cuda::stream_ref stream,
                                                       rmm::device_async_resource_ref mr)
 {
   DBCOMPILER_EXPECTS(num_rows > 0, "encode_rle_length: num_rows must be positive");
@@ -232,7 +232,8 @@ std::unique_ptr<rmm::device_buffer> encode_rle_length(int64_t const* d_values,
   // 1. Run-length-encode the column into scratch sized for the worst case (all rows distinct).
   rmm::device_uvector<int64_t> run_values_scratch(num_rows, stream, mr);
   rmm::device_uvector<SizeType> run_lengths_scratch(num_rows, stream, mr);
-  rmm::device_scalar<SizeType> num_runs_scalar(0, stream, mr);
+  rmm::device_scalar<SizeType> num_runs_scalar =
+    dbcompiler::zeroed_device_scalar<SizeType>(stream, mr);
   run_cub([&](void* d_temp, std::size_t& temp_bytes) {
     return cub::DeviceRunLengthEncode::Encode(d_temp,
                                               temp_bytes,
@@ -241,7 +242,7 @@ std::unique_ptr<rmm::device_buffer> encode_rle_length(int64_t const* d_values,
                                               run_lengths_scratch.data(),
                                               num_runs_scalar.data(),
                                               num_rows,
-                                              stream.value());
+                                              stream.get());
   });
 
   SizeType const num_runs  = num_runs_scalar.value(stream);  // syncs the stream
@@ -263,18 +264,14 @@ std::unique_ptr<rmm::device_buffer> encode_rle_length(int64_t const* d_values,
   // 3. Exclusive prefix sum of the run lengths, sampled into the per-warp anchors.
   rmm::device_uvector<SizeType> full_offsets(num_runs, stream, mr);
   run_cub([&](void* d_temp, std::size_t& temp_bytes) {
-    return cub::DeviceScan::ExclusiveSum(d_temp,
-                                         temp_bytes,
-                                         run_lengths_scratch.data(),
-                                         full_offsets.data(),
-                                         num_runs,
-                                         stream.value());
+    return cub::DeviceScan::ExclusiveSum(
+      d_temp, temp_bytes, run_lengths_scratch.data(), full_offsets.data(), num_runs, stream.get());
   });
 
   rmm::device_uvector<SizeType> warp_start_row(static_cast<std::size_t>(num_warps) + 1, stream, mr);
   SizeType const anchor_grid =
     dbcompiler::divide_round_up(num_warps + 1, static_cast<SizeType>(anchor_block_size));
-  length_anchor_kernel<<<anchor_grid, anchor_block_size, 0, stream.value()>>>(
+  length_anchor_kernel<<<anchor_grid, anchor_block_size, 0, stream.get()>>>(
     full_offsets.data(), num_warps, dbcompiler::rle_runs_per_warp, num_rows, warp_start_row.data());
   DBCOMPILER_CUDA_TRY(cudaGetLastError());
 
@@ -297,23 +294,23 @@ std::unique_ptr<rmm::device_buffer> encode_rle_length(int64_t const* d_values,
               sizeof(uint32_t));
 
   auto* const blob_bytes = static_cast<unsigned char*>(blob->data());
-  cudaMemcpyAsync(blob_bytes, header.data(), header.size(), cudaMemcpyHostToDevice, stream.value());
+  cudaMemcpyAsync(blob_bytes, header.data(), header.size(), cudaMemcpyHostToDevice, stream.get());
   cudaMemcpyAsync(blob_bytes + run_values_offset,
                   run_values_scratch.data(),
                   run_values_bytes,
                   cudaMemcpyDeviceToDevice,
-                  stream.value());
+                  stream.get());
   cudaMemcpyAsync(blob_bytes + run_lengths_offset,
                   run_lengths_scratch.data(),
                   run_lengths_bytes,
                   cudaMemcpyDeviceToDevice,
-                  stream.value());
+                  stream.get());
   cudaMemcpyAsync(blob_bytes + warp_start_row_offset,
                   warp_start_row.data(),
                   warp_start_row_bytes,
                   cudaMemcpyDeviceToDevice,
-                  stream.value());
-  stream.synchronize();
+                  stream.get());
+  stream.sync();
   return blob;
 }
 
@@ -364,7 +361,7 @@ __global__ void length_gather_kernel(void const* blob,
 std::unique_ptr<rmm::device_buffer> length_gather(void const* blob,
                                                   SizeType const* row_indices,
                                                   SizeType count,
-                                                  rmm::cuda_stream_view stream,
+                                                  cuda::stream_ref stream,
                                                   rmm::device_async_resource_ref mr)
 {
   auto out = std::make_unique<rmm::device_buffer>(
@@ -372,7 +369,7 @@ std::unique_ptr<rmm::device_buffer> length_gather(void const* blob,
   if (count == 0) { return out; }
   SizeType const grid =
     dbcompiler::divide_round_up(count, static_cast<SizeType>(gather_block_size));
-  length_gather_kernel<<<grid, gather_block_size, 0, stream.value()>>>(
+  length_gather_kernel<<<grid, gather_block_size, 0, stream.get()>>>(
     blob, row_indices, count, static_cast<int64_t*>(out->data()));
   DBCOMPILER_CUDA_TRY(cudaGetLastError());
   return out;
@@ -400,7 +397,7 @@ struct RunMarkerOp {
 std::unique_ptr<rmm::device_buffer> generate_synthetic_rle(SizeType num_rows,
                                                            double mean_run_len,
                                                            uint64_t seed,
-                                                           rmm::cuda_stream_view stream,
+                                                           cuda::stream_ref stream,
                                                            rmm::device_async_resource_ref mr)
 {
   DBCOMPILER_EXPECTS(num_rows > 0, "generate_synthetic_rle: num_rows must be positive");
@@ -489,13 +486,13 @@ __global__ void fused_decode_kernel(void const* blob,
 std::unique_ptr<rmm::device_buffer> full_decode_rle(void const* blob,
                                                     SizeType num_runs,
                                                     SizeType num_rows,
-                                                    rmm::cuda_stream_view stream,
+                                                    cuda::stream_ref stream,
                                                     rmm::device_async_resource_ref mr)
 {
   auto out = std::make_unique<rmm::device_buffer>(
     static_cast<std::size_t>(num_rows) * sizeof(int64_t), stream, mr);
   SizeType const num_warps = dbcompiler::divide_round_up(num_runs, dbcompiler::rle_runs_per_warp);
-  fused_decode_kernel<<<num_warps, decode_block_size, 0, stream.value()>>>(
+  fused_decode_kernel<<<num_warps, decode_block_size, 0, stream.get()>>>(
     blob, num_runs, num_warps, static_cast<int64_t*>(out->data()));
   DBCOMPILER_CUDA_TRY(cudaGetLastError());
   return out;
@@ -518,7 +515,7 @@ std::unique_ptr<rmm::device_buffer> full_decode_rle(void const* blob,
 std::unique_ptr<rmm::device_buffer> build_offset_blob(void const* blob,
                                                       SizeType num_runs,
                                                       SizeType num_rows,
-                                                      rmm::cuda_stream_view stream,
+                                                      cuda::stream_ref stream,
                                                       rmm::device_async_resource_ref mr)
 {
   SizeType const src_run_values_offset =
@@ -548,22 +545,19 @@ std::unique_ptr<rmm::device_buffer> build_offset_blob(void const* blob,
   std::array<SizeType, 3> const header = {
     num_runs, static_cast<SizeType>(values_offset), static_cast<SizeType>(offsets_offset)};
   DBCOMPILER_CUDA_TRY(
-    cudaMemcpyAsync(base, header.data(), sizeof(header), cudaMemcpyHostToDevice, stream.value()));
+    cudaMemcpyAsync(base, header.data(), sizeof(header), cudaMemcpyHostToDevice, stream.get()));
   DBCOMPILER_CUDA_TRY(cudaMemcpyAsync(
-    base + values_offset, src_run_values, values_bytes, cudaMemcpyDeviceToDevice, stream.value()));
+    base + values_offset, src_run_values, values_bytes, cudaMemcpyDeviceToDevice, stream.get()));
 
   // run_offsets = exclusive prefix sum of the source run lengths; trailing sentinel = num_rows (the
   // upper bound for the gather's binary search).
   SizeType* const dst_run_offsets = reinterpret_cast<SizeType*>(base + offsets_offset);
   thrust::exclusive_scan(
     rmm::exec_policy(stream, mr), src_run_lengths, src_run_lengths + num_runs, dst_run_offsets);
-  DBCOMPILER_CUDA_TRY(cudaMemcpyAsync(dst_run_offsets + num_runs,
-                                      &num_rows,
-                                      sizeof(SizeType),
-                                      cudaMemcpyHostToDevice,
-                                      stream.value()));
+  DBCOMPILER_CUDA_TRY(cudaMemcpyAsync(
+    dst_run_offsets + num_runs, &num_rows, sizeof(SizeType), cudaMemcpyHostToDevice, stream.get()));
 
-  stream.synchronize();  // header/sentinel come from host stack vars; keep them alive until done
+  stream.sync();  // header/sentinel come from host stack vars; keep them alive until done
   return offset_blob;
 }
 
@@ -602,7 +596,7 @@ std::unique_ptr<rmm::device_buffer> offset_gather(SizeType const* run_offsets,
                                                   int64_t const* run_values,
                                                   SizeType const* row_indices,
                                                   SizeType count,
-                                                  rmm::cuda_stream_view stream,
+                                                  cuda::stream_ref stream,
                                                   rmm::device_async_resource_ref mr)
 {
   auto out = std::make_unique<rmm::device_buffer>(
@@ -610,7 +604,7 @@ std::unique_ptr<rmm::device_buffer> offset_gather(SizeType const* run_offsets,
   if (count == 0) { return out; }
   SizeType const grid =
     dbcompiler::divide_round_up(count, static_cast<SizeType>(gather_block_size));
-  offset_gather_kernel<<<grid, gather_block_size, 0, stream.value()>>>(
+  offset_gather_kernel<<<grid, gather_block_size, 0, stream.get()>>>(
     run_offsets, num_runs, run_values, row_indices, count, static_cast<int64_t*>(out->data()));
   DBCOMPILER_CUDA_TRY(cudaGetLastError());
   return out;
@@ -619,7 +613,7 @@ std::unique_ptr<rmm::device_buffer> offset_gather(SizeType const* run_offsets,
 // Runs `op` a few times for warmup, then times it `reps` times with CUDA events and returns the
 // fastest sample in milliseconds. `op` must enqueue all its work on `stream`.
 template <typename Fn>
-double time_op_min_ms(int warmup, int reps, rmm::cuda_stream_view stream, Fn&& op)
+double time_op_min_ms(int warmup, int reps, cuda::stream_ref stream, Fn&& op)
 {
   dbcompiler::CudaEvent start{cudaEventDefault};
   dbcompiler::CudaEvent stop{cudaEventDefault};
@@ -627,7 +621,7 @@ double time_op_min_ms(int warmup, int reps, rmm::cuda_stream_view stream, Fn&& o
   for (int warmup_idx = 0; warmup_idx < warmup; ++warmup_idx) {
     op();
   }
-  stream.synchronize();
+  stream.sync();
 
   double best_ms = std::numeric_limits<double>::infinity();
   for (int rep_idx = 0; rep_idx < reps; ++rep_idx) {
@@ -684,7 +678,7 @@ template <typename GatherFn>
 bool verify_decode(int64_t const* full_decoded,
                    SizeType num_rows,
                    uint64_t seed,
-                   rmm::cuda_stream_view stream,
+                   cuda::stream_ref stream,
                    rmm::device_async_resource_ref mr,
                    GatherFn&& gather)
 {
@@ -701,7 +695,7 @@ bool verify_decode(int64_t const* full_decoded,
                                       sample_rows.data(),
                                       static_cast<std::size_t>(sample_count) * sizeof(SizeType),
                                       cudaMemcpyHostToDevice,
-                                      stream.value()));
+                                      stream.get()));
 
   auto gathered = gather(d_sample_rows.data(), sample_count);
 
@@ -720,13 +714,13 @@ bool verify_decode(int64_t const* full_decoded,
                                       gathered->data(),
                                       static_cast<std::size_t>(sample_count) * sizeof(int64_t),
                                       cudaMemcpyDeviceToHost,
-                                      stream.value()));
+                                      stream.get()));
   DBCOMPILER_CUDA_TRY(cudaMemcpyAsync(host_full.data(),
                                       full_sample.data(),
                                       static_cast<std::size_t>(sample_count) * sizeof(int64_t),
                                       cudaMemcpyDeviceToHost,
-                                      stream.value()));
-  stream.synchronize();
+                                      stream.get()));
+  stream.sync();
 
   return host_gathered == host_full;
 }
@@ -770,15 +764,15 @@ int main(int argc, char** argv)
 
   DBCOMPILER_CUDA_TRY(cudaFree(nullptr));
 
-  rmm::cuda_stream_view stream = rmm::cuda_stream_default;
+  cuda::stream_ref stream{cudaStream_t{nullptr}};
   std::size_t free_bytes       = 0;
   std::size_t total_bytes      = 0;
   DBCOMPILER_CUDA_TRY(cudaMemGetInfo(&free_bytes, &total_bytes));
   constexpr std::size_t pool_alignment = 256;
   std::size_t const pool_size          = dbcompiler::align_up(
     dbcompiler::divide_round_up(total_bytes * 9, std::size_t{10}), pool_alignment);
-  dbcompiler::CappedCudaAsyncMemoryResource pool_mr{pool_size};
-  rmm::device_async_resource_ref mr{&pool_mr};
+  dbcompiler::CudaAsyncMemoryResource pool_mr{pool_size};
+  rmm::device_async_resource_ref mr{pool_mr};
 
   using dbcompiler::DataType;
 
@@ -919,14 +913,14 @@ int main(int argc, char** argv)
                                         permutation.data(),
                                         static_cast<std::size_t>(count) * sizeof(SizeType),
                                         cudaMemcpyHostToDevice,
-                                        stream.value()));
+                                        stream.get()));
 
     rmm::device_uvector<SizeType> sequential_indices(count, stream, mr);
     DBCOMPILER_CUDA_TRY(cudaMemcpyAsync(sequential_indices.data(),
                                         random_indices.data(),
                                         static_cast<std::size_t>(count) * sizeof(SizeType),
                                         cudaMemcpyDeviceToDevice,
-                                        stream.value()));
+                                        stream.get()));
     thrust::sort(
       rmm::exec_policy(stream, mr), sequential_indices.data(), sequential_indices.data() + count);
 

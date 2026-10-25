@@ -15,10 +15,11 @@
 #include <dbcompiler/compression/encoded_sequence.hpp>
 #include <dbcompiler/types.hpp>
 
-#include <rmm/cuda_stream_view.hpp>
 #include <rmm/device_buffer.hpp>
 #include <rmm/device_uvector.hpp>
 #include <rmm/resource_ref.hpp>
+
+#include <cuda/stream_ref>
 
 #include <cstddef>
 #include <cstdint>
@@ -86,7 +87,7 @@ constexpr SizeType rle_direct_decode_row_share_percent = 40;
 template <typename T>
 EncodedSequence encode_rle(T const* d_values,
                            SizeType num_rows,
-                           rmm::cuda_stream_view stream,
+                           cuda::stream_ref stream,
                            rmm::device_async_resource_ref mr);
 
 /**
@@ -109,7 +110,7 @@ rmm::device_uvector<SizeType> gather_rle_run_indices(SizeType const* run_ends,
                                                      unsigned int num_runs,
                                                      SizeType const* row_indices,
                                                      SizeType count,
-                                                     rmm::cuda_stream_view stream,
+                                                     cuda::stream_ref stream,
                                                      rmm::device_async_resource_ref mr);
 
 /**
@@ -132,7 +133,7 @@ template <typename T>
                                 T const* run_values,
                                 SizeType num_runs,
                                 SizeType num_rows,
-                                rmm::cuda_stream_view stream,
+                                cuda::stream_ref stream,
                                 rmm::device_async_resource_ref mr);
 
 }  // namespace dbcompiler

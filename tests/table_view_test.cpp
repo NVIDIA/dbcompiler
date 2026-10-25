@@ -119,7 +119,7 @@ TEST_F(TableViewTest, ComposingFoldsCompressedCodesIntoADenseList)
   // way the fold leaves one dense list over the untouched dictionary.
   using MakeDictColumn = std::unique_ptr<Column> (*)(std::vector<int32_t> const&,
                                                      std::vector<SizeType> const&,
-                                                     rmm::cuda_stream_view,
+                                                     cuda::stream_ref,
                                                      rmm::device_async_resource_ref);
   for (MakeDictColumn const make_dict_column :
        {&make_dict_for_bitpack_int32_column, &make_dict_delta_bitpack_int32_column}) {

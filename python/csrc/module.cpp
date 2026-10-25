@@ -89,29 +89,26 @@ using dbcompiler::SizeType;
 // per-device default. Use the runtime-owned resource so any retained buffers outlive this scope.
 // The mutex serializes Session loaders; unrelated RMM users must not change or use the defaults
 // concurrently with loading.
+// Making the runtime pool the permanent default is the obvious alternative, but RMM's default is a
+// process-wide setting.
 std::mutex parquet_default_resource_mutex;
 
 class ScopedParquetResource {
  public:
   explicit ScopedParquetResource(dbcompiler::GPURuntime const& runtime)
     : device_{runtime.device().value},
-      previous_pointer_{rmm::mr::get_per_device_resource(device_)},
-      previous_reference_{rmm::mr::get_per_device_resource_ref(device_)}
-  { rmm::mr::set_per_device_resource(device_, runtime.mr_ptr()); }
-
-  ~ScopedParquetResource()
+      previous_{rmm::mr::set_per_device_resource(device_, runtime.mr())}
   {
-    rmm::mr::set_per_device_resource(device_, previous_pointer_);
-    rmm::mr::set_per_device_resource_ref(device_, previous_reference_);
   }
+
+  ~ScopedParquetResource() { rmm::mr::set_per_device_resource(device_, std::move(previous_)); }
 
   ScopedParquetResource(ScopedParquetResource const&)            = delete;
   ScopedParquetResource& operator=(ScopedParquetResource const&) = delete;
 
  private:
   rmm::cuda_device_id device_;
-  rmm::mr::device_memory_resource* previous_pointer_;
-  rmm::device_async_resource_ref previous_reference_;
+  cuda::mr::any_resource<cuda::mr::device_accessible> previous_;
 };
 
 /// Shared-ptr wrapper so the immutable expression AST crosses the binding boundary without
@@ -212,7 +209,7 @@ class Session {
  public:
   Session(int32_t pool_percent_of_total_memory,
           int32_t device_cache_percent_of_pool,
-          std::optional<bool> use_rmm_pool,
+          dbcompiler::DevicePoolKind pool_kind,
           std::optional<std::vector<int>> const& gpus,
           SizeType compile_threads)
   {
@@ -227,7 +224,7 @@ class Session {
       devices.push_back(dbcompiler::GPUDeviceId{device});
     }
     dbcompiler::GPURuntimeOptions const options{
-      pool_percent_of_total_memory, device_cache_percent_of_pool, use_rmm_pool};
+      pool_percent_of_total_memory, device_cache_percent_of_pool, pool_kind};
     resources_ = std::shared_ptr<SessionResources>{
       new SessionResources{dbcompiler::GPURuntime::create_group(devices, options), compile_threads},
       [](SessionResources* resources) {
@@ -1189,16 +1186,21 @@ NB_MODULE(_native, m)
     "keys"_a);
 
   // ----------------------------------------------------------------------------- Session / query
+  nb::enum_<dbcompiler::DevicePoolKind>(m, "DevicePoolKind")
+    .value("AUTOMATIC", dbcompiler::DevicePoolKind::automatic)
+    .value("RMM", dbcompiler::DevicePoolKind::rmm)
+    .value("CUDA_ASYNC", dbcompiler::DevicePoolKind::cuda_async);
+
   nb::class_<Session>(m, "Session")
     // A compile_threads of zero uses one compile thread per hardware thread.
     .def(nb::init<int32_t,
                   int32_t,
-                  std::optional<bool>,
+                  dbcompiler::DevicePoolKind,
                   std::optional<std::vector<int>> const&,
                   SizeType>(),
          "pool_percent_of_total_memory"_a = 90,
          "device_cache_percent_of_pool"_a = 80,
-         "use_rmm_pool"_a.none()          = nb::none(),
+         "pool_kind"_a                    = dbcompiler::DevicePoolKind::automatic,
          "gpus"_a.none()                  = nb::none(),
          "compile_threads"_a              = 0)
     .def_prop_ro("gpus", &Session::gpus)

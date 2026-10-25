@@ -22,13 +22,13 @@
 #include <dbcompiler/runtime/thp_host_memory_resource.hpp>
 #include <dbcompiler/runtime/topology.hpp>
 #include <dbcompiler/types.hpp>
+#include <dbcompiler/utilities/memory.hpp>
 
 #include <cudf/column/column_factories.hpp>
 #include <cudf/io/parquet.hpp>
 #include <cudf/table/table.hpp>
 
 #include <rmm/device_buffer.hpp>
-#include <rmm/mr/pool_memory_resource.hpp>
 
 #include <cuda_runtime.h>
 
@@ -80,7 +80,7 @@ class DriverParquetTest : public dbcompiler::test::TestWithRmm {
 template <typename ValueType>
 void write_standard_parquet(std::string const& path,
                             std::vector<ValueType> const& values,
-                            rmm::cuda_stream_view stream,
+                            cuda::stream_ref stream,
                             cudf::data_type type           = cudf::data_type{cudf::type_id::INT32},
                             cudf::size_type row_group_rows = 512,
                             std::map<std::string, std::string> user_metadata = {})
@@ -91,8 +91,8 @@ void write_standard_parquet(std::string const& path,
                                       values.data(),
                                       values.size() * sizeof(ValueType),
                                       cudaMemcpyHostToDevice,
-                                      stream.value()));
-  stream.synchronize();
+                                      stream.get()));
+  stream.sync();
 
   std::vector<std::unique_ptr<cudf::column>> columns;
   columns.push_back(std::move(column));
@@ -111,7 +111,7 @@ void write_standard_parquet(std::string const& path,
 
 void write_standard_string_parquet(std::string const& path,
                                    std::vector<std::string> const& values,
-                                   rmm::cuda_stream_view stream)
+                                   cuda::stream_ref stream)
 {
   cudf::size_type const num_rows = static_cast<cudf::size_type>(values.size());
   std::vector<int32_t> offsets(values.size() + 1, 0);
@@ -131,7 +131,7 @@ void write_standard_string_parquet(std::string const& path,
                                    0);
   std::unique_ptr<cudf::column> column = cudf::make_strings_column(
     num_rows, std::move(offsets_column), std::move(chars_buffer), 0, rmm::device_buffer{});
-  stream.synchronize();
+  stream.sync();
 
   std::vector<std::unique_ptr<cudf::column>> columns;
   columns.push_back(std::move(column));
@@ -163,8 +163,7 @@ TEST_F(DriverParquetTest, RoundTripsFixedWidthBitsAcrossCascadedChunksAndPages)
   auto const home = MachineTopology::discover().host_node(GPUDeviceId{device});
   ASSERT_TRUE(home.has_value());
   THPHostMemoryResource pinned_mr{*home, std::size_t{2} << 20, true};
-  rmm::mr::pool_memory_resource<THPHostMemoryResource> staging_pool{&pinned_mr,
-                                                                    std::size_t{1} << 20};
+  HostDevicePoolMemoryResource staging_pool{pinned_mr, std::size_t{1} << 20};
 
   auto check_round_trip = [&]<typename WordType>(std::vector<WordType> const& edge_bits,
                                                  cudf::type_id cudf_type,
@@ -277,15 +276,14 @@ TEST_F(DriverParquetTest, DispatchesFileScanAtExecutionAndUsesMultipleWorkers)
   auto const home = MachineTopology::discover().host_node(GPUDeviceId{device});
   ASSERT_TRUE(home.has_value());
   THPHostMemoryResource pinned_mr{*home, std::size_t{2} << 20, true};
-  rmm::mr::pool_memory_resource<THPHostMemoryResource> staging_pool{&pinned_mr,
-                                                                    std::size_t{1} << 20};
+  HostDevicePoolMemoryResource staging_pool{pinned_mr, std::size_t{1} << 20};
   ExecuteOptions options;
   options.num_threads = 4;
   options.staging_mr.emplace(staging_pool);
 
   for (int run_idx = 0; run_idx < 2; ++run_idx) {
     std::unique_ptr<Table> result = query.execute(execution_catalog, stream(), mr(), options);
-    stream().synchronize();
+    stream().sync();
     ASSERT_NE(result, nullptr);
     ASSERT_EQ(result->num_rows(), 1u);
     ASSERT_EQ(result->num_columns(), 1u);
@@ -334,8 +332,7 @@ TEST_F(DriverParquetTest, UsesStrictTenPercentDictionaryThresholdAndGathersFixed
   auto const home = MachineTopology::discover().host_node(GPUDeviceId{device});
   ASSERT_TRUE(home.has_value());
   THPHostMemoryResource pinned_mr{*home, std::size_t{2} << 20, true};
-  rmm::mr::pool_memory_resource<THPHostMemoryResource> staging_pool{&pinned_mr,
-                                                                    std::size_t{1} << 20};
+  HostDevicePoolMemoryResource staging_pool{pinned_mr, std::size_t{1} << 20};
   ParquetScanOperator scan{&below_catalog, "values", {0}, staging_pool};
   std::unique_ptr<Table> output;
   EXPECT_EQ(scan.execute(nullptr, output, stream(), mr()), OperatorState::finished);
@@ -375,8 +372,7 @@ TEST_F(DriverParquetTest, DictionaryStringCharsUseSnappyAndScanReturnsGatheredVa
   auto const home = MachineTopology::discover().host_node(GPUDeviceId{device});
   ASSERT_TRUE(home.has_value());
   THPHostMemoryResource pinned_mr{*home, std::size_t{2} << 20, true};
-  rmm::mr::pool_memory_resource<THPHostMemoryResource> staging_pool{&pinned_mr,
-                                                                    std::size_t{1} << 20};
+  HostDevicePoolMemoryResource staging_pool{pinned_mr, std::size_t{1} << 20};
   ParquetScanOperator scan{&catalog, "strings", {0}, staging_pool};
   std::vector<std::string> decoded;
   while (true) {

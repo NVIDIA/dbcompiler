@@ -235,7 +235,7 @@ std::unique_ptr<Table> make_input(SizeType num_rows,
                                   SizeType num_columns,
                                   Distribution distribution,
                                   Options const& options,
-                                  rmm::cuda_stream_view stream,
+                                  cuda::stream_ref stream,
                                   rmm::device_async_resource_ref mr)
 {
   rmm::device_uvector<int32_t> random_values(num_rows, stream, mr);
@@ -248,7 +248,7 @@ std::unique_ptr<Table> make_input(SizeType num_rows,
     if (num_rows > 0) {
       SizeType const grid_size =
         std::min(dbcompiler::divide_round_up(num_rows, block_size), max_grid_size);
-      initialize_column_kernel<<<grid_size, block_size, 0, stream.value()>>>(
+      initialize_column_kernel<<<grid_size, block_size, 0, stream.get()>>>(
         static_cast<int64_t*>(column->mutable_data()),
         random_values.data(),
         num_rows,
@@ -258,14 +258,14 @@ std::unique_ptr<Table> make_input(SizeType num_rows,
     }
     columns.push_back(std::move(column));
   }
-  stream.synchronize();
+  stream.sync();
   return std::make_unique<Table>(num_rows, std::move(columns));
 }
 
 struct Workspace {
   Workspace(SizeType rows,
             SizeType partitions,
-            rmm::cuda_stream_view stream,
+            cuda::stream_ref stream,
             rmm::device_async_resource_ref mr)
     : num_rows{rows},
       num_partitions{partitions},
@@ -293,12 +293,12 @@ void launch_metadata(HashPartitionCodeContainer const& code,
                      ColumnLayoutResult& layout,
                      Workspace& workspace,
                      SizeType preload_rows,
-                     rmm::cuda_stream_view stream)
+                     cuda::stream_ref stream)
 {
   DBCOMPILER_CUDA_TRY(cudaMemsetAsync(workspace.partition_counts.data(),
                                       0,
                                       workspace.partition_counts.size() * sizeof(SizeType),
-                                      stream.value()));
+                                      stream.get()));
   if (workspace.num_rows == 0) { return; }
   DBCOMPILER_EXPECTS(layout.tile_buffer_bytes <= code.max_dynamic_smem_bytes(),
                      "Hash preload exceeds the shared-memory limit");
@@ -325,7 +325,7 @@ void launch_metadata(HashPartitionCodeContainer const& code,
                                    1,
                                    1,
                                    static_cast<unsigned int>(layout.tile_buffer_bytes),
-                                   stream.value(),
+                                   stream.get(),
                                    arguments,
                                    nullptr));
 }
@@ -428,15 +428,17 @@ void validate_output(Table const& input,
                      std::vector<SizeType> const& counts,
                      Distribution distribution,
                      OutputState const& state,
-                     rmm::cuda_stream_view stream,
+                     cuda::stream_ref stream,
                      rmm::device_async_resource_ref mr)
 {
-  rmm::device_scalar<unsigned int> failure(0u, stream, mr);
-  rmm::device_scalar<unsigned int> hot_count(0u, stream, mr);
+  rmm::device_scalar<unsigned int> failure =
+    dbcompiler::zeroed_device_scalar<unsigned int>(stream, mr);
+  rmm::device_scalar<unsigned int> hot_count =
+    dbcompiler::zeroed_device_scalar<unsigned int>(stream, mr);
   rmm::device_uvector<unsigned int> occurrences(input.num_rows(), stream, mr);
   if (input.num_rows() > 0) {
     DBCOMPILER_CUDA_TRY(cudaMemsetAsync(
-      occurrences.data(), 0, occurrences.size() * sizeof(unsigned int), stream.value()));
+      occurrences.data(), 0, occurrences.size() * sizeof(unsigned int), stream.get()));
   }
   bool const indistinguishable_hot = input.num_columns() == 1 && distribution == Distribution::hot;
   std::size_t chunk_idx            = 0;
@@ -457,7 +459,7 @@ void validate_output(Table const& input,
       std::min(dbcompiler::divide_round_up(count, block_size), max_grid_size);
     rmm::device_uvector<SizeType> actual_rows(count, stream, mr);
     SizeType const row_id_column = input.num_columns() > 1 ? 1 : 0;
-    verify_rows_kernel<<<grid_size, block_size, 0, stream.value()>>>(
+    verify_rows_kernel<<<grid_size, block_size, 0, stream.get()>>>(
       static_cast<int64_t const*>(input.column(0)->data()),
       static_cast<int64_t const*>(output.column(0)->data()),
       static_cast<int64_t const*>(output.column(row_id_column)->data()),
@@ -472,7 +474,7 @@ void validate_output(Table const& input,
       failure.data());
     DBCOMPILER_CUDA_TRY(cudaGetLastError());
     for (SizeType column_idx = 0; column_idx < output.num_columns(); ++column_idx) {
-      verify_column_kernel<<<grid_size, block_size, 0, stream.value()>>>(
+      verify_column_kernel<<<grid_size, block_size, 0, stream.get()>>>(
         static_cast<int64_t const*>(input.column(column_idx)->data()),
         static_cast<int64_t const*>(output.column(column_idx)->data()),
         actual_rows.data(),
@@ -485,7 +487,7 @@ void validate_output(Table const& input,
   if (input.num_rows() > 0) {
     SizeType const grid_size =
       std::min(dbcompiler::divide_round_up(input.num_rows(), block_size), max_grid_size);
-    verify_occurrences_kernel<<<grid_size, block_size, 0, stream.value()>>>(
+    verify_occurrences_kernel<<<grid_size, block_size, 0, stream.get()>>>(
       occurrences.data(), input.num_rows(), indistinguishable_hot, failure.data());
     DBCOMPILER_CUDA_TRY(cudaGetLastError());
   }
@@ -513,7 +515,7 @@ struct Timing {
 template <typename Prepare, typename Operation>
 Timing measure(char const* phase,
                Options const& options,
-               rmm::cuda_stream_view stream,
+               cuda::stream_ref stream,
                Prepare&& prepare,
                Operation&& operation)
 {
@@ -523,16 +525,16 @@ Timing measure(char const* phase,
     dbcompiler::ScopedRange range{"warmup"};
     for (SizeType warmup_idx = 0; warmup_idx < options.warmup; ++warmup_idx) {
       prepare();
-      stream.synchronize();
+      stream.sync();
       operation();
-      stream.synchronize();
+      stream.sync();
     }
   }
   std::vector<double> wall_samples;
   std::vector<double> stream_samples;
   for (SizeType run_idx = 0; run_idx < options.runs; ++run_idx) {
     prepare();
-    stream.synchronize();
+    stream.sync();
     dbcompiler::ScopedRange range{phase};
     start.record(stream);
     Clock::time_point const wall_start = Clock::now();
@@ -570,7 +572,7 @@ void run_case(Table const& input,
               Options const& options,
               cudaDeviceProp const& device,
               std::ostream* csv,
-              rmm::cuda_stream_view stream,
+              cuda::stream_ref stream,
               rmm::device_async_resource_ref mr)
 {
   std::string const case_name = "hash_partition rows=" + std::to_string(input.num_rows()) +
@@ -587,8 +589,8 @@ void run_case(Table const& input,
                                       workspace->partition_counts.data(),
                                       counts.size() * sizeof(SizeType),
                                       cudaMemcpyDeviceToHost,
-                                      stream.value()));
-  stream.synchronize();
+                                      stream.get()));
+  stream.sync();
   DBCOMPILER_EXPECTS(std::accumulate(counts.begin(), counts.end(), uint64_t{0}) == input.num_rows(),
                      "Metadata partition counts do not cover the input");
 
@@ -722,7 +724,7 @@ void run_case(Table const& input,
     DBCOMPILER_EXPECTS(csv->good(), "Failed to write CSV results");
   }
   state.chunks.clear();
-  stream.synchronize();
+  stream.sync();
 }
 
 int run(Options const& options)
@@ -732,7 +734,7 @@ int run(Options const& options)
   cudaDeviceProp device{};
   DBCOMPILER_CUDA_TRY(cudaGetDeviceProperties(&device, options.device));
   rmm::cuda_stream owned_stream{rmm::cuda_stream::flags::non_blocking};
-  rmm::cuda_stream_view const stream = owned_stream.view();
+  cuda::stream_ref const stream{owned_stream};
   uint64_t const max_rows            = *std::max_element(options.rows.begin(), options.rows.end());
   uint64_t const max_columns = *std::max_element(options.columns.begin(), options.columns.end());
   uint64_t const max_partitions =
@@ -746,8 +748,8 @@ int run(Options const& options)
   DBCOMPILER_EXPECTS(
     pool_bytes < free_bytes,
     "Benchmark pool exceeds free GPU memory. Reduce --rows, --columns, or --partitions");
-  dbcompiler::CappedCudaAsyncMemoryResource pool{static_cast<std::size_t>(pool_bytes)};
-  rmm::device_async_resource_ref mr{&pool};
+  dbcompiler::CudaAsyncMemoryResource pool{static_cast<std::size_t>(pool_bytes)};
+  rmm::device_async_resource_ref mr{pool};
 
   std::vector<dbcompiler::ColumnDescriptor> const descriptors{
     dbcompiler::ColumnDescriptor{.type = DataType{DataType::INT64}}};
@@ -797,7 +799,7 @@ int run(Options const& options)
                    mr);
         }
         input.reset();
-        stream.synchronize();
+        stream.sync();
       }
     }
   }

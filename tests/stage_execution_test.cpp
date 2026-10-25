@@ -55,10 +55,10 @@ class TestOperator : public Operator {
  public:
   std::function<OperatorState(std::unique_ptr<Table>,
                               std::unique_ptr<Table>&,
-                              rmm::cuda_stream_view,
+                              cuda::stream_ref,
                               rmm::device_async_resource_ref)>
     consume;
-  std::function<void(rmm::cuda_stream_view, rmm::device_async_resource_ref)> finish;
+  std::function<void(cuda::stream_ref, rmm::device_async_resource_ref)> finish;
   std::function<void()> destroy;
   std::function<void()> release;
   ~TestOperator() override
@@ -67,10 +67,10 @@ class TestOperator : public Operator {
   }
   OperatorState execute(std::unique_ptr<Table> input,
                         std::unique_ptr<Table>& output,
-                        rmm::cuda_stream_view stream,
+                        cuda::stream_ref stream,
                         rmm::device_async_resource_ref mr) override
   { return consume ? consume(std::move(input), output, stream, mr) : OperatorState::finished; }
-  void finalize(rmm::cuda_stream_view stream, rmm::device_async_resource_ref mr) override
+  void finalize(cuda::stream_ref stream, rmm::device_async_resource_ref mr) override
   {
     if (finish) { finish(stream, mr); }
   }
@@ -223,8 +223,10 @@ class StageExecutionTest : public ::testing::Test {
     GPURuntimeOptions options;
     options.pool_bytes                   = std::size_t{64} << 20;
     options.device_cache_percent_of_pool = 10;
-    options.host_options                 = {std::size_t{1} << 30, std::size_t{1} << 30};
-    runtimes = GPURuntime::create_group(std::array{GPUDeviceId{0}, GPUDeviceId{1}}, options);
+    NumaNodeRuntimeOptions const host_options{.host_pool_bytes    = std::size_t{1} << 30,
+                                              .staging_pool_bytes = std::size_t{1} << 30};
+    runtimes =
+      GPURuntime::create_group(std::array{GPUDeviceId{0}, GPUDeviceId{1}}, options, host_options);
   }
   void TearDown() override
   {
@@ -290,7 +292,7 @@ TEST_F(StageExecutionTest, TotalThreadBudgetIncludesCallerAndWorkersStayNearThei
     std::condition_variable ready;
     std::set<std::thread::id> observed;
     std::array<int, 2> gpu_workers{};
-    ExecutionWorkers::run(groups, threads, [&](SizeType gpu_idx, SizeType, rmm::cuda_stream_view) {
+    ExecutionWorkers::run(groups, threads, [&](SizeType gpu_idx, SizeType, cuda::stream_ref) {
       EXPECT_EQ(current_device(), static_cast<int>(gpu_idx));
       for (int cpu : current_cpu_affinity()) {
         auto const& local = runtimes[gpu_idx]->host_runtime()->cpus();
@@ -317,19 +319,18 @@ TEST_F(StageExecutionTest, ReusedWorkersFollowTheCurrentCallersAllowedCPUs)
   std::array one{WorkerGroup{&runtimes[0]->workers(), runtimes[0]->stream()}};
   {
     CPUAffinityGuard restricted{runtimes[0]->host_runtime()->cpus()};
-    ExecutionWorkers::run(one, 4, [](SizeType, SizeType, rmm::cuda_stream_view) {});
+    ExecutionWorkers::run(one, 4, [](SizeType, SizeType, cuda::stream_ref) {});
   }
   // The same pooled threads can now serve GPU 1 even though they inherited node 0 at creation.
   std::array both{one[0], WorkerGroup{&runtimes[1]->workers(), runtimes[1]->stream()}};
-  EXPECT_NO_THROW(
-    ExecutionWorkers::run(both, 4, [&](SizeType gpu_idx, SizeType, rmm::cuda_stream_view) {
-      EXPECT_EQ(current_device(), static_cast<int>(gpu_idx));
-      for (int cpu : current_cpu_affinity()) {
-        auto const& nearby = runtimes[gpu_idx]->host_runtime()->cpus();
-        EXPECT_NE(std::find(nearby.begin(), nearby.end(), cpu), nearby.end());
-        EXPECT_NE(std::find(original.begin(), original.end(), cpu), original.end());
-      }
-    }));
+  EXPECT_NO_THROW(ExecutionWorkers::run(both, 4, [&](SizeType gpu_idx, SizeType, cuda::stream_ref) {
+    EXPECT_EQ(current_device(), static_cast<int>(gpu_idx));
+    for (int cpu : current_cpu_affinity()) {
+      auto const& nearby = runtimes[gpu_idx]->host_runtime()->cpus();
+      EXPECT_NE(std::find(nearby.begin(), nearby.end(), cpu), nearby.end());
+      EXPECT_NE(std::find(original.begin(), original.end(), cpu), original.end());
+    }
+  }));
   EXPECT_EQ(current_cpu_affinity(), original);
 }
 
@@ -435,7 +436,7 @@ TEST_F(StageExecutionTest, MoreInstancesThanThreadsTakeTurnsAtChunkBoundaries)
 TEST_F(StageExecutionTest, SingleThreadFastPathUsesCallerAndRuntimeStream)
 {
   std::thread::id const caller       = std::this_thread::get_id();
-  cudaStream_t const expected_stream = runtimes[0]->stream().value();
+  cudaStream_t const expected_stream = runtimes[0]->stream().get();
   int source_calls                   = 0;
   int finalizations                  = 0;
   std::vector<Pipeline> pipelines;
@@ -443,24 +444,24 @@ TEST_F(StageExecutionTest, SingleThreadFastPathUsesCallerAndRuntimeStream)
     PipelineWidth::parallel,
     [&](RunContext const&) {
       auto source     = std::make_unique<TestOperator>();
-      source->consume = [&](auto, auto&, rmm::cuda_stream_view stream, auto) {
+      source->consume = [&](auto, auto&, cuda::stream_ref stream, auto) {
         EXPECT_EQ(std::this_thread::get_id(), caller);
-        EXPECT_EQ(stream.value(), expected_stream);
+        EXPECT_EQ(stream.get(), expected_stream);
         ++source_calls;
         return OperatorState::finished;
       };
-      source->finish = [&](rmm::cuda_stream_view stream, auto) {
+      source->finish = [&](cuda::stream_ref stream, auto) {
         EXPECT_EQ(std::this_thread::get_id(), caller);
-        EXPECT_EQ(stream.value(), expected_stream);
+        EXPECT_EQ(stream.get(), expected_stream);
         ++finalizations;
       };
       return source;
     },
     [&](RunContext const&) {
       auto sink    = std::make_unique<TestOperator>();
-      sink->finish = [&](rmm::cuda_stream_view stream, auto) {
+      sink->finish = [&](cuda::stream_ref stream, auto) {
         EXPECT_EQ(std::this_thread::get_id(), caller);
-        EXPECT_EQ(stream.value(), expected_stream);
+        EXPECT_EQ(stream.get(), expected_stream);
         ++finalizations;
       };
       return sink;
@@ -478,10 +479,10 @@ TEST_F(StageExecutionTest, SingleThreadFastPathUsesCallerAndRuntimeStream)
 // The callback performs no CUDA calls. An explicit host gate makes late GPU completion observable.
 class CompletionGate {
  public:
-  void enqueue(rmm::cuda_stream_view stream)
+  void enqueue(cuda::stream_ref stream)
   {
     DBCOMPILER_CUDA_TRY(cudaLaunchHostFunc(
-      stream.value(),
+      stream.get(),
       [](void* pointer) {
         auto& gate = *static_cast<CompletionGate*>(pointer);
         std::unique_lock lock{gate.mutex};
@@ -575,18 +576,18 @@ TEST_F(StageExecutionTest, WorkerFinalizationAndOffStreamCopiesAllHoldTheBarrier
     std::vector<Pipeline> pipelines;
     struct CopyState {
       rmm::cuda_stream stream;
-      CUDATransferContext context{GPUDeviceId{1}, stream.view()};
+      CUDATransferContext context{GPUDeviceId{1}, cuda::stream_ref{stream}};
       Buffer source;
       Buffer destination;
     };
     std::unique_ptr<CopyState> copy;
     {
       CUDADeviceGuard guard{GPUDeviceId{1}};
-      copy         = std::make_unique<CopyState>();
-      copy->source = Buffer{
-        std::make_unique<rmm::device_buffer>(sizeof(int), copy->stream.view(), runtimes[1]->mr())};
-      copy->destination = Buffer{
-        std::make_unique<rmm::device_buffer>(sizeof(int), copy->stream.view(), runtimes[1]->mr())};
+      copy              = std::make_unique<CopyState>();
+      copy->source      = Buffer{std::make_unique<rmm::device_buffer>(
+        sizeof(int), cuda::stream_ref{copy->stream}, runtimes[1]->mr())};
+      copy->destination = Buffer{std::make_unique<rmm::device_buffer>(
+        sizeof(int), cuda::stream_ref{copy->stream}, runtimes[1]->mr())};
       DBCOMPILER_CUDA_TRY(
         cudaMemsetAsync(copy->source.mutable_data(), 37, sizeof(int), copy->stream.value()));
       copy->stream.synchronize();
@@ -613,7 +614,7 @@ TEST_F(StageExecutionTest, WorkerFinalizationAndOffStreamCopiesAllHoldTheBarrier
             context.stage_completion->defer_delivery([&, completion = context.stage_completion] {
               CUDADeviceGuard guard{GPUDeviceId{1}};
               completion->register_context(copy->context);
-              gate.enqueue(copy->stream.view());
+              gate.enqueue(cuda::stream_ref{copy->stream});
               BufferCopy request{
                 {{copy->source.data(), sizeof(int), copy->source.location()}, 0, sizeof(int)},
                 {{copy->destination.data(), sizeof(int), copy->destination.location()},
@@ -669,7 +670,7 @@ TEST_F(StageExecutionTest, FailureDrainsSubmittedWorkAndDoesNotConstructConsumer
     std::vector<Pipeline> pipelines;
     CUDADeviceGuard guard{GPUDeviceId{1}};
     rmm::cuda_stream copy_stream;
-    CUDATransferContext copy_context{GPUDeviceId{1}, copy_stream.view()};
+    CUDATransferContext copy_context{GPUDeviceId{1}, cuda::stream_ref{copy_stream}};
     Factory source_factory = [&](RunContext const& context) {
       auto source = std::make_unique<TestOperator>();
       if (failure_phase == 0 && context.endpoint.instance == 1) {
@@ -688,7 +689,7 @@ TEST_F(StageExecutionTest, FailureDrainsSubmittedWorkAndDoesNotConstructConsumer
             if (failure_phase == 2) {
               completion->defer_delivery([&] {
                 CUDADeviceGuard copy_guard{GPUDeviceId{1}};
-                gate.enqueue(copy_stream.view());
+                gate.enqueue(cuda::stream_ref{copy_stream});
                 throw LogicError{"injected delivery failure after submission"};
               });
               completion->register_context(copy_context);
@@ -787,7 +788,7 @@ class RetainedChunks : public TestOperator {
  public:
   OperatorState execute(std::unique_ptr<Table> input,
                         std::unique_ptr<Table>&,
-                        rmm::cuda_stream_view,
+                        cuda::stream_ref,
                         rmm::device_async_resource_ref) override
   {
     std::lock_guard lock{mutex};

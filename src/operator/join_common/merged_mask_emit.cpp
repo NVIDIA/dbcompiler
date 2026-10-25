@@ -27,7 +27,7 @@ namespace dbcompiler::join_common {
 MergedMaskEmitOperator::MergedMaskEmitOperator(JoinBuildMultiChunkOperator const* build,
                                                std::unique_ptr<ExchangeInput> masks,
                                                SizeType num_instances,
-                                               rmm::cuda_stream_view stream,
+                                               cuda::stream_ref stream,
                                                MaskPolarity polarity)
   : build_{build}, polarity_{polarity}
 {
@@ -72,7 +72,7 @@ MergedMaskEmitOperator::MergedMaskEmitOperator(JoinBuildMultiChunkOperator const
   }
 }
 
-void MergedMaskEmitOperator::prepare_mask_indices(rmm::cuda_stream_view stream,
+void MergedMaskEmitOperator::prepare_mask_indices(cuda::stream_ref stream,
                                                   rmm::device_async_resource_ref mr)
 {
   std::vector<uint8_t const*> pointers;
@@ -84,7 +84,7 @@ void MergedMaskEmitOperator::prepare_mask_indices(rmm::cuda_stream_view stream,
   auto device_pointers = copy_to_device(pointers, stream, mr);
   rmm::device_uvector<SizeType> counts(mask_ranges_.size(), stream, mr);
   DBCOMPILER_CUDA_TRY(
-    cudaMemsetAsync(counts.data(), 0, counts.size() * sizeof(SizeType), stream.value()));
+    cudaMemsetAsync(counts.data(), 0, counts.size() * sizeof(SizeType), stream.get()));
   std::size_t pointer_offset = 0;
   for (std::size_t range_idx = 0; range_idx < mask_ranges_.size(); ++range_idx) {
     MaskRange& range       = mask_ranges_[range_idx];
@@ -105,9 +105,9 @@ void MergedMaskEmitOperator::prepare_mask_indices(rmm::cuda_stream_view stream,
                                       counts.data(),
                                       host_counts.size() * sizeof(SizeType),
                                       cudaMemcpyDeviceToHost,
-                                      stream.value()));
+                                      stream.get()));
   // All worker streams consume these indices only after call_once completes.
-  stream.synchronize();
+  stream.sync();
   for (std::size_t range_idx = 0; range_idx < mask_ranges_.size(); ++range_idx) {
     mask_ranges_[range_idx].selected_indices->resize(host_counts[range_idx], stream);
   }
@@ -115,7 +115,7 @@ void MergedMaskEmitOperator::prepare_mask_indices(rmm::cuda_stream_view stream,
 
 OperatorState MergedMaskEmitOperator::execute(std::unique_ptr<Table> input,
                                               std::unique_ptr<Table>& output,
-                                              rmm::cuda_stream_view stream,
+                                              cuda::stream_ref stream,
                                               rmm::device_async_resource_ref mr)
 {
   DBCOMPILER_EXPECTS(input == nullptr, "Merged mask emit does not accept input");

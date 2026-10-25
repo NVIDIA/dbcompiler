@@ -13,9 +13,9 @@
 #pragma once
 
 #include <dbcompiler/io/nvcomp_parquet.hpp>
+#include <dbcompiler/utilities/memory.hpp>
 
-#include <rmm/mr/pinned_host_memory_resource.hpp>
-#include <rmm/mr/pool_memory_resource.hpp>
+#include <rmm/resource_ref.hpp>
 
 #include <condition_variable>
 #include <cstddef>
@@ -170,8 +170,7 @@ class IOCache {
 
   // Entries return their buffers through `staging_mr_`. `files_` is declared later and is therefore
   // destroyed before the owned pool, while an external staging resource must outlive this cache.
-  std::unique_ptr<rmm::mr::pinned_host_memory_resource> pinned_mr_;
-  std::unique_ptr<rmm::mr::pool_memory_resource<rmm::mr::pinned_host_memory_resource>> pool_;
+  std::unique_ptr<HostDevicePoolMemoryResource> pool_;
   rmm::host_device_async_resource_ref staging_mr_;
 
   mutable std::mutex mutex_;

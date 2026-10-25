@@ -19,6 +19,7 @@
 #include <dbcompiler/table/table.hpp>
 #include <dbcompiler/types.hpp>
 #include <dbcompiler/utilities/helper.hpp>
+#include <dbcompiler/utilities/memory.hpp>
 
 #include <rmm/device_buffer.hpp>
 #include <rmm/device_scalar.hpp>
@@ -159,7 +160,7 @@ __global__ void build_dict_kernel(build_dict_args_t args)
 }
 
 DictionaryEncoding encode_dictionary(Column const& column,
-                                     rmm::cuda_stream_view stream,
+                                     cuda::stream_ref stream,
                                      rmm::device_async_resource_ref mr)
 {
   DBCOMPILER_EXPECTS(column.pos_list() == nullptr,
@@ -199,10 +200,11 @@ DictionaryEncoding encode_dictionary(Column const& column,
   SizeType const n_slots = cardinality_upper_bound;
   rmm::device_uvector<uint32_t> hash_table(n_slots, stream, mr);
   DBCOMPILER_CU_TRY(cuMemsetD32Async(
-    reinterpret_cast<CUdeviceptr>(hash_table.data()), empty_sentinel, n_slots, stream.value()));
+    reinterpret_cast<CUdeviceptr>(hash_table.data()), empty_sentinel, n_slots, stream.get()));
 
-  rmm::device_scalar<uint32_t> dict_ctr(0, stream, mr);
-  rmm::device_scalar<unsigned long long> dict_varlen_ctr(0, stream, mr);
+  rmm::device_scalar<uint32_t> dict_ctr = zeroed_device_scalar<uint32_t>(stream, mr);
+  rmm::device_scalar<unsigned long long> dict_varlen_ctr =
+    zeroed_device_scalar<unsigned long long>(stream, mr);
 
   build_dict_args_t args = {
     column.num_rows(),
@@ -223,11 +225,11 @@ DictionaryEncoding encode_dictionary(Column const& column,
   int const num_blocks     = divide_round_up(column.num_rows(), block_size);
 
   if (element_width == 4) {
-    build_dict_kernel<uint32_t, false><<<num_blocks, block_size, 0, stream.value()>>>(args);
+    build_dict_kernel<uint32_t, false><<<num_blocks, block_size, 0, stream.get()>>>(args);
   } else if (is_string) {
-    build_dict_kernel<uint64_t, true><<<num_blocks, block_size, 0, stream.value()>>>(args);
+    build_dict_kernel<uint64_t, true><<<num_blocks, block_size, 0, stream.get()>>>(args);
   } else {
-    build_dict_kernel<uint64_t, false><<<num_blocks, block_size, 0, stream.value()>>>(args);
+    build_dict_kernel<uint64_t, false><<<num_blocks, block_size, 0, stream.get()>>>(args);
   }
 
   SizeType const cardinality = dict_ctr.value(stream);
@@ -242,7 +244,7 @@ DictionaryEncoding encode_dictionary(Column const& column,
     std::move(dictionary_values), std::move(dictionary_varlen), std::move(codes), cardinality};
 }
 
-void build_dict(Column* col, rmm::cuda_stream_view stream, rmm::device_async_resource_ref mr)
+void build_dict(Column* col, cuda::stream_ref stream, rmm::device_async_resource_ref mr)
 {
   DBCOMPILER_EXPECTS(col != nullptr, "build_dict: column must not be null");
   DictionaryEncoding encoding = encode_dictionary(*col, stream, mr);

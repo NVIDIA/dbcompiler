@@ -21,9 +21,9 @@
 #include <dbcompiler/table/table.hpp>
 #include <dbcompiler/types.hpp>
 
-#include <rmm/cuda_stream_view.hpp>
 #include <rmm/device_uvector.hpp>
 
+#include <cuda/stream_ref>
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -458,7 +458,7 @@ extern "C" __device__ unsigned int row_predicate(ColumnLayout const* probe_cols,
 
 // Builds an int32 table from one column per supplied vector (all the same length).
 inline std::unique_ptr<Table> make_int32_table(std::vector<std::vector<int32_t>> const& columns,
-                                               rmm::cuda_stream_view stream)
+                                               cuda::stream_ref stream)
 {
   SizeType const num_rows = columns.empty() ? 0 : static_cast<SizeType>(columns[0].size());
   std::vector<std::unique_ptr<Column>> cols;
@@ -472,7 +472,7 @@ inline std::unique_ptr<Table> make_int32_table(std::vector<std::vector<int32_t>>
 // Builds a (STRING key, int32 id) table.
 inline std::unique_ptr<Table> make_string_id_table(std::vector<std::string> const& keys,
                                                    std::vector<int32_t> const& ids,
-                                                   rmm::cuda_stream_view stream,
+                                                   cuda::stream_ref stream,
                                                    rmm::device_async_resource_ref mr)
 {
   std::vector<std::unique_ptr<Column>> cols;
@@ -485,7 +485,7 @@ inline std::unique_ptr<Table> make_string_id_table(std::vector<std::string> cons
 
 // Resolves a position-list-backed fixed-width column to its logical values: out[i] = data[pos[i]].
 template <typename T>
-std::vector<T> gather_pos_list_column(Column const* column, rmm::cuda_stream_view stream)
+std::vector<T> gather_pos_list_column(Column const* column, cuda::stream_ref stream)
 {
   SizeType const num_rows = column->num_rows();
   if (num_rows == 0) { return {}; }
@@ -497,7 +497,7 @@ std::vector<T> gather_pos_list_column(Column const* column, rmm::cuda_stream_vie
                                         pos_list->indices(),
                                         static_cast<std::size_t>(num_rows) * sizeof(SizeType),
                                         cudaMemcpyDeviceToHost,
-                                        stream.value()));
+                                        stream.get()));
   } else {
     std::iota(host_pos.begin(), host_pos.end(), 0u);
   }
@@ -509,9 +509,9 @@ std::vector<T> gather_pos_list_column(Column const* column, rmm::cuda_stream_vie
                                         column->data(),
                                         physical_count * sizeof(T),
                                         cudaMemcpyDeviceToHost,
-                                        stream.value()));
+                                        stream.get()));
   }
-  stream.synchronize();
+  stream.sync();
 
   std::vector<T> result(num_rows);
   for (SizeType row_idx = 0; row_idx < num_rows; ++row_idx) {
@@ -523,7 +523,7 @@ std::vector<T> gather_pos_list_column(Column const* column, rmm::cuda_stream_vie
 // Convenience: gather a column's logical values and return them sorted (joins do not preserve a
 // meaningful row order, so tests compare against sorted expectations).
 template <typename T>
-std::vector<T> gather_sorted(Column const* column, rmm::cuda_stream_view stream)
+std::vector<T> gather_sorted(Column const* column, cuda::stream_ref stream)
 {
   std::vector<T> values = gather_pos_list_column<T>(column, stream);
   std::sort(values.begin(), values.end());

@@ -23,9 +23,10 @@
 #include <cudf/utilities/traits.hpp>
 
 #include <rmm/cuda_device.hpp>
-#include <rmm/cuda_stream_view.hpp>
 #include <rmm/device_buffer.hpp>
 #include <rmm/resource_ref.hpp>
+
+#include <cuda/stream_ref>
 
 #include <numeric>
 
@@ -67,7 +68,7 @@ cudf::data_type dbcompiler_type_to_cudf(DataType type)
 namespace {
 
 std::unique_ptr<rmm::device_buffer> materialize_buffer(Buffer&& buffer,
-                                                       rmm::cuda_stream_view stream,
+                                                       cuda::stream_ref stream,
                                                        rmm::device_async_resource_ref mr)
 {
   if (buffer.owns()) { return buffer.release(); }
@@ -78,7 +79,7 @@ std::unique_ptr<rmm::device_buffer> materialize_buffer(Buffer&& buffer,
 }  // namespace
 
 ColumnContents convert_cudf_string_column(std::unique_ptr<cudf::column> column,
-                                          rmm::cuda_stream_view stream,
+                                          cuda::stream_ref stream,
                                           rmm::device_async_resource_ref mr)
 {
   auto const num_rows = static_cast<SizeType>(column->size());
@@ -109,7 +110,7 @@ ColumnContents convert_cudf_string_column(std::unique_ptr<cudf::column> column,
   }();
 
   // Synchronize to ensure kernels finish before cudf source buffers are freed.
-  DBCOMPILER_CUDA_TRY(cudaStreamSynchronize(stream.value()));
+  DBCOMPILER_CUDA_TRY(cudaStreamSynchronize(stream.get()));
 
   return result;
 }
@@ -120,7 +121,7 @@ std::unique_ptr<cudf::column> convert_dbcompiler_string_to_cudf_column(
   std::unique_ptr<rmm::device_buffer> varlen,
   std::unique_ptr<rmm::device_buffer> null_mask,
   cudf::size_type null_count,
-  rmm::cuda_stream_view stream,
+  cuda::stream_ref stream,
   rmm::device_async_resource_ref mr)
 {
   if (num_rows == 0) { return cudf::make_empty_column(cudf::data_type{cudf::type_id::STRING}); }
@@ -131,7 +132,7 @@ std::unique_ptr<cudf::column> convert_dbcompiler_string_to_cudf_column(
   auto result =
     convert_string_column_to_offsets<int32_t>(views_ptr, varlen_ptr, num_rows, stream, mr);
 
-  DBCOMPILER_CUDA_TRY(cudaStreamSynchronize(stream.value()));
+  DBCOMPILER_CUDA_TRY(cudaStreamSynchronize(stream.get()));
 
   // Build offsets column (INT32, N+1 entries, no nulls).
   auto const num_offsets = static_cast<cudf::size_type>(num_rows) + 1;
@@ -149,7 +150,7 @@ std::unique_ptr<cudf::column> convert_dbcompiler_string_to_cudf_column(
 }
 
 std::unique_ptr<Table> from_cudf(std::unique_ptr<cudf::table> cudf_table,
-                                 rmm::cuda_stream_view stream,
+                                 cuda::stream_ref stream,
                                  rmm::device_async_resource_ref mr)
 {
   auto const& cudf_view = cudf_table->view();
@@ -208,7 +209,7 @@ std::unique_ptr<Table> from_cudf(std::unique_ptr<cudf::table> cudf_table,
 }
 
 std::unique_ptr<cudf::table> to_cudf(std::unique_ptr<Table> table,
-                                     rmm::cuda_stream_view stream,
+                                     cuda::stream_ref stream,
                                      rmm::device_async_resource_ref mr,
                                      std::optional<SizeType> row_limit)
 {

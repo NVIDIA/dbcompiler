@@ -68,7 +68,7 @@ if(DBCOMPILER_ENABLE_PARQUET)
   # version can interpose on the other's ABI. This also works when Python has already loaded cuDF.
   # Link cuDF's shared nvCOMP dependency explicitly so its references resolve to visible v5 symbols
   # instead of the hidden v6 definitions when the final executable or module is linked.
-  # Use a separate target because cudf's find_dependency(nvcomp) owns the nvcomp:: namespace.
+  # Use a separate target because cuDF's v5 package owns the nvcomp:: namespace.
   set(DBCOMPILER_NVCOMP_ROOT "$ENV{DBCOMPILER_NVCOMP_ROOT}" CACHE PATH
       "nvCOMP 6.0 CUDA package directory containing include/ and lib/")
   if(NOT DBCOMPILER_NVCOMP_ROOT)
@@ -88,6 +88,8 @@ if(DBCOMPILER_ENABLE_PARQUET)
      NOT "#define NVCOMP_VER_MINOR 0" IN_LIST nvcomp_version_defines)
     message(FATAL_ERROR "DBCOMPILER_NVCOMP_ROOT must point to an nvCOMP 6.0 CUDA package")
   endif()
+  # cuDF links nvCOMP privately and does not export it to consumers, so find its v5 package here.
+  find_package(nvcomp 5 CONFIG REQUIRED)
   add_library(dbcompiler_nvcomp STATIC IMPORTED)
   set_target_properties(dbcompiler_nvcomp PROPERTIES
     IMPORTED_LOCATION "${DBCOMPILER_NVCOMP_ROOT}/lib/libnvcomp_static.a"

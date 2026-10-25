@@ -51,7 +51,7 @@ RleRunAggregateOperator::RleRunAggregateOperator(RleRunAggregateCodeContainer co
 
 OperatorState RleRunAggregateOperator::execute(std::unique_ptr<Table> input,
                                                std::unique_ptr<Table>& output,
-                                               rmm::cuda_stream_view stream,
+                                               cuda::stream_ref stream,
                                                rmm::device_async_resource_ref mr)
 {
   DBCOMPILER_EXPECTS(input != nullptr, "RLE run aggregate requires an input table");
@@ -70,9 +70,9 @@ OperatorState RleRunAggregateOperator::execute(std::unique_ptr<Table> input,
   unsigned int const block_size = 256;
   unsigned int const grid_size  = divide_round_up(num_runs, block_size);
   DBCOMPILER_CU_TRY(cuLaunchKernel(
-    code_->kernel(), grid_size, 1, 1, block_size, 1, 1, 0, stream.value(), args, nullptr));
+    code_->kernel(), grid_size, 1, 1, block_size, 1, 1, 0, stream.get(), args, nullptr));
   // Input can include borrowed host buffers; finish reading them before returning ownership.
-  stream.synchronize();
+  stream.sync();
   return OperatorState::finished;
 }
 

@@ -203,7 +203,7 @@ class CUDAExchangeRuntime::Impl {
       Table const* borrowed         = nullptr;
       std::unique_ptr<Table>* owned = nullptr;
     };
-    std::unique_ptr<Table> next(rmm::cuda_stream_view stream) override
+    std::unique_ptr<Table> next(cuda::stream_ref stream) override
     {
       std::size_t const chunk_idx = next_.fetch_add(1, std::memory_order_relaxed);
       if (chunk_idx >= chunks_.size()) { return nullptr; }

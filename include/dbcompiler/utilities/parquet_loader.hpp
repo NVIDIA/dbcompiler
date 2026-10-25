@@ -15,8 +15,9 @@
 #include <dbcompiler/catalog.hpp>
 #include <dbcompiler/runtime/memory_location.hpp>
 
-#include <rmm/cuda_stream_view.hpp>
 #include <rmm/resource_ref.hpp>
+
+#include <cuda/stream_ref>
 
 #include <cstddef>
 #include <span>
@@ -85,7 +86,7 @@ void load_parquet_to_catalog(Catalog& catalog,
                              std::vector<std::string> const& parquet_paths,
                              std::vector<std::string> const& column_names,
                              std::size_t soft_row_limit,
-                             rmm::cuda_stream_view stream,
+                             cuda::stream_ref stream,
                              rmm::device_async_resource_ref scratch_mr,
                              rmm::device_async_resource_ref storage_mr);
 
@@ -93,7 +94,7 @@ void load_parquet_to_catalog(Catalog& catalog,
 /// memory. The caller owns resources and excludes concurrent executions on these runtimes.
 struct ParquetLoadDestination {
   GPUDeviceId device;
-  rmm::cuda_stream_view stream;
+  cuda::stream_ref stream;
   rmm::device_async_resource_ref scratch_mr;
   rmm::device_async_resource_ref storage_mr;
 };

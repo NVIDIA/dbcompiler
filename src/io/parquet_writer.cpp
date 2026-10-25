@@ -209,7 +209,7 @@ CompressedBlock cascaded_compress_block(void const* device_data,
                                         std::size_t data_bytes,
                                         std::size_t element_width,
                                         nvcompBatchedCascadedCompressOpts_t compress_opts,
-                                        rmm::cuda_stream_view stream,
+                                        cuda::stream_ref stream,
                                         rmm::device_async_resource_ref mr)
 {
   CompressedBlock block;
@@ -254,7 +254,7 @@ CompressedBlock cascaded_compress_block(void const* device_data,
                                                                  compress_opts,
                                                                  &temp_bytes,
                                                                  data_bytes,
-                                                                 stream.value()));
+                                                                 stream.get()));
 
   // Size and lay out the per-chunk output buffers, honoring the required output alignment.
   std::size_t const output_stride = align_up(max_compressed_chunk_bytes, alignment.output);
@@ -279,7 +279,7 @@ CompressedBlock cascaded_compress_block(void const* device_data,
                                                            device_compressed_bytes.data(),
                                                            compress_opts,
                                                            device_statuses.data(),
-                                                           stream.value()));
+                                                           stream.get()));
 
   // Pull the per-chunk statuses and compressed sizes back to the host so failures are reported and
   // the packed output can be sized.
@@ -289,13 +289,13 @@ CompressedBlock cascaded_compress_block(void const* device_data,
                                       device_compressed_bytes.data(),
                                       num_chunks * sizeof(std::size_t),
                                       cudaMemcpyDeviceToHost,
-                                      stream.value()));
+                                      stream.get()));
   DBCOMPILER_CUDA_TRY(cudaMemcpyAsync(host_statuses.data(),
                                       device_statuses.data(),
                                       num_chunks * sizeof(nvcompStatus_t),
                                       cudaMemcpyDeviceToHost,
-                                      stream.value()));
-  stream.synchronize();
+                                      stream.get()));
+  stream.sync();
   for (std::size_t chunk_idx = 0; chunk_idx < num_chunks; ++chunk_idx) {
     if (host_statuses[chunk_idx] != nvcompSuccess) {
       throw NVCompError{"parquet_writer: Cascaded compression failed for chunk " +
@@ -325,10 +325,10 @@ CompressedBlock cascaded_compress_block(void const* device_data,
                                           compressed_base + chunk_idx * output_stride,
                                           compressed_bytes,
                                           cudaMemcpyDeviceToHost,
-                                          stream.value()));
+                                          stream.get()));
     }
   }
-  stream.synchronize();
+  stream.sync();
 
   block.compressed_payload_bytes = total_compressed;
   return block;
@@ -705,7 +705,7 @@ std::int64_t page_alignment_rows(std::size_t element_width)
 // `encode_dictionary` compares those values by content; the cuDF offsets and chars remain owned by
 // `column` so the dense writer can still use them when the candidate is rejected.
 std::unique_ptr<Column> make_dictionary_source_column(cudf::column_view const& column,
-                                                      rmm::cuda_stream_view stream,
+                                                      cuda::stream_ref stream,
                                                       rmm::device_async_resource_ref mr)
 {
   DBCOMPILER_EXPECTS(column.size() >= 0 && static_cast<std::uint64_t>(column.size()) <=
@@ -754,7 +754,7 @@ parquet_format::ColumnChunk write_dictionary_column(FileWriter& writer,
                                                     std::string const& name,
                                                     DictionaryEncoding const& encoding,
                                                     std::size_t data_page_size_bytes,
-                                                    rmm::cuda_stream_view stream,
+                                                    cuda::stream_ref stream,
                                                     rmm::device_async_resource_ref mr,
                                                     ColumnStats& stats)
 {
@@ -795,8 +795,8 @@ parquet_format::ColumnChunk write_dictionary_column(FileWriter& writer,
                                           dictionary_strings.chars->data(),
                                           host_chars.size(),
                                           cudaMemcpyDeviceToHost,
-                                          stream.value()));
-      stream.synchronize();
+                                          stream.get()));
+      stream.sync();
     }
     CompressedBlock const chars_block = snappy_compress_block(host_chars.data(), host_chars.size());
     dictionary_page                   = write_page(writer,
@@ -860,7 +860,7 @@ parquet_format::ColumnChunk write_fixed_width_column(FileWriter& writer,
                                                      std::string const& name,
                                                      cudf::column_view const& column,
                                                      std::size_t data_page_size_bytes,
-                                                     rmm::cuda_stream_view stream,
+                                                     cuda::stream_ref stream,
                                                      rmm::device_async_resource_ref mr,
                                                      ColumnStats& stats)
 {
@@ -906,7 +906,7 @@ parquet_format::ColumnChunk write_string_column(FileWriter& writer,
                                                 std::string const& name,
                                                 cudf::column_view const& column,
                                                 std::size_t data_page_size_bytes,
-                                                rmm::cuda_stream_view stream,
+                                                cuda::stream_ref stream,
                                                 rmm::device_async_resource_ref mr,
                                                 ColumnStats& stats)
 {
@@ -927,16 +927,16 @@ parquet_format::ColumnChunk write_string_column(FileWriter& writer,
                                         offsets_view.head<std::int64_t>() + column.offset(),
                                         offsets.size() * sizeof(std::int64_t),
                                         cudaMemcpyDeviceToHost,
-                                        stream.value()));
-    stream.synchronize();
+                                        stream.get()));
+    stream.sync();
   } else {
     std::vector<std::int32_t> offsets32(offsets.size());
     DBCOMPILER_CUDA_TRY(cudaMemcpyAsync(offsets32.data(),
                                         offsets_view.head<std::int32_t>() + column.offset(),
                                         offsets32.size() * sizeof(std::int32_t),
                                         cudaMemcpyDeviceToHost,
-                                        stream.value()));
-    stream.synchronize();
+                                        stream.get()));
+    stream.sync();
     std::copy(offsets32.begin(), offsets32.end(), offsets.begin());
   }
   char const* device_chars = strings.chars_begin(stream);
@@ -986,8 +986,8 @@ parquet_format::ColumnChunk write_string_column(FileWriter& writer,
                                           device_chars + start_char,
                                           page_chars,
                                           cudaMemcpyDeviceToHost,
-                                          stream.value()));
-      stream.synchronize();
+                                          stream.get()));
+      stream.sync();
     }
     CompressedBlock const chars_block = snappy_compress_block(host_chars.data(), page_chars);
 
@@ -1012,7 +1012,7 @@ parquet_format::ColumnChunk write_column(FileWriter& writer,
                                          std::string const& name,
                                          cudf::column_view const& column,
                                          std::size_t data_page_size_bytes,
-                                         rmm::cuda_stream_view stream,
+                                         cuda::stream_ref stream,
                                          rmm::device_async_resource_ref mr,
                                          ColumnStats& stats)
 {
@@ -1090,9 +1090,8 @@ int main(int argc, char** argv)
 
   // Device pool for the cuDF reads and the compression scratch.
   std::size_t const pool_bytes = dbcompiler::percent_of_total_device_memory(90);
-  dbcompiler::CappedCudaAsyncMemoryResource pool_mr{pool_bytes};
-  rmm::mr::set_current_device_resource(&pool_mr);
-  rmm::mr::set_current_device_resource_ref(pool_mr);
+  dbcompiler::CudaAsyncMemoryResource pool_mr{pool_bytes};
+  rmm::mr::set_current_device_resource(pool_mr);
   rmm::device_async_resource_ref const mr{pool_mr};
   rmm::cuda_stream stream{};
 
@@ -1181,8 +1180,14 @@ int main(int argc, char** argv)
                          "parquet_writer: nullable columns are not supported",
                          NotImplementedError);
 
-      parquet_format::ColumnChunk const column_chunk = write_column(
-        writer, plan, name, column, data_page_size_bytes, stream.view(), mr, column_stats[col_idx]);
+      parquet_format::ColumnChunk const column_chunk = write_column(writer,
+                                                                    plan,
+                                                                    name,
+                                                                    column,
+                                                                    data_page_size_bytes,
+                                                                    cuda::stream_ref{stream},
+                                                                    mr,
+                                                                    column_stats[col_idx]);
       column_chunks.push_back(column_chunk);
       row_group_bytes += column_chunk.meta_data.total_compressed_size;
     }

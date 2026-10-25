@@ -92,7 +92,7 @@ SortOperator::SortOperator(SortCodeContainer const* code) : code_{code} {}
 
 OperatorState SortOperator::execute(std::unique_ptr<Table> input,
                                     std::unique_ptr<Table>& output,
-                                    rmm::cuda_stream_view stream,
+                                    cuda::stream_ref stream,
                                     rmm::device_async_resource_ref mr)
 {
   SizeType const num_rows = input->num_rows();
@@ -144,7 +144,7 @@ OperatorState SortOperator::execute(std::unique_ptr<Table> input,
     launch_config.blockDimY      = 1;
     launch_config.blockDimZ      = 1;
     launch_config.sharedMemBytes = 0;
-    launch_config.hStream        = stream.value();
+    launch_config.hStream        = stream.get();
     launch_config.attrs          = attrs;
     launch_config.numAttrs       = 2;
 
@@ -179,7 +179,7 @@ OperatorState SortOperator::execute(std::unique_ptr<Table> input,
                                         result_buffer,
                                         num_rows * sizeof(SizeType),
                                         cudaMemcpyDeviceToDevice,
-                                        stream.value()));
+                                        stream.get()));
   }
 
   output = compose_table_pos_list(
@@ -192,7 +192,7 @@ GlobalSortOperator::GlobalSortOperator(SortCodeContainer const* code) : code_{co
 
 OperatorState GlobalSortOperator::execute(std::unique_ptr<Table> input,
                                           std::unique_ptr<Table>& output,
-                                          [[maybe_unused]] rmm::cuda_stream_view stream,
+                                          [[maybe_unused]] cuda::stream_ref stream,
                                           [[maybe_unused]] rmm::device_async_resource_ref mr)
 {
   // GlobalSort defers all device work to finalize(); execute() only buffers the chunk. output is
@@ -207,7 +207,7 @@ OperatorState GlobalSortOperator::execute(std::unique_ptr<Table> input,
   return OperatorState::finished;
 }
 
-void GlobalSortOperator::finalize(rmm::cuda_stream_view stream, rmm::device_async_resource_ref mr)
+void GlobalSortOperator::finalize(cuda::stream_ref stream, rmm::device_async_resource_ref mr)
 {
   // Take the buffered chunks under the lock. Null chunks were never buffered; empty (0-row) chunks
   // are kept so concatenate() preserves the output schema when every chunk is empty.
@@ -231,7 +231,7 @@ void GlobalSortOperator::finalize(rmm::cuda_stream_view stream, rmm::device_asyn
   SortOperator sort_op(code_);
   sort_op.execute(std::move(concatenated), result_, stream, mr);
 
-  stream.synchronize();
+  stream.sync();
   finalized_ = true;
 }
 

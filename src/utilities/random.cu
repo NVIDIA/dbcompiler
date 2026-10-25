@@ -41,13 +41,13 @@ __global__ void generate_uniform_int32_kernel(int32_t* out,
 }  // namespace
 
 void generate_uniform_int32(
-  int32_t* out, SizeType num_rows, int32_t max_value, uint64_t seed, rmm::cuda_stream_view stream)
+  int32_t* out, SizeType num_rows, int32_t max_value, uint64_t seed, cuda::stream_ref stream)
 {
   if (num_rows == 0) { return; }
   DBCOMPILER_EXPECTS(max_value > 0, "generate_uniform_int32: max_value must be positive");
 
   SizeType const grid_size = divide_round_up(num_rows, block_size);
-  generate_uniform_int32_kernel<<<grid_size, block_size, 0, stream.value()>>>(
+  generate_uniform_int32_kernel<<<grid_size, block_size, 0, stream.get()>>>(
     out, num_rows, max_value, seed);
   DBCOMPILER_CUDA_TRY(cudaPeekAtLastError());
 }

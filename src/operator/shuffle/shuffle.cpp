@@ -39,7 +39,7 @@ namespace {
 
 constexpr SizeType split_alignment = 16;
 
-void set_release_stream(Table& table, rmm::cuda_stream_view stream)
+void set_release_stream(Table& table, cuda::stream_ref stream)
 {
   for (SizeType column_idx = 0; column_idx < table.num_columns(); ++column_idx) {
     table.column(column_idx)->set_stream(stream);
@@ -47,7 +47,7 @@ void set_release_stream(Table& table, rmm::cuda_stream_view stream)
 }
 
 void release_consumed_chunk(std::unique_ptr<Table>& chunk,
-                            rmm::cuda_stream_view stream,
+                            cuda::stream_ref stream,
                             std::span<SizeType const> borrowed_columns,
                             std::vector<std::unique_ptr<Column>>& retained_columns)
 {
@@ -119,7 +119,7 @@ HashShuffleSinkOperator::HashShuffleSinkOperator(HashPartitionCodeContainer cons
 
 OperatorState HashShuffleSinkOperator::execute(std::unique_ptr<Table> input,
                                                std::unique_ptr<Table>& output,
-                                               rmm::cuda_stream_view stream,
+                                               cuda::stream_ref stream,
                                                rmm::device_async_resource_ref mr)
 {
   DBCOMPILER_EXPECTS(input != nullptr, "Hash shuffle requires an input table");
@@ -143,7 +143,7 @@ OperatorState HashShuffleSinkOperator::execute(std::unique_ptr<Table> input,
   rmm::device_uvector<SizeType> partition_counts(num_partitions_, stream, mr);
 
   DBCOMPILER_CUDA_TRY(cudaMemsetAsync(
-    partition_counts.data(), 0, partition_counts.size() * sizeof(SizeType), stream.value()));
+    partition_counts.data(), 0, partition_counts.size() * sizeof(SizeType), stream.get()));
   std::size_t const dynamic_smem_bytes = layout.tile_buffer_bytes;
   DBCOMPILER_EXPECTS(
     dynamic_smem_bytes <= static_cast<std::size_t>(code_->max_dynamic_smem_bytes()),
@@ -173,7 +173,7 @@ OperatorState HashShuffleSinkOperator::execute(std::unique_ptr<Table> input,
                                    1,
                                    1,
                                    static_cast<unsigned int>(dynamic_smem_bytes),
-                                   stream.value(),
+                                   stream.get(),
                                    arguments,
                                    nullptr));
 
@@ -193,7 +193,7 @@ OperatorState HashShuffleSinkOperator::execute(std::unique_ptr<Table> input,
   return OperatorState::finished;
 }
 
-void HashShuffleSinkOperator::finalize(rmm::cuda_stream_view, rmm::device_async_resource_ref)
+void HashShuffleSinkOperator::finalize(cuda::stream_ref, rmm::device_async_resource_ref)
 { publication_->finish(); }
 
 SplitShuffleSinkOperator::SplitShuffleSinkOperator(SizeType num_instances,
@@ -206,7 +206,7 @@ SplitShuffleSinkOperator::SplitShuffleSinkOperator(SizeType num_instances,
 
 OperatorState SplitShuffleSinkOperator::execute(std::unique_ptr<Table> input,
                                                 std::unique_ptr<Table>& output,
-                                                rmm::cuda_stream_view,
+                                                cuda::stream_ref,
                                                 rmm::device_async_resource_ref)
 {
   DBCOMPILER_EXPECTS(input != nullptr, "Split shuffle requires an input table");
@@ -216,8 +216,7 @@ OperatorState SplitShuffleSinkOperator::execute(std::unique_ptr<Table> input,
   return OperatorState::finished;
 }
 
-void SplitShuffleSinkOperator::finalize(rmm::cuda_stream_view stream,
-                                        rmm::device_async_resource_ref mr)
+void SplitShuffleSinkOperator::finalize(cuda::stream_ref stream, rmm::device_async_resource_ref mr)
 {
   std::vector<std::unique_ptr<Table>> chunks;
   {

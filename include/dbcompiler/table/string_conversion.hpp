@@ -14,9 +14,10 @@
 
 #include <dbcompiler/table/column.hpp>
 
-#include <rmm/cuda_stream_view.hpp>
 #include <rmm/device_uvector.hpp>
 #include <rmm/resource_ref.hpp>
+
+#include <cuda/stream_ref>
 
 namespace dbcompiler {
 
@@ -44,7 +45,7 @@ template <typename OffsetType>
 ColumnContents convert_offsets_to_string_column(OffsetType const* d_offsets,
                                                 char const* d_chars,
                                                 SizeType num_rows,
-                                                rmm::cuda_stream_view stream,
+                                                cuda::stream_ref stream,
                                                 rmm::device_async_resource_ref mr);
 
 /**
@@ -76,7 +77,7 @@ struct OffsetCharsBuffers {
   SizeType num_rows,
   void const* source_varlen,
   void const* validity,
-  rmm::cuda_stream_view stream,
+  cuda::stream_ref stream,
   rmm::device_async_resource_ref mr);
 
 /**
@@ -103,7 +104,7 @@ struct OffsetCharsBuffers {
   SizeType num_rows,
   void const* validity,
   unsigned long long* total_size,
-  rmm::cuda_stream_view stream,
+  cuda::stream_ref stream,
   rmm::device_async_resource_ref mr);
 
 /**
@@ -137,7 +138,7 @@ void scatter_compact_varlen(void const* source_views,
                             void* output_varlen,
                             std::size_t varlen_base,
                             rmm::device_uvector<unsigned long long> const& block_offsets,
-                            rmm::cuda_stream_view stream);
+                            cuda::stream_ref stream);
 
 /**
  * @brief Converts dbcompiler StringViews on GPU to an offset/chars representation.
@@ -162,7 +163,7 @@ template <typename OffsetType>
 OffsetCharsBuffers convert_string_column_to_offsets(unsigned long long const* d_views,
                                                     char const* d_varlen,
                                                     SizeType num_rows,
-                                                    rmm::cuda_stream_view stream,
+                                                    cuda::stream_ref stream,
                                                     rmm::device_async_resource_ref mr);
 
 }  // namespace dbcompiler

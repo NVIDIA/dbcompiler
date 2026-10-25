@@ -16,9 +16,10 @@
 #include <dbcompiler/table/table.hpp>
 #include <dbcompiler/types.hpp>
 
-#include <rmm/cuda_stream_view.hpp>
 #include <rmm/device_uvector.hpp>
 #include <rmm/resource_ref.hpp>
+
+#include <cuda/stream_ref>
 
 #include <memory>
 
@@ -40,7 +41,7 @@ namespace dbcompiler::inner_join {
   rmm::device_uvector<SizeType> probe_indices,
   rmm::device_uvector<SizeType> build_indices,
   JoinBuildConcatenateOperator const& build,
-  rmm::cuda_stream_view stream,
+  cuda::stream_ref stream,
   rmm::device_async_resource_ref mr);
 
 }  // namespace dbcompiler::inner_join

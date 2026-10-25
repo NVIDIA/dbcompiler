@@ -38,9 +38,9 @@ limit 100;
 #include <dbcompiler/table/table.hpp>
 #include <dbcompiler/types.hpp>
 
-#include <rmm/cuda_stream_view.hpp>
 #include <rmm/resource_ref.hpp>
 
+#include <cuda/stream_ref>
 #include <cuda_runtime.h>
 #include <nvtx3/nvToolsExt.h>
 
@@ -231,7 +231,7 @@ int main(int argc, char** argv)
   auto const cmd_arguments = dbcompiler::queries::parse_cmd_arguments(argc, argv);
   if (!cmd_arguments) { return 1; }
 
-  rmm::cuda_stream_view stream = rmm::cuda_stream_default;
+  cuda::stream_ref stream{cudaStream_t{nullptr}};
   dbcompiler::queries::MemoryResources memory_resources =
     dbcompiler::queries::make_query_mr(cmd_arguments->input_location);
   rmm::device_async_resource_ref mr         = memory_resources.scratch;
@@ -268,7 +268,7 @@ int main(int argc, char** argv)
     stream,
     mr,
     storage_mr);
-  stream.synchronize();
+  stream.sync();
 
   std::uint64_t const orders_row_count = catalog.num_rows("orders");
   DBCOMPILER_EXPECTS(orders_row_count <= std::numeric_limits<dbcompiler::SizeType>::max(),
@@ -406,7 +406,7 @@ int main(int argc, char** argv)
       result = sort.release_result();
     }
     customer_holder = std::move(customer_build);
-    stream.synchronize();
+    stream.sync();
   });
 
   dbcompiler::queries::write_table_to_parquet(

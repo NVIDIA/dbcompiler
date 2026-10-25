@@ -68,7 +68,7 @@ __global__ void fill_sentinel_kernel(T* __restrict__ data,
 
 std::unique_ptr<rmm::device_buffer> pack_validity_to_bitmask(void const* d_validity,
                                                              SizeType num_rows,
-                                                             rmm::cuda_stream_view stream,
+                                                             cuda::stream_ref stream,
                                                              rmm::device_async_resource_ref mr)
 {
   auto const num_words    = divide_round_up(num_rows, word_width);
@@ -78,7 +78,7 @@ std::unique_ptr<rmm::device_buffer> pack_validity_to_bitmask(void const* d_valid
   if (num_rows == 0) { return d_bitmask; }
 
   auto const grid_size = static_cast<int>(divide_round_up(num_words, block_size));
-  pack_validity_kernel<<<grid_size, block_size, 0, stream.value()>>>(
+  pack_validity_kernel<<<grid_size, block_size, 0, stream.get()>>>(
     static_cast<int8_t const*>(d_validity), static_cast<uint32_t*>(d_bitmask->data()), num_rows);
   DBCOMPILER_CUDA_TRY(cudaGetLastError());
 
@@ -87,7 +87,7 @@ std::unique_ptr<rmm::device_buffer> pack_validity_to_bitmask(void const* d_valid
 
 std::unique_ptr<rmm::device_buffer> unpack_bitmask_to_validity(void const* d_bitmask,
                                                                SizeType num_rows,
-                                                               rmm::cuda_stream_view stream,
+                                                               cuda::stream_ref stream,
                                                                rmm::device_async_resource_ref mr)
 {
   auto d_validity =
@@ -95,19 +95,19 @@ std::unique_ptr<rmm::device_buffer> unpack_bitmask_to_validity(void const* d_bit
   if (num_rows == 0) { return d_validity; }
 
   auto const grid_size = static_cast<int>(divide_round_up(num_rows, block_size));
-  unpack_bitmask_kernel<<<grid_size, block_size, 0, stream.value()>>>(
+  unpack_bitmask_kernel<<<grid_size, block_size, 0, stream.get()>>>(
     static_cast<uint32_t const*>(d_bitmask), static_cast<int8_t*>(d_validity->data()), num_rows);
   DBCOMPILER_CUDA_TRY(cudaGetLastError());
 
   return d_validity;
 }
 
-SizeType count_nulls(void const* d_validity, SizeType num_rows, rmm::cuda_stream_view stream)
+SizeType count_nulls(void const* d_validity, SizeType num_rows, cuda::stream_ref stream)
 {
   if (num_rows == 0) { return 0; }
   auto const* validity = static_cast<int8_t const*>(d_validity);
   auto null_count =
-    thrust::count(thrust::cuda::par.on(stream.value()), validity, validity + num_rows, int8_t{0});
+    thrust::count(thrust::cuda::par.on(stream.get()), validity, validity + num_rows, int8_t{0});
   return static_cast<SizeType>(null_count);
 }
 
@@ -115,7 +115,7 @@ void fill_sentinels(void* d_data,
                     void const* d_validity,
                     SizeType num_rows,
                     DataType::TypeId type_id,
-                    rmm::cuda_stream_view stream)
+                    cuda::stream_ref stream)
 {
   if (num_rows == 0) { return; }
   auto const grid_size = static_cast<int>(divide_round_up(num_rows, block_size));
@@ -123,34 +123,34 @@ void fill_sentinels(void* d_data,
 
   switch (type_id) {
     case DataType::BOOL: {
-      fill_sentinel_kernel<<<grid_size, block_size, 0, stream.value()>>>(
+      fill_sentinel_kernel<<<grid_size, block_size, 0, stream.get()>>>(
         static_cast<uint8_t*>(d_data), validity, bool_null_sentinel, num_rows);
       break;
     }
     case DataType::INT32:
     case DataType::DATE: {
-      fill_sentinel_kernel<<<grid_size, block_size, 0, stream.value()>>>(
+      fill_sentinel_kernel<<<grid_size, block_size, 0, stream.get()>>>(
         static_cast<int32_t*>(d_data), validity, int32_null_sentinel, num_rows);
       break;
     }
     case DataType::INT64:
     case DataType::DECIMAL64: {
-      fill_sentinel_kernel<<<grid_size, block_size, 0, stream.value()>>>(
+      fill_sentinel_kernel<<<grid_size, block_size, 0, stream.get()>>>(
         static_cast<int64_t*>(d_data), validity, int64_null_sentinel, num_rows);
       break;
     }
     case DataType::FLOAT32: {
-      fill_sentinel_kernel<<<grid_size, block_size, 0, stream.value()>>>(
+      fill_sentinel_kernel<<<grid_size, block_size, 0, stream.get()>>>(
         static_cast<float*>(d_data), validity, float32_null_sentinel, num_rows);
       break;
     }
     case DataType::FLOAT64: {
-      fill_sentinel_kernel<<<grid_size, block_size, 0, stream.value()>>>(
+      fill_sentinel_kernel<<<grid_size, block_size, 0, stream.get()>>>(
         static_cast<double*>(d_data), validity, float64_null_sentinel, num_rows);
       break;
     }
     case DataType::STRING: {
-      fill_sentinel_kernel<<<grid_size, block_size, 0, stream.value()>>>(
+      fill_sentinel_kernel<<<grid_size, block_size, 0, stream.get()>>>(
         static_cast<uint64_t*>(d_data), validity, uint64_t{0}, num_rows);
       break;
     }

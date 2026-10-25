@@ -22,6 +22,7 @@
 #include <dbcompiler/table/column.hpp>
 #include <dbcompiler/table/table.hpp>
 #include <dbcompiler/utilities/helper.hpp>
+#include <dbcompiler/utilities/memory.hpp>
 
 #include <rmm/device_scalar.hpp>
 #include <rmm/device_uvector.hpp>
@@ -173,7 +174,7 @@ RleDistinctKeyInnerJoinProbeOperator::RleDistinctKeyInnerJoinProbeOperator(
 
 OperatorState RleDistinctKeyInnerJoinProbeOperator::execute(std::unique_ptr<Table> input,
                                                             std::unique_ptr<Table>& output,
-                                                            rmm::cuda_stream_view stream,
+                                                            cuda::stream_ref stream,
                                                             rmm::device_async_resource_ref mr)
 {
   DBCOMPILER_EXPECTS(input != nullptr,
@@ -188,7 +189,7 @@ OperatorState RleDistinctKeyInnerJoinProbeOperator::execute(std::unique_ptr<Tabl
   SizeType const output_capacity = has_build_rows ? num_rows : 0;
   rmm::device_uvector<SizeType> probe_indices(output_capacity, stream, mr);
   rmm::device_uvector<SizeType> build_indices(output_capacity, stream, mr);
-  rmm::device_scalar<SizeType> output_count(0, stream, mr);
+  rmm::device_scalar<SizeType> output_count = zeroed_device_scalar<SizeType>(stream, mr);
 
   // An empty build has no key column to read (a build that never saw a chunk carries no schema at
   // all), and every probe would miss anyway.
@@ -243,7 +244,7 @@ OperatorState RleDistinctKeyInnerJoinProbeOperator::execute(std::unique_ptr<Tabl
                                        1,
                                        1,
                                        0,
-                                       stream.value(),
+                                       stream.get(),
                                        args,
                                        nullptr));
     }

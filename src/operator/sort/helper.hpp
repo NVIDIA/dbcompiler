@@ -15,7 +15,7 @@
 
 #include <dbcompiler/types.hpp>
 
-#include <rmm/cuda_stream_view.hpp>
+#include <cuda/stream_ref>
 
 #include <cstdint>
 
@@ -28,6 +28,6 @@ void launch_init_indices(SizeType* indices,
                          SizeType num_rows,
                          SizeType pad_n_rows,
                          SizeType sentinel,
-                         rmm::cuda_stream_view stream);
+                         cuda::stream_ref stream);
 
 }  // namespace dbcompiler

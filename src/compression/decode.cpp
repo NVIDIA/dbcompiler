@@ -22,7 +22,7 @@ template <typename T>
 Buffer decode_full_stream(CodecKind kind,
                           EncodedSlot const& encoded,
                           SizeType count,
-                          rmm::cuda_stream_view stream,
+                          cuda::stream_ref stream,
                           rmm::device_async_resource_ref mr)
 {
   switch (kind) {
@@ -45,17 +45,17 @@ Buffer decode_full_stream(CodecKind kind,
 }
 
 template Buffer decode_full_stream<int32_t>(
-  CodecKind, EncodedSlot const&, SizeType, rmm::cuda_stream_view, rmm::device_async_resource_ref);
+  CodecKind, EncodedSlot const&, SizeType, cuda::stream_ref, rmm::device_async_resource_ref);
 template Buffer decode_full_stream<int64_t>(
-  CodecKind, EncodedSlot const&, SizeType, rmm::cuda_stream_view, rmm::device_async_resource_ref);
+  CodecKind, EncodedSlot const&, SizeType, cuda::stream_ref, rmm::device_async_resource_ref);
 template Buffer decode_full_stream<SizeType>(
-  CodecKind, EncodedSlot const&, SizeType, rmm::cuda_stream_view, rmm::device_async_resource_ref);
+  CodecKind, EncodedSlot const&, SizeType, cuda::stream_ref, rmm::device_async_resource_ref);
 
 Buffer decode_full_stream(CodecKind kind,
                           EncodedSlot const& encoded,
                           DataType type,
                           SizeType count,
-                          rmm::cuda_stream_view stream,
+                          cuda::stream_ref stream,
                           rmm::device_async_resource_ref mr)
 {
   switch (type.type_id()) {

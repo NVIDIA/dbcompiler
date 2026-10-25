@@ -20,8 +20,9 @@
 #include <dbcompiler/operator/base.hpp>
 #include <dbcompiler/types.hpp>
 
-#include <rmm/cuda_stream_view.hpp>
 #include <rmm/resource_ref.hpp>
+
+#include <cuda/stream_ref>
 
 #include <cstddef>
 #include <memory>
@@ -89,7 +90,7 @@ void register_and_load_tpch(Catalog* catalog,
                             std::vector<ColumnEncoding> const& encodings,
                             std::size_t soft_row_limit,
                             DataType::TypeId identifier_type,
-                            rmm::cuda_stream_view stream,
+                            cuda::stream_ref stream,
                             rmm::device_async_resource_ref scratch_mr,
                             rmm::device_async_resource_ref storage_mr);
 
@@ -108,7 +109,7 @@ void register_tpch_table(Catalog* catalog,
                          InputLocation input_location,
                          std::size_t soft_row_limit,
                          DataType::TypeId identifier_type,
-                         rmm::cuda_stream_view stream,
+                         cuda::stream_ref stream,
                          rmm::device_async_resource_ref scratch_mr,
                          rmm::device_async_resource_ref storage_mr);
 

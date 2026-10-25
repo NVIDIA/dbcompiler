@@ -78,7 +78,7 @@ std::vector<int32_t> run_singleton(
   NvrtcSource predicate,
   std::vector<std::unique_ptr<Table>> right_chunks,
   std::vector<std::unique_ptr<Table>> left_chunks,
-  rmm::cuda_stream_view stream,
+  cuda::stream_ref stream,
   rmm::device_async_resource_ref mr,
   SizeType tile_rows = dbcompiler::singleton_join_default_tma_preload_tile_rows)
 {

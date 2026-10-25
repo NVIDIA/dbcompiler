@@ -21,7 +21,7 @@ StringIdMappingOperator::StringIdMappingOperator(std::vector<SizeType> columns,
 }
 OperatorState StringIdMappingOperator::execute(std::unique_ptr<Table> input,
                                                std::unique_ptr<Table>& output,
-                                               rmm::cuda_stream_view stream,
+                                               cuda::stream_ref stream,
                                                rmm::device_async_resource_ref mr)
 {
   SizeType const count = input->num_rows();

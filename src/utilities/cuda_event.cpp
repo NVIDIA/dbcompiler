@@ -13,8 +13,7 @@
 #include <dbcompiler/error.hpp>
 #include <dbcompiler/utilities/cuda_event.hpp>
 
-#include <rmm/cuda_stream_view.hpp>
-
+#include <cuda/stream_ref>
 #include <cuda_runtime_api.h>
 
 #include <utility>
@@ -40,11 +39,11 @@ CudaEvent& CudaEvent::operator=(CudaEvent&& other) noexcept
   return *this;
 }
 
-void CudaEvent::record(rmm::cuda_stream_view stream) const
-{ DBCOMPILER_CUDA_TRY(cudaEventRecord(event_, stream.value())); }
+void CudaEvent::record(cuda::stream_ref stream) const
+{ DBCOMPILER_CUDA_TRY(cudaEventRecord(event_, stream.get())); }
 
-void CudaEvent::stream_wait(rmm::cuda_stream_view stream) const
-{ DBCOMPILER_CUDA_TRY(cudaStreamWaitEvent(stream.value(), event_, cudaEventWaitDefault)); }
+void CudaEvent::stream_wait(cuda::stream_ref stream) const
+{ DBCOMPILER_CUDA_TRY(cudaStreamWaitEvent(stream.get(), event_, cudaEventWaitDefault)); }
 
 void CudaEvent::synchronize() const { DBCOMPILER_CUDA_TRY(cudaEventSynchronize(event_)); }
 

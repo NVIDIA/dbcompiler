@@ -88,7 +88,7 @@ Buffer Buffer::slice(std::size_t offset, std::size_t bytes) const
   return Buffer{static_cast<std::byte const*>(data_) + offset, bytes, mr_, location_};
 }
 
-Buffer Buffer::copy(rmm::cuda_stream_view stream, rmm::device_async_resource_ref mr) const
+Buffer Buffer::copy(cuda::stream_ref stream, rmm::device_async_resource_ref mr) const
 {
   if (empty()) { return {}; }
   CUDATransport const transport;
@@ -96,7 +96,7 @@ Buffer Buffer::copy(rmm::cuda_stream_view stream, rmm::device_async_resource_ref
   return copy(stream, mr, transport, context);
 }
 
-Buffer Buffer::copy(rmm::cuda_stream_view stream,
+Buffer Buffer::copy(cuda::stream_ref stream,
                     rmm::device_async_resource_ref mr,
                     BufferTransport const& transport,
                     TransferContext const& context) const
@@ -119,7 +119,7 @@ Buffer Buffer::copy(rmm::cuda_stream_view stream,
   return destination;
 }
 
-void Buffer::order_release_after(rmm::cuda_stream_view stream)
+void Buffer::order_release_after(cuda::stream_ref stream)
 {
   if (!storage_ || empty()) { return; }
   CUDATransferContext const reader{stream};

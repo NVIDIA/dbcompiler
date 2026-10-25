@@ -15,10 +15,11 @@
 #include <dbcompiler/compression/encoded_sequence.hpp>
 #include <dbcompiler/types.hpp>
 
-#include <rmm/cuda_stream_view.hpp>
 #include <rmm/device_uvector.hpp>
 #include <rmm/mr/per_device_resource.hpp>
 #include <rmm/resource_ref.hpp>
+
+#include <cuda/stream_ref>
 
 #include <memory>
 
@@ -159,11 +160,11 @@ class PositionList {
    *
    * @return A new owning position list holding a copy of the indices in `mr`.
    */
-  [[nodiscard]] std::shared_ptr<PositionList> copy(rmm::cuda_stream_view stream,
+  [[nodiscard]] std::shared_ptr<PositionList> copy(cuda::stream_ref stream,
                                                    rmm::device_async_resource_ref mr) const;
 
   /// Deep-copies through the selected transport. The caller retains sources through completion.
-  [[nodiscard]] std::shared_ptr<PositionList> copy(rmm::cuda_stream_view stream,
+  [[nodiscard]] std::shared_ptr<PositionList> copy(cuda::stream_ref stream,
                                                    rmm::device_async_resource_ref mr,
                                                    BufferTransport const& transport,
                                                    TransferContext const& context) const;
@@ -183,7 +184,7 @@ class PositionList {
    * @param[in] stream CUDA stream for the decode.
    * @param[in] mr     Device memory resource for the restored indices.
    */
-  void decode_indices(rmm::cuda_stream_view stream, rmm::device_async_resource_ref mr);
+  void decode_indices(cuda::stream_ref stream, rmm::device_async_resource_ref mr);
 
   /**
    * @brief Retargets same-device deallocation to `stream`.
@@ -191,7 +192,7 @@ class PositionList {
    * Use `order_release_after()` when pending reads may execute on another GPU. No-op for a
    * non-owning position list.
    */
-  void set_stream(rmm::cuda_stream_view stream) { data_.set_stream(stream); }
+  void set_stream(cuda::stream_ref stream) { data_.set_stream(stream); }
 
   /**
    * @brief Overwrites owned storage without changing its address or allocation size.
@@ -200,10 +201,10 @@ class PositionList {
    * codec metadata after the copy completes. The caller must ensure exclusive access to the
    * destination bytes, including any borrowed views.
    */
-  void overwrite(PositionList const& source, rmm::cuda_stream_view stream);
+  void overwrite(PositionList const& source, cuda::stream_ref stream);
 
   /// Orders the release of owned index storage after pending reads on stream.
-  void order_release_after(rmm::cuda_stream_view stream) { data_.order_release_after(stream); }
+  void order_release_after(cuda::stream_ref stream) { data_.order_release_after(stream); }
 
  private:
   /**
@@ -237,7 +238,7 @@ class PositionList {
 std::shared_ptr<PositionList> compose_pos_list(
   PositionList const* existing,
   PositionList const* map,
-  rmm::cuda_stream_view stream,
+  cuda::stream_ref stream,
   rmm::device_async_resource_ref mr = rmm::mr::get_current_device_resource_ref());
 
 /**
@@ -261,7 +262,7 @@ std::shared_ptr<PositionList> compose_pos_list(
 std::unique_ptr<Table> compose_table_pos_list(
   std::unique_ptr<Table> input,
   std::shared_ptr<PositionList> const& new_indices,
-  rmm::cuda_stream_view stream,
+  cuda::stream_ref stream,
   rmm::device_async_resource_ref mr = rmm::mr::get_current_device_resource_ref());
 
 }  // namespace dbcompiler

@@ -19,9 +19,10 @@
 #include <cudf/table/table.hpp>
 #include <cudf/types.hpp>
 
-#include <rmm/cuda_stream_view.hpp>
 #include <rmm/device_buffer.hpp>
 #include <rmm/resource_ref.hpp>
+
+#include <cuda/stream_ref>
 
 #include <memory>
 #include <optional>
@@ -66,7 +67,7 @@ class GPURuntime;
  * @return ColumnContents with data (StringView words) and varlen (long string payload)
  */
 ColumnContents convert_cudf_string_column(std::unique_ptr<cudf::column> column,
-                                          rmm::cuda_stream_view stream,
+                                          cuda::stream_ref stream,
                                           rmm::device_async_resource_ref mr);
 
 /**
@@ -91,7 +92,7 @@ std::unique_ptr<cudf::column> convert_dbcompiler_string_to_cudf_column(
   std::unique_ptr<rmm::device_buffer> varlen,
   std::unique_ptr<rmm::device_buffer> null_mask,
   cudf::size_type null_count,
-  rmm::cuda_stream_view stream,
+  cuda::stream_ref stream,
   rmm::device_async_resource_ref mr);
 
 /**
@@ -121,7 +122,7 @@ std::unique_ptr<cudf::column> convert_dbcompiler_string_to_cudf_column(
  * @return A new dbcompiler Table
  */
 std::unique_ptr<Table> from_cudf(std::unique_ptr<cudf::table> cudf_table,
-                                 rmm::cuda_stream_view stream,
+                                 cuda::stream_ref stream,
                                  rmm::device_async_resource_ref mr);
 
 /**
@@ -142,7 +143,7 @@ std::unique_ptr<Table> from_cudf(std::unique_ptr<cudf::table> cudf_table,
  * @return A new cudf table
  */
 std::unique_ptr<cudf::table> to_cudf(std::unique_ptr<Table> table,
-                                     rmm::cuda_stream_view stream,
+                                     cuda::stream_ref stream,
                                      rmm::device_async_resource_ref mr,
                                      std::optional<SizeType> row_limit = std::nullopt);
 

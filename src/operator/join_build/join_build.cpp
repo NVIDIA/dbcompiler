@@ -89,7 +89,7 @@ std::unique_ptr<Table> make_nullable_build_output(
 }
 
 std::unique_ptr<Table> make_null_row(std::vector<DataType> const& output_column_types,
-                                     rmm::cuda_stream_view stream,
+                                     cuda::stream_ref stream,
                                      rmm::device_async_resource_ref mr)
 {
   std::vector<std::unique_ptr<Column>> columns;
@@ -98,7 +98,7 @@ std::unique_ptr<Table> make_null_row(std::vector<DataType> const& output_column_
     DataType const nullable_type = type.with_nullability(true);
     std::unique_ptr<Column> column =
       Column::create_fixed_width_column(nullable_type, /*num_rows=*/1, stream, mr);
-    DBCOMPILER_CUDA_TRY(cudaMemsetAsync(column->mutable_validity(), 0, 1, stream.value()));
+    DBCOMPILER_CUDA_TRY(cudaMemsetAsync(column->mutable_validity(), 0, 1, stream.get()));
     fill_sentinels(column->mutable_data(), column->validity(), 1, nullable_type.type_id(), stream);
     columns.push_back(std::move(column));
   }
@@ -151,7 +151,7 @@ JoinBuildOperator::JoinBuildOperator(JoinBuildCodeContainer const* code,
 
 OperatorState JoinBuildOperator::execute(std::unique_ptr<Table> input,
                                          std::unique_ptr<Table>& output,
-                                         [[maybe_unused]] rmm::cuda_stream_view stream,
+                                         [[maybe_unused]] cuda::stream_ref stream,
                                          [[maybe_unused]] rmm::device_async_resource_ref mr)
 {
   // The build defers all device work to finalize(); execute() only validates the build output
@@ -174,7 +174,7 @@ OperatorState JoinBuildOperator::execute(std::unique_ptr<Table> input,
   return OperatorState::finished;
 }
 
-void JoinBuildOperator::finalize(rmm::cuda_stream_view stream, rmm::device_async_resource_ref mr)
+void JoinBuildOperator::finalize(cuda::stream_ref stream, rmm::device_async_resource_ref mr)
 {
   // Template method: take the buffered chunks under the lock, then delegate the layout-specific
   // hash-table build to the subclass.
@@ -203,7 +203,7 @@ void JoinBuildOperator::release_execution_state()
 void JoinBuildOperator::launch_build_kernel(ColumnLayout const& cols,
                                             SizeType num_rows,
                                             uint16_t chunk_idx,
-                                            rmm::cuda_stream_view stream)
+                                            cuda::stream_ref stream)
 {
   if (num_rows == 0) { return; }
   SizeType constexpr block_size = 128;
@@ -225,7 +225,7 @@ void JoinBuildOperator::launch_build_kernel(ColumnLayout const& cols,
                                   &bloom_ptr,
                                   &bloom_num_words_arg};
   DBCOMPILER_CU_TRY(cuLaunchKernel(
-    code_->build_kernel(), grid_size, 1, 1, block_size, 1, 1, 0, stream.value(), args, nullptr));
+    code_->build_kernel(), grid_size, 1, 1, block_size, 1, 1, 0, stream.get(), args, nullptr));
 }
 
 hash_map::Slot const* JoinBuildOperator::slots() const
@@ -246,7 +246,7 @@ std::vector<SizeType> const& JoinBuildOperator::build_output_column_indices() co
 std::vector<DataType> const& JoinBuildOperator::build_output_column_types() const
 { return build_output_column_types_; }
 
-void JoinBuildOperator::alloc_bloom_filter(rmm::cuda_stream_view stream,
+void JoinBuildOperator::alloc_bloom_filter(cuda::stream_ref stream,
                                            rmm::device_async_resource_ref mr)
 {
   // An empty build needs no filter (every probe misses anyway), and a disabled filter leaves
@@ -262,7 +262,7 @@ void JoinBuildOperator::alloc_bloom_filter(rmm::cuda_stream_view stream,
   DBCOMPILER_CUDA_TRY(cudaMemsetAsync(bloom_filter_->data(),
                                       0,
                                       static_cast<std::size_t>(num_words) * sizeof(uint32_t),
-                                      stream.value()));
+                                      stream.get()));
   bloom_num_words_ = num_words;
 }
 
@@ -286,7 +286,7 @@ JoinBuildMultiChunkOperator::JoinBuildMultiChunkOperator(
 }
 
 void JoinBuildMultiChunkOperator::build_hash_table(std::vector<std::unique_ptr<Table>> buffered,
-                                                   rmm::cuda_stream_view stream,
+                                                   cuda::stream_ref stream,
                                                    rmm::device_async_resource_ref mr)
 {
   // Drop empty chunks: they contribute nothing to the hash table, and the build-left emit over an
@@ -361,7 +361,7 @@ JoinBuildConcatenateOperator::JoinBuildConcatenateOperator(
 }
 
 void JoinBuildConcatenateOperator::build_hash_table(std::vector<std::unique_ptr<Table>> buffered,
-                                                    rmm::cuda_stream_view stream,
+                                                    cuda::stream_ref stream,
                                                     rmm::device_async_resource_ref mr)
 {
   // Keep 0-row chunks so the concatenated table retains the build schema even when every chunk is

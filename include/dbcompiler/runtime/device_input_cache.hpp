@@ -16,8 +16,9 @@
 #include <dbcompiler/table/table.hpp>
 #include <dbcompiler/types.hpp>
 
-#include <rmm/cuda_stream_view.hpp>
 #include <rmm/resource_ref.hpp>
+
+#include <cuda/stream_ref>
 
 #include <condition_variable>
 #include <cstddef>
@@ -103,14 +104,14 @@ class CachedDeviceColumnHandle {
   friend class DeviceInputCache;
   CachedDeviceColumnHandle(DeviceInputCache* cache,
                            detail::DeviceInputCacheEntry* entry,
-                           rmm::cuda_stream_view stream) noexcept
+                           cuda::stream_ref stream) noexcept
     : cache_(cache), entry_(entry), stream_(stream)
   {
   }
 
   DeviceInputCache* cache_              = nullptr;
   detail::DeviceInputCacheEntry* entry_ = nullptr;
-  rmm::cuda_stream_view stream_{};
+  cuda::stream_ref stream_{cudaStream_t{nullptr}};
 };
 
 /// Configuration of a `DeviceInputCache`.
@@ -204,7 +205,7 @@ class DeviceInputCache {
   [[nodiscard]] CachedDeviceColumnHandle get_or_copy(Table const* partition,
                                                      SizeType column_idx,
                                                      BufferMask buffer,
-                                                     rmm::cuda_stream_view stream);
+                                                     cuda::stream_ref stream);
 
   /**
    * @brief Reclaims cache entries after a device allocation failure.
@@ -245,10 +246,10 @@ class DeviceInputCache {
 
   // The compatibility driver retires its workers after a run. Keep cached allocations on the
   // caller's longer-lived stream. Reader events remain available for eviction ordering.
-  void retarget_unpinned_entries(rmm::cuda_stream_view stream) noexcept;
+  void retarget_unpinned_entries(cuda::stream_ref stream) noexcept;
 
   /// Drops the pin a handle holds on `entry` after ordering release behind work on `stream`.
-  void release_pin(detail::DeviceInputCacheEntry* entry, rmm::cuda_stream_view stream) noexcept;
+  void release_pin(detail::DeviceInputCacheEntry* entry, cuda::stream_ref stream) noexcept;
 
   /// Destroys `entry`, which must be ready and unpinned. Must be called with `mutex_` held.
   void destroy_entry(detail::DeviceInputCacheEntry* entry);
@@ -304,7 +305,7 @@ class CachedColumnPinSet {
   void add(std::vector<CachedDeviceColumnHandle> handles);
 
   /// Releases pins acquired on `stream`.
-  void release_for_stream(rmm::cuda_stream_view stream) noexcept;
+  void release_for_stream(cuda::stream_ref stream) noexcept;
 
   /// Releases all pins.
   void clear() noexcept;

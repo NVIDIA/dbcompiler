@@ -14,6 +14,7 @@
 #include <dbcompiler/nvrtc/string_view.cuh>
 #include <dbcompiler/table/string_conversion.hpp>
 #include <dbcompiler/utilities/helper.hpp>
+#include <dbcompiler/utilities/memory.hpp>
 
 #include <rmm/device_buffer.hpp>
 #include <rmm/device_scalar.hpp>
@@ -320,7 +321,7 @@ rmm::device_uvector<unsigned long long> plan_compact_varlen(void const* source_v
                                                             SizeType num_rows,
                                                             void const* validity,
                                                             unsigned long long* total_size,
-                                                            rmm::cuda_stream_view stream,
+                                                            cuda::stream_ref stream,
                                                             rmm::device_async_resource_ref mr)
 {
   SizeType const grid_size = std::min(divide_round_up(num_rows, static_cast<SizeType>(block_size)),
@@ -331,10 +332,10 @@ rmm::device_uvector<unsigned long long> plan_compact_varlen(void const* source_v
   auto const* views       = static_cast<unsigned long long const*>(source_views);
   auto const* valid_bytes = static_cast<uint8_t const*>(validity);
   if (indices != nullptr) {
-    compact_varlen_plan_kernel<true><<<grid_size, block_size, 0, stream.value()>>>(
+    compact_varlen_plan_kernel<true><<<grid_size, block_size, 0, stream.get()>>>(
       views, indices, num_rows, valid_bytes, block_offsets.data(), total_size);
   } else {
-    compact_varlen_plan_kernel<false><<<grid_size, block_size, 0, stream.value()>>>(
+    compact_varlen_plan_kernel<false><<<grid_size, block_size, 0, stream.get()>>>(
       views, nullptr, num_rows, valid_bytes, block_offsets.data(), total_size);
   }
   DBCOMPILER_CUDA_TRY(cudaGetLastError());
@@ -350,7 +351,7 @@ void scatter_compact_varlen(void const* source_views,
                             void* output_varlen,
                             std::size_t varlen_base,
                             rmm::device_uvector<unsigned long long> const& block_offsets,
-                            rmm::cuda_stream_view stream)
+                            cuda::stream_ref stream)
 {
   if (num_rows == 0) { return; }
   // Relaunch with the plan's grid so each block re-derives the offsets its plan pass reserved.
@@ -364,26 +365,26 @@ void scatter_compact_varlen(void const* source_views,
   auto const base         = static_cast<unsigned long long>(varlen_base);
   if (indices != nullptr) {
     compact_varlen_scatter_kernel<true>
-      <<<grid_size, block_size, 0, stream.value()>>>(views_in,
-                                                     indices,
-                                                     views_out,
-                                                     num_rows,
-                                                     valid_bytes,
-                                                     varlen_in,
-                                                     varlen_out,
-                                                     base,
-                                                     block_offsets.data());
+      <<<grid_size, block_size, 0, stream.get()>>>(views_in,
+                                                   indices,
+                                                   views_out,
+                                                   num_rows,
+                                                   valid_bytes,
+                                                   varlen_in,
+                                                   varlen_out,
+                                                   base,
+                                                   block_offsets.data());
   } else {
     compact_varlen_scatter_kernel<false>
-      <<<grid_size, block_size, 0, stream.value()>>>(views_in,
-                                                     nullptr,
-                                                     views_out,
-                                                     num_rows,
-                                                     valid_bytes,
-                                                     varlen_in,
-                                                     varlen_out,
-                                                     base,
-                                                     block_offsets.data());
+      <<<grid_size, block_size, 0, stream.get()>>>(views_in,
+                                                   nullptr,
+                                                   views_out,
+                                                   num_rows,
+                                                   valid_bytes,
+                                                   varlen_in,
+                                                   varlen_out,
+                                                   base,
+                                                   block_offsets.data());
   }
   DBCOMPILER_CUDA_TRY(cudaGetLastError());
 }
@@ -392,12 +393,13 @@ std::unique_ptr<rmm::device_buffer> compact_string_varlen(void* string_views,
                                                           SizeType num_rows,
                                                           void const* source_varlen,
                                                           void const* validity,
-                                                          rmm::cuda_stream_view stream,
+                                                          cuda::stream_ref stream,
                                                           rmm::device_async_resource_ref mr)
 {
   if (num_rows == 0 || source_varlen == nullptr) { return nullptr; }
 
-  rmm::device_scalar<unsigned long long> total_output_size(0, stream, mr);
+  rmm::device_scalar<unsigned long long> total_output_size =
+    zeroed_device_scalar<unsigned long long>(stream, mr);
   rmm::device_uvector<unsigned long long> block_offsets = plan_compact_varlen(
     string_views, /*indices=*/nullptr, num_rows, validity, total_output_size.data(), stream, mr);
 
@@ -438,7 +440,7 @@ template <typename OffsetType>
 ColumnContents convert_offsets_to_string_column(OffsetType const* d_offsets,
                                                 char const* d_chars,
                                                 SizeType num_rows,
-                                                rmm::cuda_stream_view stream,
+                                                cuda::stream_ref stream,
                                                 rmm::device_async_resource_ref mr)
 {
   auto data = std::make_unique<rmm::device_buffer>(
@@ -456,12 +458,12 @@ ColumnContents convert_offsets_to_string_column(OffsetType const* d_offsets,
   rmm::device_uvector<unsigned long long> block_varlen_offsets(
     static_cast<std::size_t>(grid_size) + 1, stream, mr);
 
-  offsets_plan_kernel<<<grid_size, block_size, 0, stream.value()>>>(
+  offsets_plan_kernel<<<grid_size, block_size, 0, stream.get()>>>(
     d_offsets, num_rows, block_varlen_offsets.data());
 
   DBCOMPILER_CUDA_TRY(cudaMemsetAsync(
-    block_varlen_offsets.data() + grid_size, 0, sizeof(unsigned long long), stream.value()));
-  thrust::exclusive_scan(thrust::cuda::par_nosync.on(stream.value()),
+    block_varlen_offsets.data() + grid_size, 0, sizeof(unsigned long long), stream.get()));
+  thrust::exclusive_scan(thrust::cuda::par_nosync.on(stream.get()),
                          block_varlen_offsets.begin(),
                          block_varlen_offsets.end(),
                          block_varlen_offsets.begin());
@@ -472,7 +474,7 @@ ColumnContents convert_offsets_to_string_column(OffsetType const* d_offsets,
   std::unique_ptr<rmm::device_buffer> varlen;
   if (varlen_bytes > 0) { varlen = std::make_unique<rmm::device_buffer>(varlen_bytes, stream, mr); }
 
-  offsets_scatter_kernel<<<grid_size, block_size, 0, stream.value()>>>(
+  offsets_scatter_kernel<<<grid_size, block_size, 0, stream.get()>>>(
     d_offsets,
     d_chars,
     num_rows,
@@ -490,9 +492,9 @@ ColumnContents convert_offsets_to_string_column(OffsetType const* d_offsets,
 }
 
 template ColumnContents convert_offsets_to_string_column<int32_t>(
-  int32_t const*, char const*, SizeType, rmm::cuda_stream_view, rmm::device_async_resource_ref);
+  int32_t const*, char const*, SizeType, cuda::stream_ref, rmm::device_async_resource_ref);
 template ColumnContents convert_offsets_to_string_column<int64_t>(
-  int64_t const*, char const*, SizeType, rmm::cuda_stream_view, rmm::device_async_resource_ref);
+  int64_t const*, char const*, SizeType, cuda::stream_ref, rmm::device_async_resource_ref);
 
 // dbcompiler StringViews -> offsets + chars.
 
@@ -500,7 +502,7 @@ template <typename OffsetType>
 OffsetCharsBuffers convert_string_column_to_offsets(unsigned long long const* d_views,
                                                     char const* d_varlen,
                                                     SizeType num_rows,
-                                                    rmm::cuda_stream_view stream,
+                                                    cuda::stream_ref stream,
                                                     rmm::device_async_resource_ref mr)
 {
   if (num_rows == 0) {
@@ -520,16 +522,13 @@ OffsetCharsBuffers convert_string_column_to_offsets(unsigned long long const* d_
 
   // Pass 1: compute string lengths into offsets[0..N-1].
   // Zero the sentinel at offsets[N] so the exclusive scan produces a correct total.
-  DBCOMPILER_CUDA_TRY(
-    cudaMemsetAsync(offsets_ptr + num_rows, 0, sizeof(OffsetType), stream.value()));
-  views_to_lengths_kernel<<<grid_size, block_size, 0, stream.value()>>>(
+  DBCOMPILER_CUDA_TRY(cudaMemsetAsync(offsets_ptr + num_rows, 0, sizeof(OffsetType), stream.get()));
+  views_to_lengths_kernel<<<grid_size, block_size, 0, stream.get()>>>(
     d_views, num_rows, offsets_ptr);
 
   // Exclusive scan to produce cumulative offsets[0..N].
-  thrust::exclusive_scan(thrust::cuda::par_nosync.on(stream.value()),
-                         offsets_ptr,
-                         offsets_ptr + num_offsets,
-                         offsets_ptr);
+  thrust::exclusive_scan(
+    thrust::cuda::par_nosync.on(stream.get()), offsets_ptr, offsets_ptr + num_offsets, offsets_ptr);
 
   // Read offsets[N] to get total chars size.
   OffsetType total_chars = 0;
@@ -537,15 +536,15 @@ OffsetCharsBuffers convert_string_column_to_offsets(unsigned long long const* d_
                                       offsets_ptr + num_rows,
                                       sizeof(OffsetType),
                                       cudaMemcpyDeviceToHost,
-                                      stream.value()));
-  DBCOMPILER_CUDA_TRY(cudaStreamSynchronize(stream.value()));
+                                      stream.get()));
+  DBCOMPILER_CUDA_TRY(cudaStreamSynchronize(stream.get()));
 
   auto chars_buf =
     std::make_unique<rmm::device_buffer>(static_cast<std::size_t>(total_chars), stream, mr);
 
   // Pass 2: scatter string chars.
   if (total_chars > 0) {
-    views_to_chars_scatter_kernel<<<grid_size, block_size, 0, stream.value()>>>(
+    views_to_chars_scatter_kernel<<<grid_size, block_size, 0, stream.get()>>>(
       d_views, d_varlen, num_rows, offsets_ptr, static_cast<char*>(chars_buf->data()));
   }
 
@@ -556,13 +555,13 @@ template OffsetCharsBuffers convert_string_column_to_offsets<int32_t>(
   unsigned long long const*,
   char const*,
   SizeType,
-  rmm::cuda_stream_view,
+  cuda::stream_ref,
   rmm::device_async_resource_ref);
 template OffsetCharsBuffers convert_string_column_to_offsets<int64_t>(
   unsigned long long const*,
   char const*,
   SizeType,
-  rmm::cuda_stream_view,
+  cuda::stream_ref,
   rmm::device_async_resource_ref);
 
 }  // namespace dbcompiler

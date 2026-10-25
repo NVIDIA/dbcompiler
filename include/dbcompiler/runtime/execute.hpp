@@ -16,8 +16,9 @@
 #include <dbcompiler/runtime/memory_location.hpp>
 #include <dbcompiler/types.hpp>
 
-#include <rmm/cuda_stream_view.hpp>
 #include <rmm/resource_ref.hpp>
+
+#include <cuda/stream_ref>
 
 #include <functional>
 #include <memory>
@@ -31,7 +32,7 @@ class ExecutionWorkers;
 /// Resources used to order one GPU's workers after operator construction.
 struct WorkerGroup {
   ExecutionWorkers* workers;
-  rmm::cuda_stream_view upstream;
+  cuda::stream_ref upstream;
 };
 
 /**
@@ -50,7 +51,7 @@ class ExecutionWorkers {
 
   void execute(std::span<Operator* const> pipeline,
                SizeType num_threads,
-               rmm::cuda_stream_view stream,
+               cuda::stream_ref stream,
                rmm::device_async_resource_ref mr);
   void synchronize();
 
@@ -64,7 +65,7 @@ class ExecutionWorkers {
    */
   static void run(std::span<WorkerGroup const> groups,
                   SizeType num_threads,
-                  std::function<void(SizeType, SizeType, rmm::cuda_stream_view)> const& task);
+                  std::function<void(SizeType, SizeType, cuda::stream_ref)> const& task);
 
  private:
   struct Impl;
@@ -76,13 +77,13 @@ class ExecutionWorkers {
 /// A finished source can still emit its last chunk. This does not finalize or synchronize.
 /// The caller validates that the span has a source and sink and contains no null pointers.
 bool execute_pipeline_chunk(std::span<Operator* const> pipeline,
-                            rmm::cuda_stream_view stream,
+                            cuda::stream_ref stream,
                             rmm::device_async_resource_ref mr);
 
 /// Drains and finalizes operators from source to sink, routing drained output through the
 /// remaining suffix. The caller must ensure no worker is still executing the pipeline.
 void drain_and_finalize_pipeline(std::span<Operator* const> pipeline,
-                                 rmm::cuda_stream_view stream,
+                                 cuda::stream_ref stream,
                                  rmm::device_async_resource_ref mr);
 
 /**
@@ -111,7 +112,7 @@ void drain_and_finalize_pipeline(std::span<Operator* const> pipeline,
  * @throw NotImplementedError if a non-source operator emits multiple chunks for one input chunk.
  */
 void execute_single_thread(std::span<Operator* const> pipeline,
-                           rmm::cuda_stream_view stream,
+                           cuda::stream_ref stream,
                            rmm::device_async_resource_ref mr);
 
 }  // namespace dbcompiler

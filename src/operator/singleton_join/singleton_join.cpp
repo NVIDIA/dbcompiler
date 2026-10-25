@@ -19,6 +19,7 @@
 #include <dbcompiler/table/pos_list.hpp>
 #include <dbcompiler/utilities/device.hpp>
 #include <dbcompiler/utilities/helper.hpp>
+#include <dbcompiler/utilities/memory.hpp>
 
 #include <rmm/device_scalar.hpp>
 #include <rmm/device_uvector.hpp>
@@ -37,7 +38,7 @@ namespace dbcompiler {
 
 OperatorState SingletonBuildOperator::execute(std::unique_ptr<Table> input,
                                               std::unique_ptr<Table>& output,
-                                              rmm::cuda_stream_view /* stream */,
+                                              cuda::stream_ref /* stream */,
                                               rmm::device_async_resource_ref /* mr */)
 {
   output = nullptr;
@@ -48,8 +49,7 @@ OperatorState SingletonBuildOperator::execute(std::unique_ptr<Table> input,
   return OperatorState::finished;
 }
 
-void SingletonBuildOperator::finalize(rmm::cuda_stream_view stream,
-                                      rmm::device_async_resource_ref mr)
+void SingletonBuildOperator::finalize(cuda::stream_ref stream, rmm::device_async_resource_ref mr)
 {
   std::lock_guard<std::mutex> const lock{chunks_mutex_};
   DBCOMPILER_EXPECTS(!finalized_, "SingletonBuildOperator::finalize already called");
@@ -138,7 +138,7 @@ SingletonJoinProbeOperator::SingletonJoinProbeOperator(SingletonJoinProbeCodeCon
 
 OperatorState SingletonJoinProbeOperator::execute(std::unique_ptr<Table> input,
                                                   std::unique_ptr<Table>& output,
-                                                  rmm::cuda_stream_view stream,
+                                                  cuda::stream_ref stream,
                                                   rmm::device_async_resource_ref mr)
 {
   DBCOMPILER_EXPECTS(input != nullptr,
@@ -154,7 +154,7 @@ OperatorState SingletonJoinProbeOperator::execute(std::unique_ptr<Table> input,
 
   // Worst case every probe row passes, so size the output to num_rows.
   rmm::device_uvector<SizeType> output_indices(num_rows, stream, mr);
-  rmm::device_scalar<SizeType> output_count(0, stream, mr);
+  rmm::device_scalar<SizeType> output_count = zeroed_device_scalar<SizeType>(stream, mr);
 
   if (num_rows > 0) {
     SizeType const grid_size =
@@ -181,7 +181,7 @@ OperatorState SingletonJoinProbeOperator::execute(std::unique_ptr<Table> input,
                                      1,
                                      1,
                                      static_cast<unsigned int>(smem_bytes),
-                                     stream.value(),
+                                     stream.get(),
                                      args,
                                      nullptr));
   }

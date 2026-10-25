@@ -14,9 +14,10 @@
 
 #include <dbcompiler/types.hpp>
 
-#include <rmm/cuda_stream_view.hpp>
 #include <rmm/device_uvector.hpp>
 #include <rmm/resource_ref.hpp>
+
+#include <cuda/stream_ref>
 
 #include <cstdint>
 #include <memory>
@@ -65,7 +66,7 @@ static_assert(std::is_trivially_copyable_v<Slot>, "Slot must be trivially copyab
  * @return The slot array with all slots set to empty.
  */
 std::unique_ptr<rmm::device_uvector<Slot>> alloc_init_hash_map(SizeType capacity,
-                                                               rmm::cuda_stream_view stream,
+                                                               cuda::stream_ref stream,
                                                                rmm::device_async_resource_ref mr);
 
 }  // namespace dbcompiler::hash_map

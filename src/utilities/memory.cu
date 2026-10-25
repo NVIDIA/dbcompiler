@@ -39,7 +39,7 @@ class CudaPoolHandle {
  public:
   explicit CudaPoolHandle(std::size_t pool_bytes)
   {
-    DBCOMPILER_EXPECTS(pool_bytes > 0, "CappedCudaAsyncMemoryResource: pool size must be positive");
+    DBCOMPILER_EXPECTS(pool_bytes > 0, "CudaAsyncMemoryResource: pool size must be positive");
     RMM_EXPECTS(rmm::detail::runtime_async_alloc::is_supported(),
                 "CUDA stream-ordered memory pools are not supported");
 
@@ -79,7 +79,7 @@ std::size_t percent_of_total_device_memory(int percent)
   return rmm::align_down(requested_bytes, rmm::CUDA_ALLOCATION_ALIGNMENT);
 }
 
-struct CappedCudaAsyncMemoryResource::Impl {
+struct CudaAsyncMemoryResource::Impl {
   explicit Impl(std::size_t pool_bytes) : pool(pool_bytes), resource(pool.get())
   {
     std::uint64_t release_threshold = pool_bytes;
@@ -89,8 +89,9 @@ struct CappedCudaAsyncMemoryResource::Impl {
     // Prime (prewarm) the memory pool by allocating and immediately releasing the entire requested
     // pool capacity. Because the release threshold is also pool_bytes, the backing memory remains
     // reserved and reusable.
-    void* const initial_allocation = resource.allocate(rmm::cuda_stream_default, pool_bytes);
-    resource.deallocate(rmm::cuda_stream_default, initial_allocation, pool_bytes);
+    void* const initial_allocation =
+      resource.allocate(cuda::stream_ref{cudaStream_t{nullptr}}, pool_bytes);
+    resource.deallocate(cuda::stream_ref{cudaStream_t{nullptr}}, initial_allocation, pool_bytes);
   }
 
   GPUDeviceId device{rmm::get_current_cuda_device().value()};
@@ -98,14 +99,12 @@ struct CappedCudaAsyncMemoryResource::Impl {
   rmm::mr::cuda_async_view_memory_resource resource;
 };
 
-CappedCudaAsyncMemoryResource::CappedCudaAsyncMemoryResource(std::size_t pool_bytes)
-  : impl_(std::make_unique<Impl>(pool_bytes))
+CudaAsyncMemoryResource::CudaAsyncMemoryResource(std::size_t pool_bytes)
+  : impl_(std::make_shared<Impl>(pool_bytes))
 {
 }
 
-CappedCudaAsyncMemoryResource::~CappedCudaAsyncMemoryResource() = default;
-
-void CappedCudaAsyncMemoryResource::enable_access(std::span<GPUDeviceId const> devices)
+void CudaAsyncMemoryResource::enable_access(std::span<GPUDeviceId const> devices)
 {
   CUDADeviceGuard const guard{impl_->device};
   std::vector<cudaMemAccessDesc> descriptors;
@@ -123,23 +122,30 @@ void CappedCudaAsyncMemoryResource::enable_access(std::span<GPUDeviceId const> d
   }
 }
 
-void* CappedCudaAsyncMemoryResource::do_allocate(std::size_t bytes, rmm::cuda_stream_view stream)
-{ return impl_->resource.allocate(stream, bytes); }
+void* CudaAsyncMemoryResource::allocate(cuda::stream_ref stream,
+                                        std::size_t bytes,
+                                        std::size_t alignment)
+{ return impl_->resource.allocate(stream, bytes, alignment); }
 
-void CappedCudaAsyncMemoryResource::do_deallocate(void* ptr,
-                                                  std::size_t bytes,
-                                                  rmm::cuda_stream_view stream) noexcept
-{ impl_->resource.deallocate(stream, ptr, bytes); }
+void CudaAsyncMemoryResource::deallocate(cuda::stream_ref stream,
+                                         void* ptr,
+                                         std::size_t bytes,
+                                         std::size_t alignment) noexcept
+{ impl_->resource.deallocate(stream, ptr, bytes, alignment); }
 
-bool CappedCudaAsyncMemoryResource::do_is_equal(
-  rmm::mr::device_memory_resource const& other) const noexcept
-{
-  auto const* other_resource = dynamic_cast<CappedCudaAsyncMemoryResource const*>(&other);
-  return other_resource != nullptr && impl_->pool.get() == other_resource->impl_->pool.get();
-}
+void* CudaAsyncMemoryResource::allocate_sync(std::size_t bytes, std::size_t alignment)
+{ return impl_->resource.allocate_sync(bytes, alignment); }
+
+void CudaAsyncMemoryResource::deallocate_sync(void* ptr,
+                                              std::size_t bytes,
+                                              std::size_t alignment) noexcept
+{ impl_->resource.deallocate_sync(ptr, bytes, alignment); }
+
+bool CudaAsyncMemoryResource::operator==(CudaAsyncMemoryResource const& other) const noexcept
+{ return impl_->pool.get() == other.impl_->pool.get(); }
 
 void batched_memcpy(std::vector<DeviceByteCopy> const& copies,
-                    rmm::cuda_stream_view stream,
+                    cuda::stream_ref stream,
                     rmm::device_async_resource_ref mr)
 {
   std::vector<void const*> src_ptrs;
@@ -170,7 +176,7 @@ void batched_memcpy(std::vector<DeviceByteCopy> const& copies,
                                                  device_dst_ptrs->data(),
                                                  device_copy_bytes->data(),
                                                  num_copies,
-                                                 stream.value()));
+                                                 stream.get()));
   rmm::device_buffer temp(temp_bytes, stream, mr);
   DBCOMPILER_CUDA_TRY(cub::DeviceMemcpy::Batched(temp.data(),
                                                  temp_bytes,
@@ -178,7 +184,7 @@ void batched_memcpy(std::vector<DeviceByteCopy> const& copies,
                                                  device_dst_ptrs->data(),
                                                  device_copy_bytes->data(),
                                                  num_copies,
-                                                 stream.value()));
+                                                 stream.get()));
 }
 
 }  // namespace dbcompiler

@@ -19,11 +19,11 @@
 #include <dbcompiler/table/table.hpp>
 #include <dbcompiler/types.hpp>
 
-#include <rmm/cuda_stream_view.hpp>
 #include <rmm/device_uvector.hpp>
 #include <rmm/resource_ref.hpp>
 
 #include <cuda.h>
+#include <cuda/stream_ref>
 
 #include <atomic>
 #include <cstdint>
@@ -115,7 +115,7 @@ class SemiJoinBuildRightProbeOperator : public Operator {
    */
   OperatorState execute(std::unique_ptr<Table> input,
                         std::unique_ptr<Table>& output,
-                        rmm::cuda_stream_view stream,
+                        cuda::stream_ref stream,
                         rmm::device_async_resource_ref mr) override;
 
  private:
@@ -212,7 +212,7 @@ class SemiJoinBuildLeftProbeOperator : public Operator, public MatchMaskSource {
    */
   OperatorState execute(std::unique_ptr<Table> input,
                         std::unique_ptr<Table>& output,
-                        rmm::cuda_stream_view stream,
+                        cuda::stream_ref stream,
                         rmm::device_async_resource_ref mr) override;
 
   /**
@@ -225,7 +225,7 @@ class SemiJoinBuildLeftProbeOperator : public Operator, public MatchMaskSource {
 
  private:
   // Lazily allocates and zeros the match mask.
-  void initialize_byte_mask(rmm::cuda_stream_view stream, rmm::device_async_resource_ref mr);
+  void initialize_byte_mask(cuda::stream_ref stream, rmm::device_async_resource_ref mr);
 
   SemiJoinBuildLeftProbeCodeContainer const* code_;
   JoinBuildMultiChunkOperator const* build_;
@@ -246,7 +246,7 @@ class SemiJoinMatchMaskSourceOperator : public Operator {
                                   MatchMaskSource const* probe);
   OperatorState execute(std::unique_ptr<Table> input,
                         std::unique_ptr<Table>& output,
-                        rmm::cuda_stream_view stream,
+                        cuda::stream_ref stream,
                         rmm::device_async_resource_ref mr) override;
 
  private:
@@ -283,7 +283,7 @@ class SemiJoinBuildLeftEmitOperator : public Operator {
   SemiJoinBuildLeftEmitOperator(JoinBuildMultiChunkOperator const* build,
                                 std::unique_ptr<ExchangeInput> masks,
                                 SizeType num_instances,
-                                rmm::cuda_stream_view stream);
+                                cuda::stream_ref stream);
 
   /**
    * @brief Emits the next chunk of matched left rows. `input` must be null (source operator).
@@ -292,7 +292,7 @@ class SemiJoinBuildLeftEmitOperator : public Operator {
    */
   OperatorState execute(std::unique_ptr<Table> input,
                         std::unique_ptr<Table>& output,
-                        rmm::cuda_stream_view stream,
+                        cuda::stream_ref stream,
                         rmm::device_async_resource_ref mr) override;
 
  private:

@@ -212,7 +212,8 @@ TEST_P(NumaIOCacheTest, RetainsUnpinnedChunksBeyondInitialPoolSize)
   EXPECT_EQ(cache->cached_bytes(), 2 * chunk_bytes);
 
   // Transient staging shares the pool and must have room to grow without displacing cached data.
-  rmm::device_buffer staging{chunk_bytes, rmm::cuda_stream_default, runtime.staging_mr()};
+  rmm::device_buffer staging{
+    chunk_bytes, cuda::stream_ref{cudaStream_t{nullptr}}, runtime.staging_mr()};
   EXPECT_EQ(dbcompiler::pointer_memory_location(staging.data()).numa_node_id(), home);
   ASSERT_TRUE(std::filesystem::remove(file.path()));
   for (std::size_t chunk_idx = 0; chunk_idx < 2; ++chunk_idx) {

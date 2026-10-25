@@ -17,8 +17,10 @@
 #include <dbcompiler/utilities/parse.hpp>
 
 #include <rmm/aligned.hpp>
-#include <rmm/cuda_stream_view.hpp>
 #include <rmm/device_buffer.hpp>
+#include <rmm/mr/pinned_host_memory_resource.hpp>
+
+#include <cuda/stream_ref>
 
 #include <fcntl.h>
 #include <unistd.h>
@@ -124,9 +126,8 @@ std::size_t CachedColumnChunkHandle::size() const
 
 IOCache::IOCache(IOCacheConfig config)
   : config_(config),
-    pinned_mr_{std::make_unique<rmm::mr::pinned_host_memory_resource>()},
-    pool_{std::make_unique<rmm::mr::pool_memory_resource<rmm::mr::pinned_host_memory_resource>>(
-      pinned_mr_.get(), initial_pool_bytes(config))},
+    pool_{std::make_unique<HostDevicePoolMemoryResource>(rmm::mr::pinned_host_memory_resource{},
+                                                         initial_pool_bytes(config))},
     staging_mr_{*pool_}
 {
 }
@@ -204,7 +205,7 @@ CachedColumnChunkHandle IOCache::get_chunk(std::string const& path,
   // Allocate the pinned-memory buffer and read the chunk from disk.
   try {
     ScopedFileDescriptor const file_descriptor(path, open_flags);
-    rmm::device_buffer chunk_buf(alloc_bytes, rmm::cuda_stream_view{}, staging_mr_);
+    rmm::device_buffer chunk_buf(alloc_bytes, cuda::stream_ref{cudaStream_t{nullptr}}, staging_mr_);
     auto* buffer_base       = static_cast<std::uint8_t*>(chunk_buf.data());
     std::uint8_t* read_base = buffer_base;
     if (config_.direct_io) {

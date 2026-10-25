@@ -65,7 +65,7 @@ TEST_F(GenericInnerJoinTest, BlockOffsetScanPreservesCountsBeyondSizeType)
                                       host_counts.data(),
                                       host_counts.size() * sizeof(uint64_t),
                                       cudaMemcpyHostToDevice,
-                                      stream().value()));
+                                      stream().get()));
 
   dbcompiler::join_common::launch_block_offsets_scan(block_counts.data(),
                                                      static_cast<SizeType>(host_counts.size()),
@@ -78,8 +78,8 @@ TEST_F(GenericInnerJoinTest, BlockOffsetScanPreservesCountsBeyondSizeType)
                                       block_offsets.data(),
                                       host_offsets.size() * sizeof(uint64_t),
                                       cudaMemcpyDeviceToHost,
-                                      stream().value()));
-  stream().synchronize();
+                                      stream().get()));
+  stream().sync();
   EXPECT_EQ(host_offsets, (std::vector<uint64_t>{0, max_size_type, max_size_type + 2}));
 }
 
@@ -98,7 +98,7 @@ std::vector<std::vector<int32_t>> run_generic_inner(
   std::vector<std::unique_ptr<Table>> build_chunks,
   std::vector<std::unique_ptr<Table>> probe_chunks,
   std::vector<SizeType> gather_cols,
-  rmm::cuda_stream_view stream,
+  cuda::stream_ref stream,
   rmm::device_async_resource_ref mr,
   bool enable_bloom_filter = false,
   SizeType tile_rows       = dbcompiler::default_tma_preload_tile_rows)
@@ -142,7 +142,7 @@ std::vector<std::vector<int32_t>> run_distinct_inner(
   std::vector<std::unique_ptr<Table>> build_chunks,
   std::vector<std::unique_ptr<Table>> probe_chunks,
   std::vector<SizeType> gather_cols,
-  rmm::cuda_stream_view stream,
+  cuda::stream_ref stream,
   rmm::device_async_resource_ref mr)
 {
   JoinBuildCodeContainer build_code(std::move(right_hasher), JoinBuildSide::right);

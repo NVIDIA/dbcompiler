@@ -25,10 +25,10 @@
 
 namespace dbcompiler {
 namespace {
-GPUDeviceId stream_device(rmm::cuda_stream_view stream)
+GPUDeviceId stream_device(cuda::stream_ref stream)
 {
   int device = 0;
-  DBCOMPILER_CUDA_TRY(cudaStreamGetDevice(stream.value(), &device));
+  DBCOMPILER_CUDA_TRY(cudaStreamGetDevice(stream.get(), &device));
   return GPUDeviceId{device};
 }
 
@@ -63,7 +63,7 @@ class CUDACompletion final : public TransferCompletion {
     remember_error(cudaEventSynchronize(event_->get()));
     if (failure_) { std::rethrow_exception(failure_); }
   }
-  void order_after(rmm::cuda_stream_view stream) const
+  void order_after(cuda::stream_ref stream) const
   {
     std::lock_guard<std::mutex> const lock{mutex_};
     if (failure_) { std::rethrow_exception(failure_); }
@@ -111,16 +111,16 @@ void const* address(BufferRange const& range)
 }
 }  // namespace
 
-CUDATransferContext::CUDATransferContext(GPUDeviceId device, rmm::cuda_stream_view stream)
+CUDATransferContext::CUDATransferContext(GPUDeviceId device, cuda::stream_ref stream)
   : device_{device}, stream_{stream}
 {
   CUDADeviceGuard const guard{device_};
   int stream_device = 0;
-  DBCOMPILER_CUDA_TRY(cudaStreamGetDevice(stream_.value(), &stream_device));
+  DBCOMPILER_CUDA_TRY(cudaStreamGetDevice(stream_.get(), &stream_device));
   DBCOMPILER_EXPECTS(stream_device == device_.value,
                      "CUDATransferContext: stream belongs to another device");
 }
-CUDATransferContext::CUDATransferContext(rmm::cuda_stream_view stream)
+CUDATransferContext::CUDATransferContext(cuda::stream_ref stream)
   : CUDATransferContext{stream_device(stream), stream}
 {
 }
@@ -138,7 +138,7 @@ void CUDATransferContext::wait_on(TransferCompletion const& dependency) const
 void CUDATransferContext::synchronize() const
 {
   CUDADeviceGuard const guard{device_};
-  stream_.synchronize();
+  stream_.sync();
 }
 
 CUDATransport::CUDATransport(std::span<GPUDeviceId const> devices)
@@ -201,13 +201,13 @@ void CUDATransport::copy_async(std::span<BufferCopy const> copies,
                                               source,
                                               source_gpu->value,
                                               copy.source.bytes,
-                                              cuda_context->stream().value()));
+                                              cuda_context->stream().get()));
     } else {
       cudaMemcpyKind const kind =
         source_gpu ? (destination_gpu ? cudaMemcpyDeviceToDevice : cudaMemcpyDeviceToHost)
                    : (destination_gpu ? cudaMemcpyHostToDevice : cudaMemcpyHostToHost);
       DBCOMPILER_CUDA_TRY(cudaMemcpyAsync(
-        destination, source, copy.source.bytes, kind, cuda_context->stream().value()));
+        destination, source, copy.source.bytes, kind, cuda_context->stream().get()));
     }
   }
 }

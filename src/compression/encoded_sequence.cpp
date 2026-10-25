@@ -103,7 +103,7 @@ void EncodedSequence::replace_subtree(unsigned int preorder_offset, EncodedSeque
   spec_ = std::move(spec);
 }
 
-EncodedSequence EncodedSequence::copy(rmm::cuda_stream_view stream,
+EncodedSequence EncodedSequence::copy(cuda::stream_ref stream,
                                       rmm::device_async_resource_ref mr) const
 {
   CUDATransport const transport;
@@ -111,7 +111,7 @@ EncodedSequence EncodedSequence::copy(rmm::cuda_stream_view stream,
   return copy(stream, mr, transport, context);
 }
 
-EncodedSequence EncodedSequence::copy(rmm::cuda_stream_view stream,
+EncodedSequence EncodedSequence::copy(cuda::stream_ref stream,
                                       rmm::device_async_resource_ref mr,
                                       BufferTransport const& transport,
                                       TransferContext const& context) const
@@ -147,14 +147,14 @@ EncodedSequence EncodedSequence::view() const
   return EncodedSequence{spec_, std::move(views)};
 }
 
-void EncodedSequence::order_release_after(rmm::cuda_stream_view stream)
+void EncodedSequence::order_release_after(cuda::stream_ref stream)
 {
   for (EncodedSlot& slot : slots_) {
     slot.buffer.order_release_after(stream);
   }
 }
 
-void EncodedSequence::set_stream(rmm::cuda_stream_view stream)
+void EncodedSequence::set_stream(cuda::stream_ref stream)
 {
   for (EncodedSlot& slot : slots_) {
     slot.buffer.set_stream(stream);

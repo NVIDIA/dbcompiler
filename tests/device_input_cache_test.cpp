@@ -51,6 +51,7 @@
 #include <map>
 #include <memory>
 #include <numeric>
+#include <optional>
 #include <string>
 #include <thread>
 #include <utility>
@@ -63,9 +64,9 @@ using dbcompiler::test::compile_plan;
 using dbcompiler::test::read_column;
 using dbcompiler::test::read_strings;
 
-using DevicePool            = CappedCudaAsyncMemoryResource;
-using LimitedDevicePool     = rmm::mr::limiting_resource_adaptor<DevicePool>;
-using CacheEvictingResource = rmm::mr::failure_callback_resource_adaptor<LimitedDevicePool>;
+using DevicePool            = CudaAsyncMemoryResource;
+using LimitedDevicePool     = rmm::mr::limiting_resource_adaptor;
+using CacheEvictingResource = rmm::mr::failure_callback_resource_adaptor<>;
 
 constexpr std::size_t mebibyte = std::size_t{1} << 20;
 
@@ -85,15 +86,17 @@ TEST(PercentOfTotalDeviceMemoryTest, RejectsInvalidPercentages)
   EXPECT_THROW(static_cast<void>(percent_of_total_device_memory(101)), LogicError);
 }
 
-TEST(CappedCudaAsyncMemoryResourceTest, EnforcesRequestedCap)
+TEST(CudaAsyncMemoryResourceTest, EnforcesRequestedCap)
 {
   DBCOMPILER_CUDA_TRY(cudaFree(nullptr));
   constexpr std::size_t pool_bytes = 64 * mebibyte;
-  CappedCudaAsyncMemoryResource pool(pool_bytes);
+  CudaAsyncMemoryResource pool(pool_bytes);
 
-  void* const allocation = pool.allocate(rmm::cuda_stream_default, pool_bytes);
-  EXPECT_THROW(pool.allocate(rmm::cuda_stream_default, pool_bytes), rmm::bad_alloc);
-  pool.deallocate(rmm::cuda_stream_default, allocation, pool_bytes);
+  void* const allocation = pool.allocate(cuda::stream_ref{cudaStream_t{nullptr}}, pool_bytes);
+  EXPECT_THROW(
+    static_cast<void>(pool.allocate(cuda::stream_ref{cudaStream_t{nullptr}}, pool_bytes)),
+    rmm::bad_alloc);
+  pool.deallocate(cuda::stream_ref{cudaStream_t{nullptr}}, allocation, pool_bytes);
 }
 
 /**
@@ -113,17 +116,16 @@ class DeviceInputCacheTestBase : public ::testing::Test {
   void SetUp() override
   {
     DBCOMPILER_CUDA_TRY(cudaFree(nullptr));
-    previous_mr_         = rmm::mr::get_current_device_resource_ref();
     device_pool_         = std::make_unique<DevicePool>(pool_bytes());
-    limited_device_pool_ = std::make_unique<LimitedDevicePool>(device_pool_.get(), pool_bytes());
+    limited_device_pool_ = std::make_unique<LimitedDevicePool>(*device_pool_, pool_bytes());
     DeviceInputCacheConfig cache_config;
     cache_config.budget_bytes                   = cache_budget_bytes();
     cache_config.minimum_failure_eviction_bytes = pool_bytes() / 5;
     cache_                                      = std::make_unique<DeviceInputCache>(cache_config);
     device_mr_                                  = std::make_unique<CacheEvictingResource>(
-      limited_device_pool_.get(), &evict_on_allocation_failure, cache_.get());
+      *limited_device_pool_, &evict_on_allocation_failure, cache_.get());
     cache_->bind_memory_resource(*device_mr_);
-    rmm::mr::set_current_device_resource_ref(*device_mr_);
+    previous_mr_ = rmm::mr::set_current_device_resource(*device_mr_);
     int device = 0;
     DBCOMPILER_CUDA_TRY(cudaGetDevice(&device));
     auto const node = MachineTopology::discover().host_node(GPUDeviceId{device});
@@ -133,7 +135,9 @@ class DeviceInputCacheTestBase : public ::testing::Test {
 
   void TearDown() override
   {
-    rmm::mr::set_current_device_resource_ref(previous_mr_);
+    if (previous_mr_.has_value()) {
+      rmm::mr::set_current_device_resource(std::move(*previous_mr_));
+    }
     // Reverse construction order: the cache hands its device memory back through the adaptor and
     // pool, so those have to still exist.
     catalog_.reset();
@@ -144,7 +148,7 @@ class DeviceInputCacheTestBase : public ::testing::Test {
     host_mr_.reset();
   }
 
-  [[nodiscard]] rmm::cuda_stream_view stream() const { return rmm::cuda_stream_default; }
+  [[nodiscard]] cuda::stream_ref stream() const { return cuda::stream_ref{cudaStream_t{nullptr}}; }
   /// The resource execution allocates from: the adaptor, never the pool it wraps.
   [[nodiscard]] rmm::device_async_resource_ref mr() const { return *device_mr_; }
   /// Where the catalog partitions live, standing in for host-resident input.
@@ -191,7 +195,7 @@ class DeviceInputCacheTestBase : public ::testing::Test {
   std::unique_ptr<Catalog> catalog_;
 
  private:
-  rmm::device_async_resource_ref previous_mr_ = rmm::mr::get_current_device_resource_ref();
+  std::optional<cuda::mr::any_resource<cuda::mr::device_accessible>> previous_mr_;
   std::unique_ptr<DevicePool> device_pool_;
   std::unique_ptr<LimitedDevicePool> limited_device_pool_;
   std::unique_ptr<DeviceInputCache> cache_;
@@ -255,7 +259,7 @@ struct GroupRow {
   bool operator==(GroupRow const&) const = default;
 };
 
-std::map<std::int64_t, GroupRow> read_groups(Table const& result, rmm::cuda_stream_view stream)
+std::map<std::int64_t, GroupRow> read_groups(Table const& result, cuda::stream_ref stream)
 {
   std::vector<std::int64_t> const keys =
     read_column<std::int64_t>(result.column(0), result.num_rows(), stream);
@@ -755,7 +759,8 @@ TEST_F(TinyPoolTest, ConcurrentRequestsCopyOnce)
   workers.reserve(num_workers);
   for (int worker_idx = 0; worker_idx < num_workers; ++worker_idx) {
     workers.emplace_back([&, worker_idx]() {
-      handles[worker_idx] = cache().get_or_copy(sales, 0, data_buffer, streams[worker_idx].view());
+      handles[worker_idx] =
+        cache().get_or_copy(sales, 0, data_buffer, cuda::stream_ref{streams[worker_idx]});
     });
   }
   for (std::thread& worker : workers) {
@@ -784,19 +789,19 @@ TEST_F(TinyPoolTest, PinSetReleasesOnlyRequestedStream)
 
   std::vector<rmm::cuda_stream> streams(2);
   std::vector<CachedDeviceColumnHandle> handles;
-  handles.push_back(cache().get_or_copy(sales, 0, data_buffer, streams[0].view()));
-  handles.push_back(cache().get_or_copy(sales, 1, data_buffer, streams[1].view()));
+  handles.push_back(cache().get_or_copy(sales, 0, data_buffer, cuda::stream_ref{streams[0]}));
+  handles.push_back(cache().get_or_copy(sales, 1, data_buffer, cuda::stream_ref{streams[1]}));
   ASSERT_TRUE(handles[0]);
   ASSERT_TRUE(handles[1]);
 
   CachedColumnPinSet pins;
   pins.add(std::move(handles));
 
-  pins.release_for_stream(streams[0].view());
+  pins.release_for_stream(cuda::stream_ref{streams[0]});
   cache().clear();
   EXPECT_EQ(cache().stats().num_entries, 1u);
 
-  pins.release_for_stream(streams[1].view());
+  pins.release_for_stream(cuda::stream_ref{streams[1]});
   cache().clear();
   EXPECT_EQ(cache().stats().num_entries, 0u);
 }
@@ -823,7 +828,7 @@ TEST_F(TinyPoolTest, PreloadingACachedColumnCopiesNothing)
     std::vector<MaterializeRequest>{}};
   std::unique_ptr<Table> output;
   preloader.execute(std::move(chunk), output, stream(), mr());
-  stream().synchronize();
+  stream().sync();
 
   ASSERT_NE(output, nullptr);
   EXPECT_EQ(output->column(0)->data(), cached_data);
@@ -840,7 +845,7 @@ TEST_F(QueryPoolTest, CachedScanMatchesUncachedResults)
 
   CompiledQuery uncached_query                 = compile_plan(*uncached_plan, catalog);
   std::unique_ptr<Table> const uncached_result = uncached_query.execute(catalog, stream(), mr());
-  stream().synchronize();
+  stream().sync();
   ASSERT_NE(uncached_result, nullptr);
   std::map<std::int64_t, GroupRow> const expected = read_groups(*uncached_result, stream());
   ASSERT_EQ(expected.size(), 3u);
@@ -851,7 +856,7 @@ TEST_F(QueryPoolTest, CachedScanMatchesUncachedResults)
   options.input_cache = &cache();
   for (int run_idx = 0; run_idx < 2; ++run_idx) {
     std::unique_ptr<Table> const result = cached_query.execute(catalog, stream(), mr(), options);
-    stream().synchronize();
+    stream().sync();
     ASSERT_NE(result, nullptr);
     EXPECT_EQ(read_groups(*result, stream()), expected);
   }
@@ -888,7 +893,7 @@ TEST_F(QueryPoolTest, CachedScanEmitsTheSameDeviceBuffersOnEveryRun)
   options.input_cache = &cache();
 
   static_cast<void>(query.execute(catalog, stream(), mr(), options));
-  stream().synchronize();
+  stream().sync();
   // Reaching into the cache the way the scan does shows what the second run's scan will see.
   CachedDeviceColumnHandle const first =
     cache().get_or_copy(partition("sales", 0), 0, data_buffer, stream());
@@ -896,7 +901,7 @@ TEST_F(QueryPoolTest, CachedScanEmitsTheSameDeviceBuffersOnEveryRun)
   void const* const cached_data = first.column()->data();
 
   static_cast<void>(query.execute(catalog, stream(), mr(), options));
-  stream().synchronize();
+  stream().sync();
   CachedDeviceColumnHandle const second =
     cache().get_or_copy(partition("sales", 0), 0, data_buffer, stream());
   ASSERT_TRUE(second);
@@ -957,7 +962,7 @@ TEST_F(QueryPoolTest, CachedLongStringKeysMatchUncachedResults)
 
   CompiledQuery uncached_query           = compile_plan(*make_plan({}), *catalog_);
   std::unique_ptr<Table> uncached_result = uncached_query.execute(*catalog_, stream(), mr());
-  stream().synchronize();
+  stream().sync();
   ASSERT_NE(uncached_result, nullptr);
   std::map<std::string, std::int64_t> const expected = read_region_sums(*uncached_result);
   ASSERT_EQ(expected.size(), 3u);
@@ -968,7 +973,7 @@ TEST_F(QueryPoolTest, CachedLongStringKeysMatchUncachedResults)
   options.input_cache = &cache();
   for (int run_idx = 0; run_idx < 2; ++run_idx) {
     std::unique_ptr<Table> result = cached_query.execute(*catalog_, stream(), mr(), options);
-    stream().synchronize();
+    stream().sync();
     ASSERT_NE(result, nullptr);
     // Every pin is gone once the query returns, so this destroys the cached buffers the group keys
     // were built from. A result that still pointed into them would read freed memory here.
@@ -1059,7 +1064,7 @@ TEST_F(QueryPoolTest, CachedStringsRetainedAcrossPipelinesMatchUncachedResults)
 
   CompiledQuery uncached_query           = compile_plan(*make_plan({}, {}), *catalog_);
   std::unique_ptr<Table> uncached_result = uncached_query.execute(*catalog_, stream(), mr());
-  stream().synchronize();
+  stream().sync();
   ASSERT_NE(uncached_result, nullptr);
   std::map<std::string, std::int64_t> const expected = read_priority_counts(*uncached_result);
   // Orders 1, 3 and 4 have a matching lineitem; a semi join emits each of them once.
@@ -1073,7 +1078,7 @@ TEST_F(QueryPoolTest, CachedStringsRetainedAcrossPipelinesMatchUncachedResults)
   options.input_cache = &cache();
   for (int run_idx = 0; run_idx < 2; ++run_idx) {
     std::unique_ptr<Table> result = cached_query.execute(*catalog_, stream(), mr(), options);
-    stream().synchronize();
+    stream().sync();
     ASSERT_NE(result, nullptr);
     cache().clear();
     EXPECT_EQ(read_priority_counts(*result), expected);
@@ -1107,7 +1112,7 @@ TEST_F(TinyPoolTest, StreamingEntriesAreEvictedAndRepopulatedMidPipeline)
   ExecuteOptions options;
   options.input_cache                 = &cache();
   std::unique_ptr<Table> const result = query.execute(catalog, stream(), mr(), options);
-  stream().synchronize();
+  stream().sync();
 
   ASSERT_NE(result, nullptr);
   ASSERT_EQ(result->num_rows(), 1u);
@@ -1187,7 +1192,7 @@ TEST_F(TinyPoolTest, PipelineRetainedEntryIsEvictableBeforeALaterPipeline)
   ExecuteOptions options;
   options.input_cache                 = &cache();
   std::unique_ptr<Table> const result = query.execute(*catalog_, stream(), mr(), options);
-  stream().synchronize();
+  stream().sync();
 
   ASSERT_NE(result, nullptr);
   ASSERT_EQ(result->num_rows(), 1u);
@@ -1222,7 +1227,7 @@ TEST_F(TinyPoolTest, QuerySucceedsWhenTheCacheCannotHoldTheColumn)
   ExecuteOptions options;
   options.input_cache                 = &cache();
   std::unique_ptr<Table> const result = query.execute(*catalog_, stream(), mr(), options);
-  stream().synchronize();
+  stream().sync();
 
   ASSERT_NE(result, nullptr);
   ASSERT_EQ(result->num_rows(), 1);

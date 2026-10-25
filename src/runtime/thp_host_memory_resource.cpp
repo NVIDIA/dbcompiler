@@ -33,6 +33,7 @@
 #endif
 
 #include <algorithm>
+#include <bit>
 #include <cerrno>
 #include <climits>
 #include <cstddef>
@@ -204,8 +205,16 @@ THPHostMemoryResource::THPHostMemoryResource(CpuNumaNodeId node,
   static_cast<void>(allowed_cpu_numa_binding(node_));
 }
 
-void* THPHostMemoryResource::do_allocate(std::size_t bytes, rmm::cuda_stream_view /*stream*/)
+void* THPHostMemoryResource::allocate(cuda::stream_ref /*stream*/,
+                                      std::size_t bytes,
+                                      std::size_t alignment)
+{ return allocate_sync(bytes, alignment); }
+
+void* THPHostMemoryResource::allocate_sync(std::size_t bytes, std::size_t alignment)
 {
+  DBCOMPILER_EXPECTS(std::has_single_bit(alignment) && alignment <= huge_page_size_,
+                     "THPHostMemoryResource: alignment must be a power of two no larger than the "
+                     "huge-page size");
   if (bytes == 0) { return nullptr; }
 
   CpuNumaBinding const binding = allowed_cpu_numa_binding(node_);
@@ -319,27 +328,31 @@ void* THPHostMemoryResource::do_allocate(std::size_t bytes, rmm::cuda_stream_vie
   return ptr;
 }
 
-void THPHostMemoryResource::do_deallocate(void* ptr,
-                                          std::size_t bytes,
-                                          rmm::cuda_stream_view stream) noexcept
+void THPHostMemoryResource::deallocate(cuda::stream_ref stream,
+                                       void* ptr,
+                                       std::size_t bytes,
+                                       std::size_t alignment) noexcept
 {
   if (ptr == nullptr) { return; }
   // Synchronize the stream first to avoid a use-after-free.
-  stream.synchronize_no_throw();
+  static_cast<void>(cudaStreamSynchronize(stream.get()));
+  deallocate_sync(ptr, bytes, alignment);
+}
+
+void THPHostMemoryResource::deallocate_sync(void* ptr,
+                                            std::size_t bytes,
+                                            std::size_t /*alignment*/) noexcept
+{
+  if (ptr == nullptr) { return; }
   detail::unregister_host_memory(ptr);
   if (cuda_registration_required_) { cudaHostUnregister(ptr); }
   ::munmap(ptr, align_up(bytes, huge_page_size_));
 }
 
-bool THPHostMemoryResource::do_is_equal(rmm::mr::device_memory_resource const& other) const noexcept
+bool THPHostMemoryResource::operator==(THPHostMemoryResource const& other) const noexcept
 {
-  THPHostMemoryResource const* other_resource = dynamic_cast<THPHostMemoryResource const*>(&other);
-  // RMM equality means allocations from one resource can be deallocated by the other, not that the
-  // resources have identical allocation configuration. Deallocation needs the same registration
-  // mode and rounding alignment so it unregisters and unmaps exactly the allocated region.
-  return other_resource != nullptr &&
-         cuda_registration_required_ == other_resource->cuda_registration_required_ &&
-         huge_page_size_ == other_resource->huge_page_size_;
+  return cuda_registration_required_ == other.cuda_registration_required_ &&
+         huge_page_size_ == other.huge_page_size_;
 }
 
 std::size_t host_memory_pool_size(std::size_t allocation_alignment,

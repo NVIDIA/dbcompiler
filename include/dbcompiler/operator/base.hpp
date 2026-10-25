@@ -16,9 +16,10 @@
 #include <dbcompiler/table/table.hpp>
 #include <dbcompiler/types.hpp>
 
-#include <rmm/cuda_stream_view.hpp>
 #include <rmm/mr/per_device_resource.hpp>
 #include <rmm/resource_ref.hpp>
+
+#include <cuda/stream_ref>
 
 #include <atomic>
 #include <cstdint>
@@ -64,7 +65,7 @@ class Operator {
    */
   virtual OperatorState execute(std::unique_ptr<Table> input,
                                 std::unique_ptr<Table>& output,
-                                rmm::cuda_stream_view stream,
+                                cuda::stream_ref stream,
                                 rmm::device_async_resource_ref mr) = 0;
 
   /**
@@ -84,7 +85,7 @@ class Operator {
    * @return            Whether another drain() call is required.
    */
   virtual OperatorState drain(std::unique_ptr<Table>& output,
-                              rmm::cuda_stream_view /* stream */,
+                              cuda::stream_ref /* stream */,
                               rmm::device_async_resource_ref /* mr */)
   {
     output = nullptr;
@@ -102,9 +103,7 @@ class Operator {
    * @param[in] stream CUDA stream on which finalization work is launched.
    * @param[in] mr     Device memory resource for any allocations the sink owns.
    */
-  virtual void finalize(rmm::cuda_stream_view /* stream */, rmm::device_async_resource_ref /* mr */)
-  {
-  }
+  virtual void finalize(cuda::stream_ref /* stream */, rmm::device_async_resource_ref /* mr */) {}
 
   /**
    * @brief Releases resources needed only while dependent pipelines execute.

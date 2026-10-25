@@ -165,7 +165,7 @@ RleSemiJoinBuildLeftProbeOperator::RleSemiJoinBuildLeftProbeOperator(
                      "RleSemiJoinBuildLeftProbeOperator: build must not be null");
 }
 
-void RleSemiJoinBuildLeftProbeOperator::initialize_byte_mask(rmm::cuda_stream_view stream,
+void RleSemiJoinBuildLeftProbeOperator::initialize_byte_mask(cuda::stream_ref stream,
                                                              rmm::device_async_resource_ref mr)
 {
   std::lock_guard<std::mutex> lock(init_mutex_);
@@ -176,7 +176,7 @@ void RleSemiJoinBuildLeftProbeOperator::initialize_byte_mask(rmm::cuda_stream_vi
   SizeType const total_build_rows = build_->total_build_rows();
   byte_mask_ = std::make_unique<rmm::device_uvector<uint8_t>>(total_build_rows, stream, mr);
   if (total_build_rows > 0) {
-    DBCOMPILER_CUDA_TRY(cudaMemsetAsync(byte_mask_->data(), 0, total_build_rows, stream.value()));
+    DBCOMPILER_CUDA_TRY(cudaMemsetAsync(byte_mask_->data(), 0, total_build_rows, stream.get()));
   }
 
   // The build key's base pointer per chunk is resolved here rather than in the kernel: the chain
@@ -198,13 +198,13 @@ void RleSemiJoinBuildLeftProbeOperator::initialize_byte_mask(rmm::cuda_stream_vi
   build_key_ptrs_  = copy_to_device(host_build_key_ptrs, stream, mr);
   // Publish only after the mask and pointer arrays are visible to all streams; otherwise, a
   // concurrent execute() on another stream could use incomplete initialization.
-  stream.synchronize();
+  stream.sync();
   initialized_ = true;
 }
 
 OperatorState RleSemiJoinBuildLeftProbeOperator::execute(std::unique_ptr<Table> input,
                                                          std::unique_ptr<Table>& output,
-                                                         rmm::cuda_stream_view stream,
+                                                         cuda::stream_ref stream,
                                                          rmm::device_async_resource_ref mr)
 {
   DBCOMPILER_EXPECTS(input != nullptr,
@@ -254,7 +254,7 @@ OperatorState RleSemiJoinBuildLeftProbeOperator::execute(std::unique_ptr<Table> 
                                        1,
                                        1,
                                        0,
-                                       stream.value(),
+                                       stream.get(),
                                        args,
                                        nullptr));
     }

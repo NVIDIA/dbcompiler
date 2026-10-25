@@ -39,7 +39,7 @@ CompiledQuery& CompiledQuery::operator=(CompiledQuery&&) noexcept = default;
 CompiledQuery::~CompiledQuery()                                   = default;
 
 std::unique_ptr<Table> CompiledQuery::execute(Catalog const& catalog,
-                                              rmm::cuda_stream_view stream,
+                                              cuda::stream_ref stream,
                                               rmm::device_async_resource_ref mr,
                                               ExecuteOptions const& options) const
 {

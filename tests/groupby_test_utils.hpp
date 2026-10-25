@@ -317,7 +317,7 @@ inline std::vector<DataType> output_agg_types()
 
 inline std::unique_ptr<Table> make_key_value_table(std::vector<int32_t> const& keys,
                                                    std::vector<int64_t> const& values,
-                                                   rmm::cuda_stream_view stream)
+                                                   cuda::stream_ref stream)
 {
   std::vector<std::unique_ptr<Column>> columns;
   columns.push_back(make_int32_column(keys, stream));
@@ -327,7 +327,7 @@ inline std::unique_ptr<Table> make_key_value_table(std::vector<int32_t> const& k
 
 inline std::unique_ptr<Table> make_mapped_string_value_table(std::vector<std::string> const& keys,
                                                              std::vector<int64_t> const& values,
-                                                             rmm::cuda_stream_view stream,
+                                                             cuda::stream_ref stream,
                                                              rmm::device_async_resource_ref mr)
 {
   std::vector<int32_t> filler(keys.size(), 7);
@@ -338,7 +338,7 @@ inline std::unique_ptr<Table> make_mapped_string_value_table(std::vector<std::st
   return std::make_unique<Table>(static_cast<SizeType>(keys.size()), std::move(columns));
 }
 
-inline std::vector<GroupResult> read_results(Table const& table, rmm::cuda_stream_view stream)
+inline std::vector<GroupResult> read_results(Table const& table, cuda::stream_ref stream)
 {
   std::vector<int32_t> keys   = read_column<int32_t>(table.column(0), table.num_rows(), stream);
   std::vector<int64_t> sums   = read_column<int64_t>(table.column(1), table.num_rows(), stream);
@@ -356,7 +356,7 @@ inline std::vector<GroupResult> read_results(Table const& table, rmm::cuda_strea
 
 inline std::vector<std::string> read_string_column(Column const* column,
                                                    SizeType num_rows,
-                                                   rmm::cuda_stream_view stream,
+                                                   cuda::stream_ref stream,
                                                    rmm::device_async_resource_ref mr)
 {
   auto buffers = convert_string_column_to_offsets<int32_t>(
@@ -371,14 +371,14 @@ inline std::vector<std::string> read_string_column(Column const* column,
                                       buffers.offsets->data(),
                                       offsets.size() * sizeof(int32_t),
                                       cudaMemcpyDeviceToHost,
-                                      stream.value()));
+                                      stream.get()));
 
   std::vector<char> chars(buffers.total_chars);
   if (!chars.empty()) {
     DBCOMPILER_CUDA_TRY(cudaMemcpyAsync(
-      chars.data(), buffers.chars->data(), chars.size(), cudaMemcpyDeviceToHost, stream.value()));
+      chars.data(), buffers.chars->data(), chars.size(), cudaMemcpyDeviceToHost, stream.get()));
   }
-  stream.synchronize();
+  stream.sync();
 
   std::vector<std::string> result(num_rows);
   for (SizeType row_idx = 0; row_idx < num_rows; ++row_idx) {
@@ -389,7 +389,7 @@ inline std::vector<std::string> read_string_column(Column const* column,
 }
 
 inline std::vector<StringGroupResult> read_string_results(Table const& table,
-                                                          rmm::cuda_stream_view stream,
+                                                          cuda::stream_ref stream,
                                                           rmm::device_async_resource_ref mr)
 {
   std::vector<std::string> keys = read_string_column(table.column(0), table.num_rows(), stream, mr);

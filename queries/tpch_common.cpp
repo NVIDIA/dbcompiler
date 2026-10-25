@@ -190,7 +190,7 @@ void register_and_load_tpch(Catalog* catalog,
                             std::vector<ColumnEncoding> const& encodings,
                             std::size_t soft_row_limit,
                             DataType::TypeId identifier_type,
-                            rmm::cuda_stream_view stream,
+                            cuda::stream_ref stream,
                             rmm::device_async_resource_ref scratch_mr,
                             rmm::device_async_resource_ref storage_mr)
 {
@@ -219,7 +219,7 @@ void register_tpch_table(Catalog* catalog,
                          InputLocation input_location,
                          std::size_t soft_row_limit,
                          DataType::TypeId identifier_type,
-                         rmm::cuda_stream_view stream,
+                         cuda::stream_ref stream,
                          rmm::device_async_resource_ref scratch_mr,
                          rmm::device_async_resource_ref storage_mr)
 {

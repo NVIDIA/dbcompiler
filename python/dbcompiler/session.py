@@ -20,6 +20,8 @@ from dbcompiler.plan import PlanNode
 
 _default_soft_row_limit = 200_000_000
 
+DevicePoolKind = dbcompiler._native.DevicePoolKind
+
 SchemaEntry = tuple[str, object] | tuple[str, object, object]
 """``(name, DataType)`` for a dense column, or ``(name, DataType, ColumnEncoding)``."""
 
@@ -263,7 +265,7 @@ class Session:
         pool_percent_of_total_memory: int = 90,
         device_cache_percent_of_pool: int = 80,
         *,
-        use_rmm_pool: bool | None = None,
+        pool_kind: DevicePoolKind = DevicePoolKind.AUTOMATIC,
         gpus: Iterable[int] | None = None,
         compile_threads: int | None = None,
     ):
@@ -276,8 +278,10 @@ class Session:
                 cached for :class:`~dbcompiler.plan.TableScanNode`. Set to 0 to disable caching.
                 Pinned entries cannot be evicted, so this value must leave enough pool capacity for
                 query scratch.
-            use_rmm_pool: None selects RMM's pool_memory_resource when the device cache budget
-                is zero and CUDA async otherwise. True forces RMM and False forces CUDA async.
+            pool_kind: Allocator behind each GPU's pool. ``RMM`` uses RMM's
+                ``pool_memory_resource``, and ``CUDA_ASYNC`` uses a CUDA stream-ordered memory pool.
+                ``AUTOMATIC`` selects ``RMM`` when ``device_cache_percent_of_pool`` is zero and
+                ``CUDA_ASYNC`` otherwise.
             gpus: Identical CUDA devices to enable, with mutual peer capability. Defaults to the
                 current device. Budgets apply separately to each GPU. Compilation links once and
                 prepares the same binary on every enabled GPU.
@@ -291,10 +295,12 @@ class Session:
             raise TypeError("compile_threads must be a positive integer or None")
         if compile_threads is not None and compile_threads <= 0:
             raise ValueError("compile_threads must be a positive integer or None")
+        if not isinstance(pool_kind, DevicePoolKind):
+            raise TypeError("pool_kind must be a DevicePoolKind")
         self._core = dbcompiler._native.Session(
             pool_percent_of_total_memory,
             device_cache_percent_of_pool,
-            use_rmm_pool,
+            pool_kind,
             None if gpus is None else list(gpus),
             0 if compile_threads is None else compile_threads,
         )

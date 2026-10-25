@@ -47,7 +47,7 @@ void check_nvcomp_results(rmm::device_uvector<nvcompStatus_t> const& statuses,
                           rmm::device_uvector<std::size_t> const& actual_bytes,
                           std::vector<std::size_t> const& expected_bytes,
                           char const* what,
-                          rmm::cuda_stream_view stream)
+                          cuda::stream_ref stream)
 {
   DBCOMPILER_EXPECTS(
     statuses.size() == expected_bytes.size() && actual_bytes.size() == expected_bytes.size(),
@@ -59,13 +59,13 @@ void check_nvcomp_results(rmm::device_uvector<nvcompStatus_t> const& statuses,
                                       statuses.data(),
                                       statuses.size() * sizeof(nvcompStatus_t),
                                       cudaMemcpyDeviceToHost,
-                                      stream.value()));
+                                      stream.get()));
   DBCOMPILER_CUDA_TRY(cudaMemcpyAsync(host_actual_bytes.data(),
                                       actual_bytes.data(),
                                       actual_bytes.size() * sizeof(std::size_t),
                                       cudaMemcpyDeviceToHost,
-                                      stream.value()));
-  stream.synchronize();
+                                      stream.get()));
+  stream.sync();
 
   for (std::size_t chunk_idx = 0; chunk_idx < host_statuses.size(); ++chunk_idx) {
     nvcompStatus_t const status = host_statuses[chunk_idx];
@@ -130,7 +130,7 @@ struct DeviceBatchArrays {
   std::unique_ptr<rmm::device_uvector<std::size_t>> dst_bytes;
 
   DeviceBatchArrays(DecodeBatch const& batch,
-                    rmm::cuda_stream_view stream,
+                    cuda::stream_ref stream,
                     rmm::device_async_resource_ref mr)
     : src_ptrs(copy_to_device(batch.src_ptrs, stream, mr)),
       src_bytes(copy_to_device(batch.src_bytes, stream, mr)),
@@ -142,9 +142,9 @@ struct DeviceBatchArrays {
 
 // Synchronize a stream when it goes out of scope.
 struct StagingReleaseBarrier {
-  rmm::cuda_stream_view stream;
+  cuda::stream_ref stream;
 
-  ~StagingReleaseBarrier() { stream.synchronize_no_throw(); }
+  ~StagingReleaseBarrier() { static_cast<void>(cudaStreamSynchronize(stream.get())); }
 };
 
 }  // namespace
@@ -210,7 +210,7 @@ ParquetScanOperator::~ParquetScanOperator()
 
 OperatorState ParquetScanOperator::execute(std::unique_ptr<Table> input,
                                            std::unique_ptr<Table>& output,
-                                           rmm::cuda_stream_view stream,
+                                           cuda::stream_ref stream,
                                            rmm::device_async_resource_ref mr)
 {
   DBCOMPILER_EXPECTS(input == nullptr,
@@ -237,7 +237,7 @@ OperatorState ParquetScanOperator::execute(std::unique_ptr<Table> input,
 
 std::unique_ptr<Column> ParquetScanOperator::decode_column(SizeType row_group_idx,
                                                            std::size_t projection_idx,
-                                                           rmm::cuda_stream_view stream,
+                                                           cuda::stream_ref stream,
                                                            rmm::device_async_resource_ref mr)
 {
   io::FileRowGroupMetadata const& row_group    = metadata_->row_groups[row_group_idx];
@@ -290,8 +290,8 @@ std::unique_ptr<Column> ParquetScanOperator::decode_column(SizeType row_group_id
   }
   rmm::device_buffer raw_dev(staged_bytes, stream, mr);
   if (staged_bytes > 0) {
-    DBCOMPILER_CUDA_TRY(cudaMemcpyAsync(
-      raw_dev.data(), staging, staged_bytes, cudaMemcpyHostToDevice, stream.value()));
+    DBCOMPILER_CUDA_TRY(
+      cudaMemcpyAsync(raw_dev.data(), staging, staged_bytes, cudaMemcpyHostToDevice, stream.get()));
   }
   std::uint8_t const* raw_dev_base = static_cast<std::uint8_t const*>(raw_dev.data());
   // The framing aligns compressed chunks relative to the column chunk start, so the staged base
@@ -499,7 +499,7 @@ std::unique_ptr<Column> ParquetScanOperator::decode_column(SizeType row_group_id
                                                  values_decompress_opts,
                                                  &temp_bytes,
                                                  values_batch.total_uncompressed_bytes,
-                                                 stream.value()));
+                                                 stream.get()));
     values_temp   = rmm::device_buffer(temp_bytes, stream, mr);
     values_arrays = std::make_unique<DeviceBatchArrays>(values_batch, stream, mr);
     DBCOMPILER_NVCOMP_TRY(nvcompBatchedCascadedDecompressAsync(values_arrays->src_ptrs->data(),
@@ -512,7 +512,7 @@ std::unique_ptr<Column> ParquetScanOperator::decode_column(SizeType row_group_id
                                                                values_arrays->dst_ptrs->data(),
                                                                values_decompress_opts,
                                                                values_statuses.data(),
-                                                               stream.value()));
+                                                               stream.get()));
   }
 
   rmm::device_uvector<nvcompStatus_t> chars_statuses(chars_batch.num_chunks(), stream, mr);
@@ -527,7 +527,7 @@ std::unique_ptr<Column> ParquetScanOperator::decode_column(SizeType row_group_id
                                                nvcompBatchedSnappyDecompressDefaultOpts,
                                                &temp_bytes,
                                                chars_batch.total_uncompressed_bytes,
-                                               stream.value()));
+                                               stream.get()));
     chars_temp   = rmm::device_buffer(temp_bytes, stream, mr);
     chars_arrays = std::make_unique<DeviceBatchArrays>(chars_batch, stream, mr);
     DBCOMPILER_NVCOMP_TRY(
@@ -541,7 +541,7 @@ std::unique_ptr<Column> ParquetScanOperator::decode_column(SizeType row_group_id
                                          chars_arrays->dst_ptrs->data(),
                                          nvcompBatchedSnappyDecompressDefaultOpts,
                                          chars_statuses.data(),
-                                         stream.value()));
+                                         stream.get()));
   }
 
   rmm::device_uvector<nvcompStatus_t> codes_statuses(codes_batch.num_chunks(), stream, mr);
@@ -558,7 +558,7 @@ std::unique_ptr<Column> ParquetScanOperator::decode_column(SizeType row_group_id
                                                  codes_decompress_opts,
                                                  &temp_bytes,
                                                  codes_batch.total_uncompressed_bytes,
-                                                 stream.value()));
+                                                 stream.get()));
     codes_temp   = rmm::device_buffer(temp_bytes, stream, mr);
     codes_arrays = std::make_unique<DeviceBatchArrays>(codes_batch, stream, mr);
     DBCOMPILER_NVCOMP_TRY(nvcompBatchedCascadedDecompressAsync(codes_arrays->src_ptrs->data(),
@@ -571,13 +571,13 @@ std::unique_ptr<Column> ParquetScanOperator::decode_column(SizeType row_group_id
                                                                codes_arrays->dst_ptrs->data(),
                                                                codes_decompress_opts,
                                                                codes_statuses.data(),
-                                                               stream.value()));
+                                                               stream.get()));
   }
 
   if (is_string) {
     // The offset pages decoded end offsets into entries `[1, physical_num_values]`.
     DBCOMPILER_CUDA_TRY(
-      cudaMemsetAsync(global_offsets.data(), 0, sizeof(std::int64_t), stream.value()));
+      cudaMemsetAsync(global_offsets.data(), 0, sizeof(std::int64_t), stream.get()));
   }
 
   // Fail loudly if any nvCOMP chunk reported a decode error.

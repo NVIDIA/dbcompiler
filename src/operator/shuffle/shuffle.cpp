@@ -187,7 +187,8 @@ OperatorState HashShuffleSinkOperator::execute(std::unique_ptr<Table> input,
                            mr);
   for (SizeType partition = 0; partition < num_partitions_; ++partition) {
     if (partitions[partition] == nullptr) { continue; }
-    publication_->append_to(partition % num_instances_, std::move(partitions[partition]));
+    publication_->append_to(
+      partition % num_instances_, std::move(partitions[partition]), stream, mr);
   }
   output.reset();
   return OperatorState::finished;
@@ -291,7 +292,7 @@ void SplitShuffleSinkOperator::finalize(cuda::stream_ref stream, rmm::device_asy
         partition->source_row_range = *chunk.source_row_range;
         partition->source_row_range->offset += chunk_offset;
       }
-      publication_->append_to(receiver, std::move(partition));
+      publication_->append_to(receiver, std::move(partition), stream, mr);
       chunk_offset += slice_rows;
       rows_sent += slice_rows;
       if (chunk_offset == chunk.num_rows()) {

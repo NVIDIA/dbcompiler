@@ -14,6 +14,8 @@
 
 #include "operator_blueprint.hpp"
 
+#include <dbcompiler/runtime/exchange.hpp>
+
 #include <vector>
 
 namespace dbcompiler {
@@ -24,13 +26,21 @@ class PlanNode;
 /**
  * @brief Translates a physical plan into symbolic pipeline templates.
  *
- * Exchange nodes supply communication choices. Lowering validates local operator contracts but
- * does not infer data distribution or choose communication strategies. Query execution resolves
- * symbolic instance scopes into concrete widths and GPU placement.
+ * Query execution resolves symbolic instance scopes into concrete widths and GPU placement.
  */
 class PlanLowering {
  public:
-  explicit PlanLowering(Catalog const& catalog);
+  /**
+   * @brief Creates a lowering.
+   *
+   * @param[in] catalog         Catalog that registers the tables the plan reads. Must outlive this
+   *                            object.
+   * @param[in] exchange_layout Column shape of the chunks that broadcast and gather deliver. With
+   *                            the dense layout, lowering resolves position lists before each
+   *                            broadcast and gather.
+   */
+  explicit PlanLowering(Catalog const& catalog,
+                        ExchangeLayout exchange_layout = ExchangeLayout::preserve);
 
   /**
    * @brief Lowers `root` and returns complete pipelines in stable topological order.
@@ -39,6 +49,7 @@ class PlanLowering {
 
  private:
   Catalog const& catalog_;
+  ExchangeLayout exchange_layout_;
 };
 
 }  // namespace dbcompiler

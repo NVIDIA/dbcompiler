@@ -16,7 +16,8 @@
 
 namespace dbcompiler {
 
-/// CUDA device ordinal in this process. It is independent of Linux NUMA node IDs.
+/// CUDA device ordinal in this process.
+/// GPUDeviceId::value uses the same numbering as cudaGetDevice and cudaSetDevice.
 struct GPUDeviceId {
   int value;
   bool operator==(GPUDeviceId const&) const = default;
@@ -32,35 +33,78 @@ struct CpuNumaNodeId {
  * @brief Physical placement of a buffer, independent of its allocator and accessibility.
  *
  * Host storage may have no established NUMA home. This includes allocations whose policy permits
- * several CPU nodes. Empty buffers have no location. Placement does not imply readiness or
- * ownership.
+ * several CPU nodes. Empty buffers have no location.
  */
 class MemoryLocation {
  public:
   enum class Kind { empty, host, device };
 
+  /**
+   * @brief Constructs the location of an empty buffer.
+   *
+   * Its kind is `Kind::empty`, and it has neither a GPU nor a NUMA node.
+   */
   MemoryLocation() = default;
 
-  /// Describes host storage, optionally with a guaranteed CPU NUMA home.
+  /**
+   * @brief Describes storage in host memory.
+   *
+   * @param[in] node CPU NUMA node the storage is guaranteed to reside on. Omit it when no single
+   *                 node is guaranteed, for example when the allocation's policy permits several.
+   *
+   * @return A host location.
+   *
+   * @throw LogicError if `node` is negative.
+   */
   [[nodiscard]] static MemoryLocation host(std::optional<CpuNumaNodeId> node = std::nullopt);
 
-  /// Describes storage on the given CUDA device.
+  /**
+   * @brief Describes storage in the memory of a CUDA device.
+   *
+   * @param[in] device GPU that owns the storage.
+   *
+   * @return A device location.
+   *
+   * @throw LogicError if `device` is negative.
+   */
   [[nodiscard]] static MemoryLocation device(GPUDeviceId device);
 
+  /**
+   * @brief Reports whether the storage is empty, in host memory, or on a GPU.
+   *
+   * @return The kind of this location.
+   */
   [[nodiscard]] Kind kind() const { return kind_; }
 
-  /// Returns the owning GPU for device storage, otherwise no value.
+  /**
+   * @brief Returns the GPU that owns device storage.
+   *
+   * @return The owning GPU for a device location, and no value for an empty or host location.
+   */
   [[nodiscard]] std::optional<GPUDeviceId> device_id() const
   { return kind_ == Kind::device ? std::optional{GPUDeviceId{resource_id_}} : std::nullopt; }
 
-  /// Returns a guaranteed CPU NUMA home, otherwise no value.
+  /**
+   * @brief Returns the CPU NUMA node that host storage is guaranteed to reside on.
+   *
+   * @return The node given to `host`. No value for a host location without a guaranteed node, or
+   *         for an empty or device location.
+   */
   [[nodiscard]] std::optional<CpuNumaNodeId> numa_node_id() const
   {
     return kind_ == Kind::host && resource_id_ >= 0 ? std::optional{CpuNumaNodeId{resource_id_}}
                                                     : std::nullopt;
   }
 
-  bool operator==(MemoryLocation const&) const = default;
+  /**
+   * @brief Checks whether two locations describe the same placement.
+   *
+   * @param[in] other Location to compare with.
+   *
+   * @return True if both have the same kind and name the same GPU or NUMA node. Two host locations
+   *         without a guaranteed node are equal.
+   */
+  bool operator==(MemoryLocation const& other) const = default;
 
  private:
   MemoryLocation(Kind kind, int resource_id) : kind_(kind), resource_id_(resource_id) {}
@@ -70,11 +114,17 @@ class MemoryLocation {
 };
 
 /**
- * @brief Identifies storage when importing a pointer or wrapping a new allocation.
+ * @brief Looks up where the storage containing `pointer` resides.
  *
- * Device IDs come from the allocation, regardless of the currently selected GPU. Registered and
- * ordinary host pointers have an unspecified NUMA home unless they belong to a live allocation
- * from a node-bound engine host resource. A null pointer has no location.
+ * The pointer may point anywhere inside an allocation. For device memory, the location names the
+ * GPU that owns the allocation, regardless of the currently selected GPU. Host memory has a NUMA
+ * node only when the pointer lies inside a live allocation from an engine host resource bound to
+ * one node. Other host memory, pinned or pageable, has no NUMA node, even if the operating system
+ * placed it on one.
+ *
+ * @param[in] pointer Pointer to look up. May be null.
+ *
+ * @return The location of the storage, or an empty location for a null pointer.
  *
  * @throw NotImplementedError for managed memory, which has no fixed placement in this model.
  * @throw CUDAError if CUDA cannot identify the pointer.

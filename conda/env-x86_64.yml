@@ -10,6 +10,7 @@ dependencies:
   - cuda-cudart
   - cuda-cudart-dev
   - cuda-nvcc
+  - cuda-nvml-dev
   - cuda-nvrtc-dev
   - cuda-version=13.2
   - libnvjitlink-dev>=13

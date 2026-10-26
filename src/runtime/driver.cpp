@@ -11,6 +11,7 @@
  */
 
 #include "concrete_operator_blueprints.hpp"
+#include "cuda_exchange.hpp"
 #include "operator_blueprint.hpp"
 #include "plan_lowering.hpp"
 #include "query_execution.hpp"
@@ -65,7 +66,7 @@ std::unique_ptr<Table> CompiledQuery::execute(Catalog const& catalog,
                                    options.transport};
   try {
     auto result = execute_pipeline_stages(
-      pipelines_, stages_, catalog, placement, std::span{&resource, 1}, topology);
+      pipelines_, stages_, catalog, placement, std::span{&resource, 1}, topology, exchange_layout_);
     if (options.input_cache != nullptr) { options.input_cache->retarget_unpinned_entries(stream); }
     return result;
   } catch (...) {
@@ -111,8 +112,13 @@ std::unique_ptr<Table> CompiledQuery::execute(Catalog const& catalog,
       }
     }
   }
-  std::unique_ptr<Table> result = execute_pipeline_stages(
-    pipelines_, stages_, catalog, placement, std::span{&resource, 1}, runtime.topology());
+  std::unique_ptr<Table> result = execute_pipeline_stages(pipelines_,
+                                                          stages_,
+                                                          catalog,
+                                                          placement,
+                                                          std::span{&resource, 1},
+                                                          runtime.topology(),
+                                                          exchange_layout_);
   runtime.synchronize();
   return result;
 }
@@ -180,8 +186,13 @@ std::unique_ptr<Table> CompiledQuery::execute(Catalog const& catalog,
     }
     resources.push_back(resource);
   }
-  auto result = execute_pipeline_stages(
-    pipelines_, stages_, catalog, placement, resources, selected.front()->topology());
+  auto result = execute_pipeline_stages(pipelines_,
+                                        stages_,
+                                        catalog,
+                                        placement,
+                                        resources,
+                                        selected.front()->topology(),
+                                        exchange_layout_);
   return result;
 }
 
@@ -232,13 +243,16 @@ std::vector<LinkUnitTimings> CompiledQuery::link_unit_timings() const
   return link_units;
 }
 
-CompiledQuery CompiledQuery::lower(PlanNode const& root, Catalog const& catalog)
+CompiledQuery CompiledQuery::lower(PlanNode const& root,
+                                   Catalog const& catalog,
+                                   ExchangeLayout exchange_layout)
 {
   initialize_jit_compiler();
 
   CompiledQuery query;
-  query.pipelines_ = PlanLowering{catalog}.lower(root);
-  query.stages_    = make_stages(query.pipelines_);
+  query.exchange_layout_ = exchange_layout;
+  query.pipelines_       = PlanLowering{catalog, exchange_layout}.lower(root);
+  query.stages_          = make_stages(query.pipelines_);
 
   // Catch a malformed pipeline while compiling rather than when it is about to run.
   DBCOMPILER_EXPECTS(!query.pipelines_.empty(), "compile_plan: the plan produced no pipeline");
@@ -313,13 +327,18 @@ CompiledQuery PendingQuery::get()
 PendingQuery compile_plan_async(PlanNode const& root,
                                 Catalog const& catalog,
                                 std::span<GPUDeviceId const> devices,
-                                JitCompileService& service)
+                                JitCompileService& service,
+                                CompileOptions const& options)
 {
   DBCOMPILER_EXPECTS(!devices.empty(), "compile_plan_async requires at least one GPU");
   // With the first GPU current, lowering validates the JIT target against it and the submission
   // records its context, so the code links and first loads there.
   CUDADeviceGuard const guard{devices.front()};
-  CompiledQuery query = CompiledQuery::lower(root, catalog);
+  // One GPU has no links to inspect, so it skips the topology discovery.
+  ExchangeLayout const exchange_layout = options.exchange_layout.value_or(
+    devices.size() == 1 ? ExchangeLayout::preserve
+                        : choose_exchange_layout(devices, MachineTopology::discover()));
+  CompiledQuery query = CompiledQuery::lower(root, catalog, exchange_layout);
   std::vector<GPUDeviceId> device_list(devices.begin(), devices.end());
   JitCompileService::Handle handle = service.submit(query.code_containers());
   return PendingQuery{std::move(query), std::move(handle), std::move(device_list)};

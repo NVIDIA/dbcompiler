@@ -15,7 +15,10 @@
 
 #include <cuda_runtime.h>
 
+#include <nvml.h>
+
 #include <algorithm>
+#include <array>
 #include <charconv>
 #include <cstdio>
 #include <fstream>
@@ -59,6 +62,57 @@ std::vector<int> parse_id_list(std::string_view text)
   std::sort(ids.begin(), ids.end());
   ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
   return ids;
+}
+
+void nvml_try(nvmlReturn_t result, char const* action)
+{
+  if (result == NVML_SUCCESS) { return; }
+  throw SystemError{std::string{"NVML failed to "} + action + ": " + nvmlErrorString(result)};
+}
+
+/// Initializes NVML for the lifetime of this object. NVML counts nested initializations.
+class NvmlSession {
+ public:
+  NvmlSession() { nvml_try(nvmlInit_v2(), "initialize"); }
+  ~NvmlSession() { nvmlShutdown(); }
+  NvmlSession(NvmlSession const&)            = delete;
+  NvmlSession& operator=(NvmlSession const&) = delete;
+};
+
+/// Queries NVML for NVLink between every pair of visible CUDA devices. NVML numbers devices
+/// independently of CUDA_VISIBLE_DEVICES, so devices are matched by PCI bus ID.
+std::vector<std::vector<bool>> query_nvlink(int device_count)
+{
+  std::vector<std::vector<bool>> nvlink(device_count, std::vector<bool>(device_count, false));
+  if (device_count < 2) { return nvlink; }
+  NvmlSession const session;
+  std::vector<nvmlDevice_t> handles(device_count);
+  for (int device_id = 0; device_id < device_count; ++device_id) {
+    std::array<char, NVML_DEVICE_PCI_BUS_ID_BUFFER_SIZE> bus_id{};
+    DBCOMPILER_CUDA_TRY(cudaDeviceGetPCIBusId(bus_id.data(), bus_id.size(), device_id));
+    nvml_try(nvmlDeviceGetHandleByPciBusId_v2(bus_id.data(), &handles[device_id]),
+             "find a CUDA device by PCI bus ID");
+  }
+  for (int first_id = 0; first_id < device_count; ++first_id) {
+    for (int second_id = first_id + 1; second_id < device_count; ++second_id) {
+      nvmlGpuP2PStatus_t status = NVML_P2P_STATUS_UNKNOWN;
+      nvml_try(nvmlDeviceGetP2PStatus(
+                 handles[first_id], handles[second_id], NVML_P2P_CAPS_INDEX_NVLINK, &status),
+               "query NVLink between two GPUs");
+      bool const connected        = status == NVML_P2P_STATUS_OK;
+      nvlink[first_id][second_id] = connected;
+      nvlink[second_id][first_id] = connected;
+    }
+  }
+  return nvlink;
+}
+
+/// The wiring cannot change while the process runs, and initializing NVML is slow enough to
+/// matter for entry points that discover the topology on every query, so the first answer is kept.
+std::vector<std::vector<bool>> discover_nvlink(int device_count)
+{
+  static std::vector<std::vector<bool>> const nvlink = query_nvlink(device_count);
+  return nvlink;
 }
 
 }  // namespace
@@ -145,19 +199,28 @@ try {
 
 MachineTopology::MachineTopology(CpuNumaTopology cpu_topology,
                                  std::vector<GPUDeviceTopology> gpus,
-                                 std::vector<std::vector<bool>> peer_access)
+                                 std::vector<std::vector<bool>> peer_access,
+                                 std::vector<std::vector<bool>> nvlink)
   : cpu_topology_(std::move(cpu_topology)),
     gpus_(std::move(gpus)),
-    peer_access_(std::move(peer_access))
+    peer_access_(std::move(peer_access)),
+    nvlink_(std::move(nvlink))
 {
   DBCOMPILER_EXPECTS(peer_access_.size() == gpus_.size(), "Peer matrix has incorrect row count");
+  if (nvlink_.empty()) { nvlink_.assign(gpus_.size(), std::vector<bool>(gpus_.size(), false)); }
+  DBCOMPILER_EXPECTS(nvlink_.size() == gpus_.size(), "NVLink matrix has incorrect row count");
   for (std::size_t device_idx = 0; device_idx < gpus_.size(); ++device_idx) {
     DBCOMPILER_EXPECTS(gpus_[device_idx].id.value >= 0, "CUDA device ID must be nonnegative");
     DBCOMPILER_EXPECTS(peer_access_[device_idx].size() == gpus_.size(),
                        "Peer matrix has incorrect column count");
+    DBCOMPILER_EXPECTS(nvlink_[device_idx].size() == gpus_.size(),
+                       "NVLink matrix has incorrect column count");
+    DBCOMPILER_EXPECTS(!nvlink_[device_idx][device_idx], "A GPU cannot be NVLinked to itself");
     for (std::size_t previous_idx = 0; previous_idx < device_idx; ++previous_idx) {
       DBCOMPILER_EXPECTS(gpus_[previous_idx].id != gpus_[device_idx].id,
                          "Duplicate CUDA device in topology");
+      DBCOMPILER_EXPECTS(nvlink_[previous_idx][device_idx] == nvlink_[device_idx][previous_idx],
+                         "NVLink matrix must be symmetric");
     }
   }
 }
@@ -191,7 +254,10 @@ MachineTopology MachineTopology::discover()
       peer_access[device_id][owner_id] = supported != 0;
     }
   }
-  return {std::move(cpu_topology), std::move(gpus), std::move(peer_access)};
+  return {std::move(cpu_topology),
+          std::move(gpus),
+          std::move(peer_access),
+          discover_nvlink(device_count)};
 }
 
 std::size_t MachineTopology::device_index(GPUDeviceId device) const
@@ -213,6 +279,9 @@ std::vector<GPUDeviceId> MachineTopology::gpus_near(CpuNumaNodeId node) const
 
 bool MachineTopology::can_access_peer(GPUDeviceId accessing_device, GPUDeviceId owning_device) const
 { return peer_access_[device_index(accessing_device)][device_index(owning_device)]; }
+
+bool MachineTopology::nvlink_connected(GPUDeviceId first_device, GPUDeviceId second_device) const
+{ return nvlink_[device_index(first_device)][device_index(second_device)]; }
 
 void MachineTopology::require_mutual_peer_access(
   std::span<GPUDeviceId const> selected_devices) const

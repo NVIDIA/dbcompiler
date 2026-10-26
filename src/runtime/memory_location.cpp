@@ -23,20 +23,27 @@
 #include <shared_mutex>
 
 namespace dbcompiler {
+
 namespace {
+
 struct HostRange {
   std::size_t bytes;
   CpuNumaNodeId node;
 };
+
 struct HostRanges {
   std::shared_mutex mutex;
   std::map<std::uintptr_t, HostRange> ranges;
 };
+
+// `host_ranges` is a process-wide registry for each allocation's start address to its size and
+// node. It is filled by THPHostMemoryResource only, when it's bound to a single NUMA node.
 HostRanges& host_ranges()
 {
   static HostRanges ranges;
   return ranges;
 }
+
 MemoryLocation host_pointer_location(void const* pointer)
 {
   HostRanges& registry = host_ranges();
@@ -51,6 +58,7 @@ MemoryLocation host_pointer_location(void const* pointer)
   }
   return MemoryLocation::host();
 }
+
 }  // namespace
 
 void detail::register_host_memory(void* pointer, std::size_t bytes, CpuNumaNodeId node)

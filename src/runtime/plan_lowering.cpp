@@ -810,7 +810,7 @@ class LoweringContext {
    * @param[in] catalog Catalog whose registered schemas are used while lowering table scans; must
    *                    outlive this context.
    */
-  explicit LoweringContext(Catalog const& catalog);
+  LoweringContext(Catalog const& catalog, ExchangeLayout exchange_layout);
 
   /**
    * @brief Recursively lowers a plan subtree.
@@ -963,12 +963,16 @@ class LoweringContext {
   [[nodiscard]] LoweredPlan lower_sort(SortNode const& sort);
 
   Catalog const& catalog_;
+  ExchangeLayout exchange_layout_;
   PhysicalPipelineBuilder pipeline_builder_;
   std::unordered_map<ReusableMaterializeNode const*, ReusableMaterialization>
     reusable_materializations_;
 };
 
-LoweringContext::LoweringContext(Catalog const& catalog) : catalog_{catalog} {}
+LoweringContext::LoweringContext(Catalog const& catalog, ExchangeLayout exchange_layout)
+  : catalog_{catalog}, exchange_layout_{exchange_layout}
+{
+}
 
 LoweredPlan LoweringContext::lower(PlanNode const& node)
 {
@@ -1119,7 +1123,22 @@ LoweredPlan LoweringContext::lower_table_scan(TableScanNode const& scan)
 LoweredPlan LoweringContext::lower_broadcast_or_gather(PlanNode const& child,
                                                        BroadcastGatherMode mode)
 {
-  LoweredPlan input                    = ensure_open(lower(child));
+  LoweredPlan input = ensure_open(lower(child));
+  if (exchange_layout_ == ExchangeLayout::dense) {
+    // A position list can index storage that every chunk shares, such as a join's whole build
+    // table, and a copying receiver would copy that storage once per chunk. Resolving the lists
+    // here lets each chunk carry only its own rows. It must happen in lowering rather than in the
+    // exchange because receivers' kernels are compiled for the shape recorded below. Compressed
+    // values without a position list are already per chunk, so they keep their encoding.
+    std::vector<MaterializeRequest> requests;
+    for (SizeType column_idx = 0; column_idx < input.columns.size(); ++column_idx) {
+      if (!input.columns[column_idx].has_pos_list) { continue; }
+      requests.push_back(MaterializeRequest{
+        column_idx, MaterializationTarget{AccessClass::sequential, RowLayout::dense}});
+    }
+    materialize_if_needed(
+      input, requests, mode == BroadcastGatherMode::broadcast ? "broadcast" : "gather");
+  }
   PipelineId const producer            = input.pipeline_id;
   std::vector<PipelineId> const owners = collect_input_dependencies(input);
   // The sink retains whole chunks, including position lists and borrowed cache buffers. Every
@@ -3008,11 +3027,14 @@ LoweredPlan LoweringContext::lower_sort(SortNode const& sort)
 
 }  // namespace
 
-PlanLowering::PlanLowering(Catalog const& catalog) : catalog_{catalog} {}
+PlanLowering::PlanLowering(Catalog const& catalog, ExchangeLayout exchange_layout)
+  : catalog_{catalog}, exchange_layout_{exchange_layout}
+{
+}
 
 std::vector<Pipeline> PlanLowering::lower(PlanNode const& root) const
 {
-  LoweringContext lowering{catalog_};
+  LoweringContext lowering{catalog_, exchange_layout_};
   LoweredPlan output = lowering.lower(root);
   if (dynamic_cast<GatherNode const*>(&root) != nullptr) {
     output = lowering.collect_result(std::move(output));

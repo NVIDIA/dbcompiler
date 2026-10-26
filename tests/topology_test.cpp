@@ -141,6 +141,36 @@ TEST(MachineTopologyTest, RejectsInvalidSelectionsAndMatrix)
     LogicError);
 }
 
+TEST(MachineTopologyTest, NVLinkMatrixDefaultsToNoLinksAndMustBeSymmetric)
+{
+  std::vector<GPUDeviceTopology> const gpus{{GPUDeviceId{3}, std::nullopt, 1024},
+                                            {GPUDeviceId{5}, std::nullopt, 1024},
+                                            {GPUDeviceId{7}, std::nullopt, 1024}};
+  std::vector<std::vector<bool>> const peer_access(3, std::vector<bool>(3, true));
+  MachineTopology const unlinked{{}, gpus, peer_access};
+  EXPECT_FALSE(unlinked.nvlink_connected(GPUDeviceId{3}, GPUDeviceId{5}));
+  EXPECT_FALSE(unlinked.nvlink_connected(GPUDeviceId{5}, GPUDeviceId{5}));
+
+  // GPUs 3 and 7 share NVLink, and GPU 5 is attached only over PCIe.
+  MachineTopology const linked{
+    {}, gpus, peer_access, {{false, false, true}, {false, false, false}, {true, false, false}}};
+  EXPECT_TRUE(linked.nvlink_connected(GPUDeviceId{3}, GPUDeviceId{7}));
+  EXPECT_TRUE(linked.nvlink_connected(GPUDeviceId{7}, GPUDeviceId{3}));
+  EXPECT_FALSE(linked.nvlink_connected(GPUDeviceId{3}, GPUDeviceId{5}));
+  EXPECT_FALSE(linked.nvlink_connected(GPUDeviceId{7}, GPUDeviceId{7}));
+  EXPECT_THROW((void)linked.nvlink_connected(GPUDeviceId{3}, GPUDeviceId{4}), LogicError);
+
+  EXPECT_THROW((MachineTopology{{}, gpus, peer_access, {{false, true, false}}}), LogicError);
+  EXPECT_THROW(
+    (MachineTopology{
+      {}, gpus, peer_access, {{false, true, false}, {false, false, false}, {false, false, false}}}),
+    LogicError);
+  EXPECT_THROW(
+    (MachineTopology{
+      {}, gpus, peer_access, {{true, false, false}, {false, false, false}, {false, false, false}}}),
+    LogicError);
+}
+
 TEST(MachineTopologyTest, DiscoversVisibleDevicesWithoutChangingCurrentDevice)
 {
   int original_device = -1;
@@ -176,6 +206,9 @@ TEST(MachineTopologyTest, DiscoversVisibleDevicesWithoutChangingCurrentDevice)
         DBCOMPILER_CUDA_TRY(cudaDeviceCanAccessPeer(&supported, gpu.id.value, peer.id.value));
       }
       EXPECT_EQ(topology.can_access_peer(gpu.id, peer.id), supported != 0);
+      EXPECT_EQ(topology.nvlink_connected(gpu.id, peer.id),
+                topology.nvlink_connected(peer.id, gpu.id));
+      if (gpu.id == peer.id) { EXPECT_FALSE(topology.nvlink_connected(gpu.id, peer.id)); }
     }
   }
 }

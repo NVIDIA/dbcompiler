@@ -260,16 +260,24 @@ TEST_F(GPURuntimeTest, GroupedAggregationUsesPreparedKernelsOnBothGPUs)
 TEST_F(GPURuntimeTest, LegacyExecutionRetiresCacheWorkerStreams)
 {
   CUDADeviceGuard const guard{GPUDeviceId{1}};
-  // A separate allocation resource on the same GPU makes the scan populate its cache. The cache
-  // uses CUDA's asynchronous allocator, whose frees require a live stream even after a run ends.
   auto runtime =
     std::make_shared<GPURuntime>(GPUDeviceId{1}, small_pool(), runtimes_[1]->host_runtime());
-  CompiledQuery query = compile_plan(*make_plan(true), catalogs_[1]);
+  if (runtime->host_runtime() == nullptr) { GTEST_SKIP() << "Requires a known CPU NUMA home"; }
+  // Host input populates the cache. Input already on the executing GPU bypasses it, even when
+  // allocated by another resource. Cached frees must use a live stream after worker teardown.
+  Catalog catalog;
+  catalog.register_table("input", {{"value", DataType{DataType::INT32}}});
+  for (auto const& partition : catalogs_[1].get_partitions("input")) {
+    catalog.append_partition(
+      "input", partition->copy(runtime->stream(), runtime->host_runtime()->host_mr()));
+  }
+  runtime->synchronize();
+  CompiledQuery query = compile_plan(*make_plan(true), catalog);
   ExecuteOptions options;
   options.num_threads = 3;
   options.input_cache = runtime->input_cache();
   for (int run = 0; run < 3; ++run) {
-    auto result = query.execute(catalogs_[1], runtime->stream(), runtime->mr(), options);
+    auto result = query.execute(catalog, runtime->stream(), runtime->mr(), options);
     runtime->synchronize();
     EXPECT_EQ(read_result(std::move(result), runtime), expected_result(1));
   }

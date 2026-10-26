@@ -64,10 +64,15 @@ class RecordedPublication final : public ExchangePublication {
   {
   }
 
-  void append_to_all(std::unique_ptr<Table>) override
+  void append_to_all(std::unique_ptr<Table>,
+                     cuda::stream_ref,
+                     rmm::device_async_resource_ref) override
   { throw LogicError{"Split shuffle must use targeted publication"}; }
 
-  void append_to(SizeType receiver, std::unique_ptr<Table> chunk) override
+  void append_to(SizeType receiver,
+                 std::unique_ptr<Table> chunk,
+                 cuda::stream_ref,
+                 rmm::device_async_resource_ref) override
   {
     std::lock_guard lock{state_->mutex};
     state_->chunks.at(receiver).push_back(std::move(chunk));
@@ -79,21 +84,33 @@ class RecordedPublication final : public ExchangePublication {
   std::shared_ptr<RecordedPublicationState> state_;
 };
 
-class ShuffleTest : public ::testing::Test {
+constexpr std::array delivery_classes{ExchangeDeliveryClass::borrow, ExchangeDeliveryClass::copy};
+
+// Runs on the first `num_gpus` GPUs. Instances map round-robin onto them, so a one-GPU fixture
+// places every instance on GPU 0, where forcing the copy class exercises the copying path.
+class ShuffleFixture : public ::testing::Test {
  protected:
+  explicit ShuffleFixture(int num_gpus) : num_gpus_{num_gpus} {}
+
   void SetUp() override
   {
     DBCOMPILER_CUDA_TRY(cudaGetDevice(&previous_device_));
     int count = 0;
     DBCOMPILER_CUDA_TRY(cudaGetDeviceCount(&count));
-    if (count < 2) { GTEST_SKIP() << "Requires two peer-accessible GPUs"; }
+    if (count < num_gpus_) { GTEST_SKIP() << "Requires " << num_gpus_ << " peer-accessible GPUs"; }
     GPURuntimeOptions options;
     options.pool_bytes                   = std::size_t{128} << 20;
     options.device_cache_percent_of_pool = 10;
     NumaNodeRuntimeOptions const host_options{.host_pool_bytes    = std::size_t{1} << 30,
                                               .staging_pool_bytes = std::size_t{1} << 30};
-    runtimes_ =
-      GPURuntime::create_group(std::array{GPUDeviceId{0}, GPUDeviceId{1}}, options, host_options);
+    std::vector<GPUDeviceId> devices;
+    for (int device = 0; device < num_gpus_; ++device) {
+      devices.push_back(GPUDeviceId{device});
+    }
+    runtimes_ = GPURuntime::create_group(devices, options, host_options);
+    for (std::shared_ptr<GPURuntime> const& runtime : runtimes_) {
+      if (runtime->host_runtime() == nullptr) { GTEST_SKIP() << "Requires a known CPU NUMA home"; }
+    }
   }
 
   void TearDown() override
@@ -130,7 +147,7 @@ class ShuffleTest : public ::testing::Test {
     Catalog catalog;
     catalog.register_table("input", {{"value", DataType{DataType::INT32}}});
     for (int partition = 0; partition < 12; ++partition) {
-      catalog.append_partition("input", table(partition % 2, {partition}, true));
+      catalog.append_partition("input", table(partition % num_gpus_, {partition}, true));
     }
     return catalog;
   }
@@ -139,8 +156,7 @@ class ShuffleTest : public ::testing::Test {
   {
     std::vector<CUDAExchangeResource> resources;
     for (std::shared_ptr<GPURuntime> const& runtime : runtimes_) {
-      resources.push_back(
-        {runtime->device(), runtime->stream(), runtime->mr(), &runtime->transport()});
+      resources.push_back({runtime->device(), runtime->mr(), &runtime->transport()});
     }
     return resources;
   }
@@ -149,13 +165,17 @@ class ShuffleTest : public ::testing::Test {
                              Catalog const& catalog,
                              SizeType instances,
                              SizeType hash_partitions,
-                             bool borrow)
+                             ExchangeDeliveryClass delivery)
   {
     ExecuteOptions options;
     options.num_instances       = instances;
     options.num_hash_partitions = hash_partitions;
     options.num_threads         = 4;
-    RunPlacement placement{std::array{GPUDeviceId{0}, GPUDeviceId{1}}, options};
+    std::vector<GPUDeviceId> devices;
+    for (std::shared_ptr<GPURuntime> const& runtime : runtimes_) {
+      devices.push_back(runtime->device());
+    }
+    RunPlacement placement{devices, options};
     std::vector<ExecutionResource> resources;
     for (std::shared_ptr<GPURuntime> const& runtime : runtimes_) {
       resources.push_back({runtime->device(),
@@ -168,19 +188,21 @@ class ShuffleTest : public ::testing::Test {
                            nullptr,
                            &runtime->transport()});
     }
-    CUDAExchangeRuntime exchange{delivery_resources(), borrow};
+    CUDAExchangeRuntime exchange{delivery_resources(), delivery};
     return execute_pipeline_stages(pipelines,
                                    make_stages(pipelines),
                                    catalog,
                                    placement,
                                    resources,
                                    runtimes_.front()->topology(),
+                                   layout_for(delivery),
                                    &exchange);
   }
 
   std::vector<int> read(Table const& input, int gpu = 0)
   {
     CUDADeviceGuard guard{GPUDeviceId{gpu}};
+    runtimes_[gpu]->stream().sync();
     std::vector<int> values(input.num_rows());
     DBCOMPILER_CUDA_TRY(cudaMemcpy(
       values.data(), input.column(0)->data(), values.size() * sizeof(int), cudaMemcpyDefault));
@@ -211,8 +233,29 @@ class ShuffleTest : public ::testing::Test {
     }
   }
 
+  /// Copying receivers need chunks without position lists, which only dense plans guarantee.
+  static ExchangeLayout layout_for(ExchangeDeliveryClass delivery)
+  {
+    return delivery == ExchangeDeliveryClass::copy ? ExchangeLayout::dense
+                                                   : ExchangeLayout::preserve;
+  }
+
+  void expect_hash_shuffle_preserves_rows(ExchangeDeliveryClass delivery);
+  void expect_split_chain_supports_tma_consumers(ExchangeDeliveryClass delivery);
+
+  int num_gpus_;
   int previous_device_ = 0;
   std::vector<std::shared_ptr<GPURuntime>> runtimes_;
+};
+
+class ShuffleTest : public ShuffleFixture {
+ protected:
+  ShuffleTest() : ShuffleFixture{2} {}
+};
+
+class SingleGPUShuffleTest : public ShuffleFixture {
+ protected:
+  SingleGPUShuffleTest() : ShuffleFixture{1} {}
 };
 
 class BufferedShuffleTest : public dbcompiler::test::TestWithRmm {
@@ -695,28 +738,42 @@ TEST_F(BufferedShuffleTest, PositionedStringKeysKeepTheirPayloadRows)
 
 TEST_F(ShuffleTest, HashShufflePreservesRowsWithIndependentPartitionAndInstanceCounts)
 {
+  for (ExchangeDeliveryClass const delivery : delivery_classes) {
+    SCOPED_TRACE(static_cast<int>(delivery));
+    expect_hash_shuffle_preserves_rows(delivery);
+  }
+}
+
+TEST_F(SingleGPUShuffleTest, HashShufflePreservesRowsWhenEveryInstanceSharesTheGPU)
+{
+  for (ExchangeDeliveryClass const delivery : delivery_classes) {
+    SCOPED_TRACE(static_cast<int>(delivery));
+    expect_hash_shuffle_preserves_rows(delivery);
+  }
+}
+
+void ShuffleFixture::expect_hash_shuffle_preserves_rows(ExchangeDeliveryClass delivery)
+{
   Catalog input = catalog();
   auto scan     = std::make_shared<TableScanNode>("input", std::vector<std::string>{"value"});
   auto key      = std::make_shared<ColumnRefExpression>(0, DataType{DataType::INT32});
   auto shuffled = std::make_shared<ShuffleNode>(scan, HashPartitioner{{key}});
   GatherNode plan{shuffled};
-  std::vector<Pipeline> pipelines = PlanLowering{input}.lower(plan);
+  std::vector<Pipeline> pipelines = PlanLowering{input, layout_for(delivery)}.lower(plan);
   ASSERT_EQ(pipelines.size(), 3);
   EXPECT_EQ(pipelines[0].width, PipelineWidth::parallel);
   EXPECT_EQ(pipelines[1].width, PipelineWidth::parallel);
   EXPECT_EQ(pipelines[2].width, PipelineWidth::single);
   compile(pipelines, runtimes_);
 
-  for (bool borrow : {true, false}) {
-    std::unique_ptr<Table> result = run(pipelines, input, 4, 7, borrow);
-    std::vector<int> values       = read(*result);
-    std::sort(values.begin(), values.end());
-    std::vector<int> expected(12);
-    std::iota(expected.begin(), expected.end(), 0);
-    EXPECT_EQ(values, expected);
-    EXPECT_TRUE(result->column(0)->owns_data());
-    EXPECT_EQ(result->column(0)->pos_list(), nullptr);
-  }
+  std::unique_ptr<Table> result = run(pipelines, input, 4, 7, delivery);
+  std::vector<int> values       = read(*result);
+  std::sort(values.begin(), values.end());
+  std::vector<int> expected(12);
+  std::iota(expected.begin(), expected.end(), 0);
+  EXPECT_EQ(values, expected);
+  EXPECT_TRUE(result->column(0)->owns_data());
+  EXPECT_EQ(result->column(0)->pos_list(), nullptr);
 }
 
 TEST_F(ShuffleTest, SplitShuffleBorrowsAlignedRangesAcrossChunks)
@@ -794,6 +851,22 @@ TEST_F(ShuffleTest, SplitShuffleIdentifiedRangesIgnoreArrivalOrder)
 
 TEST_F(ShuffleTest, SplitShuffleChainsSupportTmaConsumersAfterExchange)
 {
+  for (ExchangeDeliveryClass const delivery : delivery_classes) {
+    SCOPED_TRACE(static_cast<int>(delivery));
+    expect_split_chain_supports_tma_consumers(delivery);
+  }
+}
+
+TEST_F(SingleGPUShuffleTest, SplitShuffleChainsSupportTmaConsumersAfterExchange)
+{
+  for (ExchangeDeliveryClass const delivery : delivery_classes) {
+    SCOPED_TRACE(static_cast<int>(delivery));
+    expect_split_chain_supports_tma_consumers(delivery);
+  }
+}
+
+void ShuffleFixture::expect_split_chain_supports_tma_consumers(ExchangeDeliveryClass delivery)
+{
   Catalog input;
   input.register_table("input", {{"value", DataType{DataType::INT32}}});
   SizeType total_rows = 0;
@@ -803,7 +876,7 @@ TEST_F(ShuffleTest, SplitShuffleChainsSupportTmaConsumersAfterExchange)
     std::iota(values.begin(), values.end(), total_rows);
     input.append_partition("input", table(gpu, values));
     total_rows += chunk_rows;
-    gpu = 1 - gpu;
+    gpu = (gpu + 1) % num_gpus_;
   }
   auto scan   = std::make_shared<TableScanNode>("input", std::vector<std::string>{"value"});
   auto first  = std::make_shared<ShuffleNode>(scan, SplitPartitioner{});
@@ -812,11 +885,11 @@ TEST_F(ShuffleTest, SplitShuffleChainsSupportTmaConsumersAfterExchange)
   auto staged =
     std::make_shared<ShuffleNode>(second, HashPartitioner{{key}, TmaPreloadConfig{{0}, 128}});
   GatherNode plan{staged};
-  std::vector<Pipeline> pipelines = PlanLowering{input}.lower(plan);
+  std::vector<Pipeline> pipelines = PlanLowering{input, layout_for(delivery)}.lower(plan);
   compile(pipelines, runtimes_);
   std::vector<int> expected(total_rows);
   std::iota(expected.begin(), expected.end(), 0);
-  std::unique_ptr<Table> result = run(pipelines, input, 2, 7, true);
+  std::unique_ptr<Table> result = run(pipelines, input, 2, 7, delivery);
   std::vector<int> values       = read(*result);
   std::sort(values.begin(), values.end());
   EXPECT_EQ(values, expected);

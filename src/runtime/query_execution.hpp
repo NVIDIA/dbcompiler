@@ -27,6 +27,8 @@ struct RunPlacement {
   SizeType num_instances;
   SizeType num_threads;
   SizeType num_hash_partitions;
+  /// Empty chooses each GPU pair's delivery class from how the pair is linked.
+  std::optional<ExchangeDeliveryClass> exchange_delivery;
   [[nodiscard]] SizeType gpu_index(SizeType instance) const { return instance % gpus.size(); }
 };
 
@@ -43,10 +45,40 @@ struct ExecutionResource {
   BufferTransport const* transport = nullptr;
 };
 
-/// Executes immutable templates with group-level ownership and a singleton final result.
-/// Buffers, worker streams, resource owners, and the catalog must outlive any returned views.
-/// An optional delivery service is borrowed through this call; otherwise the run creates CUDA
-/// delivery over its selected resources.
+/**
+ * @brief Runs lowered pipelines stage by stage and returns the final pipeline's result.
+ *
+ * The pipelines are read-only templates. The run builds its own operators from them, owns each
+ * pipeline's operators as a group, and destroys a group once no other pipeline depends on it. The
+ * final pipeline must run as a single instance, and its result sink provides the returned table.
+ *
+ * @param[in] pipelines        Pipelines in execution order. The last one produces the result.
+ * @param[in] stages           Pipelines grouped into stages, in execution order. Each stage ends
+ *                             with a barrier across all instances.
+ * @param[in] catalog          Tables the scans read. Must outlive the returned table.
+ * @param[in] placement        GPUs, instance and thread counts, hash partition count, and delivery
+ *                             class override for this run.
+ * @param[in] resources        Resources for each GPU, in the same order as `placement.gpus`. Their
+ *                             buffers, worker streams, and owners must outlive the returned table.
+ * @param[in] topology         How the GPUs are connected, used to assign scan work and, when
+ *                             `exchange_runtime` is null, to choose delivery classes.
+ * @param[in] exchange_layout  Exchange layout the pipelines were lowered with.
+ * @param[in] exchange_runtime Backend that routes exchange chunks between instances. Null makes
+ *                             the run create a `CUDAExchangeRuntime` over `resources`, with
+ *                             delivery classes chosen from `topology`, `exchange_layout`, and
+ *                             `placement.exchange_delivery`. A non-null runtime is used as is and
+ *                             must outlive the call.
+ *
+ * @return The final pipeline's result table. Its columns use the stream of `resources[0]`.
+ *
+ * @throw LogicError if `pipelines` is empty, `resources` does not match `placement.gpus`, an input
+ *        cache is bound to another memory resource, a pipeline lacks a source and sink, or the
+ *        final pipeline has no result sink.
+ * @throw NotImplementedError if the final pipeline runs as several instances, a multi-instance run
+ *        has no parallel pipeline, or `exchange_runtime` is null and copy delivery is requested for
+ *        the preserve layout.
+ * @throw The first error raised while running operators, after every GPU has stopped.
+ */
 [[nodiscard]] std::unique_ptr<Table> execute_pipeline_stages(
   std::span<Pipeline const> pipelines,
   std::span<Stage const> stages,
@@ -54,6 +86,7 @@ struct ExecutionResource {
   RunPlacement const& placement,
   std::span<ExecutionResource const> resources,
   MachineTopology const& topology,
+  ExchangeLayout exchange_layout,
   ExchangeRuntime* exchange_runtime = nullptr);
 
 }  // namespace dbcompiler

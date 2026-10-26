@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: LicenseRef-NvidiaProprietary
 
-"""Host-input broadcast join and gather integration checks on two GPUs."""
+"""Host-input broadcast join and gather integration checks on one and two GPUs."""
 
 from collections import Counter
 import gc
@@ -16,10 +16,14 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 
-class ExchangeTest(unittest.TestCase):
+class ExchangeFixture:
+    """Broadcast join inputs and plans shared by the exchange tests."""
+
+    required_gpus = 2
+
     def setUp(self):
-        if cupy.cuda.runtime.getDeviceCount() < 2:
-            self.skipTest("Requires two GPUs")
+        if cupy.cuda.runtime.getDeviceCount() < self.required_gpus:
+            self.skipTest(f"Requires {self.required_gpus} GPUs")
         os.environ.setdefault("DBCOMPILER_HOST_POOL_BYTES", "1073741824")
         self.previous_device = cupy.cuda.runtime.getDevice()
         self.directory = tempfile.TemporaryDirectory(prefix="dbcompiler-exchange-")
@@ -108,6 +112,8 @@ class ExchangeTest(unittest.TestCase):
                        for build in self.build_parts for build_key, build_label, enabled in build
                        if probe_key == build_key and enabled > 0)
 
+
+class ExchangeTest(ExchangeFixture, unittest.TestCase):
     def test_broadcast_join_matches_single_gpu_across_widths_and_gpu_orders(self):
         for encoded, cached in ((False, False), (True, True)):
             with self.subTest(encoded=encoded, cached=cached):
@@ -214,6 +220,42 @@ class ExchangeTest(unittest.TestCase):
                                      frame["label"].to_arrow().to_pylist()))
             self.assertEqual(actual, Counter(row for part in self.probe_parts for row in part))
 
+
+class ExchangeDeliveryTest(ExchangeFixture, unittest.TestCase):
+    """Delivery classes on one GPU, where forcing copy exercises the copying receivers."""
+
+    required_gpus = 1
+
+    def session(self, cached=False):
+        return dbc.Session(gpus=[0], pool_percent_of_total_memory=1,
+                           device_cache_percent_of_pool=10 if cached else 0)
+
+    def test_layout_decides_which_delivery_classes_a_run_may_use(self):
+        for encoded in (False, True):
+            with self.subTest(encoded=encoded):
+                session = self.session()
+                self.load(session, "local_", encoded=encoded, gpus=[0])
+                plan = self.plan("local_", relocate=encoded)
+                # One GPU has no links between GPUs, so plans keep their exchange shapes.
+                preserve = session.compile(plan)
+                self.assertEqual(preserve.exchange_layout, "preserve")
+                dense = session.compile(plan, exchange_layout="dense")
+                self.assertEqual(dense.exchange_layout, "dense")
+                for query, deliveries in ((preserve, (None, "borrow")),
+                                          (dense, (None, "borrow", "copy"))):
+                    for delivery in deliveries:
+                        for instances in (2, 3):
+                            result = query.execute(gpus=[0], num_instances=instances,
+                                                   num_threads=3, exchange_delivery=delivery)
+                            self.assertEqual(self.records(result), self.expected())
+                with self.assertRaises(NotImplementedError):
+                    preserve.execute(gpus=[0], num_instances=2, exchange_delivery="copy")
+                with self.assertRaises(RuntimeError):
+                    dense.execute(gpus=[0], num_instances=2, exchange_delivery="peer")
+                with self.assertRaises(RuntimeError):
+                    session.compile(plan, exchange_layout="sparse")
+                del preserve, dense, session
+                gc.collect()
 
 if __name__ == "__main__":
     unittest.main()

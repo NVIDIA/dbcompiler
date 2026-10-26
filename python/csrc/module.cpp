@@ -1336,12 +1336,20 @@ NB_MODULE(_native, m)
          std::optional<int> gpu,
          std::optional<std::vector<int>> const& gpus,
          std::optional<SizeType> num_instances,
-         std::optional<SizeType> num_hash_partitions) {
+         std::optional<SizeType> num_hash_partitions,
+         std::optional<std::string> const& exchange_delivery) {
         DBCOMPILER_EXPECTS(!(gpu.has_value() && gpus.has_value()), "Specify either gpu or gpus");
         dbcompiler::ExecuteOptions options;
         options.num_threads         = num_threads;
         options.num_instances       = num_instances;
         options.num_hash_partitions = num_hash_partitions;
+        if (exchange_delivery.has_value()) {
+          DBCOMPILER_EXPECTS(*exchange_delivery == "borrow" || *exchange_delivery == "copy",
+                             "exchange_delivery must be 'borrow' or 'copy'");
+          options.exchange_delivery = *exchange_delivery == "borrow"
+                                        ? dbcompiler::ExchangeDeliveryClass::borrow
+                                        : dbcompiler::ExchangeDeliveryClass::copy;
+        }
         options.gpus.emplace();
         if (gpus.has_value()) {
           for (int device : *gpus) {
@@ -1360,7 +1368,14 @@ NB_MODULE(_native, m)
       "gpus"_a.none()                = nb::none(),
       "num_instances"_a.none()       = nb::none(),
       "num_hash_partitions"_a.none() = nb::none(),
+      "exchange_delivery"_a.none()   = nb::none(),
       nb::call_guard<nb::gil_scoped_release>())
+    .def_prop_ro("exchange_layout",
+                 [](PyCompiledQuery const& self) {
+                   return self.query.exchange_layout() == dbcompiler::ExchangeLayout::dense
+                            ? "dense"
+                            : "preserve";
+                 })
     .def_prop_ro("link_timings", [](PyCompiledQuery const& self) {
       nb::list entries;
       for (dbcompiler::LinkUnitTimings const& link_unit : self.query.link_unit_timings()) {
@@ -1395,17 +1410,28 @@ NB_MODULE(_native, m)
   // continue on the session's compile service.
   m.def(
     "compile_plan_async",
-    [](Session& session, PyPlanNode const& plan) {
+    [](
+      Session& session, PyPlanNode const& plan, std::optional<std::string> const& exchange_layout) {
       session.begin_compilation();
       std::vector<dbcompiler::GPUDeviceId> devices;
       for (auto const& runtime : session.runtimes()) {
         devices.push_back(runtime->device());
       }
-      return PyPendingQuery{session.resources(),
-                            dbcompiler::compile_plan_async(
-                              *plan.node, session.catalog(), devices, session.compile_service())};
+      dbcompiler::CompileOptions options;
+      if (exchange_layout.has_value()) {
+        DBCOMPILER_EXPECTS(*exchange_layout == "preserve" || *exchange_layout == "dense",
+                           "exchange_layout must be 'preserve' or 'dense'");
+        options.exchange_layout = *exchange_layout == "dense"
+                                    ? dbcompiler::ExchangeLayout::dense
+                                    : dbcompiler::ExchangeLayout::preserve;
+      }
+      return PyPendingQuery{
+        session.resources(),
+        dbcompiler::compile_plan_async(
+          *plan.node, session.catalog(), devices, session.compile_service(), options)};
     },
     "session"_a,
     "plan"_a,
+    "exchange_layout"_a.none() = nb::none(),
     nb::call_guard<nb::gil_scoped_release>());
 }

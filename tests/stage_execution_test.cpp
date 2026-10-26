@@ -227,6 +227,9 @@ class StageExecutionTest : public ::testing::Test {
                                               .staging_pool_bytes = std::size_t{1} << 30};
     runtimes =
       GPURuntime::create_group(std::array{GPUDeviceId{0}, GPUDeviceId{1}}, options, host_options);
+    for (auto const& runtime : runtimes) {
+      if (runtime->host_runtime() == nullptr) { GTEST_SKIP() << "Requires a known CPU NUMA home"; }
+    }
   }
   void TearDown() override
   {
@@ -255,8 +258,13 @@ class StageExecutionTest : public ::testing::Test {
                            &runtime->transport()});
     }
     auto const stages = make_stages(pipelines);
-    return execute_pipeline_stages(
-      pipelines, stages, catalog, placement, resources, runtimes.front()->topology());
+    return execute_pipeline_stages(pipelines,
+                                   stages,
+                                   catalog,
+                                   placement,
+                                   resources,
+                                   runtimes.front()->topology(),
+                                   ExchangeLayout::preserve);
   }
   Catalog make_input(SizeType count = 40)
   {

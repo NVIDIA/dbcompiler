@@ -26,10 +26,10 @@ BroadcastGatherSinkOperator::BroadcastGatherSinkOperator(
 
 OperatorState BroadcastGatherSinkOperator::execute(std::unique_ptr<Table> input,
                                                    std::unique_ptr<Table>& output,
-                                                   cuda::stream_ref,
-                                                   rmm::device_async_resource_ref)
+                                                   cuda::stream_ref stream,
+                                                   rmm::device_async_resource_ref mr)
 {
-  publication_->append_to_all(std::move(input));
+  publication_->append_to_all(std::move(input), stream, mr);
   output.reset();
   return OperatorState::finished;
 }

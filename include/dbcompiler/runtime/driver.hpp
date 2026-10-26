@@ -16,6 +16,7 @@
 #include <dbcompiler/ltoir_module.hpp>
 #include <dbcompiler/plan/base.hpp>
 #include <dbcompiler/runtime/device_input_cache.hpp>
+#include <dbcompiler/runtime/exchange.hpp>
 #include <dbcompiler/runtime/jit_compile_service.hpp>
 #include <dbcompiler/table/table.hpp>
 #include <dbcompiler/types.hpp>
@@ -68,6 +69,24 @@ struct ExecuteOptions {
   std::optional<SizeType> num_instances;
   /// Hash partition count for exchange routing. Defaults to the parallel instance count.
   std::optional<SizeType> num_hash_partitions;
+  /// How exchange receivers obtain chunks published on a GPU. A query compiled with the preserve
+  /// exchange layout always borrows. For a dense query, a receiver by default borrows chunks from
+  /// its own GPU and from GPUs connected to it by NVLink, and copies chunks from GPUs connected
+  /// only by PCIe. Setting this applies one class to every pair of GPUs, including a receiver on
+  /// the producer's own GPU. Requesting copy for a preserve query throws NotImplementedError.
+  std::optional<ExchangeDeliveryClass> exchange_delivery;
+};
+
+/**
+ * @brief Options for `compile_plan_async` that change the generated code.
+ *
+ * Unlike `ExecuteOptions`, these are fixed once a plan is compiled, because kernels are built for
+ * the exact column shapes they decide.
+ */
+struct CompileOptions {
+  /// Column shape of the chunks that broadcast and gather deliver. Defaults to dense when any two
+  /// of the compile GPUs are connected only by PCIe, and to preserve otherwise.
+  std::optional<ExchangeLayout> exchange_layout;
 };
 
 /**
@@ -226,16 +245,29 @@ class CompiledQuery {
    */
   [[nodiscard]] std::vector<LinkUnitTimings> link_unit_timings() const;
 
+  /**
+   * @brief Reports the column shape the query gives the chunks that broadcast and gather deliver.
+   *
+   * The layout is fixed at compile time and decides whether runs of this query may copy chunks
+   * between GPUs. Only a dense query accepts `ExchangeDeliveryClass::copy`.
+   *
+   * @return The exchange layout the query was compiled with.
+   */
+  [[nodiscard]] ExchangeLayout exchange_layout() const { return exchange_layout_; }
+
  private:
   friend PendingQuery compile_plan_async(PlanNode const& root,
                                          Catalog const& catalog,
                                          std::span<GPUDeviceId const> devices,
-                                         JitCompileService& service);
+                                         JitCompileService& service,
+                                         CompileOptions const& options);
 
   CompiledQuery() = default;
 
   /// Lowers and validates `root` into pipelines whose code is not compiled yet.
-  [[nodiscard]] static CompiledQuery lower(PlanNode const& root, Catalog const& catalog);
+  [[nodiscard]] static CompiledQuery lower(PlanNode const& root,
+                                           Catalog const& catalog,
+                                           ExchangeLayout exchange_layout);
 
   /// Code containers of the operators that run generated code, in pipeline and operator order.
   [[nodiscard]] std::vector<CodeContainer*> code_containers() const;
@@ -243,6 +275,7 @@ class CompiledQuery {
   /// Pipelines in execution order; the last one produces the query result.
   std::vector<Pipeline> pipelines_;
   std::vector<Stage> stages_;
+  ExchangeLayout exchange_layout_ = ExchangeLayout::preserve;
 };
 
 /**
@@ -315,7 +348,8 @@ class PendingQuery {
   friend PendingQuery compile_plan_async(PlanNode const& root,
                                          Catalog const& catalog,
                                          std::span<GPUDeviceId const> devices,
-                                         JitCompileService& service);
+                                         JitCompileService& service,
+                                         CompileOptions const& options);
 
   PendingQuery(CompiledQuery query,
                JitCompileService::Handle handle,
@@ -350,6 +384,7 @@ class PendingQuery {
  *                    `PendingQuery::get` prepares the code on each of them.
  * @param[in] service Service that compiles and links the code. Destroying it finishes the
  *                    compilation first, so it may go away before the pending query.
+ * @param[in] options Options that change the generated code.
  *
  * @return The pending query. Compilation and link failures are reported by `PendingQuery::get`.
  *
@@ -361,6 +396,7 @@ class PendingQuery {
 [[nodiscard]] PendingQuery compile_plan_async(PlanNode const& root,
                                               Catalog const& catalog,
                                               std::span<GPUDeviceId const> devices,
-                                              JitCompileService& service);
+                                              JitCompileService& service,
+                                              CompileOptions const& options = {});
 
 }  // namespace dbcompiler

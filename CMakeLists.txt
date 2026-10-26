@@ -301,7 +301,7 @@ if(DBCOMPILER_ENABLE_PARQUET)
 endif()
 target_link_libraries(dbcompiler
   PUBLIC rmm::rmm cudf::cudf CUDA::cudart
-  PRIVATE CUDA::nvrtc CUDA::cuda_driver CUDA::nvptxcompiler_static ${DBCOMPILER_LLVM_LIBS}
+  PRIVATE CUDA::nvrtc CUDA::cuda_driver CUDA::nvml CUDA::nvptxcompiler_static ${DBCOMPILER_LLVM_LIBS}
           ${NVVM_LIB})
 find_library(NVJITLINK_LIB nvJitLink HINTS ${CUDAToolkit_LIBRARY_DIR})
 target_link_libraries(dbcompiler PRIVATE ${NVJITLINK_LIB})

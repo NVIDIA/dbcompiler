@@ -339,9 +339,14 @@ struct OutputState {
 class HoldingPublication final : public dbcompiler::ExchangePublication {
  public:
   explicit HoldingPublication(OutputState& state) : state_{state} {}
-  void append_to_all(std::unique_ptr<Table>) override
+  void append_to_all(std::unique_ptr<Table>,
+                     cuda::stream_ref,
+                     rmm::device_async_resource_ref) override
   { throw dbcompiler::NotImplementedError{"This benchmark uses targeted publication"}; }
-  void append_to(SizeType receiver, std::unique_ptr<Table> chunk) override
+  void append_to(SizeType receiver,
+                 std::unique_ptr<Table> chunk,
+                 cuda::stream_ref,
+                 rmm::device_async_resource_ref) override
   {
     DBCOMPILER_EXPECTS(receiver == 0 && chunk != nullptr, "Invalid benchmark publication");
     std::lock_guard lock{state_.mutex};
@@ -630,7 +635,7 @@ void run_case(Table const& input,
                                            stream,
                                            mr);
       for (std::unique_ptr<Table>& partition : partitions) {
-        if (partition != nullptr) { publication.append_to(0, std::move(partition)); }
+        if (partition != nullptr) { publication.append_to(0, std::move(partition), stream, mr); }
       }
     };
     if (options.mode == "metadata") {

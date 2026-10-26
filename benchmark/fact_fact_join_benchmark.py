@@ -96,6 +96,10 @@ def main():
     parser.add_argument("--instances", type=positive_int)
     parser.add_argument("--threads", type=positive_int)
     parser.add_argument("--partitions", type=positive_int, nargs="+", default=[2, 4, 8, 16])
+    parser.add_argument("--exchange-delivery", choices=("borrow", "copy"),
+                        help="force borrow or copy for every GPU pair (default: by link)")
+    parser.add_argument("--exchange-layout", choices=("preserve", "dense"),
+                        help="compiled broadcast and gather shape (default: dense when copying)")
     parser.add_argument("--warmup", type=positive_int, default=3)
     parser.add_argument("--runs", type=positive_int, default=10)
     parser.add_argument("--csv", type=Path)
@@ -123,12 +127,15 @@ def main():
     build = shuffled_scan("build", build_schema)
     joined = dbc.InnerJoinNode(probe, build, [probe.column("probe_key")],
                                [build.column("build_key")])
-    plan = session.compile(global_count(joined))
+    exchange_layout = args.exchange_layout
+    if exchange_layout is None and args.exchange_delivery == "copy":
+        exchange_layout = "dense"
+    plan = session.compile(global_count(joined), exchange_layout=exchange_layout)
     print(json.dumps({**vars(args), "instances": instances, "threads": threads}, default=str), flush=True)
     records = []
     for partitions in args.partitions:
         options = dict(gpus=args.gpus, num_instances=instances, num_threads=threads,
-                       num_hash_partitions=partitions)
+                       num_hash_partitions=partitions, exchange_delivery=args.exchange_delivery)
         for _ in range(args.warmup):
             result = plan.execute(**options)
         elapsed = []
@@ -141,7 +148,10 @@ def main():
         if actual_rows != expected_join_rows:
             raise RuntimeError(f"expected {expected_join_rows} rows, got {actual_rows}")
         record = dict(partitions=partitions, gpus=" ".join(map(str, args.gpus)),
-                      instances=instances, threads=threads, build_rows=args.build_rows,
+                      instances=instances, threads=threads,
+                      exchange_delivery=args.exchange_delivery or "default",
+                      exchange_layout=plan.exchange_layout,
+                      build_rows=args.build_rows,
                       probe_rows=args.probe_rows, columns=args.columns, fanout=args.fanout,
                       match_percent=args.match_percent, chunk_rows=args.chunk_rows,
                       seed=args.seed, warmup=args.warmup, runs=args.runs,

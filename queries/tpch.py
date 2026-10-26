@@ -674,6 +674,14 @@ def parse_cmd_arguments(argv: Sequence[str] | None = None) -> argparse.Namespace
         ),
     )
     parser.add_argument(
+        "--exchange-delivery",
+        choices=("borrow", "copy"),
+        help=(
+            "Force how exchange receivers obtain chunks from every GPU, including their own "
+            "(default: borrow over NVLink and on the same GPU, copy over PCIe)"
+        ),
+    )
+    parser.add_argument(
         "--gpus",
         type=int,
         nargs="+",
@@ -1046,6 +1054,7 @@ def run_query(
     gpus: Sequence[int] | None = None,
     plan: str = "single-gpu",
     num_instances: int | None = None,
+    exchange_delivery: str | None = None,
 ) -> int:
     """Build, benchmark, and verify a TPC-H query.
 
@@ -1073,10 +1082,14 @@ def run_query(
         gpus: Ordered CUDA device IDs used for loading and execution, defaulting to the current
             device. More than one GPU requires the multi-gpu plan family.
         plan: Physical plan family, single-gpu by default. The multi-gpu family currently supplies
-            Q1–3, Q5–7, Q10–12, Q14–15, Q17, and Q19, and also works with one GPU. The original plans
+            Q1-3, Q5-7, Q10-12, Q14-15, Q17, and Q19, and also works with one GPU. The original plans
             remain unchanged.
         num_instances: Parallel pipeline instances, defaulting to and no fewer than the selected
             GPU count.
+        exchange_delivery: ``"borrow"`` or ``"copy"`` to force how exchange receivers obtain
+            chunks from every GPU. The default borrows over NVLink and copies over PCIe. Forcing
+            copy compiles the query with the dense exchange layout, which copying needs. Otherwise
+            the session's GPUs choose the layout.
 
     Returns:
         Zero when the result matches the reference within tolerance; one when the reference is
@@ -1156,6 +1169,8 @@ def run_query(
     print("gpus=" + ",".join(str(gpu) for gpu in session.gpus), flush=True)
     print(f"num_instances={num_instances or len(session.gpus)}", flush=True)
     print(f"num_threads={num_threads or len(session.gpus)}", flush=True)
+    print(f"exchange_delivery={exchange_delivery or 'default'}", flush=True)
+    exchange_layout = "dense" if exchange_delivery == "copy" else None
     query = factories[query_number](
         make_query_builder(
             query_number,
@@ -1178,7 +1193,8 @@ def run_query(
         session.maintain_dictionaries()
 
     jit_start = time.perf_counter()
-    compiled = session.compile(query.plan)
+    compiled = session.compile(query.plan, exchange_layout=exchange_layout)
+    print(f"exchange_layout={compiled.exchange_layout}", flush=True)
     jit_ms = 1e3 * (time.perf_counter() - jit_start)
 
     exec_ms: list[float] = []
@@ -1195,6 +1211,7 @@ def run_query(
             ):
                 result = compiled.execute(
                     gpus=session.gpus, num_instances=num_instances, num_threads=num_threads,
+                    exchange_delivery=exchange_delivery,
                 )
             exec_ms.append(1e3 * (time.perf_counter() - run_start))
 
@@ -1236,6 +1253,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         gpus=args.gpus,
         plan=args.plan,
         num_instances=args.num_instances,
+        exchange_delivery=args.exchange_delivery,
     )
 
 

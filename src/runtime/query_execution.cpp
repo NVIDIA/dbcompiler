@@ -37,7 +37,8 @@ RunPlacement::RunPlacement(std::span<GPUDeviceId const> available, ExecuteOption
   : gpus{options.gpus.value_or(std::vector<GPUDeviceId>{available.begin(), available.end()})},
     num_instances{options.num_instances.value_or(static_cast<SizeType>(gpus.size()))},
     num_threads{options.num_threads.value_or(static_cast<SizeType>(gpus.size()))},
-    num_hash_partitions{options.num_hash_partitions.value_or(num_instances)}
+    num_hash_partitions{options.num_hash_partitions.value_or(num_instances)},
+    exchange_delivery{options.exchange_delivery}
 {
   DBCOMPILER_EXPECTS(!gpus.empty(), "Execution GPU group must not be empty");
   DBCOMPILER_EXPECTS(num_instances > 0 && num_hash_partitions > 0,
@@ -66,6 +67,7 @@ class QueryExecution {
                  RunPlacement const& placement,
                  std::span<ExecutionResource const> resources,
                  MachineTopology const& topology,
+                 ExchangeLayout exchange_layout,
                  ExchangeRuntime* exchange_runtime)
     : pipelines_{pipelines},
       stages_{stages},
@@ -89,11 +91,13 @@ class QueryExecution {
     if (exchange_runtime_ == nullptr) {
       std::vector<CUDAExchangeResource> exchange_resources;
       for (auto const& resource : resources_) {
-        exchange_resources.push_back(
-          {resource.device, resource.stream, resource.mr, resource.transport});
+        exchange_resources.push_back({resource.device, resource.mr, resource.transport});
       }
-      owned_exchange_runtime_ = std::make_unique<CUDAExchangeRuntime>(exchange_resources);
-      exchange_runtime_       = owned_exchange_runtime_.get();
+      owned_exchange_runtime_ = std::make_unique<CUDAExchangeRuntime>(
+        exchange_resources,
+        resolve_exchange_delivery(
+          placement.gpus, topology, exchange_layout, placement.exchange_delivery));
+      exchange_runtime_ = owned_exchange_runtime_.get();
     }
     DBCOMPILER_EXPECTS(
       pipelines.back().width == PipelineWidth::single || placement.num_instances == 1,
@@ -533,10 +537,11 @@ std::unique_ptr<Table> execute_pipeline_stages(std::span<Pipeline const> pipelin
                                                RunPlacement const& placement,
                                                std::span<ExecutionResource const> resources,
                                                MachineTopology const& topology,
+                                               ExchangeLayout exchange_layout,
                                                ExchangeRuntime* exchange_runtime)
 {
   return QueryExecution{
-    pipelines, stages, catalog, placement, resources, topology, exchange_runtime}
+    pipelines, stages, catalog, placement, resources, topology, exchange_layout, exchange_runtime}
     .run();
 }
 

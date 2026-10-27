@@ -22,10 +22,12 @@
 
 #include <rmm/device_buffer.hpp>
 
+#include <algorithm>
 #include <cstddef>
 #include <memory>
 #include <unordered_map>
 #include <utility>
+#include <vector>
 
 namespace dbcompiler {
 
@@ -216,22 +218,42 @@ std::unique_ptr<Table> compose_table_pos_list(std::unique_ptr<Table> input,
   // Multiple columns may share the same existing position-list buffer. Cache composed results by
   // buffer pointer so we compose once per unique source and reuse the output across columns.
   std::unordered_map<void const*, std::shared_ptr<PositionList>> cache;
-  for (auto& column : columns) {
-    // Compute composed position list.
-    auto const& existing = column->pos_list();
-    std::shared_ptr<PositionList> composed;
-    if (existing) {
-      void const* key     = existing->raw_data();
-      auto [it, inserted] = cache.try_emplace(key);
-      if (inserted) {
-        it->second = compose_pos_list(existing.get(), new_indices.get(), stream, mr);
+  // The composing gathers read the replaced lists on `stream`, but an owning list releases its
+  // storage on its own allocation stream once the last column drops it. Keep every replaced list
+  // alive until all gathers are queued so its release can be ordered after them.
+  std::vector<std::shared_ptr<PositionList>> replaced;
+  try {
+    for (auto& column : columns) {
+      // Compute composed position list.
+      auto const& existing = column->pos_list();
+      std::shared_ptr<PositionList> composed;
+      if (existing) {
+        if (std::find(replaced.begin(), replaced.end(), existing) == replaced.end()) {
+          replaced.push_back(existing);
+        }
+        void const* key     = existing->raw_data();
+        auto [it, inserted] = cache.try_emplace(key);
+        if (inserted) {
+          it->second = compose_pos_list(existing.get(), new_indices.get(), stream, mr);
+        }
+        composed = it->second;
+      } else {
+        composed = new_indices;
       }
-      composed = it->second;
-    } else {
-      composed = new_indices;
+      column->reindex(std::move(composed));
+      output.push_back(std::move(column));
     }
-    column->reindex(std::move(composed));
-    output.push_back(std::move(column));
+  } catch (...) {
+    // Earlier gathers may still read lists that unwinding releases. Preserve the original failure.
+    try {
+      DBCOMPILER_CUDA_TRY(cudaStreamSynchronize(stream.get()));
+    } catch (...) {
+    }
+    throw;
+  }
+  for (std::shared_ptr<PositionList>& positions : replaced) {
+    // Retargeting a list held elsewhere would release it on `stream`, which may be gone by then.
+    if (positions.use_count() == 1) { positions->order_release_after(stream); }
   }
   return std::make_unique<Table>(new_num_rows, std::move(output));
 }

@@ -1068,7 +1068,11 @@ class SortNode(PlanNode):
     """Global ordering over all rows produced by an input plan node.
 
     A bare column name or index is shorthand for an ascending key with nulls last. Use
-    :class:`SortKey` to request descending order or nulls first.
+    :class:`SortKey` to request descending order or nulls first. An optional ``limit``
+    returns at most that many ordered rows using bounded Top-K selection. A limit of
+    zero returns no rows. Limits above 128 are currently unsupported. Equal-key rows
+    have unspecified relative order. For distributed Top-K, apply a limited sort
+    locally, gather, then apply a second limited sort.
     """
 
     __slots__ = ()
@@ -1077,7 +1081,15 @@ class SortNode(PlanNode):
         self,
         input: PlanNode,  # noqa: A002 - mirrors the C++ parameter name
         keys: Iterable[SortKey | str | int],
+        *,
+        limit: int | None = None,
     ):
+        if limit is not None:
+            if isinstance(limit, bool) or not isinstance(limit, int):
+                raise TypeError("SortNode limit must be an integer or None")
+            if limit < 0:
+                raise ValueError("SortNode limit must be nonnegative")
+
         normalized_keys = [
             key if isinstance(key, SortKey) else SortKey(key) for key in keys
         ]
@@ -1092,5 +1104,5 @@ class SortNode(PlanNode):
             )
 
         super().__init__(
-            dbcompiler._native.sort_node(input._native, native_keys), input.output_columns
+            dbcompiler._native.sort_node(input._native, native_keys, limit), input.output_columns
         )

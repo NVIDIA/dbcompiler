@@ -252,6 +252,10 @@ std::shared_ptr<PositionList> compose_pos_list(
  * Owning columns transfer their storage to the output. Non-owning columns produce non-owning
  * output columns referencing the same device memory.
  *
+ * A replaced position list that only `input` held is released after the composing reads on
+ * `stream`, even if it was allocated on another stream. A list still held elsewhere keeps its
+ * release stream, so its other holders remain responsible for ordering their release.
+ *
  * @param[in] input        Input table to consume
  * @param[in] new_indices  New index map to attach/compose with each column's position list
  * @param[in] stream       CUDA stream for gather kernels

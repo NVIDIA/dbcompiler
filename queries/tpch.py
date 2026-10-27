@@ -504,8 +504,8 @@ class QueryBuilder:
     ) -> Query:
         """Package a completed plan and an optional post-execution row limit.
 
-        The plan must already contain any required ordering. The limit remains runner metadata
-        until DBCompiler provides a plan node that can apply it during execution.
+        The plan must already contain any required ordering. This limit only caps exported rows;
+        use SortNode with a limit in the plan to reduce rows during execution.
         """
         if not plan.output_columns:
             raise ValueError("TPC-H query must produce at least one output column")

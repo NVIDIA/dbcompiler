@@ -23,8 +23,10 @@
 #include <rmm/device_buffer.hpp>
 #include <rmm/device_uvector.hpp>
 
+#include <cub/block/block_merge_sort.cuh>
 #include <cub/device/device_merge_sort.cuh>
 
+#include <algorithm>
 #include <cstdint>
 #include <mutex>
 #include <utility>
@@ -208,25 +210,115 @@ void run_merge_sort(SortKeyDescriptor const* device_descriptors,
     temp_storage.data(), temp_storage_bytes, row_indices, num_rows, comparator, stream.get()));
 }
 
+constexpr int top_k_block_threads    = 128;
+constexpr int top_k_items_per_thread = 4;
+constexpr SizeType top_k_tile_rows   = top_k_block_threads * top_k_items_per_thread;
+
+// Padding must follow real rows under every ordering, including descending and nulls-first.
+template <bool has_nulls>
+struct TopKRowLessComparator {
+  RowLessComparator<has_nulls> comparator;
+  SizeType sentinel;
+
+  __device__ bool operator()(SizeType lhs_row_idx, SizeType rhs_row_idx) const
+  {
+    if (lhs_row_idx == sentinel) { return false; }
+    if (rhs_row_idx == sentinel) { return true; }
+    return comparator(lhs_row_idx, rhs_row_idx);
+  }
+};
+
+// Cooperatively sort one bounded tile and retain its first limit rows. Any row discarded here
+// has at least limit rows ahead of it in this tile, so it cannot be required by the global Top-K.
+// The final tile may contain padding; the last selection pass has enough real rows to fill limit.
+template <bool has_nulls>
+__global__ void select_top_k(RowLessComparator<has_nulls> comparator,
+                             SizeType const* candidates,
+                             SizeType candidate_count,
+                             SizeType sentinel,
+                             SizeType limit,
+                             SizeType* output)
+{
+  using BlockSort = cub::BlockMergeSort<SizeType, top_k_block_threads, top_k_items_per_thread>;
+  __shared__ typename BlockSort::TempStorage temporary;
+  SizeType const begin = blockIdx.x * top_k_tile_rows;
+  SizeType thread_indices[top_k_items_per_thread];
+#pragma unroll
+  for (int item_idx = 0; item_idx < top_k_items_per_thread; ++item_idx) {
+    SizeType const offset = threadIdx.x + item_idx * top_k_block_threads;
+    SizeType row_idx      = sentinel;
+    // Subtract before adding offset to avoid overflow near the SizeType row-count limit.
+    if (offset < candidate_count - begin) {
+      row_idx = candidates == nullptr ? begin + offset : candidates[begin + offset];
+    }
+    thread_indices[item_idx] = row_idx;
+  }
+  BlockSort(temporary).Sort(thread_indices, TopKRowLessComparator<has_nulls>{comparator, sentinel});
+#pragma unroll
+  for (int item_idx = 0; item_idx < top_k_items_per_thread; ++item_idx) {
+    SizeType const rank = threadIdx.x * top_k_items_per_thread + item_idx;
+    if (rank < limit) { output[blockIdx.x * limit + rank] = thread_indices[item_idx]; }
+  }
+}
+
+template <bool has_nulls>
+void run_top_k(SortKeyDescriptor const* descriptors,
+               int num_keys,
+               SizeType num_rows,
+               rmm::device_uvector<SizeType>& output_indices,
+               cuda::stream_ref stream,
+               rmm::device_async_resource_ref mr)
+{
+  SizeType const limit = output_indices.size();
+  RowLessComparator<has_nulls> const comparator{descriptors, num_keys};
+  rmm::device_uvector<SizeType> candidates(0, stream, mr);
+  SizeType candidate_count = num_rows;
+  do {
+    SizeType const tile_count = (candidate_count - 1) / top_k_tile_rows + 1;
+    rmm::device_uvector<SizeType> selected(tile_count * limit, stream, mr);
+    select_top_k<has_nulls><<<tile_count, top_k_block_threads, 0, stream.get()>>>(
+      comparator,
+      candidates.size() == 0 ? nullptr : candidates.data(),
+      candidate_count,
+      num_rows,
+      limit,
+      selected.data());
+    DBCOMPILER_CUDA_TRY(cudaGetLastError());
+    candidates      = std::move(selected);
+    candidate_count = candidates.size();
+  } while (candidate_count > limit);
+  // The last pass is one block, whose retained rows are already in the requested order.
+  output_indices = std::move(candidates);
+}
+
 void validate_sort_keys(std::vector<SortKey> const& keys)
 { DBCOMPILER_EXPECTS(!keys.empty(), "Precompiled sort requires at least one sort key"); }
 
 }  // namespace
 
-PrecompiledSortOperator::PrecompiledSortOperator(std::vector<SortKey> keys) : keys_{std::move(keys)}
-{ validate_sort_keys(keys_); }
+PrecompiledSortOperator::PrecompiledSortOperator(std::vector<SortKey> keys,
+                                                 std::optional<SizeType> limit)
+  : keys_{std::move(keys)}, limit_{limit}
+{
+  validate_sort_keys(keys_);
+  DBCOMPILER_EXPECTS(
+    !limit_ || *limit_ <= 128, "Top-K currently supports k <= 128", NotImplementedError);
+}
 
 OperatorState PrecompiledSortOperator::execute(std::unique_ptr<Table> input,
                                                std::unique_ptr<Table>& output,
                                                cuda::stream_ref stream,
                                                rmm::device_async_resource_ref mr)
 {
-  SizeType const num_rows = input->num_rows();
-  rmm::device_uvector<SizeType> output_indices(num_rows, stream, mr);
+  SizeType const num_rows    = input->num_rows();
+  SizeType const output_rows = limit_ ? std::min(num_rows, *limit_) : num_rows;
+  rmm::device_uvector<SizeType> output_indices(output_rows, stream, mr);
 
-  if (num_rows > 0) {
+  if (output_rows > 0) {
     // Passing pad_n_rows == num_rows yields the identity permutation; the sentinel is unused.
-    launch_init_indices(output_indices.data(), num_rows, num_rows, num_rows, stream);
+    if (!limit_) {
+      launch_init_indices(output_indices.data(), num_rows, num_rows, num_rows, stream);
+    }
 
     DeviceKeyDescriptors device_key_descriptors =
       make_device_key_descriptors(*input, keys_, stream, mr);
@@ -235,7 +327,13 @@ OperatorState PrecompiledSortOperator::execute(std::unique_ptr<Table> input,
 
     // The null-aware comparator instantiation is only needed when a key column carries a
     // validity mask; maskless key columns are null-free by convention, see SortKey.
-    if (device_key_descriptors.any_validity_mask) {
+    if (limit_) {
+      if (device_key_descriptors.any_validity_mask) {
+        run_top_k<true>(descriptors, num_keys, num_rows, output_indices, stream, mr);
+      } else {
+        run_top_k<false>(descriptors, num_keys, num_rows, output_indices, stream, mr);
+      }
+    } else if (device_key_descriptors.any_validity_mask) {
       run_merge_sort<true>(descriptors, num_keys, output_indices.data(), num_rows, stream, mr);
     } else {
       run_merge_sort<false>(descriptors, num_keys, output_indices.data(), num_rows, stream, mr);
@@ -247,24 +345,42 @@ OperatorState PrecompiledSortOperator::execute(std::unique_ptr<Table> input,
   return OperatorState::finished;
 }
 
-PrecompiledGlobalSortOperator::PrecompiledGlobalSortOperator(std::vector<SortKey> keys)
-  : keys_{std::move(keys)}
-{ validate_sort_keys(keys_); }
-
-OperatorState PrecompiledGlobalSortOperator::execute(
-  std::unique_ptr<Table> input,
-  std::unique_ptr<Table>& output,
-  [[maybe_unused]] cuda::stream_ref stream,
-  [[maybe_unused]] rmm::device_async_resource_ref mr)
+PrecompiledGlobalSortOperator::PrecompiledGlobalSortOperator(std::vector<SortKey> keys,
+                                                             std::optional<SizeType> limit)
+  : keys_{std::move(keys)}, limit_{limit}
 {
-  // All device work is deferred to finalize(). execute() only buffers the chunk. output is always
-  // null because this is a sink operator.
+  validate_sort_keys(keys_);
+  DBCOMPILER_EXPECTS(
+    !limit_ || *limit_ <= 128, "Top-K currently supports k <= 128", NotImplementedError);
+}
+
+OperatorState PrecompiledGlobalSortOperator::execute(std::unique_ptr<Table> input,
+                                                     std::unique_ptr<Table>& output,
+                                                     cuda::stream_ref stream,
+                                                     rmm::device_async_resource_ref mr)
+{
+  // Top-K compacts candidates eagerly; unlimited sorting buffers the original chunks.
+  // Both paths expose their result only after finalization.
   output = nullptr;
 
-  // execute() may run concurrently on multiple worker threads, so the chunk list and the
-  // finalized_ check are guarded by the mutex.
+  {
+    std::lock_guard<std::mutex> lock(chunks_mutex_);
+    DBCOMPILER_EXPECTS(!finalized_,
+                       "PrecompiledGlobalSortOperator::execute called after finalize()");
+  }
+
+  if (input != nullptr && limit_) {
+    std::unique_ptr<Table> selected;
+    PrecompiledSortOperator(keys_, limit_).execute(std::move(input), selected, stream, mr);
+    std::vector<std::unique_ptr<Table>> selected_chunks;
+    selected_chunks.push_back(std::move(selected));
+    // Selection attaches position lists, so concatenate materializes the candidates and waits
+    // for the reads to complete before releasing their input storage.
+    input = concatenate(std::move(selected_chunks), stream, mr);
+  }
+
+  // Workers may append concurrently. finalize() must wait until every execute() has returned.
   std::lock_guard<std::mutex> lock(chunks_mutex_);
-  DBCOMPILER_EXPECTS(!finalized_, "PrecompiledGlobalSortOperator::execute called after finalize()");
   if (input != nullptr) { chunks_.push_back(std::move(input)); }
   return OperatorState::finished;
 }
@@ -289,7 +405,7 @@ void PrecompiledGlobalSortOperator::finalize(cuda::stream_ref stream,
 
   // Concatenate every buffered chunk into one table, then sort it.
   std::unique_ptr<Table> concatenated = concatenate(std::move(buffered), stream, mr);
-  PrecompiledSortOperator sort_op(keys_);
+  PrecompiledSortOperator sort_op(keys_, limit_);
   sort_op.execute(std::move(concatenated), result_, stream, mr);
 
   stream.sync();

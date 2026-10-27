@@ -437,6 +437,50 @@ TEST_F(SortTest, PrecompiledGlobalSortCompactsMultiChunkVarlen)
             (std::vector<std::string>{"apple-long-value", "zebra-long-value"}));
 }
 
+TEST_F(SortTest, PrecompiledTopKOwnsCandidatesAfterExecute)
+{
+  dbcompiler::PrecompiledGlobalSortOperator top_k({{0, /*ascending=*/true, /*nulls_first=*/false}},
+                                                  1);
+  std::unique_ptr<dbcompiler::Column> source =
+    make_string_column({"zebra-long-value", "apple-long-value"}, stream(), mr());
+  std::vector<std::unique_ptr<dbcompiler::Column>> columns;
+  columns.push_back(source->view());
+  std::unique_ptr<dbcompiler::Table> output;
+  top_k.execute(make_table(std::move(columns)), output, stream(), mr());
+  EXPECT_EQ(output, nullptr);
+  source.reset();
+
+  top_k.finalize(stream(), mr());
+  std::unique_ptr<dbcompiler::Table> result = top_k.release_result();
+  ASSERT_NE(result, nullptr);
+  EXPECT_EQ(result->num_rows(), 1u);
+  EXPECT_TRUE(result->column(0)->owns_varlen());
+  result->column(0)->materialize(stream(),
+                                 mr(),
+                                 dbcompiler::MaterializationTarget{dbcompiler::AccessClass::plain,
+                                                                   dbcompiler::RowLayout::dense});
+  EXPECT_EQ(read_strings(result->column(0), 1u, stream(), mr()),
+            (std::vector<std::string>{"apple-long-value"}));
+}
+
+TEST_F(SortTest, PrecompiledTopKRejectsExecuteAfterFinalizeBeforeReadingInput)
+{
+  // The key is out of range for the input below. The lifecycle error must take precedence
+  // over descriptor validation, proving execute() rejects the call before processing its input.
+  dbcompiler::PrecompiledGlobalSortOperator top_k({{1, /*ascending=*/true, /*nulls_first=*/false}},
+                                                  1);
+  top_k.finalize(stream(), mr());
+  std::vector<std::unique_ptr<dbcompiler::Column>> columns;
+  columns.push_back(make_int32_column({1}, stream()));
+  std::unique_ptr<dbcompiler::Table> output;
+  try {
+    top_k.execute(make_table(std::move(columns)), output, stream(), mr());
+    FAIL() << "execute() must reject calls after finalize()";
+  } catch (dbcompiler::LogicError const& error) {
+    EXPECT_NE(std::string(error.what()).find("execute called after finalize()"), std::string::npos);
+  }
+}
+
 /// A global sort that never received a chunk finalizes to a null result.
 TEST_F(SortTest, PrecompiledGlobalSortNoInput)
 {

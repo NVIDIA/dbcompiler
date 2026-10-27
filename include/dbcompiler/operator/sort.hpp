@@ -26,6 +26,7 @@
 
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <vector>
 
 namespace dbcompiler {
@@ -187,16 +188,18 @@ struct SortKey {
 };
 
 /**
- * @brief A sort operator whose comparator is compiled into the library binary, avoiding all JIT
- * compilation overhead.
+ * @brief Orders all rows or selects the first rows of one input chunk without JIT compilation.
  *
- * Sorts by a list of key columns (not arbitrary expressions) using CUB's device merge sort with a
- * per-key type dispatch inside the comparator. Intended for sorts whose input is small enough that
- * JIT-compiling a specialized comparator costs more than it saves.
+ * Keys identify columns rather than arbitrary expressions. Without a limit, the output contains
+ * every input row in key order. With a limit, it contains the first min(limit, input row count)
+ * rows in that order. A zero limit produces an empty table with the input schema.
  *
  * Matches SortOperator's output convention: the output table references the input data through a
  * position list holding the sorted order; no data or validity buffers are copied. Rows that compare
  * equal on every key appear in unspecified order.
+ *
+ * Limits from zero through 128 are supported. A larger limit throws NotImplementedError during
+ * construction. Each execute() call applies the limit independently to its input chunk.
  *
  * All element types are supported, including STRING. Key columns must have uncompressed data
  * buffers and uncompressed position lists. Floating-point NaN values order after all non-NaN
@@ -208,14 +211,16 @@ class PrecompiledSortOperator : public Operator {
    * @brief Constructs a precompiled sort operator.
    *
    * @param[in] keys Sort keys ordered from most to least significant; must be non-empty.
+   * @param[in] limit Optional Top-K row count, at most 128.
    */
-  explicit PrecompiledSortOperator(std::vector<SortKey> keys);
+  explicit PrecompiledSortOperator(std::vector<SortKey> keys,
+                                   std::optional<SizeType> limit = std::nullopt);
 
   /**
-   * @brief Sorts the input table by the configured key columns.
+   * @brief Returns all input rows or at most limit rows in the configured key order.
    *
    * @param[in]  input  The input table (consumed by the call)
-   * @param[out] output The output table containing the input rows in sorted order
+   * @param[out] output Sorted input rows, capped by limit when set, with the input schema
    * @param[in]  stream CUDA stream on which all work is launched
    * @param[in]  mr     Device memory resource used for output index and scratch allocations
    * @return Always returns OperatorState::finished
@@ -227,15 +232,21 @@ class PrecompiledSortOperator : public Operator {
 
  private:
   std::vector<SortKey> keys_;
+  std::optional<SizeType> limit_;
 };
 
 /**
- * @brief Sink operator that performs a global sort across all input chunks without JIT compilation.
+ * @brief Orders all rows or selects the first rows across this instance's input chunks.
  *
- * The precompiled counterpart of GlobalSortOperator: buffers every non-null input chunk passed to
- * execute(), then in finalize() concatenates the buffered chunks into one contiguous table and
- * sorts it with a PrecompiledSortOperator. Concatenation returns a table that owns every buffer, so
- * the sorted result outlives the buffered inputs. The result is exposed through release_result().
+ * Without a limit, the result contains every input row in key order. With a limit, the result
+ * contains the first min(limit, total input row count) rows across all chunks, not that many rows
+ * per chunk. Limits from zero through 128 are supported. A larger limit throws NotImplementedError
+ * during construction. This operator does not combine results across GPUs.
+ *
+ * execute() retains input rows, or compacted candidates when a limit is set. finalize() produces
+ * the ordered result, exposed through release_result(). The result owns its underlying data and
+ * remains valid after the input chunks are released. Empty input chunks preserve the schema,
+ * including when the limit is zero. No input chunks produce a null result.
  * Callers must ensure no execute() call is in flight when finalize() starts.
  */
 class PrecompiledGlobalSortOperator : public Operator, public ResultSink {
@@ -244,19 +255,21 @@ class PrecompiledGlobalSortOperator : public Operator, public ResultSink {
    * @brief Constructs a precompiled global sort sink.
    *
    * @param[in] keys Sort keys ordered from most to least significant. Must be non-empty.
+   * @param[in] limit Optional Top-K row count, at most 128.
    */
-  explicit PrecompiledGlobalSortOperator(std::vector<SortKey> keys);
+  explicit PrecompiledGlobalSortOperator(std::vector<SortKey> keys,
+                                         std::optional<SizeType> limit = std::nullopt);
 
   /**
-   * @brief Buffers one input chunk for sorting during finalize().
+   * @brief Retains one chunk, selecting and compacting its best rows when a limit is set.
    *
    * Safe to call concurrently from multiple worker threads. Throws if finalize() has already been
    * called.
    *
    * @param[in]  input  Input table consumed by the call.
    * @param[out] output Always set to nullptr. The result is exposed via release_result().
-   * @param[in]  stream Unused. Accepted for Operator interface compatibility.
-   * @param[in]  mr     Unused. Accepted for Operator interface compatibility.
+   * @param[in]  stream CUDA stream used for bounded selection and compaction.
+   * @param[in]  mr     Device resource used for bounded selection and compaction.
    * @return Always returns OperatorState::finished.
    */
   OperatorState execute(std::unique_ptr<Table> input,
@@ -265,11 +278,11 @@ class PrecompiledGlobalSortOperator : public Operator, public ResultSink {
                         rmm::device_async_resource_ref mr) override;
 
   /**
-   * @brief Concatenates all buffered chunks and sorts them into the final result.
+   * @brief Produces the ordered result across all chunks, capped by limit when set.
    *
    * Single-use: further execute()/finalize() calls throw.
    *
-   * @param[in] stream CUDA stream on which concatenation and the sort are launched.
+   * @param[in] stream CUDA stream used to combine and order retained rows.
    * @param[in] mr     Device memory resource used for temporary and result allocations.
    */
   void finalize(cuda::stream_ref stream, rmm::device_async_resource_ref mr) override;
@@ -284,6 +297,7 @@ class PrecompiledGlobalSortOperator : public Operator, public ResultSink {
 
  private:
   std::vector<SortKey> keys_;
+  std::optional<SizeType> limit_;
   std::mutex chunks_mutex_;
   std::vector<std::unique_ptr<Table>> chunks_;
   bool finalized_{false};

@@ -17,6 +17,7 @@
 #include <dbcompiler/types.hpp>
 
 #include <memory>
+#include <optional>
 #include <utility>
 #include <vector>
 
@@ -27,7 +28,8 @@ namespace dbcompiler {
  *
  * Sort keys name output-column positions rather than expressions because the precompiled sort
  * compares existing columns directly. Keys are evaluated from first to last; rows equal on every
- * key may appear in any relative order.
+ * key may appear in any relative order. An optional limit selects only the first rows using
+ * Top-K selection, with limits from zero through 128 currently supported.
  */
 class SortNode : public PlanNode {
  public:
@@ -48,11 +50,14 @@ class SortNode : public PlanNode {
    *
    * @param[in] input Input plan node.
    * @param[in] keys  Sort keys ordered from most to least significant.
+   * @param[in] limit Optional maximum number of output rows.
    *
    * @throw LogicError if `input` is null or `keys` is empty.
    */
-  SortNode(std::shared_ptr<PlanNode const> input, std::vector<Key> keys)
-    : input_{std::move(input)}, keys_{std::move(keys)}
+  SortNode(std::shared_ptr<PlanNode const> input,
+           std::vector<Key> keys,
+           std::optional<SizeType> limit = std::nullopt)
+    : input_{std::move(input)}, keys_{std::move(keys)}, limit_{limit}
   {
     DBCOMPILER_EXPECTS(input_ != nullptr, "SortNode input must not be null");
     DBCOMPILER_EXPECTS(!keys_.empty(), "SortNode must have at least one sort key");
@@ -62,9 +67,13 @@ class SortNode : public PlanNode {
 
   [[nodiscard]] std::vector<Key> const& keys() const { return keys_; }
 
+  /// When set, select only the first limit rows using bounded Top-K selection.
+  [[nodiscard]] std::optional<SizeType> limit() const { return limit_; }
+
  private:
   std::shared_ptr<PlanNode const> input_;
   std::vector<Key> keys_;
+  std::optional<SizeType> limit_;
 };
 
 }  // namespace dbcompiler

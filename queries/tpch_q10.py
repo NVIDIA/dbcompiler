@@ -99,14 +99,14 @@ def build_query(builder: tpch.QueryBuilder) -> tpch.Query:
         ],
     )
     customer_join = dbc.InnerJoinNode(
-        left=aggregated,
-        right=customer,
-        left_keys=[aggregated.column("c_custkey")],
-        right_keys=[customer.column("c_custkey")],
+        left=customer,
+        right=aggregated,
+        left_keys=[customer.column("c_custkey")],
+        right_keys=[aggregated.column("c_custkey")],
         strategy=dbc.InnerJoinStrategy.DISTINCT_RIGHT_KEYS,
     )
-    # Position zero selects the aggregate-side customer key instead of the duplicate customer
-    # payload key on the right.
+    # Build on the narrow revenue table, as in the multi-GPU plan.
+    # Position zero selects the customer scan's key instead of the duplicate aggregate-side key.
     customer_revenue = dbc.ProjectNode(
         customer_join,
         [
@@ -145,5 +145,6 @@ def build_query(builder: tpch.QueryBuilder) -> tpch.Query:
     result = dbc.SortNode(
         result,
         [dbc.SortKey("revenue", ascending=False, nulls_first=True)],
+        limit=20,
     )
     return builder.query(result, limit=20)

@@ -48,6 +48,14 @@ Python selects run reduction with `algorithm=dbc.AggregateAlgorithm.RLE_RUN` and
 
 The run operator follows the same compilation model as the other aggregation operators: CMake builds `rle_run_aggregate_kernel.cu` into LTO IR and relocatable objects, and runtime linking combines the selected object with the LLVM-generated `aggregate_run` function. The kernel assigns runs to threads. The generated function allocates typed private state whose size is determined at compile time by the query's aggregate layout, then writes the key and aggregate values.
 
+## Bounded Top-K
+
+`SortNode(input, keys, limit=k)` returns at most `k` ordered rows. Omitting the limit or passing `None` sorts all rows, and a zero limit returns no rows. The current implementation supports `0 <= k <= 128`; larger limits throw `NotImplementedError`. Equal-key rows have unspecified relative order. The comparator supports multiple keys, ascending and descending directions, independent null placement, strings, and the existing floating-point NaN ordering.
+
+The precompiled sort operator accepts an optional limit. With a limit, each block of 128 GPU threads cooperatively sorts a tile of 512 row indices using the existing comparator and retains only the first `k` indices. Subsequent passes select from those candidates until one block produces the ordered result, without an additional final sort. Padding compares after every real row, independently of key direction and null placement. The global sink selects and compacts each input chunk before retaining it, then selects across the compacted candidates at finalization. It preserves the schema of zero-row input chunks and emits all rows when fewer than `k` exist. If no input chunk is received, finalization produces a null result.
+
+In a distributed plan, local Top-K followed by Gather and a second Top-K computes a global result when each input row already has its final ordering keys. For example, Q10 can select customers after their revenue has been fully aggregated. Applying local Top-K to incomplete aggregate values is not correct. Top-K does not automatically insert exchanges or infer group completeness.
+
 ## Column pointer passing
 
 There are two column-addressing ABIs, and they index differently. The dual-index kernels take a `ColumnLayout` by value, whose arrays are indexed by **slot**: a column contributes only the slots it needs, so there is no stride to multiply by and the host resolves every index through `make_slot_map` (see [JIT](jit.md)). Everything below is the other ABI, the interleaved pointer array, which is unaffected by that and stays four entries per column.

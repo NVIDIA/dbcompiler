@@ -1179,11 +1179,14 @@ NB_MODULE(_native, m)
 
   m.def(
     "sort_node",
-    [](PyPlanNode const& input, std::vector<dbcompiler::SortNode::Key> keys) {
-      return PyPlanNode{std::make_shared<dbcompiler::SortNode>(input.node, std::move(keys))};
+    [](PyPlanNode const& input,
+       std::vector<dbcompiler::SortNode::Key> keys,
+       std::optional<SizeType> limit) {
+      return PyPlanNode{std::make_shared<dbcompiler::SortNode>(input.node, std::move(keys), limit)};
     },
     "input"_a,
-    "keys"_a);
+    "keys"_a,
+    "limit"_a = nb::none());
 
   // ----------------------------------------------------------------------------- Session / query
   nb::enum_<dbcompiler::DevicePoolKind>(m, "DevicePoolKind")

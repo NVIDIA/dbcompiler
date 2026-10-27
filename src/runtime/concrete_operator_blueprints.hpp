@@ -673,7 +673,8 @@ class ReduceBlueprint : public OperatorBlueprint {
 class PrecompiledGlobalSortBlueprint : public OperatorBlueprint {
  public:
   PrecompiledGlobalSortBlueprint(std::vector<SortKey> keys,
-                                 std::vector<PipelineId> input_storage_dependencies);
+                                 std::vector<PipelineId> input_storage_dependencies,
+                                 std::optional<SizeType> limit = std::nullopt);
 
   [[nodiscard]] bool is_pipeline_sink() const override;
   [[nodiscard]] bool is_result_sink() const override;
@@ -681,6 +682,7 @@ class PrecompiledGlobalSortBlueprint : public OperatorBlueprint {
   [[nodiscard]] std::unique_ptr<Operator> make_operator(RunContext const& context) const override;
 
  private:
+  std::optional<SizeType> limit_;
   std::vector<SortKey> keys_;
   std::vector<PipelineId> input_storage_dependencies_;
 };

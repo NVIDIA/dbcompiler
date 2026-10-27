@@ -878,8 +878,12 @@ std::unique_ptr<Operator> ReduceBlueprint::make_operator(RunContext const& conte
 }
 
 PrecompiledGlobalSortBlueprint::PrecompiledGlobalSortBlueprint(
-  std::vector<SortKey> keys, std::vector<PipelineId> input_storage_dependencies)
-  : keys_{std::move(keys)}, input_storage_dependencies_{std::move(input_storage_dependencies)}
+  std::vector<SortKey> keys,
+  std::vector<PipelineId> input_storage_dependencies,
+  std::optional<SizeType> limit)
+  : limit_{limit},
+    keys_{std::move(keys)},
+    input_storage_dependencies_{std::move(input_storage_dependencies)}
 {
 }
 
@@ -892,6 +896,6 @@ std::vector<PipelineId> PrecompiledGlobalSortBlueprint::execution_dependencies()
 
 std::unique_ptr<Operator> PrecompiledGlobalSortBlueprint::make_operator(
   RunContext const& /* context */) const
-{ return std::make_unique<PrecompiledGlobalSortOperator>(keys_); }
+{ return std::make_unique<PrecompiledGlobalSortOperator>(keys_, limit_); }
 
 }  // namespace dbcompiler

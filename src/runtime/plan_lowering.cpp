@@ -3011,10 +3011,10 @@ LoweredPlan LoweringContext::lower_sort(SortNode const& sort)
   // result is safe to hand to the caller after the input pipelines are torn down. The input owners
   // only need to live until sort finalization reads the buffered chunks, which the execution
   // dependencies provide.
-  finish_pipeline(
-    input,
-    std::make_unique<PrecompiledGlobalSortBlueprint>(std::move(keys), input_provenance),
-    /*retained_provenance=*/{});
+  finish_pipeline(input,
+                  std::make_unique<PrecompiledGlobalSortBlueprint>(
+                    std::move(keys), input_provenance, sort.limit()),
+                  /*retained_provenance=*/{});
   for (SizeType column_idx = 0; column_idx < input.columns.size(); ++column_idx) {
     ColumnDescriptor& column = input.columns[column_idx];
     column.has_pos_list      = true;

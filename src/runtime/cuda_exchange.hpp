@@ -12,7 +12,6 @@
 
 #pragma once
 
-#include <dbcompiler/runtime/buffer_transport.hpp>
 #include <dbcompiler/runtime/exchange.hpp>
 #include <dbcompiler/runtime/topology.hpp>
 
@@ -26,7 +25,6 @@ namespace dbcompiler {
 struct CUDAExchangeResource {
   GPUDeviceId device;
   rmm::device_async_resource_ref mr;
-  BufferTransport const* transport = nullptr;
 };
 
 /// Delivery class for each ordered pair of exchange resources, indexed [producer][receiver].
@@ -77,11 +75,9 @@ class CUDAExchangeRuntime final : public ExchangeRuntime {
    *
    * @param[in] resources Resources that pipeline instances use. The instance with index
    *                      `instance_idx` uses entry `instance_idx % resources.size()`, and a copying
-   *                      receiver copies chunks into its entry's memory resource. An entry without
-   *                      a transport copies through a CUDA transport that the runtime owns. The
-   *                      span is read only during the call, but the memory resources and
-   *                      transports are borrowed. They must outlive the runtime, and each memory
-   *                      resource must also outlive the chunks copied into it.
+   *                      receiver copies chunks into its entry's memory resource. The span is
+   *                      read only during the call, but the memory resources are borrowed. They
+   *                      must outlive the runtime and the chunks copied into them.
    * @param[in] delivery  Delivery class for every pair of producer and receiver entries, including
    *                      an entry paired with itself. Borrowing from another GPU requires that the
    *                      receiving GPU can access the producing GPU's memory pool.

@@ -62,8 +62,7 @@ std::unique_ptr<Table> CompiledQuery::execute(Catalog const& catalog,
                                    cpus,
                                    options.staging_mr,
                                    options.input_cache,
-                                   options.io_cache,
-                                   options.transport};
+                                   options.io_cache};
   try {
     auto result = execute_pipeline_stages(
       pipelines_, stages_, catalog, placement, std::span{&resource, 1}, topology, exchange_layout_);
@@ -88,8 +87,6 @@ std::unique_ptr<Table> CompiledQuery::execute(Catalog const& catalog,
   prepare(placement.gpus);
   DBCOMPILER_EXPECTS(options.input_cache == nullptr || options.input_cache == runtime.input_cache(),
                      "CompiledQuery requires the selected runtime's input cache");
-  DBCOMPILER_EXPECTS(options.transport == nullptr || options.transport == &runtime.transport(),
-                     "CompiledQuery requires the selected runtime's transport");
   ExecutionResource resource{
     selected,
     runtime.stream(),
@@ -98,8 +95,7 @@ std::unique_ptr<Table> CompiledQuery::execute(Catalog const& catalog,
     runtime.host_runtime() == nullptr ? std::vector<int>{} : runtime.host_runtime()->cpus(),
     options.staging_mr,
     runtime.input_cache(),
-    options.io_cache,
-    &runtime.transport()};
+    options.io_cache};
   for (Pipeline const& pipeline : pipelines_) {
     for (auto const& blueprint : pipeline.operators) {
       auto const* scan = dynamic_cast<TableScanBlueprint const*>(blueprint.get());
@@ -155,13 +151,14 @@ std::unique_ptr<Table> CompiledQuery::execute(Catalog const& catalog,
   std::vector<ExecutionResource> resources;
   for (auto const& runtime : selected) {
     CUDADeviceGuard const guard{runtime->device()};
-    DBCOMPILER_EXPECTS(&runtime->transport() == &selected.front()->transport(),
-                       "Selected runtimes must belong to one shared transport group");
+    std::span<GPUDeviceId const> const group = runtime->group_devices();
+    for (GPUDeviceId device : placement.gpus) {
+      DBCOMPILER_EXPECTS(std::find(group.begin(), group.end(), device) != group.end(),
+                         "Selected runtimes must belong to one runtime group");
+    }
     DBCOMPILER_EXPECTS(
       options.input_cache == nullptr || options.input_cache == runtime->input_cache(),
       "CompiledQuery requires the selected runtime's input cache");
-    DBCOMPILER_EXPECTS(options.transport == nullptr || options.transport == &runtime->transport(),
-                       "CompiledQuery requires the selected runtime's transport");
     ExecutionResource resource{
       runtime->device(),
       runtime->stream(),
@@ -170,8 +167,7 @@ std::unique_ptr<Table> CompiledQuery::execute(Catalog const& catalog,
       runtime->host_runtime() == nullptr ? std::vector<int>{} : runtime->host_runtime()->cpus(),
       options.staging_mr,
       runtime->input_cache(),
-      options.io_cache,
-      &runtime->transport()};
+      options.io_cache};
     for (Pipeline const& pipeline : pipelines_) {
       for (auto const& blueprint : pipeline.operators) {
         auto const* scan = dynamic_cast<TableScanBlueprint const*>(blueprint.get());

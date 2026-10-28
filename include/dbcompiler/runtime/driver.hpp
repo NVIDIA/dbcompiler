@@ -34,7 +34,6 @@
 namespace dbcompiler {
 
 struct Pipeline;
-class BufferTransport;
 class CodeContainer;
 class PendingQuery;
 struct Stage;
@@ -60,8 +59,6 @@ struct ExecuteOptions {
   DeviceInputCache* input_cache = nullptr;
   /// Optional node-local file cache. Its staging storage must outlive the run.
   io::IOCache* io_cache = nullptr;
-  /// Optional transfer backend used with run-owned buffers and streams. Must outlive the run.
-  BufferTransport const* transport = nullptr;
   /// Ordered subset of the supplied runtimes. Instances and workers map round-robin to this list.
   /// Omission uses all supplied runtimes. An explicitly empty selection is invalid.
   std::optional<std::vector<GPUDeviceId>> gpus;
@@ -175,14 +172,14 @@ class CompiledQuery {
    * caller's selected device is restored on success and failure.
    *
    * @param[in] catalog Tables the query reads. Must remain alive while the result uses its storage.
-   * @param[in] runtime Runtime that supplies the GPU, stream, memory resource, workers, input
-   * cache, and transport. Must remain alive while the result uses its storage.
-   * @param[in] options Per-run options. `options.input_cache` and `options.transport` must be null
-   *                    or refer to this runtime's own cache and transport.
+   * @param[in] runtime Runtime that supplies the GPU, stream, memory resource, workers, and input
+   * cache. Must remain alive while the result uses its storage.
+   * @param[in] options Per-run options. `options.input_cache` must be null or refer to this
+   *                    runtime's own cache.
    *
    * @return The result table. The runtime's stream has been synchronized, so it is ready to read.
    *
-   * @throw LogicError if `options` is invalid or refers to another runtime's cache or transport.
+   * @throw LogicError if `options` is invalid or refers to another runtime's cache.
    * @throw NotImplementedError if the query scans a file-backed table and the runtime's GPU has no
    *        known CPU NUMA home.
    */
@@ -196,16 +193,16 @@ class CompiledQuery {
    * Acquires each selected runtime once, in device order, so concurrent runs over overlapping
    * selections cannot deadlock. Workers share instances on their GPU within the total thread
    * budget, and each GPU advances through local pipelines independently until a cross-instance
-   * stage boundary. The final pipeline must be single-instance. Per-device caches, staging pools,
-   * and transport come from the runtimes.
+   * stage boundary. The final pipeline must be single-instance. Per-device caches and staging
+   * pools come from the runtimes.
    *
    * @param[in] catalog  Tables the query reads. Must outlive the returned table.
    * @param[in] runtimes Runtimes to choose GPUs from. They must be non-null, use distinct GPUs, and
    *                     belong to one group from `GPURuntime::create_group`. The selected runtimes
    *                     must outlive the returned table.
    * @param[in] options  Per-run options. `options.gpus` selects and orders a subset of `runtimes`.
-   *                     `options.input_cache` and `options.transport` must be null or be the
-   *                     resource that every selected runtime uses.
+   *                     `options.input_cache` must be null or be the cache that every selected
+   *                     runtime uses.
    *
    * @return The result table.
    *

@@ -207,12 +207,6 @@ class Table {
   [[nodiscard]] std::unique_ptr<Table> copy(cuda::stream_ref stream,
                                             rmm::device_async_resource_ref mr) const;
 
-  /// Deep-copies through the selected transport. The caller retains sources through completion.
-  [[nodiscard]] std::unique_ptr<Table> copy(cuda::stream_ref stream,
-                                            rmm::device_async_resource_ref mr,
-                                            BufferTransport const& transport,
-                                            TransferContext const& context) const;
-
   /**
    * @brief Releases all columns from this table.
    *
@@ -225,13 +219,11 @@ class Table {
   /// Makes selected buffers local to target, preserving encoding and shared position lists.
   /// Already-local buffers remain borrowed or owning as before. The caller keeps borrowed
   /// backing storage alive through copies and later readers. stream belongs to target, and mr
-  /// must allocate there. Copies and consumers must be ordered through context.
+  /// must allocate there.
   void relocate_to_gpu(std::span<BufferRelocationRequest const> requests,
                        GPUDeviceId target,
                        cuda::stream_ref stream,
-                       rmm::device_async_resource_ref mr,
-                       BufferTransport const& transport,
-                       TransferContext const& context);
+                       rmm::device_async_resource_ref mr);
 
  private:
   SizeType num_rows_;

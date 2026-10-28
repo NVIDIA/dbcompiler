@@ -11,9 +11,9 @@
  */
 
 #include <dbcompiler/error.hpp>
-#include <dbcompiler/runtime/cuda_transport.hpp>
 #include <dbcompiler/runtime/device_input_cache.hpp>
 #include <dbcompiler/utilities/cuda_event.hpp>
+#include <dbcompiler/utilities/device.hpp>
 
 #include <cuda_runtime.h>
 
@@ -235,7 +235,7 @@ CachedDeviceColumnHandle DeviceInputCache::get_or_copy(Table const* partition,
                      "DeviceInputCache: must select exactly one supported buffer to cache");
   Column const* const source            = partition->column(column_idx);
   detail::DeviceInputCacheKey const key = {partition, column_idx, buffer};
-  CUDATransferContext const context{stream};
+  GPUDeviceId const device              = stream_device(stream);
 
   std::unique_lock<std::mutex> lock(mutex_);
   DBCOMPILER_EXPECTS(mr_.has_value(),
@@ -268,7 +268,7 @@ CachedDeviceColumnHandle DeviceInputCache::get_or_copy(Table const* partition,
     ready_cv_.wait(lock);
   }
 
-  RelocationFootprint const footprint = relocation_footprint(*source, buffer, context.device());
+  RelocationFootprint const footprint = relocation_footprint(*source, buffer, device);
   // An empty handle tells the scan to keep borrowing the catalog buffer.
   if (footprint.copied_buffer == 0) { return CachedDeviceColumnHandle{}; }
 
@@ -292,13 +292,12 @@ CachedDeviceColumnHandle DeviceInputCache::get_or_copy(Table const* partition,
   ++misses_;
   lock.unlock();
 
-  CUDATransport const transport;
   std::unique_ptr<Table> shadow;
   bool relocation_started = false;
   auto drain_relocation   = [&]() noexcept -> std::exception_ptr {
     if (!relocation_started) { return {}; }
     try {
-      context.synchronize();
+      stream.sync();
     } catch (...) {
       return std::current_exception();
     }
@@ -308,8 +307,7 @@ CachedDeviceColumnHandle DeviceInputCache::get_or_copy(Table const* partition,
     shadow = partition->view(std::vector<SizeType>{column_idx});
     BufferRelocationRequest const request{0u, buffer};
     relocation_started = true;
-    shadow->relocate_to_gpu(
-      std::span{&request, 1}, context.device(), stream, mr, transport, context);
+    shadow->relocate_to_gpu(std::span{&request, 1}, device, stream, mr);
     // Record after relocation so other streams wait for the completed copy.
     entry->ready_event.record(stream);
     std::vector<std::unique_ptr<Column>> shadow_columns = shadow->release();

@@ -12,48 +12,53 @@
 
 #pragma once
 
-#include <dbcompiler/runtime/buffer_transport.hpp>
+#include <dbcompiler/runtime/memory_location.hpp>
 
 #include <cuda/stream_ref>
 
-#include <vector>
+#include <cstddef>
 
 namespace dbcompiler {
 
-/// Borrows a CUDA stream on the specified device. Entry points restore the caller's device.
-class CUDATransferContext final : public TransferContext {
- public:
-  CUDATransferContext(GPUDeviceId device, cuda::stream_ref stream);
-  /// Uses the stream's GPU. Default streams use the calling thread's current GPU.
-  explicit CUDATransferContext(cuda::stream_ref stream);
-  [[nodiscard]] GPUDeviceId device() const { return device_; }
-  [[nodiscard]] cuda::stream_ref stream() const { return stream_; }
-  [[nodiscard]] std::unique_ptr<TransferCompletion> completion() const override;
-  void wait_on(TransferCompletion const& dependency) const override;
-  void synchronize() const override;
-
- private:
-  GPUDeviceId device_;
-  cuda::stream_ref stream_;
+/// A borrowed allocation. `bytes` and `location` describe the whole allocation.
+struct TransferBuffer {
+  void const* address;
+  std::size_t bytes;
+  MemoryLocation location;
 };
 
 /**
- * @brief CUDA copies on borrowed worker streams, with no buffer ownership or query-wide lock.
+ * @brief Enqueues a copy of `bytes` bytes between two borrowed allocations on a CUDA stream.
  *
- * An explicit group restricts device ranges to that group and validates mutual peer capability.
- * GPURuntime enables access to its pools separately. The default constructor supports legacy
- * callers whose allocations and peer access are managed externally. It checks peer capability
- * when a copy crosses devices. Remote descriptors require a different backend.
+ * The copy reads `source` from `source_offset` and writes `destination` from
+ * `destination_offset`. It runs on the stream's GPU. A device destination must be on that GPU, and
+ * a copy from GPU memory into host memory runs on a stream of the source GPU. A source on another
+ * GPU must be readable from the stream's GPU: the two GPUs must be peer-capable, and a source
+ * allocated from a CUDA memory pool must come from a pool that grants the stream's GPU access.
+ * GPURuntime::create_group grants that access between all GPUs of a group.
+ *
+ * Stream order is the only synchronization. The caller enqueues the work that writes the source
+ * and allocates the destination before the copy, and keeps both alive until the stream has
+ * finished the copy. A call that throws has enqueued nothing.
+ *
+ * @param[in] source             Allocation to read.
+ * @param[in] source_offset      Offset of the first byte to read.
+ * @param[in] destination        Allocation to write.
+ * @param[in] destination_offset Offset of the first byte to write.
+ * @param[in] bytes              Number of bytes to copy. Zero copies nothing.
+ * @param[in] stream             Stream that orders the copy.
+ *
+ * @throw LogicError if a range exceeds its allocation, a nonempty copy lacks storage or placement,
+ *        the two ranges overlap, the destination is not on the stream's GPU, or the source's memory
+ *        pool does not grant the stream's GPU access.
+ * @throw NotImplementedError if the copy crosses GPUs that are not peer-capable.
+ * @throw CUDAError if CUDA rejects the copy.
  */
-class CUDATransport final : public BufferTransport {
- public:
-  CUDATransport() = default;
-  explicit CUDATransport(std::span<GPUDeviceId const> devices);
-  void copy_async(std::span<BufferCopy const> copies,
-                  TransferContext const& context) const override;
-
- private:
-  std::vector<GPUDeviceId> devices_;
-};
+void copy_buffers_async(TransferBuffer const& source,
+                        std::size_t source_offset,
+                        TransferBuffer const& destination,
+                        std::size_t destination_offset,
+                        std::size_t bytes,
+                        cuda::stream_ref stream);
 
 }  // namespace dbcompiler

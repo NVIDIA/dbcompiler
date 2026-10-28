@@ -12,9 +12,9 @@
 
 #include <dbcompiler/error.hpp>
 #include <dbcompiler/operator/materialize.hpp>
-#include <dbcompiler/runtime/cuda_transport.hpp>
 #include <dbcompiler/table/column.hpp>
 #include <dbcompiler/table/table.hpp>
+#include <dbcompiler/utilities/device.hpp>
 
 #include <algorithm>
 #include <utility>
@@ -23,12 +23,10 @@ namespace dbcompiler {
 
 MaterializeOperator::MaterializeOperator(std::vector<BufferRelocationRequest> relocation_requests,
                                          std::vector<MaterializeRequest> materialize_requests,
-                                         std::vector<SizeType> gather_varlen_columns,
-                                         BufferTransport const* transport)
+                                         std::vector<SizeType> gather_varlen_columns)
   : relocation_requests_{std::move(relocation_requests)},
     materialize_requests_{std::move(materialize_requests)},
-    gather_varlen_columns_{std::move(gather_varlen_columns)},
-    transport_{transport}
+    gather_varlen_columns_{std::move(gather_varlen_columns)}
 {
   for (BufferRelocationRequest const& request : relocation_requests_) {
     DBCOMPILER_EXPECTS(
@@ -61,16 +59,12 @@ OperatorState MaterializeOperator::execute(std::unique_ptr<Table> input,
   SizeType const num_columns = input->num_columns();
 
   if (!relocation_requests_.empty()) {
-    CUDATransport const fallback_transport;
-    CUDATransferContext const context{stream};
-    BufferTransport const& transport = transport_ == nullptr ? fallback_transport : *transport_;
     try {
-      input->relocate_to_gpu(
-        relocation_requests_, context.device(), stream, mr, transport, context);
+      input->relocate_to_gpu(relocation_requests_, stream_device(stream), stream, mr);
     } catch (...) {
       // execute() owns input. Drain before unwinding destroys any owning source buffers.
       try {
-        context.synchronize();
+        stream.sync();
       } catch (...) {
       }
       throw;

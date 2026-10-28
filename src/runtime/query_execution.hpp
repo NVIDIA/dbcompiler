@@ -40,9 +40,8 @@ struct ExecutionResource {
   ExecutionWorkers* workers;
   std::vector<int> cpus;
   std::optional<rmm::host_device_async_resource_ref> staging_mr;
-  DeviceInputCache* input_cache    = nullptr;
-  io::IOCache* io_cache            = nullptr;
-  BufferTransport const* transport = nullptr;
+  DeviceInputCache* input_cache = nullptr;
+  io::IOCache* io_cache         = nullptr;
 };
 
 /**

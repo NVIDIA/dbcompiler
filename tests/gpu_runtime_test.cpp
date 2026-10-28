@@ -37,10 +37,13 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstddef>
+#include <cstdint>
 #include <future>
 #include <mutex>
 #include <optional>
 #include <set>
+#include <span>
 #include <thread>
 
 namespace {
@@ -602,6 +605,27 @@ class SingleGPURuntimeTest : public ::testing::Test {
   std::optional<Catalog> catalog_;
   JitCompileService service_;
 };
+
+TEST(GPURuntimePoolTest, FixedPoolReportsTheAllocationThatHoldsItsBuffers)
+{
+  GPURuntimeOptions const options = small_pool(DevicePoolKind::rmm);
+  GPURuntime const fixed{GPUDeviceId{0}, options, nullptr};
+  std::optional<std::span<std::byte>> const pool = fixed.pool_allocation();
+  ASSERT_TRUE(pool.has_value());
+  EXPECT_GE(pool->size(), options.pool_bytes);
+  {
+    CUDADeviceGuard const guard{fixed.device()};
+    rmm::device_buffer const buffer{4096, fixed.stream(), fixed.mr()};
+    auto const pool_begin   = reinterpret_cast<std::uintptr_t>(pool->data());
+    auto const buffer_begin = reinterpret_cast<std::uintptr_t>(buffer.data());
+    EXPECT_GE(buffer_begin, pool_begin);
+    EXPECT_LE(buffer_begin + buffer.size(), pool_begin + pool->size());
+  }
+  fixed.synchronize();
+
+  GPURuntime const capped{GPUDeviceId{0}, small_pool(DevicePoolKind::cuda_async), nullptr};
+  EXPECT_FALSE(capped.pool_allocation().has_value());
+}
 
 TEST_F(SingleGPURuntimeTest, PendingQueriesCompileTogetherOnOneService)
 {

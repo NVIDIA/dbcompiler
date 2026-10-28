@@ -170,12 +170,6 @@ class EncodedSequence {
   [[nodiscard]] EncodedSequence copy(cuda::stream_ref stream,
                                      rmm::device_async_resource_ref mr) const;
 
-  /// Deep-copies through the selected transport. The caller retains sources through completion.
-  [[nodiscard]] EncodedSequence copy(cuda::stream_ref stream,
-                                     rmm::device_async_resource_ref mr,
-                                     BufferTransport const& transport,
-                                     TransferContext const& context) const;
-
   /**
    * @brief Returns a non-owning sequence over these bytes, sharing the shape and the metadata.
    *

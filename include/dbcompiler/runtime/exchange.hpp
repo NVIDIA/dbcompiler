@@ -210,7 +210,7 @@ class ExchangeRuntime {
    *                           The span is read only during the call.
    * @param[in,out] completion Barrier of the producer's stage. The publication's chunks become
    *                           readable only after this barrier completes, and the backend may
-   *                           register delivery work for the barrier to wait on. Must outlive the
+   *                           defer delivery work until the barrier. Must outlive the
    *                           publication.
    *
    * @return The publication, owned by the caller.

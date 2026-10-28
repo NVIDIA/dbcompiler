@@ -16,12 +16,9 @@
 #include "../src/runtime/stage_schedule.hpp"
 
 #include <dbcompiler/operator/result_sink.hpp>
-#include <dbcompiler/runtime/cuda_transport.hpp>
 #include <dbcompiler/runtime/gpu_runtime.hpp>
 #include <dbcompiler/utilities/cpu_affinity.hpp>
 #include <dbcompiler/utilities/device.hpp>
-
-#include <rmm/cuda_stream.hpp>
 
 #include <gtest/gtest.h>
 
@@ -254,8 +251,7 @@ class StageExecutionTest : public ::testing::Test {
                            runtime->host_runtime()->cpus(),
                            {},
                            runtime->input_cache(),
-                           nullptr,
-                           &runtime->transport()});
+                           nullptr});
     }
     auto const stages = make_stages(pipelines);
     return execute_pipeline_stages(pipelines,
@@ -574,32 +570,14 @@ TEST_F(StageExecutionTest, GPUsAdvanceThroughLocalPipelinesIndependently)
   EXPECT_TRUE(consumer_constructed[1]);
 }
 
-TEST_F(StageExecutionTest, WorkerFinalizationAndOffStreamCopiesAllHoldTheBarrier)
+TEST_F(StageExecutionTest, WorkerAndFinalizationWorkHoldTheBarrier)
 {
   // Exercise the same stage template with a delay in each source of asynchronous work.
-  for (int phase = 0; phase < 3; ++phase) {
+  for (int phase = 0; phase < 2; ++phase) {
     CompletionGate gate;
     std::atomic<bool> consumer_constructed{false};
     std::atomic<int> destroyed{0};
     std::vector<Pipeline> pipelines;
-    struct CopyState {
-      rmm::cuda_stream stream;
-      CUDATransferContext context{GPUDeviceId{1}, cuda::stream_ref{stream}};
-      Buffer source;
-      Buffer destination;
-    };
-    std::unique_ptr<CopyState> copy;
-    {
-      CUDADeviceGuard guard{GPUDeviceId{1}};
-      copy              = std::make_unique<CopyState>();
-      copy->source      = Buffer{std::make_unique<rmm::device_buffer>(
-        sizeof(int), cuda::stream_ref{copy->stream}, runtimes[1]->mr())};
-      copy->destination = Buffer{std::make_unique<rmm::device_buffer>(
-        sizeof(int), cuda::stream_ref{copy->stream}, runtimes[1]->mr())};
-      DBCOMPILER_CUDA_TRY(
-        cudaMemsetAsync(copy->source.mutable_data(), 37, sizeof(int), copy->stream.value()));
-      copy->stream.synchronize();
-    }
     pipelines.push_back(pipeline(
       PipelineWidth::parallel,
       [&](RunContext const& context) {
@@ -614,23 +592,8 @@ TEST_F(StageExecutionTest, WorkerFinalizationAndOffStreamCopiesAllHoldTheBarrier
       },
       [&](RunContext const& context) {
         auto sink = std::make_unique<TestOperator>();
-        if (context.endpoint.instance == 1) {
-          if (phase == 1) {
-            sink->finish = [&](auto stream, auto) { gate.enqueue(stream); };
-          }
-          if (phase == 2) {
-            context.stage_completion->defer_delivery([&, completion = context.stage_completion] {
-              CUDADeviceGuard guard{GPUDeviceId{1}};
-              completion->register_context(copy->context);
-              gate.enqueue(cuda::stream_ref{copy->stream});
-              BufferCopy request{
-                {{copy->source.data(), sizeof(int), copy->source.location()}, 0, sizeof(int)},
-                {{copy->destination.data(), sizeof(int), copy->destination.location()},
-                 0,
-                 sizeof(int)}};
-              runtimes[1]->transport().copy_async(std::span{&request, 1}, copy->context);
-            });
-          }
+        if (context.endpoint.instance == 1 && phase == 1) {
+          sink->finish = [&](auto stream, auto) { gate.enqueue(stream); };
         }
         sink->destroy = [&, device = current_device()] {
           EXPECT_EQ(current_device(), device);
@@ -656,16 +619,6 @@ TEST_F(StageExecutionTest, WorkerFinalizationAndOffStreamCopiesAllHoldTheBarrier
     EXPECT_NO_THROW(execution.get());
     EXPECT_TRUE(consumer_constructed.load());
     EXPECT_EQ(destroyed.load(), 2);
-    {
-      CUDADeviceGuard guard{GPUDeviceId{1}};
-      if (phase == 2) {
-        int value = 0;
-        DBCOMPILER_CUDA_TRY(
-          cudaMemcpy(&value, copy->destination.data(), sizeof(value), cudaMemcpyDeviceToHost));
-        EXPECT_EQ(value, 0x25252525);
-      }
-      copy.reset();
-    }
   }
 }
 
@@ -677,8 +630,6 @@ TEST_F(StageExecutionTest, FailureDrainsSubmittedWorkAndDoesNotConstructConsumer
     std::atomic<int> destroyed{0};
     std::vector<Pipeline> pipelines;
     CUDADeviceGuard guard{GPUDeviceId{1}};
-    rmm::cuda_stream copy_stream;
-    CUDATransferContext copy_context{GPUDeviceId{1}, cuda::stream_ref{copy_stream}};
     Factory source_factory = [&](RunContext const& context) {
       auto source = std::make_unique<TestOperator>();
       if (failure_phase == 0 && context.endpoint.instance == 1) {
@@ -694,15 +645,10 @@ TEST_F(StageExecutionTest, FailureDrainsSubmittedWorkAndDoesNotConstructConsumer
         auto sink = std::make_unique<TestOperator>();
         if (context.endpoint.instance == 1 && failure_phase != 0) {
           sink->finish = [&, completion = context.stage_completion](auto stream, auto) {
+            gate.enqueue(stream);
             if (failure_phase == 2) {
-              completion->defer_delivery([&] {
-                CUDADeviceGuard copy_guard{GPUDeviceId{1}};
-                gate.enqueue(cuda::stream_ref{copy_stream});
-                throw LogicError{"injected delivery failure after submission"};
-              });
-              completion->register_context(copy_context);
+              completion->defer_delivery([] { throw LogicError{"injected delivery failure"}; });
             } else {
-              gate.enqueue(stream);
               throw LogicError{"injected finalization failure after submission"};
             }
           };
@@ -915,31 +861,6 @@ TEST_F(StageExecutionTest, ConstructionFailureDrainsEarlierSubmissionsBeforeDest
   gate.release();
   EXPECT_THROW((void)execution.get(), LogicError);
   EXPECT_TRUE(destroyed.load());
-}
-
-class CheckpointFailure : public TransferContext {
- public:
-  std::unique_ptr<TransferCompletion> completion() const override
-  { throw LogicError{"checkpoint creation failed"}; }
-  void wait_on(TransferCompletion const&) const override {}
-  void synchronize() const override { ++drains; }
-  mutable int drains = 0;
-};
-
-TEST(StageCompletionTest, FailedCheckpointsStillDrainEveryRegisteredContext)
-{
-  CheckpointFailure first;
-  CheckpointFailure second;
-  StageCompletion completion;
-  completion.register_context(first);
-  completion.register_context(first);
-  completion.register_context(second);
-  EXPECT_THROW(completion.wait(), LogicError);
-  EXPECT_EQ(first.drains, 1);
-  EXPECT_EQ(second.drains, 1);
-  completion.drain();
-  EXPECT_EQ(first.drains, 1);
-  EXPECT_EQ(second.drains, 1);
 }
 
 TEST_F(StageExecutionTest, UnsupportedDistributionFailsBeforeAnyOperatorIsConstructed)

@@ -26,8 +26,6 @@
 
 namespace dbcompiler {
 
-class BufferTransport;
-
 /// @brief Identifies a column and both requirements it must meet after materialization.
 struct MaterializeRequest {
   SizeType column_idx;           ///< Index of the column to rewrite.
@@ -51,9 +49,9 @@ struct MaterializeRequest {
  *
  * `execute()` runs three phases over the chunk, in order:
  *
- *  1. Relocate: selected buffers outside the execution GPU are copied into `mr` through the
- *     transport. Buffers already on that GPU pass through, even from another allocator. Encodings
- *     and shared position lists are preserved. Borrowed storage still needs its original owner.
+ *  1. Relocate: selected buffers outside the execution GPU are copied into `mr`. Buffers already
+ *     on that GPU pass through, even from another allocator. Encodings and shared position lists
+ *     are preserved. Borrowed storage still needs its original owner.
  *  2. Resolve: `Column::materialize()` rewrites each requested column until it reaches that
  *     column's codec-access and row-layout target. The resulting buffers are allocated from `mr`.
  *  3. Gather varlen: selected resolved STRING columns compact their referenced long-string bytes
@@ -81,13 +79,10 @@ class MaterializeOperator : public Operator {
    * @param[in] gather_varlen_columns Subset of the plain-dense targets in
    *                                  `materialize_requests` whose STRING storage must become
    *                                  self-contained.
-   * @param[in] transport Borrowed transfer backend that must outlive this operator. Null uses the
-   *                      compatibility CUDA backend.
    */
   explicit MaterializeOperator(std::vector<BufferRelocationRequest> relocation_requests,
                                std::vector<MaterializeRequest> materialize_requests,
-                               std::vector<SizeType> gather_varlen_columns = {},
-                               BufferTransport const* transport            = nullptr);
+                               std::vector<SizeType> gather_varlen_columns = {});
 
   /**
    * @brief Relocates, resolves, then gathers varlen for the configured columns in place.
@@ -108,7 +103,6 @@ class MaterializeOperator : public Operator {
   std::vector<BufferRelocationRequest> relocation_requests_;
   std::vector<MaterializeRequest> materialize_requests_;
   std::vector<SizeType> gather_varlen_columns_;
-  BufferTransport const* transport_;
 };
 
 }  // namespace dbcompiler

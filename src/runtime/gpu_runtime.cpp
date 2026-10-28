@@ -12,7 +12,6 @@
 
 #include <dbcompiler/error.hpp>
 #include <dbcompiler/ltoir_module.hpp>
-#include <dbcompiler/runtime/cuda_transport.hpp>
 #include <dbcompiler/runtime/gpu_runtime.hpp>
 #include <dbcompiler/runtime/topology.hpp>
 #include <dbcompiler/utilities/device.hpp>
@@ -20,9 +19,12 @@
 
 #include <rmm/cuda_device.hpp>
 #include <rmm/cuda_stream.hpp>
+#include <rmm/device_buffer.hpp>
 #include <rmm/mr/cuda_memory_resource.hpp>
 #include <rmm/mr/failure_callback_resource_adaptor.hpp>
 #include <rmm/mr/pool_memory_resource.hpp>
+
+#include <cuda.h>
 
 #include <map>
 #include <optional>
@@ -50,6 +52,18 @@ DevicePoolKind resolve_pool_kind(DevicePoolKind requested, bool cache_enabled)
   return cache_enabled ? DevicePoolKind::cuda_async : DevicePoolKind::rmm;
 }
 
+// The fixed pool's initial and maximum sizes are equal, so it holds exactly one CUDA allocation.
+// Any block it hands out therefore identifies that allocation's base address and size.
+std::span<std::byte> find_pool_allocation(rmm::device_async_resource_ref pool,
+                                          cuda::stream_ref stream)
+{
+  rmm::device_buffer const probe{1, stream, pool};
+  CUdeviceptr base  = 0;
+  std::size_t bytes = 0;
+  DBCOMPILER_CU_TRY(
+    cuMemGetAddressRange(&base, &bytes, reinterpret_cast<CUdeviceptr>(probe.data())));
+  return {reinterpret_cast<std::byte*>(base), bytes};
+}
 }  // namespace
 
 struct GPURuntime::Impl {
@@ -74,10 +88,9 @@ struct GPURuntime::Impl {
     input_cache                                 = std::make_unique<DeviceInputCache>(cache_config);
     // The adaptor shares ownership of its upstream pool.
     if (resolve_pool_kind(options.pool_kind, cache_enabled) == DevicePoolKind::rmm) {
-      device_mr.emplace(
-        rmm::mr::pool_memory_resource{rmm::mr::cuda_memory_resource{}, pool_bytes, pool_bytes},
-        &evict_on_allocation_failure,
-        input_cache.get());
+      rmm::mr::pool_memory_resource pool{rmm::mr::cuda_memory_resource{}, pool_bytes, pool_bytes};
+      pool_allocation = find_pool_allocation(pool, stream);
+      device_mr.emplace(std::move(pool), &evict_on_allocation_failure, input_cache.get());
     } else {
       async_pool.emplace(pool_bytes);
       device_mr.emplace(*async_pool, &evict_on_allocation_failure, input_cache.get());
@@ -108,6 +121,7 @@ struct GPURuntime::Impl {
   // wrapper.
   // So the behavior matches the unwrapped pool, and the overhead should be negligible.
   std::optional<CacheEvictingResource> device_mr;
+  std::optional<std::span<std::byte>> pool_allocation;
   rmm::cuda_stream stream;
   ExecutionWorkers workers;
   std::unique_ptr<DeviceInputCache> input_cache;
@@ -131,7 +145,7 @@ GPURuntime::GPURuntime(GPUDeviceId device,
                            options,
                            host_runtime_ == nullptr ? std::vector<int>{} : host_runtime_->cpus(),
                            topology);
-  transport_ = std::make_shared<CUDATransport>(std::span{&device_, 1});
+  group_devices_ = {device_};
 }
 
 GPURuntime::~GPURuntime()
@@ -186,9 +200,8 @@ std::vector<std::shared_ptr<GPURuntime>> GPURuntime::create_group(
       }
     }
   }
-  std::shared_ptr<BufferTransport> transport = std::make_shared<CUDATransport>(devices);
   for (auto const& runtime : runtimes) {
-    runtime->transport_ = transport;
+    runtime->group_devices_.assign(devices.begin(), devices.end());
   }
   return runtimes;
 }
@@ -197,6 +210,8 @@ MachineTopology const& GPURuntime::topology() const { return impl_->topology; }
 
 cuda::stream_ref GPURuntime::stream() const { return impl_->stream; }
 rmm::device_async_resource_ref GPURuntime::mr() const { return *impl_->device_mr; }
+std::optional<std::span<std::byte>> GPURuntime::pool_allocation() const
+{ return impl_->pool_allocation; }
 DeviceInputCache* GPURuntime::input_cache() const
 { return impl_->cache_enabled ? impl_->input_cache.get() : nullptr; }
 DeviceInputCacheStats GPURuntime::cache_stats() const { return impl_->input_cache->stats(); }

@@ -12,7 +12,6 @@
 
 #include <dbcompiler/compression/encoded_sequence.hpp>
 #include <dbcompiler/error.hpp>
-#include <dbcompiler/runtime/cuda_transport.hpp>
 
 #include <iterator>
 #include <memory>
@@ -106,29 +105,18 @@ void EncodedSequence::replace_subtree(unsigned int preorder_offset, EncodedSeque
 EncodedSequence EncodedSequence::copy(cuda::stream_ref stream,
                                       rmm::device_async_resource_ref mr) const
 {
-  CUDATransport const transport;
-  CUDATransferContext const context{stream};
-  return copy(stream, mr, transport, context);
-}
-
-EncodedSequence EncodedSequence::copy(cuda::stream_ref stream,
-                                      rmm::device_async_resource_ref mr,
-                                      BufferTransport const& transport,
-                                      TransferContext const& context) const
-{
   if (empty()) { return EncodedSequence{}; }
   std::vector<EncodedSlot> copies;
   copies.reserve(slots_.size());
   try {
     for (EncodedSlot const& slot : slots_) {
-      copies.push_back(
-        EncodedSlot{slot.buffer.copy(stream, mr, transport, context), slot.metadata});
+      copies.push_back(EncodedSlot{slot.buffer.copy(stream, mr), slot.metadata});
     }
   } catch (...) {
-    // A later allocation can fail after earlier slot transfers were submitted. Keep those
-    // destinations alive until all work issued through the context has drained.
+    // A later allocation can fail after earlier slot copies were submitted. Keep those
+    // destinations alive until the stream has drained.
     try {
-      context.synchronize();
+      stream.sync();
     } catch (...) {
     }
     throw;

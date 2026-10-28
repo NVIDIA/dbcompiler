@@ -91,7 +91,7 @@ class QueryExecution {
     if (exchange_runtime_ == nullptr) {
       std::vector<CUDAExchangeResource> exchange_resources;
       for (auto const& resource : resources_) {
-        exchange_resources.push_back({resource.device, resource.mr, resource.transport});
+        exchange_resources.push_back({resource.device, resource.mr});
       }
       owned_exchange_runtime_ = std::make_unique<CUDAExchangeRuntime>(
         exchange_resources,
@@ -140,8 +140,8 @@ class QueryExecution {
   ~QueryExecution()
   {
     if (!succeeded_) {
-      // Stop host work before this destructor. Preserve all operators and pins through GPU and
-      // off-stream transfer cleanup, even when construction or publication failed partway through.
+      // Stop host work before this destructor. Preserve all operators and pins through GPU
+      // cleanup, even when construction or publication failed partway through.
       for (auto const& resource : resources_) {
         try {
           CUDADeviceGuard guard{resource.device};
@@ -284,7 +284,6 @@ class QueryExecution {
                        resource.input_cache,
                        &instance.cache_pins};
     context.io_cache            = resource.io_cache;
-    context.transport           = resource.transport;
     context.endpoint            = {pipeline_id, instance_idx};
     context.num_instances       = placement_.num_instances;
     context.num_hash_partitions = placement_.num_hash_partitions;

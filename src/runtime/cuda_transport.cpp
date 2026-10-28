@@ -12,203 +12,97 @@
 
 #include <dbcompiler/error.hpp>
 #include <dbcompiler/runtime/cuda_transport.hpp>
-#include <dbcompiler/runtime/topology.hpp>
-#include <dbcompiler/utilities/cuda_event.hpp>
 #include <dbcompiler/utilities/device.hpp>
 
-#include <rmm/cuda_device.hpp>
+#include <cuda.h>
+#include <cuda_runtime_api.h>
 
-#include <algorithm>
 #include <cstdint>
-#include <exception>
-#include <mutex>
 
 namespace dbcompiler {
 namespace {
-GPUDeviceId stream_device(cuda::stream_ref stream)
+/// Checks `[offset, offset + bytes)` against `buffer` and returns the range's first byte.
+void const* range_start(TransferBuffer const& buffer, std::size_t offset, std::size_t bytes)
 {
-  int device = 0;
-  DBCOMPILER_CUDA_TRY(cudaStreamGetDevice(stream.get(), &device));
-  return GPUDeviceId{device};
+  DBCOMPILER_EXPECTS(offset <= buffer.bytes && bytes <= buffer.bytes - offset,
+                     "copy_buffers_async: range exceeds allocation size");
+  if (bytes == 0) { return nullptr; }
+  DBCOMPILER_EXPECTS(
+    buffer.address != nullptr && buffer.location.kind() != MemoryLocation::Kind::empty,
+    "copy_buffers_async: nonempty range requires storage and placement");
+  std::uintptr_t const base = reinterpret_cast<std::uintptr_t>(buffer.address);
+  DBCOMPILER_EXPECTS(offset <= UINTPTR_MAX - base && bytes <= UINTPTR_MAX - base - offset,
+                     "copy_buffers_async: address range overflows");
+  return static_cast<std::byte const*>(buffer.address) + offset;
 }
 
-class CUDACompletion final : public TransferCompletion {
- public:
-  explicit CUDACompletion(CUDATransferContext const& context) : device_{context.device()}
-  {
-    CUDADeviceGuard const guard{device_};
-    event_ = std::make_unique<CudaEvent>();
-    event_->record(context.stream());
-  }
-  ~CUDACompletion() override
-  {
-    rmm::cuda_set_device_raii const guard{rmm::cuda_device_id{device_.value}};
-    event_.reset();
-  }
-  TransferStatus status() const override
-  {
-    CUDADeviceGuard const guard{device_};
-    std::lock_guard<std::mutex> const lock{mutex_};
-    if (failure_) { return TransferStatus::failed; }
-    cudaError_t const result = cudaEventQuery(event_->get());
-    if (result == cudaErrorNotReady) { return TransferStatus::pending; }
-    remember_error(result);
-    return failure_ ? TransferStatus::failed : TransferStatus::succeeded;
-  }
-  void wait() const override
-  {
-    CUDADeviceGuard const guard{device_};
-    std::lock_guard<std::mutex> const lock{mutex_};
-    // Drain even when a prior query has already reported failure.
-    remember_error(cudaEventSynchronize(event_->get()));
-    if (failure_) { std::rethrow_exception(failure_); }
-  }
-  void order_after(cuda::stream_ref stream) const
-  {
-    std::lock_guard<std::mutex> const lock{mutex_};
-    if (failure_) { std::rethrow_exception(failure_); }
-    event_->stream_wait(stream);
-  }
-
- private:
-  void remember_error(cudaError_t result) const
-  {
-    if (result == cudaSuccess || failure_) { return; }
-    try {
-      DBCOMPILER_CUDA_TRY(result);
-    } catch (...) {
-      failure_ = std::current_exception();
-    }
-  }
-  GPUDeviceId device_;
-  std::unique_ptr<CudaEvent> event_;
-  mutable std::mutex mutex_;
-  mutable std::exception_ptr failure_;
-};
-
-void validate_range(BufferRange const& range)
+/// Checks that `reader` can read `source`, which lies in the memory of another GPU, `owner`.
+/// Device peer access does not cover CUDA memory pools, which grant access to each GPU separately.
+void require_peer_readable(void const* source, GPUDeviceId owner, GPUDeviceId reader)
 {
+  int peer_capable = 0;
+  DBCOMPILER_CUDA_TRY(cudaDeviceCanAccessPeer(&peer_capable, reader.value, owner.value));
   DBCOMPILER_EXPECTS(
-    range.offset <= range.buffer.bytes && range.bytes <= range.buffer.bytes - range.offset,
-    "BufferTransport: range exceeds allocation size");
-  DBCOMPILER_EXPECTS(std::holds_alternative<void const*>(range.buffer.address),
-                     "CUDATransport cannot copy a remote buffer descriptor",
-                     NotImplementedError);
-  void const* const address = std::get<void const*>(range.buffer.address);
-  if (range.bytes == 0) { return; }
-  DBCOMPILER_EXPECTS(
-    address != nullptr && range.buffer.location.kind() != MemoryLocation::Kind::empty,
-    "BufferTransport: nonempty range requires storage and placement");
-  std::uintptr_t const base = reinterpret_cast<std::uintptr_t>(address);
-  DBCOMPILER_EXPECTS(
-    range.offset <= UINTPTR_MAX - base && range.bytes <= UINTPTR_MAX - base - range.offset,
-    "BufferTransport: address range overflows");
-}
-
-void const* address(BufferRange const& range)
-{
-  return static_cast<std::byte const*>(std::get<void const*>(range.buffer.address)) + range.offset;
+    peer_capable != 0, "copy_buffers_async requires direct peer access", NotImplementedError);
+  CUmemoryPool pool = nullptr;
+  DBCOMPILER_CU_TRY(cuPointerGetAttribute(
+    &pool, CU_POINTER_ATTRIBUTE_MEMPOOL_HANDLE, reinterpret_cast<CUdeviceptr>(source)));
+  if (pool == nullptr) { return; }
+  cudaMemLocation location{};
+  location.type             = cudaMemLocationTypeDevice;
+  location.id               = reader.value;
+  cudaMemAccessFlags access = cudaMemAccessFlagsProtNone;
+  DBCOMPILER_CUDA_TRY(
+    cudaMemPoolGetAccess(&access, reinterpret_cast<cudaMemPool_t>(pool), &location));
+  DBCOMPILER_EXPECTS(access != cudaMemAccessFlagsProtNone,
+                     "copy_buffers_async: the source's memory pool does not grant the stream's "
+                     "GPU access");
 }
 }  // namespace
 
-CUDATransferContext::CUDATransferContext(GPUDeviceId device, cuda::stream_ref stream)
-  : device_{device}, stream_{stream}
+void copy_buffers_async(TransferBuffer const& source,
+                        std::size_t source_offset,
+                        TransferBuffer const& destination,
+                        std::size_t destination_offset,
+                        std::size_t bytes,
+                        cuda::stream_ref stream)
 {
-  CUDADeviceGuard const guard{device_};
-  int stream_device = 0;
-  DBCOMPILER_CUDA_TRY(cudaStreamGetDevice(stream_.get(), &stream_device));
-  DBCOMPILER_EXPECTS(stream_device == device_.value,
-                     "CUDATransferContext: stream belongs to another device");
-}
-CUDATransferContext::CUDATransferContext(cuda::stream_ref stream)
-  : CUDATransferContext{stream_device(stream), stream}
-{
-}
-std::unique_ptr<TransferCompletion> CUDATransferContext::completion() const
-{ return std::make_unique<CUDACompletion>(*this); }
-void CUDATransferContext::wait_on(TransferCompletion const& dependency) const
-{
-  auto const* cuda_completion = dynamic_cast<CUDACompletion const*>(&dependency);
-  DBCOMPILER_EXPECTS(cuda_completion != nullptr,
-                     "CUDATransferContext cannot wait on another backend",
-                     NotImplementedError);
-  CUDADeviceGuard const guard{device_};
-  cuda_completion->order_after(stream_);
-}
-void CUDATransferContext::synchronize() const
-{
-  CUDADeviceGuard const guard{device_};
-  stream_.sync();
-}
-
-CUDATransport::CUDATransport(std::span<GPUDeviceId const> devices)
-  : devices_{devices.begin(), devices.end()}
-{ MachineTopology::discover().require_mutual_peer_access(devices_); }
-
-void CUDATransport::copy_async(std::span<BufferCopy const> copies,
-                               TransferContext const& context) const
-{
-  auto const* cuda_context = dynamic_cast<CUDATransferContext const*>(&context);
-  DBCOMPILER_EXPECTS(cuda_context != nullptr,
-                     "CUDATransport requires a CUDA execution context",
-                     NotImplementedError);
-  CUDADeviceGuard const guard{cuda_context->device()};
-  // Validate the complete request before submitting any copies.
-  for (BufferCopy const& copy : copies) {
-    validate_range(copy.source);
-    validate_range(copy.destination);
-    DBCOMPILER_EXPECTS(copy.source.bytes == copy.destination.bytes,
-                       "BufferTransport: source and destination sizes differ");
-    if (copy.source.bytes == 0) { continue; }
-    for (MemoryLocation location :
-         {copy.source.buffer.location, copy.destination.buffer.location}) {
-      if (auto const device = location.device_id(); device && !devices_.empty()) {
-        DBCOMPILER_EXPECTS(std::find(devices_.begin(), devices_.end(), *device) != devices_.end(),
-                           "CUDATransport: buffer device is outside the selected group");
-      }
-    }
-    auto const source_gpu           = copy.source.buffer.location.device_id();
-    auto const destination_gpu      = copy.destination.buffer.location.device_id();
-    GPUDeviceId const execution_gpu = cuda_context->device();
-    DBCOMPILER_EXPECTS(!destination_gpu || *destination_gpu == execution_gpu,
-                       "CUDATransport: device destination must belong to the execution context");
-    if (!destination_gpu && source_gpu) {
-      DBCOMPILER_EXPECTS(*source_gpu == execution_gpu,
-                         "CUDATransport: host copies use the source GPU's context");
-    }
-    if (source_gpu && destination_gpu && source_gpu != destination_gpu && devices_.empty()) {
-      int accessible = 0;
-      DBCOMPILER_CUDA_TRY(
-        cudaDeviceCanAccessPeer(&accessible, destination_gpu->value, source_gpu->value));
-      DBCOMPILER_EXPECTS(
-        accessible != 0, "CUDATransport requires direct peer access", NotImplementedError);
-    }
-    std::uintptr_t const source      = reinterpret_cast<std::uintptr_t>(address(copy.source));
-    std::uintptr_t const destination = reinterpret_cast<std::uintptr_t>(address(copy.destination));
-    DBCOMPILER_EXPECTS(
-      source + copy.source.bytes <= destination || destination + copy.destination.bytes <= source,
-      "BufferTransport: overlapping copies are unsupported");
+  void const* const source_start      = range_start(source, source_offset, bytes);
+  void const* const destination_start = range_start(destination, destination_offset, bytes);
+  if (bytes == 0) { return; }
+  GPUDeviceId const execution_gpu = stream_device(stream);
+  CUDADeviceGuard const guard{execution_gpu};
+  auto const source_gpu      = source.location.device_id();
+  auto const destination_gpu = destination.location.device_id();
+  DBCOMPILER_EXPECTS(!destination_gpu || *destination_gpu == execution_gpu,
+                     "copy_buffers_async: device destination must be on the stream's GPU");
+  if (!destination_gpu && source_gpu) {
+    DBCOMPILER_EXPECTS(*source_gpu == execution_gpu,
+                       "copy_buffers_async: host copies use a stream of the source GPU");
   }
-  for (BufferCopy const& copy : copies) {
-    if (copy.source.bytes == 0) { continue; }
-    void const* source         = address(copy.source);
-    void* destination          = const_cast<void*>(address(copy.destination));
-    auto const source_gpu      = copy.source.buffer.location.device_id();
-    auto const destination_gpu = copy.destination.buffer.location.device_id();
-    if (source_gpu && destination_gpu && source_gpu != destination_gpu) {
-      DBCOMPILER_CUDA_TRY(cudaMemcpyPeerAsync(destination,
-                                              destination_gpu->value,
-                                              source,
-                                              source_gpu->value,
-                                              copy.source.bytes,
-                                              cuda_context->stream().get()));
-    } else {
-      cudaMemcpyKind const kind =
-        source_gpu ? (destination_gpu ? cudaMemcpyDeviceToDevice : cudaMemcpyDeviceToHost)
-                   : (destination_gpu ? cudaMemcpyHostToDevice : cudaMemcpyHostToHost);
-      DBCOMPILER_CUDA_TRY(cudaMemcpyAsync(
-        destination, source, copy.source.bytes, kind, cuda_context->stream().get()));
-    }
+  if (source_gpu && *source_gpu != execution_gpu) {
+    require_peer_readable(source_start, *source_gpu, execution_gpu);
+  }
+  std::uintptr_t const source_address      = reinterpret_cast<std::uintptr_t>(source_start);
+  std::uintptr_t const destination_address = reinterpret_cast<std::uintptr_t>(destination_start);
+  DBCOMPILER_EXPECTS(
+    source_address + bytes <= destination_address || destination_address + bytes <= source_address,
+    "copy_buffers_async: overlapping ranges are unsupported");
+
+  void* const writable_destination = const_cast<void*>(destination_start);
+  if (source_gpu && destination_gpu && *source_gpu != *destination_gpu) {
+    DBCOMPILER_CUDA_TRY(cudaMemcpyPeerAsync(writable_destination,
+                                            destination_gpu->value,
+                                            source_start,
+                                            source_gpu->value,
+                                            bytes,
+                                            stream.get()));
+  } else {
+    cudaMemcpyKind const kind =
+      source_gpu ? (destination_gpu ? cudaMemcpyDeviceToDevice : cudaMemcpyDeviceToHost)
+                 : (destination_gpu ? cudaMemcpyHostToDevice : cudaMemcpyHostToHost);
+    DBCOMPILER_CUDA_TRY(
+      cudaMemcpyAsync(writable_destination, source_start, bytes, kind, stream.get()));
   }
 }
 }  // namespace dbcompiler

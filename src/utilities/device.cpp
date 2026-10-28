@@ -36,6 +36,13 @@ CUDADeviceGuard::CUDADeviceGuard(GPUDeviceId device)
 
 CUDADeviceGuard::~CUDADeviceGuard() noexcept { static_cast<void>(cudaSetDevice(previous_device_)); }
 
+GPUDeviceId stream_device(cuda::stream_ref stream)
+{
+  int device = 0;
+  DBCOMPILER_CUDA_TRY(cudaStreamGetDevice(stream.get(), &device));
+  return GPUDeviceId{device};
+}
+
 int max_shared_memory_per_sm()
 {
   int device = 0;

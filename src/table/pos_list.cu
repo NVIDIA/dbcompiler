@@ -15,7 +15,6 @@
 #include <dbcompiler/compression/delta_bitpack.hpp>
 #include <dbcompiler/error.hpp>
 #include <dbcompiler/primitive/gather.cuh>
-#include <dbcompiler/runtime/cuda_transport.hpp>
 #include <dbcompiler/table/column.hpp>
 #include <dbcompiler/table/pos_list.hpp>
 #include <dbcompiler/table/table.hpp>
@@ -124,27 +123,17 @@ std::shared_ptr<PositionList> PositionList::view() const
 std::shared_ptr<PositionList> PositionList::copy(cuda::stream_ref stream,
                                                  rmm::device_async_resource_ref mr) const
 {
-  CUDATransport const transport;
-  CUDATransferContext const context{stream};
-  return copy(stream, mr, transport, context);
-}
-
-std::shared_ptr<PositionList> PositionList::copy(cuda::stream_ref stream,
-                                                 rmm::device_async_resource_ref mr,
-                                                 BufferTransport const& transport,
-                                                 TransferContext const& context) const
-{
   // `EncodedSequence::copy` shares the shape and carries the metadata and byte size through, so a
   // compressed blob stays a compressed blob and a dense array stays dense.
-  EncodedSequence copied_data = data_.copy(stream, mr, transport, context);
+  EncodedSequence copied_data = data_.copy(stream, mr);
   std::unique_ptr<PositionList> copied;
   try {
     copied.reset(new PositionList(std::move(copied_data), count_));
     return std::shared_ptr<PositionList>{std::move(copied)};
   } catch (...) {
-    // Keep copied_data or the completed PositionList alive until its transfer context drains.
+    // Keep copied_data or the completed PositionList alive until the stream drains.
     try {
-      context.synchronize();
+      stream.sync();
     } catch (...) {
     }
     throw;

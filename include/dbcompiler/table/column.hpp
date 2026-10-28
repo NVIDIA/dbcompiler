@@ -393,9 +393,7 @@ class Column {
   void relocate_buffers_to_gpu(GPUDeviceId target,
                                cuda::stream_ref stream,
                                rmm::device_async_resource_ref mr,
-                               BufferMask buffers,
-                               BufferTransport const& transport,
-                               TransferContext const& context);
+                               BufferMask buffers);
 
   /**
    * @brief Ensures this RLE column's run boundaries are plain.

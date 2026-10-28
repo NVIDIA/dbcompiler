@@ -195,11 +195,8 @@ MaterializeBlueprint::MaterializeBlueprint(std::vector<MaterializeRequest> mater
 {
 }
 
-std::unique_ptr<Operator> MaterializeBlueprint::make_operator(RunContext const& context) const
-{
-  return std::make_unique<MaterializeOperator>(
-    relocation_requests_, materialize_requests_, std::vector<SizeType>{}, context.transport);
-}
+std::unique_ptr<Operator> MaterializeBlueprint::make_operator(RunContext const& /* context */) const
+{ return std::make_unique<MaterializeOperator>(relocation_requests_, materialize_requests_); }
 
 std::vector<PipelineId> MaterializeBlueprint::execution_dependencies() const
 { return input_storage_dependencies_; }

@@ -12,10 +12,6 @@
 
 #pragma once
 
-#include <dbcompiler/runtime/buffer_transport.hpp>
-
-#include <algorithm>
-#include <exception>
 #include <functional>
 #include <mutex>
 #include <utility>
@@ -24,77 +20,51 @@
 namespace dbcompiler {
 
 /**
- * @brief Accounts for delivery work not ordered on the stage's worker streams.
+ * @brief Holds delivery work that a stage defers until its producers' GPU work has completed.
  *
- * Register a context before its first submission, including submissions that might throw. The
- * endpoint or query owns the context and all referenced buffers until wait() or drain() returns.
- * Registration and deferred publication support concurrent sink workers. Waiting starts only
- * after workers and finalization finish, and delivery must progress without downstream operators.
+ * Producers register deliveries while a stage runs. Once the stage's workers have finished and
+ * their GPU work has completed, the coordinator calls `wait()` to run the deliveries before the
+ * next stage starts, or `drain()` to discard them on failure.
  */
 class StageCompletion {
  public:
-  void register_context(TransferContext const& context)
-  {
-    std::lock_guard const lock{mutex_};
-    if (std::find(contexts_.begin(), contexts_.end(), &context) == contexts_.end()) {
-      contexts_.push_back(&context);
-    }
-  }
-
-  /// Runs after producer GPU completion. A callback must register its context before submitting.
+  /**
+   * @brief Registers a delivery to run when the stage completes.
+   *
+   * Sink workers may call this concurrently. The delivery runs before any downstream operator
+   * exists, so it must complete without them.
+   */
   void defer_delivery(std::function<void()> delivery)
   {
     std::lock_guard const lock{mutex_};
     deliveries_.push_back(std::move(delivery));
   }
 
-  /// Publishes deferred deliveries, then waits for every registered context. Reports the first
-  /// error.
+  /**
+   * @brief Runs the deferred deliveries in registration order.
+   *
+   * The caller must ensure that no worker can still call `defer_delivery()` and that all producer
+   * GPU work for the stage has completed. The first failing delivery propagates its exception,
+   * and the remaining deliveries are discarded.
+   */
   void wait()
   {
     std::vector<std::function<void()>> deliveries;
     deliveries.swap(deliveries_);
-    std::exception_ptr error;
-    try {
-      for (auto const& deliver : deliveries) {
-        deliver();
-      }
-    } catch (...) {
-      error = std::current_exception();
+    for (auto const& deliver : deliveries) {
+      deliver();
     }
-    // Even a failed checkpoint or submission may leave copies in flight. Drain every context
-    // before allowing endpoint destruction, preserving the original failure.
-    for (TransferContext const* context : contexts_) {
-      try {
-        context->completion()->wait();
-      } catch (...) {
-        if (!error) { error = std::current_exception(); }
-        try {
-          context->synchronize();
-        } catch (...) {
-        }
-      }
-    }
-    contexts_.clear();
-    if (error) { std::rethrow_exception(error); }
   }
 
-  /// Failure cleanup skips unpublished deliveries and drains even partially submitted transfers.
-  void drain() noexcept
-  {
-    deliveries_.clear();
-    for (TransferContext const* context : contexts_) {
-      try {
-        context->synchronize();
-      } catch (...) {
-      }
-    }
-    contexts_.clear();
-  }
+  /**
+   * @brief Discards the deferred deliveries without running them, for failure cleanup.
+   *
+   * The caller must ensure that no worker can still call `defer_delivery()`.
+   */
+  void drain() noexcept { deliveries_.clear(); }
 
  private:
   std::mutex mutex_;
-  std::vector<TransferContext const*> contexts_;
   std::vector<std::function<void()>> deliveries_;
 };
 

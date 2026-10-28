@@ -29,6 +29,19 @@ cmake --build build -j
 
 This also builds `build/parquet_writer`, which converts standard Parquet files to the NVCOMP-Parquet format consumed by the Parquet scan.
 
+## Building with the NIXL Transport
+
+The NIXL transport reads buffers that belong to other processes and is the groundwork for multi-node execution. NIXL is not packaged for conda, so `scripts/build_nixl.sh` builds it from source against the environment's UCX and installs it into `$CONDA_PREFIX/nixl`, which is where CMake looks by default. The build takes a few minutes and needs network access to fetch NIXL:
+
+```bash
+conda activate dbcompiler
+scripts/build_nixl.sh
+cmake -S . -B build -DDBCOMPILER_ENABLE_NIXL=ON
+cmake --build build -j
+```
+
+`--cuda-arch 120` limits NIXL's device code to one GPU architecture and shortens the build. On a node with AWS EFA, add `--libfabric /opt/amazon/efa` to also build the LIBFABRIC backend against the EFA installer's libfabric. Pass `-DDBCOMPILER_NIXL_ROOT=<prefix>` to CMake if NIXL was installed elsewhere with `--prefix`. The script replaces its installation directory on every run, so it accepts only a missing or empty directory, or one it installed into before.
+
 ## Converting a Dataset to NVCOMP-Parquet
 
 Run the conversion script from the project root after building with NVCOMP-Parquet support. It converts every Parquet file in the input dataset while preserving the original file names in a separate output directory.

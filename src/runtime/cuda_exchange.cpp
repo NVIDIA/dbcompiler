@@ -15,7 +15,6 @@
 #include "stage_completion.hpp"
 
 #include <dbcompiler/error.hpp>
-#include <dbcompiler/runtime/cuda_transport.hpp>
 #include <dbcompiler/utilities/device.hpp>
 
 #include <algorithm>
@@ -207,10 +206,7 @@ class CUDAExchangeRuntime::Impl {
       ExchangeDeliveryClass delivery;
     };
 
-    Input(CUDAExchangeResource receiver, BufferTransport const& transport)
-      : receiver_{receiver}, transport_{transport}
-    {
-    }
+    explicit Input(CUDAExchangeResource receiver) : receiver_{receiver} {}
 
     std::unique_ptr<Table> next(cuda::stream_ref stream) override
     {
@@ -225,11 +221,9 @@ class CUDAExchangeRuntime::Impl {
         // outlives the consuming pipeline, so the copy needs ordering only on this worker's
         // stream. The copy allocates on that stream, which therefore also orders its release.
         CUDADeviceGuard const guard{receiver_.device};
-        CUDATransferContext const context{receiver_.device, stream};
-        std::unique_ptr<Table> output =
-          chunk.table->copy(stream, receiver_.mr, transport_, context);
-        output->source_row_range  = chunk.table->source_row_range;
-        output->exchange_chunk_id = chunk_idx;
+        std::unique_ptr<Table> output = chunk.table->copy(stream, receiver_.mr);
+        output->source_row_range      = chunk.table->source_row_range;
+        output->exchange_chunk_id     = chunk_idx;
         return output;
       }
       std::unique_ptr<Table> output = chunk.table->view();
@@ -252,7 +246,6 @@ class CUDAExchangeRuntime::Impl {
     }
 
     CUDAExchangeResource receiver_;
-    BufferTransport const& transport_;
     std::vector<Chunk> chunks_;
     std::atomic<std::size_t> next_{0};
   };
@@ -272,12 +265,8 @@ class CUDAExchangeRuntime::Impl {
   [[nodiscard]] ExchangeDeliveryClass delivery_between(SizeType producer, SizeType receiver) const
   { return delivery_[producer % resources_.size()][receiver % resources_.size()]; }
 
-  [[nodiscard]] BufferTransport const& transport(CUDAExchangeResource const& resource) const
-  { return resource.transport != nullptr ? *resource.transport : fallback_transport_; }
-
   std::vector<CUDAExchangeResource> resources_;
   ExchangeDeliveryMatrix delivery_;
-  CUDATransport fallback_transport_;
   // Non-owning routing directory. Operators own publications and remove their entries on teardown.
   std::map<ExchangeId, std::map<SizeType, Publication*>> publications_;
 };
@@ -316,8 +305,8 @@ std::unique_ptr<ExchangeInput> CUDAExchangeRuntime::make_input(ExchangeId exchan
                                                                SizeType receiver)
 {
   CUDAExchangeResource const& resource = impl_->resources_[receiver % impl_->resources_.size()];
-  auto input           = std::make_unique<Impl::Input>(resource, impl_->transport(resource));
-  auto const producers = impl_->publications_.find(exchange);
+  auto input                           = std::make_unique<Impl::Input>(resource);
+  auto const producers                 = impl_->publications_.find(exchange);
   DBCOMPILER_EXPECTS(producers != impl_->publications_.end(), "Exchange has no live producers");
   for (auto const& [producer, publication] : producers->second) {
     DBCOMPILER_EXPECTS(publication->published_, "Exchange input requested before publication");

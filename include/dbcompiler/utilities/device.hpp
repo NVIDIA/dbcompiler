@@ -15,6 +15,7 @@
 #include <dbcompiler/runtime/memory_location.hpp>
 
 #include <cuda.h>
+#include <cuda/stream_ref>
 
 namespace dbcompiler {
 
@@ -36,6 +37,15 @@ class CUDADeviceGuard {
  private:
   int previous_device_ = 0;
 };
+
+/**
+ * @brief Returns the GPU that runs work enqueued on `stream`.
+ *
+ * A default stream belongs to the calling thread's current GPU.
+ *
+ * @throw CUDAError if CUDA cannot identify the stream.
+ */
+[[nodiscard]] GPUDeviceId stream_device(cuda::stream_ref stream);
 
 /**
  * @brief Returns the maximum shared memory available per streaming multiprocessor.

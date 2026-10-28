@@ -286,3 +286,10 @@ endif()
 add_executable(string_id_mapping_test string_id_mapping_test.cpp)
 target_link_libraries(string_id_mapping_test PRIVATE dbcompiler GTest::gtest_main)
 gtest_discover_tests(string_id_mapping_test WORKING_DIRECTORY ${CMAKE_RUNTIME_OUTPUT_DIRECTORY})
+
+if(DBCOMPILER_ENABLE_NIXL)
+  # Each case starts a peer process from this executable and reads the peer's memory through NIXL.
+  add_executable(nixl_transport_test nixl_transport_test.cpp)
+  target_link_libraries(nixl_transport_test PRIVATE dbcompiler GTest::gtest_main)
+  gtest_discover_tests(nixl_transport_test WORKING_DIRECTORY ${CMAKE_RUNTIME_OUTPUT_DIRECTORY})
+endif()

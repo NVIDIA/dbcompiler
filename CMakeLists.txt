@@ -97,6 +97,22 @@ if(DBCOMPILER_ENABLE_PARQUET)
     INTERFACE_LINK_OPTIONS "LINKER:--exclude-libs,libnvcomp_static.a")
 endif()
 
+# The NIXL buffer transport reads buffers that other processes have registered, for multi-node
+# execution. It is opt-in. scripts/build_nixl.sh builds NIXL from source and installs it under the
+# conda environment, which is where DBCOMPILER_NIXL_ROOT points by default.
+option(DBCOMPILER_ENABLE_NIXL "Build the NIXL buffer transport (requires NIXL 1.5)" OFF)
+set(DBCOMPILER_NIXL_ROOT "$ENV{CONDA_PREFIX}/nixl" CACHE PATH "NIXL installation prefix")
+
+if(DBCOMPILER_ENABLE_NIXL)
+  find_path(NIXL_INCLUDE_DIR nixl.h REQUIRED PATHS "${DBCOMPILER_NIXL_ROOT}/include"
+            NO_DEFAULT_PATH)
+  find_library(NIXL_LIB nixl REQUIRED PATHS "${DBCOMPILER_NIXL_ROOT}/lib" NO_DEFAULT_PATH)
+  # The descriptor list classes of NIXL's agent API live in a companion library.
+  find_library(NIXL_BUILD_LIB nixl_build REQUIRED PATHS "${DBCOMPILER_NIXL_ROOT}/lib"
+               NO_DEFAULT_PATH)
+  get_filename_component(NIXL_LIBRARY_DIR "${NIXL_LIB}" DIRECTORY)
+endif()
+
 # LLVM version is pinned to match the bitcode format libNVVM accepts. Bumping LLVM here
 # without confirming the installed libNVVM accepts the new bitcode version will break IR
 # compatibility at runtime even when the C++ build succeeds.
@@ -155,8 +171,15 @@ if(DBCOMPILER_ENABLE_PARQUET)
     src/operator/parquet_scan/parquet_scan.cpp)
 endif()
 
+# NIXL-only sources; empty when the transport is disabled.
+set(dbcompiler_nixl_sources "")
+if(DBCOMPILER_ENABLE_NIXL)
+  list(APPEND dbcompiler_nixl_sources src/runtime/nixl_transport.cpp)
+endif()
+
 add_library(dbcompiler
   ${dbcompiler_parquet_sources}
+  ${dbcompiler_nixl_sources}
   src/catalog.cpp
   src/codegen/access_plan.cpp
   src/codegen/fragment_builder.cpp
@@ -298,6 +321,16 @@ if(DBCOMPILER_ENABLE_PARQUET)
   target_include_directories(parquet_writer BEFORE PRIVATE "${DBCOMPILER_NVCOMP_ROOT}/include")
   target_link_libraries(parquet_writer PRIVATE dbcompiler thrift::thrift dbcompiler_nvcomp
                                                Snappy::snappy)
+endif()
+if(DBCOMPILER_ENABLE_NIXL)
+  # PUBLIC so that tests can compile their NIXL code paths behind `#ifdef DBCOMPILER_ENABLE_NIXL`.
+  # NIXL's own headers stay private to the transport's source file.
+  target_compile_definitions(dbcompiler PUBLIC DBCOMPILER_ENABLE_NIXL)
+  target_include_directories(dbcompiler SYSTEM PRIVATE "${NIXL_INCLUDE_DIR}")
+  target_link_libraries(dbcompiler PRIVATE ${NIXL_LIB} ${NIXL_BUILD_LIB})
+  # libnixl needs further libraries from its own directory. The conda toolchain's linker does not
+  # search a library's RPATH for them, so every consumer names the directory explicitly.
+  target_link_options(dbcompiler INTERFACE "LINKER:-rpath-link,${NIXL_LIBRARY_DIR}")
 endif()
 target_link_libraries(dbcompiler
   PUBLIC rmm::rmm cudf::cudf CUDA::cudart

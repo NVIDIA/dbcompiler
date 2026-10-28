@@ -95,13 +95,12 @@ struct RunContext {
   /// Cache pins keeping buffers referenced by retained endpoint storage alive.
   CachedColumnPinSet* escaping_cache_pins;
   /// Local work for this source, owned by the query run.
-  ScanWork const* scan_work        = nullptr;
-  io::IOCache* io_cache            = nullptr;
-  BufferTransport const* transport = nullptr;
+  ScanWork const* scan_work = nullptr;
+  io::IOCache* io_cache     = nullptr;
   PipelineEndpointId endpoint{0, 0};
   SizeType num_instances       = 1;
   SizeType num_hash_partitions = 1;
-  /// Register off-stream transfers before submission. Their owners survive the stage barrier.
+  /// Barrier of this stage, which runs deferred delivery work after the producers complete.
   StageCompletion* stage_completion = nullptr;
   ExchangeRuntime* exchange_runtime = nullptr;
 };

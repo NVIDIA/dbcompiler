@@ -24,12 +24,11 @@
 #include <cstddef>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <span>
 #include <vector>
 
 namespace dbcompiler {
-
-class BufferTransport;
 
 /**
  * @brief Selects the allocator behind a GPU runtime's device memory pool.
@@ -52,8 +51,8 @@ struct GPURuntimeOptions {
  *
  * One query at a time borrows a runtime. Its workers may execute concurrently on separate streams.
  * Other GPU runtimes operate independently. Queries own their operators, while this runtime owns
- * the pool, input cache, streams, events, and workers and shares a transport with its runtime
- * group. Resource accessors borrow these objects and require selecting device() before CUDA work.
+ * the pool, input cache, streams, events, and workers. Resource accessors borrow these objects and
+ * require selecting device() before CUDA work.
  * Construction, synchronization, and destruction select the device themselves and restore the
  * caller's selection.
  */
@@ -62,9 +61,9 @@ class GPURuntime {
   /**
    * @brief Creates a runtime for one GPU that uses an existing host runtime.
    *
-   * Most callers use `create_group`, which also creates the host runtimes and uses a shared
-   * transport over every device in the group. A runtime created here works only on its own: it
-   * cannot copy to or from other GPUs or join a multi-GPU execution.
+   * Most callers use `create_group`, which also creates the host runtimes and lets every GPU in
+   * the group access every runtime's pool. A runtime created here forms a group of its own: it
+   * cannot join a multi-GPU execution, and other GPUs cannot read a CUDA async pool it owns.
    *
    * @param[in] device       GPU to manage.
    * @param[in] options      Device pool and input cache budgets.
@@ -89,7 +88,7 @@ class GPURuntime {
    * Validates mutual peer capability and identical GPU models before allocating any pools. Creates
    * one host runtime for each CPU NUMA node nearest a selected GPU, shared by the GPUs near that
    * node. A GPU whose nearest node is unknown gets no host runtime. Enables access to every
-   * runtime pool from every selected device and shares one transport.
+   * runtime pool from every selected device.
    *
    * @param[in] devices      Distinct GPUs to manage. A single GPU is a valid group.
    * @param[in] options      Device budgets, applied separately to each GPU.
@@ -109,11 +108,17 @@ class GPURuntime {
   { return host_runtime_; }
   [[nodiscard]] cuda::stream_ref stream() const;
   [[nodiscard]] rmm::device_async_resource_ref mr() const;
+  /// The single CUDA allocation behind the fixed-size RMM pool, or no value with a CUDA async
+  /// pool. Every allocation from mr() lies inside it, so a network transport can register the
+  /// whole pool once instead of registering each buffer. NIXL transport in this repo does not
+  /// support the CUDA async pool.
+  [[nodiscard]] std::optional<std::span<std::byte>> pool_allocation() const;
   [[nodiscard]] DeviceInputCache* input_cache() const;
   [[nodiscard]] DeviceInputCacheStats cache_stats() const;
   [[nodiscard]] ExecutionWorkers& workers() const;
-  /// Shared CUDA transport for the enabled group. It borrows buffers and worker streams.
-  [[nodiscard]] BufferTransport const& transport() const { return *transport_; }
+  /// GPUs that can access this runtime's pool, including its own. Every runtime from one
+  /// `create_group` call lists all of that call's GPUs, in the order given to it.
+  [[nodiscard]] std::span<GPUDeviceId const> group_devices() const { return group_devices_; }
 
   /// Holds the runtime's query slot through construction, execution, and finalization.
   [[nodiscard]] std::unique_lock<std::mutex> acquire_execution() const;
@@ -125,7 +130,7 @@ class GPURuntime {
   GPUDeviceId device_;
   std::shared_ptr<NumaNodeRuntime> host_runtime_;
   std::unique_ptr<Impl> impl_;
-  std::shared_ptr<BufferTransport> transport_;
+  std::vector<GPUDeviceId> group_devices_;
 };
 
 }  // namespace dbcompiler

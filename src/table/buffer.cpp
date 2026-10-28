@@ -13,6 +13,7 @@
 #include <dbcompiler/error.hpp>
 #include <dbcompiler/runtime/cuda_transport.hpp>
 #include <dbcompiler/table/buffer.hpp>
+#include <dbcompiler/utilities/cuda_event.hpp>
 #include <dbcompiler/utilities/device.hpp>
 
 #include <utility>
@@ -91,48 +92,34 @@ Buffer Buffer::slice(std::size_t offset, std::size_t bytes) const
 Buffer Buffer::copy(cuda::stream_ref stream, rmm::device_async_resource_ref mr) const
 {
   if (empty()) { return {}; }
-  CUDATransport const transport;
-  CUDATransferContext const context{stream};
-  return copy(stream, mr, transport, context);
-}
-
-Buffer Buffer::copy(cuda::stream_ref stream,
-                    rmm::device_async_resource_ref mr,
-                    BufferTransport const& transport,
-                    TransferContext const& context) const
-{
-  if (empty()) { return {}; }
   Buffer destination{std::make_unique<rmm::device_buffer>(size_, stream, mr)};
-  BufferCopy const request{
-    {{data_, size_, location_}, 0, size_},
-    {{destination.data(), destination.size(), destination.location()}, 0, size_}};
-  try {
-    transport.copy_async(std::span{&request, 1}, context);
-  } catch (...) {
-    // This frame owns the destination. Drain a partially submitted copy before releasing it.
-    try {
-      context.synchronize();
-    } catch (...) {
-    }
-    throw;
-  }
+  copy_buffers_async({data_, size_, location_},
+                     0,
+                     {destination.data(), destination.size(), destination.location()},
+                     0,
+                     size_,
+                     stream);
   return destination;
 }
 
 void Buffer::order_release_after(cuda::stream_ref stream)
 {
   if (!storage_ || empty()) { return; }
-  CUDATransferContext const reader{stream};
+  GPUDeviceId const reader = stream_device(stream);
   if (location_.kind() == MemoryLocation::Kind::host) {
     // Host resources may deallocate synchronously or bind free-list events to the allocating GPU.
     // Catalog and cache input views take the borrowed path and do not synchronize here.
-    reader.synchronize();
-  } else if (location_.device_id() == reader.device()) {
+    stream.sync();
+  } else if (location_.device_id() == reader) {
     storage_->set_stream(stream);
   } else {
-    auto completed = reader.completion();
-    CUDATransferContext const owner{*location_.device_id(), storage_->stream()};
-    owner.wait_on(*completed);
+    // Release on the allocating GPU's stream after it waits for the reads on `stream`. Select the
+    // owner for the wait, because a default stream handle refers to the current GPU's stream.
+    CUDADeviceGuard const reader_guard{reader};
+    CudaEvent const reads_done;
+    reads_done.record(stream);
+    CUDADeviceGuard const owner_guard{*location_.device_id()};
+    reads_done.stream_wait(storage_->stream());
   }
 }
 

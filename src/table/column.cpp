@@ -328,15 +328,13 @@ void Column::gather_varlen_dense(cuda::stream_ref stream, rmm::device_async_reso
 void Column::relocate_buffers_to_gpu(GPUDeviceId target,
                                      cuda::stream_ref stream,
                                      rmm::device_async_resource_ref mr,
-                                     BufferMask buffers,
-                                     BufferTransport const& transport,
-                                     TransferContext const& context)
+                                     BufferMask buffers)
 {
   DBCOMPILER_EXPECTS((buffers & pos_list_buffer) == 0,
                      "Column::relocate_buffers_to_gpu: Table must handle shared position lists");
   auto relocate_buffer = [&](Buffer& buffer) {
     if (buffer.empty() || buffer.location() == MemoryLocation::device(target)) { return; }
-    Buffer copied = buffer.copy(stream, mr, transport, context);
+    Buffer copied = buffer.copy(stream, mr);
     DBCOMPILER_EXPECTS(copied.location() == MemoryLocation::device(target),
                        "Column::relocate_buffers_to_gpu: destination resource is on the wrong GPU");
     buffer.order_release_after(stream);

@@ -25,6 +25,14 @@ dependencies:
   - thrift-compiler
   - snappy
   - libboost-headers
+  # Build inputs for NIXL (scripts/build_nixl.sh). The CUDA 13 build of UCX carries the CUDA
+  # transports. NIXL always builds its Python bindings, so it needs pybind11. libfabric is
+  # deliberately absent: on EFA nodes NIXL links the EFA installer's libfabric instead.
+  - ucx=1.22
+  - libhwloc
+  - meson
+  - pkg-config
+  - pybind11
   - llvmdev=21.1.0
   # The CPU backend compiles its host kernels to bitcode with clang and links that bitcode into
   # the LLVM above at runtime. LLVM's bitcode reader accepts only bitcode from the same or an older

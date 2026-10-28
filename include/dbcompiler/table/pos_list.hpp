@@ -163,12 +163,6 @@ class PositionList {
   [[nodiscard]] std::shared_ptr<PositionList> copy(cuda::stream_ref stream,
                                                    rmm::device_async_resource_ref mr) const;
 
-  /// Deep-copies through the selected transport. The caller retains sources through completion.
-  [[nodiscard]] std::shared_ptr<PositionList> copy(cuda::stream_ref stream,
-                                                   rmm::device_async_resource_ref mr,
-                                                   BufferTransport const& transport,
-                                                   TransferContext const& context) const;
-
   /**
    * @brief Restores the indices to something that can be gathered through, if they are not already.
    *

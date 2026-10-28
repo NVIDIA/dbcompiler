@@ -13,7 +13,6 @@
 #include <dbcompiler/compression/compression.hpp>
 #include <dbcompiler/error.hpp>
 #include <dbcompiler/plan/tma_preload.hpp>
-#include <dbcompiler/runtime/cuda_transport.hpp>
 #include <dbcompiler/table/pos_list.hpp>
 #include <dbcompiler/table/table.hpp>
 #include <dbcompiler/utilities/helper.hpp>
@@ -39,22 +38,20 @@ std::shared_ptr<PositionList> copy_pos_list(
   std::shared_ptr<PositionList> const& pos_list,
   std::unordered_map<PositionList const*, std::shared_ptr<PositionList>>& copied_by_original,
   cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr,
-  BufferTransport const& transport,
-  TransferContext const& context)
+  rmm::device_async_resource_ref mr)
 {
   if (pos_list == nullptr) { return nullptr; }
   auto const it = copied_by_original.find(pos_list.get());
   if (it != copied_by_original.end()) { return it->second; }
 
-  std::shared_ptr<PositionList> copied = pos_list->copy(stream, mr, transport, context);
+  std::shared_ptr<PositionList> copied = pos_list->copy(stream, mr);
   try {
     copied_by_original.emplace(pos_list.get(), copied);
     return copied;
   } catch (...) {
     // Keep the completed copy alive while draining if insertion allocates and fails.
     try {
-      context.synchronize();
+      stream.sync();
     } catch (...) {
     }
     throw;
@@ -367,16 +364,6 @@ std::unique_ptr<Table> Table::view(SizeType start_idx,
 
 std::unique_ptr<Table> Table::copy(cuda::stream_ref stream, rmm::device_async_resource_ref mr) const
 {
-  CUDATransport const transport;
-  CUDATransferContext const context{stream};
-  return copy(stream, mr, transport, context);
-}
-
-std::unique_ptr<Table> Table::copy(cuda::stream_ref stream,
-                                   rmm::device_async_resource_ref mr,
-                                   BufferTransport const& transport,
-                                   TransferContext const& context) const
-{
   std::vector<std::unique_ptr<Column>> copied_columns;
   copied_columns.reserve(columns_.size());
   std::unordered_map<PositionList const*, std::shared_ptr<PositionList>> copied_pos_lists;
@@ -396,11 +383,10 @@ std::unique_ptr<Table> Table::copy(cuda::stream_ref stream,
       Buffer copied_varlen;
       std::unique_ptr<Column> copied_column;
       try {
-        pos_list =
-          copy_pos_list(column->pos_list(), copied_pos_lists, stream, mr, transport, context);
-        data            = column->data_sequence().copy(stream, mr, transport, context);
-        copied_validity = validity.copy(stream, mr, transport, context);
-        copied_varlen   = varlen.copy(stream, mr, transport, context);
+        pos_list        = copy_pos_list(column->pos_list(), copied_pos_lists, stream, mr);
+        data            = column->data_sequence().copy(stream, mr);
+        copied_validity = validity.copy(stream, mr);
+        copied_varlen   = varlen.copy(stream, mr);
         copied_column   = std::make_unique<Column>(column->type(),
                                                    column->num_rows(),
                                                    std::move(data),
@@ -408,9 +394,9 @@ std::unique_ptr<Table> Table::copy(cuda::stream_ref stream,
                                                    std::move(copied_varlen),
                                                    std::move(pos_list));
       } catch (...) {
-        // Keep this column's completed destinations alive while its context drains.
+        // Keep this column's completed destinations alive while the stream drains.
         try {
-          context.synchronize();
+          stream.sync();
         } catch (...) {
         }
         throw;
@@ -418,10 +404,10 @@ std::unique_ptr<Table> Table::copy(cuda::stream_ref stream,
       copied_columns.push_back(std::move(copied_column));
     }
   } catch (...) {
-    // Earlier columns may have transfers in flight. Keep their destinations alive until the
-    // context drains, preserving the original allocation or submission failure.
+    // Earlier columns may have copies in flight. Keep their destinations alive until the stream
+    // drains, preserving the original allocation or submission failure.
     try {
-      context.synchronize();
+      stream.sync();
     } catch (...) {
     }
     throw;
@@ -432,9 +418,7 @@ std::unique_ptr<Table> Table::copy(cuda::stream_ref stream,
 void Table::relocate_to_gpu(std::span<BufferRelocationRequest const> requests,
                             GPUDeviceId target,
                             cuda::stream_ref stream,
-                            rmm::device_async_resource_ref mr,
-                            BufferTransport const& transport,
-                            TransferContext const& context)
+                            rmm::device_async_resource_ref mr)
 {
   for (BufferRelocationRequest const& request : requests) {
     DBCOMPILER_EXPECTS(request.column_idx < num_columns(),
@@ -450,7 +434,7 @@ void Table::relocate_to_gpu(std::span<BufferRelocationRequest const> requests,
     Column* selected = column(request.column_idx);
     BufferMask const without_positions =
       static_cast<BufferMask>(request.buffers & ~pos_list_buffer);
-    selected->relocate_buffers_to_gpu(target, stream, mr, without_positions, transport, context);
+    selected->relocate_buffers_to_gpu(target, stream, mr, without_positions);
     std::shared_ptr<PositionList> positions = selected->pos_list();
     if ((request.buffers & pos_list_buffer) == 0 || !positions || positions->byte_size() == 0 ||
         positions->location() == MemoryLocation::device(target)) {
@@ -458,7 +442,7 @@ void Table::relocate_to_gpu(std::span<BufferRelocationRequest const> requests,
     }
     auto& copied = copied_positions[positions.get()];
     if (!copied) {
-      copied = positions->copy(stream, mr, transport, context);
+      copied = positions->copy(stream, mr);
       DBCOMPILER_EXPECTS(copied->location() == MemoryLocation::device(target),
                          "Table::relocate_to_gpu: destination resource is not on the target GPU");
       positions->order_release_after(stream);

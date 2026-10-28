@@ -168,6 +168,13 @@ class NVCompError : public std::runtime_error {
 };
 
 /**
+ * @brief Exception thrown when NIXL rejects a registration, metadata exchange, or transfer.
+ */
+class NIXLError : public std::runtime_error {
+  using std::runtime_error::runtime_error;
+};
+
+/**
  * @brief Exception thrown for operating system or runtime environment failures.
  */
 class SystemError : public std::runtime_error {

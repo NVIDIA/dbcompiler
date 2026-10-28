@@ -27,7 +27,6 @@
 #include <dbcompiler/plan/semi_join.hpp>
 #include <dbcompiler/plan/sort.hpp>
 #include <dbcompiler/plan/table_scan.hpp>
-#include <dbcompiler/runtime/cuda_transport.hpp>
 #include <dbcompiler/runtime/gpu_runtime.hpp>
 #include <dbcompiler/runtime/jit_compile_service.hpp>
 #include <dbcompiler/utilities/device.hpp>
@@ -38,7 +37,6 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
-#include <chrono>
 #include <cstring>
 #include <functional>
 #include <future>
@@ -46,11 +44,9 @@
 #include <numeric>
 #include <optional>
 #include <string>
-#include <thread>
 
 namespace {
 using namespace dbcompiler;
-using namespace std::chrono_literals;
 
 constexpr std::array delivery_classes{ExchangeDeliveryClass::borrow, ExchangeDeliveryClass::copy};
 
@@ -74,31 +70,6 @@ class ObservedExchange : public ExchangeRuntime {
   CUDAExchangeRuntime cuda;
   int inputs = 0;
   std::function<void()> before_input;
-};
-
-class ObservedTransport : public BufferTransport {
- public:
-  void copy_async(std::span<BufferCopy const> copies, TransferContext const& context) const override
-  {
-    int const submission     = ++submissions;
-    auto const& cuda_context = dynamic_cast<CUDATransferContext const&>(context);
-    if (delay && submission == 1) {
-      DBCOMPILER_CUDA_TRY(cudaLaunchHostFunc(
-        cuda_context.stream().get(),
-        [](void* state) {
-          std::this_thread::sleep_for(75ms);
-          static_cast<ObservedTransport*>(state)->delayed_work_finished.store(true);
-        },
-        const_cast<ObservedTransport*>(this)));
-    }
-    cuda.copy_async(copies, context);
-    if (submission == fail_at) { throw LogicError{"injected exchange transfer failure"}; }
-  }
-  CUDATransport cuda;
-  mutable std::atomic<int> submissions{0};
-  mutable std::atomic<bool> delayed_work_finished{false};
-  bool delay  = false;
-  int fail_at = -1;
 };
 
 // Runs on the first `num_gpus` GPUs. Instances map round-robin onto them, so a one-GPU fixture
@@ -134,12 +105,11 @@ class ExchangeFixture : public ::testing::Test {
     runtimes.clear();
     DBCOMPILER_CUDA_TRY(cudaSetDevice(previous_device));
   }
-  std::vector<CUDAExchangeResource> delivery_resources(BufferTransport const* transport = nullptr)
+  std::vector<CUDAExchangeResource> delivery_resources()
   {
     std::vector<CUDAExchangeResource> resources;
     for (auto const& runtime : runtimes) {
-      resources.push_back(
-        {runtime->device(), runtime->mr(), transport ? transport : &runtime->transport()});
+      resources.push_back({runtime->device(), runtime->mr()});
     }
     return resources;
   }
@@ -190,7 +160,6 @@ class ExchangeFixture : public ::testing::Test {
                              SizeType instances                            = 2,
                              SizeType threads                              = 4,
                              std::optional<ExchangeDeliveryClass> delivery = std::nullopt,
-                             BufferTransport const* transport              = nullptr,
                              ExchangeLayout layout = ExchangeLayout::preserve)
   {
     ExecuteOptions options;
@@ -211,8 +180,7 @@ class ExchangeFixture : public ::testing::Test {
                            runtime->host_runtime()->cpus(),
                            {},
                            runtime->input_cache(),
-                           nullptr,
-                           transport != nullptr ? transport : &runtime->transport()});
+                           nullptr});
     }
     return execute_pipeline_stages(pipelines,
                                    make_stages(pipelines),
@@ -236,7 +204,7 @@ class ExchangeFixture : public ::testing::Test {
     return values;
   }
   void expect_split_ranges_alias_or_copy();
-  void expect_copies_inside_consuming_stage();
+  void expect_copying_inputs_deliver_every_chunk();
   void expect_private_positions_and_rejected_copies();
   void expect_concurrent_workers_emit_every_chunk_once(ExchangeDeliveryClass delivery);
   void expect_replicated_semi_join();
@@ -537,43 +505,20 @@ void ExchangeFixture::expect_split_ranges_alias_or_copy()
   }
 }
 
-TEST_F(ExchangeTest, CopyingInputsCopyInsideTheConsumingStageAndReportTransferFailures)
-{ expect_copies_inside_consuming_stage(); }
+TEST_F(ExchangeTest, CopyingInputsDeliverEveryChunk)
+{ expect_copying_inputs_deliver_every_chunk(); }
 
-TEST_F(SingleGPUExchangeTest, CopyingInputsCopyInsideTheConsumingStageAndReportTransferFailures)
-{ expect_copies_inside_consuming_stage(); }
+TEST_F(SingleGPUExchangeTest, CopyingInputsDeliverEveryChunk)
+{ expect_copying_inputs_deliver_every_chunk(); }
 
-void ExchangeFixture::expect_copies_inside_consuming_stage()
+void ExchangeFixture::expect_copying_inputs_deliver_every_chunk()
 {
   Catalog input  = catalog();
   auto pipelines = broadcast_gather(input);
-  ObservedTransport transport;
-  transport.delay = true;
-  ObservedExchange exchange{delivery_resources(&transport), ExchangeDeliveryClass::copy};
-  // Nothing is copied at the broadcast's barrier. Every copy runs later, inside a consumer's
-  // next() call. Only the first input is certain to exist before any consumer starts copying,
-  // because each GPU starts its workers as soon as it has built its own inputs.
-  std::vector<int> submissions_before_input;
-  exchange.before_input = [&] { submissions_before_input.push_back(transport.submissions.load()); };
-  auto result           = run(pipelines, input, &exchange);
-  ASSERT_EQ(submissions_before_input.size(), 3);
-  EXPECT_EQ(submissions_before_input[0], 0);
-  EXPECT_GT(submissions_before_input[2], 0);
-  EXPECT_GT(transport.submissions.load(), submissions_before_input[2]);
-  EXPECT_TRUE(transport.delayed_work_finished.load());
+  ObservedExchange exchange{delivery_resources(), ExchangeDeliveryClass::copy};
+  auto result = run(pipelines, input, &exchange);
+  EXPECT_EQ(exchange.inputs, 3);
   EXPECT_EQ(read(*result).size(), 24);
-
-  transport.submissions           = 0;
-  transport.delayed_work_finished = false;
-  transport.fail_at               = 2;
-  ObservedExchange failed{delivery_resources(&transport), ExchangeDeliveryClass::copy};
-  EXPECT_THROW((void)run(pipelines, input, &failed), LogicError);
-  EXPECT_GT(failed.inputs, 0);
-  EXPECT_TRUE(transport.delayed_work_finished.load());
-
-  transport.fail_at = -1;
-  ObservedExchange recovered{delivery_resources(&transport), ExchangeDeliveryClass::copy};
-  EXPECT_EQ(run(pipelines, input, &recovered)->num_rows(), 24);
 }
 
 TEST_F(ExchangeTest, ConcurrentPublicationAndReceiverWorkersEmitEveryChunkOnce)
@@ -925,8 +870,7 @@ TEST_F(SingleGPUExchangeTest, CopyingReceiverCopiesInsideNextIntoItsOwnStorage)
 {
   auto const& runtime = runtimes[0];
   CUDADeviceGuard guard{runtime->device()};
-  ObservedTransport transport;
-  CUDAExchangeRuntime exchange{delivery_resources(&transport), ExchangeDeliveryClass::copy};
+  CUDAExchangeRuntime exchange{delivery_resources(), ExchangeDeliveryClass::copy};
   StageCompletion completion;
   std::array receivers{SizeType{0}, SizeType{1}};
   auto publication              = exchange.make_publication(3, 0, receivers, completion);
@@ -936,16 +880,12 @@ TEST_F(SingleGPUExchangeTest, CopyingReceiverCopiesInsideNextIntoItsOwnStorage)
   publication->append_to_all(std::move(chunk), runtime->stream(), runtime->mr());
   publication->finish();
   completion.wait();
-  EXPECT_EQ(transport.submissions.load(), 0);
 
-  int previous_submissions = 0;
   std::vector<std::unique_ptr<Table>> copies;
   for (SizeType receiver : receivers) {
     auto input                      = exchange.make_input(3, receiver);
     std::unique_ptr<Table> received = input->next(runtime->stream());
     ASSERT_NE(received, nullptr);
-    EXPECT_GT(transport.submissions.load(), previous_submissions);
-    previous_submissions = transport.submissions.load();
     EXPECT_TRUE(received->column(0)->owns_data());
     EXPECT_NE(received->column(0)->data(), source_data);
     EXPECT_EQ(received->column(0)->data_location(), MemoryLocation::device(GPUDeviceId{0}));
@@ -1042,20 +982,15 @@ TEST_F(SingleGPUExchangeTest, RunOptionForcesDeliveryThatThePlanLayoutAllows)
         std::optional{ExchangeDeliveryClass::borrow},
         std::optional{ExchangeDeliveryClass::copy}}) {
     SCOPED_TRACE(delivery.has_value() ? static_cast<int>(*delivery) : -1);
-    ObservedTransport transport;
     std::unique_ptr<Table> result =
-      run(dense, input, nullptr, 3, 2, delivery, &transport, ExchangeLayout::dense);
+      run(dense, input, nullptr, 3, 2, delivery, ExchangeLayout::dense);
     EXPECT_EQ(read(*result), expected);
-    // Every receiver shares the producer's GPU, so only a forced copy moves bytes.
-    EXPECT_EQ(transport.submissions.load() > 0, delivery == ExchangeDeliveryClass::copy);
   }
 
   // A plan that keeps its exchange shapes borrows by default and refuses a forced copy.
   auto preserve = broadcast_gather(input);
-  ObservedTransport transport;
-  EXPECT_EQ(read(*run(preserve, input, nullptr, 3, 2, std::nullopt, &transport)), expected);
-  EXPECT_EQ(transport.submissions.load(), 0);
-  EXPECT_THROW((void)run(preserve, input, nullptr, 3, 2, ExchangeDeliveryClass::copy, &transport),
+  EXPECT_EQ(read(*run(preserve, input, nullptr, 3, 2, std::nullopt)), expected);
+  EXPECT_THROW((void)run(preserve, input, nullptr, 3, 2, ExchangeDeliveryClass::copy),
                NotImplementedError);
 }
 
@@ -1092,8 +1027,7 @@ TEST_F(SingleGPUExchangeTest, DenseLayoutResolvesPositionListsBeforeGather)
   compile(dense);
   for (ExchangeDeliveryClass const delivery : delivery_classes) {
     SCOPED_TRACE(static_cast<int>(delivery));
-    EXPECT_EQ(read(*run(dense, input, nullptr, 2, 2, delivery, nullptr, ExchangeLayout::dense)),
-              expected);
+    EXPECT_EQ(read(*run(dense, input, nullptr, 2, 2, delivery, ExchangeLayout::dense)), expected);
   }
 }
 
@@ -1127,8 +1061,8 @@ TEST_F(SingleGPUExchangeTest, DenseLayoutCopiesOnlyTheRowsOfManySmallJoinChunks)
                                               std::vector<std::shared_ptr<Expression const>>{key});
   auto pipelines = PlanLowering{input, ExchangeLayout::dense}.lower(GatherNode{join});
   compile(pipelines);
-  std::unique_ptr<Table> result = run(
-    pipelines, input, nullptr, 2, 2, ExchangeDeliveryClass::copy, nullptr, ExchangeLayout::dense);
+  std::unique_ptr<Table> result =
+    run(pipelines, input, nullptr, 2, 2, ExchangeDeliveryClass::copy, ExchangeLayout::dense);
   ASSERT_EQ(result->num_columns(), 2);
   EXPECT_EQ(read(*result), expected);
 }

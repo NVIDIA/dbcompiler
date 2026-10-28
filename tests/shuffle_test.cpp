@@ -156,7 +156,7 @@ class ShuffleFixture : public ::testing::Test {
   {
     std::vector<CUDAExchangeResource> resources;
     for (std::shared_ptr<GPURuntime> const& runtime : runtimes_) {
-      resources.push_back({runtime->device(), runtime->mr(), &runtime->transport()});
+      resources.push_back({runtime->device(), runtime->mr()});
     }
     return resources;
   }
@@ -185,8 +185,7 @@ class ShuffleFixture : public ::testing::Test {
                            runtime->host_runtime()->cpus(),
                            {},
                            runtime->input_cache(),
-                           nullptr,
-                           &runtime->transport()});
+                           nullptr});
     }
     CUDAExchangeRuntime exchange{delivery_resources(), delivery};
     return execute_pipeline_stages(pipelines,

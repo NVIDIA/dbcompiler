@@ -43,6 +43,7 @@ reference_relative_tolerance = Decimal("0.01")
 reference_absolute_tolerance = Decimal("0.01")
 supported_plans = ("single-gpu", "multi-gpu")
 multi_gpu_query_numbers = tuple(range(1, 23))
+supported_exchange_deliveries = ("borrow", "copy")
 supported_input_locations = ("device", "host", "cache", "file")
 supported_compressions = ("plain", "compressed")
 supported_probe_filter_modes = ("filter", "residual")
@@ -630,6 +631,110 @@ def _positive_int(text: str) -> int:
     return value
 
 
+def add_execution_arguments(parser: argparse.ArgumentParser) -> None:
+    """Add the options that select the plan family, the GPUs, and the parallelism of a run.
+
+    The parsed values are checked by ``validate_execution_options`` and keep their option names:
+    ``plan``, ``gpus``, ``num_instances``, ``num_threads``, and ``exchange_delivery``.
+    """
+    parser.add_argument(
+        "--plan",
+        choices=supported_plans,
+        default="single-gpu",
+        help=(
+            "Physical plan family (default: single-gpu; multi-gpu supports "
+            + ", ".join(f"Q{query_number}" for query_number in multi_gpu_query_numbers) + ")"
+        ),
+    )
+    parser.add_argument(
+        "--gpus",
+        type=int,
+        nargs="+",
+        metavar="GPU",
+        help=(
+            "Ordered CUDA device IDs for loading and execution (default: current device). "
+            "Selecting several GPUs requires --plan multi-gpu."
+        ),
+    )
+    parser.add_argument(
+        "--num-instances",
+        type=_positive_int,
+        help=(
+            "Parallel pipeline instances, at least the selected GPU count "
+            "(default: number of selected GPUs)"
+        ),
+    )
+    parser.add_argument(
+        "--num-threads",
+        type=_positive_int,
+        default=None,
+        help="Total execution threads including the caller (default: one per selected GPU)",
+    )
+    parser.add_argument(
+        "--exchange-delivery",
+        choices=supported_exchange_deliveries,
+        help=(
+            "Force how exchange receivers obtain chunks from every GPU, including their own "
+            "(default: borrow over NVLink and on the same GPU, copy over PCIe)"
+        ),
+    )
+
+
+def validate_execution_options(
+    plan: str,
+    gpus: Sequence[int] | None,
+    num_instances: int | None,
+    num_threads: int | None,
+    exchange_delivery: str | None,
+) -> None:
+    """Reject a plan family, GPU selection, or parallelism that a TPC-H run cannot execute.
+
+    Checking before loading saves a failed run the cost of loading its input first. ``None`` means
+    the default of ``CompiledQuery.execute``: the current device, and one instance and one thread
+    per selected GPU.
+
+    Raises:
+        ValueError: If the plan family or exchange delivery is unknown, the GPU list is empty,
+            negative, or repeats a device, or the counts provide fewer than one instance or thread
+            per selected GPU.
+        NotImplementedError: If the single-gpu plans are asked to run with several GPUs or
+            instances.
+    """
+    if plan not in supported_plans:
+        raise ValueError(f"unsupported plan {plan!r}; choose one of {supported_plans}")
+    if exchange_delivery is not None and exchange_delivery not in supported_exchange_deliveries:
+        raise ValueError(
+            f"unsupported exchange delivery {exchange_delivery!r}; "
+            f"choose one of {supported_exchange_deliveries}"
+        )
+    if num_threads is not None and num_threads < 1:
+        raise ValueError("num_threads must be at least 1")
+    if num_instances is not None and num_instances < 1:
+        raise ValueError("num_instances must be at least 1")
+    if gpus is not None:
+        if not gpus or any(gpu < 0 for gpu in gpus) or len(set(gpus)) != len(gpus):
+            raise ValueError("gpus must be nonempty, non-negative, and contain no duplicates")
+    gpu_count = len(gpus) if gpus is not None else 1
+    if num_instances is not None and num_instances < gpu_count:
+        raise ValueError("num_instances must provide at least one instance per selected GPU")
+    if plan == "single-gpu" and (gpu_count > 1 or (num_instances or 1) > 1):
+        raise NotImplementedError(
+            "The single-gpu plans require one GPU and one instance; select --plan multi-gpu "
+            "for cooperative execution"
+        )
+    if num_threads is not None and num_threads < gpu_count:
+        raise ValueError("num_threads must provide at least one thread per selected GPU")
+
+
+def exchange_layout_for(exchange_delivery: str | None) -> str | None:
+    """Return the exchange layout to compile with for a forced exchange delivery.
+
+    Copying a chunk to another GPU cannot carry position lists, so forcing ``"copy"`` needs the
+    dense layout. Otherwise ``None`` lets the session's GPUs choose the layout.
+    """
+    return "dense" if exchange_delivery == "copy" else None
+
+
 def parse_cmd_arguments(argv: Sequence[str] | None = None) -> argparse.Namespace:
     """Parse the command line shared by all Python TPC-H queries."""
     registered_queries = sorted(registered_query_factories())
@@ -656,41 +761,7 @@ def parse_cmd_arguments(argv: Sequence[str] | None = None) -> argparse.Namespace
         default=5,
         help="Number of timed executions (default: 5)",
     )
-    parser.add_argument(
-        "--plan",
-        choices=supported_plans,
-        default="single-gpu",
-        help=(
-            "Physical plan family (default: single-gpu; multi-gpu supports "
-            + ", ".join(f"Q{query_number}" for query_number in multi_gpu_query_numbers) + ")"
-        ),
-    )
-    parser.add_argument(
-        "--num-instances",
-        type=_positive_int,
-        help=(
-            "Parallel pipeline instances, at least the selected GPU count "
-            "(default: number of selected GPUs)"
-        ),
-    )
-    parser.add_argument(
-        "--exchange-delivery",
-        choices=("borrow", "copy"),
-        help=(
-            "Force how exchange receivers obtain chunks from every GPU, including their own "
-            "(default: borrow over NVLink and on the same GPU, copy over PCIe)"
-        ),
-    )
-    parser.add_argument(
-        "--gpus",
-        type=int,
-        nargs="+",
-        metavar="GPU",
-        help=(
-            "Ordered CUDA device IDs for loading and execution (default: current device). "
-            "Selecting several GPUs requires --plan multi-gpu."
-        ),
-    )
+    add_execution_arguments(parser)
     parser.add_argument(
         "--scale-factor",
         type=float,
@@ -723,12 +794,6 @@ def parse_cmd_arguments(argv: Sequence[str] | None = None) -> argparse.Namespace
             "For eligible compressed probes, evaluate probe-only predicates in a separate filter "
             "or as a join residual (default: residual with compressed input, filter otherwise)"
         ),
-    )
-    parser.add_argument(
-        "--num-threads",
-        type=_positive_int,
-        default=None,
-        help="Total execution threads including the caller (default: one per selected GPU)",
     )
     parser.add_argument(
         "--scan-chunk-rows",
@@ -946,6 +1011,18 @@ def _compare_q18_rows(
     return num_mismatches
 
 
+def reference_file(reference_dir: pathlib.Path, query_number: int) -> pathlib.Path:
+    """Return the path of a query's reference result, which is named ``q<NN>.parquet``."""
+    return reference_dir / f"q{query_number:02d}.parquet"
+
+
+def result_to_pandas(result: dbc.Table, query: Query):
+    """Convert a result to pandas on the GPU that produced it, keeping only the query's limit."""
+    with cupy.cuda.Device(result.device):
+        dataframe = result.to_cudf(query.output_columns, row_limit=query.limit)
+        return dataframe.to_pandas()
+
+
 def compare_to_reference(
     df,
     reference_path: pathlib.Path,
@@ -1130,29 +1207,13 @@ def run_query(
         )
     if compression != "compressed" and probe_filter_mode != "filter":
         raise ValueError("residual probe filter mode requires compressed input")
-    if num_threads is not None and num_threads < 1:
-        raise ValueError("num_threads must be at least 1")
-    if num_instances is not None and num_instances < 1:
-        raise ValueError("num_instances must be at least 1")
     if soft_row_limit < 1:
         raise ValueError("soft_row_limit must be at least 1")
     if not scale_factor > 0:
         raise ValueError("scale_factor must be positive")
-    if gpus is not None:
-        if not gpus or any(gpu < 0 for gpu in gpus) or len(set(gpus)) != len(gpus):
-            raise ValueError("gpus must be nonempty, non-negative, and contain no duplicates")
-    gpu_count = len(gpus) if gpus is not None else 1
-    if num_instances is not None and num_instances < gpu_count:
-        raise ValueError("num_instances must provide at least one instance per selected GPU")
-    if plan == "single-gpu" and (gpu_count > 1 or (num_instances or 1) > 1):
-        raise NotImplementedError(
-            "The single-gpu plans require one GPU and one instance; select --plan multi-gpu "
-            "for cooperative execution"
-        )
-    if num_threads is not None and num_threads < gpu_count:
-        raise ValueError("num_threads must provide at least one thread per selected GPU")
+    validate_execution_options(plan, gpus, num_instances, num_threads, exchange_delivery)
 
-    reference_path = reference_dir / f"q{query_number:02d}.parquet"
+    reference_path = reference_file(reference_dir, query_number)
     if not reference_path.is_file():
         print(f"no reference file at {reference_path}", file=sys.stderr)
         return 1
@@ -1170,7 +1231,7 @@ def run_query(
     print(f"num_instances={num_instances or len(session.gpus)}", flush=True)
     print(f"num_threads={num_threads or len(session.gpus)}", flush=True)
     print(f"exchange_delivery={exchange_delivery or 'default'}", flush=True)
-    exchange_layout = "dense" if exchange_delivery == "copy" else None
+    exchange_layout = exchange_layout_for(exchange_delivery)
     query = factories[query_number](
         make_query_builder(
             query_number,
@@ -1223,9 +1284,7 @@ def run_query(
 
     if result is None:
         raise RuntimeError("query execution produced no result")
-    with cupy.cuda.Device(result.device):
-        dataframe = result.to_cudf(query.output_columns, row_limit=query.limit)
-        dataframe = dataframe.to_pandas()
+    dataframe = result_to_pandas(result, query)
 
     num_mismatches = compare_to_reference(
         dataframe, reference_path, dataset_dir=dataset_dir, input_location=input_location

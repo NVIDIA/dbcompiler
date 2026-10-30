@@ -20,3 +20,6 @@ target_compile_definitions(hash_partition_benchmark PRIVATE
 add_executable(groupby_bench groupby_bench.cpp)
 set_source_files_properties(groupby_bench.cpp PROPERTIES LANGUAGE CUDA)
 target_link_libraries(groupby_bench PRIVATE query_common)
+
+add_executable(join_benchmark join_benchmark.cu)
+target_link_libraries(join_benchmark PRIVATE dbcompiler)

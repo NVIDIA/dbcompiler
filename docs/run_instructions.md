@@ -42,6 +42,24 @@ cmake --build build -j
 
 `--cuda-arch 120` limits NIXL's device code to one GPU architecture and shortens the build. On a node with AWS EFA, add `--libfabric /opt/amazon/efa` to also build the LIBFABRIC backend against the EFA installer's libfabric. Pass `-DDBCOMPILER_NIXL_ROOT=<prefix>` to CMake if NIXL was installed elsewhere with `--prefix`. The script replaces its installation directory on every run, so it accepts only a missing or empty directory, or one it installed into before.
 
+## Launching a Cluster
+
+A multi-node run starts one process per node with `scripts/launch_cluster.py`. It takes the hosts in rank order, starts the command on every host over ssh with the cluster's environment variables set, prefixes every output line with its rank, and stops the remaining processes as soon as one fails, exiting with the failing rank's status. ssh must log in without a password prompt. Every host runs the command in the launcher's working directory, so the build must be at the same path on every host unless `--workdir` names another directory. `--setup` runs shell commands on every host first, typically to activate the conda environment. The hosts `localhost`, `127.0.0.1`, and `::1` start their process directly without ssh, which runs a whole cluster on one machine for development.
+
+`build/cluster_check` checks that a set of hosts can form a cluster. It joins, runs barriers that carry payloads between every pair of ranks, verifies the payloads, and prints the hosts and the timing on rank 0. It uses no GPU, so it is the first thing to run on new hosts:
+
+```bash
+scripts/launch_cluster.py --hosts localhost,localhost -- build/cluster_check
+```
+
+```bash
+scripts/launch_cluster.py --hosts node-a,node-b \
+  --setup 'source ~/miniforge3/etc/profile.d/conda.sh && conda activate dbcompiler' \
+  -- build/cluster_check
+```
+
+Rank 0 listens on `--port`, 29600 by default, which every host must be able to reach. The other ranks connect to `--master-addr`, which defaults to the first host. Pass it explicitly when the first host is `localhost` and others are remote, or when the first host is an alias from `~/.ssh/config` that the other hosts cannot resolve. `--env NAME=VALUE` sets another variable on every rank, and `--env NAME` passes on the launcher's own value, for example `--env UCX_TLS`. `LOCAL_RANK` counts the earlier entries of the host list with the same name, so it is zero unless a host is listed more than once. Run `scripts/launch_cluster.py --help` for every option.
+
 ## Converting a Dataset to NVCOMP-Parquet
 
 Run the conversion script from the project root after building with NVCOMP-Parquet support. It converts every Parquet file in the input dataset while preserving the original file names in a separate output directory.

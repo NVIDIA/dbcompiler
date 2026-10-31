@@ -175,6 +175,14 @@ class NIXLError : public std::runtime_error {
 };
 
 /**
+ * @brief Exception thrown when a multi-node cluster cannot form, or when a rank aborts it, leaves
+ * it, or loses its control connection.
+ */
+class ClusterError : public std::runtime_error {
+  using std::runtime_error::runtime_error;
+};
+
+/**
  * @brief Exception thrown for operating system or runtime environment failures.
  */
 class SystemError : public std::runtime_error {

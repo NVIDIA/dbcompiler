@@ -16,6 +16,8 @@
 // buffer descriptors, and waits until the test process tells it to exit. On a machine with one GPU
 // both processes share it. With several GPUs the peer uses the last one.
 
+#include "child_test_process.hpp"
+
 #include <dbcompiler/error.hpp>
 #include <dbcompiler/runtime/gpu_runtime.hpp>
 #include <dbcompiler/runtime/nixl_transport.hpp>
@@ -27,22 +29,19 @@
 
 #include <fcntl.h>
 #include <gtest/gtest.h>
-#include <sys/wait.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
-#include <filesystem>
 #include <memory>
 #include <span>
 #include <string>
 #include <vector>
-
-extern char** environ;
 
 namespace {
 using namespace dbcompiler;
@@ -171,36 +170,28 @@ class PeerProcess {
     // The peer must not inherit this process's ends, or it would never see the end of its input.
     fcntl(to_peer[1], F_SETFD, FD_CLOEXEC);
     fcntl(from_peer[0], F_SETFD, FD_CLOEXEC);
-
-    std::string executable = std::filesystem::read_symlink("/proc/self/exe").string();
-    std::string filter     = "--gtest_filter=NIXLTransportPeer.Serve";
-    std::string pipes = std::string{peer_pipes_variable} + "=" + std::to_string(to_peer[0]) + "," +
-                        std::to_string(from_peer[1]);
-    std::vector<char*> environment;
-    for (char** entry = environ; *entry != nullptr; ++entry) {
-      environment.push_back(*entry);
-    }
-    environment.push_back(pipes.data());
-    environment.push_back(nullptr);
-    std::array<char*, 3> arguments{executable.data(), filter.data(), nullptr};
-
-    pid_ = fork();
-    if (pid_ == 0) {
-      execve(executable.c_str(), arguments.data(), environment.data());
-      _exit(127);
+    std::string const pipes = std::string{peer_pipes_variable} + "=" + std::to_string(to_peer[0]) +
+                              "," + std::to_string(from_peer[1]);
+    try {
+      process_.emplace("NIXLTransportPeer.Serve", std::vector<std::string>{pipes});
+    } catch (...) {
+      for (int fd : {to_peer[0], to_peer[1], from_peer[0], from_peer[1]}) {
+        close(fd);
+      }
+      throw;
     }
     close(to_peer[0]);
     close(from_peer[1]);
-    if (pid_ < 0) { throw SystemError{"NIXL test: cannot start the peer process"}; }
     to_peer_   = to_peer[1];
     from_peer_ = from_peer[0];
   }
 
+  /// Closing the pipes makes a peer that is still waiting fail and exit.
   ~PeerProcess()
   {
     if (to_peer_ >= 0) { close(to_peer_); }
     if (from_peer_ >= 0) { close(from_peer_); }
-    if (pid_ > 0) { waitpid(pid_, nullptr, 0); }
+    if (process_) { process_->wait_for_exit(peer_exit_timeout); }
   }
 
   int to_peer() const { return to_peer_; }
@@ -211,14 +202,15 @@ class PeerProcess {
   {
     std::byte const exit_request{1};
     write_all(to_peer_, &exit_request, 1);
-    int status = 0;
-    waitpid(pid_, &status, 0);
-    pid_ = -1;
-    return WIFEXITED(status) && WEXITSTATUS(status) == 0;
+    std::optional<int> const status = process_->wait_for_exit(peer_exit_timeout);
+    process_.reset();
+    return status == 0;
   }
 
  private:
-  pid_t pid_     = -1;
+  static constexpr std::chrono::minutes peer_exit_timeout{2};
+
+  std::optional<test::ChildTestProcess> process_;
   int to_peer_   = -1;
   int from_peer_ = -1;
 };

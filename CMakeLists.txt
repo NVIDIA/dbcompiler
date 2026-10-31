@@ -262,6 +262,7 @@ add_library(dbcompiler
   src/runtime/query_execution.cpp
   src/runtime/execute.cpp
   src/runtime/gpu_runtime.cpp
+  src/runtime/cluster.cpp
   src/runtime/cuda_transport.cpp
   src/runtime/cuda_exchange.cpp
   src/runtime/exchange_blueprints.cpp
@@ -731,6 +732,15 @@ endif()
 
 if (NOT SKBUILD)
   add_subdirectory(queries)
+endif()
+
+# ##################################################################################################
+# * tools -----------------------------------------------------------------------------------------
+
+if (NOT SKBUILD)
+  # Checks that a set of hosts can form a cluster before a multi-node run. It needs no GPU.
+  add_executable(cluster_check src/runtime/cluster_check.cpp)
+  target_link_libraries(cluster_check PRIVATE dbcompiler)
 endif()
 
 # ##################################################################################################

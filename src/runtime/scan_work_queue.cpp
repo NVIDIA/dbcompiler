@@ -108,7 +108,21 @@ ScanWorkAssignment::ScanWorkAssignment(Catalog const& catalog,
     }
   }
   for (auto& [node, partitions] : host_partitions) {
-    host_queues_.emplace(node, std::make_shared<ScanWorkQueue>(std::move(partitions)));
+    std::vector<GPUDeviceId> local_devices;
+    for (GPUDeviceId device : devices) {
+      if (homes_.at(device.value) == CpuNumaNodeId{node}) { local_devices.push_back(device); }
+    }
+    // Reserve each GPU's share before workers start claiming, including scans that only buffer
+    // input and defer their GPU work until finalization.
+    for (std::size_t device_idx = 0; device_idx < local_devices.size(); ++device_idx) {
+      std::vector<SizeType> assigned;
+      for (std::size_t partition_idx = device_idx; partition_idx < partitions.size();
+           partition_idx += local_devices.size()) {
+        assigned.push_back(partitions[partition_idx]);
+      }
+      host_queues_.emplace(local_devices[device_idx].value,
+                           std::make_shared<ScanWorkQueue>(std::move(assigned)));
+    }
   }
   for (auto& [device, partitions] : device_partitions) {
     device_queues_.emplace(device, std::make_shared<ScanWorkQueue>(std::move(partitions)));
@@ -120,10 +134,8 @@ ScanWork ScanWorkAssignment::for_device(GPUDeviceId device) const
   auto const selected = homes_.find(device.value);
   DBCOMPILER_EXPECTS(selected != homes_.end(), "GPU does not participate in this scan");
   std::vector<std::shared_ptr<ScanWorkQueue>> queues;
-  if (selected->second.has_value()) {
-    auto const found = host_queues_.find(selected->second->value);
-    if (found != host_queues_.end()) { queues.push_back(found->second); }
-  }
+  auto const host = host_queues_.find(device.value);
+  if (host != host_queues_.end()) { queues.push_back(host->second); }
   auto const found = device_queues_.find(device.value);
   if (found != device_queues_.end()) { queues.push_back(found->second); }
   return ScanWork{std::move(queues)};

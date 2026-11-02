@@ -317,7 +317,7 @@ TEST(ScanWorkAssignmentTest, SeveralGPUsAndWorkersClaimEachPartitionOnce)
                                      rmm::mr::get_current_device_resource_ref());
         if (result != nullptr) {
           int const value = *static_cast<int const*>(result->column(0)->data());
-          EXPECT_EQ(value % 3 == 2, device_idx == 2);
+          EXPECT_EQ(static_cast<std::size_t>(value % 3), device_idx);
           claimed.push_back(value);
         }
         if (state == OperatorState::finished) { break; }

@@ -40,7 +40,7 @@ class ScanWorkQueue {
   std::atomic<std::size_t> next_{0};
 };
 
-/// One scan instance's shared local-host queue and, when needed, its device-input queue.
+/// One scan instance's host and device-input queues, shared only with instances on the same GPU.
 class ScanWork {
  public:
   explicit ScanWork(std::vector<std::shared_ptr<ScanWorkQueue>> queues);
@@ -51,9 +51,14 @@ class ScanWork {
   std::vector<std::shared_ptr<ScanWorkQueue>> queues_;
 };
 
-/// Validates complete input coverage and creates queues for one logical scan in one query run.
-/// Instances near the same CPU node share its queue. Construct a new assignment for every logical
-/// scan and every execution. The topology argument also supports arrangements tested synthetically.
+/**
+ * @brief Validates input coverage and assigns scan partitions to GPUs for one query run.
+ *
+ * Host partitions are assigned round-robin among participating GPUs at their CPU NUMA node, in
+ * the supplied device order. Device inputs remain on their owning GPU. Instances on the same GPU
+ * share queues, but GPUs never claim another GPU's assigned partitions. Construct a new assignment
+ * for every logical scan and every execution.
+ */
 class ScanWorkAssignment {
  public:
   ScanWorkAssignment(Catalog const& catalog,
@@ -64,7 +69,7 @@ class ScanWorkAssignment {
 
  private:
   std::map<int, std::optional<CpuNumaNodeId>> homes_;
-  std::map<int, std::shared_ptr<ScanWorkQueue>> host_queues_;
+  std::map<int, std::shared_ptr<ScanWorkQueue>> host_queues_;  ///< Host work keyed by GPU ID.
   std::map<int, std::shared_ptr<ScanWorkQueue>> device_queues_;
 };
 

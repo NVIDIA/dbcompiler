@@ -14,48 +14,37 @@
 
 #include <cstdint>
 
-// A two-probe (k=2) Bloom filter over a uint32_t word array, used by the join probe kernels to
+// A word-blocked Bloom filter over a uint32_t word array, used by the join probe kernels to
 // reject probe rows that cannot match any build key before walking the hash table. The filter
 // reuses the hash the join already computes, so it is correct exactly when the build and probe
 // hashers agree on equal keys, the same invariant the hash table relies on.
 //
-// The word count is arbitrary (not restricted to a power of two). The tradeoff is that we need
-// module operator instead of a bitmask, in exchange for a tighter, smaller filter. This choice is
-// made because fitting the bloom filter into the L2 cache is more important than the slightly
-// higher compute overhead.
+// Four bit positions share one word, so insertion needs one atomic OR and lookup reads one word.
+// Positions may coincide. The word count is arbitrary (not restricted to a power of two).
+// Word selection uses modulo rather than a bitmask.
 
 namespace dbcompiler {
 
 /**
- * @brief Derives two Bloom filter bit positions from a single 32-bit hash.
+ * @brief Returns the mask of up to four bits selected within a Bloom filter word.
  *
- * Uses the original hash as h1 and a Fibonacci-hashed variant as h2 to index into a
- * `num_words`-word uint32_t array, giving two independent (word, bit) probes from one hash.
- *
- * @param[in]  hash       The input hash value.
- * @param[in]  num_words  Number of 32-bit words in the filter (must be > 0).
- * @param[out] word1      Word index for the first probe.
- * @param[out] bit1       Bit position within `word1`.
- * @param[out] word2      Word index for the second probe.
- * @param[out] bit2       Bit position within `word2`.
+ * @param[in] hash The input hash value.
+ * @return A nonzero mask. Repeated bit positions contribute only one set bit.
  */
-__device__ inline void bloom_filter_positions(uint32_t hash,
-                                              uint32_t num_words,
-                                              uint32_t& word1,
-                                              uint32_t& bit1,
-                                              uint32_t& word2,
-                                              uint32_t& bit2)
+__device__ inline uint32_t bloom_filter_mask(uint32_t hash)
 {
-  uint32_t const h1 = hash;
-  uint32_t const h2 = hash * 0x9E3779B1u;
-  word1             = (h1 >> 5) % num_words;
-  bit1              = h1 & 31u;
-  word2             = (h2 >> 5) % num_words;
-  bit2              = h2 & 31u;
+  // Remix the hash so selecting a word does not also fix the bit positions within that word.
+  hash ^= hash >> 16;
+  hash *= 0x7feb352du;
+  hash ^= hash >> 15;
+  hash *= 0x846ca68bu;
+  hash ^= hash >> 16;
+  return (1u << (hash & 31u)) | (1u << ((hash >> 5) & 31u)) | (1u << ((hash >> 10) & 31u)) |
+         (1u << ((hash >> 15) & 31u));
 }
 
 /**
- * @brief Inserts a hash value into the Bloom filter by setting its two bits.
+ * @brief Inserts a hash value into the Bloom filter by setting up to four bits in one word.
  *
  * Concurrent build threads can insert into the shared filter safely.
  *
@@ -67,10 +56,8 @@ __device__ inline void bloom_filter_insert(uint32_t* bloom_filter,
                                            uint32_t num_words,
                                            uint32_t hash)
 {
-  uint32_t word1, bit1, word2, bit2;
-  bloom_filter_positions(hash, num_words, word1, bit1, word2, bit2);
-  atomicOr(&bloom_filter[word1], 1u << bit1);
-  atomicOr(&bloom_filter[word2], 1u << bit2);
+  uint32_t const word_idx = (hash >> 5) % num_words;
+  atomicOr(&bloom_filter[word_idx], bloom_filter_mask(hash));
 }
 
 /**
@@ -79,15 +66,15 @@ __device__ inline void bloom_filter_insert(uint32_t* bloom_filter,
  * @param[in] bloom_filter Pointer to the uint32_t word array.
  * @param[in] num_words    Number of 32-bit words in the filter (must be > 0).
  * @param[in] hash         The hash value to test.
- * @return `true` if possibly present (both bits set), `false` if definitely absent.
+ * @return `true` if possibly present (all selected bits set), `false` if definitely absent.
  */
 __device__ inline bool bloom_filter_query(uint32_t const* bloom_filter,
                                           uint32_t num_words,
                                           uint32_t hash)
 {
-  uint32_t word1, bit1, word2, bit2;
-  bloom_filter_positions(hash, num_words, word1, bit1, word2, bit2);
-  return (bloom_filter[word1] & (1u << bit1)) && (bloom_filter[word2] & (1u << bit2));
+  uint32_t const word_idx = (hash >> 5) % num_words;
+  uint32_t const mask     = bloom_filter_mask(hash);
+  return (bloom_filter[word_idx] & mask) == mask;
 }
 
 }  // namespace dbcompiler

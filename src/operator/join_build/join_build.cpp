@@ -253,8 +253,7 @@ void JoinBuildOperator::alloc_bloom_filter(cuda::stream_ref stream,
   // bloom_filter_ null so the probe kernels skip the check.
   if (!enable_bloom_filter_ || total_build_rows_ == 0) { return; }
 
-  // Size the filter to roughly one byte per build row. With two probes per key (k=2) this
-  // 8-bits-per-key sizing gives about a 5% false-positive rate.
+  // Size the filter to roughly one byte per build row.
   SizeType const num_words =
     divide_round_up(total_build_rows_, static_cast<SizeType>(sizeof(uint32_t)));
 

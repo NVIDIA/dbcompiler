@@ -8,7 +8,7 @@
 # without an express license agreement from NVIDIA CORPORATION or
 # its affiliates is strictly prohibited.
 
-"""TPC-H Query 9 with explicit broadcast and gather exchanges."""
+"""TPC-H Query 9 with shuffled order joins and broadcast dimensions."""
 
 from __future__ import annotations
 
@@ -21,7 +21,7 @@ if TYPE_CHECKING:
 
 
 def build_query(builder: tpch.QueryBuilder) -> tpch.Query:
-    """Broadcast filtered build inputs and merge profit by nation and year."""
+    """Shuffle profit rows and orders by key, then merge profit by nation and year."""
     compressed = builder.compression == "compressed"
     nation = builder.scan("nation", ["n_nationkey", "n_name"])
 
@@ -104,7 +104,7 @@ def build_query(builder: tpch.QueryBuilder) -> tpch.Query:
             "s_nationkey",
         ],
     )
-    # Compute profit on the producer so the broadcast carries only the join key, nation, and amount.
+    # Compute profit before shuffling so the exchange carries only the key, nation, and amount.
     one = dbc.lit_decimal64(100, 2)
     amount = profit_lineitems.column("l_extendedprice") * (
         one - profit_lineitems.column("l_discount")
@@ -112,9 +112,14 @@ def build_query(builder: tpch.QueryBuilder) -> tpch.Query:
     profit_lineitems = dbc.ProjectNode(
         profit_lineitems, ["l_orderkey", "s_nationkey", amount.alias("amount")]
     )
-    profit_lineitems = dbc.BroadcastNode(dbc.ReusableMaterializeNode(profit_lineitems))
+    profit_lineitems = dbc.ShuffleNode(
+        profit_lineitems, dbc.HashPartitioner([profit_lineitems.column("l_orderkey")])
+    )
 
     orders = builder.scan("orders", ["o_orderkey", "o_orderdate"])
+    orders = dbc.ShuffleNode(
+        orders, dbc.HashPartitioner([orders.column("o_orderkey")])
+    )
     orders_lineitems_join = dbc.InnerJoinNode(
         left=orders,
         right=profit_lineitems,

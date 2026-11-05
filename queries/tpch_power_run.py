@@ -11,10 +11,11 @@
 """Benchmark repeated TPC-H rounds over host-resident compressed input.
 
 The workload loads compressed input into host memory, maintains dictionaries, compiles each query
-once, and runs four rounds of all 22 queries in numeric order by default. Scans read host memory
-directly through zero-copy on every round, or share one device input cache with
-``--input-location cache``. Timed results are released without conversion or reference validation
-unless ``--reference-dir`` names a directory of ``q<NN>.parquet`` results.
+once, and runs four rounds of all 22 queries in numeric order by default. ``--queries 6 1`` selects
+queries to run in the supplied order, once each per round, and loads only the tables and columns
+they require. Scans read host memory directly through zero-copy on every round, or share one device
+input cache with ``--input-location cache``. Timed results are released without conversion or
+reference validation unless ``--reference-dir`` names a directory of ``q<NN>.parquet`` results.
 
 With ``--reference-dir``, every result of every round is converted to pandas and compared with its
 reference right after it executes, in the NVTX range ``Verify TPC-H Q<n>``. ``exec_ms`` excludes
@@ -35,6 +36,7 @@ each round in ``TPC-H power run round``, and each execution in ``Run TPC-H Q<n>`
 
 Usage:
     python queries/tpch_power_run.py <dataset_dir> --scale-factor <SF> [options]
+    python queries/tpch_power_run.py <dataset_dir> --scale-factor <SF> --queries 6 1
     python queries/tpch_power_run.py <dataset_dir> --scale-factor <SF> --plan multi-gpu --gpus 0 1
     python queries/tpch_power_run.py <dataset_dir> --scale-factor <SF> --reference-dir <dir>
 """
@@ -51,7 +53,7 @@ import nvtx
 import tpch
 
 
-workload_query_numbers = tuple(range(1, 23))
+default_query_numbers = tuple(range(1, 23))
 default_num_rounds = 4
 supported_input_locations = ("host", "cache")
 default_input_location = "host"
@@ -88,6 +90,18 @@ def parse_cmd_arguments(argv: Sequence[str] | None = None) -> argparse.Namespace
     )
     parser.add_argument(
         "dataset_dir", type=pathlib.Path, help="Directory of standard TPC-H Parquet files"
+    )
+    parser.add_argument(
+        "--queries",
+        type=int,
+        nargs="+",
+        choices=default_query_numbers,
+        default=default_query_numbers,
+        metavar="QUERY",
+        help=(
+            "TPC-H queries to run in the supplied order (default: all 22); duplicates run once. "
+            "Only their required tables and columns are loaded"
+        ),
     )
     parser.add_argument(
         "--reference-dir",
@@ -148,12 +162,15 @@ def parse_cmd_arguments(argv: Sequence[str] | None = None) -> argparse.Namespace
 
 
 def _build_queries(
-    plan: str, enable_device_cache: bool, scale_factor: float
+    plan: str, enable_device_cache: bool, scale_factor: float, query_numbers: Sequence[int]
 ) -> dict[int, tpch.Query]:
+    if not query_numbers:
+        raise ValueError("at least one query must be selected")
+    query_numbers = tuple(dict.fromkeys(query_numbers))
     factories = tpch.registered_query_factories(plan)
     missing_queries = [
         query_number
-        for query_number in workload_query_numbers
+        for query_number in query_numbers
         if query_number not in factories
     ]
     if missing_queries:
@@ -169,7 +186,7 @@ def _build_queries(
                 scale_factor=scale_factor,
             )
         )
-        for query_number in workload_query_numbers
+        for query_number in query_numbers
     }
 
 
@@ -177,8 +194,8 @@ def _merge_query_inputs(queries: dict[int, tpch.Query]) -> tuple[tpch.QueryInput
     """Merge the table inputs required by all queries."""
     merged_columns: dict[str, list[tuple[str, tpch.TableColumn]]] = {}
     column_lookups: dict[str, dict[str, tpch.TableColumn]] = {}
-    for query_number in workload_query_numbers:
-        for query_input in queries[query_number].inputs:
+    for query in queries.values():
+        for query_input in query.inputs:
             table_columns = merged_columns.setdefault(query_input.table_name, [])
             column_lookup = column_lookups.setdefault(query_input.table_name, {})
             for column_name, column in query_input.columns:
@@ -231,9 +248,9 @@ def _compile_queries(
 ) -> tuple[dict[int, dbc.CompiledQuery], dict[int, float]]:
     compiled_queries: dict[int, dbc.CompiledQuery] = {}
     jit_ms: dict[int, float] = {}
-    for query_number in workload_query_numbers:
+    for query_number, query in queries.items():
         compile_start = time.perf_counter()
-        compiled = session.compile(queries[query_number].plan, exchange_layout=exchange_layout)
+        compiled = session.compile(query.plan, exchange_layout=exchange_layout)
         jit_ms[query_number] = 1e3 * (time.perf_counter() - compile_start)
         compiled_queries[query_number] = compiled
         print(
@@ -273,7 +290,7 @@ class _ReferenceVerifier:
     ):
         reference_paths = {
             query_number: tpch.reference_file(reference_dir, query_number)
-            for query_number in workload_query_numbers
+            for query_number in queries
         }
         missing_names = [path.name for path in reference_paths.values() if not path.is_file()]
         if missing_names:
@@ -317,14 +334,14 @@ def _run_round(
     With a verifier, each result is compared with its reference after its time is recorded.
     """
     round_exec_ms = 0.0
-    for query_number in workload_query_numbers:
+    for query_number, compiled in compiled_queries.items():
         cache_before = _total_cache_stats(session)
         execute_start = time.perf_counter()
         try:
             with nvtx.annotate(
                 f"Run TPC-H Q{query_number}", domain=nvtx_domain, payload=round_number
             ):
-                result = compiled_queries[query_number].execute(**execute_options)
+                result = compiled.execute(**execute_options)
         except Exception:
             print(
                 f"round={round_number} query={query_number:02d} failed "
@@ -369,7 +386,7 @@ def _run_rounds(
     execute_options: Mapping[str, object],
     verifier: _ReferenceVerifier | None,
 ) -> tuple[dict[int, list[float]], list[float]]:
-    query_samples = {query_number: [] for query_number in workload_query_numbers}
+    query_samples = {query_number: [] for query_number in compiled_queries}
     round_samples: list[float] = []
     if verifier is not None:
         print(
@@ -406,6 +423,7 @@ def run_workload(
     num_instances: int | None = None,
     exchange_delivery: str | None = None,
     reference_dir: pathlib.Path | None = None,
+    query_numbers: Sequence[int] = default_query_numbers,
 ) -> int:
     if not scale_factor > 0:
         raise ValueError("scale_factor must be positive")
@@ -421,7 +439,10 @@ def run_workload(
     if not device_cache_enabled:
         device_cache_percent_of_pool = 0
     queries = _build_queries(
-        plan, enable_device_cache=device_cache_enabled, scale_factor=scale_factor
+        plan,
+        enable_device_cache=device_cache_enabled,
+        scale_factor=scale_factor,
+        query_numbers=query_numbers,
     )
     verifier = (
         None
@@ -431,9 +452,7 @@ def run_workload(
     session = dbc.Session(device_cache_percent_of_pool=device_cache_percent_of_pool, gpus=gpus)
     inputs = _merge_query_inputs(queries)
 
-    print(
-        "workload_queries=" + ",".join(str(query_number) for query_number in workload_query_numbers)
-    )
+    print("workload_queries=" + ",".join(str(query_number) for query_number in queries))
     print(f"workload_rounds={num_rounds}")
     print(f"plan={plan}")
     print("gpus=" + ",".join(str(gpu) for gpu in session.gpus))
@@ -469,7 +488,7 @@ def run_workload(
     print("summary")
     if verifier is not None:
         print("warning: results were verified between timed executions, so timings may be skewed")
-    for query_number in workload_query_numbers:
+    for query_number in queries:
         print(
             f"query={query_number:02d} jit_ms={jit_ms[query_number]:.3f} exec_ms="
             + ",".join(f"{sample:.3f}" for sample in query_samples[query_number])
@@ -513,6 +532,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         num_instances=args.num_instances,
         exchange_delivery=args.exchange_delivery,
         reference_dir=args.reference_dir,
+        query_numbers=args.queries,
     )
 
 

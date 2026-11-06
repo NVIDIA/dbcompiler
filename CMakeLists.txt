@@ -213,6 +213,7 @@ add_library(dbcompiler
   src/operator/groupby_common/helper.cpp
   src/operator/groupby_common/varlen_gather.cu
   src/operator/join_build/join_build.cpp
+  src/operator/join_build/bloom_partition.cu
   src/operator/join_common/block_offsets_scan.cu
   src/operator/join_common/mask_compaction.cu
   src/operator/join_common/merged_mask_emit.cpp

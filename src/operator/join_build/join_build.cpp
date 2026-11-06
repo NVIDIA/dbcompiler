@@ -12,6 +12,7 @@
 
 #include "../join_common/routing_shim.hpp"
 #include "../preload_columns.hpp"
+#include "bloom_partition.hpp"
 
 #include <dbcompiler/error.hpp>
 #include <dbcompiler/operator/join_build.hpp>
@@ -20,6 +21,7 @@
 #include <dbcompiler/table/column.hpp>
 #include <dbcompiler/table/null_mask.hpp>
 #include <dbcompiler/table/table.hpp>
+#include <dbcompiler/utilities/device.hpp>
 #include <dbcompiler/utilities/helper.hpp>
 #include <dbcompiler/utilities/memory.hpp>
 
@@ -187,6 +189,16 @@ void JoinBuildOperator::finalize(cuda::stream_ref stream, rmm::device_async_reso
   }
 
   build_hash_table(std::move(buffered), stream, mr);
+  if (bloom_hashes_) {
+    DBCOMPILER_EXPECTS(bloom_hash_offset_ == total_build_rows_, "Missing Bloom build hashes");
+    build_partitioned_bloom_filter(bloom_hashes_->data(),
+                                   total_build_rows_,
+                                   bloom_filter_->data(),
+                                   bloom_num_words_,
+                                   stream,
+                                   mr);
+    bloom_hashes_.reset();
+  }
   finalized_ = true;
 }
 
@@ -198,6 +210,8 @@ void JoinBuildOperator::release_execution_state()
   capacity_ = 0;
   bloom_filter_.reset();
   bloom_num_words_ = 0;
+  bloom_hashes_.reset();
+  bloom_hash_offset_ = 0;
 }
 
 void JoinBuildOperator::launch_build_kernel(ColumnLayout const& cols,
@@ -214,18 +228,21 @@ void JoinBuildOperator::launch_build_kernel(ColumnLayout const& cols,
   hash_map::Slot* slots_ptr = slots_->data();
   SizeType capacity_arg     = capacity_;
   uint16_t chunk_idx_arg    = chunk_idx;
-  // Null bloom pointer disables the filter insert in the kernel.
-  uint32_t* bloom_ptr          = bloom_filter_ ? bloom_filter_->data() : nullptr;
+  // Separate construction buffers hashes instead of inserting into Bloom during the hash build.
+  uint32_t* bloom_ptr          = bloom_filter_ && !bloom_hashes_ ? bloom_filter_->data() : nullptr;
   SizeType bloom_num_words_arg = bloom_num_words_;
-  void* args[]                 = {&cols_arg,
-                                  &num_rows_arg,
-                                  &slots_ptr,
-                                  &capacity_arg,
-                                  &chunk_idx_arg,
-                                  &bloom_ptr,
-                                  &bloom_num_words_arg};
+  uint32_t* hashes_ptr = bloom_hashes_ ? bloom_hashes_->data() + bloom_hash_offset_ : nullptr;
+  void* args[]         = {&cols_arg,
+                          &num_rows_arg,
+                          &slots_ptr,
+                          &capacity_arg,
+                          &chunk_idx_arg,
+                          &bloom_ptr,
+                          &bloom_num_words_arg,
+                          &hashes_ptr};
   DBCOMPILER_CU_TRY(cuLaunchKernel(
     code_->build_kernel(), grid_size, 1, 1, block_size, 1, 1, 0, stream.get(), args, nullptr));
+  if (bloom_hashes_) { bloom_hash_offset_ += num_rows; }
 }
 
 hash_map::Slot const* JoinBuildOperator::slots() const
@@ -263,6 +280,16 @@ void JoinBuildOperator::alloc_bloom_filter(cuda::stream_ref stream,
                                       static_cast<std::size_t>(num_words) * sizeof(uint32_t),
                                       stream.get()));
   bloom_num_words_ = num_words;
+
+  int l2_bytes = 0;
+  DBCOMPILER_CUDA_TRY(
+    cudaDeviceGetAttribute(&l2_bytes, cudaDevAttrL2CacheSize, stream_device(stream).value));
+  std::size_t const bloom_bytes = static_cast<std::size_t>(num_words) * sizeof(uint32_t);
+  // Avoid buffering and sorting hashes for filters no larger than L2. This capacity check does
+  // not guarantee cache residency, since the hash table and other data also use L2.
+  if (bloom_bytes > static_cast<std::size_t>(l2_bytes)) {
+    bloom_hashes_ = std::make_unique<rmm::device_uvector<uint32_t>>(total_build_rows_, stream, mr);
+  }
 }
 
 uint32_t const* JoinBuildOperator::bloom_filter() const

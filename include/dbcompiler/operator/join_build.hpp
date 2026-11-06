@@ -39,7 +39,8 @@ enum class JoinBuildSide { left, right };
 /**
  * @brief Compiled join build fragment linked with the precompiled multimap build kernel.
  *
- * The build kernel inserts every row and performs no key comparison, so we don't need a row comparator.
+ * The build kernel inserts every row and performs no key comparison, so we don't need a row
+ * comparator.
  */
 class JoinBuildCodeContainer : public CodeContainer {
  public:
@@ -214,8 +215,8 @@ class JoinBuildOperator : public Operator {
    *
    * No-op when `num_rows` is 0. Inserts each row into the hash map, using the shared
    * `slots_` and `capacity_` that must already be allocated before launch. When the Bloom
-   * filter is enabled, `alloc_bloom_filter` must also run first so this kernel can
-   * insert each row's key hash into `bloom_filter_`.
+   * filter is enabled, `alloc_bloom_filter` must also run first. The build kernel either inserts
+   * hashes directly into Bloom or buffers them for Bloom construction during finalize().
    */
   void launch_build_kernel(ColumnLayout const& cols,
                            SizeType num_rows,
@@ -245,6 +246,9 @@ class JoinBuildOperator : public Operator {
   std::vector<SizeType> build_output_column_indices_;
   std::vector<DataType> build_output_column_types_;
   bool enable_bloom_filter_;
+  // Present only when the Bloom allocation exceeds the executing GPU's L2 capacity.
+  std::unique_ptr<rmm::device_uvector<uint32_t>> bloom_hashes_;
+  SizeType bloom_hash_offset_{0};
 
   std::mutex chunks_mutex_;
   std::vector<std::unique_ptr<Table>> chunks_;

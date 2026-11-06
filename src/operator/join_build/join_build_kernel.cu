@@ -43,6 +43,8 @@ extern "C" __device__ uint32_t row_hash_build(ColumnLayout const* cols,
  * @param[in,out] bloom_filter  Optional build-side Bloom filter word array; when non-null, every
  *                              row's key hash is inserted so probes can reject non-matching rows.
  * @param[in]     bloom_num_words Number of 32-bit words in `bloom_filter` (the index modulus).
+ * @param[out]    bloom_hashes Optional output array for this chunk's hashes. When non-null, stores
+ *                            one hash per row for later Bloom construction.
  */
 extern "C" __global__ void join_build_kernel(__grid_constant__ const ColumnLayout cols,
                                              SizeType num_rows,
@@ -50,11 +52,13 @@ extern "C" __global__ void join_build_kernel(__grid_constant__ const ColumnLayou
                                              SizeType capacity,
                                              uint16_t chunk_idx,
                                              uint32_t* bloom_filter,
-                                             SizeType bloom_num_words)
+                                             SizeType bloom_num_words,
+                                             uint32_t* bloom_hashes)
 {
   for (SizeType row_idx = blockIdx.x * blockDim.x + threadIdx.x; row_idx < num_rows;
        row_idx += gridDim.x * blockDim.x) {
     uint32_t const hash = row_hash_build(&cols, nullptr, row_idx, row_idx);
+    if (bloom_hashes != nullptr) { bloom_hashes[row_idx] = hash; }
     if (bloom_filter != nullptr) { bloom_filter_insert(bloom_filter, bloom_num_words, hash); }
     uint16_t const hash16 = static_cast<uint16_t>(hash);
     hash_map::Slot new_slot{hash16, chunk_idx, row_idx};

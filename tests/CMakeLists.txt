@@ -299,3 +299,7 @@ if(DBCOMPILER_ENABLE_NIXL)
   target_link_libraries(nixl_transport_test PRIVATE dbcompiler GTest::gtest_main)
   gtest_discover_tests(nixl_transport_test WORKING_DIRECTORY ${CMAKE_RUNTIME_OUTPUT_DIRECTORY})
 endif()
+
+add_executable(bloom_partition_test bloom_partition_test.cu)
+target_link_libraries(bloom_partition_test PRIVATE dbcompiler GTest::gtest_main)
+gtest_discover_tests(bloom_partition_test)

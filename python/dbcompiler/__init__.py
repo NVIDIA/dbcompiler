@@ -37,6 +37,7 @@ from dbcompiler._types import (
     int64,
     string,
 )
+from dbcompiler.cluster import Cluster
 from dbcompiler.expression import (
     Expression,
     cast_decimal64,
@@ -104,6 +105,7 @@ __all__ = [
     "BroadcastNode",
     "GatherNode",
     "BinaryOperator",
+    "Cluster",
     "ColumnEncoding",
     "ColumnStorageStats",
     "DEFAULT_PRELOAD_TILE_ROWS",

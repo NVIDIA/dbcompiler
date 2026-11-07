@@ -25,6 +25,7 @@
 
 #include <cuda/stream_ref>
 
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <span>
@@ -35,6 +36,7 @@ namespace dbcompiler {
 
 struct Pipeline;
 class CodeContainer;
+class ClusterRuntime;
 class PendingQuery;
 struct Stage;
 class GPURuntime;
@@ -82,8 +84,19 @@ struct ExecuteOptions {
  */
 struct CompileOptions {
   /// Column shape of the chunks that broadcast and gather deliver. Defaults to dense when any two
-  /// of the compile GPUs are connected only by PCIe, and to preserve otherwise.
+  /// of the compile GPUs are connected only by PCIe or the plan is compiled for several nodes,
+  /// and to preserve otherwise.
   std::optional<ExchangeLayout> exchange_layout;
+  /**
+   * @brief Compiles the plan for runs that span several nodes.
+   *
+   * Receivers on another node always copy chunks, so such a plan has the dense exchange layout.
+   * Lowering also rejects any dependency between a single pipeline and a parallel pipeline that
+   * does not go through an exchange. A single pipeline runs only on the first node, a parallel
+   * pipeline has instances on every node, and only exchanges move data between nodes. A query
+   * compiled this way can still run on a single node.
+   */
+  bool multi_node = false;
 };
 
 /**
@@ -217,6 +230,29 @@ class CompiledQuery {
     ExecuteOptions options = {}) const;
 
   /**
+   * @brief Runs the query across every rank of a cluster, and returns the result on rank 0.
+   *
+   * Every rank calls this with the same query and options, and rank 0 receives the result while
+   * every other rank receives null. Each rank runs the instances on the GPUs it joined the
+   * cluster with. `options.num_instances` and `options.num_hash_partitions` count instances and
+   * partitions across all ranks, and default to the total GPU count. `options.num_threads` is
+   * this rank's worker budget. A file-backed table must be registered with the same files on
+   * every rank, and each rank scans its own share of its row groups. An in-memory table holds
+   * what this rank loaded, and this rank scans all of it.
+   *
+   * A cluster of one rank runs exactly like the overload that takes runtimes. When any rank
+   * fails, every rank's call throws, and the cluster must be joined again.
+   *
+   * @throw LogicError if the query was not compiled with CompileOptions::multi_node and the
+   *        cluster has several ranks, or `options` selects GPUs, or ranks disagree about the plan
+   *        or the options.
+   * @throw ClusterError if another rank fails.
+   */
+  [[nodiscard]] std::unique_ptr<Table> execute(Catalog const& catalog,
+                                               ClusterRuntime const& cluster,
+                                               ExecuteOptions options = {}) const;
+
+  /**
    * @brief Loads the compiled code on each of the given GPUs.
    *
    * The code is compiled and linked once and shared by every GPU. This loads the shared cubins and
@@ -264,15 +300,28 @@ class CompiledQuery {
   /// Lowers and validates `root` into pipelines whose code is not compiled yet.
   [[nodiscard]] static CompiledQuery lower(PlanNode const& root,
                                            Catalog const& catalog,
-                                           ExchangeLayout exchange_layout);
+                                           ExchangeLayout exchange_layout,
+                                           bool multi_node);
 
   /// Code containers of the operators that run generated code, in pipeline and operator order.
   [[nodiscard]] std::vector<CodeContainer*> code_containers() const;
+
+  /// Runs on `runtimes` as rank `rank` of `num_ranks`. `cluster` is null for one rank.
+  [[nodiscard]] std::unique_ptr<Table> execute_on_ranks(
+    Catalog const& catalog,
+    std::span<std::shared_ptr<GPURuntime> const> runtimes,
+    ExecuteOptions const& options,
+    SizeType rank,
+    SizeType num_ranks,
+    ClusterRuntime const* cluster) const;
 
   /// Pipelines in execution order; the last one produces the query result.
   std::vector<Pipeline> pipelines_;
   std::vector<Stage> stages_;
   ExchangeLayout exchange_layout_ = ExchangeLayout::preserve;
+  bool multi_node_                = false;
+  /// Hash of the lowered pipelines and their generated code, which ranks compare before running.
+  std::uint64_t structure_fingerprint_ = 0;
 };
 
 /**

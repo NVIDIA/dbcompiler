@@ -16,7 +16,7 @@
 // of hosts, for example to learn whether a firewall blocks the master port.
 
 #include <dbcompiler/error.hpp>
-#include <dbcompiler/runtime/cluster.hpp>
+#include <dbcompiler/runtime/cluster_control_plane.hpp>
 
 #include <unistd.h>
 
@@ -112,7 +112,7 @@ std::string host_name()
 int run(Arguments const& arguments)
 {
   ClusterEnvironment const environment = ClusterEnvironment::from_environment();
-  ClusterOptions options;
+  ClusterControlPlaneOptions options;
   options.bootstrap_timeout = arguments.timeout;
   options.barrier_timeout   = arguments.timeout;
   std::string const blob_text =
@@ -121,8 +121,8 @@ int run(Arguments const& arguments)
     std::as_bytes(std::span{blob_text.data(), blob_text.size()});
 
   auto const bootstrap_start = std::chrono::steady_clock::now();
-  std::unique_ptr<ClusterRuntime> const cluster =
-    ClusterRuntime::connect(environment, blob, options);
+  std::unique_ptr<ClusterControlPlane> const cluster =
+    ClusterControlPlane::connect(environment, blob, options);
   auto const bootstrap_end = std::chrono::steady_clock::now();
   int const rank           = cluster->rank();
   int const world_size     = cluster->world_size();

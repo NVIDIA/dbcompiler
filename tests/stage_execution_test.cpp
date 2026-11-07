@@ -88,6 +88,7 @@ class TestBlueprint : public OperatorBlueprint {
   explicit TestBlueprint(Factory factory) : factory_{std::move(factory)} {}
   std::unique_ptr<Operator> make_operator(RunContext const& context) const override
   { return factory_(context); }
+  void add_to_fingerprint(Fingerprint&) const override {}
 
  private:
   Factory factory_;

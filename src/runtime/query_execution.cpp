@@ -12,6 +12,8 @@
 
 #include "query_execution.hpp"
 
+#include "byte_codec.hpp"
+#include "cluster_exchange.hpp"
 #include "concrete_operator_blueprints.hpp"
 #include "cuda_exchange.hpp"
 #include "pipeline_lifetime.hpp"
@@ -19,6 +21,7 @@
 
 #include <dbcompiler/error.hpp>
 #include <dbcompiler/operator/result_sink.hpp>
+#include <dbcompiler/runtime/cluster_control_plane.hpp>
 #include <dbcompiler/utilities/cpu_affinity.hpp>
 #include <dbcompiler/utilities/device.hpp>
 
@@ -28,36 +31,25 @@
 #include <atomic>
 #include <exception>
 #include <mutex>
+#include <string>
 #include <thread>
 #include <unordered_map>
 
 namespace dbcompiler {
 
-RunPlacement::RunPlacement(std::span<GPUDeviceId const> available, ExecuteOptions const& options)
-  : gpus{options.gpus.value_or(std::vector<GPUDeviceId>{available.begin(), available.end()})},
-    num_instances{options.num_instances.value_or(static_cast<SizeType>(gpus.size()))},
-    num_threads{options.num_threads.value_or(static_cast<SizeType>(gpus.size()))},
-    num_hash_partitions{options.num_hash_partitions.value_or(num_instances)},
-    exchange_delivery{options.exchange_delivery}
+namespace {
+
+/// Describes an exception for the other ranks of a failed run.
+std::string describe_failure(std::exception_ptr const& error)
 {
-  DBCOMPILER_EXPECTS(!gpus.empty(), "Execution GPU group must not be empty");
-  DBCOMPILER_EXPECTS(num_instances > 0 && num_hash_partitions > 0,
-                     "Instance and hash partition counts must be positive");
-  DBCOMPILER_EXPECTS(num_instances >= gpus.size(),
-                     "num_instances must provide at least one pipeline instance per selected GPU");
-  DBCOMPILER_EXPECTS(num_threads >= gpus.size(),
-                     "num_threads must provide at least one host worker per selected GPU");
-  for (std::size_t gpu_idx = 0; gpu_idx < gpus.size(); ++gpu_idx) {
-    DBCOMPILER_EXPECTS(
-      std::find(available.begin(), available.end(), gpus[gpu_idx]) != available.end(),
-      "Execution GPU is not enabled");
-    DBCOMPILER_EXPECTS(
-      std::find(gpus.begin(), gpus.begin() + gpu_idx, gpus[gpu_idx]) == gpus.begin() + gpu_idx,
-      "Duplicate GPU in execution group");
+  try {
+    std::rethrow_exception(error);
+  } catch (std::exception const& exception) {
+    return exception.what();
+  } catch (...) {
+    return "unknown exception";
   }
 }
-
-namespace {
 
 class QueryExecution {
  public:
@@ -68,7 +60,8 @@ class QueryExecution {
                  std::span<ExecutionResource const> resources,
                  MachineTopology const& topology,
                  ExchangeLayout exchange_layout,
-                 ExchangeRuntime* exchange_runtime)
+                 ExchangeBackend* exchange_backend,
+                 ClusterRunContext const* cluster)
     : pipelines_{pipelines},
       stages_{stages},
       catalog_{catalog},
@@ -76,10 +69,22 @@ class QueryExecution {
       resources_{resources},
       groups_(pipelines.size()),
       lifetime_{pipelines},
-      exchange_runtime_{exchange_runtime}
+      exchange_backend_{exchange_backend},
+      cluster_{placement.num_ranks > 1 ? cluster : nullptr},
+      lease_end_stage_(pipelines.size()),
+      leased_(pipelines.size(), false)
   {
     DBCOMPILER_EXPECTS(!pipelines.empty(), "QueryExecution requires at least one pipeline");
     DBCOMPILER_EXPECTS(resources.size() == placement.gpus.size(), "Missing execution resources");
+    DBCOMPILER_EXPECTS(
+      placement.num_ranks == 1 || (cluster != nullptr && cluster->control_plane != nullptr &&
+                                   cluster->remote_memory != nullptr),
+      "A run across ranks needs its cluster");
+    DBCOMPILER_EXPECTS(cluster_ == nullptr || exchange_backend == nullptr,
+                       "A run across ranks creates its own exchange delivery");
+    DBCOMPILER_EXPECTS(cluster_ == nullptr || exchange_layout == ExchangeLayout::dense,
+                       "A run across nodes needs a plan compiled with the dense exchange layout",
+                       NotImplementedError);
     for (SizeType gpu_idx = 0; gpu_idx < resources.size(); ++gpu_idx) {
       auto const& resource = resources[gpu_idx];
       DBCOMPILER_EXPECTS(resource.device == placement.gpus[gpu_idx], "Execution resource mismatch");
@@ -88,16 +93,26 @@ class QueryExecution {
         "Execution cache must use its GPU's memory resource");
       worker_groups_.push_back({resource.workers, resource.stream});
     }
-    if (exchange_runtime_ == nullptr) {
+    if (exchange_backend_ == nullptr) {
       std::vector<CUDAExchangeResource> exchange_resources;
       for (auto const& resource : resources_) {
         exchange_resources.push_back({resource.device, resource.mr});
       }
-      owned_exchange_runtime_ = std::make_unique<CUDAExchangeRuntime>(
-        exchange_resources,
-        resolve_exchange_delivery(
-          placement.gpus, topology, exchange_layout, placement.exchange_delivery));
-      exchange_runtime_ = owned_exchange_runtime_.get();
+      ExchangeDeliveryMatrix delivery = resolve_exchange_delivery(
+        placement.gpus, topology, exchange_layout, placement.exchange_delivery);
+      if (cluster_ != nullptr) {
+        auto backend = std::make_unique<ClusterExchangeBackend>(exchange_resources,
+                                                                std::move(delivery),
+                                                                placement,
+                                                                *cluster_->remote_memory,
+                                                                *cluster_->control_plane);
+        cluster_exchange_backend_ = backend.get();
+        owned_exchange_backend_   = std::move(backend);
+      } else {
+        owned_exchange_backend_ =
+          std::make_unique<CUDAExchangeBackend>(exchange_resources, std::move(delivery));
+      }
+      exchange_backend_ = owned_exchange_backend_.get();
     }
     DBCOMPILER_EXPECTS(
       pipelines.back().width == PipelineWidth::single || placement.num_instances == 1,
@@ -110,28 +125,70 @@ class QueryExecution {
     DBCOMPILER_EXPECTS(has_parallel || (placement.num_instances == 1 && placement.gpus.size() == 1),
                        "This plan has no explicit parallel distribution or gather",
                        NotImplementedError);
+    std::vector<SizeType> pipeline_stages(pipelines.size());
+    for (SizeType stage_idx = 0; stage_idx < stages.size(); ++stage_idx) {
+      for (PipelineId pipeline_id : stages[stage_idx].pipelines) {
+        DBCOMPILER_EXPECTS(pipeline_id < pipelines.size(), "Invalid stage pipeline");
+        pipeline_stages[pipeline_id] = stage_idx;
+      }
+    }
     for (PipelineId pipeline_id = 0; pipeline_id < pipelines.size(); ++pipeline_id) {
       Pipeline const& pipeline = pipelines[pipeline_id];
       DBCOMPILER_EXPECTS(pipeline.operators.size() >= 2, "A pipeline needs a source and sink");
       SizeType const width =
         pipeline.width == PipelineWidth::parallel ? placement.num_instances : 1;
       groups_[pipeline_id].instances.resize(width);
-      groups_[pipeline_id].remaining_instances.store(width, std::memory_order_relaxed);
-      for (auto& instance : groups_[pipeline_id].instances) {
-        instance = std::make_unique<PipelineInstance>();
+      SizeType num_local_instances = 0;
+      for (SizeType instance_idx = 0; instance_idx < width; ++instance_idx) {
+        groups_[pipeline_id].instances[instance_idx] = std::make_unique<PipelineInstance>();
+        num_local_instances += placement.is_local(instance_idx) ? 1 : 0;
       }
+      groups_[pipeline_id].num_local_instances = num_local_instances;
+      groups_[pipeline_id].remaining_instances.store(num_local_instances,
+                                                     std::memory_order_relaxed);
+      for (auto const& blueprint : pipeline.operators) {
+        for (PipelineId producer : blueprint->exchange_dependencies()) {
+          // Another rank may read the producer's chunks until every consumer instance is done,
+          // which only the barrier that ends the consumer's stage proves.
+          DBCOMPILER_EXPECTS(producer < pipeline_id, "Invalid exchange dependency");
+          leased_[producer] = cluster_ != nullptr;
+          lease_end_stage_[producer] =
+            std::max(lease_end_stage_[producer], pipeline_stages[pipeline_id]);
+        }
+      }
+      if (num_local_instances == 0) { continue; }
       std::vector<GPUDeviceId> scan_gpus;
       for (SizeType instance_idx = 0; instance_idx < std::min<SizeType>(width, resources.size());
            ++instance_idx) {
         scan_gpus.push_back(placement.gpus[instance_idx]);
       }
+
+      // Each rank scans its own share of a file-backed table in a parallel pipeline. A single
+      // pipeline runs only on rank 0, so it scans the whole table.
+      bool const rank_sliced = pipeline.width == PipelineWidth::parallel;
       for (auto const& blueprint : pipeline.operators) {
         auto const* scan = dynamic_cast<TableScanBlueprint const*>(blueprint.get());
         if (scan == nullptr) { continue; }
-        ScanWorkAssignment assignment{catalog, scan->table_name(), scan_gpus, topology};
+        // Each rank holds its own rows of an in-memory table, so a scan that runs only on rank 0
+        // would silently miss the other ranks' rows.
+        DBCOMPILER_EXPECTS(
+          cluster_ == nullptr || rank_sliced || catalog.is_file_backed(scan->table_name()),
+          "In a run across nodes, the in-memory table " + scan->table_name() +
+            " is scanned by a single pipeline, which sees only rank 0's rows. "
+            "Scan it in parallel and gather the result.",
+          NotImplementedError);
+        ScanWorkAssignment assignment{catalog,
+                                      scan->table_name(),
+                                      scan_gpus,
+                                      topology,
+                                      rank_sliced ? placement.rank : 0,
+                                      rank_sliced ? placement.num_ranks : 1};
         auto& work = scan_work_[scan];
         for (SizeType instance_idx = 0; instance_idx < width; ++instance_idx) {
-          work.push_back(assignment.for_device(placement.gpus[placement.gpu_index(instance_idx)]));
+          work.push_back(
+            placement.is_local(instance_idx)
+              ? assignment.for_device(placement.gpus[placement.gpu_index(instance_idx)])
+              : ScanWork{{}});
         }
       }
     }
@@ -181,11 +238,20 @@ class QueryExecution {
 
   std::unique_ptr<Table> run()
   {
-    for (Stage const& stage : stages_) {
-      run_stage(stage);
+    for (SizeType stage_idx = 0; stage_idx < stages_.size(); ++stage_idx) {
+      run_stage(stages_[stage_idx], stage_idx);
     }
     PipelineId const final_pipeline = static_cast<PipelineId>(pipelines_.size() - 1);
-    auto* sink                      = dynamic_cast<ResultSink*>(&get({final_pipeline, 0}));
+    if (!placement_.is_local(0)) {
+      // The final pipeline is a single instance on rank 0, which returns the result.
+      std::lock_guard const coordinator_lock{coordinator_mutex_};
+      final_result_pending_ = false;
+      sweep();
+      require_all_groups_released();
+      succeeded_ = true;
+      return nullptr;
+    }
+    auto* sink = dynamic_cast<ResultSink*>(&get({final_pipeline, 0}));
     DBCOMPILER_EXPECTS(sink != nullptr, "Final pipeline has no table result");
     CUDADeviceGuard const guard{resources_.front().device};
     std::unique_ptr<Table> result = sink->release_result();
@@ -194,12 +260,7 @@ class QueryExecution {
       final_result_pending_ = false;
       sweep();
     }
-    DBCOMPILER_EXPECTS(std::all_of(groups_.begin(),
-                                   groups_.end(),
-                                   [](PipelineGroup const& group) {
-                                     return group.state == PipelineGroupState::released;
-                                   }),
-                       "Pipeline residues remain after extracting the final result");
+    require_all_groups_released();
     // Worker streams belong to runtimes, but the legacy entry point retires its team after this
     // call. Preserve shared catalog position-list release streams while retargeting owned results.
     std::unordered_map<PositionList*, long> position_references;
@@ -232,16 +293,28 @@ class QueryExecution {
 
   enum class PipelineGroupState { executing, endpoints_ready, storage_retained, released };
 
+  /// Every instance of a pipeline, of which only the local ones are ever constructed.
   struct PipelineGroup {
     std::vector<std::unique_ptr<PipelineInstance>> instances;
+    SizeType num_local_instances = 0;
     std::atomic<SizeType> remaining_instances{0};
     PipelineGroupState state = PipelineGroupState::executing;
   };
 
+  void require_all_groups_released() const
+  {
+    DBCOMPILER_EXPECTS(std::all_of(groups_.begin(),
+                                   groups_.end(),
+                                   [](PipelineGroup const& group) {
+                                     return group.state == PipelineGroupState::released;
+                                   }),
+                       "Pipeline residues remain after extracting the final result");
+  }
+
   void construct(PipelineId pipeline_id, SizeType instance_idx)
   {
     // Blueprint construction remains serialized even while GPUs progress independently. In
-    // particular, ExchangeRuntime maintains a coordinator-owned publication directory.
+    // particular, ExchangeBackend maintains a coordinator-owned publication directory.
     std::lock_guard const coordinator_lock{coordinator_mutex_};
     PipelineGroup& group       = groups_[pipeline_id];
     PipelineInstance& instance = *group.instances[instance_idx];
@@ -268,6 +341,11 @@ class QueryExecution {
       SizeType const producer_instance    = producer_group.instances.size() == 1 ? 0 : instance_idx;
       DBCOMPILER_EXPECTS(producer_instance < producer_group.instances.size(),
                          "Pipeline dependency has incompatible instance width");
+      if (!placement_.is_local(producer_instance)) {
+        // Exchange inputs reach producers on other ranks through the exchange backend alone.
+        // Multi-node lowering already rejects any other dependency on another rank's producer.
+        return;
+      }
       instance.local_endpoints.push_back({producer, &get({producer, producer_instance})});
     };
     for (PipelineId producer : pipelines_[pipeline_id].execution_dependencies) {
@@ -288,7 +366,7 @@ class QueryExecution {
     context.num_instances       = placement_.num_instances;
     context.num_hash_partitions = placement_.num_hash_partitions;
     context.stage_completion    = &completion_;
-    context.exchange_runtime    = exchange_runtime_;
+    context.exchange_backend    = exchange_backend_;
     for (auto const& blueprint : pipelines_[pipeline_id].operators) {
       auto const scan   = scan_work_.find(blueprint.get());
       context.scan_work = scan == scan_work_.end() ? nullptr : &scan->second[instance_idx];
@@ -305,7 +383,9 @@ class QueryExecution {
   {
     std::vector<PipelineInstance*> instances;
     for (SizeType instance_idx = 0; instance_idx < size(pipeline_id); ++instance_idx) {
-      if (placement_.gpu_index(instance_idx) != gpu_idx) { continue; }
+      if (!placement_.is_local(instance_idx) || placement_.gpu_index(instance_idx) != gpu_idx) {
+        continue;
+      }
       construct(pipeline_id, instance_idx);
       instances.push_back(groups_[pipeline_id].instances[instance_idx].get());
     }
@@ -329,14 +409,16 @@ class QueryExecution {
     if (previous != completed_instances) { return; }
 
     std::lock_guard const coordinator_lock{coordinator_mutex_};
-    for (auto const& instance : group.instances) {
-      DBCOMPILER_EXPECTS(
-        instance->state.load(std::memory_order_acquire) == PipelineInstanceState::endpoint_ready,
-        "Pipeline completed before one of its instances");
+    for (SizeType instance_idx = 0; instance_idx < size(pipeline_id); ++instance_idx) {
+      DBCOMPILER_EXPECTS(!placement_.is_local(instance_idx) ||
+                           group.instances[instance_idx]->state.load(std::memory_order_acquire) ==
+                             PipelineInstanceState::endpoint_ready,
+                         "Pipeline completed before one of its instances");
     }
     DBCOMPILER_EXPECTS(group.state == PipelineGroupState::executing,
                        "Pipeline group completed twice");
     for (SizeType instance_idx = 0; instance_idx < size(pipeline_id); ++instance_idx) {
+      if (!placement_.is_local(instance_idx)) { continue; }
       CUDADeviceGuard const guard{resources_[placement_.gpu_index(instance_idx)].device};
       PipelineInstance& instance = *group.instances[instance_idx];
       auto endpoint              = std::move(instance.operators.back());
@@ -405,14 +487,6 @@ class QueryExecution {
     publish_pipeline_instances(pipeline_id, instances);
   }
 
-  void run_gpu_stage(Stage const& stage, SizeType gpu_idx, std::atomic<bool>& cancelled)
-  {
-    for (PipelineId pipeline_id : stage.pipelines) {
-      if (cancelled.load(std::memory_order_relaxed)) { return; }
-      run_pipeline_on_gpu(pipeline_id, gpu_idx, cancelled);
-    }
-  }
-
   void run_single_thread_stage(Stage const& stage)
   {
     ExecutionResource const& resource = resources_.front();
@@ -429,7 +503,82 @@ class QueryExecution {
     }
   }
 
-  void run_stage(Stage const& stage)
+  void run_stage(Stage const& stage, SizeType stage_idx)
+  {
+    if (cluster_ == nullptr) {
+      run_local_stage(stage);
+      return;
+    }
+    try {
+      complete_pipelines_without_local_instances(stage);
+      run_local_stage(stage);
+      cluster_barrier(stage_idx);
+    } catch (...) {
+      // The other ranks would otherwise wait at this stage's barrier forever.
+      cluster_->control_plane->abort(describe_failure(std::current_exception()));
+      throw;
+    }
+  }
+
+  /// A rank completes its share of a pipeline that has no instance on it, such as a single
+  /// pipeline on a rank other than 0, without running anything. That releases what the pipeline
+  /// held on this rank. Exchange producers it read from stay leased until the stage's barrier.
+  void complete_pipelines_without_local_instances(Stage const& stage)
+  {
+    std::lock_guard const coordinator_lock{coordinator_mutex_};
+    for (PipelineId pipeline_id : stage.pipelines) {
+      PipelineGroup& group = groups_[pipeline_id];
+      if (group.num_local_instances > 0) { continue; }
+      DBCOMPILER_EXPECTS(group.state == PipelineGroupState::executing,
+                         "Pipeline group completed twice");
+      group.state = PipelineGroupState::endpoints_ready;
+      lifetime_.release_completion_dependencies(pipeline_id);
+    }
+    sweep();
+  }
+
+  /**
+   * @brief Ends a stage on every rank and exchanges the stage's announcements.
+   *
+   * Each rank sends every other rank the announcements of chunks it published for that rank's
+   * receivers, behind a header that names the run and the stage, so a rank that compiled another
+   * plan or chose other options fails here before any chunk crosses ranks. When the barrier
+   * returns, every rank has finished the stage, so every read of a chunk that a consumer of this
+   * stage made has returned and the leases that protected those chunks end.
+   */
+  void cluster_barrier(SizeType stage_idx)
+  {
+    std::vector<ClusterPayload> announcements = cluster_exchange_backend_->take_announcements();
+    std::vector<ClusterPayload> outgoing(placement_.num_ranks);
+    // Changing this message's layout needs a new cluster_protocol_version, which ranks compare
+    // when they join.
+    for (SizeType rank = 0; rank < placement_.num_ranks; ++rank) {
+      ByteWriter writer{outgoing[rank]};
+      writer.write(cluster_->run_fingerprint);
+      writer.write(static_cast<std::uint64_t>(stage_idx));
+      writer.write_bytes(announcements[rank]);
+    }
+    std::vector<ClusterPayload> const incoming =
+      cluster_->control_plane->barrier(std::move(outgoing));
+    for (SizeType rank = 0; rank < placement_.num_ranks; ++rank) {
+      ByteReader reader{incoming[rank]};
+      DBCOMPILER_EXPECTS(reader.read<std::uint64_t>() == cluster_->run_fingerprint &&
+                           reader.read<std::uint64_t>() == stage_idx,
+                         "Rank " + std::to_string(rank) +
+                           " runs a different plan, build, or run options than rank " +
+                           std::to_string(placement_.rank));
+      cluster_exchange_backend_->receive_announcements(rank, reader.remaining());
+    }
+    std::lock_guard const coordinator_lock{coordinator_mutex_};
+    for (PipelineId pipeline_id = 0; pipeline_id < pipelines_.size(); ++pipeline_id) {
+      if (leased_[pipeline_id] && lease_end_stage_[pipeline_id] <= stage_idx) {
+        leased_[pipeline_id] = false;
+      }
+    }
+    sweep();
+  }
+
+  void run_local_stage(Stage const& stage)
   {
     for (PipelineId pipeline_id : stage.pipelines) {
       DBCOMPILER_EXPECTS(pipeline_id < pipelines_.size(), "Invalid stage pipeline");
@@ -451,12 +600,20 @@ class QueryExecution {
     };
     auto run_gpu = [&](SizeType gpu_idx) {
       try {
-        run_gpu_stage(stage, gpu_idx, cancelled);
+        for (PipelineId pipeline_id : stage.pipelines) {
+          if (cancelled.load(std::memory_order_relaxed)) { return; }
+          run_pipeline_on_gpu(pipeline_id, gpu_idx, cancelled);
+        }
       } catch (...) {
         cancelled.store(true, std::memory_order_relaxed);
         record_error(std::current_exception());
       }
     };
+    // Each GPU gets its own controller thread, which goes through the stage's pipelines in order on
+    // that one GPU. These threads only coordinate the work, the actual execution is done by that
+    // GPU's worker group. Because each GPU has its own controller, GPUs move through the stage
+    // independently. For example, GPU 1 can start the stage's second pipeline while GPU 0 is still
+    // on the first.
     std::vector<std::thread> controllers;
     try {
       for (SizeType gpu_idx = 1; gpu_idx < resources_.size(); ++gpu_idx) {
@@ -496,13 +653,21 @@ class QueryExecution {
         continue;
       }
       bool const pending_result = final_result_pending_ && pipeline_id + 1 == groups_.size();
-      if (!pending_result && lifetime_.can_release(pipeline_id)) {
+      if (!pending_result && !leased_[pipeline_id] && lifetime_.can_release(pipeline_id)) {
+        // Full release:
+        // The tracker's can_release is true: the pipeline has completed and no later pipeline holds
+        // an execution claim or a retained-storage claim on it.
+        // The group is not leased to other ranks.
         destroy_group(pipeline_id);
         group.state = PipelineGroupState::released;
         lifetime_.release_retained_dependencies(pipeline_id);
       } else if (group.state == PipelineGroupState::endpoints_ready &&
                  lifetime_.can_release_execution_state(pipeline_id)) {
+        // Partial release (release_execution_state):
+        // Nothing still running needs the endpoint, but later endpoints still hold table views into
+        // its storage.
         for (SizeType instance_idx = 0; instance_idx < size(pipeline_id); ++instance_idx) {
+          if (!placement_.is_local(instance_idx)) { continue; }
           CUDADeviceGuard const guard{resources_[placement_.gpu_index(instance_idx)].device};
           group.instances[instance_idx]->operators.back()->release_execution_state();
         }
@@ -522,8 +687,15 @@ class QueryExecution {
   std::vector<WorkerGroup> worker_groups_;
   std::mutex coordinator_mutex_;
   StageCompletion completion_;
-  std::unique_ptr<CUDAExchangeRuntime> owned_exchange_runtime_;
-  ExchangeRuntime* exchange_runtime_;
+  std::unique_ptr<ExchangeBackend> owned_exchange_backend_;
+  ExchangeBackend* exchange_backend_;
+  ClusterExchangeBackend* cluster_exchange_backend_ = nullptr;
+  /// Null for a run on one rank.
+  ClusterRunContext const* cluster_;
+  /// Last stage in which a consumer reads each exchange producer's publications.
+  std::vector<SizeType> lease_end_stage_;
+  /// Exchange producers whose publications other ranks may still read, in a run across ranks.
+  std::vector<bool> leased_;
   bool final_result_pending_ = true;
   bool succeeded_            = false;
 };
@@ -537,11 +709,28 @@ std::unique_ptr<Table> execute_pipeline_stages(std::span<Pipeline const> pipelin
                                                std::span<ExecutionResource const> resources,
                                                MachineTopology const& topology,
                                                ExchangeLayout exchange_layout,
-                                               ExchangeRuntime* exchange_runtime)
+                                               ExchangeBackend* exchange_backend,
+                                               ClusterRunContext const* cluster)
 {
-  return QueryExecution{
-    pipelines, stages, catalog, placement, resources, topology, exchange_layout, exchange_runtime}
-    .run();
+  try {
+    return QueryExecution{pipelines,
+                          stages,
+                          catalog,
+                          placement,
+                          resources,
+                          topology,
+                          exchange_layout,
+                          exchange_backend,
+                          cluster}
+      .run();
+  } catch (...) {
+    // A failure outside a stage, such as invalid options on this rank only, must also release
+    // the other ranks. Aborting twice keeps the first reason.
+    if (placement.num_ranks > 1 && cluster != nullptr && cluster->control_plane != nullptr) {
+      cluster->control_plane->abort(describe_failure(std::current_exception()));
+    }
+    throw;
+  }
 }
 
 }  // namespace dbcompiler

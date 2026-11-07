@@ -303,6 +303,18 @@ class CodeContainer {
    */
   [[nodiscard]] std::vector<std::vector<std::string>> unit_kernel_names() const;
 
+  /**
+   * @brief Returns a hash of the code this container compiles, for checking that two processes
+   * compiled the same plan.
+   *
+   * Containers that two processes build from the same plan and schema with the same build return
+   * the same value. Compiling releases the sources, so call this before submitting the container
+   * to a compile service.
+   *
+   * @throw LogicError if compilation has started.
+   */
+  [[nodiscard]] std::uint64_t source_fingerprint() const;
+
  protected:
   CodeContainer() = default;
 

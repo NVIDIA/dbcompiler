@@ -27,6 +27,8 @@ class BroadcastGatherSinkBlueprint : public OperatorBlueprint {
   std::vector<PipelineId> execution_dependencies() const override { return dependencies_; }
   std::unique_ptr<Operator> make_operator(RunContext const& context) const override;
 
+  void add_to_fingerprint(Fingerprint& fingerprint) const override { fingerprint.add(mode_); }
+
  private:
   BroadcastGatherMode mode_;
   std::vector<PipelineId> dependencies_;
@@ -36,7 +38,10 @@ class ExchangeSourceBlueprint : public OperatorBlueprint {
  public:
   explicit ExchangeSourceBlueprint(PipelineId producer) : producer_{producer} {}
   std::vector<PipelineId> execution_dependencies() const override { return {producer_}; }
+  std::vector<PipelineId> exchange_dependencies() const override { return {producer_}; }
   std::unique_ptr<Operator> make_operator(RunContext const& context) const override;
+
+  void add_to_fingerprint(Fingerprint& fingerprint) const override { fingerprint.add(producer_); }
 
  private:
   PipelineId producer_;
@@ -52,6 +57,8 @@ class HashShuffleSinkBlueprint : public OperatorBlueprint {
   std::vector<PipelineId> execution_dependencies() const override { return dependencies_; }
   InputRetention input_retention(SizeType) const override { return InputRetention::none; }
   std::unique_ptr<Operator> make_operator(RunContext const& context) const override;
+
+  void add_to_fingerprint(Fingerprint& fingerprint) const override { fingerprint.add(tile_rows_); }
 
  private:
   std::unique_ptr<HashPartitionCodeContainer> code_;
@@ -69,6 +76,8 @@ class SplitShuffleSinkBlueprint : public OperatorBlueprint {
   std::vector<PipelineId> execution_dependencies() const override { return dependencies_; }
   std::unique_ptr<Operator> make_operator(RunContext const& context) const override;
 
+  void add_to_fingerprint(Fingerprint&) const override {}
+
  private:
   std::vector<PipelineId> dependencies_;
 };
@@ -80,6 +89,8 @@ class CollectBlueprint : public OperatorBlueprint {
   bool is_result_sink() const override { return true; }
   std::vector<PipelineId> execution_dependencies() const override { return dependencies_; }
   std::unique_ptr<Operator> make_operator(RunContext const& context) const override;
+
+  void add_to_fingerprint(Fingerprint& fingerprint) const override { fingerprint.add(types_); }
 
  private:
   std::vector<DataType> types_;

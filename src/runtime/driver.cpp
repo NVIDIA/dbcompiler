@@ -20,20 +20,79 @@
 #include <dbcompiler/catalog.hpp>
 #include <dbcompiler/error.hpp>
 #include <dbcompiler/ltoir_module.hpp>
+#include <dbcompiler/runtime/cluster_runtime.hpp>
 #include <dbcompiler/runtime/driver.hpp>
 #include <dbcompiler/runtime/execute.hpp>
 #include <dbcompiler/runtime/gpu_runtime.hpp>
 #include <dbcompiler/utilities/cpu_affinity.hpp>
 #include <dbcompiler/utilities/device.hpp>
+#include <dbcompiler/utilities/fingerprint.hpp>
 
 #include <algorithm>
 #include <exception>
 #include <memory>
 #include <span>
+#include <string_view>
+#include <typeinfo>
 #include <utility>
 #include <vector>
 
 namespace dbcompiler {
+
+namespace {
+
+/// Identifies a run of a query by everything the ranks of a cluster must agree on: the compiled
+/// plan and the options that decide placement and delivery. The thread budget is per rank and is
+/// left out.
+std::uint64_t run_fingerprint(std::uint64_t structure_fingerprint,
+                              ExchangeLayout exchange_layout,
+                              RunPlacement const& placement)
+{
+  Fingerprint fingerprint;
+  fingerprint.add(structure_fingerprint);
+  fingerprint.add(static_cast<std::uint8_t>(exchange_layout));
+  fingerprint.add(static_cast<std::uint64_t>(placement.gpus.size()));
+  fingerprint.add(static_cast<std::uint64_t>(placement.num_ranks));
+  fingerprint.add(static_cast<std::uint64_t>(placement.num_instances));
+  fingerprint.add(static_cast<std::uint64_t>(placement.num_hash_partitions));
+  fingerprint.add(static_cast<std::int32_t>(
+    placement.exchange_delivery.has_value() ? static_cast<int>(*placement.exchange_delivery) : -1));
+  return fingerprint.value();
+}
+
+/// Identifies the files that parallel scans split among ranks. Ranks scan the row groups whose
+/// index matches their rank, so registering the same files in another order, or files with other
+/// contents, would scan some rows twice and others never. Paths are hashed whole, because files
+/// in different directories can share a name and a layout, so every rank must register the files
+/// under the same paths.
+std::uint64_t input_fingerprint(std::span<Pipeline const> pipelines, Catalog const& catalog)
+{
+  Fingerprint fingerprint;
+  for (Pipeline const& pipeline : pipelines) {
+    if (pipeline.width != PipelineWidth::parallel) { continue; }
+    for (auto const& blueprint : pipeline.operators) {
+      auto const* scan = dynamic_cast<TableScanBlueprint const*>(blueprint.get());
+      if (scan == nullptr || !catalog.is_file_backed(scan->table_name())) { continue; }
+      io::FileTableMetadata const& files = catalog.get_file_metadata(scan->table_name());
+      fingerprint.add(std::string_view{scan->table_name()});
+      fingerprint.add(static_cast<std::uint64_t>(files.paths.size()));
+      for (std::string const& path : files.paths) {
+        fingerprint.add(std::string_view{path});
+      }
+      fingerprint.add(static_cast<std::uint64_t>(files.row_groups.size()));
+      for (io::FileRowGroupMetadata const& row_group : files.row_groups) {
+        fingerprint.add(static_cast<std::uint64_t>(row_group.file_idx));
+        fingerprint.add(row_group.num_rows);
+        for (io::FileColumnChunkMetadata const& chunk : row_group.column_chunks) {
+          fingerprint.add(chunk.total_compressed_size);
+        }
+      }
+    }
+  }
+  return fingerprint.value();
+}
+
+}  // namespace
 
 CompiledQuery::CompiledQuery(CompiledQuery&&) noexcept            = default;
 CompiledQuery& CompiledQuery::operator=(CompiledQuery&&) noexcept = default;
@@ -122,6 +181,59 @@ std::unique_ptr<Table> CompiledQuery::execute(Catalog const& catalog,
 std::unique_ptr<Table> CompiledQuery::execute(Catalog const& catalog,
                                               std::span<std::shared_ptr<GPURuntime> const> runtimes,
                                               ExecuteOptions options) const
+{ return execute_on_ranks(catalog, runtimes, options, 0, 1, nullptr); }
+
+std::unique_ptr<Table> CompiledQuery::execute(Catalog const& catalog,
+                                              ClusterRuntime const& cluster,
+                                              ExecuteOptions options) const
+{
+  if (cluster.world_size() == 1) { return execute(catalog, cluster.runtimes(), options); }
+  auto const run = cluster.acquire_run();
+
+  // execute() refuses to start a new cluster run once the cluster has failed.
+  // A failed rank may already have returned chunks it announced to its pool. The abort reaches the
+  // other ranks asynchronously, through rank 0 over TCP. A peer that hasn't heard yet may have just
+  // posted a read of one of those chunks. As long as nothing reuses the freed blocks, that late
+  // read is harmless. The whole pool stays registered with NIXL, and a freed block still holds the
+  // bytes that were announced. If the failed rank started a new run, its pool would give those
+  // freed blocks to new allocations, and the new run would write into them. A peer's late read
+  // would then pull in a mix of old and new bytes.
+  if (auto const failure = cluster.control_plane().failure()) {
+    throw ClusterError{"The cluster failed in an earlier run and must be joined again: " +
+                       *failure};
+  }
+
+  try {
+    DBCOMPILER_EXPECTS(multi_node_,
+                       "Compile the query with CompileOptions::multi_node to run it across nodes");
+    DBCOMPILER_EXPECTS(!options.gpus.has_value(),
+                       "A run across nodes uses the GPUs that each rank joined the cluster with");
+    return execute_on_ranks(catalog,
+                            cluster.runtimes(),
+                            options,
+                            static_cast<SizeType>(cluster.rank()),
+                            static_cast<SizeType>(cluster.world_size()),
+                            &cluster);
+  } catch (...) {
+    // The other ranks would otherwise wait for this one at their first barrier.
+    try {
+      std::rethrow_exception(std::current_exception());
+    } catch (std::exception const& error) {
+      cluster.control_plane().abort(error.what());
+    } catch (...) {
+      cluster.control_plane().abort("unknown exception");
+    }
+    throw;
+  }
+}
+
+std::unique_ptr<Table> CompiledQuery::execute_on_ranks(
+  Catalog const& catalog,
+  std::span<std::shared_ptr<GPURuntime> const> runtimes,
+  ExecuteOptions const& options,
+  SizeType rank,
+  SizeType num_ranks,
+  ClusterRuntime const* cluster) const
 {
   std::vector<GPUDeviceId> available;
   for (auto const& runtime : runtimes) {
@@ -131,7 +243,7 @@ std::unique_ptr<Table> CompiledQuery::execute(Catalog const& catalog,
       "Duplicate runtime GPU");
     available.push_back(runtime->device());
   }
-  RunPlacement const placement{available, options};
+  RunPlacement const placement{available, options, rank, num_ranks};
   std::vector<std::shared_ptr<GPURuntime>> selected;
   for (GPUDeviceId device : placement.gpus) {
     selected.push_back(
@@ -147,7 +259,10 @@ std::unique_ptr<Table> CompiledQuery::execute(Catalog const& catalog,
   for (auto const& runtime : ordered) {
     leases.push_back(runtime->acquire_execution());
   }
+
+  // prepare() loads the query's already-linked GPU code onto each GPU of the run
   prepare(placement.gpus);
+
   std::vector<ExecutionResource> resources;
   for (auto const& runtime : selected) {
     CUDADeviceGuard const guard{runtime->device()};
@@ -182,14 +297,24 @@ std::unique_ptr<Table> CompiledQuery::execute(Catalog const& catalog,
     }
     resources.push_back(resource);
   }
-  auto result = execute_pipeline_stages(pipelines_,
-                                        stages_,
-                                        catalog,
-                                        placement,
-                                        resources,
-                                        selected.front()->topology(),
-                                        exchange_layout_);
-  return result;
+
+  std::optional<ClusterRunContext> run_context;
+  if (cluster != nullptr) {
+    Fingerprint fingerprint;
+    fingerprint.add(run_fingerprint(structure_fingerprint_, exchange_layout_, placement));
+    fingerprint.add(input_fingerprint(pipelines_, catalog));
+    run_context =
+      ClusterRunContext{&cluster->control_plane(), cluster->remote_memory(), fingerprint.value()};
+  }
+  return execute_pipeline_stages(pipelines_,
+                                 stages_,
+                                 catalog,
+                                 placement,
+                                 resources,
+                                 selected.front()->topology(),
+                                 exchange_layout_,
+                                 nullptr,
+                                 run_context.has_value() ? &*run_context : nullptr);
 }
 
 std::vector<CodeContainer*> CompiledQuery::code_containers() const
@@ -241,14 +366,20 @@ std::vector<LinkUnitTimings> CompiledQuery::link_unit_timings() const
 
 CompiledQuery CompiledQuery::lower(PlanNode const& root,
                                    Catalog const& catalog,
-                                   ExchangeLayout exchange_layout)
+                                   ExchangeLayout exchange_layout,
+                                   bool multi_node)
 {
   initialize_jit_compiler();
 
   CompiledQuery query;
   query.exchange_layout_ = exchange_layout;
+  query.multi_node_      = multi_node;
   query.pipelines_       = PlanLowering{catalog, exchange_layout}.lower(root);
   query.stages_          = make_stages(query.pipelines_);
+  if (multi_node) {
+    require_node_local_dependencies(query.pipelines_);
+    reject_dictionary_id_conversions(query.pipelines_);
+  }
 
   // Catch a malformed pipeline while compiling rather than when it is about to run.
   DBCOMPILER_EXPECTS(!query.pipelines_.empty(), "compile_plan: the plan produced no pipeline");
@@ -261,6 +392,36 @@ CompiledQuery CompiledQuery::lower(PlanNode const& root,
   }
   DBCOMPILER_EXPECTS(query.pipelines_.back().operators.back()->is_result_sink(),
                      "compile_plan: the final pipeline must produce a table result");
+
+  // Ranks of a cluster each compile the plan themselves, so they compare this before running.
+  // Compiling releases the generated sources, so the code is hashed now.
+  Fingerprint fingerprint;
+  fingerprint.add(static_cast<std::uint8_t>(exchange_layout));
+  fingerprint.add(multi_node);
+  for (Pipeline const& pipeline : query.pipelines_) {
+    fingerprint.add(static_cast<std::uint8_t>(pipeline.width));
+    fingerprint.add(pipeline.requires_global_barrier_before);
+    for (std::vector<PipelineId> const* dependencies :
+         {&pipeline.execution_dependencies, &pipeline.retained_provenance_dependencies}) {
+      fingerprint.add(static_cast<std::uint64_t>(dependencies->size()));
+      for (PipelineId dependency : *dependencies) {
+        fingerprint.add(static_cast<std::uint64_t>(dependency));
+      }
+    }
+    for (std::unique_ptr<OperatorBlueprint> const& blueprint : pipeline.operators) {
+      fingerprint.add(std::string_view{typeid(*blueprint).name()});
+      blueprint->add_to_fingerprint(fingerprint);
+      CodeContainer const* const container = blueprint->code_container();
+      fingerprint.add(container == nullptr ? std::uint64_t{0} : container->source_fingerprint());
+    }
+  }
+  for (Stage const& stage : query.stages_) {
+    fingerprint.add(static_cast<std::uint64_t>(stage.pipelines.size()));
+    for (PipelineId pipeline_id : stage.pipelines) {
+      fingerprint.add(static_cast<std::uint64_t>(pipeline_id));
+    }
+  }
+  query.structure_fingerprint_ = fingerprint.value();
   return query;
 }
 
@@ -330,11 +491,16 @@ PendingQuery compile_plan_async(PlanNode const& root,
   // With the first GPU current, lowering validates the JIT target against it and the submission
   // records its context, so the code links and first loads there.
   CUDADeviceGuard const guard{devices.front()};
-  // One GPU has no links to inspect, so it skips the topology discovery.
+  // Receivers on other nodes copy, so a multi-node plan is dense. One GPU has no links to
+  // inspect, so it skips the topology discovery.
   ExchangeLayout const exchange_layout = options.exchange_layout.value_or(
-    devices.size() == 1 ? ExchangeLayout::preserve
-                        : choose_exchange_layout(devices, MachineTopology::discover()));
-  CompiledQuery query = CompiledQuery::lower(root, catalog, exchange_layout);
+    options.multi_node    ? ExchangeLayout::dense
+    : devices.size() == 1 ? ExchangeLayout::preserve
+                          : choose_exchange_layout(devices, MachineTopology::discover()));
+  DBCOMPILER_EXPECTS(!options.multi_node || exchange_layout == ExchangeLayout::dense,
+                     "A plan compiled for several nodes needs the dense exchange layout",
+                     NotImplementedError);
+  CompiledQuery query = CompiledQuery::lower(root, catalog, exchange_layout, options.multi_node);
   std::vector<GPUDeviceId> device_list(devices.begin(), devices.end());
   JitCompileService::Handle handle = service.submit(query.code_containers());
   return PendingQuery{std::move(query), std::move(handle), std::move(device_list)};

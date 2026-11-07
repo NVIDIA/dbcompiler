@@ -13,24 +13,18 @@
 #pragma once
 
 #include "operator_blueprint.hpp"
+#include "run_placement.hpp"
 
 #include <dbcompiler/runtime/driver.hpp>
 #include <dbcompiler/runtime/execute.hpp>
 #include <dbcompiler/runtime/topology.hpp>
 
+#include <cstdint>
+
 namespace dbcompiler {
 
-/// Resolved once per run, before operators or worker threads start.
-struct RunPlacement {
-  RunPlacement(std::span<GPUDeviceId const> available, ExecuteOptions const& options);
-  std::vector<GPUDeviceId> gpus;
-  SizeType num_instances;
-  SizeType num_threads;
-  SizeType num_hash_partitions;
-  /// Empty chooses each GPU pair's delivery class from how the pair is linked.
-  std::optional<ExchangeDeliveryClass> exchange_delivery;
-  [[nodiscard]] SizeType gpu_index(SizeType instance) const { return instance % gpus.size(); }
-};
+class ClusterControlPlane;
+class RemoteMemory;
 
 /// Borrowed resources in the same order as RunPlacement::gpus. The caller holds each query lease.
 struct ExecutionResource {
@@ -44,12 +38,27 @@ struct ExecutionResource {
   io::IOCache* io_cache         = nullptr;
 };
 
+/// What a run that spans several processes needs beyond its own GPUs.
+struct ClusterRunContext {
+  /// Carries every stage barrier, and tells the other ranks when this one fails.
+  ClusterControlPlane* control_plane = nullptr;
+  /// Describes this rank's registered memory and reads chunks that other ranks publish.
+  RemoteMemory const* remote_memory = nullptr;
+  /// Identifies the compiled plan and the run options. Every rank of a correct run computes the
+  /// same value, and every stage barrier checks that they agree.
+  std::uint64_t run_fingerprint = 0;
+};
+
 /**
  * @brief Runs lowered pipelines stage by stage and returns the final pipeline's result.
  *
  * The pipelines are read-only templates. The run builds its own operators from them, owns each
  * pipeline's operators as a group, and destroys a group once no other pipeline depends on it. The
  * final pipeline must run as a single instance, and its result sink provides the returned table.
+ *
+ * A run whose placement spans several ranks needs `cluster` and creates its own delivery service.
+ * Each rank constructs only its own instances, ends every stage with a cluster barrier, and aborts
+ * the cluster when it fails, so that the other ranks fail too instead of waiting.
  *
  * @param[in] pipelines        Pipelines in execution order. The last one produces the result.
  * @param[in] stages           Pipelines grouped into stages, in execution order. Each stage ends
@@ -60,22 +69,27 @@ struct ExecutionResource {
  * @param[in] resources        Resources for each GPU, in the same order as `placement.gpus`. Their
  *                             buffers, worker streams, and owners must outlive the returned table.
  * @param[in] topology         How the GPUs are connected, used to assign scan work and, when
- *                             `exchange_runtime` is null, to choose delivery classes.
+ *                             `exchange_backend` is null, to choose delivery classes.
  * @param[in] exchange_layout  Exchange layout the pipelines were lowered with.
- * @param[in] exchange_runtime Backend that routes exchange chunks between instances. Null makes
- *                             the run create a `CUDAExchangeRuntime` over `resources`, with
+ * @param[in] exchange_backend Backend that routes exchange chunks between instances. Null makes
+ *                             the run create a `CUDAExchangeBackend` over `resources`, with
  *                             delivery classes chosen from `topology`, `exchange_layout`, and
  *                             `placement.exchange_delivery`. A non-null runtime is used as is and
- *                             must outlive the call.
+ *                             must outlive the call. Must be null for a run across ranks.
+ * @param[in] cluster          Control plane, remote memory, and run fingerprint for a run across
+ *                             ranks. Ignored when the placement has a single rank.
  *
- * @return The final pipeline's result table. Its columns use the stream of `resources[0]`.
+ * @return The final pipeline's result table on rank 0, and null on every other rank. Its columns
+ *         use the stream of `resources[0]`.
  *
  * @throw LogicError if `pipelines` is empty, `resources` does not match `placement.gpus`, an input
- *        cache is bound to another memory resource, a pipeline lacks a source and sink, or the
- *        final pipeline has no result sink.
+ *        cache is bound to another memory resource, a pipeline lacks a source and sink, the final
+ *        pipeline has no result sink, or a run across ranks lacks `cluster` or is given
+ *        `exchange_backend`.
  * @throw NotImplementedError if the final pipeline runs as several instances, a multi-instance run
- *        has no parallel pipeline, or `exchange_runtime` is null and copy delivery is requested for
- *        the preserve layout.
+ *        has no parallel pipeline, `exchange_backend` is null and copy delivery is requested for
+ *        the preserve layout, or a run across ranks uses the preserve layout.
+ * @throw ClusterError if another rank fails.
  * @throw The first error raised while running operators, after every GPU has stopped.
  */
 [[nodiscard]] std::unique_ptr<Table> execute_pipeline_stages(
@@ -86,6 +100,7 @@ struct ExecutionResource {
   std::span<ExecutionResource const> resources,
   MachineTopology const& topology,
   ExchangeLayout exchange_layout,
-  ExchangeRuntime* exchange_runtime = nullptr);
+  ExchangeBackend* exchange_backend = nullptr,
+  ClusterRunContext const* cluster  = nullptr);
 
 }  // namespace dbcompiler

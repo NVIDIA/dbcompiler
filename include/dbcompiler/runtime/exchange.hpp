@@ -107,7 +107,7 @@ class ExchangePublication {
    * @brief Publishes a chunk to one receiver of this producer.
    *
    * @param[in] receiver Receiver of the chunk. Must be one of the receivers passed to
-   *                     ExchangeRuntime::make_publication().
+   *                     ExchangeBackend::make_publication().
    * @param[in] chunk    Chunk to publish. The publication takes ownership.
    * @param[in] stream   Stream of the appending worker. Work that writes `chunk` may still be
    *                     pending on it. Any preparation of the chunk for `receiver` is ordered on
@@ -128,7 +128,7 @@ class ExchangePublication {
    * @brief Declares that this producer has published all of its chunks.
    *
    * Must be called exactly once, after every append has returned. The chunks become readable when
-   * the stage barrier passed to ExchangeRuntime::make_publication() completes.
+   * the stage barrier passed to ExchangeBackend::make_publication() completes.
    *
    * @throw LogicError if called more than once.
    */
@@ -189,17 +189,17 @@ class ExchangeInput {
  * The backend chooses, for each pair of producer and receiver, whether the receiver borrows or
  * copies (see ExchangeDeliveryClass). It performs every copy inside ExchangeInput::next(), so
  * copies overlap with the consuming stage's compute instead of delaying the stage barrier. The
- * runtime routes chunks but does not own them. Each publication holds its own chunks, and the
+ * backend routes chunks but does not own them. Each publication holds its own chunks, and the
  * query keeps publications alive through the same pipeline dependencies that protect other
  * borrowed storage.
  *
- * Each query run uses one runtime. Calls to make_publication() and make_input(), and the
+ * Each query run uses one backend. Calls to make_publication() and make_input(), and the
  * destruction of the publications and inputs they return, must not run concurrently with one
- * another. Every publication and input must be destroyed before the runtime that created it.
+ * another. Every publication and input must be destroyed before the backend that created it.
  */
-class ExchangeRuntime {
+class ExchangeBackend {
  public:
-  virtual ~ExchangeRuntime() = default;
+  virtual ~ExchangeBackend() = default;
 
   /**
    * @brief Creates the publication through which one producer instance sends chunks.

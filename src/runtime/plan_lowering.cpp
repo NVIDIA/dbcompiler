@@ -3045,4 +3045,52 @@ std::vector<Pipeline> PlanLowering::lower(PlanNode const& root) const
   return lowering.release_pipelines();
 }
 
+void require_node_local_dependencies(std::span<Pipeline const> pipelines)
+{
+  for (PipelineId pipeline_id = 0; pipeline_id < pipelines.size(); ++pipeline_id) {
+    Pipeline const& pipeline = pipelines[pipeline_id];
+    std::vector<PipelineId> exchange_producers;
+    for (auto const& blueprint : pipeline.operators) {
+      for (PipelineId producer : blueprint->exchange_dependencies()) {
+        exchange_producers.push_back(producer);
+      }
+    }
+    auto const check = [&](std::span<PipelineId const> dependencies) {
+      for (PipelineId producer : dependencies) {
+        bool const crosses_widths = pipelines[producer].width != pipeline.width;
+        bool const through_exchange =
+          std::find(exchange_producers.begin(), exchange_producers.end(), producer) !=
+          exchange_producers.end();
+        DBCOMPILER_EXPECTS(!crosses_widths || through_exchange,
+                           "Pipeline " + std::to_string(pipeline_id) + " uses pipeline " +
+                             std::to_string(producer) +
+                             ", which has a different instance width, without an exchange. A "
+                             "multi-node run needs a broadcast or gather between them.",
+                           NotImplementedError);
+      }
+    };
+    check(pipeline.execution_dependencies);
+    check(pipeline.retained_provenance_dependencies);
+  }
+}
+
+void reject_dictionary_id_conversions(std::span<Pipeline const> pipelines)
+{
+  for (Pipeline const& pipeline : pipelines) {
+    for (auto const& blueprint : pipeline.operators) {
+      auto const* mapping = dynamic_cast<StringIdMappingBlueprint const*>(blueprint.get());
+      if (mapping == nullptr) { continue; }
+      std::string column_names;
+      for (StringIdMappingColumn const& column : mapping->columns()) {
+        if (!column_names.empty()) { column_names += ", "; }
+        column_names += column.table_name + "." + column.column_name;
+      }
+      throw NotImplementedError{
+        "A multi-node run cannot convert " + column_names +
+        " between strings and dictionary IDs. Each rank maintains its own global dictionaries, "
+        "so the same string can have different IDs on different ranks."};
+    }
+  }
+}
+
 }  // namespace dbcompiler

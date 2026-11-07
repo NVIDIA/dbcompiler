@@ -50,7 +50,7 @@ using namespace dbcompiler;
 
 constexpr std::array delivery_classes{ExchangeDeliveryClass::borrow, ExchangeDeliveryClass::copy};
 
-class ObservedExchange : public ExchangeRuntime {
+class ObservedExchange : public ExchangeBackend {
  public:
   ObservedExchange(std::span<CUDAExchangeResource const> resources, ExchangeDeliveryClass delivery)
     : cuda{resources, delivery}
@@ -67,7 +67,7 @@ class ObservedExchange : public ExchangeRuntime {
     if (before_input) { before_input(); }
     return cuda.make_input(exchange, receiver);
   }
-  CUDAExchangeRuntime cuda;
+  CUDAExchangeBackend cuda;
   int inputs = 0;
   std::function<void()> before_input;
 };
@@ -156,7 +156,7 @@ class ExchangeFixture : public ::testing::Test {
   /// A null `exchange` makes the run build its own, choosing delivery from `delivery`.
   std::unique_ptr<Table> run(std::vector<Pipeline> const& pipelines,
                              Catalog const& catalog,
-                             ExchangeRuntime* exchange,
+                             ExchangeBackend* exchange,
                              SizeType instances                            = 2,
                              SizeType threads                              = 4,
                              std::optional<ExchangeDeliveryClass> delivery = std::nullopt,
@@ -429,7 +429,7 @@ void ExchangeFixture::expect_split_ranges_alias_or_copy()
     bool const borrow = delivery == ExchangeDeliveryClass::borrow;
     SCOPED_TRACE(borrow);
     CUDADeviceGuard producer_guard{GPUDeviceId{0}};
-    CUDAExchangeRuntime exchange{delivery_resources(), delivery};
+    CUDAExchangeBackend exchange{delivery_resources(), delivery};
     StageCompletion completion;
     std::array receivers{SizeType{0}, SizeType{1}};
     SplitShuffleSinkOperator split{2, exchange.make_publication(23, 0, receivers, completion)};
@@ -532,7 +532,7 @@ TEST_F(ExchangeTest, ConcurrentPublicationAndReceiverWorkersEmitEveryChunkOnce)
 void ExchangeFixture::expect_concurrent_workers_emit_every_chunk_once(
   ExchangeDeliveryClass delivery)
 {
-  CUDAExchangeRuntime exchange{delivery_resources(), delivery};
+  CUDAExchangeBackend exchange{delivery_resources(), delivery};
   StageCompletion completion;
   std::array receivers{SizeType{0}, SizeType{1}, SizeType{2}};
   auto first  = exchange.make_publication(0, 0, receivers, completion);
@@ -591,7 +591,7 @@ TEST_F(ExchangeTest, TargetedPublicationDeliversEachChunkOnlyToItsReceiver)
 {
   for (ExchangeDeliveryClass const delivery : delivery_classes) {
     auto const& producer = runtimes[0];
-    CUDAExchangeRuntime exchange{delivery_resources(), delivery};
+    CUDAExchangeBackend exchange{delivery_resources(), delivery};
     StageCompletion completion;
     std::array receivers{SizeType{0}, SizeType{1}};
     auto publication = exchange.make_publication(17, 0, receivers, completion);
@@ -616,7 +616,7 @@ TEST_F(ExchangeTest, TargetedPublicationDeliversEachChunkOnlyToItsReceiver)
 
 TEST_F(ExchangeTest, MissingReceiverIsRejectedWithoutConfusingItWithEmptyInput)
 {
-  CUDAExchangeRuntime exchange{delivery_resources()};
+  CUDAExchangeBackend exchange{delivery_resources()};
   StageCompletion completion;
   std::array receivers{SizeType{0}};
   auto publication = exchange.make_publication(0, 0, receivers, completion);
@@ -654,7 +654,7 @@ void ExchangeFixture::expect_private_positions_and_rejected_copies()
   ColumnEncoding const original_encoding = original->column(0)->encoding();
 
   {
-    CUDAExchangeRuntime exchange{delivery_resources(), ExchangeDeliveryClass::borrow};
+    CUDAExchangeBackend exchange{delivery_resources(), ExchangeDeliveryClass::borrow};
     StageCompletion completion;
     std::array receivers{SizeType{0}, SizeType{1}};
     auto publication = exchange.make_publication(9, 0, receivers, completion);
@@ -691,7 +691,7 @@ void ExchangeFixture::expect_private_positions_and_rejected_copies()
 
   // A copy would carry the whole storage behind the position list, so copying receivers refuse
   // such chunks. Plans with the dense exchange layout resolve the lists before publishing.
-  CUDAExchangeRuntime exchange{delivery_resources(), ExchangeDeliveryClass::copy};
+  CUDAExchangeBackend exchange{delivery_resources(), ExchangeDeliveryClass::copy};
   StageCompletion completion;
   std::array receivers{SizeType{0}, SizeType{1}};
   auto publication = exchange.make_publication(9, 0, receivers, completion);
@@ -755,7 +755,7 @@ void ExchangeFixture::expect_replicated_semi_join()
       ObservedExchange exchange{delivery_resources(), delivery};
       auto result = run(pipelines, input, &exchange, instances, 4);
       EXPECT_EQ(read(*result), (std::vector<int>{0, 0, 16, 16, 32, 32, 66, 66}));
-      // Broadcast, mask exchange, and final gather all use the runtime's input cursors.
+      // Broadcast, mask exchange, and final gather all use the backend's input cursors.
       EXPECT_EQ(exchange.inputs, 2 * instances + 1);
     }
   }
@@ -813,7 +813,7 @@ TEST_F(ExchangeTest, ReplicatedAntiJoinUsesMaskExchangeWithEmptyInputs)
           }
         }
         EXPECT_EQ(read(*result), expected);
-        // Broadcast, mask exchange, and final gather all use the runtime's input cursors.
+        // Broadcast, mask exchange, and final gather all use the backend's input cursors.
         EXPECT_EQ(exchange.inputs, 2 * instances + 1);
       }
     }
@@ -860,9 +860,9 @@ TEST(ExchangeDeliveryPolicyTest, LayoutAndLinksDecideWhetherReceiversBorrowOrCop
   EXPECT_EQ(choose_exchange_layout(selected, topology), ExchangeLayout::dense);
   std::vector<CUDAExchangeResource> const resources(
     2, CUDAExchangeResource{GPUDeviceId{0}, rmm::mr::get_current_device_resource_ref()});
-  EXPECT_THROW((CUDAExchangeRuntime{resources, ExchangeDeliveryMatrix{{borrow, borrow}}}),
+  EXPECT_THROW((CUDAExchangeBackend{resources, ExchangeDeliveryMatrix{{borrow, borrow}}}),
                LogicError);
-  EXPECT_THROW((CUDAExchangeRuntime{resources, ExchangeDeliveryMatrix{{borrow}, {borrow}}}),
+  EXPECT_THROW((CUDAExchangeBackend{resources, ExchangeDeliveryMatrix{{borrow}, {borrow}}}),
                LogicError);
 }
 
@@ -870,7 +870,7 @@ TEST_F(SingleGPUExchangeTest, CopyingReceiverCopiesInsideNextIntoItsOwnStorage)
 {
   auto const& runtime = runtimes[0];
   CUDADeviceGuard guard{runtime->device()};
-  CUDAExchangeRuntime exchange{delivery_resources(), ExchangeDeliveryClass::copy};
+  CUDAExchangeBackend exchange{delivery_resources(), ExchangeDeliveryClass::copy};
   StageCompletion completion;
   std::array receivers{SizeType{0}, SizeType{1}};
   auto publication              = exchange.make_publication(3, 0, receivers, completion);
@@ -934,7 +934,7 @@ TEST_F(SingleGPUExchangeTest, PublicationCompactsBorrowedCharactersOnlyForCopyin
   std::vector<CUDAExchangeResource> const resources(2, delivery_resources().front());
   for (bool const any_copying_receiver : {false, true}) {
     SCOPED_TRACE(any_copying_receiver);
-    CUDAExchangeRuntime exchange{resources,
+    CUDAExchangeBackend exchange{resources,
                                  any_copying_receiver
                                    ? ExchangeDeliveryMatrix{{borrow, copy}, {borrow, copy}}
                                    : ExchangeDeliveryMatrix{{borrow, borrow}, {borrow, borrow}}};

@@ -111,6 +111,27 @@ The separate TPC-H plans in `queries/multi_gpu/` cover Q1–7, Q10–12, Q14–1
 
 The shared runner selects these plans with `--plan multi-gpu --gpus 0 1`. Existing query plans remain the default. `--num-instances` defaults to the selected GPU count and must provide at least one instance per selected GPU. The total `--num-threads` budget configures execution independently of the plan.
 
+## Running across nodes
+
+The same plans run across several nodes, with one Python process per node, called a rank. `scripts/launch_cluster.py` starts the ranks and describes each one through environment variables. `dbc.Cluster.from_environment()` reads them, and passing the cluster to `Session` makes the session join the other ranks once its GPUs exist:
+
+```python
+cluster = dbc.Cluster.from_environment(nixl_backends=["UCX"])
+session = dbc.Session(pool_kind=dbc.DevicePoolKind.RMM, gpus=cluster.select_gpus([0, 1]),
+                      cluster=cluster)
+session.register_file_table("lineitem", schema, ["/data/lineitem.parquet"])
+compiled = session.compile(plan)
+result = compiled.execute(num_instances=8, num_threads=8)
+if cluster.rank == 0:
+    frame = result.to_cudf(names)
+```
+
+Every rank runs the same script: it registers the same tables, file tables under the same paths, compiles the same plans, and executes them in the same order with the same arguments. Ranks check at their first barrier that their plans, options, and files agree. Rank 0 receives each result, and `execute` returns `None` on every other rank. The query runs on all of every rank's GPUs, so `execute` takes no `gpu` or `gpus`. `num_instances` and `num_hash_partitions` count across all ranks, and `num_threads` is this rank's budget. Each rank scans its own share of a file table's row groups, while an in-memory table holds what its rank loaded, and the rank scans all of it.
+
+Joining needs `pool_kind=dbc.DevicePoolKind.RMM`, because each GPU's pool is registered once for network reads, and the extension built with `DBCOMPILER_ENABLE_NIXL=ON`. Every rank must contribute the same number of identical GPUs and list the same NIXL backends. `"UCX"` works on any machine, including two ranks that share a GPU, and `"LIBFABRIC"` reaches the full bandwidth of AWS EFA. A session that joined a cluster compiles every plan for several nodes, so `exchange_layout` is always `"dense"`, and a plan that would need one node to read another node's operators raises `NotImplementedError` with the exchange it needs. So does a plan with `StringToIdNode` or `IdToStringNode`, because each rank maintains its own dictionaries, and the same string can have different IDs on different ranks. If any rank fails, every rank raises, and the sessions must be created again. `Cluster.select_gpus` helps when several ranks share a host: local rank `L` takes the `L`-th group of `gpus_per_rank` GPUs.
+
+`queries/tpch.py` takes `--cluster`, `--nixl-backends`, and `--gpus-per-rank`, as [the run instructions](run_instructions.md#running-a-query-across-ranks) show. [The runtime documentation](runtime.md#running-across-nodes) describes how the ranks place instances and move chunks.
+
 ## A column's encoding is part of its schema
 
 A schema entry is `(name, DataType)` for a plain column or `(name, DataType, ColumnEncoding)` for an encoded column. `load_parquet()` creates that encoding, and compilation uses the same declaration.

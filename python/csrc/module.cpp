@@ -41,6 +41,8 @@
 #include <dbcompiler/plan/string_id_mapping.hpp>
 #include <dbcompiler/plan/table_scan.hpp>
 #include <dbcompiler/plan/tma_preload.hpp>
+#include <dbcompiler/runtime/cluster_control_plane.hpp>
+#include <dbcompiler/runtime/cluster_runtime.hpp>
 #include <dbcompiler/runtime/device_input_cache.hpp>
 #include <dbcompiler/runtime/driver.hpp>
 #include <dbcompiler/runtime/gpu_runtime.hpp>
@@ -68,6 +70,7 @@
 #include <nanobind/stl/vector.h>
 
 #include <algorithm>
+#include <chrono>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -202,6 +205,35 @@ struct SessionResources {
   std::vector<std::shared_ptr<dbcompiler::GPURuntime>> runtimes;
   dbcompiler::Catalog catalog;
   dbcompiler::JitCompileService compile_service;
+  /// Null unless the session joined a cluster. Destroyed before the runtimes whose pools it
+  /// registered.
+  std::unique_ptr<dbcompiler::ClusterRuntime> cluster;
+};
+
+/**
+ * @brief Runs `action`, aborting the session's cluster first when `action` throws.
+ *
+ * Every rank of a cluster compiles and executes the same queries in the same order. A rank that
+ * fails one of those calls would otherwise leave the other ranks waiting for it at their next
+ * barrier, without limit by default.
+ */
+template <typename Action>
+decltype(auto) abort_cluster_on_failure(SessionResources const& resources, Action&& action)
+{
+  try {
+    return std::forward<Action>(action)();
+  } catch (std::exception const& error) {
+    if (resources.cluster != nullptr && resources.cluster->world_size() > 1) {
+      resources.cluster->control_plane().abort(error.what());
+    }
+    throw;
+  }
+}
+
+/// What a session needs to join a cluster, as Python's Cluster object describes it.
+struct ClusterJoinRequest {
+  dbcompiler::ClusterEnvironment environment;
+  dbcompiler::ClusterRuntimeOptions options;
 };
 
 /// Python's session owns a catalog and shared host storage plus one core runtime per selected GPU.
@@ -211,7 +243,8 @@ class Session {
           int32_t device_cache_percent_of_pool,
           dbcompiler::DevicePoolKind pool_kind,
           std::optional<std::vector<int>> const& gpus,
-          SizeType compile_threads)
+          SizeType compile_threads,
+          std::optional<ClusterJoinRequest> const& cluster)
   {
     std::vector<dbcompiler::GPUDeviceId> devices;
     if (gpus.has_value()) {
@@ -232,7 +265,23 @@ class Session {
           rmm::cuda_device_id{resources->runtimes.front()->device().value}};
         delete resources;
       }};
+    if (cluster.has_value()) {
+      resources_->cluster = dbcompiler::ClusterRuntime::join(
+        cluster->environment, resources_->runtimes, cluster->options);
+    }
   }
+
+  /// The cluster this session runs across, or null when its queries run only on this node.
+  [[nodiscard]] dbcompiler::ClusterRuntime const* multi_node_cluster() const
+  {
+    auto const& cluster = resources_->cluster;
+    return cluster != nullptr && cluster->world_size() > 1 ? cluster.get() : nullptr;
+  }
+
+  /// Runs `action`, aborting the cluster when it throws in a session that spans several nodes.
+  template <typename Action>
+  decltype(auto) abort_cluster_on_failure(Action&& action) const
+  { return ::abort_cluster_on_failure(*resources_, std::forward<Action>(action)); }
 
   [[nodiscard]] std::shared_ptr<dbcompiler::GPURuntime> runtime(std::optional<int> gpu = {}) const
   {
@@ -518,6 +567,11 @@ NB_MODULE(_native, m)
 {
   m.doc() = "DBCompiler core bindings; use the pure-Python `dbcompiler` package instead.";
 
+#ifdef DBCOMPILER_ENABLE_NIXL
+  m.attr("nixl_enabled") = true;
+#else
+  m.attr("nixl_enabled") = false;
+#endif
   m.attr("default_preload_tile_rows")  = dbcompiler::default_preload_tile_rows;
   m.attr("preload_tile_row_alignment") = dbcompiler::preload_tile_row_alignment;
 
@@ -1194,18 +1248,70 @@ NB_MODULE(_native, m)
     .value("RMM", dbcompiler::DevicePoolKind::rmm)
     .value("CUDA_ASYNC", dbcompiler::DevicePoolKind::cuda_async);
 
+  // The launcher's variables, which Python's Cluster object reads and passes to Session.
+  nb::class_<dbcompiler::ClusterEnvironment>(m, "ClusterEnvironment")
+    .def(
+      "__init__",
+      [](dbcompiler::ClusterEnvironment* self,
+         int rank,
+         int world_size,
+         int local_rank,
+         std::string master_address,
+         std::uint16_t master_port,
+         std::string job_token) {
+        new (self) dbcompiler::ClusterEnvironment{rank,
+                                                  world_size,
+                                                  local_rank,
+                                                  std::move(master_address),
+                                                  master_port,
+                                                  std::move(job_token)};
+      },
+      "rank"_a,
+      "world_size"_a,
+      "local_rank"_a,
+      "master_address"_a,
+      "master_port"_a,
+      "job_token"_a)
+    .def_static("from_environment", &dbcompiler::ClusterEnvironment::from_environment)
+    .def_ro("rank", &dbcompiler::ClusterEnvironment::rank)
+    .def_ro("world_size", &dbcompiler::ClusterEnvironment::world_size)
+    .def_ro("local_rank", &dbcompiler::ClusterEnvironment::local_rank);
+
+  nb::class_<ClusterJoinRequest>(m, "ClusterJoinRequest")
+    .def(
+      "__init__",
+      [](ClusterJoinRequest* self,
+         dbcompiler::ClusterEnvironment environment,
+         std::vector<std::string> nixl_backends,
+         std::optional<double> barrier_timeout_seconds) {
+        dbcompiler::ClusterRuntimeOptions options;
+        options.nixl_backends = std::move(nixl_backends);
+        if (barrier_timeout_seconds.has_value()) {
+          options.control_plane.barrier_timeout =
+            std::chrono::milliseconds{static_cast<int64_t>(*barrier_timeout_seconds * 1000)};
+        }
+        new (self) ClusterJoinRequest{std::move(environment), std::move(options)};
+      },
+      "environment"_a,
+      "nixl_backends"_a,
+      "barrier_timeout_seconds"_a.none() = nb::none());
+
   nb::class_<Session>(m, "Session")
-    // A compile_threads of zero uses one compile thread per hardware thread.
+    // A compile_threads of zero uses one compile thread per hardware thread. Joining a cluster
+    // waits for the other ranks, so the GIL is released.
     .def(nb::init<int32_t,
                   int32_t,
                   dbcompiler::DevicePoolKind,
                   std::optional<std::vector<int>> const&,
-                  SizeType>(),
+                  SizeType,
+                  std::optional<ClusterJoinRequest> const&>(),
          "pool_percent_of_total_memory"_a = 90,
          "device_cache_percent_of_pool"_a = 80,
          "pool_kind"_a                    = dbcompiler::DevicePoolKind::automatic,
          "gpus"_a.none()                  = nb::none(),
-         "compile_threads"_a              = 0)
+         "compile_threads"_a              = 0,
+         "cluster"_a.none()               = nb::none(),
+         nb::call_guard<nb::gil_scoped_release>())
     .def_prop_ro("gpus", &Session::gpus)
     .def(
       "cache_stats",
@@ -1340,30 +1446,40 @@ NB_MODULE(_native, m)
          std::optional<std::vector<int>> const& gpus,
          std::optional<SizeType> num_instances,
          std::optional<SizeType> num_hash_partitions,
-         std::optional<std::string> const& exchange_delivery) {
-        DBCOMPILER_EXPECTS(!(gpu.has_value() && gpus.has_value()), "Specify either gpu or gpus");
-        dbcompiler::ExecuteOptions options;
-        options.num_threads         = num_threads;
-        options.num_instances       = num_instances;
-        options.num_hash_partitions = num_hash_partitions;
-        if (exchange_delivery.has_value()) {
-          DBCOMPILER_EXPECTS(*exchange_delivery == "borrow" || *exchange_delivery == "copy",
-                             "exchange_delivery must be 'borrow' or 'copy'");
-          options.exchange_delivery = *exchange_delivery == "borrow"
-                                        ? dbcompiler::ExchangeDeliveryClass::borrow
-                                        : dbcompiler::ExchangeDeliveryClass::copy;
-        }
-        options.gpus.emplace();
-        if (gpus.has_value()) {
-          for (int device : *gpus) {
-            options.gpus->push_back(dbcompiler::GPUDeviceId{device});
+         std::optional<std::string> const& exchange_delivery) -> std::optional<PyTable> {
+        return session.abort_cluster_on_failure([&]() -> std::optional<PyTable> {
+          DBCOMPILER_EXPECTS(!(gpu.has_value() && gpus.has_value()), "Specify either gpu or gpus");
+          dbcompiler::ExecuteOptions options;
+          options.num_threads         = num_threads;
+          options.num_instances       = num_instances;
+          options.num_hash_partitions = num_hash_partitions;
+          if (exchange_delivery.has_value()) {
+            DBCOMPILER_EXPECTS(*exchange_delivery == "borrow" || *exchange_delivery == "copy",
+                               "exchange_delivery must be 'borrow' or 'copy'");
+            options.exchange_delivery = *exchange_delivery == "borrow"
+                                          ? dbcompiler::ExchangeDeliveryClass::borrow
+                                          : dbcompiler::ExchangeDeliveryClass::copy;
           }
-        } else {
-          options.gpus->push_back(session.runtime(gpu)->device());
-        }
-        auto result  = self.query.execute(session.catalog(), session.runtimes(), options);
-        auto runtime = session.runtime(options.gpus->front().value);
-        return PyTable{session.resources(), std::move(runtime), std::move(result)};
+          if (auto const* cluster = session.multi_node_cluster()) {
+            DBCOMPILER_EXPECTS(!gpu.has_value() && !gpus.has_value(),
+                               "A session that spans several nodes runs every query on all of its "
+                               "GPUs, so gpu and gpus must be None");
+            auto result = self.query.execute(session.catalog(), *cluster, options);
+            if (result == nullptr) { return std::nullopt; }
+            return PyTable{session.resources(), session.runtime(), std::move(result)};
+          }
+          options.gpus.emplace();
+          if (gpus.has_value()) {
+            for (int device : *gpus) {
+              options.gpus->push_back(dbcompiler::GPUDeviceId{device});
+            }
+          } else {
+            options.gpus->push_back(session.runtime(gpu)->device());
+          }
+          auto result  = self.query.execute(session.catalog(), session.runtimes(), options);
+          auto runtime = session.runtime(options.gpus->front().value);
+          return PyTable{session.resources(), std::move(runtime), std::move(result)};
+        });
       },
       "session"_a,
       "num_threads"_a.none()         = nb::none(),
@@ -1406,7 +1522,8 @@ NB_MODULE(_native, m)
       DBCOMPILER_EXPECTS(!self.retrieved, "PendingQuery.result: the query was already retrieved");
       self.retrieved = true;
       nb::gil_scoped_release release;
-      return PyCompiledQuery{self.pending.get()};
+      return abort_cluster_on_failure(*self.session,
+                                      [&] { return PyCompiledQuery{self.pending.get()}; });
     });
 
   // Lowering runs before this returns, so plan errors are raised here. Compiling and linking
@@ -1416,22 +1533,25 @@ NB_MODULE(_native, m)
     [](
       Session& session, PyPlanNode const& plan, std::optional<std::string> const& exchange_layout) {
       session.begin_compilation();
-      std::vector<dbcompiler::GPUDeviceId> devices;
-      for (auto const& runtime : session.runtimes()) {
-        devices.push_back(runtime->device());
-      }
-      dbcompiler::CompileOptions options;
-      if (exchange_layout.has_value()) {
-        DBCOMPILER_EXPECTS(*exchange_layout == "preserve" || *exchange_layout == "dense",
-                           "exchange_layout must be 'preserve' or 'dense'");
-        options.exchange_layout = *exchange_layout == "dense"
-                                    ? dbcompiler::ExchangeLayout::dense
-                                    : dbcompiler::ExchangeLayout::preserve;
-      }
-      return PyPendingQuery{
-        session.resources(),
-        dbcompiler::compile_plan_async(
-          *plan.node, session.catalog(), devices, session.compile_service(), options)};
+      return session.abort_cluster_on_failure([&] {
+        std::vector<dbcompiler::GPUDeviceId> devices;
+        for (auto const& runtime : session.runtimes()) {
+          devices.push_back(runtime->device());
+        }
+        dbcompiler::CompileOptions options;
+        options.multi_node = session.multi_node_cluster() != nullptr;
+        if (exchange_layout.has_value()) {
+          DBCOMPILER_EXPECTS(*exchange_layout == "preserve" || *exchange_layout == "dense",
+                             "exchange_layout must be 'preserve' or 'dense'");
+          options.exchange_layout = *exchange_layout == "dense"
+                                      ? dbcompiler::ExchangeLayout::dense
+                                      : dbcompiler::ExchangeLayout::preserve;
+        }
+        return PyPendingQuery{
+          session.resources(),
+          dbcompiler::compile_plan_async(
+            *plan.node, session.catalog(), devices, session.compile_service(), options)};
+      });
     },
     "session"_a,
     "plan"_a,

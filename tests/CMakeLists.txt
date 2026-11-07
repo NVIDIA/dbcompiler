@@ -293,6 +293,17 @@ add_executable(cluster_test cluster_test.cpp)
 target_link_libraries(cluster_test PRIVATE dbcompiler GTest::gtest_main)
 gtest_discover_tests(cluster_test WORKING_DIRECTORY ${CMAKE_RUNTIME_OUTPUT_DIRECTORY})
 
+# Forms clusters inside one process, and with NIXL also across processes that share the GPU.
+add_executable(multi_rank_test multi_rank_test.cpp)
+target_link_libraries(multi_rank_test PRIVATE dbcompiler GTest::gtest_main)
+if(DBCOMPILER_ENABLE_PARQUET)
+  # The file scenario converts its input with parquet_writer.
+  target_compile_definitions(multi_rank_test PRIVATE
+    DBCOMPILER_PARQUET_WRITER_PATH="$<TARGET_FILE:parquet_writer>")
+  add_dependencies(multi_rank_test parquet_writer)
+endif()
+gtest_discover_tests(multi_rank_test WORKING_DIRECTORY ${CMAKE_RUNTIME_OUTPUT_DIRECTORY})
+
 if(DBCOMPILER_ENABLE_NIXL)
   # Each case starts a peer process from this executable and reads the peer's memory through NIXL.
   add_executable(nixl_transport_test nixl_transport_test.cpp)

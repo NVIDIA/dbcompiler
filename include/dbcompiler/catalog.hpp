@@ -40,7 +40,8 @@ struct CatalogColumnSchema {
   std::string name;
   DataType type;
   ColumnEncoding encoding;
-  /// Set by maintenance when all partition dictionaries use the same IDs.
+  /// Set by maintenance when all partition dictionaries in this catalog use the same IDs. Each
+  /// process maintains its own catalog, so ranks of a cluster can assign different IDs.
   bool dict_is_global = false;
 };
 

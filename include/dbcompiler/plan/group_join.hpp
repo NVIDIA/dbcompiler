@@ -43,7 +43,9 @@ struct GroupJoinTuning {
    * @brief Catalog table whose row count bounds the number of preaggregated groups.
    *
    * Empty sizes the packed table from the raw input cardinality. The caller must guarantee that a
-   * named table has at least as many rows as the non-preserved input has distinct join keys.
+   * named table has at least as many rows as the non-preserved input has distinct join keys. In a
+   * run across nodes, each rank resolves the count from its own catalog, as for
+   * `AggregationNode::Tuning::cardinality_upper_bound_table`.
    */
   std::optional<std::string> preaggregate_cardinality_upper_bound_table;
 };

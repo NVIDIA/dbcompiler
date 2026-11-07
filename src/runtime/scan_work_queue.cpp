@@ -54,9 +54,12 @@ bool ScanWork::has_more() const
 ScanWorkAssignment::ScanWorkAssignment(Catalog const& catalog,
                                        std::string const& table_name,
                                        std::span<GPUDeviceId const> devices,
-                                       MachineTopology const& topology)
+                                       MachineTopology const& topology,
+                                       SizeType rank,
+                                       SizeType num_ranks)
 {
   DBCOMPILER_EXPECTS(!devices.empty(), "A scan requires at least one GPU");
+  DBCOMPILER_EXPECTS(num_ranks > 0 && rank < num_ranks, "Invalid scan rank");
   for (GPUDeviceId device : devices) {
     DBCOMPILER_EXPECTS(homes_.emplace(device.value, topology.host_node(device)).second,
                        "Duplicate GPU in scan assignment");
@@ -67,8 +70,10 @@ ScanWorkAssignment::ScanWorkAssignment(Catalog const& catalog,
     auto const& groups = catalog.get_file_metadata(table_name).row_groups;
     DBCOMPILER_EXPECTS(groups.size() <= std::numeric_limits<SizeType>::max(),
                        "Too many file scan partitions");
-    for (std::size_t partition_idx = 0; partition_idx < groups.size(); ++partition_idx) {
-      auto const home = homes_.at(devices[partition_idx % devices.size()].value);
+    std::size_t local_idx = 0;
+    for (std::size_t partition_idx = rank; partition_idx < groups.size();
+         partition_idx += num_ranks, ++local_idx) {
+      auto const home = homes_.at(devices[local_idx % devices.size()].value);
       DBCOMPILER_EXPECTS(
         home.has_value(), "File scan requires a known CPU NUMA home", NotImplementedError);
       host_partitions[home->value].push_back(static_cast<SizeType>(partition_idx));

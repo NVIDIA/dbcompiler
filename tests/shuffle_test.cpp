@@ -187,7 +187,7 @@ class ShuffleFixture : public ::testing::Test {
                            runtime->input_cache(),
                            nullptr});
     }
-    CUDAExchangeRuntime exchange{delivery_resources(), delivery};
+    CUDAExchangeBackend exchange{delivery_resources(), delivery};
     return execute_pipeline_stages(pipelines,
                                    make_stages(pipelines),
                                    catalog,

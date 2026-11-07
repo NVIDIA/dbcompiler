@@ -686,12 +686,25 @@ def validate_execution_options(
     num_instances: int | None,
     num_threads: int | None,
     exchange_delivery: str | None,
+    world_size: int = 1,
 ) -> None:
     """Reject a plan family, GPU selection, or parallelism that a TPC-H run cannot execute.
 
-    Checking before loading saves a failed run the cost of loading its input first. ``None`` means
-    the default of ``CompiledQuery.execute``: the current device, and one instance and one thread
-    per selected GPU.
+    Checking before loading saves a failed run the cost of loading its input first. Passing ``None``
+    for an option selects the same default as ``CompiledQuery.execute``.
+
+    Args:
+        plan: Physical plan family, one of ``supported_plans``.
+        gpus: Ordered CUDA device IDs that this rank loads and executes on, defaulting to the
+            current device.
+        num_instances: Parallel pipeline instances across the GPUs of all ranks, defaulting to and
+            no fewer than the total GPU count.
+        num_threads: Execution threads of this rank, including the caller, defaulting to and no
+            fewer than this rank's GPU count.
+        exchange_delivery: ``"borrow"`` or ``"copy"`` to force how exchange receivers obtain
+            chunks from every GPU. The default borrows over NVLink and copies over PCIe.
+        world_size: Number of ranks in a cluster, each driving as many GPUs as ``gpus`` lists.
+            Defaults to a single process.
 
     Raises:
         ValueError: If the plan family or exchange delivery is unknown, the GPU list is empty,
@@ -714,7 +727,8 @@ def validate_execution_options(
     if gpus is not None:
         if not gpus or any(gpu < 0 for gpu in gpus) or len(set(gpus)) != len(gpus):
             raise ValueError("gpus must be nonempty, non-negative, and contain no duplicates")
-    gpu_count = len(gpus) if gpus is not None else 1
+    local_gpu_count = len(gpus) if gpus is not None else 1
+    gpu_count = local_gpu_count * world_size
     if num_instances is not None and num_instances < gpu_count:
         raise ValueError("num_instances must provide at least one instance per selected GPU")
     if plan == "single-gpu" and (gpu_count > 1 or (num_instances or 1) > 1):
@@ -722,7 +736,7 @@ def validate_execution_options(
             "The single-gpu plans require one GPU and one instance; select --plan multi-gpu "
             "for cooperative execution"
         )
-    if num_threads is not None and num_threads < gpu_count:
+    if num_threads is not None and num_threads < local_gpu_count:
         raise ValueError("num_threads must provide at least one thread per selected GPU")
 
 
@@ -803,6 +817,47 @@ def parse_cmd_arguments(argv: Sequence[str] | None = None) -> argparse.Namespace
         help=(
             "Soft upper bound on rows per in-memory catalog partition; "
             "the in-memory scan emits one partition per chunk (default: 200000000)"
+        ),
+    )
+    parser.add_argument(
+        "--pool-percent",
+        type=_positive_int,
+        default=90,
+        help=(
+            "Percentage of each GPU's memory for the session pool (default: 90). Ranks that share "
+            "a GPU need less than their share, for example 40 for two ranks."
+        ),
+    )
+    cluster = parser.add_argument_group(
+        "multi-node runs",
+        "Start one process per node with scripts/launch_cluster.py, which sets the variables "
+        "that --cluster reads. Every rank runs the same command, and rank 0 verifies the result.",
+    )
+    cluster.add_argument(
+        "--cluster",
+        action="store_true",
+        help=(
+            "Run across the ranks that scripts/launch_cluster.py started. Needs --plan multi-gpu "
+            "and --input-location file, and every rank reads its share of the row groups."
+        ),
+    )
+    cluster.add_argument(
+        "--nixl-backends",
+        nargs="+",
+        default=["UCX"],
+        metavar="BACKEND",
+        help=(
+            "NIXL backends that every rank initializes, in order of preference (default: UCX). "
+            "Use LIBFABRIC on AWS EFA."
+        ),
+    )
+    cluster.add_argument(
+        "--gpus-per-rank",
+        type=_positive_int,
+        help=(
+            "GPUs each rank takes from --gpus (default: all of them). Ranks that share a host "
+            "take consecutive groups by local rank, so --gpus 0 1 --gpus-per-rank 1 gives two "
+            "ranks on one host a GPU each."
         ),
     )
     return parser.parse_args(argv)
@@ -1132,6 +1187,9 @@ def run_query(
     plan: str = "single-gpu",
     num_instances: int | None = None,
     exchange_delivery: str | None = None,
+    pool_percent: int = 90,
+    cluster: dbc.Cluster | None = None,
+    gpus_per_rank: int | None = None,
 ) -> int:
     """Build, benchmark, and verify a TPC-H query.
 
@@ -1167,10 +1225,16 @@ def run_query(
             chunks from every GPU. The default borrows over NVLink and copies over PCIe. Forcing
             copy compiles the query with the dense exchange layout, which copying needs. Otherwise
             the session's GPUs choose the layout.
+        pool_percent: Percentage of each GPU's memory for the session pool.
+        cluster: Runs across the ranks of a multi-node cluster, which needs the multi-gpu plans
+            and file input. ``gpus`` then lists the host's GPUs, ``num_instances`` counts across
+            all ranks, ``num_threads`` is per rank, and only rank 0 verifies the result.
+        gpus_per_rank: GPUs each rank of a cluster takes from ``gpus``, all of them by default.
 
     Returns:
-        Zero when the result matches the reference within tolerance; one when the reference is
-        missing or the result does not match.
+        Zero when the result matches the reference within tolerance, or on a rank other than 0
+        of a cluster once its runs finish; one when the reference is missing or the result does
+        not match.
 
     Raises:
         ValueError: If a query, input location, numeric option, or GPU selection is invalid.
@@ -1211,10 +1275,26 @@ def run_query(
         raise ValueError("soft_row_limit must be at least 1")
     if not scale_factor > 0:
         raise ValueError("scale_factor must be positive")
-    validate_execution_options(plan, gpus, num_instances, num_threads, exchange_delivery)
+    if cluster is not None:
+        if plan != "multi-gpu":
+            raise NotImplementedError("a cluster runs the multi-gpu plans; select --plan multi-gpu")
+        if input_location != "file":
+            raise NotImplementedError(
+                "a cluster reads NVComp-Parquet files, so that every rank scans its own share of "
+                "the row groups; select --input-location file"
+            )
+        host_gpus = list(gpus) if gpus is not None else [cupy.cuda.runtime.getDevice()]
+        gpus = cluster.select_gpus(host_gpus, gpus_per_rank)
+    elif gpus_per_rank is not None:
+        raise ValueError("gpus_per_rank applies only to a cluster")
+    world_size = cluster.world_size if cluster is not None else 1
+    validate_execution_options(
+        plan, gpus, num_instances, num_threads, exchange_delivery, world_size=world_size
+    )
 
+    verifies_result = cluster is None or cluster.rank == 0
     reference_path = reference_file(reference_dir, query_number)
-    if not reference_path.is_file():
+    if verifies_result and not reference_path.is_file():
         print(f"no reference file at {reference_path}", file=sys.stderr)
         return 1
 
@@ -1223,12 +1303,20 @@ def run_query(
         default_device_cache_percent_of_pool if device_cache_enabled else 0
     )
     session = dbc.Session(
-        device_cache_percent_of_pool=device_cache_percent_of_pool,
+        pool_percent,
+        device_cache_percent_of_pool,
         gpus=gpus,
+        cluster=cluster,
     )
     print(f"plan={plan}", flush=True)
+    if cluster is not None:
+        print(
+            f"cluster rank={cluster.rank} world_size={cluster.world_size} "
+            f"nixl_backends={','.join(cluster.nixl_backends)}",
+            flush=True,
+        )
     print("gpus=" + ",".join(str(gpu) for gpu in session.gpus), flush=True)
-    print(f"num_instances={num_instances or len(session.gpus)}", flush=True)
+    print(f"num_instances={num_instances or len(session.gpus) * world_size}", flush=True)
     print(f"num_threads={num_threads or len(session.gpus)}", flush=True)
     print(f"exchange_delivery={exchange_delivery or 'default'}", flush=True)
     exchange_layout = exchange_layout_for(exchange_delivery)
@@ -1271,7 +1359,8 @@ def run_query(
                 payload=run_idx + 1,
             ):
                 result = compiled.execute(
-                    gpus=session.gpus, num_instances=num_instances, num_threads=num_threads,
+                    gpus=None if cluster is not None else session.gpus,
+                    num_instances=num_instances, num_threads=num_threads,
                     exchange_delivery=exchange_delivery,
                 )
             exec_ms.append(1e3 * (time.perf_counter() - run_start))
@@ -1282,6 +1371,9 @@ def run_query(
     if device_cache_enabled:
         print(f"cache_stats={session.cache_stats()}")
 
+    if not verifies_result:
+        print(f"rank {cluster.rank} finished; rank 0 verifies the result")
+        return 0
     if result is None:
         raise RuntimeError("query execution produced no result")
     dataframe = result_to_pandas(result, query)
@@ -1313,6 +1405,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         plan=args.plan,
         num_instances=args.num_instances,
         exchange_delivery=args.exchange_delivery,
+        pool_percent=args.pool_percent,
+        cluster=(
+            dbc.Cluster.from_environment(nixl_backends=args.nixl_backends)
+            if args.cluster
+            else None
+        ),
+        gpus_per_rank=args.gpus_per_rank,
     )
 
 

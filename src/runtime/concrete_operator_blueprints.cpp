@@ -23,7 +23,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <string_view>
 #include <utility>
+#include <variant>
 #include <vector>
 
 namespace dbcompiler {
@@ -130,6 +132,13 @@ std::unique_ptr<Operator> TableScanBlueprint::make_operator(RunContext const& co
   return std::make_unique<TableScanOperator>(context.catalog, table_name_, projection_, work);
 }
 
+void TableScanBlueprint::add_to_fingerprint(Fingerprint& fingerprint) const
+{
+  fingerprint.add(std::string_view{table_name_});
+  fingerprint.add(projection_);
+  fingerprint.add(cached_buffer_policies_);
+}
+
 ResultEmitterBlueprint::ResultEmitterBlueprint(PipelineId input_pipeline_id,
                                                ResultEmission emission,
                                                std::vector<PipelineId> input_storage_dependencies)
@@ -147,6 +156,12 @@ std::unique_ptr<Operator> ResultEmitterBlueprint::make_operator(RunContext const
 
 std::vector<PipelineId> ResultEmitterBlueprint::execution_dependencies() const
 { return merge_dependencies({input_pipeline_id_}, input_storage_dependencies_); }
+
+void ResultEmitterBlueprint::add_to_fingerprint(Fingerprint& fingerprint) const
+{
+  fingerprint.add(input_pipeline_id_);
+  fingerprint.add(emission_);
+}
 
 ReusableMaterializeBlueprint::ReusableMaterializeBlueprint(
   SizeType num_columns,
@@ -169,6 +184,12 @@ std::unique_ptr<Operator> ReusableMaterializeBlueprint::make_operator(
   RunContext const& /* context */) const
 { return std::make_unique<ReusableMaterializeSinkOperator>(num_columns_, string_columns_); }
 
+void ReusableMaterializeBlueprint::add_to_fingerprint(Fingerprint& fingerprint) const
+{
+  fingerprint.add(num_columns_);
+  fingerprint.add(string_columns_);
+}
+
 FilterBlueprint::FilterBlueprint(NvvmSource predicate_source,
                                  std::vector<PipelineId> input_storage_dependencies,
                                  SizeType tile_rows)
@@ -186,6 +207,9 @@ std::vector<PipelineId> FilterBlueprint::execution_dependencies() const
 std::unique_ptr<Operator> FilterBlueprint::make_operator(RunContext const& /* context */) const
 { return std::make_unique<FilterOperator>(code_.get(), tile_rows_); }
 
+void FilterBlueprint::add_to_fingerprint(Fingerprint& fingerprint) const
+{ fingerprint.add(tile_rows_); }
+
 MaterializeBlueprint::MaterializeBlueprint(std::vector<MaterializeRequest> materialize_requests,
                                            std::vector<PipelineId> input_storage_dependencies,
                                            std::vector<BufferRelocationRequest> relocation_requests)
@@ -200,6 +224,21 @@ std::unique_ptr<Operator> MaterializeBlueprint::make_operator(RunContext const& 
 
 std::vector<PipelineId> MaterializeBlueprint::execution_dependencies() const
 { return input_storage_dependencies_; }
+
+void MaterializeBlueprint::add_to_fingerprint(Fingerprint& fingerprint) const
+{
+  fingerprint.add(static_cast<std::uint64_t>(materialize_requests_.size()));
+  for (MaterializeRequest const& request : materialize_requests_) {
+    fingerprint.add(request.column_idx);
+    fingerprint.add(request.target.codec_access);
+    fingerprint.add(request.target.row_layout);
+  }
+  fingerprint.add(static_cast<std::uint64_t>(relocation_requests_.size()));
+  for (BufferRelocationRequest const& request : relocation_requests_) {
+    fingerprint.add(request.column_idx);
+    fingerprint.add(request.buffers);
+  }
+}
 
 std::unique_ptr<Operator> StringIdMappingBlueprint::make_operator(RunContext const& context) const
 {
@@ -220,6 +259,17 @@ std::unique_ptr<Operator> StringIdMappingBlueprint::make_operator(RunContext con
     indices.push_back(column.column_idx);
   }
   return std::make_unique<StringIdMappingOperator>(indices, dictionaries_, to_string_);
+}
+
+void StringIdMappingBlueprint::add_to_fingerprint(Fingerprint& fingerprint) const
+{
+  fingerprint.add(to_string_);
+  fingerprint.add(static_cast<std::uint64_t>(columns_.size()));
+  for (StringIdMappingColumn const& column : columns_) {
+    fingerprint.add(column.column_idx);
+    fingerprint.add(std::string_view{column.table_name});
+    fingerprint.add(std::string_view{column.column_name});
+  }
 }
 
 ProjectBlueprint::ProjectBlueprint(std::vector<SizeType> column_indices)
@@ -244,6 +294,23 @@ CodeContainer* ProjectBlueprint::code_container() { return code_.get(); }
 
 std::unique_ptr<Operator> ProjectBlueprint::make_operator(RunContext const& /* context */) const
 { return std::make_unique<ProjectOperator>(code_.get(), output_columns_, tile_rows_); }
+
+void ProjectBlueprint::add_to_fingerprint(Fingerprint& fingerprint) const
+{
+  fingerprint.add(static_cast<std::uint64_t>(output_columns_.size()));
+  for (ProjectColumn const& column : output_columns_) {
+    fingerprint.add(static_cast<std::uint64_t>(column.index()));
+    if (auto const* moved = std::get_if<MovedInputColumn>(&column)) {
+      fingerprint.add(moved->input_column_idx);
+    } else {
+      auto const& computed = std::get<ComputedColumnPlan>(column);
+      fingerprint.add(computed.type);
+      fingerprint.add(computed.kind);
+      fingerprint.add(computed.view_source);
+    }
+  }
+  fingerprint.add(tile_rows_);
+}
 
 JoinBuildBlueprint::JoinBuildBlueprint(NvvmSource hasher_source,
                                        Layout layout,
@@ -280,6 +347,14 @@ std::unique_ptr<Operator> JoinBuildBlueprint::make_operator(RunContext const& /*
                                                         append_null_output_row_);
 }
 
+void JoinBuildBlueprint::add_to_fingerprint(Fingerprint& fingerprint) const
+{
+  fingerprint.add(layout_);
+  fingerprint.add(output_column_indices_);
+  fingerprint.add(output_column_types_);
+  fingerprint.add(append_null_output_row_);
+}
+
 SemiJoinBuildRightProbeBlueprint::SemiJoinBuildRightProbeBlueprint(
   NvvmSource probe_hasher_source,
   NvvmSource predicate_source,
@@ -309,6 +384,12 @@ std::unique_ptr<Operator> SemiJoinBuildRightProbeBlueprint::make_operator(
   return std::make_unique<SemiJoinBuildRightProbeOperator>(code_.get(), build, tile_rows_);
 }
 
+void SemiJoinBuildRightProbeBlueprint::add_to_fingerprint(Fingerprint& fingerprint) const
+{
+  fingerprint.add(build_pipeline_id_);
+  fingerprint.add(tile_rows_);
+}
+
 SingletonBuildBlueprint::SingletonBuildBlueprint(std::vector<PipelineId> input_storage_dependencies)
   : input_storage_dependencies_{std::move(input_storage_dependencies)}
 {
@@ -322,6 +403,8 @@ std::vector<PipelineId> SingletonBuildBlueprint::execution_dependencies() const
 std::unique_ptr<Operator> SingletonBuildBlueprint::make_operator(
   RunContext const& /* context */) const
 { return std::make_unique<SingletonBuildOperator>(); }
+
+void SingletonBuildBlueprint::add_to_fingerprint(Fingerprint& /* fingerprint */) const {}
 
 SingletonJoinProbeBlueprint::SingletonJoinProbeBlueprint(
   NvvmSource predicate_source,
@@ -348,6 +431,12 @@ std::unique_ptr<Operator> SingletonJoinProbeBlueprint::make_operator(
   DBCOMPILER_EXPECTS(build != nullptr,
                      "SingletonJoinProbeBlueprint: build endpoint has the wrong type");
   return std::make_unique<SingletonJoinProbeOperator>(code_.get(), build, tile_rows_);
+}
+
+void SingletonJoinProbeBlueprint::add_to_fingerprint(Fingerprint& fingerprint) const
+{
+  fingerprint.add(build_pipeline_id_);
+  fingerprint.add(tile_rows_);
 }
 
 AntiJoinBuildRightProbeBlueprint::AntiJoinBuildRightProbeBlueprint(
@@ -379,6 +468,12 @@ std::unique_ptr<Operator> AntiJoinBuildRightProbeBlueprint::make_operator(
   return std::make_unique<AntiJoinBuildRightProbeOperator>(code_.get(), build, tile_rows_);
 }
 
+void AntiJoinBuildRightProbeBlueprint::add_to_fingerprint(Fingerprint& fingerprint) const
+{
+  fingerprint.add(build_pipeline_id_);
+  fingerprint.add(tile_rows_);
+}
+
 SemiJoinBuildLeftProbeBlueprint::SemiJoinBuildLeftProbeBlueprint(
   NvvmSource probe_hasher_source,
   NvvmSource predicate_source,
@@ -408,6 +503,12 @@ std::unique_ptr<Operator> SemiJoinBuildLeftProbeBlueprint::make_operator(
   DBCOMPILER_EXPECTS(build != nullptr,
                      "SemiJoinBuildLeftProbeBlueprint: build endpoint has the wrong type");
   return std::make_unique<SemiJoinBuildLeftProbeOperator>(code_.get(), build, tile_rows_);
+}
+
+void SemiJoinBuildLeftProbeBlueprint::add_to_fingerprint(Fingerprint& fingerprint) const
+{
+  fingerprint.add(build_pipeline_id_);
+  fingerprint.add(tile_rows_);
 }
 
 RleSemiJoinBuildLeftProbeBlueprint::RleSemiJoinBuildLeftProbeBlueprint(
@@ -445,12 +546,25 @@ std::unique_ptr<Operator> RleSemiJoinBuildLeftProbeBlueprint::make_operator(
     code_.get(), build, build_key_column_idx_, probe_key_column_idx_);
 }
 
+void RleSemiJoinBuildLeftProbeBlueprint::add_to_fingerprint(Fingerprint& fingerprint) const
+{
+  fingerprint.add(build_key_column_idx_);
+  fingerprint.add(probe_key_column_idx_);
+  fingerprint.add(build_pipeline_id_);
+}
+
 std::unique_ptr<Operator> SemiJoinMatchMaskSourceBlueprint::make_operator(
   RunContext const& context) const
 {
   return std::make_unique<SemiJoinMatchMaskSourceOperator>(
     dynamic_cast<JoinBuildMultiChunkOperator*>(&context.get_pipeline_endpoint(build_)),
     dynamic_cast<MatchMaskSource*>(&context.get_pipeline_endpoint(probe_)));
+}
+
+void SemiJoinMatchMaskSourceBlueprint::add_to_fingerprint(Fingerprint& fingerprint) const
+{
+  fingerprint.add(build_);
+  fingerprint.add(probe_);
 }
 
 SemiJoinBuildLeftEmitBlueprint::SemiJoinBuildLeftEmitBlueprint(
@@ -470,11 +584,11 @@ std::unique_ptr<Operator> SemiJoinBuildLeftEmitBlueprint::make_operator(
     dynamic_cast<JoinBuildMultiChunkOperator*>(&context.get_pipeline_endpoint(build_pipeline_id_));
   DBCOMPILER_EXPECTS(build != nullptr, "Semi join build endpoint has the wrong type");
   if (mask_exchange_.has_value()) {
-    DBCOMPILER_EXPECTS(context.exchange_runtime != nullptr,
-                       "Mask merge requires an exchange runtime");
+    DBCOMPILER_EXPECTS(context.exchange_backend != nullptr,
+                       "Mask merge requires an exchange backend");
     return std::make_unique<SemiJoinBuildLeftEmitOperator>(
       build,
-      context.exchange_runtime->make_input(*mask_exchange_, context.endpoint.instance),
+      context.exchange_backend->make_input(*mask_exchange_, context.endpoint.instance),
       context.num_instances,
       context.stream);
   }
@@ -485,6 +599,19 @@ std::unique_ptr<Operator> SemiJoinBuildLeftEmitBlueprint::make_operator(
 
 std::vector<PipelineId> SemiJoinBuildLeftEmitBlueprint::execution_dependencies() const
 { return {build_pipeline_id_, mask_exchange_.value_or(probe_pipeline_id_)}; }
+
+std::vector<PipelineId> SemiJoinBuildLeftEmitBlueprint::exchange_dependencies() const
+{
+  if (mask_exchange_.has_value()) { return {*mask_exchange_}; }
+  return {};
+}
+
+void SemiJoinBuildLeftEmitBlueprint::add_to_fingerprint(Fingerprint& fingerprint) const
+{
+  fingerprint.add(build_pipeline_id_);
+  fingerprint.add(probe_pipeline_id_);
+  fingerprint.add(mask_exchange_);
+}
 
 AntiJoinBuildLeftEmitBlueprint::AntiJoinBuildLeftEmitBlueprint(
   PipelineId build_pipeline_id,
@@ -504,11 +631,11 @@ std::unique_ptr<Operator> AntiJoinBuildLeftEmitBlueprint::make_operator(
   DBCOMPILER_EXPECTS(build != nullptr,
                      "AntiJoinBuildLeftEmitBlueprint: build endpoint has the wrong type");
   if (mask_exchange_.has_value()) {
-    DBCOMPILER_EXPECTS(context.exchange_runtime != nullptr,
-                       "Mask merge requires an exchange runtime");
+    DBCOMPILER_EXPECTS(context.exchange_backend != nullptr,
+                       "Mask merge requires an exchange backend");
     return std::make_unique<AntiJoinBuildLeftEmitOperator>(
       build,
-      context.exchange_runtime->make_input(*mask_exchange_, context.endpoint.instance),
+      context.exchange_backend->make_input(*mask_exchange_, context.endpoint.instance),
       context.num_instances,
       context.stream);
   }
@@ -521,6 +648,19 @@ std::unique_ptr<Operator> AntiJoinBuildLeftEmitBlueprint::make_operator(
 
 std::vector<PipelineId> AntiJoinBuildLeftEmitBlueprint::execution_dependencies() const
 { return {build_pipeline_id_, mask_exchange_.value_or(probe_pipeline_id_)}; }
+
+std::vector<PipelineId> AntiJoinBuildLeftEmitBlueprint::exchange_dependencies() const
+{
+  if (mask_exchange_.has_value()) { return {*mask_exchange_}; }
+  return {};
+}
+
+void AntiJoinBuildLeftEmitBlueprint::add_to_fingerprint(Fingerprint& fingerprint) const
+{
+  fingerprint.add(build_pipeline_id_);
+  fingerprint.add(probe_pipeline_id_);
+  fingerprint.add(mask_exchange_);
+}
 
 InnerJoinProbeBlueprint::InnerJoinProbeBlueprint(NvvmSource probe_hasher_source,
                                                  NvvmSource predicate_source,
@@ -564,6 +704,13 @@ std::unique_ptr<Operator> InnerJoinProbeBlueprint::make_operator(RunContext cons
   return std::make_unique<GenericInnerJoinProbeOperator>(generic_code_.get(), build, tile_rows_);
 }
 
+void InnerJoinProbeBlueprint::add_to_fingerprint(Fingerprint& fingerprint) const
+{
+  fingerprint.add(build_pipeline_id_);
+  fingerprint.add(strategy_);
+  fingerprint.add(tile_rows_);
+}
+
 OuterJoinProbeBlueprint::OuterJoinProbeBlueprint(NvvmSource probe_hasher_source,
                                                  NvvmSource predicate_source,
                                                  PipelineId build_pipeline_id,
@@ -596,6 +743,15 @@ std::unique_ptr<Operator> OuterJoinProbeBlueprint::make_operator(RunContext cons
                      "OuterJoinProbeBlueprint: build endpoint has the wrong type");
   return std::make_unique<OuterJoinProbeOperator>(
     code_.get(), build, preserve_probe_, strategy_, probe_output_types_, tile_rows_);
+}
+
+void OuterJoinProbeBlueprint::add_to_fingerprint(Fingerprint& fingerprint) const
+{
+  fingerprint.add(build_pipeline_id_);
+  fingerprint.add(preserve_probe_);
+  fingerprint.add(strategy_);
+  fingerprint.add(probe_output_types_);
+  fingerprint.add(tile_rows_);
 }
 
 GroupJoinBlueprint::GroupJoinBlueprint(NvvmSource probe_hasher_source,
@@ -643,6 +799,16 @@ std::unique_ptr<Operator> GroupJoinBlueprint::make_operator(RunContext const& co
                                              tile_rows_);
 }
 
+void GroupJoinBlueprint::add_to_fingerprint(Fingerprint& fingerprint) const
+{
+  fingerprint.add(build_pipeline_id_);
+  fingerprint.add(aggregate_state_size_);
+  fingerprint.add(probe_column_types_);
+  fingerprint.add(key_column_types_);
+  fingerprint.add(output_aggregate_column_types_);
+  fingerprint.add(tile_rows_);
+}
+
 PreaggregatedGroupJoinProbeBlueprint::PreaggregatedGroupJoinProbeBlueprint(
   PackedGroupbyKeyBitcode key_bitcode,
   PipelineId preaggregation_pipeline_id,
@@ -675,6 +841,14 @@ std::unique_ptr<Operator> PreaggregatedGroupJoinProbeBlueprint::make_operator(
     "PreaggregatedGroupJoinProbeBlueprint: preaggregation endpoint is not retained");
   return std::make_unique<PreaggregatedGroupJoinProbeOperator>(
     code_.get(), preaggregation, key_column_indices_, key_column_types_, tile_rows_);
+}
+
+void PreaggregatedGroupJoinProbeBlueprint::add_to_fingerprint(Fingerprint& fingerprint) const
+{
+  fingerprint.add(preaggregation_pipeline_id_);
+  fingerprint.add(key_column_indices_);
+  fingerprint.add(key_column_types_);
+  fingerprint.add(tile_rows_);
 }
 
 RleDistinctKeyInnerJoinProbeBlueprint::RleDistinctKeyInnerJoinProbeBlueprint(
@@ -710,6 +884,14 @@ std::unique_ptr<Operator> RleDistinctKeyInnerJoinProbeBlueprint::make_operator(
                      "RleDistinctKeyInnerJoinProbeBlueprint: build endpoint has the wrong type");
   return std::make_unique<RleDistinctKeyInnerJoinProbeOperator>(
     code_.get(), build, build_key_column_idx_, probe_key_column_idx_, has_residual_);
+}
+
+void RleDistinctKeyInnerJoinProbeBlueprint::add_to_fingerprint(Fingerprint& fingerprint) const
+{
+  fingerprint.add(build_key_column_idx_);
+  fingerprint.add(probe_key_column_idx_);
+  fingerprint.add(has_residual_);
+  fingerprint.add(build_pipeline_id_);
 }
 
 LocalGroupbyBlueprint::LocalGroupbyBlueprint(LocalGroupbyBitcode bitcode,
@@ -760,6 +942,15 @@ std::unique_ptr<Operator> LocalGroupbyBlueprint::make_operator(
                                                 tile_rows_);
 }
 
+void LocalGroupbyBlueprint::add_to_fingerprint(Fingerprint& fingerprint) const
+{
+  fingerprint.add(state_size_);
+  fingerprint.add(key_input_column_indices_);
+  fingerprint.add(key_column_types_);
+  fingerprint.add(partial_column_types_);
+  fingerprint.add(tile_rows_);
+}
+
 RleRunAggregateBlueprint::RleRunAggregateBlueprint(
   GlobalGroupbyBitcode bitcode, std::vector<PipelineId> input_storage_dependencies)
   : key_column_idx_{bitcode.key_input_column_indices.front()},
@@ -774,6 +965,13 @@ std::unique_ptr<Operator> RleRunAggregateBlueprint::make_operator(RunContext con
 {
   return std::make_unique<RleRunAggregateOperator>(
     code_.get(), key_column_idx_, key_types_, aggregate_types_);
+}
+
+void RleRunAggregateBlueprint::add_to_fingerprint(Fingerprint& fingerprint) const
+{
+  fingerprint.add(key_column_idx_);
+  fingerprint.add(key_types_);
+  fingerprint.add(aggregate_types_);
 }
 
 GlobalGroupbyBlueprint::GlobalGroupbyBlueprint(GlobalGroupbyBitcode bitcode,
@@ -843,6 +1041,19 @@ std::unique_ptr<Operator> GlobalGroupbyBlueprint::make_operator(
                                                          tile_rows_);
 }
 
+void GlobalGroupbyBlueprint::add_to_fingerprint(Fingerprint& fingerprint) const
+{
+  fingerprint.add(state_size_);
+  fingerprint.add(key_input_column_indices_);
+  fingerprint.add(key_column_types_);
+  fingerprint.add(final_column_types_);
+  fingerprint.add(uses_rle_runs_);
+  // The bound is resolved from a row count in each rank's own catalog, which differs between
+  // ranks that load their own rows. It only sizes the hash table, so it is left out.
+  fingerprint.add(tile_rows_);
+  fingerprint.add(output_mode_);
+}
+
 ReduceBlueprint::ReduceBlueprint(ReduceBitcode bitcode,
                                  std::vector<PipelineId> input_storage_dependencies,
                                  SizeType tile_rows)
@@ -874,6 +1085,13 @@ std::unique_ptr<Operator> ReduceBlueprint::make_operator(RunContext const& conte
     code_.get(), state_size_, output_column_types_, context.stream, context.mr, tile_rows_);
 }
 
+void ReduceBlueprint::add_to_fingerprint(Fingerprint& fingerprint) const
+{
+  fingerprint.add(state_size_);
+  fingerprint.add(output_column_types_);
+  fingerprint.add(tile_rows_);
+}
+
 PrecompiledGlobalSortBlueprint::PrecompiledGlobalSortBlueprint(
   std::vector<SortKey> keys,
   std::vector<PipelineId> input_storage_dependencies,
@@ -894,5 +1112,16 @@ std::vector<PipelineId> PrecompiledGlobalSortBlueprint::execution_dependencies()
 std::unique_ptr<Operator> PrecompiledGlobalSortBlueprint::make_operator(
   RunContext const& /* context */) const
 { return std::make_unique<PrecompiledGlobalSortOperator>(keys_, limit_); }
+
+void PrecompiledGlobalSortBlueprint::add_to_fingerprint(Fingerprint& fingerprint) const
+{
+  fingerprint.add(static_cast<std::uint64_t>(keys_.size()));
+  for (SortKey const& key : keys_) {
+    fingerprint.add(key.column_idx);
+    fingerprint.add(key.ascending);
+    fingerprint.add(key.nulls_first);
+  }
+  fingerprint.add(limit_);
+}
 
 }  // namespace dbcompiler

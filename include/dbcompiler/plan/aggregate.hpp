@@ -131,6 +131,11 @@ class AggregationNode : public PlanNode {
      * This is helpful when we group by on a foreign key, so we know the upper bound is the number
      * of rows of the primary key table. It also lets a `global_only` group-by over packed keys
      * accumulate chunks as they arrive instead of holding them all until the merge.
+     *
+     * In a run across nodes, each rank resolves the row count from its own catalog. A file-backed
+     * table gives every rank the count of all its files, while an in-memory table gives each rank
+     * the count of its own rows, which must then bound the groups that the rank's own instances
+     * see. Ranks may resolve different counts, because the bound only sizes the hash table.
      */
     std::optional<std::string> cardinality_upper_bound_table;
     /// Columns staged while evaluating the predicate and locating or comparing group keys.

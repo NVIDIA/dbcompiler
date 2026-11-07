@@ -29,21 +29,21 @@ BroadcastGatherSinkBlueprint::BroadcastGatherSinkBlueprint(BroadcastGatherMode m
 std::unique_ptr<Operator> BroadcastGatherSinkBlueprint::make_operator(
   RunContext const& context) const
 {
-  DBCOMPILER_EXPECTS(context.exchange_runtime != nullptr && context.stage_completion != nullptr,
+  DBCOMPILER_EXPECTS(context.exchange_backend != nullptr && context.stage_completion != nullptr,
                      "Broadcast/gather sink requires query delivery and completion services");
   SizeType const width = mode_ == BroadcastGatherMode::broadcast ? context.num_instances : 1;
   std::vector<SizeType> receivers(width);
   std::iota(receivers.begin(), receivers.end(), SizeType{0});
-  return std::make_unique<BroadcastGatherSinkOperator>(context.exchange_runtime->make_publication(
+  return std::make_unique<BroadcastGatherSinkOperator>(context.exchange_backend->make_publication(
     context.endpoint.pipeline, context.endpoint.instance, receivers, *context.stage_completion));
 }
 
 std::unique_ptr<Operator> ExchangeSourceBlueprint::make_operator(RunContext const& context) const
 {
-  DBCOMPILER_EXPECTS(context.exchange_runtime != nullptr,
+  DBCOMPILER_EXPECTS(context.exchange_backend != nullptr,
                      "Exchange source requires query delivery service");
   return std::make_unique<ExchangeSourceOperator>(
-    context.exchange_runtime->make_input(producer_, context.endpoint.instance));
+    context.exchange_backend->make_input(producer_, context.endpoint.instance));
 }
 
 HashShuffleSinkBlueprint::HashShuffleSinkBlueprint(NvvmSource row_hash_source,
@@ -57,7 +57,7 @@ HashShuffleSinkBlueprint::HashShuffleSinkBlueprint(NvvmSource row_hash_source,
 
 std::unique_ptr<Operator> HashShuffleSinkBlueprint::make_operator(RunContext const& context) const
 {
-  DBCOMPILER_EXPECTS(context.exchange_runtime != nullptr && context.stage_completion != nullptr,
+  DBCOMPILER_EXPECTS(context.exchange_backend != nullptr && context.stage_completion != nullptr,
                      "Hash shuffle sink requires query delivery and completion services");
   std::vector<SizeType> receivers(context.num_instances);
   std::iota(receivers.begin(), receivers.end(), SizeType{0});
@@ -66,19 +66,19 @@ std::unique_ptr<Operator> HashShuffleSinkBlueprint::make_operator(RunContext con
     tile_rows_,
     context.num_hash_partitions,
     context.num_instances,
-    context.exchange_runtime->make_publication(
+    context.exchange_backend->make_publication(
       context.endpoint.pipeline, context.endpoint.instance, receivers, *context.stage_completion));
 }
 
 std::unique_ptr<Operator> SplitShuffleSinkBlueprint::make_operator(RunContext const& context) const
 {
-  DBCOMPILER_EXPECTS(context.exchange_runtime != nullptr && context.stage_completion != nullptr,
+  DBCOMPILER_EXPECTS(context.exchange_backend != nullptr && context.stage_completion != nullptr,
                      "Split shuffle sink requires query delivery and completion services");
   std::vector<SizeType> receivers(context.num_instances);
   std::iota(receivers.begin(), receivers.end(), SizeType{0});
   return std::make_unique<SplitShuffleSinkOperator>(
     context.num_instances,
-    context.exchange_runtime->make_publication(
+    context.exchange_backend->make_publication(
       context.endpoint.pipeline, context.endpoint.instance, receivers, *context.stage_completion));
 }
 

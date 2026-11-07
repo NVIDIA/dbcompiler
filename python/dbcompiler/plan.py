@@ -169,7 +169,8 @@ class StringToIdNode(PlanNode):
     """Expose global dictionary codes as INT32 after a scan/filter/index projection.
 
     Each selected output keeps its name. ``table_name`` and those names must identify its
-    source dictionary in the catalog. Maintenance must finish before compilation.
+    source dictionary in the catalog. Maintenance must finish before compilation. A session that
+    joined a cluster rejects this node, because each rank maintains its own dictionaries.
     """
 
     def __init__(self, input: PlanNode, table_name: str, columns: Sequence[str]):
@@ -185,7 +186,8 @@ class StringToIdNode(PlanNode):
 class IdToStringNode(PlanNode):
     """Restore a dictionary string column from INT32 IDs using the named global dictionary.
 
-    Codes must belong to this dictionary. Out-of-range indices are rejected at execution.
+    Codes must belong to this dictionary. Out-of-range indices are rejected at execution. A session
+    that joined a cluster rejects this node, because each rank maintains its own dictionaries.
     """
 
     def __init__(self, input: PlanNode, table_name: str, columns: Sequence[str]):
@@ -957,7 +959,9 @@ class AggregationNode(PlanNode):
     carried out when ``algorithm=HASH``. ``cardinality_upper_bound`` may name a table scan whose catalog row count bounds
     the number of final groups. These settings affect only cost, never the result. A keyless
     aggregation lowers to a single reduce and ignores all of them. ``strategy`` is ignored
-    for ``RLE_RUN``.
+    for ``RLE_RUN``. In a session that spans several nodes, each rank takes the row count from its
+    own catalog: all of a file table's rows, or only the rank's own rows of an in-memory table,
+    which must then bound the groups its instances see.
 
     ``mapping_preload_columns`` stages keys and predicate inputs;
     ``aggregate_preload_columns`` stages aggregate inputs.

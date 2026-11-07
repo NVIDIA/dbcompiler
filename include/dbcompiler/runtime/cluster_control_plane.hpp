@@ -64,8 +64,8 @@ struct ClusterEnvironment {
   [[nodiscard]] static ClusterEnvironment from_environment();
 };
 
-/// Timeouts of a cluster runtime.
-struct ClusterOptions {
+/// Timeouts of the control plane.
+struct ClusterControlPlaneOptions {
   /// How long rank 0 waits for every other rank to join, and how long every other rank keeps
   /// trying to reach rank 0 and then waits for the gathered reply.
   std::chrono::milliseconds bootstrap_timeout = std::chrono::minutes{5};
@@ -79,8 +79,8 @@ struct ClusterOptions {
  * @brief The control plane that one process uses to cooperate with the other ranks of a cluster.
  *
  * Every rank holds a TCP connection to rank 0 and nothing else. The connection carries three
- * kinds of exchange: the bootstrap when the runtime is created, one barrier per stage, and aborts.
- * It never carries table data.
+ * kinds of exchange: the bootstrap when the control plane is created, one barrier per stage, and
+ * aborts. It never carries table data.
  *
  * The bootstrap is an all-gather of one opaque blob per rank. Multi-node execution puts each
  * rank's NIXL agent metadata there, so after the bootstrap every rank can load every peer's
@@ -98,19 +98,19 @@ struct ClusterOptions {
  * Single-node runs use single_rank(), which opens no connection and whose barriers return at
  * once.
  */
-class ClusterRuntime {
+class ClusterControlPlane {
  public:
   /**
-   * @brief Destroys the runtime without a barrier.
+   * @brief Destroys the control plane without a barrier.
    *
    * Other ranks learn that this rank left, and their later barriers fail. A process whose memory
    * peers may still read must therefore end with an explicit barrier before it releases that
-   * memory, and must destroy this runtime only afterwards. No barrier may be in progress.
+   * memory, and must destroy it only afterwards. No barrier may be in progress.
    */
-  virtual ~ClusterRuntime() = default;
+  virtual ~ClusterControlPlane() = default;
 
-  ClusterRuntime(ClusterRuntime const&)            = delete;
-  ClusterRuntime& operator=(ClusterRuntime const&) = delete;
+  ClusterControlPlane(ClusterControlPlane const&)            = delete;
+  ClusterControlPlane& operator=(ClusterControlPlane const&) = delete;
 
   /**
    * @brief A cluster of one rank, which opens no connection and whose barriers return at once.
@@ -120,7 +120,7 @@ class ClusterRuntime {
    * connect() returns for a world size of one. Code that reads bootstrap_blobs() therefore works
    * the same for one rank and for many.
    */
-  [[nodiscard]] static std::unique_ptr<ClusterRuntime> single_rank(
+  [[nodiscard]] static std::unique_ptr<ClusterControlPlane> single_rank(
     std::span<std::byte const> bootstrap_blob = {});
 
   /**
@@ -132,21 +132,21 @@ class ClusterRuntime {
    * ranks have joined. A world size of one returns single_rank(bootstrap_blob) without opening a
    * socket.
    *
-   * @param bootstrap_blob What this rank tells every other rank as it joins. The runtime does not
-   *        interpret these bytes. After the call, bootstrap_blobs() holds the blob of every rank.
-   *        The blob is meant for whatever each rank must know about its peers before the first
-   *        barrier. Multi-node execution, for example, puts the NIXL agent metadata there, because
-   *        a rank can read a peer's memory only after it has loaded that peer's metadata. Sending
-   *        it here adds no message, since joining already takes one round trip to rank 0 and back.
-   *        The blob may be empty.
+   * @param bootstrap_blob What this rank tells every other rank as it joins. The control plane
+   *        does not interpret these bytes. After the call, bootstrap_blobs() holds the blob of
+   *        every rank. The blob is meant for whatever each rank must know about its peers before
+   *        the first barrier. Multi-node execution, for example, puts the NIXL agent metadata there,
+   *        because a rank can read a peer's memory only after it has loaded that peer's metadata.
+   *        Sending it here adds no message, since joining already takes one round trip to rank 0
+   *        and back. The blob may be empty.
    *
    * @throw ClusterError if a rank cannot join within the bootstrap timeout, the master port is in
    *        use, the job token or world size disagree, or two processes claim the same rank.
    */
-  [[nodiscard]] static std::unique_ptr<ClusterRuntime> connect(
+  [[nodiscard]] static std::unique_ptr<ClusterControlPlane> connect(
     ClusterEnvironment const& environment,
     std::span<std::byte const> bootstrap_blob,
-    ClusterOptions const& options = {});
+    ClusterControlPlaneOptions const& options = {});
 
   [[nodiscard]] virtual int rank() const       = 0;
   [[nodiscard]] virtual int world_size() const = 0;
@@ -193,7 +193,7 @@ class ClusterRuntime {
   [[nodiscard]] virtual std::optional<std::string> failure() const = 0;
 
  protected:
-  ClusterRuntime() = default;
+  ClusterControlPlane() = default;
 
  private:
   /// Implements barrier() after its argument has been checked.

@@ -12,17 +12,11 @@
 
 #include "cuda_exchange.hpp"
 
-#include "stage_completion.hpp"
+#include "local_publications.hpp"
 
 #include <dbcompiler/error.hpp>
-#include <dbcompiler/utilities/device.hpp>
 
-#include <algorithm>
 #include <atomic>
-#include <map>
-#include <mutex>
-#include <optional>
-#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -30,37 +24,30 @@ namespace dbcompiler {
 
 namespace {
 
-bool is_dense_string_with_borrowed_chars(Column const& column)
-{
-  return column.type().type_id() == DataType::STRING && column.data_spec().is_plain() &&
-         column.pos_list() == nullptr && column.varlen_size() > 0 && !column.owns_varlen();
-}
-
-// A dense string view, such as a split-shuffle slice, can borrow a character buffer far larger
-// than the characters its rows use. Replacing it with a compact owned copy on the producer means a
-// copying receiver moves only the characters it needs and never reads another GPU's buffer.
-void compact_borrowed_strings(Table& chunk,
-                              cuda::stream_ref stream,
-                              rmm::device_async_resource_ref mr)
-{
-  for (SizeType column_idx = 0; column_idx < chunk.num_columns(); ++column_idx) {
-    Column& column = *chunk.column(column_idx);
-    if (is_dense_string_with_borrowed_chars(column)) { column.gather_varlen(stream, mr); }
+class CUDAExchangeInput final : public ExchangeInput {
+ public:
+  CUDAExchangeInput(LocalPublications const& publications,
+                    SizeType receiver,
+                    std::vector<LocalPublications::LocalChunk> chunks)
+    : publications_{publications}, receiver_{receiver}, chunks_{std::move(chunks)}
+  {
   }
-}
 
-// A position list can index storage that many chunks share, such as a join's whole build table.
-// Copying the chunk would copy all of that storage, so plans resolve position lists before any
-// exchange whose receivers may copy.
-void require_no_position_lists(Table const& chunk)
-{
-  for (SizeType column_idx = 0; column_idx < chunk.num_columns(); ++column_idx) {
-    DBCOMPILER_EXPECTS(chunk.column(column_idx)->pos_list() == nullptr,
-                       "A copying exchange receiver needs chunks without position lists. Compile "
-                       "the plan with the dense exchange layout.",
-                       NotImplementedError);
+  std::unique_ptr<Table> next(cuda::stream_ref stream) override
+  {
+    // The constructor receives every chunk this receiver should see, so `chunks_` never changes
+    // while workers read it.
+    std::size_t const chunk_idx = next_.fetch_add(1, std::memory_order_relaxed);
+    if (chunk_idx >= chunks_.size()) { return nullptr; }
+    return publications_.deliver(chunks_[chunk_idx], receiver_, chunk_idx, stream);
   }
-}
+
+ private:
+  LocalPublications const& publications_;
+  SizeType receiver_;
+  std::vector<LocalPublications::LocalChunk> chunks_;
+  std::atomic<std::size_t> next_{0};
+};
 
 }  // namespace
 
@@ -103,227 +90,38 @@ ExchangeDeliveryMatrix resolve_exchange_delivery(std::span<GPUDeviceId const> gp
   return delivery;
 }
 
-class CUDAExchangeRuntime::Impl {
- public:
-  struct Destination {
-    SizeType receiver;
-    ExchangeDeliveryClass delivery;
-    bool claimed = false;
-  };
-
-  class Publication final : public ExchangePublication {
-   public:
-    struct PublishedChunk {
-      std::unique_ptr<Table> table;
-      /// Empty means every configured receiver.
-      std::optional<SizeType> receiver;
-    };
-
-    Publication(Impl& runtime,
-                ExchangeId exchange,
-                SizeType producer,
-                std::span<SizeType const> receivers,
-                StageCompletion& completion)
-      : runtime_{runtime}, exchange_{exchange}, producer_{producer}, completion_{completion}
-    {
-      for (SizeType receiver : receivers) {
-        ExchangeDeliveryClass const delivery = runtime.delivery_between(producer, receiver);
-        destinations_.push_back({receiver, delivery});
-        any_copying_receiver_ = any_copying_receiver_ || delivery == ExchangeDeliveryClass::copy;
-      }
-    }
-
-    ~Publication() override
-    {
-      auto exchange = runtime_.publications_.find(exchange_);
-      if (exchange == runtime_.publications_.end()) { return; }
-      auto producer = exchange->second.find(producer_);
-      if (producer != exchange->second.end() && producer->second == this) {
-        exchange->second.erase(producer);
-        if (exchange->second.empty()) { runtime_.publications_.erase(exchange); }
-      }
-    }
-
-    void append_to_all(std::unique_ptr<Table> chunk,
-                       cuda::stream_ref stream,
-                       rmm::device_async_resource_ref mr) override
-    {
-      DBCOMPILER_EXPECTS(chunk != nullptr, "Exchange publication requires a table");
-      DBCOMPILER_EXPECTS(!finished_, "Cannot append after exchange finalization");
-      if (any_copying_receiver_) {
-        require_no_position_lists(*chunk);
-        compact_borrowed_strings(*chunk, stream, mr);
-      }
-      std::lock_guard lock{mutex_};
-      chunks_.push_back({std::move(chunk), std::nullopt});
-    }
-
-    void append_to(SizeType receiver,
-                   std::unique_ptr<Table> chunk,
-                   cuda::stream_ref stream,
-                   rmm::device_async_resource_ref mr) override
-    {
-      DBCOMPILER_EXPECTS(chunk != nullptr, "Exchange publication requires a table");
-      DBCOMPILER_EXPECTS(!finished_, "Cannot append after exchange finalization");
-      auto const destination = std::find_if(
-        destinations_.begin(), destinations_.end(), [receiver](Destination const& destination) {
-          return destination.receiver == receiver;
-        });
-      DBCOMPILER_EXPECTS(destination != destinations_.end(),
-                         "Exchange publication receiver is not configured");
-      if (destination->delivery == ExchangeDeliveryClass::copy) {
-        require_no_position_lists(*chunk);
-        compact_borrowed_strings(*chunk, stream, mr);
-      }
-      std::lock_guard lock{mutex_};
-      chunks_.push_back({std::move(chunk), receiver});
-    }
-
-    void finish() override
-    {
-      DBCOMPILER_EXPECTS(!finished_, "Exchange publication finalized twice");
-      finished_ = true;
-      // Receivers may read only after every producer of the stage has completed its GPU work.
-      completion_.defer_delivery([this] { published_ = true; });
-    }
-
-    Impl& runtime_;
-    ExchangeId exchange_;
-    SizeType producer_;
-    StageCompletion& completion_;
-    std::mutex mutex_;
-    std::vector<PublishedChunk> chunks_;
-    std::vector<Destination> destinations_;
-    bool any_copying_receiver_ = false;
-    std::atomic<bool> finished_{false};
-    bool published_ = false;
-  };
-
-  class Input final : public ExchangeInput {
-   public:
-    struct Chunk {
-      Table const* table;
-      ExchangeDeliveryClass delivery;
-    };
-
-    explicit Input(CUDAExchangeResource receiver) : receiver_{receiver} {}
-
-    std::unique_ptr<Table> next(cuda::stream_ref stream) override
-    {
-      // chunks_ starts empty, and CUDAExchangeRuntime::make_input grows it with push_back, one
-      // entry per published chunk this receiver should see. At this point, `chunks_` has been fully
-      // initialized.
-      std::size_t const chunk_idx = next_.fetch_add(1, std::memory_order_relaxed);
-      if (chunk_idx >= chunks_.size()) { return nullptr; }
-      Chunk const& chunk = chunks_[chunk_idx];
-      if (chunk.delivery == ExchangeDeliveryClass::copy) {
-        // The producer stage's barrier completed every write to the chunk, and the publication
-        // outlives the consuming pipeline, so the copy needs ordering only on this worker's
-        // stream. The copy allocates on that stream, which therefore also orders its release.
-        CUDADeviceGuard const guard{receiver_.device};
-        std::unique_ptr<Table> output = chunk.table->copy(stream, receiver_.mr);
-        output->source_row_range      = chunk.table->source_row_range;
-        output->exchange_chunk_id     = chunk_idx;
-        return output;
-      }
-      std::unique_ptr<Table> output = chunk.table->view();
-      output->source_row_range      = chunk.table->source_row_range;
-      output->exchange_chunk_id     = chunk_idx;
-      // `positions` maps from the raw address of the original PositionList in producer's published
-      // table, to a new PositionList view on this receiver's GPU. The new PositionList view borrows
-      // the same bytes, but has its own metadata. This is needed because we want each receiver to
-      // get its own descriptor, but the columns that shared a list keep sharing one.
-      std::unordered_map<PositionList const*, std::shared_ptr<PositionList>> positions;
-      for (SizeType column_idx = 0; column_idx < output->num_columns(); ++column_idx) {
-        Column* column       = output->column(column_idx);
-        auto const& original = column->pos_list();
-        if (original == nullptr) { continue; }
-        auto& local = positions[original.get()];
-        if (local == nullptr) { local = original->view(); }
-        column->reindex(local);
-      }
-      return output;
-    }
-
-    CUDAExchangeResource receiver_;
-    std::vector<Chunk> chunks_;
-    std::atomic<std::size_t> next_{0};
-  };
-
-  Impl(std::span<CUDAExchangeResource const> resources, ExchangeDeliveryMatrix delivery)
-    : resources_{resources.begin(), resources.end()}, delivery_{std::move(delivery)}
-  {
-    DBCOMPILER_EXPECTS(!resources_.empty(), "CUDA exchange requires execution resources");
-    DBCOMPILER_EXPECTS(delivery_.size() == resources_.size(),
-                       "Exchange delivery matrix has incorrect row count");
-    for (auto const& row : delivery_) {
-      DBCOMPILER_EXPECTS(row.size() == resources_.size(),
-                         "Exchange delivery matrix has incorrect column count");
-    }
-  }
-
-  [[nodiscard]] ExchangeDeliveryClass delivery_between(SizeType producer, SizeType receiver) const
-  { return delivery_[producer % resources_.size()][receiver % resources_.size()]; }
-
-  std::vector<CUDAExchangeResource> resources_;
-  ExchangeDeliveryMatrix delivery_;
-  // Non-owning routing directory. Operators own publications and remove their entries on teardown.
-  std::map<ExchangeId, std::map<SizeType, Publication*>> publications_;
-};
-
-CUDAExchangeRuntime::CUDAExchangeRuntime(std::span<CUDAExchangeResource const> resources,
+CUDAExchangeBackend::CUDAExchangeBackend(std::span<CUDAExchangeResource const> resources,
                                          ExchangeDeliveryClass delivery)
-  : CUDAExchangeRuntime{
+  : CUDAExchangeBackend{
       resources,
       ExchangeDeliveryMatrix(resources.size(),
                              std::vector<ExchangeDeliveryClass>(resources.size(), delivery))}
 {
 }
 
-CUDAExchangeRuntime::CUDAExchangeRuntime(std::span<CUDAExchangeResource const> resources,
+CUDAExchangeBackend::CUDAExchangeBackend(std::span<CUDAExchangeResource const> resources,
                                          ExchangeDeliveryMatrix delivery)
-  : impl_{std::make_unique<Impl>(resources, std::move(delivery))}
+  : publications_{std::make_unique<LocalPublications>(
+      resources,
+      route_within_process(std::move(delivery), static_cast<SizeType>(resources.size())))}
 {
 }
 
-CUDAExchangeRuntime::~CUDAExchangeRuntime() = default;
+CUDAExchangeBackend::~CUDAExchangeBackend() = default;
 
-std::unique_ptr<ExchangePublication> CUDAExchangeRuntime::make_publication(
+std::unique_ptr<ExchangePublication> CUDAExchangeBackend::make_publication(
   ExchangeId exchange,
   SizeType producer,
   std::span<SizeType const> receivers,
   StageCompletion& completion)
-{
-  auto publication =
-    std::make_unique<Impl::Publication>(*impl_, exchange, producer, receivers, completion);
-  bool const inserted = impl_->publications_[exchange].emplace(producer, publication.get()).second;
-  DBCOMPILER_EXPECTS(inserted, "Exchange producer already registered");
-  return publication;
-}
+{ return publications_->make_publication(exchange, producer, receivers, completion); }
 
-std::unique_ptr<ExchangeInput> CUDAExchangeRuntime::make_input(ExchangeId exchange,
+std::unique_ptr<ExchangeInput> CUDAExchangeBackend::make_input(ExchangeId exchange,
                                                                SizeType receiver)
 {
-  CUDAExchangeResource const& resource = impl_->resources_[receiver % impl_->resources_.size()];
-  auto input                           = std::make_unique<Impl::Input>(resource);
-  auto const producers                 = impl_->publications_.find(exchange);
-  DBCOMPILER_EXPECTS(producers != impl_->publications_.end(), "Exchange has no live producers");
-  for (auto const& [producer, publication] : producers->second) {
-    DBCOMPILER_EXPECTS(publication->published_, "Exchange input requested before publication");
-    bool found_receiver = false;
-    for (auto& destination : publication->destinations_) {
-      if (destination.receiver != receiver) { continue; }
-      found_receiver = true;
-      DBCOMPILER_EXPECTS(!destination.claimed, "Exchange receiver already has an input cursor");
-      destination.claimed = true;
-      for (auto const& chunk : publication->chunks_) {
-        if (chunk.receiver.has_value() && *chunk.receiver != receiver) { continue; }
-        input->chunks_.push_back({chunk.table.get(), destination.delivery});
-      }
-    }
-    DBCOMPILER_EXPECTS(found_receiver, "Exchange producer does not target the requested receiver");
-  }
-  return input;
+  DBCOMPILER_EXPECTS(publications_->has_publications(exchange), "Exchange has no live producers");
+  return std::make_unique<CUDAExchangeInput>(
+    *publications_, receiver, publications_->claim(exchange, receiver));
 }
 
 }  // namespace dbcompiler

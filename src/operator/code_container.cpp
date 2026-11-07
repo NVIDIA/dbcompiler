@@ -13,8 +13,10 @@
 #include <dbcompiler/error.hpp>
 #include <dbcompiler/ltoir_module.hpp>
 #include <dbcompiler/operator/base.hpp>
+#include <dbcompiler/utilities/fingerprint.hpp>
 
 #include <memory>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -125,6 +127,34 @@ std::vector<std::vector<std::string>> CodeContainer::unit_kernel_names() const
     }
   }
   return names;
+}
+
+std::uint64_t CodeContainer::source_fingerprint() const
+{
+  DBCOMPILER_EXPECTS(compile_state() == CompileState::not_compiled,
+                     "CodeContainer: the sources are released once compilation starts");
+  Fingerprint fingerprint;
+  fingerprint.add(static_cast<std::uint64_t>(units_.size()));
+  for (std::unique_ptr<LinkUnit> const& unit : units_) {
+    fingerprint.add(static_cast<std::uint64_t>(unit->nvrtc_sources_.size()));
+    for (NvrtcSource const& source : unit->nvrtc_sources_) {
+      fingerprint.add(std::string_view{source.program_name});
+      fingerprint.add(std::string_view{source.source});
+    }
+    fingerprint.add(static_cast<std::uint64_t>(unit->nvvm_sources_.size()));
+    for (NvvmSource const& source : unit->nvvm_sources_) {
+      fingerprint.add(std::string_view{source.program_name});
+      fingerprint.add(std::string_view{source.bitcode.data(), source.bitcode.size()});
+    }
+    fingerprint.add(static_cast<std::uint64_t>(unit->kernel_objects_.size()));
+    for (KernelObject const& kernel_object : unit->kernel_objects_) {
+      fingerprint.add(std::string_view{kernel_object.name});
+      for (std::string const& kernel : kernel_object.used_kernels) {
+        fingerprint.add(std::string_view{kernel});
+      }
+    }
+  }
+  return fingerprint.value();
 }
 
 void CodeContainer::add_link_unit(std::vector<NvrtcSource> nvrtc_sources,

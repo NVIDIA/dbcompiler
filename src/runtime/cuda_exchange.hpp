@@ -22,6 +22,8 @@
 
 namespace dbcompiler {
 
+class LocalPublications;
+
 struct CUDAExchangeResource {
   GPUDeviceId device;
   rmm::device_async_resource_ref mr;
@@ -66,29 +68,29 @@ using ExchangeDeliveryMatrix = std::vector<std::vector<ExchangeDeliveryClass>>;
  * with the dense exchange layout guarantees. When any receiver of a chunk copies, the publication
  * first compacts the chunk's borrowed string characters on the producer, so receivers never gather
  * characters out of another GPU's memory. Publications and inputs must be destroyed before this
- * service and its borrowed resources.
+ * backend and its borrowed resources.
  */
-class CUDAExchangeRuntime final : public ExchangeRuntime {
+class CUDAExchangeBackend final : public ExchangeBackend {
  public:
   /**
-   * @brief Constructs a runtime that uses `delivery` between every pair of resources.
+   * @brief Constructs a backend that uses `delivery` between every pair of resources.
    *
    * @param[in] resources Resources that pipeline instances use. The instance with index
    *                      `instance_idx` uses entry `instance_idx % resources.size()`, and a copying
    *                      receiver copies chunks into its entry's memory resource. The span is
    *                      read only during the call, but the memory resources are borrowed. They
-   *                      must outlive the runtime and the chunks copied into them.
+   *                      must outlive the backend and the chunks copied into them.
    * @param[in] delivery  Delivery class for every pair of producer and receiver entries, including
    *                      an entry paired with itself. Borrowing from another GPU requires that the
    *                      receiving GPU can access the producing GPU's memory pool.
    *
    * @throw LogicError if `resources` is empty.
    */
-  explicit CUDAExchangeRuntime(std::span<CUDAExchangeResource const> resources,
+  explicit CUDAExchangeBackend(std::span<CUDAExchangeResource const> resources,
                                ExchangeDeliveryClass delivery = ExchangeDeliveryClass::borrow);
 
   /**
-   * @brief Constructs a runtime that uses a separate delivery class for each pair of resources.
+   * @brief Constructs a backend that uses a separate delivery class for each pair of resources.
    *
    * resolve_exchange_delivery() builds such a matrix from the machine topology.
    *
@@ -102,10 +104,10 @@ class CUDAExchangeRuntime final : public ExchangeRuntime {
    * @throw LogicError if `resources` is empty or `delivery` does not have one row and one column
    *        per entry of `resources`.
    */
-  CUDAExchangeRuntime(std::span<CUDAExchangeResource const> resources,
+  CUDAExchangeBackend(std::span<CUDAExchangeResource const> resources,
                       ExchangeDeliveryMatrix delivery);
 
-  ~CUDAExchangeRuntime() override;
+  ~CUDAExchangeBackend() override;
 
   std::unique_ptr<ExchangePublication> make_publication(ExchangeId exchange,
                                                         SizeType producer,
@@ -115,8 +117,7 @@ class CUDAExchangeRuntime final : public ExchangeRuntime {
   std::unique_ptr<ExchangeInput> make_input(ExchangeId exchange, SizeType receiver) override;
 
  private:
-  class Impl;
-  std::unique_ptr<Impl> impl_;
+  std::unique_ptr<LocalPublications> publications_;
 };
 
 }  // namespace dbcompiler

@@ -58,13 +58,20 @@ class ScanWork {
  * the supplied device order. Device inputs remain on their owning GPU. Instances on the same GPU
  * share queues, but GPUs never claim another GPU's assigned partitions. Construct a new assignment
  * for every logical scan and every execution.
+ *
+ * In a run that spans several processes, every process registers the same files, and process
+ * `rank` of `num_ranks` keeps only the row groups whose index modulo `num_ranks` is `rank`, so
+ * each process reads its own share. An in-memory table holds data that only its own process
+ * loaded, so every process scans all of its partitions.
  */
 class ScanWorkAssignment {
  public:
   ScanWorkAssignment(Catalog const& catalog,
                      std::string const& table_name,
                      std::span<GPUDeviceId const> devices,
-                     MachineTopology const& topology);
+                     MachineTopology const& topology,
+                     SizeType rank      = 0,
+                     SizeType num_ranks = 1);
   [[nodiscard]] ScanWork for_device(GPUDeviceId device) const;
 
  private:

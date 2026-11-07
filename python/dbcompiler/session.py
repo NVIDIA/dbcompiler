@@ -16,6 +16,7 @@ from collections.abc import Iterable, Sequence
 from typing import Literal, TypedDict
 
 import dbcompiler._native
+from dbcompiler.cluster import Cluster
 from dbcompiler.plan import PlanNode
 
 _default_soft_row_limit = 200_000_000
@@ -195,7 +196,7 @@ class CompiledQuery:
         num_instances: int | None = None,
         num_hash_partitions: int | None = None,
         exchange_delivery: Literal["borrow", "copy"] | None = None,
-    ) -> Table:
+    ) -> Table | None:
         """Execute the compiled query.
 
         This method synchronizes the CUDA stream before returning. The elapsed wall-clock time
@@ -226,17 +227,23 @@ class CompiledQuery:
         multi-instance result needs a gathered continuation at instance 0. Host input must be
         covered by GPUs near its NUMA homes. One query at a time uses each selected runtime.
 
+        In a session with a :class:`Cluster` of several ranks, every rank must call this with the
+        same arguments. The query runs on every rank's GPUs, so ``gpu`` and ``gpus`` must be
+        ``None``. ``num_instances`` and ``num_hash_partitions`` count across all ranks and default
+        to the total GPU count, while ``num_threads`` is this rank's budget. Each rank scans its
+        own share of a file-backed table's row groups, and all of an in-memory table that it
+        loaded itself. If any rank fails, every rank raises.
+
         Returns:
-            A handle to the GPU-resident result table.
+            A handle to the GPU-resident result table, or ``None`` on every rank of a cluster
+            except rank 0.
         """
-        return Table(
-            self._session,
-            self._core.execute(
-                self._session._core, num_threads, gpu,
-                None if gpus is None else list(gpus), num_instances, num_hash_partitions,
-                exchange_delivery,
-            ),
+        core = self._core.execute(
+            self._session._core, num_threads, gpu,
+            None if gpus is None else list(gpus), num_instances, num_hash_partitions,
+            exchange_delivery,
         )
+        return None if core is None else Table(self._session, core)
 
 
 class PendingQuery:
@@ -278,7 +285,7 @@ class Session:
     released.
     """
 
-    __slots__ = ("_core",)
+    __slots__ = ("_core", "_cluster")
 
     def __init__(
         self,
@@ -288,6 +295,7 @@ class Session:
         pool_kind: DevicePoolKind = DevicePoolKind.AUTOMATIC,
         gpus: Iterable[int] | None = None,
         compile_threads: int | None = None,
+        cluster: Cluster | None = None,
     ):
         """Configure the device-memory pool and input-cache budget.
 
@@ -308,6 +316,12 @@ class Session:
             compile_threads: Maximum number of host threads that compile and link this session's
                 plans. Every pending compilation of the session shares them. Defaults to one per
                 hardware thread.
+            cluster: Runs every query across the ranks of a multi-node cluster, with ``gpus`` as
+                this rank's GPUs. Creating the session joins the other ranks, which must create
+                their sessions with the same GPU count and NIXL backends. A cluster of several
+                ranks needs ``pool_kind=DevicePoolKind.RMM``, because each GPU's pool is registered
+                for network reads once, and a build with NIXL. Queries compile for several nodes,
+                which makes their exchange layout ``"dense"``.
         """
         if isinstance(compile_threads, bool) or (
             compile_threads is not None and not isinstance(compile_threads, int)
@@ -317,13 +331,20 @@ class Session:
             raise ValueError("compile_threads must be a positive integer or None")
         if not isinstance(pool_kind, DevicePoolKind):
             raise TypeError("pool_kind must be a DevicePoolKind")
+        self._cluster = cluster
         self._core = dbcompiler._native.Session(
             pool_percent_of_total_memory,
             device_cache_percent_of_pool,
             pool_kind,
             None if gpus is None else list(gpus),
             0 if compile_threads is None else compile_threads,
+            None if cluster is None else cluster._join_request(),
         )
+
+    @property
+    def cluster(self) -> Cluster | None:
+        """The cluster this session runs across, if any."""
+        return self._cluster
 
     @property
     def gpus(self) -> tuple[int, ...]:
@@ -460,7 +481,8 @@ class Session:
         deliver. ``"dense"`` resolves position lists before those exchanges, so that runs can copy
         chunks between GPUs without copying the storage the lists point into. ``"preserve"``
         keeps the shape and makes runs borrow. The default is ``"dense"`` when any two of the
-        session's GPUs are connected only by PCIe and ``"preserve"`` otherwise.
+        session's GPUs are connected only by PCIe or the session spans several nodes, and
+        ``"preserve"`` otherwise. A session that spans several nodes cannot use ``"preserve"``.
 
         Raises:
             RuntimeError: If the plan does not match the registered schemas, for example because

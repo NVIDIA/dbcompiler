@@ -18,7 +18,7 @@
 #include "child_test_process.hpp"
 
 #include <dbcompiler/error.hpp>
-#include <dbcompiler/runtime/cluster.hpp>
+#include <dbcompiler/runtime/cluster_control_plane.hpp>
 
 #include <gtest/gtest.h>
 #include <netinet/in.h>
@@ -83,24 +83,25 @@ ClusterPayload payload_for(std::uint64_t barrier_number, int source, int destina
   return payload;
 }
 
-ClusterOptions test_options()
+ClusterControlPlaneOptions test_options()
 {
-  ClusterOptions options;
+  ClusterControlPlaneOptions options;
   options.bootstrap_timeout = 30s;
   // A bug fails the test instead of hanging it.
   options.barrier_timeout = 30s;
   return options;
 }
 
-std::unique_ptr<ClusterRuntime> join(ClusterEnvironment const& environment,
-                                     ClusterOptions const& options = test_options())
-{ return ClusterRuntime::connect(environment, blob_for(environment.rank), options); }
+std::unique_ptr<ClusterControlPlane> join(
+  ClusterEnvironment const& environment, ClusterControlPlaneOptions const& options = test_options())
+{ return ClusterControlPlane::connect(environment, blob_for(environment.rank), options); }
 
 bool contains(std::string_view text, std::string_view expected)
 { return text.find(expected) != std::string_view::npos; }
 
 /// Expects the next barrier to throw a ClusterError whose message contains every expected part.
-void expect_barrier_fails(ClusterRuntime& cluster, std::vector<std::string> const& expected_parts)
+void expect_barrier_fails(ClusterControlPlane& cluster,
+                          std::vector<std::string> const& expected_parts)
 {
   try {
     cluster.barrier();
@@ -115,11 +116,11 @@ void expect_barrier_fails(ClusterRuntime& cluster, std::vector<std::string> cons
 
 /// Expects connect() to throw a ClusterError whose message contains every expected part.
 void expect_join_fails(ClusterEnvironment const& environment,
-                       ClusterOptions const& options,
+                       ClusterControlPlaneOptions const& options,
                        std::vector<std::string> const& expected_parts)
 {
   try {
-    std::unique_ptr<ClusterRuntime> const cluster = join(environment, options);
+    std::unique_ptr<ClusterControlPlane> const cluster = join(environment, options);
     ADD_FAILURE() << "Rank " << environment.rank << " joined";
   } catch (ClusterError const& error) {
     for (std::string const& expected : expected_parts) {
@@ -133,9 +134,9 @@ void expect_join_fails(ClusterEnvironment const& environment,
 
 void run_payloads(ClusterEnvironment const& environment)
 {
-  std::unique_ptr<ClusterRuntime> const cluster = join(environment);
-  int const rank                                = cluster->rank();
-  int const world_size                          = cluster->world_size();
+  std::unique_ptr<ClusterControlPlane> const cluster = join(environment);
+  int const rank                                     = cluster->rank();
+  int const world_size                               = cluster->world_size();
   EXPECT_EQ(rank, environment.rank);
   EXPECT_EQ(world_size, environment.world_size);
   EXPECT_EQ(cluster->local_rank(), environment.local_rank);
@@ -173,7 +174,7 @@ void run_payloads(ClusterEnvironment const& environment)
 
 void run_abort(ClusterEnvironment const& environment, int aborting_rank)
 {
-  std::unique_ptr<ClusterRuntime> const cluster = join(environment);
+  std::unique_ptr<ClusterControlPlane> const cluster = join(environment);
   for (int barrier_idx = 0; barrier_idx < 3; ++barrier_idx) {
     cluster->barrier();
   }
@@ -206,7 +207,7 @@ void run_abort(ClusterEnvironment const& environment, int aborting_rank)
 
 void run_exit(ClusterEnvironment const& environment, int exiting_rank)
 {
-  std::unique_ptr<ClusterRuntime> const cluster = join(environment);
+  std::unique_ptr<ClusterControlPlane> const cluster = join(environment);
   cluster->barrier();
   cluster->barrier();
   if (cluster->rank() == exiting_rank) {
@@ -224,7 +225,7 @@ void run_exit(ClusterEnvironment const& environment, int exiting_rank)
 
 void run_leave(ClusterEnvironment const& environment, int leaving_rank)
 {
-  std::unique_ptr<ClusterRuntime> cluster = join(environment);
+  std::unique_ptr<ClusterControlPlane> cluster = join(environment);
   cluster->barrier();
   cluster->barrier();
   if (cluster->rank() == leaving_rank) {
@@ -238,9 +239,9 @@ void run_leave(ClusterEnvironment const& environment, int leaving_rank)
 
 void run_timeout(ClusterEnvironment const& environment)
 {
-  ClusterOptions options                        = test_options();
-  options.barrier_timeout                       = 500ms;
-  std::unique_ptr<ClusterRuntime> const cluster = join(environment, options);
+  ClusterControlPlaneOptions options                 = test_options();
+  options.barrier_timeout                            = 500ms;
+  std::unique_ptr<ClusterControlPlane> const cluster = join(environment, options);
   cluster->barrier();
   if (cluster->rank() == 1) { std::this_thread::sleep_for(1500ms); }
   // Rank 0 times out first and aborts, so rank 1 sees the same failure.
@@ -249,7 +250,7 @@ void run_timeout(ClusterEnvironment const& environment)
 
 void run_wrong_token(ClusterEnvironment environment)
 {
-  ClusterOptions options = test_options();
+  ClusterControlPlaneOptions options = test_options();
   if (environment.rank == 0) {
     options.bootstrap_timeout = 3s;
     expect_join_fails(environment, options, {"but rank 1 did not join"});
@@ -480,11 +481,11 @@ TEST(ClusterEnvironmentTest, RejectsMissingOrMalformedVariables)
   }
 }
 
-TEST(ClusterRuntimeTest, SingleRankBarriersReturnTheirOwnPayloads)
+TEST(ClusterControlPlaneTest, SingleRankBarriersReturnTheirOwnPayloads)
 {
   ClusterPayload const blob = blob_for(0);
-  for (std::unique_ptr<ClusterRuntime> const& cluster :
-       {ClusterRuntime::single_rank(blob), ClusterRuntime::connect({}, blob)}) {
+  for (std::unique_ptr<ClusterControlPlane> const& cluster :
+       {ClusterControlPlane::single_rank(blob), ClusterControlPlane::connect({}, blob)}) {
     EXPECT_EQ(cluster->rank(), 0);
     EXPECT_EQ(cluster->world_size(), 1);
     ASSERT_EQ(cluster->bootstrap_blobs().size(), 1);
@@ -502,31 +503,31 @@ TEST(ClusterRuntimeTest, SingleRankBarriersReturnTheirOwnPayloads)
   }
 }
 
-TEST(ClusterRuntimeTest, RejectsAnEnvironmentThatDescribesNoCluster)
+TEST(ClusterControlPlaneTest, RejectsAnEnvironmentThatDescribesNoCluster)
 {
   ClusterEnvironment environment{1, 2, 0, "localhost", unused_port(), "token"};
   for (auto [rank, world_size] : {std::pair{2, 2}, std::pair{-1, 2}, std::pair{0, 0}}) {
     environment.rank       = rank;
     environment.world_size = world_size;
-    EXPECT_THROW((void)ClusterRuntime::connect(environment, {}), ClusterError);
+    EXPECT_THROW((void)ClusterControlPlane::connect(environment, {}), ClusterError);
   }
   environment.rank       = 1;
   environment.world_size = 2;
   environment.job_token  = "";
-  EXPECT_THROW((void)ClusterRuntime::connect(environment, {}), ClusterError);
+  EXPECT_THROW((void)ClusterControlPlane::connect(environment, {}), ClusterError);
 }
 
-TEST(ClusterRuntimeTest, AMemberGivesUpWhenRankZeroNeverListens)
+TEST(ClusterControlPlaneTest, AMemberGivesUpWhenRankZeroNeverListens)
 {
   ClusterEnvironment const environment{1, 2, 0, "127.0.0.1", unused_port(), "token"};
-  ClusterOptions options;
+  ClusterControlPlaneOptions options;
   options.bootstrap_timeout = 300ms;
   auto const start          = std::chrono::steady_clock::now();
   expect_join_fails(environment, options, {"could not connect to rank 0 at 127.0.0.1"});
   EXPECT_LT(std::chrono::steady_clock::now() - start, 5s);
 }
 
-TEST(ClusterRuntimeTest, RankZeroReportsAPortInUse)
+TEST(ClusterControlPlaneTest, RankZeroReportsAPortInUse)
 {
   std::uint16_t const port = unused_port();
   int const listener       = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);

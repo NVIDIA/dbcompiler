@@ -32,6 +32,10 @@ target_link_libraries(_native PRIVATE dbcompiler)
 get_filename_component(DBCOMPILER_NVVM_LIB_DIR "${NVVM_LIB}" DIRECTORY)
 get_filename_component(DBCOMPILER_PYTHON_BIN_DIR "${Python_EXECUTABLE}" DIRECTORY)
 get_filename_component(DBCOMPILER_ENV_PREFIX "${DBCOMPILER_PYTHON_BIN_DIR}" DIRECTORY)
-set_target_properties(_native PROPERTIES
-  INSTALL_RPATH "${DBCOMPILER_ENV_PREFIX}/lib;${DBCOMPILER_NVVM_LIB_DIR}")
+set(DBCOMPILER_PYTHON_RPATH "${DBCOMPILER_ENV_PREFIX}/lib;${DBCOMPILER_NVVM_LIB_DIR}")
+if(DBCOMPILER_ENABLE_NIXL)
+  # NIXL installs into its own prefix, outside the env's lib dir.
+  list(APPEND DBCOMPILER_PYTHON_RPATH "${NIXL_LIBRARY_DIR}")
+endif()
+set_target_properties(_native PROPERTIES INSTALL_RPATH "${DBCOMPILER_PYTHON_RPATH}")
 install(TARGETS _native LIBRARY DESTINATION dbcompiler)

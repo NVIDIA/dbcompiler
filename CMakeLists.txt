@@ -261,11 +261,15 @@ add_library(dbcompiler
   src/runtime/jit_compile_service.cpp
   src/runtime/driver.cpp
   src/runtime/query_execution.cpp
+  src/runtime/run_placement.cpp
   src/runtime/execute.cpp
   src/runtime/gpu_runtime.cpp
-  src/runtime/cluster.cpp
+  src/runtime/cluster_control_plane.cpp
+  src/runtime/cluster_exchange.cpp
+  src/runtime/cluster_runtime.cpp
   src/runtime/cuda_transport.cpp
   src/runtime/cuda_exchange.cpp
+  src/runtime/local_publications.cpp
   src/runtime/exchange_blueprints.cpp
   src/runtime/numa_node_runtime.cpp
   src/runtime/scan_work_queue.cpp

@@ -88,6 +88,7 @@ class TableScanBlueprint : public OperatorBlueprint {
                               CachedBufferReleaseClass release_class);
 
   [[nodiscard]] std::unique_ptr<Operator> make_operator(RunContext const& context) const override;
+  void add_to_fingerprint(Fingerprint& fingerprint) const override;
 
  private:
   std::string table_name_;
@@ -111,6 +112,7 @@ class ResultEmitterBlueprint : public OperatorBlueprint {
 
   [[nodiscard]] std::unique_ptr<Operator> make_operator(RunContext const& context) const override;
   [[nodiscard]] std::vector<PipelineId> execution_dependencies() const override;
+  void add_to_fingerprint(Fingerprint& fingerprint) const override;
 
  private:
   PipelineId input_pipeline_id_;
@@ -131,6 +133,7 @@ class ReusableMaterializeBlueprint : public OperatorBlueprint {
   [[nodiscard]] bool is_borrowable_result_sink() const override;
   [[nodiscard]] std::vector<PipelineId> execution_dependencies() const override;
   [[nodiscard]] std::unique_ptr<Operator> make_operator(RunContext const& context) const override;
+  void add_to_fingerprint(Fingerprint& fingerprint) const override;
 
  private:
   SizeType num_columns_;
@@ -149,6 +152,7 @@ class FilterBlueprint : public OperatorBlueprint {
   { return InputRetention::none; }
   [[nodiscard]] std::vector<PipelineId> execution_dependencies() const override;
   [[nodiscard]] std::unique_ptr<Operator> make_operator(RunContext const& context) const override;
+  void add_to_fingerprint(Fingerprint& fingerprint) const override;
 
  private:
   std::unique_ptr<FilterCodeContainer> code_;
@@ -166,6 +170,7 @@ class MaterializeBlueprint : public OperatorBlueprint {
   [[nodiscard]] InputRetention input_retention(SizeType /*input_column_idx*/) const override
   { return InputRetention::none; }
   [[nodiscard]] std::vector<PipelineId> execution_dependencies() const override;
+  void add_to_fingerprint(Fingerprint& fingerprint) const override;
 
  private:
   std::vector<MaterializeRequest> materialize_requests_;
@@ -184,6 +189,8 @@ class StringIdMappingBlueprint : public OperatorBlueprint {
   [[nodiscard]] InputRetention input_retention(SizeType /*input_column_idx*/) const override
   { return InputRetention::none; }
   std::unique_ptr<Operator> make_operator(RunContext const& context) const override;
+  void add_to_fingerprint(Fingerprint& fingerprint) const override;
+  [[nodiscard]] std::vector<StringIdMappingColumn> const& columns() const { return columns_; }
 
  private:
   std::vector<StringIdMappingColumn> columns_;
@@ -202,6 +209,7 @@ class ProjectBlueprint : public OperatorBlueprint {
   [[nodiscard]] InputRetention input_retention(SizeType /*input_column_idx*/) const override
   { return InputRetention::none; }
   [[nodiscard]] std::unique_ptr<Operator> make_operator(RunContext const& context) const override;
+  void add_to_fingerprint(Fingerprint& fingerprint) const override;
 
  private:
   std::vector<ProjectColumn> output_columns_;
@@ -224,6 +232,7 @@ class JoinBuildBlueprint : public OperatorBlueprint {
   [[nodiscard]] bool is_pipeline_sink() const override;
   [[nodiscard]] std::vector<PipelineId> execution_dependencies() const override;
   [[nodiscard]] std::unique_ptr<Operator> make_operator(RunContext const& context) const override;
+  void add_to_fingerprint(Fingerprint& fingerprint) const override;
 
  private:
   Layout layout_;
@@ -246,6 +255,7 @@ class SingletonBuildBlueprint : public OperatorBlueprint {
   [[nodiscard]] bool is_pipeline_sink() const override;
   [[nodiscard]] std::vector<PipelineId> execution_dependencies() const override;
   [[nodiscard]] std::unique_ptr<Operator> make_operator(RunContext const& context) const override;
+  void add_to_fingerprint(Fingerprint& fingerprint) const override;
 
  private:
   std::vector<PipelineId> input_storage_dependencies_;
@@ -266,6 +276,7 @@ class SingletonJoinProbeBlueprint : public OperatorBlueprint {
   { return InputRetention::none; }
   [[nodiscard]] std::vector<PipelineId> execution_dependencies() const override;
   [[nodiscard]] std::unique_ptr<Operator> make_operator(RunContext const& context) const override;
+  void add_to_fingerprint(Fingerprint& fingerprint) const override;
 
  private:
   PipelineId build_pipeline_id_;
@@ -287,6 +298,7 @@ class SemiJoinBuildRightProbeBlueprint : public OperatorBlueprint {
   { return InputRetention::none; }
   [[nodiscard]] std::vector<PipelineId> execution_dependencies() const override;
   [[nodiscard]] std::unique_ptr<Operator> make_operator(RunContext const& context) const override;
+  void add_to_fingerprint(Fingerprint& fingerprint) const override;
 
  private:
   PipelineId build_pipeline_id_;
@@ -308,6 +320,7 @@ class AntiJoinBuildRightProbeBlueprint : public OperatorBlueprint {
   { return InputRetention::none; }
   [[nodiscard]] std::vector<PipelineId> execution_dependencies() const override;
   [[nodiscard]] std::unique_ptr<Operator> make_operator(RunContext const& context) const override;
+  void add_to_fingerprint(Fingerprint& fingerprint) const override;
 
  private:
   PipelineId build_pipeline_id_;
@@ -330,6 +343,7 @@ class SemiJoinBuildLeftProbeBlueprint : public OperatorBlueprint {
   [[nodiscard]] bool is_pipeline_sink() const override;
   [[nodiscard]] std::vector<PipelineId> execution_dependencies() const override;
   [[nodiscard]] std::unique_ptr<Operator> make_operator(RunContext const& context) const override;
+  void add_to_fingerprint(Fingerprint& fingerprint) const override;
 
  private:
   PipelineId build_pipeline_id_;
@@ -365,6 +379,7 @@ class RleSemiJoinBuildLeftProbeBlueprint : public OperatorBlueprint {
   [[nodiscard]] bool is_pipeline_sink() const override;
   [[nodiscard]] std::vector<PipelineId> execution_dependencies() const override;
   [[nodiscard]] std::unique_ptr<Operator> make_operator(RunContext const& context) const override;
+  void add_to_fingerprint(Fingerprint& fingerprint) const override;
 
  private:
   SizeType build_key_column_idx_;
@@ -382,6 +397,7 @@ class SemiJoinMatchMaskSourceBlueprint : public OperatorBlueprint {
   }
   std::vector<PipelineId> execution_dependencies() const override { return {build_, probe_}; }
   std::unique_ptr<Operator> make_operator(RunContext const& context) const override;
+  void add_to_fingerprint(Fingerprint& fingerprint) const override;
 
  private:
   PipelineId build_;
@@ -396,6 +412,8 @@ class SemiJoinBuildLeftEmitBlueprint : public OperatorBlueprint {
 
   [[nodiscard]] std::unique_ptr<Operator> make_operator(RunContext const& context) const override;
   [[nodiscard]] std::vector<PipelineId> execution_dependencies() const override;
+  [[nodiscard]] std::vector<PipelineId> exchange_dependencies() const override;
+  void add_to_fingerprint(Fingerprint& fingerprint) const override;
 
  private:
   PipelineId build_pipeline_id_;
@@ -411,6 +429,8 @@ class AntiJoinBuildLeftEmitBlueprint : public OperatorBlueprint {
 
   [[nodiscard]] std::unique_ptr<Operator> make_operator(RunContext const& context) const override;
   [[nodiscard]] std::vector<PipelineId> execution_dependencies() const override;
+  [[nodiscard]] std::vector<PipelineId> exchange_dependencies() const override;
+  void add_to_fingerprint(Fingerprint& fingerprint) const override;
 
  private:
   PipelineId build_pipeline_id_;
@@ -432,6 +452,7 @@ class InnerJoinProbeBlueprint : public OperatorBlueprint {
   { return InputRetention::none; }
   [[nodiscard]] std::vector<PipelineId> execution_dependencies() const override;
   [[nodiscard]] std::unique_ptr<Operator> make_operator(RunContext const& context) const override;
+  void add_to_fingerprint(Fingerprint& fingerprint) const override;
 
  private:
   PipelineId build_pipeline_id_;
@@ -461,6 +482,7 @@ class OuterJoinProbeBlueprint : public OperatorBlueprint {
   { return InputRetention::none; }
   [[nodiscard]] std::vector<PipelineId> execution_dependencies() const override;
   [[nodiscard]] std::unique_ptr<Operator> make_operator(RunContext const& context) const override;
+  void add_to_fingerprint(Fingerprint& fingerprint) const override;
 
  private:
   PipelineId build_pipeline_id_;
@@ -505,6 +527,7 @@ class RleDistinctKeyInnerJoinProbeBlueprint : public OperatorBlueprint {
   { return InputRetention::none; }
   [[nodiscard]] std::vector<PipelineId> execution_dependencies() const override;
   [[nodiscard]] std::unique_ptr<Operator> make_operator(RunContext const& context) const override;
+  void add_to_fingerprint(Fingerprint& fingerprint) const override;
 
  private:
   SizeType build_key_column_idx_;
@@ -535,6 +558,7 @@ class GroupJoinBlueprint : public OperatorBlueprint {
   [[nodiscard]] bool is_result_sink() const override;
   [[nodiscard]] std::vector<PipelineId> execution_dependencies() const override;
   [[nodiscard]] std::unique_ptr<Operator> make_operator(RunContext const& context) const override;
+  void add_to_fingerprint(Fingerprint& fingerprint) const override;
 
  private:
   PipelineId build_pipeline_id_;
@@ -563,6 +587,7 @@ class PreaggregatedGroupJoinProbeBlueprint : public OperatorBlueprint {
   { return InputRetention::none; }
   [[nodiscard]] std::vector<PipelineId> execution_dependencies() const override;
   [[nodiscard]] std::unique_ptr<Operator> make_operator(RunContext const& context) const override;
+  void add_to_fingerprint(Fingerprint& fingerprint) const override;
 
  private:
   PipelineId preaggregation_pipeline_id_;
@@ -586,6 +611,7 @@ class LocalGroupbyBlueprint : public OperatorBlueprint {
   { return InputRetention::none; }
   [[nodiscard]] std::vector<PipelineId> execution_dependencies() const override;
   [[nodiscard]] std::unique_ptr<Operator> make_operator(RunContext const& context) const override;
+  void add_to_fingerprint(Fingerprint& fingerprint) const override;
 
  private:
   std::unique_ptr<LocalGroupbyCodeContainer> code_;
@@ -608,6 +634,7 @@ class RleRunAggregateBlueprint : public OperatorBlueprint {
   [[nodiscard]] std::vector<PipelineId> execution_dependencies() const override
   { return input_storage_dependencies_; }
   [[nodiscard]] std::unique_ptr<Operator> make_operator(RunContext const&) const override;
+  void add_to_fingerprint(Fingerprint& fingerprint) const override;
 
  private:
   SizeType key_column_idx_;
@@ -631,6 +658,7 @@ class GlobalGroupbyBlueprint : public OperatorBlueprint {
   [[nodiscard]] bool is_result_sink() const override;
   [[nodiscard]] std::vector<PipelineId> execution_dependencies() const override;
   [[nodiscard]] std::unique_ptr<Operator> make_operator(RunContext const& context) const override;
+  void add_to_fingerprint(Fingerprint& fingerprint) const override;
 
  private:
   SizeType state_size_;
@@ -658,6 +686,7 @@ class ReduceBlueprint : public OperatorBlueprint {
   [[nodiscard]] bool is_result_sink() const override;
   [[nodiscard]] std::vector<PipelineId> execution_dependencies() const override;
   [[nodiscard]] std::unique_ptr<Operator> make_operator(RunContext const& context) const override;
+  void add_to_fingerprint(Fingerprint& fingerprint) const override;
 
  private:
   SizeType state_size_;
@@ -680,6 +709,7 @@ class PrecompiledGlobalSortBlueprint : public OperatorBlueprint {
   [[nodiscard]] bool is_result_sink() const override;
   [[nodiscard]] std::vector<PipelineId> execution_dependencies() const override;
   [[nodiscard]] std::unique_ptr<Operator> make_operator(RunContext const& context) const override;
+  void add_to_fingerprint(Fingerprint& fingerprint) const override;
 
  private:
   std::optional<SizeType> limit_;

@@ -18,7 +18,7 @@
 // eventfd, and it hands back releases and failures through a condition variable.
 
 #include <dbcompiler/error.hpp>
-#include <dbcompiler/runtime/cluster.hpp>
+#include <dbcompiler/runtime/cluster_control_plane.hpp>
 
 #include <netdb.h>
 #include <netinet/in.h>
@@ -518,7 +518,7 @@ std::string read_variable(char const* name)
 }
 
 /// The cluster of a single-node run. It has no connections, and its barriers return at once.
-class SingleRankCluster final : public ClusterRuntime {
+class SingleRankCluster final : public ClusterControlPlane {
  public:
   explicit SingleRankCluster(std::span<std::byte const> bootstrap_blob)
     : blobs_{ClusterPayload{bootstrap_blob.begin(), bootstrap_blob.end()}}
@@ -563,7 +563,7 @@ class SingleRankCluster final : public ClusterRuntime {
  * and the control thread's loop. The derived classes implement the two roles and run the
  * bootstrap in their constructors before they start the control thread.
  */
-class ConnectedCluster : public ClusterRuntime {
+class ConnectedCluster : public ClusterControlPlane {
  public:
   ~ConnectedCluster() override = default;
 
@@ -595,7 +595,7 @@ class ConnectedCluster : public ClusterRuntime {
   }
 
  protected:
-  ConnectedCluster(ClusterEnvironment environment, ClusterOptions const& options)
+  ConnectedCluster(ClusterEnvironment environment, ClusterControlPlaneOptions const& options)
     : environment_{std::move(environment)},
       options_{options},
       host_name_{local_host_name()},
@@ -674,7 +674,7 @@ class ConnectedCluster : public ClusterRuntime {
   }
 
   ClusterEnvironment environment_;
-  ClusterOptions options_;
+  ClusterControlPlaneOptions options_;
   std::string host_name_;
   std::vector<ClusterPayload> blobs_;
   /// Connections indexed by peer rank: every other rank's on rank 0, and rank 0's on the others.
@@ -695,7 +695,7 @@ class ConnectedCluster : public ClusterRuntime {
 
     // Post the barrier request to the control thread.
     std::unique_lock lock{mutex_};
-    DBCOMPILER_EXPECTS(!barrier_in_progress_, "ClusterRuntime: only one barrier at a time");
+    DBCOMPILER_EXPECTS(!barrier_in_progress_, "ClusterControlPlane: only one barrier at a time");
     if (failure_ || control_thread_ended_) {
       throw ClusterError{failure_.value_or("the control thread failed")};
     }
@@ -912,7 +912,7 @@ class CoordinatorCluster final : public ConnectedCluster {
  public:
   CoordinatorCluster(ClusterEnvironment environment,
                      std::span<std::byte const> bootstrap_blob,
-                     ClusterOptions const& options)
+                     ClusterControlPlaneOptions const& options)
     : ConnectedCluster{std::move(environment), options},
       host_names_(static_cast<std::size_t>(world_size())),
       departed_(static_cast<std::size_t>(world_size()), false)
@@ -1270,7 +1270,7 @@ class MemberCluster final : public ConnectedCluster {
  public:
   MemberCluster(ClusterEnvironment environment,
                 std::span<std::byte const> bootstrap_blob,
-                ClusterOptions const& options)
+                ClusterControlPlaneOptions const& options)
     : ConnectedCluster{std::move(environment), options}
   {
     join(bootstrap_blob);
@@ -1511,23 +1511,24 @@ ClusterEnvironment ClusterEnvironment::from_environment()
   return environment;
 }
 
-std::vector<ClusterPayload> ClusterRuntime::barrier(std::vector<ClusterPayload> outgoing)
+std::vector<ClusterPayload> ClusterControlPlane::barrier(std::vector<ClusterPayload> outgoing)
 {
   DBCOMPILER_EXPECTS(outgoing.size() == static_cast<std::size_t>(world_size()),
-                     "ClusterRuntime::barrier needs one payload per rank");
+                     "ClusterControlPlane::barrier needs one payload per rank");
   return exchange(std::move(outgoing));
 }
 
-void ClusterRuntime::barrier()
+void ClusterControlPlane::barrier()
 { (void)barrier(std::vector<ClusterPayload>(static_cast<std::size_t>(world_size()))); }
 
-std::unique_ptr<ClusterRuntime> ClusterRuntime::single_rank(
+std::unique_ptr<ClusterControlPlane> ClusterControlPlane::single_rank(
   std::span<std::byte const> bootstrap_blob)
 { return std::make_unique<SingleRankCluster>(bootstrap_blob); }
 
-std::unique_ptr<ClusterRuntime> ClusterRuntime::connect(ClusterEnvironment const& environment,
-                                                        std::span<std::byte const> bootstrap_blob,
-                                                        ClusterOptions const& options)
+std::unique_ptr<ClusterControlPlane> ClusterControlPlane::connect(
+  ClusterEnvironment const& environment,
+  std::span<std::byte const> bootstrap_blob,
+  ClusterControlPlaneOptions const& options)
 {
   if (environment.world_size < 1 || environment.rank < 0 ||
       environment.rank >= environment.world_size || environment.local_rank < 0) {

@@ -18,6 +18,7 @@
 #include <dbcompiler/runtime/scan_work_queue.hpp>
 #include <dbcompiler/table/table.hpp>
 #include <dbcompiler/types.hpp>
+#include <dbcompiler/utilities/fingerprint.hpp>
 
 #include <rmm/resource_ref.hpp>
 
@@ -50,7 +51,7 @@ struct ReadyPipelineEndpoint {
 };
 
 class StageCompletion;
-class ExchangeRuntime;
+class ExchangeBackend;
 
 /**
  * @brief Everything an operator needs from the run it is being built for.
@@ -102,7 +103,7 @@ struct RunContext {
   SizeType num_hash_partitions = 1;
   /// Barrier of this stage, which runs deferred delivery work after the producers complete.
   StageCompletion* stage_completion = nullptr;
-  ExchangeRuntime* exchange_runtime = nullptr;
+  ExchangeBackend* exchange_backend = nullptr;
 };
 
 /// How long an operator may retain an input column's buffers.
@@ -172,6 +173,34 @@ class OperatorBlueprint {
    * @return Pipeline IDs required through completion of the containing pipeline.
    */
   [[nodiscard]] virtual std::vector<PipelineId> execution_dependencies() const { return {}; }
+
+  /**
+   * @brief Lists earlier pipelines whose output this operator reads only through an exchange input.
+   *
+   * In a run across several ranks, this operator's instances on other ranks may read a producer's
+   * chunks until the barrier that ends this operator's stage. A producer listed here therefore
+   * stays alive until that barrier, whereas an execution dependency alone would free it as soon as
+   * this rank's consumers finish.
+   *
+   * An exchange input reads chunks from every instance of the producer, so it may cross ranks
+   * whatever the widths of the two pipelines. An endpoint dependency binds each instance of this
+   * operator to the producer's instance with the same index, or to instance 0 of a single pipeline.
+   * A multi-node run rejects any dependency between pipelines of different widths unless it is
+   * listed here. List a producer here only if the operator never touches its endpoint, and list it
+   * in execution_dependencies() as well.
+   */
+  [[nodiscard]] virtual std::vector<PipelineId> exchange_dependencies() const { return {}; }
+
+  /**
+   * @brief Adds to `fingerprint` everything that decides what this operator computes.
+   *
+   * Every rank of a cluster lowers the plan itself, and the ranks compare a fingerprint of the
+   * result before running it, so two ranks with different plans fail instead of mixing results.
+   * The fingerprint already covers each operator's type and generated code. A blueprint adds
+   * everything else that two plans of the same shape could disagree on, such as a scan's table
+   * and columns, a sort's keys, or which earlier pipeline a probe reads.
+   */
+  virtual void add_to_fingerprint(Fingerprint& fingerprint) const = 0;
 
   /**
    * @brief Returns how long this operator may retain one input column's buffers.

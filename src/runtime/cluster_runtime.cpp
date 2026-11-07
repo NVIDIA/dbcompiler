@@ -1,0 +1,247 @@
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights
+ * reserved. SPDX-License-Identifier: LicenseRef-NvidiaProprietary
+ *
+ * NVIDIA CORPORATION, its affiliates and licensors retain all intellectual
+ * property and proprietary rights in and to this material, related
+ * documentation and any modifications thereto. Any use, reproduction,
+ * disclosure or distribution of this material and related documentation
+ * without an express license agreement from NVIDIA CORPORATION or
+ * its affiliates is strictly prohibited.
+ */
+
+#include "byte_codec.hpp"
+#include "remote_memory.hpp"
+
+#include <dbcompiler/error.hpp>
+#include <dbcompiler/runtime/cluster_runtime.hpp>
+#include <dbcompiler/runtime/gpu_runtime.hpp>
+
+#ifdef DBCOMPILER_ENABLE_NIXL
+#include <dbcompiler/runtime/nixl_transport.hpp>
+#endif
+
+#include <cuda_runtime_api.h>
+
+#include <cstdint>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace dbcompiler {
+
+namespace {
+
+#ifdef DBCOMPILER_ENABLE_NIXL
+/// Version of every message the ranks exchange: this hello blob, the stage barriers, and the
+/// chunk announcements those carry. Ranks compare it when they join, so a change to any of these
+/// layouts bumps it, and ranks built from sources with different layouts fail before any run.
+constexpr std::uint8_t cluster_protocol_version = 1;
+
+/// Lets the exchange hold a NIXL descriptor without depending on NIXL.
+struct NIXLRemoteDescriptor final : RemoteBufferDescriptor {
+  explicit NIXLRemoteDescriptor(NIXLBufferDescriptor descriptor) : nixl{std::move(descriptor)} {}
+  NIXLBufferDescriptor nixl;
+};
+
+class NIXLRemoteMemory final : public RemoteMemory {
+ public:
+  explicit NIXLRemoteMemory(std::unique_ptr<NIXLAgent> agent) : agent_{std::move(agent)} {}
+
+  void describe(void const* address,
+                std::size_t bytes,
+                std::vector<std::byte>& output) const override
+  { agent_->describe(address, bytes).serialize(output); }
+
+  std::shared_ptr<RemoteBufferDescriptor const> decode(
+    std::span<std::byte const>& input) const override
+  { return std::make_shared<NIXLRemoteDescriptor const>(NIXLBufferDescriptor::deserialize(input)); }
+
+  void read(std::span<RemoteRead const> reads) const override
+  {
+    std::vector<NIXLRead> nixl_reads;
+    nixl_reads.reserve(reads.size());
+    for (RemoteRead const& read : reads) {
+      // Every descriptor this process reads from came from decode().
+      auto const& source = static_cast<NIXLRemoteDescriptor const&>(read.source);
+      nixl_reads.push_back(
+        NIXLRead{source.nixl, 0, read.destination, read.destination_location, read.bytes});
+    }
+    // read_async() posts nothing when it throws, and wait() returns or throws only after every
+    // posted read has finished, so the destinations stay safe to free either way.
+    agent_->read_async(nixl_reads).wait();
+  }
+
+ private:
+  std::unique_ptr<NIXLAgent> agent_;
+};
+
+/// The facts about a rank that every rank must share, and its NIXL identity.
+struct Hello {
+  std::vector<std::string> gpu_models;
+  std::vector<std::string> nixl_backends;
+  std::string agent_name;
+  std::string agent_metadata;
+};
+
+std::vector<std::byte> encode(Hello const& hello)
+{
+  std::vector<std::byte> blob;
+  ByteWriter writer{blob};
+  writer.write(cluster_protocol_version);
+  writer.write(static_cast<std::uint64_t>(hello.gpu_models.size()));
+  for (std::string const& model : hello.gpu_models) {
+    writer.write_string(model);
+  }
+  writer.write(static_cast<std::uint64_t>(hello.nixl_backends.size()));
+  for (std::string const& backend : hello.nixl_backends) {
+    writer.write_string(backend);
+  }
+  writer.write_string(hello.agent_name);
+  writer.write_string(hello.agent_metadata);
+  return blob;
+}
+
+Hello decode(std::span<std::byte const> blob, int rank)
+{
+  ByteReader reader{blob};
+  if (reader.read<std::uint8_t>() != cluster_protocol_version) {
+    throw ClusterError{"Rank " + std::to_string(rank) +
+                       " joined with another build. Run the same build on every rank."};
+  }
+  Hello hello;
+  auto const num_gpus = reader.read<std::uint64_t>();
+  for (std::uint64_t gpu_idx = 0; gpu_idx < num_gpus; ++gpu_idx) {
+    hello.gpu_models.push_back(reader.read_string());
+  }
+  auto const num_backends = reader.read<std::uint64_t>();
+  for (std::uint64_t backend_idx = 0; backend_idx < num_backends; ++backend_idx) {
+    hello.nixl_backends.push_back(reader.read_string());
+  }
+  hello.agent_name     = reader.read_string();
+  hello.agent_metadata = reader.read_string();
+  return hello;
+}
+
+std::string join_names(std::vector<std::string> const& names)
+{
+  std::string joined;
+  for (std::string const& name : names) {
+    joined += (joined.empty() ? "" : ", ") + name;
+  }
+  return "[" + joined + "]";
+}
+
+/// Placement assumes that every rank contributes the same GPUs, and NIXL connects two agents only
+/// over a backend that both of them initialized.
+void require_same_shape(Hello const& own, Hello const& other, int own_rank, int other_rank)
+{
+  auto const mismatch = [&](std::string const& what,
+                            std::string const& own_value,
+                            std::string const& other_value) {
+    return ClusterError{"Rank " + std::to_string(other_rank) + " has " + what + " " + other_value +
+                        ", but rank " + std::to_string(own_rank) + " has " + own_value +
+                        ". Every rank must contribute the same GPUs and NIXL backends."};
+  };
+  if (other.gpu_models != own.gpu_models) {
+    throw mismatch("GPUs", join_names(own.gpu_models), join_names(other.gpu_models));
+  }
+  if (other.nixl_backends != own.nixl_backends) {
+    throw mismatch("NIXL backends", join_names(own.nixl_backends), join_names(other.nixl_backends));
+  }
+}
+
+std::string gpu_model(GPURuntime const& runtime)
+{
+  cudaDeviceProp properties{};
+  DBCOMPILER_CUDA_TRY(cudaGetDeviceProperties(&properties, runtime.device().value));
+  return std::string{properties.name} + " (sm_" + std::to_string(properties.major) +
+         std::to_string(properties.minor) + ")";
+}
+#endif
+
+}  // namespace
+
+struct ClusterRuntime::Impl {
+  // Declared in the order that keeps destruction safe: the agent deregisters the pools before
+  // the control plane closes, and both go before the runtimes that own the pools.
+  std::vector<std::shared_ptr<GPURuntime>> runtimes;
+  std::unique_ptr<ClusterControlPlane> control_plane;
+  std::unique_ptr<RemoteMemory> remote_memory;
+  mutable std::mutex run_mutex;
+};
+
+ClusterRuntime::ClusterRuntime(std::unique_ptr<Impl> impl) : impl_{std::move(impl)} {}
+
+ClusterRuntime::~ClusterRuntime() = default;
+
+std::unique_ptr<ClusterRuntime> ClusterRuntime::join(
+  ClusterEnvironment const& environment,
+  std::vector<std::shared_ptr<GPURuntime>> runtimes,
+  ClusterRuntimeOptions const& options)
+{
+  DBCOMPILER_EXPECTS(!runtimes.empty(), "A cluster rank needs at least one GPU");
+  for (auto const& runtime : runtimes) {
+    DBCOMPILER_EXPECTS(runtime != nullptr, "A cluster rank needs non-null runtimes");
+  }
+  auto impl      = std::make_unique<Impl>();
+  impl->runtimes = std::move(runtimes);
+  if (environment.world_size == 1) {
+    impl->control_plane = ClusterControlPlane::single_rank();
+    return std::unique_ptr<ClusterRuntime>{new ClusterRuntime{std::move(impl)}};
+  }
+#ifdef DBCOMPILER_ENABLE_NIXL
+  DBCOMPILER_EXPECTS(!options.nixl_backends.empty(), "A cluster needs at least one NIXL backend");
+  Hello hello;
+  hello.nixl_backends = options.nixl_backends;
+  hello.agent_name    = "rank" + std::to_string(environment.rank);
+  auto agent = std::make_unique<NIXLAgent>(hello.agent_name, std::span{options.nixl_backends});
+  for (auto const& runtime : impl->runtimes) {
+    auto const pool = runtime->pool_allocation();
+    DBCOMPILER_EXPECTS(pool.has_value(),
+                       "A run across nodes registers each GPU's memory pool once, which needs the "
+                       "fixed-size pool. Create the runtimes with DevicePoolKind::rmm.");
+    hello.gpu_models.push_back(gpu_model(*runtime));
+    // Peers can read only memory registered before they load the metadata, so every pool is
+    // registered before the hello leaves.
+    agent->register_memory(pool->data(), pool->size(), MemoryLocation::device(runtime->device()));
+  }
+  hello.agent_metadata              = agent->local_metadata();
+  std::vector<std::byte> const blob = encode(hello);
+  impl->control_plane = ClusterControlPlane::connect(environment, blob, options.control_plane);
+  std::span<ClusterPayload const> const blobs = impl->control_plane->bootstrap_blobs();
+  for (int rank = 0; rank < environment.world_size; ++rank) {
+    if (rank == environment.rank) { continue; }
+    Hello const peer = decode(blobs[rank], rank);
+    require_same_shape(hello, peer, environment.rank, rank);
+    std::string const name = agent->load_remote_metadata(peer.agent_metadata);
+    if (name != peer.agent_name) {
+      throw ClusterError{"Rank " + std::to_string(rank) + " sent NIXL metadata of agent " + name +
+                         " instead of " + peer.agent_name};
+    }
+  }
+  impl->remote_memory = std::make_unique<NIXLRemoteMemory>(std::move(agent));
+  return std::unique_ptr<ClusterRuntime>{new ClusterRuntime{std::move(impl)}};
+#else
+  (void)options;
+  throw NotImplementedError{
+    "A cluster of several ranks needs NIXL. Configure the build with "
+    "-DDBCOMPILER_ENABLE_NIXL=ON."};
+#endif
+}
+
+int ClusterRuntime::rank() const { return impl_->control_plane->rank(); }
+
+int ClusterRuntime::world_size() const { return impl_->control_plane->world_size(); }
+
+std::span<std::shared_ptr<GPURuntime> const> ClusterRuntime::runtimes() const
+{ return impl_->runtimes; }
+
+ClusterControlPlane& ClusterRuntime::control_plane() const { return *impl_->control_plane; }
+
+RemoteMemory const* ClusterRuntime::remote_memory() const { return impl_->remote_memory.get(); }
+
+std::unique_lock<std::mutex> ClusterRuntime::acquire_run() const
+{ return std::unique_lock{impl_->run_mutex}; }
+
+}  // namespace dbcompiler

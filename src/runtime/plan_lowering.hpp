@@ -16,6 +16,7 @@
 
 #include <dbcompiler/runtime/exchange.hpp>
 
+#include <span>
 #include <vector>
 
 namespace dbcompiler {
@@ -51,5 +52,32 @@ class PlanLowering {
   Catalog const& catalog_;
   ExchangeLayout exchange_layout_;
 };
+
+/**
+ * @brief Rejects pipelines that a run spanning several nodes cannot place.
+ *
+ * Instances of pipelines with the same width pair up on one GPU, but a single pipeline runs only
+ * on rank 0, while a parallel pipeline runs on every rank. A dependency between pipelines of
+ * different widths therefore has to cross nodes, which only an exchange can do. Within one
+ * process such a dependency works through peer access, so plans that use one compile for a single
+ * node, and this check runs only for multi-node compiles.
+ *
+ * @throw NotImplementedError naming the two pipelines if a dependency between pipelines of
+ *        different widths is not an exchange input.
+ */
+void require_node_local_dependencies(std::span<Pipeline const> pipelines);
+
+/**
+ * @brief Rejects conversions between strings and dictionary IDs, which ranks cannot share.
+ *
+ * Dictionary maintenance builds each global dictionary from the partitions in one process's
+ * catalog, so the same string can have different IDs on different ranks. IDs that an exchange
+ * carries to another rank would then decode to other strings. Maintaining dictionaries across
+ * ranks would lift this restriction. This check runs only for multi-node compiles.
+ *
+ * @throw NotImplementedError naming the columns if a pipeline converts strings to dictionary IDs
+ *        or back.
+ */
+void reject_dictionary_id_conversions(std::span<Pipeline const> pipelines);
 
 }  // namespace dbcompiler

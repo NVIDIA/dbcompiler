@@ -374,7 +374,7 @@ CompiledQuery CompiledQuery::lower(PlanNode const& root,
   CompiledQuery query;
   query.exchange_layout_ = exchange_layout;
   query.multi_node_      = multi_node;
-  query.pipelines_       = PlanLowering{catalog, exchange_layout}.lower(root);
+  query.pipelines_       = PlanLowering{catalog, exchange_layout, multi_node}.lower(root);
   query.stages_          = make_stages(query.pipelines_);
   if (multi_node) {
     require_node_local_dependencies(query.pipelines_);

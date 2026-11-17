@@ -113,6 +113,7 @@ class LocalPublications::Publication final : public ExchangePublication {
       require_no_position_lists(*chunk);
       compact_borrowed_strings(*chunk, stream, mr);
     }
+    if (any_remote_receiver_) { prepare_remote_storage(chunk, stream, mr); }
     std::lock_guard lock{mutex_};
     chunks_.push_back({std::move(chunk), std::nullopt});
   }
@@ -134,8 +135,40 @@ class LocalPublications::Publication final : public ExchangePublication {
       require_no_position_lists(*chunk);
       compact_borrowed_strings(*chunk, stream, mr);
     }
+    if (destination->route.remote) { prepare_remote_storage(chunk, stream, mr); }
     std::lock_guard lock{mutex_};
     chunks_.push_back({std::move(chunk), receiver});
+  }
+
+  // Input may still borrow host buffers or allocations outside the registered runtime pools.
+  // Stage a publication once, before its completion event, and retain it through the remote lease.
+  void prepare_remote_storage(std::unique_ptr<Table>& chunk,
+                              cuda::stream_ref stream,
+                              rmm::device_async_resource_ref mr)
+  {
+    auto const registered = [&](rmm::device_async_resource_ref resource) {
+      return std::any_of(owner_.resources_.begin(), owner_.resources_.end(),
+                         [&](CUDAExchangeResource const& candidate) {
+                           return candidate.mr == resource;
+                         });
+    };
+    bool needs_copy = false;
+    for (SizeType column_idx = 0; column_idx < chunk->num_columns(); ++column_idx) {
+      Column const& column = *chunk->column(column_idx);
+      DBCOMPILER_EXPECTS(column.data_spec().is_plain() && column.pos_list() == nullptr,
+                         "Remote exchange requires plain dense columns", NotImplementedError);
+      needs_copy = needs_copy ||
+        (column.data_size() != 0 && !registered(column.data_memory_resource())) ||
+        (column.varlen_size() != 0 && !registered(column.varlen_memory_resource())) ||
+        (column.validity_size() != 0 && !registered(column.validity_memory_resource()));
+    }
+    if (needs_copy) {
+      auto replacement = chunk->copy(stream, mr);
+      replacement->source_row_range = chunk->source_row_range;
+      // A host-backed source may be owned by this chunk. Finish the copy before releasing it.
+      stream.sync();
+      chunk = std::move(replacement);
+    }
   }
 
   void finish() override

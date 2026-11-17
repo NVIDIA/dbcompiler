@@ -387,6 +387,7 @@ class QueryBuilder:
         enable_device_cache: bool = False,
         cache_exclusions: Mapping[str, Collection[str]] | None = None,
         scale_factor: float = default_scale_factor,
+        multi_node: bool = False,
     ):
         """Configure compression, probe filtering, projected-column device caching, and the scale.
 
@@ -398,6 +399,7 @@ class QueryBuilder:
             cache_exclusions: Projected columns to leave uncached, grouped by table name.
             scale_factor: TPC-H scale factor of the dataset. Only Q11 reads it, because its
                 FRACTION substitution parameter is 0.0001 / SF.
+            multi_node: Use plans that do not assume dictionaries are shared across ranks.
         """
         if compression not in supported_compressions:
             raise ValueError(
@@ -417,6 +419,7 @@ class QueryBuilder:
         self.compression = compression
         self.probe_filter_mode = probe_filter_mode
         self.scale_factor = scale_factor
+        self.multi_node = multi_node
         self._inputs: dict[str, QueryInput] = {}
         self._device_cache_enabled = enable_device_cache
         self._cache_exclusions = {
@@ -523,6 +526,7 @@ def make_query_builder(
     probe_filter_mode: str | None = None,
     enable_device_cache: bool = False,
     scale_factor: float = default_scale_factor,
+    multi_node: bool = False,
 ) -> QueryBuilder:
     """Build a query with its selective cache policy."""
     return QueryBuilder(
@@ -531,6 +535,7 @@ def make_query_builder(
         enable_device_cache=enable_device_cache,
         cache_exclusions=selective_cache_exclusions.get(query_number),
         scale_factor=scale_factor,
+        multi_node=multi_node,
     )
 
 
@@ -838,7 +843,7 @@ def parse_cmd_arguments(argv: Sequence[str] | None = None) -> argparse.Namespace
         action="store_true",
         help=(
             "Run across the ranks that scripts/launch_cluster.py started. Needs --plan multi-gpu "
-            "and --input-location file, and every rank reads its share of the row groups."
+            "and --input-location file or host; every rank reads its share of the row groups."
         ),
     )
     cluster.add_argument(
@@ -1170,6 +1175,14 @@ def _prepare_query_inputs(
                 residency=residency,
                 gpus=session.gpus,
             )
+            if session.cluster is not None and residency == "host":
+                stats = session.table_storage_stats(query_input.table_name)
+                stored_bytes = sum(column["total_bytes"] for column in stats["columns"])
+                print(
+                    f"host_input table={query_input.table_name} rows={stats['num_rows']} "
+                    f"partitions={stats['num_partitions']} bytes={stored_bytes}",
+                    flush=True,
+                )
 
 
 def run_query(
@@ -1227,7 +1240,7 @@ def run_query(
             the session's GPUs choose the layout.
         pool_percent: Percentage of each GPU's memory for the session pool.
         cluster: Runs across the ranks of a multi-node cluster, which needs the multi-gpu plans
-            and file input. ``gpus`` then lists the host's GPUs, ``num_instances`` counts across
+            and file or host input. ``gpus`` then lists the host's GPUs, ``num_instances`` counts across
             all ranks, ``num_threads`` is per rank, and only rank 0 verifies the result.
         gpus_per_rank: GPUs each rank of a cluster takes from ``gpus``, all of them by default.
 
@@ -1278,10 +1291,9 @@ def run_query(
     if cluster is not None:
         if plan != "multi-gpu":
             raise NotImplementedError("a cluster runs the multi-gpu plans; select --plan multi-gpu")
-        if input_location != "file":
+        if input_location not in ("file", "host"):
             raise NotImplementedError(
-                "a cluster reads NVComp-Parquet files, so that every rank scans its own share of "
-                "the row groups; select --input-location file"
+                "a cluster requires --input-location file or host for rank-sharded input"
             )
         host_gpus = list(gpus) if gpus is not None else [cupy.cuda.runtime.getDevice()]
         gpus = cluster.select_gpus(host_gpus, gpus_per_rank)
@@ -1327,6 +1339,7 @@ def run_query(
             probe_filter_mode=probe_filter_mode,
             enable_device_cache=device_cache_enabled,
             scale_factor=scale_factor,
+            multi_node=cluster is not None,
         )
     )
     _prepare_query_inputs(

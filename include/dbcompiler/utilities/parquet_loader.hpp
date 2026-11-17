@@ -26,6 +26,8 @@
 
 namespace dbcompiler {
 
+class ClusterControlPlane;
+
 /**
  * @brief Loads one or more Parquet files into a preconfigured catalog table.
  *
@@ -99,14 +101,22 @@ struct ParquetLoadDestination {
   rmm::device_async_resource_ref storage_mr;
 };
 
-/// Loads partitions round-robin over destinations, continuing from the catalog's partition count.
-/// Partition boundaries and row order follow the single-destination overload. Each partition is
-/// synchronized before publication. The calling thread's CUDA device is restored on every exit.
+/**
+ * @brief Loads partitions round-robin over destinations, continuing the catalog partition count.
+ *
+ * With a non-null shard_cluster, every rank must call with the same ordered files, schema,
+ * projection and soft row limit. Row groups are numbered across files within this call and
+ * assigned by global index modulo world size before packing local chunks. A rank with no rows
+ * appends nothing. Input metadata is compared collectively before reading data. Failures abort
+ * the cluster. Without shard_cluster, all row groups are loaded as before.
+ * Each partition is synchronized before publication. The calling CUDA device is restored.
+ */
 void load_parquet_to_catalog(Catalog& catalog,
                              std::string const& table_name,
                              std::vector<std::string> const& parquet_paths,
                              std::vector<std::string> const& column_names,
                              std::size_t soft_row_limit,
-                             std::span<ParquetLoadDestination const> destinations);
+                             std::span<ParquetLoadDestination const> destinations,
+                             ClusterControlPlane* shard_cluster = nullptr);
 
 }  // namespace dbcompiler

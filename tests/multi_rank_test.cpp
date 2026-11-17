@@ -947,9 +947,9 @@ TEST_F(MultiRankTest, AFailedReadFailsEveryRankWithinTheStage)
     ClusterError);
 }
 
-TEST_F(MultiRankTest, ChunksOutsideTheRegisteredPoolCannotCrossNodes)
+TEST_F(MultiRankTest, ChunksOutsideTheRegisteredPoolAreStagedForRemoteReads)
 {
-  // Rank 1's input lives outside its pool, so it cannot announce the chunks it gathers to rank 0.
+  // Rank 1's input lives outside its pool. Publication stages it before announcing it.
   rmm::mr::cuda_memory_resource outside_pool;
   ranks_.push_back(std::make_unique<InProcessRank>(live_));
   ranks_.push_back(std::make_unique<InProcessRank>(live_));
@@ -961,21 +961,15 @@ TEST_F(MultiRankTest, ChunksOutsideTheRegisteredPoolCannotCrossNodes)
     load_values(created.catalog(), rank, created.runtime().stream(), mr);
     created.pipelines() = PlanLowering{created.catalog(), ExchangeLayout::dense}.lower(
       *std::make_shared<GatherNode>(scan_values()));
+    compile(created.pipelines());
   }
   auto results = run(1);
-  EXPECT_THROW(
-    {
-      try {
-        (void)results[1].get();
-      } catch (NotImplementedError const& error) {
-        EXPECT_NE(std::string{error.what()}.find("registered device pool"), std::string::npos)
-          << error.what();
-        throw;
-      }
-    },
-    NotImplementedError);
-  EXPECT_THROW((void)results[0].get(), ClusterError);
-  // Rank 1's catalog must release its buffers before their resource goes away.
+  std::unique_ptr<Table> result = results[0].get();
+  ASSERT_NE(result, nullptr);
+  EXPECT_EQ(sorted_int32(*result, 0, ranks_[0]->runtime().stream()), all_values(2));
+  EXPECT_EQ(results[1].get(), nullptr);
+  // Results and catalogs must release their buffers before their resources go away.
+  result.reset();
   ranks_.clear();
 }
 

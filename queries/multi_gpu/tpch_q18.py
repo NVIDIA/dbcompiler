@@ -41,7 +41,9 @@ def build_query(builder: tpch.QueryBuilder) -> tpch.Query:
             if compressed
             else dbc.GroupbyStrategy.LOCAL_THEN_GLOBAL
         ),
-        hash_function=dbc.GroupbyHashFunction.IDENTITY,
+        # Sharded order-key ranges can alias modulo the plain merge table's capacity.
+        # Mix those keys to avoid long probe chains when merging chunk-local groups.
+        hash_function=dbc.GroupbyHashFunction.XXHASH32,
         mapping_preload_columns=["l_orderkey"] if compressed else (),
         aggregate_preload_columns=["l_quantity"] if compressed else (),
     )

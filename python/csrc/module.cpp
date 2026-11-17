@@ -354,15 +354,17 @@ class Session {
 
   void maintain_dictionaries(SizeType max_cardinality)
   {
-    std::lock_guard phase_lock{setup_mutex_};
-    DBCOMPILER_EXPECTS(!compilation_started_,
-                       "Dictionary maintenance must run before the first query compilation");
-    std::vector<dbcompiler::ParquetLoadDestination> devices;
-    for (auto const& candidate : runtimes()) {
-      devices.push_back(
-        {candidate->device(), candidate->stream(), candidate->mr(), candidate->mr()});
-    }
-    resources_->catalog.maintain_dictionaries(devices, max_cardinality);
+    abort_cluster_on_failure([&] {
+      std::lock_guard phase_lock{setup_mutex_};
+      DBCOMPILER_EXPECTS(!compilation_started_,
+                         "Dictionary maintenance must run before the first query compilation");
+      std::vector<dbcompiler::ParquetLoadDestination> devices;
+      for (auto const& candidate : runtimes()) {
+        devices.push_back(
+          {candidate->device(), candidate->stream(), candidate->mr(), candidate->mr()});
+      }
+      resources_->catalog.maintain_dictionaries(devices, max_cardinality);
+    });
   }
 
   // Closing setup is irreversible, including when compilation later fails.
@@ -379,54 +381,61 @@ class Session {
                     std::optional<int> gpu,
                     std::optional<std::vector<int>> const& gpus)
   {
-    std::lock_guard phase_lock{setup_mutex_};
-    DBCOMPILER_EXPECTS(!(gpu.has_value() && gpus.has_value()), "Specify either gpu or gpus");
-    DBCOMPILER_EXPECTS(residency == "host" || residency == "device",
-                       "load_parquet: residency must be 'device' or 'host'");
-    std::vector<std::shared_ptr<dbcompiler::GPURuntime>> selected;
-    if (gpu.has_value()) {
-      selected.push_back(runtime(gpu));
-    } else if (gpus.has_value()) {
-      for (int device : *gpus) {
-        auto candidate = runtime(device);
-        DBCOMPILER_EXPECTS(std::find(selected.begin(), selected.end(), candidate) == selected.end(),
-                           "Duplicate GPU in loading group");
-        selected.push_back(std::move(candidate));
+    abort_cluster_on_failure([&] {
+      std::lock_guard phase_lock{setup_mutex_};
+      dbcompiler::ClusterRuntime* shard_cluster =
+        residency == "host" ? resources_->cluster.get() : nullptr;
+      std::unique_lock<std::mutex> cluster_lock;
+      if (shard_cluster != nullptr) { cluster_lock = shard_cluster->acquire_run(); }
+      DBCOMPILER_EXPECTS(!(gpu.has_value() && gpus.has_value()), "Specify either gpu or gpus");
+      DBCOMPILER_EXPECTS(residency == "host" || residency == "device",
+                         "load_parquet: residency must be 'device' or 'host'");
+      std::vector<std::shared_ptr<dbcompiler::GPURuntime>> selected;
+      if (gpu.has_value()) {
+        selected.push_back(runtime(gpu));
+      } else if (gpus.has_value()) {
+        for (int device : *gpus) {
+          auto candidate = runtime(device);
+          DBCOMPILER_EXPECTS(std::find(selected.begin(), selected.end(), candidate) == selected.end(),
+                             "Duplicate GPU in loading group");
+          selected.push_back(std::move(candidate));
+        }
+      } else {
+        selected.push_back(resources_->runtimes.front());
       }
-    } else {
-      selected.push_back(resources_->runtimes.front());
-    }
-    DBCOMPILER_EXPECTS(!selected.empty(), "Loading GPU group must not be empty");
-    // Acquire in device order, matching cooperative query execution.
-    std::vector<std::unique_lock<std::mutex>> locks;
-    for (auto const& candidate : ordered_runtimes()) {
-      if (std::find(selected.begin(), selected.end(), candidate) != selected.end()) {
-        locks.push_back(candidate->acquire_execution());
+      DBCOMPILER_EXPECTS(!selected.empty(), "Loading GPU group must not be empty");
+      // Acquire in device order, matching cooperative query execution.
+      std::vector<std::unique_lock<std::mutex>> locks;
+      for (auto const& candidate : ordered_runtimes()) {
+        if (std::find(selected.begin(), selected.end(), candidate) != selected.end()) {
+          locks.push_back(candidate->acquire_execution());
+        }
       }
-    }
-    std::vector<std::string> column_names;
-    for (dbcompiler::CatalogColumnSchema const& column : catalog().get_schema(table_name)) {
-      column_names.push_back(column.name);
-    }
-    std::vector<dbcompiler::ParquetLoadDestination> destinations;
-    for (auto const& candidate : selected) {
-      dbcompiler::CUDADeviceGuard const guard{candidate->device()};
-      rmm::device_async_resource_ref storage = candidate->mr();
-      if (residency == "host") {
-        DBCOMPILER_EXPECTS(candidate->host_runtime() != nullptr,
-                           "Host loading requires a known CPU NUMA home",
-                           dbcompiler::NotImplementedError);
-        storage = candidate->host_runtime()->host_mr();
+      std::vector<std::string> column_names;
+      for (dbcompiler::CatalogColumnSchema const& column : catalog().get_schema(table_name)) {
+        column_names.push_back(column.name);
       }
-      destinations.push_back({candidate->device(), candidate->stream(), candidate->mr(), storage});
-    }
-    std::lock_guard resource_lock{parquet_default_resource_mutex};
-    std::vector<std::unique_ptr<ScopedParquetResource>> resource_guards;
-    for (auto const& candidate : selected) {
-      resource_guards.push_back(std::make_unique<ScopedParquetResource>(*candidate));
-    }
-    dbcompiler::load_parquet_to_catalog(
-      resources_->catalog, table_name, parquet_paths, column_names, soft_row_limit, destinations);
+      std::vector<dbcompiler::ParquetLoadDestination> destinations;
+      for (auto const& candidate : selected) {
+        dbcompiler::CUDADeviceGuard const guard{candidate->device()};
+        rmm::device_async_resource_ref storage = candidate->mr();
+        if (residency == "host") {
+          DBCOMPILER_EXPECTS(candidate->host_runtime() != nullptr,
+                             "Host loading requires a known CPU NUMA home",
+                             dbcompiler::NotImplementedError);
+          storage = candidate->host_runtime()->host_mr();
+        }
+        destinations.push_back({candidate->device(), candidate->stream(), candidate->mr(), storage});
+      }
+      std::lock_guard resource_lock{parquet_default_resource_mutex};
+      std::vector<std::unique_ptr<ScopedParquetResource>> resource_guards;
+      for (auto const& candidate : selected) {
+        resource_guards.push_back(std::make_unique<ScopedParquetResource>(*candidate));
+      }
+      dbcompiler::load_parquet_to_catalog(
+        resources_->catalog, table_name, parquet_paths, column_names, soft_row_limit, destinations,
+        shard_cluster == nullptr ? nullptr : &shard_cluster->control_plane());
+    });
   }
 
   [[nodiscard]] std::vector<std::tuple<std::string, DataType, dbcompiler::ColumnEncoding>>

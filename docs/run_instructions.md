@@ -117,16 +117,28 @@ Rank 0 listens on `--port`, 29600 by default, which every host must be able to r
 "${cluster_command[@]}" -- build/cluster_check
 ```
 
+### Launching with Slurm
+
+Obtain an allocation using your cluster's submission workflow, then activate the `dbcompiler` environment and run the launcher once from the repository root. It requires `srun` and `scontrol`, starts one rank per allocated node, and sets the cluster variables. All nodes need the same working directory and dependency paths. Two-node TCP bootstrap and abort checks have been validated with Slurm.
+
+```bash
+bash scripts/launch_slurm.sh
+```
+
+The default command is `build/cluster_check`, which checks TCP bootstrap and barriers only. The first node is the master on port 29600; use `--master-addr` or `--port` to override them. Do not wrap the launcher in another `srun`.
+
+The check succeeds when every rank prints `cluster_check: rank N passed` and the launcher exits with status 0. Run `bash scripts/launch_slurm.sh --help` for launcher options.
+
 ### Running a Query Across Ranks
 
-A query runs across ranks from the TPC-H runner, which needs the Python extension built with NIXL and NVCOMP-Parquet support. Build it with both options, so that it finds NIXL at run time:
+A query runs across ranks from the TPC-H runner, which needs the Python extension built with NIXL support. NVCOMP-Parquet support is additionally required for `--input-location file`; host input reads ordinary Parquet without it. To build with support for both input paths:
 
 ```bash
 CMAKE_ARGS="-DDBCOMPILER_ENABLE_PARQUET=ON -DDBCOMPILER_NVCOMP_ROOT=/path/to/nvcomp_build -DDBCOMPILER_ENABLE_NIXL=ON" \
   pip install --no-build-isolation -e .
 ```
 
-Every rank runs the same command, and `--cluster` makes it join the ranks that the launcher started. The runner needs the multi-gpu plans and file input. Every node needs the same NVCOMP-Parquet files under the same path, for example on its local NVMe drive. Each rank scans only its share of the row groups, but the share depends on the number of ranks, so every node keeps the whole dataset. Only rank 0 reads the reference directory and verifies the result. `--gpus` lists the GPUs that the rank uses on each node. On nodes with several GPUs, list them all, for example `--gpus 0 1 2 3`. `--num-instances` counts across all ranks and defaults to the total GPU count, and `--num-threads` is per rank.
+Every rank runs the same command, and `--cluster` makes it join the ranks that the launcher started. The runner needs the multi-gpu plans. With `--input-location file`, every node needs the same NVCOMP-Parquet files under the same path, for example on its local NVMe drive. Each rank scans only its share of the row groups, but the share depends on the number of ranks, so every node keeps the whole dataset. Only rank 0 reads the reference directory and verifies the result. `--gpus` lists the GPUs that the rank uses on each node. On nodes with several GPUs, list them all, for example `--gpus 0 1 2 3`. `--num-instances` counts across all ranks and defaults to the total GPU count, and `--num-threads` is per rank.
 
 This runs Q4 at scale factor 1000 on four AWS nodes with one GPU each, connected by EFA:
 
@@ -140,6 +152,12 @@ File input reads each rank's row groups from disk on every run. The I/O cache ke
 `--nixl-backends` names the NIXL backends that every rank initializes, `UCX` by default. On AWS EFA, use `LIBFABRIC`, which needs NIXL built with `--libfabric /opt/amazon/efa`. The conda environment ships its own `libibverbs` and `libefa`, so `LD_PRELOAD` makes every rank load the system's copies, which the EFA installer's libfabric was built against. The rank on `localhost` inherits the launcher's shell environment, while the ranks reached over ssh start from a login shell. `env -u UCX_TLS` runs on every rank and removes a `UCX_TLS` that the launcher's shell exported, for example for the local testing described below. Adding `--env NIXL_LOG_LEVEL=INFO` makes NIXL log which backends it loads, which helps when ranks fail to connect.
 
 On nodes connected by InfiniBand or plain Ethernet, keep the default `UCX` backend and drop `LD_PRELOAD` and `env -u UCX_TLS`. UCX reads its own variables, such as `UCX_TLS`, which `--env UCX_TLS=...` sets on every rank. On a node whose locked-memory limit is too low for InfiniBand, `UCX_TLS=tcp,cuda_copy,cuda_ipc,self` keeps UCX off it.
+
+### Host Input Across Ranks
+
+Use `--cluster --input-location host` to load ordinary Parquet into CPU memory before query compilation and timing. Every rank reads the same file metadata but loads only its row groups, assigned by their index modulo the rank count. Host partitions rotate over the selected GPUs’ nearby NUMA nodes. The runner prints each rank's loaded rows, partitions, and stored bytes per table. Both `--compression plain` and `compressed` are supported by this path; cross-node exchanges deliver plain dense values, while local input retains its configured encoding. Dictionary maintenance stays rank-local, so cluster Q16 groups by string values rather than dictionary IDs.
+
+Build the Python extension with `DBCOMPILER_ENABLE_NIXL=ON`. Host input does not require NVCOMP-Parquet conversion or `DBCOMPILER_ENABLE_PARQUET`. Input stays in host memory, but decoding during loading and query intermediate results still need GPU memory. `--scan-chunk-rows` limits loading chunks by row count, with one oversized row group permitted. Whole-stage exchange output is retained; spilling is not implemented.
 
 ### Testing on One Machine
 

@@ -39,8 +39,8 @@ namespace dbcompiler {
  * decides how a publication prepares a chunk before recording it. When any receiver of a chunk
  * copies, the publication rejects position lists and compacts borrowed string characters, so the
  * copy moves only the chunk's own rows. This holds for a receiver in another process too. Its
- * chunks are recorded like any other, and take_remote_bound() hands them to the owner, which
- * delivers them.
+ * chunks are staged into the runtime pools if they reference unregistered storage, preserving
+ * their source-row coordinates. take_remote_bound() hands them to the owner for delivery.
  *
  * Calls to make_publication(), claim(), and take_remote_bound(), and the destruction of
  * publications, must not run concurrently with one another. Publications must be destroyed before

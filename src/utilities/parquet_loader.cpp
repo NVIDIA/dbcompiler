@@ -24,6 +24,8 @@
 #include <dbcompiler/utilities/cpu_affinity.hpp>
 #include <dbcompiler/utilities/device.hpp>
 #include <dbcompiler/utilities/parquet_loader.hpp>
+#include <dbcompiler/utilities/fingerprint.hpp>
+#include <dbcompiler/runtime/cluster_control_plane.hpp>
 
 #include <cudf/column/column.hpp>
 #include <cudf/column/column_view.hpp>
@@ -39,6 +41,8 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <exception>
+#include <filesystem>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -114,17 +118,20 @@ std::vector<std::vector<std::size_t>> run_metadata_pre_pass(
   return row_group_row_counts;
 }
 
-// Groups contiguous parquet row groups into load chunks that stay under the soft row limit when
-// possible. A single row group larger than the limit remains its own chunk so row groups are never
-// split.
+// Groups parquet row groups assigned to this rank in input order into load chunks that stay under
+// the soft row limit when possible. A single row group larger than the limit remains its own chunk
+// so row groups are never split.
 std::vector<ChunkDescriptor> build_chunk_descriptors(
-  std::vector<std::vector<std::size_t>> const& row_group_row_counts, std::size_t soft_row_limit)
+  std::vector<std::vector<std::size_t>> const& row_group_row_counts, std::size_t soft_row_limit,
+  std::size_t rank, std::size_t world_size)
 {
   std::vector<ChunkDescriptor> chunks;
   ChunkDescriptor current;
+  std::size_t global_row_group = 0;
   for (std::size_t file_idx = 0; file_idx < row_group_row_counts.size(); ++file_idx) {
     for (std::size_t row_group_idx = 0; row_group_idx < row_group_row_counts[file_idx].size();
          ++row_group_idx) {
+      if (global_row_group++ % world_size != rank) { continue; }
       auto const next_rows = row_group_row_counts[file_idx][row_group_idx];
       if (!current.row_groups.empty() && current.num_rows + next_rows > soft_row_limit) {
         chunks.push_back(std::move(current));
@@ -386,7 +393,9 @@ void load_parquet_to_catalog(Catalog& catalog,
                              std::vector<std::string> const& parquet_paths,
                              std::vector<std::string> const& column_names,
                              std::size_t soft_row_limit,
-                             std::span<ParquetLoadDestination const> destinations)
+                             std::span<ParquetLoadDestination const> destinations,
+                             ClusterControlPlane* shard_cluster)
+try
 {
   DBCOMPILER_EXPECTS(!destinations.empty(), "Parquet loading requires at least one destination");
   for (std::size_t destination_idx = 0; destination_idx < destinations.size(); ++destination_idx) {
@@ -411,7 +420,37 @@ void load_parquet_to_catalog(Catalog& catalog,
                      "schema's column count");
 
   auto const row_group_row_counts = run_metadata_pre_pass(parquet_paths, column_names, schema);
-  auto const chunks               = build_chunk_descriptors(row_group_row_counts, soft_row_limit);
+  if (shard_cluster != nullptr) {
+    Fingerprint fingerprint;
+    fingerprint.add(table_name);
+    fingerprint.add(parquet_paths);
+    fingerprint.add(column_names);
+    fingerprint.add(soft_row_limit);
+    for (auto const& column : schema) {
+      fingerprint.add(column.name);
+      fingerprint.add(column.type);
+      fingerprint.add(column.encoding.value_spec->serialize());
+      fingerprint.add(column.encoding.has_pos_list);
+      fingerprint.add(column.encoding.pos_list_spec->serialize());
+    }
+    for (std::size_t file_idx = 0; file_idx < parquet_paths.size(); ++file_idx) {
+      fingerprint.add(std::filesystem::file_size(parquet_paths[file_idx]));
+      fingerprint.add(row_group_row_counts[file_idx]);
+    }
+    std::uint64_t const hash = fingerprint.value();
+    auto const bytes = std::as_bytes(std::span{&hash, 1});
+    ClusterPayload const payload{bytes.begin(), bytes.end()};
+    auto const incoming = shard_cluster->barrier(
+      std::vector<ClusterPayload>(shard_cluster->world_size(), payload));
+    for (auto const& peer : incoming) {
+      DBCOMPILER_EXPECTS(peer == payload,
+                         "Sharded Parquet load differs between ranks: " + table_name,
+                         ClusterError);
+    }
+  }
+  std::size_t const rank = shard_cluster == nullptr ? 0 : shard_cluster->rank();
+  std::size_t const world_size = shard_cluster == nullptr ? 1 : shard_cluster->world_size();
+  auto const chunks = build_chunk_descriptors(row_group_row_counts, soft_row_limit, rank, world_size);
 
   std::size_t partition_count    = catalog.get_partitions(table_name).size();
   MachineTopology const topology = MachineTopology::discover();
@@ -442,6 +481,9 @@ void load_parquet_to_catalog(Catalog& catalog,
       throw;
     }
   }
+} catch (std::exception const& error) {
+  if (shard_cluster != nullptr) { shard_cluster->abort(error.what()); }
+  throw;
 }
 
 }  // namespace dbcompiler

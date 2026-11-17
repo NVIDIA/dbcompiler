@@ -810,7 +810,7 @@ class LoweringContext {
    * @param[in] catalog Catalog whose registered schemas are used while lowering table scans; must
    *                    outlive this context.
    */
-  LoweringContext(Catalog const& catalog, ExchangeLayout exchange_layout);
+  LoweringContext(Catalog const& catalog, ExchangeLayout exchange_layout, bool multi_node);
 
   /**
    * @brief Recursively lowers a plan subtree.
@@ -964,13 +964,16 @@ class LoweringContext {
 
   Catalog const& catalog_;
   ExchangeLayout exchange_layout_;
+  bool multi_node_;
   PhysicalPipelineBuilder pipeline_builder_;
   std::unordered_map<ReusableMaterializeNode const*, ReusableMaterialization>
     reusable_materializations_;
 };
 
-LoweringContext::LoweringContext(Catalog const& catalog, ExchangeLayout exchange_layout)
-  : catalog_{catalog}, exchange_layout_{exchange_layout}
+LoweringContext::LoweringContext(Catalog const& catalog,
+                                 ExchangeLayout exchange_layout,
+                                 bool multi_node)
+  : catalog_{catalog}, exchange_layout_{exchange_layout}, multi_node_{multi_node}
 {
 }
 
@@ -1129,12 +1132,15 @@ LoweredPlan LoweringContext::lower_broadcast_or_gather(PlanNode const& child,
     // table, and a copying receiver would copy that storage once per chunk. Resolving the lists
     // here lets each chunk carry only its own rows. It must happen in lowering rather than in the
     // exchange because receivers' kernels are compiled for the shape recorded below. Compressed
-    // values without a position list are already per chunk, so they keep their encoding.
+    // values without a position list stay encoded within one process. Remote exchanges need plain
+    // values, so multi-node lowering decodes those streams too.
     std::vector<MaterializeRequest> requests;
     for (SizeType column_idx = 0; column_idx < input.columns.size(); ++column_idx) {
-      if (!input.columns[column_idx].has_pos_list) { continue; }
+      if (!multi_node_ && !input.columns[column_idx].has_pos_list) { continue; }
       requests.push_back(MaterializeRequest{
-        column_idx, MaterializationTarget{AccessClass::sequential, RowLayout::dense}});
+        column_idx,
+        MaterializationTarget{multi_node_ ? AccessClass::plain : AccessClass::sequential,
+                              RowLayout::dense}});
     }
     materialize_if_needed(
       input, requests, mode == BroadcastGatherMode::broadcast ? "broadcast" : "gather");
@@ -3027,14 +3033,14 @@ LoweredPlan LoweringContext::lower_sort(SortNode const& sort)
 
 }  // namespace
 
-PlanLowering::PlanLowering(Catalog const& catalog, ExchangeLayout exchange_layout)
-  : catalog_{catalog}, exchange_layout_{exchange_layout}
+PlanLowering::PlanLowering(Catalog const& catalog, ExchangeLayout exchange_layout, bool multi_node)
+  : catalog_{catalog}, exchange_layout_{exchange_layout}, multi_node_{multi_node}
 {
 }
 
 std::vector<Pipeline> PlanLowering::lower(PlanNode const& root) const
 {
-  LoweringContext lowering{catalog_, exchange_layout_};
+  LoweringContext lowering{catalog_, exchange_layout_, multi_node_};
   LoweredPlan output = lowering.lower(root);
   if (dynamic_cast<GatherNode const*>(&root) != nullptr) {
     output = lowering.collect_result(std::move(output));

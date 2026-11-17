@@ -22,6 +22,7 @@ if TYPE_CHECKING:
 def build_query(builder: tpch.QueryBuilder) -> tpch.Query:
     """Count distinct qualifying suppliers per brand, type, and size."""
     compressed = builder.compression == "compressed"
+    # Maintenance unifies IDs only inside one rank. Cluster grouping uses string values.
     supplier_scan = builder.scan("supplier", ["s_suppkey", "s_comment"])
     complaints = dbc.FilterNode(
         supplier_scan,
@@ -50,7 +51,7 @@ def build_query(builder: tpch.QueryBuilder) -> tpch.Query:
         & ~part_scan.column("p_type").starts_with("MEDIUM POLISHED"),
         preload_columns=["p_size"] if compressed else (),
     )
-    if compressed:
+    if compressed and not builder.multi_node:
         qualifying_parts = dbc.StringToIdNode(
             qualifying_parts, "part", ["p_brand", "p_type"]
         )
@@ -111,7 +112,7 @@ def build_query(builder: tpch.QueryBuilder) -> tpch.Query:
         aggregates=[dbc.sum(gathered.column("supplier_cnt")).alias("supplier_cnt")],
         strategy=dbc.GroupbyStrategy.GLOBAL_ONLY,
     )
-    if compressed:
+    if compressed and not builder.multi_node:
         supplier_counts = dbc.IdToStringNode(
             supplier_counts, "part", ["p_brand", "p_type"]
         )

@@ -429,6 +429,12 @@ class Session:
         rotation from the current partition count. Partition sizes still follow
         ``soft_row_limit``.
 
+        For host residency, a cluster Session loads only row groups whose global
+        index modulo world size equals its rank. Numbering spans the ordered files of this call.
+        Every rank must supply the same files, schema, projection and soft row limit. Empty shards
+        keep their registered schema. Supply shared input rather than rank-local file lists.
+        Non-cluster sessions and device residency load every supplied row group.
+
         Loading temporarily routes the selected GPUs' default RMM allocations through this
         session's pools, including cuDF reader scratch buffers. Defaults are restored on return
         or failure. Session loads are serialized. Other threads must not allocate through or

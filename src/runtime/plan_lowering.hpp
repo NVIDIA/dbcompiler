@@ -39,9 +39,11 @@ class PlanLowering {
    * @param[in] exchange_layout Column shape of the chunks that broadcast and gather deliver. With
    *                            the dense layout, lowering resolves position lists before each
    *                            broadcast and gather.
+   * @param[in] multi_node      Decode exchange output to plain values for remote transfers.
    */
   explicit PlanLowering(Catalog const& catalog,
-                        ExchangeLayout exchange_layout = ExchangeLayout::preserve);
+                        ExchangeLayout exchange_layout = ExchangeLayout::preserve,
+                        bool multi_node = false);
 
   /**
    * @brief Lowers `root` and returns complete pipelines in stable topological order.
@@ -51,6 +53,7 @@ class PlanLowering {
  private:
   Catalog const& catalog_;
   ExchangeLayout exchange_layout_;
+  bool multi_node_;
 };
 
 /**

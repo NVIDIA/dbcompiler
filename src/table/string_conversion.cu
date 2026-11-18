@@ -22,8 +22,7 @@
 
 #include <cub/block/block_reduce.cuh>
 #include <cub/block/block_scan.cuh>
-#include <thrust/execution_policy.h>
-#include <thrust/scan.h>
+#include <cub/device/device_scan.cuh>
 
 namespace dbcompiler {
 
@@ -31,6 +30,22 @@ namespace {
 
 constexpr int block_size    = 128;
 constexpr int max_grid_size = 10000;
+
+// Replaces `data` with its exclusive prefix sum, taking the scan's temporary storage from `mr`.
+template <typename T>
+void exclusive_sum_in_place(T* data,
+                            std::size_t count,
+                            cuda::stream_ref stream,
+                            rmm::device_async_resource_ref mr)
+{
+  auto const num_items      = static_cast<std::int64_t>(count);
+  std::size_t storage_bytes = 0;
+  DBCOMPILER_CUDA_TRY(
+    cub::DeviceScan::ExclusiveSum(nullptr, storage_bytes, data, data, num_items, stream.get()));
+  rmm::device_buffer storage(storage_bytes, stream, mr);
+  DBCOMPILER_CUDA_TRY(cub::DeviceScan::ExclusiveSum(
+    storage.data(), storage_bytes, data, data, num_items, stream.get()));
+}
 
 // The plan and scatter kernels below must use the same grid, the same per-block row ranges, and the
 // same null/inline/long classification, so the scatter's per-block BlockScan re-derives exactly the
@@ -463,10 +478,8 @@ ColumnContents convert_offsets_to_string_column(OffsetType const* d_offsets,
 
   DBCOMPILER_CUDA_TRY(cudaMemsetAsync(
     block_varlen_offsets.data() + grid_size, 0, sizeof(unsigned long long), stream.get()));
-  thrust::exclusive_scan(thrust::cuda::par_nosync.on(stream.get()),
-                         block_varlen_offsets.begin(),
-                         block_varlen_offsets.end(),
-                         block_varlen_offsets.begin());
+  exclusive_sum_in_place(
+    block_varlen_offsets.data(), static_cast<std::size_t>(grid_size) + 1, stream, mr);
 
   auto const varlen_bytes =
     static_cast<std::size_t>(block_varlen_offsets.element(grid_size, stream));
@@ -527,8 +540,7 @@ OffsetCharsBuffers convert_string_column_to_offsets(unsigned long long const* d_
     d_views, num_rows, offsets_ptr);
 
   // Exclusive scan to produce cumulative offsets[0..N].
-  thrust::exclusive_scan(
-    thrust::cuda::par_nosync.on(stream.get()), offsets_ptr, offsets_ptr + num_offsets, offsets_ptr);
+  exclusive_sum_in_place(offsets_ptr, num_offsets, stream, mr);
 
   // Read offsets[N] to get total chars size.
   OffsetType total_chars = 0;

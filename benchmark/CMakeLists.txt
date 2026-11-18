@@ -23,3 +23,6 @@ target_link_libraries(groupby_bench PRIVATE query_common)
 
 add_executable(join_benchmark join_benchmark.cu)
 target_link_libraries(join_benchmark PRIVATE dbcompiler)
+
+add_executable(parquet_page_decode_benchmark parquet_page_decode_benchmark.cu)
+target_link_libraries(parquet_page_decode_benchmark PRIVATE dbcompiler)

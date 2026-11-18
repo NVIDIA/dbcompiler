@@ -199,6 +199,12 @@ add_executable(delta_bitpack_test delta_bitpack_test.cpp)
 target_link_libraries(delta_bitpack_test PRIVATE dbcompiler GTest::gtest_main)
 gtest_discover_tests(delta_bitpack_test WORKING_DIRECTORY ${CMAKE_RUNTIME_OUTPUT_DIRECTORY})
 
+# Round trips the vanilla Parquet page encodings through the host reference encoders and the GPU
+# page decoders.
+add_executable(parquet_page_decode_test parquet_page_decode_test.cpp)
+target_link_libraries(parquet_page_decode_test PRIVATE dbcompiler GTest::gtest_main)
+gtest_discover_tests(parquet_page_decode_test WORKING_DIRECTORY ${CMAKE_RUNTIME_OUTPUT_DIRECTORY})
+
 # Pins the RLE wire format: the three-node shape, both streams' contents, and the zero-copy peel.
 add_executable(rle_test rle_test.cpp)
 target_link_libraries(rle_test PRIVATE dbcompiler GTest::gtest_main)

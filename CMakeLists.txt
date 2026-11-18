@@ -195,6 +195,8 @@ add_library(dbcompiler
   src/compression/materialization_plan.cpp
   src/compression/rle.cu
   src/io/io_cache.cpp
+  src/io/parquet_page_decode.cu
+  src/io/parquet_page_encode.cpp
   src/io/read.cpp
   src/ltoir_module.cpp
   src/operator/code_container.cpp

@@ -15,7 +15,12 @@
 
 #include <dbcompiler/error.hpp>
 #include <dbcompiler/runtime/cluster_runtime.hpp>
+#include <dbcompiler/runtime/fabric_memory_resource.hpp>
 #include <dbcompiler/runtime/gpu_runtime.hpp>
+
+#include <algorithm>
+#include <array>
+#include <iostream>
 
 #ifdef DBCOMPILER_ENABLE_NIXL
 #include <dbcompiler/runtime/nixl_transport.hpp>
@@ -36,7 +41,7 @@ namespace {
 /// Version of every message the ranks exchange: this hello blob, the stage barriers, and the
 /// chunk announcements those carry. Ranks compare it when they join, so a change to any of these
 /// layouts bumps it, and ranks built from sources with different layouts fail before any run.
-constexpr std::uint8_t cluster_protocol_version = 1;
+constexpr std::uint8_t cluster_protocol_version = 3;
 
 /// Lets the exchange hold a NIXL descriptor without depending on NIXL.
 struct NIXLRemoteDescriptor final : RemoteBufferDescriptor {
@@ -158,6 +163,14 @@ std::string gpu_model(GPURuntime const& runtime)
   return std::string{properties.name} + " (sm_" + std::to_string(properties.major) +
          std::to_string(properties.minor) + ")";
 }
+#else
+/// Rejects a cluster of several ranks in a build that cannot read other ranks' memory.
+[[noreturn]] void throw_without_nixl()
+{
+  throw NotImplementedError{
+    "A cluster of several ranks needs NIXL. Configure the build with "
+    "-DDBCOMPILER_ENABLE_NIXL=ON."};
+}
 #endif
 
 }  // namespace
@@ -168,6 +181,8 @@ struct ClusterRuntime::Impl {
   std::vector<std::shared_ptr<GPURuntime>> runtimes;
   std::unique_ptr<ClusterControlPlane> control_plane;
   std::unique_ptr<RemoteMemory> remote_memory;
+  SizeType num_threads = 1;
+  bool has_ucx         = false;
   mutable std::mutex run_mutex;
 };
 
@@ -175,59 +190,139 @@ ClusterRuntime::ClusterRuntime(std::unique_ptr<Impl> impl) : impl_{std::move(imp
 
 ClusterRuntime::~ClusterRuntime() = default;
 
-std::unique_ptr<ClusterRuntime> ClusterRuntime::join(
+std::unique_ptr<ClusterRuntime> ClusterRuntime::create(ClusterEnvironment const& environment,
+                                                       std::span<GPUDeviceId const> devices,
+                                                       GPURuntimeOptions const& gpu_options,
+                                                       ClusterRuntimeOptions const& options,
+                                                       NumaNodeRuntimeOptions const& host_options)
+{
+#ifndef DBCOMPILER_ENABLE_NIXL
+  // Fail before connecting, which would otherwise wait for the other ranks first.
+  if (environment.world_size > 1) { throw_without_nixl(); }
+#endif
+  std::array const requested{static_cast<std::byte>(gpu_options.pool_kind)};
+  auto control_plane = ClusterControlPlane::connect(environment, requested, options.control_plane);
+  try {
+    for (auto const& peer : control_plane->bootstrap_blobs()) {
+      DBCOMPILER_EXPECTS(peer == ClusterPayload(requested.begin(), requested.end()),
+                         "Cluster ranks must request the same GPU pool kind",
+                         ClusterError);
+    }
+    GPURuntimeOptions selected = gpu_options;
+    std::vector<std::shared_ptr<GPURuntime>> runtimes;
+    if (selected.pool_kind == DevicePoolKind::automatic) {
+      selected.pool_kind = DevicePoolKind::rmm_fabric;
+      bool available     = true;
+      try {
+        runtimes = GPURuntime::create_group(devices, selected, host_options);
+      } catch (FabricUnavailableError const& error) {
+        available = false;
+        std::cerr << "[dbcompiler] " << error.what() << '\n';
+      }
+      auto const votes      = control_plane->barrier(std::vector<ClusterPayload>(
+        environment.world_size, ClusterPayload{static_cast<std::byte>(available)}));
+      bool const use_fabric = std::all_of(votes.begin(), votes.end(), [](auto const& vote) {
+        return vote == ClusterPayload{std::byte{1}};
+      });
+      if (!use_fabric) {
+        runtimes.clear();
+        selected.pool_kind = DevicePoolKind::rmm;
+        runtimes           = GPURuntime::create_group(devices, selected, host_options);
+      }
+      std::cerr << "[dbcompiler] automatic cluster pool: "
+                << (use_fabric ? "rmm_fabric" : "rmm (FABRIC unavailable on at least one rank)")
+                << '\n';
+    } else {
+      runtimes = GPURuntime::create_group(devices, selected, host_options);
+    }
+    return join_connected(environment, std::move(runtimes), options, std::move(control_plane));
+  } catch (std::exception const& error) {
+    if (control_plane) { control_plane->abort(error.what()); }
+    throw;
+  }
+}
+
+std::unique_ptr<ClusterRuntime> ClusterRuntime::join_connected(
   ClusterEnvironment const& environment,
   std::vector<std::shared_ptr<GPURuntime>> runtimes,
-  ClusterRuntimeOptions const& options)
+  ClusterRuntimeOptions const& options,
+  std::unique_ptr<ClusterControlPlane> control_plane)
 {
-  DBCOMPILER_EXPECTS(!runtimes.empty(), "A cluster rank needs at least one GPU");
-  for (auto const& runtime : runtimes) {
-    DBCOMPILER_EXPECTS(runtime != nullptr, "A cluster rank needs non-null runtimes");
-  }
-  auto impl      = std::make_unique<Impl>();
-  impl->runtimes = std::move(runtimes);
-  if (environment.world_size == 1) {
-    impl->control_plane = ClusterControlPlane::single_rank();
-    return std::unique_ptr<ClusterRuntime>{new ClusterRuntime{std::move(impl)}};
-  }
-#ifdef DBCOMPILER_ENABLE_NIXL
-  DBCOMPILER_EXPECTS(!options.nixl_backends.empty(), "A cluster needs at least one NIXL backend");
-  Hello hello;
-  hello.nixl_backends = options.nixl_backends;
-  hello.agent_name    = "rank" + std::to_string(environment.rank);
-  auto agent = std::make_unique<NIXLAgent>(hello.agent_name, std::span{options.nixl_backends});
-  for (auto const& runtime : impl->runtimes) {
-    auto const pool = runtime->pool_allocation();
-    DBCOMPILER_EXPECTS(pool.has_value(),
-                       "A run across nodes registers each GPU's memory pool once, which needs the "
-                       "fixed-size pool. Create the runtimes with DevicePoolKind::rmm.");
-    hello.gpu_models.push_back(gpu_model(*runtime));
-    // Peers can read only memory registered before they load the metadata, so every pool is
-    // registered before the hello leaves.
-    agent->register_memory(pool->data(), pool->size(), MemoryLocation::device(runtime->device()));
-  }
-  hello.agent_metadata              = agent->local_metadata();
-  std::vector<std::byte> const blob = encode(hello);
-  impl->control_plane = ClusterControlPlane::connect(environment, blob, options.control_plane);
-  std::span<ClusterPayload const> const blobs = impl->control_plane->bootstrap_blobs();
-  for (int rank = 0; rank < environment.world_size; ++rank) {
-    if (rank == environment.rank) { continue; }
-    Hello const peer = decode(blobs[rank], rank);
-    require_same_shape(hello, peer, environment.rank, rank);
-    std::string const name = agent->load_remote_metadata(peer.agent_metadata);
-    if (name != peer.agent_name) {
-      throw ClusterError{"Rank " + std::to_string(rank) + " sent NIXL metadata of agent " + name +
-                         " instead of " + peer.agent_name};
+  // Keep the control plane alive until initialization errors have been sent to peers.
+  std::unique_ptr<Impl> impl;
+  try {
+    DBCOMPILER_EXPECTS(!runtimes.empty(), "A cluster rank needs at least one GPU");
+    for (auto const& runtime : runtimes) {
+      DBCOMPILER_EXPECTS(runtime != nullptr, "A cluster rank needs non-null runtimes");
     }
-  }
-  impl->remote_memory = std::make_unique<NIXLRemoteMemory>(std::move(agent));
-  return std::unique_ptr<ClusterRuntime>{new ClusterRuntime{std::move(impl)}};
+    impl           = std::make_unique<Impl>();
+    impl->runtimes = std::move(runtimes);
+    DBCOMPILER_EXPECTS(control_plane != nullptr, "Cluster initialization needs a control plane");
+    impl->control_plane = std::move(control_plane);
+    impl->num_threads = options.num_threads.value_or(static_cast<SizeType>(impl->runtimes.size()));
+    DBCOMPILER_EXPECTS(
+      impl->num_threads >= impl->runtimes.size(),
+      "ClusterRuntimeOptions::num_threads must provide at least one thread per GPU");
+    if (environment.world_size == 1) {
+      return std::unique_ptr<ClusterRuntime>{new ClusterRuntime{std::move(impl)}};
+    }
+#ifdef DBCOMPILER_ENABLE_NIXL
+    DBCOMPILER_EXPECTS(!options.nixl_backends.empty(), "A cluster needs at least one NIXL backend");
+    impl->has_ucx = std::find(options.nixl_backends.begin(), options.nixl_backends.end(), "UCX") !=
+                    options.nixl_backends.end();
+    Hello hello;
+    hello.nixl_backends = options.nixl_backends;
+    hello.agent_name    = "rank" + std::to_string(environment.rank);
+    // UCX gets one communication worker per execution thread. The workers are created once here,
+    // because replacing the agent later would register every pool again.
+    auto agent = std::make_unique<NIXLAgent>(
+      hello.agent_name, std::span{options.nixl_backends}, impl->num_threads);
+    for (auto const& runtime : impl->runtimes) {
+      auto const pool = runtime->pool_allocation();
+      DBCOMPILER_EXPECTS(
+        pool.has_value(),
+        "A run across nodes registers each GPU's memory pool once, which needs the "
+        "fixed-size pool. Use DevicePoolKind::rmm or DevicePoolKind::rmm_fabric.");
+      hello.gpu_models.push_back(gpu_model(*runtime));
+      // Peers can read only memory registered before they load the metadata, so every pool is
+      // registered before the hello leaves.
+      agent->register_memory(pool->data(), pool->size(), MemoryLocation::device(runtime->device()));
+    }
+    hello.agent_metadata              = agent->local_metadata();
+    std::vector<std::byte> const blob = encode(hello);
+    std::vector<ClusterPayload> const blobs =
+      impl->control_plane->barrier(std::vector<ClusterPayload>(environment.world_size, blob));
+    for (int rank = 0; rank < environment.world_size; ++rank) {
+      if (rank == environment.rank) { continue; }
+      Hello const peer = decode(blobs[rank], rank);
+      require_same_shape(hello, peer, environment.rank, rank);
+      std::string const name = agent->load_remote_metadata(peer.agent_metadata);
+      if (name != peer.agent_name) {
+        throw ClusterError{"Rank " + std::to_string(rank) + " sent NIXL metadata of agent " + name +
+                           " instead of " + peer.agent_name};
+      }
+    }
+    impl->remote_memory = std::make_unique<NIXLRemoteMemory>(std::move(agent));
+    return std::unique_ptr<ClusterRuntime>{new ClusterRuntime{std::move(impl)}};
 #else
-  (void)options;
-  throw NotImplementedError{
-    "A cluster of several ranks needs NIXL. Configure the build with "
-    "-DDBCOMPILER_ENABLE_NIXL=ON."};
+    (void)options;
+    throw_without_nixl();
 #endif
+  } catch (std::exception const& error) {
+    if (impl && impl->control_plane) {
+      impl->control_plane->abort(error.what());
+    } else if (control_plane) {
+      control_plane->abort(error.what());
+    }
+    throw;
+  } catch (...) {
+    if (impl && impl->control_plane) {
+      impl->control_plane->abort("Unknown exception during cluster initialization");
+    } else if (control_plane) {
+      control_plane->abort("Unknown exception during cluster initialization");
+    }
+    throw;
+  }
 }
 
 int ClusterRuntime::rank() const { return impl_->control_plane->rank(); }
@@ -237,9 +332,22 @@ int ClusterRuntime::world_size() const { return impl_->control_plane->world_size
 std::span<std::shared_ptr<GPURuntime> const> ClusterRuntime::runtimes() const
 { return impl_->runtimes; }
 
+SizeType ClusterRuntime::num_threads() const { return impl_->num_threads; }
+
 ClusterControlPlane& ClusterRuntime::control_plane() const { return *impl_->control_plane; }
 
 RemoteMemory const* ClusterRuntime::remote_memory() const { return impl_->remote_memory.get(); }
+
+void ClusterRuntime::warn_if_run_exceeds_threads(SizeType num_threads) const
+{
+  if (!impl_->has_ucx || num_threads <= impl_->num_threads) { return; }
+  std::cerr << "[dbcompiler] rank " << rank() << ": this run uses " << num_threads
+            << " execution threads, but the cluster created UCX communication workers for "
+            << impl_->num_threads
+            << ". The extra threads share workers, so their reads from other ranks may be slower. "
+               "Create the session or cluster with num_threads="
+            << num_threads << " to avoid this.\n";
+}
 
 std::unique_lock<std::mutex> ClusterRuntime::acquire_run() const
 { return std::unique_lock{impl_->run_mutex}; }

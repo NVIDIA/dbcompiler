@@ -206,9 +206,10 @@ class CompiledQuery:
         chunk per appended partition, and file-backed tables emit one chunk per Parquet row group.
 
         Args:
-            num_threads: Total execution threads, including the caller. Defaults to one per
-                selected GPU and must provide at least that many. Library helper threads are
-                outside this budget.
+            num_threads: Total execution threads, including the caller. Defaults to the
+                session's ``num_threads``, or to one per selected GPU when the session sets none.
+                Must provide at least one per selected GPU. Library helper threads are outside
+                this budget.
             gpu: Select one enabled CUDA device. Cannot be combined with gpus.
             gpus: Ordered enabled GPU selection. Instances and workers map to it round-robin.
                 Omitting both gpu and gpus selects the session's first GPU for compatibility.
@@ -230,9 +231,11 @@ class CompiledQuery:
         In a session with a :class:`Cluster` of several ranks, every rank must call this with the
         same arguments. The query runs on every rank's GPUs, so ``gpu`` and ``gpus`` must be
         ``None``. ``num_instances`` and ``num_hash_partitions`` count across all ranks and default
-        to the total GPU count, while ``num_threads`` is this rank's budget. Each rank scans its
-        own share of a file-backed table's row groups, and all of an in-memory table that it
-        loaded itself. If any rank fails, every rank raises.
+        to the total GPU count, while ``num_threads`` is this rank's budget. A run with more
+        threads than the session's ``num_threads`` prints a warning, because its extra threads
+        share UCX communication workers. Each rank scans its own share of a file-backed table's
+        row groups, and all of an in-memory table that it loaded itself. If any rank fails, every
+        rank raises.
 
         Returns:
             A handle to the GPU-resident result table, or ``None`` on every rank of a cluster
@@ -295,6 +298,7 @@ class Session:
         pool_kind: DevicePoolKind = DevicePoolKind.AUTOMATIC,
         gpus: Iterable[int] | None = None,
         compile_threads: int | None = None,
+        num_threads: int | None = None,
         cluster: Cluster | None = None,
     ):
         """Configure the device-memory pool and input-cache budget.
@@ -306,20 +310,31 @@ class Session:
                 cached for :class:`~dbcompiler.plan.TableScanNode`. Set to 0 to disable caching.
                 Pinned entries cannot be evicted, so this value must leave enough pool capacity for
                 query scratch.
-            pool_kind: Allocator behind each GPU's pool. ``RMM`` uses RMM's
+            pool_kind: Allocator behind each GPU's pool. ``RMM_FABRIC`` uses exportable CUDA VMM
+                memory and requires FABRIC support and IMEX authorization. ``RMM`` uses RMM's
                 ``pool_memory_resource``, and ``CUDA_ASYNC`` uses a CUDA stream-ordered memory pool.
-                ``AUTOMATIC`` selects ``RMM`` when ``device_cache_percent_of_pool`` is zero and
-                ``CUDA_ASYNC`` otherwise.
+                With a cluster, ``AUTOMATIC`` tries ``RMM_FABRIC`` and falls back to ``RMM`` on all
+                ranks if any selected GPU lacks FABRIC support or authorization. It does not
+                check NVLink connectivity or fall back on out-of-memory errors. Without a cluster,
+                it selects ``RMM`` when ``device_cache_percent_of_pool`` is zero and ``CUDA_ASYNC``
+                otherwise.
             gpus: Identical CUDA devices to enable, with mutual peer capability. Defaults to the
                 current device. Budgets apply separately to each GPU. Compilation links once and
                 prepares the same binary on every enabled GPU.
             compile_threads: Maximum number of host threads that compile and link this session's
                 plans. Every pending compilation of the session shares them. Defaults to one per
                 hardware thread.
+            num_threads: Execution threads that each query uses, including the caller, unless
+                :meth:`CompiledQuery.execute` chooses another count. Must provide at least one
+                per enabled GPU. Without a cluster, or with a cluster of one rank, it defaults to
+                one per GPU that each run selects. In a cluster of several ranks, every run uses
+                all enabled GPUs, so it defaults to one per enabled GPU. Such a session also creates
+                one UCX communication worker per thread when it joins, so that threads read from
+                other ranks without waiting for the lock.
             cluster: Runs every query across the ranks of a multi-node cluster, with ``gpus`` as
                 this rank's GPUs. Creating the session joins the other ranks, which must create
                 their sessions with the same GPU count and NIXL backends. A cluster of several
-                ranks needs ``pool_kind=DevicePoolKind.RMM``, because each GPU's pool is registered
+                ranks needs a fixed ``RMM`` or ``RMM_FABRIC`` pool, because each GPU's pool is registered
                 for network reads once, and a build with NIXL. Queries compile for several nodes,
                 which makes their exchange layout ``"dense"``.
         """
@@ -329,6 +344,12 @@ class Session:
             raise TypeError("compile_threads must be a positive integer or None")
         if compile_threads is not None and compile_threads <= 0:
             raise ValueError("compile_threads must be a positive integer or None")
+        if isinstance(num_threads, bool) or (
+            num_threads is not None and not isinstance(num_threads, int)
+        ):
+            raise TypeError("num_threads must be a positive integer or None")
+        if num_threads is not None and num_threads <= 0:
+            raise ValueError("num_threads must be a positive integer or None")
         if not isinstance(pool_kind, DevicePoolKind):
             raise TypeError("pool_kind must be a DevicePoolKind")
         self._cluster = cluster
@@ -338,6 +359,7 @@ class Session:
             pool_kind,
             None if gpus is None else list(gpus),
             0 if compile_threads is None else compile_threads,
+            num_threads,
             None if cluster is None else cluster._join_request(),
         )
 
@@ -429,11 +451,13 @@ class Session:
         rotation from the current partition count. Partition sizes still follow
         ``soft_row_limit``.
 
-        For host residency, a cluster Session loads only row groups whose global
-        index modulo world size equals its rank. Numbering spans the ordered files of this call.
-        Every rank must supply the same files, schema, projection and soft row limit. Empty shards
-        keep their registered schema. Supply shared input rather than rank-local file lists.
-        Non-cluster sessions and device residency load every supplied row group.
+        For host residency, each rank of a cluster Session loads one consecutive run of the row
+        groups, numbered across the ordered files of this call. The runs are balanced by row
+        count, so each rank's rows are within one row group of an even split, and data stored in
+        key order keeps contiguous keys on every rank. Every rank must supply the same files,
+        schema, projection and soft row limit. Empty shards keep their registered schema. Supply
+        shared input rather than rank-local file lists. Non-cluster sessions and device residency
+        load every supplied row group.
 
         Loading temporarily routes the selected GPUs' default RMM allocations through this
         session's pools, including cuDF reader scratch buffers. Defaults are restored on return

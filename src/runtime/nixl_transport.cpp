@@ -16,6 +16,7 @@
 #include <nixl.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -23,6 +24,7 @@
 #include <exception>
 #include <iterator>
 #include <mutex>
+#include <numeric>
 #include <optional>
 #include <shared_mutex>
 #include <thread>
@@ -149,7 +151,10 @@ bool NIXLBufferDescriptor::operator==(NIXLBufferDescriptor const& other) const
 }
 
 struct NIXLAgent::Impl {
-  explicit Impl(std::string agent_name) : name{std::move(agent_name)}, agent{name, agent_config()}
+  explicit Impl(std::string agent_name, std::size_t num_workers)
+    : name{std::move(agent_name)},
+      agent{name, agent_config()},
+      unfinished_batches_per_worker(num_workers, 0)
   {
   }
 
@@ -159,9 +164,83 @@ struct NIXLAgent::Impl {
   mutable std::shared_mutex mutex;
   std::vector<RegisteredRange> registered;
   std::vector<std::string> remote_agents;
+  bool has_ucx = false;
+  // The number of unfinished read batches assigned to each UCX worker, indexed by worker and
+  // guarded by worker_mutex. A batch stays unfinished until this code observes that all of its
+  // reads have finished. With UCX, each new batch is assigned to the worker with the lowest count.
+  // Every backend keeps the counts, so that the destructor can detect batches still in flight.
+  std::mutex worker_mutex;
+  std::vector<std::size_t> unfinished_batches_per_worker;
 };
 
 namespace {
+/**
+ * One read batch's claim on a UCX worker. A new batch takes the worker that the fewest batches
+ * hold, so concurrent batches use different workers whichever threads post them, and share only
+ * when there are more batches than workers. Other backends ignore the worker, but the claim still
+ * records that the batch has reads that nobody has seen finish.
+ */
+class WorkerLease {
+ public:
+  WorkerLease(std::mutex& mutex, std::vector<std::size_t>& unfinished_batches_per_worker)
+    : mutex_{mutex}, unfinished_batches_per_worker_{unfinished_batches_per_worker}
+  {
+    std::lock_guard const lock{mutex_};
+    auto const least = std::min_element(unfinished_batches_per_worker_.begin(),
+                                        unfinished_batches_per_worker_.end());
+    ++*least;
+    worker_ =
+      static_cast<std::size_t>(std::distance(unfinished_batches_per_worker_.begin(), least));
+  }
+  ~WorkerLease()
+  {
+    std::lock_guard const lock{mutex_};
+    --unfinished_batches_per_worker_[worker_];
+  }
+  WorkerLease(WorkerLease const&)            = delete;
+  WorkerLease& operator=(WorkerLease const&) = delete;
+
+  [[nodiscard]] std::size_t worker() const { return worker_; }
+
+ private:
+  std::mutex& mutex_;
+  std::vector<std::size_t>& unfinished_batches_per_worker_;
+  std::size_t worker_ = 0;
+};
+
+/**
+ * A read batch's worker lease, held until every request of the batch has finished. Each request
+ * reports its own finish, so the worker is released by whichever observer sees the last one
+ * finish: wait(), status(), or the completion's destructor. A completion that was waited for then
+ * no longer refers to the agent, and a finished batch no longer counts against its worker.
+ */
+class BatchLease {
+ public:
+  BatchLease(std::mutex& mutex, std::vector<std::size_t>& unfinished_batches_per_worker)
+    : lease_{std::in_place, mutex, unfinished_batches_per_worker}
+  {
+  }
+
+  [[nodiscard]] std::size_t worker() const { return lease_->worker(); }
+
+  /// Sets how many requests must finish, before any of them is posted. Zero releases the lease.
+  void expect(std::size_t num_requests)
+  {
+    unfinished_.store(num_requests, std::memory_order_relaxed);
+    if (num_requests == 0) { lease_.reset(); }
+  }
+
+  /// Called once by each request when it finishes. The last call releases the lease.
+  void finish_one()
+  {
+    if (unfinished_.fetch_sub(1, std::memory_order_acq_rel) == 1) { lease_.reset(); }
+  }
+
+ private:
+  std::optional<WorkerLease> lease_;
+  std::atomic<std::size_t> unfinished_{0};
+};
+
 /**
  * One NIXL read request, from its creation until it is released. Every copy of the completion that
  * covers the read shares it. A posted request is released by whichever observer first sees it
@@ -169,11 +248,11 @@ namespace {
  * request that is still in flight when the last owner drops it is waited for first, because NIXL
  * cancels an active request on release. The agent must outlive every request that is unfinished
  * or unreleased, which the caller of NIXLAgent::read_async guarantees by waiting for the
- * completion or destroying it before the agent.
+ * completion or destroying it before the agent. The batch must outlive the request.
  */
 class ReadRequest {
  public:
-  explicit ReadRequest(nixlAgent& agent) : agent_{agent} {}
+  ReadRequest(nixlAgent& agent, BatchLease& batch) : agent_{agent}, batch_{batch} {}
   ~ReadRequest()
   {
     if (posted_) { drain(); }
@@ -185,10 +264,11 @@ class ReadRequest {
   /// Creates the native request. NIXL checks both sides against registered memory here.
   void create(nixl_xfer_dlist_t const& local_descriptors,
               nixl_xfer_dlist_t const& remote_descriptors,
-              std::string const& peer)
+              std::string const& peer,
+              nixl_opt_args_t const& options)
   {
-    nixl_status_t const status =
-      native().createXferReq(NIXL_READ, local_descriptors, remote_descriptors, peer, request_);
+    nixl_status_t const status = native().createXferReq(
+      NIXL_READ, local_descriptors, remote_descriptors, peer, request_, &options);
     if (status != NIXL_SUCCESS) {
       request_ = nullptr;
       throw nixl_failure(status, "read request from agent " + peer);
@@ -247,7 +327,8 @@ class ReadRequest {
  private:
   nixlAgent& native() const { return agent_; }
 
-  /// Records the final status of a posted read and releases its request. Requires mutex_.
+  /// Records the final status of a posted read, releases its request, and reports the finish to
+  /// the batch. Requires mutex_.
   void finish(nixl_status_t status)
   {
     if (status == NIXL_SUCCESS) {
@@ -257,6 +338,7 @@ class ReadRequest {
       failure_ = std::make_exception_ptr(nixl_failure(status, "read"));
     }
     release();
+    batch_.finish_one();
   }
 
   /// Releases the request. It must not be active.
@@ -267,6 +349,7 @@ class ReadRequest {
   }
 
   nixlAgent& agent_;
+  BatchLease& batch_;
   std::mutex mutex_;
   nixlXferReqH* request_ = nullptr;
   std::string peer_;
@@ -294,6 +377,13 @@ void wait_for_all(ReadRequests const& reads)
 }  // namespace
 
 struct NIXLCompletion::Reads {
+  Reads(std::mutex& worker_mutex, std::vector<std::size_t>& unfinished_batches_per_worker)
+    : lease{worker_mutex, unfinished_batches_per_worker}
+  {
+  }
+
+  // Declared first so that it outlives the requests below, which report to it as they finish.
+  BatchLease lease;
   ReadRequests requests;
 };
 
@@ -310,15 +400,23 @@ NIXLReadStatus NIXLCompletion::status() const
 
 void NIXLCompletion::wait() const { wait_for_all(reads_->requests); }
 
-NIXLAgent::NIXLAgent(std::string name, std::span<std::string const> backends)
-  : impl_{std::make_unique<Impl>(std::move(name))}
+NIXLAgent::NIXLAgent(std::string name,
+                     std::span<std::string const> backends,
+                     std::size_t num_ucx_workers)
+  : impl_{std::make_unique<Impl>(std::move(name), num_ucx_workers)}
 {
+  DBCOMPILER_EXPECTS(num_ucx_workers > 0, "NIXLAgent requires at least one UCX worker");
   DBCOMPILER_EXPECTS(!backends.empty(), "NIXLAgent requires at least one backend");
   for (std::string const& backend : backends) {
     nixl_b_params_t parameters;
     nixl_mem_list_t memory_types;
     check_nixl(impl_->agent.getPluginParams(backend, memory_types, parameters),
                "lookup of backend " + backend);
+    // Read batches that share a UCX worker take turns posting and progressing.
+    if (backend == "UCX") {
+      parameters["num_workers"] = std::to_string(num_ucx_workers);
+      impl_->has_ucx            = true;
+    }
     nixlBackendH* handle = nullptr;
     check_nixl(impl_->agent.createBackend(backend, parameters, handle),
                "initialization of backend " + backend);
@@ -327,6 +425,27 @@ NIXLAgent::NIXLAgent(std::string name, std::span<std::string const> backends)
 
 NIXLAgent::~NIXLAgent()
 {
+  // A batch holds its lease until every one of its reads has been seen to finish. Until then its
+  // completion still polls through this agent, and its reads may still be writing into memory that
+  // is about to be deregistered. Continuing would corrupt memory later, so the caller's mistake is
+  // reported here instead.
+  std::size_t unfinished_batches = 0;
+  {
+    std::lock_guard const lock{impl_->worker_mutex};
+    unfinished_batches = std::accumulate(impl_->unfinished_batches_per_worker.begin(),
+                                         impl_->unfinished_batches_per_worker.end(),
+                                         std::size_t{0});
+  }
+  if (unfinished_batches > 0) {
+    std::fprintf(stderr,
+                 "[dbcompiler] NIXL agent %s was destroyed while %zu of its read completions had "
+                 "been neither waited for nor destroyed. Aborting, because their reads still use "
+                 "the agent. Wait for or destroy each completion before the agent.\n",
+                 impl_->name.c_str(),
+                 unfinished_batches);
+    std::abort();
+  }
+
   // A destructor cannot report failures, and one failure must not skip the remaining cleanup.
   for (std::string const& remote_agent : impl_->remote_agents) {
     static_cast<void>(impl_->agent.invalidateRemoteMD(remote_agent));
@@ -472,12 +591,22 @@ NIXLCompletion NIXLAgent::read_async(std::span<NIXLRead const> reads) const
   // request before posting any rejects a bad descriptor before data moves. If creating throws, the
   // requests created so far release themselves. Posting never throws, because a failed post
   // aborts the process.
-  auto posted = std::make_shared<NIXLCompletion::Reads>();
+  // The batch names its leased UCX worker. Leaving the choice to NIXL would bind each thread to a
+  // worker, cached by the engine's address, which a later agent can reuse.
+  auto posted = std::make_shared<NIXLCompletion::Reads>(impl_->worker_mutex,
+                                                        impl_->unfinished_batches_per_worker);
+  nixl_opt_args_t options{};
+  if (impl_->has_ucx) {
+    options.customParam = "worker_id=" + std::to_string(posted->lease.worker());
+  }
   posted->requests.reserve(groups.size());
   for (ReadGroup const& group : groups) {
-    posted->requests.push_back(std::make_shared<ReadRequest>(impl_->agent));
-    posted->requests.back()->create(group.local_descriptors, group.remote_descriptors, *group.peer);
+    posted->requests.push_back(std::make_shared<ReadRequest>(impl_->agent, posted->lease));
+    posted->requests.back()->create(
+      group.local_descriptors, group.remote_descriptors, *group.peer, options);
   }
+  // A request can finish while it is being posted, so the count is set before the first post.
+  posted->lease.expect(posted->requests.size());
   for (std::shared_ptr<ReadRequest> const& request : posted->requests) {
     request->post();
   }

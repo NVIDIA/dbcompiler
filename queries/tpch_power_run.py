@@ -223,9 +223,7 @@ def _load_compressed_host_inputs(
 ) -> float:
     load_start = time.perf_counter()
     for query_input in inputs:
-        parquet_path = dataset_dir / f"{query_input.table_name}.parquet"
-        if not parquet_path.is_file():
-            raise FileNotFoundError(f"TPC-H input file does not exist: {parquet_path}")
+        parquet_paths = tpch.table_parquet_paths(dataset_dir, query_input.table_name)
         print(
             f"loading table={query_input.table_name} columns={len(query_input.columns)}",
             flush=True,
@@ -234,7 +232,7 @@ def _load_compressed_host_inputs(
         # executes the queries.
         session.load_parquet(
             query_input.table_name,
-            [str(parquet_path)],
+            parquet_paths,
             schema=query_input.schema("compressed", residency="host"),
             soft_row_limit=soft_row_limit,
             residency="host",
@@ -285,8 +283,6 @@ class _ReferenceVerifier:
         self,
         queries: dict[int, tpch.Query],
         reference_dir: pathlib.Path,
-        dataset_dir: pathlib.Path,
-        input_location: str,
     ):
         reference_paths = {
             query_number: tpch.reference_file(reference_dir, query_number)
@@ -300,9 +296,6 @@ class _ReferenceVerifier:
             )
         self._queries = queries
         self._reference_paths = reference_paths
-        # Q3 and Q18 read the dataset to accept alternative orders tied at their LIMIT boundary.
-        self._dataset_dir = dataset_dir
-        self._input_location = input_location
         self.num_verified = 0
         self.failed_executions: list[tuple[int, int]] = []
 
@@ -312,8 +305,8 @@ class _ReferenceVerifier:
         num_mismatches = tpch.compare_to_reference(
             dataframe,
             self._reference_paths[query_number],
-            dataset_dir=self._dataset_dir,
-            input_location=self._input_location,
+            sort_key_indices=self._queries[query_number].sort_key_indices,
+            limit=self._queries[query_number].limit,
         )
         self.num_verified += 1
         if num_mismatches:
@@ -447,7 +440,7 @@ def run_workload(
     verifier = (
         None
         if reference_dir is None
-        else _ReferenceVerifier(queries, reference_dir, dataset_dir, input_location)
+        else _ReferenceVerifier(queries, reference_dir)
     )
     session = dbc.Session(device_cache_percent_of_pool=device_cache_percent_of_pool, gpus=gpus)
     inputs = _merge_query_inputs(queries)

@@ -265,6 +265,7 @@ add_library(dbcompiler
   src/runtime/query_execution.cpp
   src/runtime/run_placement.cpp
   src/runtime/execute.cpp
+  src/runtime/fabric_memory_resource.cpp
   src/runtime/gpu_runtime.cpp
   src/runtime/cluster_control_plane.cpp
   src/runtime/cluster_exchange.cpp

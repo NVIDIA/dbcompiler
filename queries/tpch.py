@@ -36,6 +36,10 @@ import cupy
 import dbcompiler as dbc
 import nvtx
 
+# Dataset tooling is shared with the standalone generation scripts.
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "scripts"))
+from tpch_dataset import table_parquet_paths
+
 default_soft_row_limit = 200_000_000
 default_scale_factor = 100.0
 default_device_cache_percent_of_pool = 80
@@ -375,6 +379,11 @@ class Query:
     @property
     def output_columns(self) -> tuple[str, ...]:
         return self.plan.result_column_names
+
+    @property
+    def sort_key_indices(self) -> tuple[int, ...]:
+        """Final ordering keys, or no keys when the output node does not declare an order."""
+        return self.plan.sort_key_indices if isinstance(self.plan, dbc.SortNode) else ()
 
 
 class QueryBuilder:
@@ -833,6 +842,15 @@ def parse_cmd_arguments(argv: Sequence[str] | None = None) -> argparse.Namespace
             "a GPU need less than their share, for example 40 for two ranks."
         ),
     )
+    parser.add_argument(
+        "--pool-kind",
+        choices=("automatic", "rmm", "cuda_async", "rmm_fabric"),
+        default="automatic",
+        help=(
+            "GPU pool allocator. In cluster mode automatic prefers FABRIC, falling back to RMM "
+            "when FABRIC support or authorization is unavailable. Explicit rmm_fabric never falls back."
+        ),
+    )
     cluster = parser.add_argument_group(
         "multi-node runs",
         "Start one process per node with scripts/launch_cluster.py, which sets the variables "
@@ -904,46 +922,7 @@ def _cells_match(got: object, expected: object) -> bool:
     return bool(got == expected)
 
 
-def _q3_boundary_rows(dataset_dir: pathlib.Path, boundary_row: tuple) -> list[tuple]:
-    """Read every Q3 candidate tied with the reference's LIMIT boundary.
-
-    This is needed only when the GPU chooses boundary orders absent from the ten-row reference.
-    Restricting orders to the boundary date avoids computing the rest of Q3's ranking. DuckDB
-    reads the input Parquet directly; no extension or regenerated reference is required.
-    """
-    import duckdb
-
-    boundary_date = boundary_row[2]
-    if isinstance(boundary_date, datetime.datetime):
-        boundary_date = boundary_date.date()
-    with duckdb.connect() as connection:
-        return connection.execute(
-            """
-            SELECT l_orderkey, sum(l_extendedprice * (1 - l_discount)) AS revenue,
-                   o_orderdate, o_shippriority
-            FROM read_parquet(?) AS customer
-            JOIN read_parquet(?) AS orders ON c_custkey = o_custkey
-            JOIN read_parquet(?) AS lineitem ON l_orderkey = o_orderkey
-            WHERE c_mktsegment = 'BUILDING'
-              AND o_orderdate = ?
-              AND o_orderdate < DATE '1995-03-15'
-              AND l_shipdate > DATE '1995-03-15'
-            GROUP BY l_orderkey, o_orderdate, o_shippriority
-            HAVING sum(l_extendedprice * (1 - l_discount)) = ?
-            """,
-            [
-                str(dataset_dir / "customer.parquet"),
-                str(dataset_dir / "orders.parquet"),
-                str(dataset_dir / "lineitem.parquet"),
-                boundary_date,
-                boundary_row[1],
-            ],
-        ).fetchall()
-
-
-def _compare_q3_rows(
-    df, reference, dataset_dir: pathlib.Path | None, *, input_location: str
-) -> int:
+def _compare_q3_rows(df, reference) -> int:
     """Match full rows within exact reference ORDER BY ties, preserving group order."""
     expected_columns = ["l_orderkey", "revenue", "o_orderdate", "o_shippriority"]
     if list(df.columns) != expected_columns or list(reference.columns) != expected_columns:
@@ -962,19 +941,6 @@ def _compare_q3_rows(
             group_end += 1
         candidates = expected_rows[group_start:group_end]
         got_group = got_rows[group_start:group_end]
-        candidate_keys = {row[0] for row in candidates}
-        if (
-            group_end == len(expected_rows) == 10
-            and any(row[0] not in candidate_keys for row in got_group)
-        ):
-            if input_location == "file":
-                return num_mismatches
-            if dataset_dir is None:
-                print("Q3 LIMIT boundary needs dataset_dir to validate alternative tied orders")
-                return num_mismatches + 1
-            print("Q3: checking all LIMIT boundary ties with DuckDB", flush=True)
-            candidates = _q3_boundary_rows(dataset_dir, expected_rows[-1])
-
         # TPC-H has one Q3 group per order key. Consume each candidate once to reject duplicates.
         remaining = {row[0]: row for row in candidates}
         for row_idx, got in enumerate(got_group, start=group_start):
@@ -992,36 +958,7 @@ def _compare_q3_rows(
     return num_mismatches
 
 
-
-def _q18_boundary_rows(dataset_dir: pathlib.Path, boundary_row: tuple) -> list[tuple]:
-    """Read all qualifying orders tied with Q18's LIMIT boundary."""
-    import duckdb
-
-    with duckdb.connect() as connection:
-        return connection.execute(
-            """
-            SELECT c_name, c_custkey, o_orderkey, o_orderdate, o_totalprice,
-                   sum(l_quantity)
-            FROM read_parquet(?) AS orders
-            JOIN read_parquet(?) AS customer ON c_custkey = o_custkey
-            JOIN read_parquet(?) AS lineitem ON l_orderkey = o_orderkey
-            WHERE o_orderdate = ? AND o_totalprice = ?
-            GROUP BY c_name, c_custkey, o_orderkey, o_orderdate, o_totalprice
-            HAVING sum(l_quantity) > 300
-            """,
-            [
-                str(dataset_dir / "orders.parquet"),
-                str(dataset_dir / "customer.parquet"),
-                str(dataset_dir / "lineitem.parquet"),
-                boundary_row[3],
-                boundary_row[4],
-            ],
-        ).fetchall()
-
-
-def _compare_q18_rows(
-    df, reference, dataset_dir: pathlib.Path | None, *, input_location: str
-) -> int:
+def _compare_q18_rows(df, reference) -> int:
     """Compare complete Q18 rows within exact price/date ties, consuming each order once."""
     expected_columns = [
         "c_name", "c_custkey", "o_orderkey", "o_orderdate", "o_totalprice", "sum(l_quantity)"
@@ -1041,19 +978,6 @@ def _compare_q18_rows(
             group_end += 1
         candidates = expected_rows[group_start:group_end]
         got_group = got_rows[group_start:group_end]
-        candidate_keys = {row[2] for row in candidates}
-        if (
-            group_end == len(expected_rows) == 100
-            and any(row[2] not in candidate_keys for row in got_group)
-        ):
-            if input_location == "file":
-                return num_mismatches
-            if dataset_dir is None:
-                print("Q18 LIMIT boundary needs dataset_dir to validate alternative tied orders")
-                return num_mismatches + 1
-            print("Q18: checking all LIMIT boundary ties with DuckDB", flush=True)
-            candidates = _q18_boundary_rows(dataset_dir, expected_rows[-1])
-
         remaining = {row[2]: row for row in candidates}
         for row_idx, got in enumerate(got_group, start=group_start):
             expected = remaining.pop(got[2], None)
@@ -1083,25 +1007,72 @@ def result_to_pandas(result: dbc.Table, query: Query):
         return dataframe.to_pandas()
 
 
+def _limit_cutoff_size(reference, key_indices: Sequence[int], limit: int | None) -> int:
+    """Return how many trailing reference rows tie on the ORDER BY columns at the LIMIT cutoff.
+
+    When a LIMIT cuts through rows with equal ORDER BY values, any of them may be kept, so the
+    reference cannot say which rows belong at the end. A result without a LIMIT, or shorter than
+    it, holds every qualifying row, and ties only change the order. Returns 0 when no rows need to
+    be treated as interchangeable.
+    """
+    if not key_indices or limit is None or len(reference) != limit or len(reference) < 2:
+        return 0
+    expected_rows = list(reference.itertuples(index=False, name=None))
+    boundary_key = tuple(expected_rows[-1][column_idx] for column_idx in key_indices)
+    prefix_size = len(expected_rows) - 1
+    while prefix_size > 0 and tuple(
+        expected_rows[prefix_size - 1][column_idx] for column_idx in key_indices
+    ) == boundary_key:
+        prefix_size -= 1
+    cutoff_size = len(expected_rows) - prefix_size
+    return cutoff_size if cutoff_size > 1 else 0
+
+
+def _compare_cutoff_keys(df, reference, key_indices: Sequence[int], cutoff_size: int) -> int:
+    """Check the ORDER BY values of the result rows tied at the LIMIT cutoff.
+
+    Tied rows are interchangeable, but every one of them must still carry the reference's final
+    ORDER BY values. Returns the number of rows whose ORDER BY values differ.
+    """
+    boundary_row = next(reference.iloc[-1:].itertuples(index=False, name=None))
+    got_rows = list(df.iloc[-cutoff_size:].itertuples(index=False, name=None))
+    num_mismatches = 0
+    for row_idx, got in enumerate(got_rows, start=len(df) - cutoff_size):
+        if all(
+            _cells_match(got[column_idx], boundary_row[column_idx]) for column_idx in key_indices
+        ):
+            continue
+        num_mismatches += 1
+        if num_mismatches <= 10:
+            expected_key = {
+                reference.columns[column_idx]: boundary_row[column_idx]
+                for column_idx in key_indices
+            }
+            print(
+                f"LIMIT cutoff mismatch at row {row_idx}: got {got}, "
+                f"expected ORDER BY values {expected_key}"
+            )
+    return num_mismatches
+
+
 def compare_to_reference(
     df,
     reference_path: pathlib.Path,
     *,
-    dataset_dir: pathlib.Path | None = None,
-    input_location: str = "device",
+    sort_key_indices: Sequence[int] = (),
+    limit: int | None = None,
 ) -> int:
     """Compare a result against a reference and return mismatch count.
 
-    Numeric cells match within ``0.01 + 0.01 * abs(expected)``. Other cells must match exactly. The
-    first ten cell mismatches are printed. Column names are reported but values are compared
-    positionally, matching ``scripts/run_queries.py``. Q3 (``q03.parquet``) permits permutations
-    within equal revenue/date groups, with exact order keys and priorities. If LIMIT selects
-    different boundary orders, ``dataset_dir`` supplies the complete tie candidates via DuckDB.
-    With ``input_location="file"``, a boundary group containing alternative orders is silently
-    skipped because DuckDB cannot read the customized input. Other checks still apply. Q18 also
-    permits permutations within exact price/date ties, checking full rows with exact customer and
-    order keys. Q18 uses the same file-mode boundary skip as Q3. Other input modes validate
-    alternative LIMIT boundary orders using standard Parquet input.
+    Numeric cells match within ``0.01 + 0.01 * abs(expected)``. Other cells must match exactly.
+    Column names are reported but values are compared positionally. Q3 and Q18 permit full-row
+    permutations within exact ORDER BY ties.
+
+    When ``limit`` cuts through a group of rows tied on the ``sort_key_indices`` columns, the tied
+    rows at the end may legitimately differ from the reference. For those rows only the ORDER BY
+    columns are checked, and a warning is printed. All other rows are compared in full. Total row
+    counts are always checked. Validation reads only the reference result, never the source
+    dataset.
     """
     import pyarrow.parquet as pq
 
@@ -1114,14 +1085,27 @@ def compare_to_reference(
     if len(df) != len(reference):
         print(f"row count mismatch: got {len(df)}, expected {len(reference)}")
         return abs(len(df) - len(reference)) + 1
+    num_cutoff_mismatches = 0
+    cutoff_size = _limit_cutoff_size(reference, sort_key_indices, limit)
+    if cutoff_size:
+        prefix_size = len(reference) - cutoff_size
+        print(
+            "WARNING: LIMIT cuts through rows with equal ORDER BY values. "
+            f"Fully verifying the first {prefix_size}/{len(reference)} rows; "
+            f"only ORDER BY columns are checked in the last {cutoff_size} rows.",
+            flush=True,
+        )
+        num_cutoff_mismatches = _compare_cutoff_keys(df, reference, sort_key_indices, cutoff_size)
+        df, reference = df.iloc[:prefix_size], reference.iloc[:prefix_size]
+
     if reference_path.stem == "q03":
-        return _compare_q3_rows(df, reference, dataset_dir, input_location=input_location)
+        return num_cutoff_mismatches + _compare_q3_rows(df, reference)
 
     if reference_path.stem == "q18":
-        return _compare_q18_rows(df, reference, dataset_dir, input_location=input_location)
+        return num_cutoff_mismatches + _compare_q18_rows(df, reference)
 
     max_listed_mismatches = 10
-    num_mismatches = 0
+    num_mismatches = num_cutoff_mismatches
     for column_idx, column_name in enumerate(reference.columns):
         got_column = df.iloc[:, column_idx].tolist()
         expected_column = reference.iloc[:, column_idx].tolist()
@@ -1158,18 +1142,18 @@ def _prepare_query_inputs(
             "row group into dense columns, so it cannot deliver a declared encoding"
         )
     for query_input in query.inputs:
-        parquet_path = dataset_dir / f"{query_input.table_name}.parquet"
+        parquet_paths = table_parquet_paths(dataset_dir, query_input.table_name)
         if input_location == "file":
             session.register_file_table(
                 query_input.table_name,
                 query_input.schema(compression, residency="device"),
-                [str(parquet_path)],
+                parquet_paths,
             )
         else:
             residency = "host" if input_location == "cache" else input_location
             session.load_parquet(
                 query_input.table_name,
-                [str(parquet_path)],
+                parquet_paths,
                 schema=query_input.schema(compression, residency=residency),
                 soft_row_limit=soft_row_limit,
                 residency=residency,
@@ -1203,6 +1187,7 @@ def run_query(
     pool_percent: int = 90,
     cluster: dbc.Cluster | None = None,
     gpus_per_rank: int | None = None,
+    pool_kind: str = "automatic",
 ) -> int:
     """Build, benchmark, and verify a TPC-H query.
 
@@ -1212,7 +1197,7 @@ def run_query(
 
     Args:
         query_number: Number of a supported TPC-H query.
-        dataset_dir: Directory containing table files named ``<table>.parquet``.
+        dataset_dir: Directory containing ``<table>.parquet`` or ``<table>/*.parquet``.
         reference_dir: Directory containing results named ``q<NN>.parquet``.
         num_runs: Number of timed query executions.
         input_location: ``"device"`` or ``"host"`` to load standard Parquet into that memory,
@@ -1239,6 +1224,7 @@ def run_query(
             copy compiles the query with the dense exchange layout, which copying needs. Otherwise
             the session's GPUs choose the layout.
         pool_percent: Percentage of each GPU's memory for the session pool.
+        pool_kind: GPU pool allocator. Cluster automatic prefers FABRIC with capability/permission fallback.
         cluster: Runs across the ranks of a multi-node cluster, which needs the multi-gpu plans
             and file or host input. ``gpus`` then lists the host's GPUs, ``num_instances`` counts across
             all ranks, ``num_threads`` is per rank, and only rank 0 verifies the result.
@@ -1317,7 +1303,9 @@ def run_query(
     session = dbc.Session(
         pool_percent,
         device_cache_percent_of_pool,
+        pool_kind=getattr(dbc.DevicePoolKind, pool_kind.upper()),
         gpus=gpus,
+        num_threads=num_threads,
         cluster=cluster,
     )
     print(f"plan={plan}", flush=True)
@@ -1392,7 +1380,7 @@ def run_query(
     dataframe = result_to_pandas(result, query)
 
     num_mismatches = compare_to_reference(
-        dataframe, reference_path, dataset_dir=dataset_dir, input_location=input_location
+        dataframe, reference_path, sort_key_indices=query.sort_key_indices, limit=query.limit
     )
     if num_mismatches:
         print(f"verification FAILED: {num_mismatches} mismatch(es)")
@@ -1419,6 +1407,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         num_instances=args.num_instances,
         exchange_delivery=args.exchange_delivery,
         pool_percent=args.pool_percent,
+        pool_kind=args.pool_kind,
         cluster=(
             dbc.Cluster.from_environment(nixl_backends=args.nixl_backends)
             if args.cluster

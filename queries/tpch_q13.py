@@ -57,7 +57,6 @@ def build_query(
                 dbc.count(qualifying_orders.column("o_orderkey")).alias("c_count")
             ],
             strategy=group_join_strategy,
-            preaggregate_hash_function=dbc.GroupbyHashFunction.IDENTITY,
             preaggregate_cardinality_upper_bound=customer,
             right_preload_columns=["o_custkey"] if compressed else (),
         )
@@ -86,7 +85,6 @@ def build_query(
                 dbc.count(customer_orders.column("o_orderkey")).alias("c_count")
             ],
             strategy=dbc.GroupbyStrategy.GLOBAL_ONLY,
-            hash_function=dbc.GroupbyHashFunction.IDENTITY,
             cardinality_upper_bound=customer,
         )
     distribution = dbc.AggregationNode(
@@ -94,7 +92,6 @@ def build_query(
         keys=[customer_counts.column("c_count")],
         aggregates=[dbc.count().alias("custdist")],
         strategy=dbc.GroupbyStrategy.LOCAL_PREAGG_THEN_GLOBAL,
-        hash_function=dbc.GroupbyHashFunction.IDENTITY,
         mapping_preload_columns=["c_count"] if compressed else (),
     )
     result = dbc.SortNode(

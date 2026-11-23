@@ -130,8 +130,10 @@ class CompileAsyncTest(unittest.TestCase):
             with self.assertRaises(error):
                 dbc.Session(compile_threads=compile_threads)
 
-    def test_every_pool_kind_executes_and_other_values_raise(self):
-        for pool_kind in dbc.DevicePoolKind:
+    def test_standard_pool_kinds_execute_and_other_values_raise(self):
+        # RMM_FABRIC requires IMEX authorization and is covered by GPU pool tests.
+        for pool_kind in (dbc.DevicePoolKind.AUTOMATIC, dbc.DevicePoolKind.RMM,
+                          dbc.DevicePoolKind.CUDA_ASYNC):
             with self.subTest(pool_kind=pool_kind):
                 session = self.session(pool_kind=pool_kind)
                 self.assertEqual(self.values(session.compile(self.plan(2))), self.expected(2))

@@ -57,7 +57,6 @@ def build_query(builder: tpch.QueryBuilder) -> tpch.Query:
         keys=[customer_counts.column("c_count")],
         aggregates=[dbc.count().alias("custdist")],
         strategy=dbc.GroupbyStrategy.LOCAL_PREAGG_THEN_GLOBAL,
-        hash_function=dbc.GroupbyHashFunction.IDENTITY,
         mapping_preload_columns=["c_count"] if compressed else (),
     )
     gathered = dbc.GatherNode(distribution)

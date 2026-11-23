@@ -17,15 +17,15 @@
 #include <dbcompiler/compression/linear.hpp>
 #include <dbcompiler/compression/rle.hpp>
 #include <dbcompiler/error.hpp>
+#include <dbcompiler/runtime/cluster_control_plane.hpp>
 #include <dbcompiler/runtime/topology.hpp>
 #include <dbcompiler/table/column.hpp>
 #include <dbcompiler/table/cudf_conversion.hpp>
 #include <dbcompiler/table/table.hpp>
 #include <dbcompiler/utilities/cpu_affinity.hpp>
 #include <dbcompiler/utilities/device.hpp>
-#include <dbcompiler/utilities/parquet_loader.hpp>
 #include <dbcompiler/utilities/fingerprint.hpp>
-#include <dbcompiler/runtime/cluster_control_plane.hpp>
+#include <dbcompiler/utilities/parquet_loader.hpp>
 
 #include <cudf/column/column.hpp>
 #include <cudf/column/column_view.hpp>
@@ -39,11 +39,13 @@
 
 #include <rmm/device_buffer.hpp>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
 #include <filesystem>
 #include <memory>
+#include <numeric>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -118,21 +120,53 @@ std::vector<std::vector<std::size_t>> run_metadata_pre_pass(
   return row_group_row_counts;
 }
 
-// Groups parquet row groups assigned to this rank in input order into load chunks that stay under
-// the soft row limit when possible. A single row group larger than the limit remains its own chunk
-// so row groups are never split.
-std::vector<ChunkDescriptor> build_chunk_descriptors(
-  std::vector<std::vector<std::size_t>> const& row_group_row_counts, std::size_t soft_row_limit,
-  std::size_t rank, std::size_t world_size)
+// Returns the rank that loads a row group, given the row group's first row and row count within
+// all rows of the load. Rank r owns the rows [r * total_rows / world_size, (r + 1) * total_rows /
+// world_size), and a row group goes to the rank that owns its midpoint. Owners never decrease
+// along the input, so every rank receives one consecutive run of row groups, and its row count is
+// within one row group of an even split.
+std::size_t row_group_owner(std::size_t first_row,
+                            std::size_t num_rows,
+                            std::size_t total_rows,
+                            std::size_t world_size)
 {
+  if (total_rows == 0) { return 0; }
+  // Doubling keeps the midpoint integral. The product can exceed 64 bits for large clusters.
+  unsigned __int128 const doubled_midpoint =
+    2 * static_cast<unsigned __int128>(first_row) + num_rows;
+  unsigned __int128 const owner =
+    doubled_midpoint * world_size / (2 * static_cast<unsigned __int128>(total_rows));
+  return std::min(static_cast<std::size_t>(owner), world_size - 1);
+}
+
+// Groups the row groups this rank owns, numbered across files in input order, into load chunks
+// that stay under the soft row limit when possible. A single row group larger than the limit
+// remains its own chunk so row groups are never split.
+//
+// Each rank takes consecutive row groups rather than every world_size-th one. Data is commonly
+// stored in key order, and a consecutive run keeps a chunk's keys contiguous, which LINEAR and RLE
+// store far more compactly than keys with a jump at every row group.
+std::vector<ChunkDescriptor> build_chunk_descriptors(
+  std::vector<std::vector<std::size_t>> const& row_group_row_counts,
+  std::size_t soft_row_limit,
+  std::size_t rank,
+  std::size_t world_size)
+{
+  std::size_t total_rows = 0;
+  for (auto const& file_row_counts : row_group_row_counts) {
+    total_rows = std::accumulate(file_row_counts.begin(), file_row_counts.end(), total_rows);
+  }
+
   std::vector<ChunkDescriptor> chunks;
   ChunkDescriptor current;
-  std::size_t global_row_group = 0;
+  std::size_t first_row = 0;
   for (std::size_t file_idx = 0; file_idx < row_group_row_counts.size(); ++file_idx) {
     for (std::size_t row_group_idx = 0; row_group_idx < row_group_row_counts[file_idx].size();
          ++row_group_idx) {
-      if (global_row_group++ % world_size != rank) { continue; }
-      auto const next_rows = row_group_row_counts[file_idx][row_group_idx];
+      auto const next_rows    = row_group_row_counts[file_idx][row_group_idx];
+      std::size_t const owner = row_group_owner(first_row, next_rows, total_rows, world_size);
+      first_row += next_rows;
+      if (owner != rank) { continue; }
       if (!current.row_groups.empty() && current.num_rows + next_rows > soft_row_limit) {
         chunks.push_back(std::move(current));
         current = {};
@@ -395,8 +429,7 @@ void load_parquet_to_catalog(Catalog& catalog,
                              std::size_t soft_row_limit,
                              std::span<ParquetLoadDestination const> destinations,
                              ClusterControlPlane* shard_cluster)
-try
-{
+try {
   DBCOMPILER_EXPECTS(!destinations.empty(), "Parquet loading requires at least one destination");
   for (std::size_t destination_idx = 0; destination_idx < destinations.size(); ++destination_idx) {
     CUDADeviceGuard const validate{destinations[destination_idx].device};
@@ -438,19 +471,19 @@ try
       fingerprint.add(row_group_row_counts[file_idx]);
     }
     std::uint64_t const hash = fingerprint.value();
-    auto const bytes = std::as_bytes(std::span{&hash, 1});
+    auto const bytes         = std::as_bytes(std::span{&hash, 1});
     ClusterPayload const payload{bytes.begin(), bytes.end()};
-    auto const incoming = shard_cluster->barrier(
-      std::vector<ClusterPayload>(shard_cluster->world_size(), payload));
+    auto const incoming =
+      shard_cluster->barrier(std::vector<ClusterPayload>(shard_cluster->world_size(), payload));
     for (auto const& peer : incoming) {
-      DBCOMPILER_EXPECTS(peer == payload,
-                         "Sharded Parquet load differs between ranks: " + table_name,
-                         ClusterError);
+      DBCOMPILER_EXPECTS(
+        peer == payload, "Sharded Parquet load differs between ranks: " + table_name, ClusterError);
     }
   }
-  std::size_t const rank = shard_cluster == nullptr ? 0 : shard_cluster->rank();
+  std::size_t const rank       = shard_cluster == nullptr ? 0 : shard_cluster->rank();
   std::size_t const world_size = shard_cluster == nullptr ? 1 : shard_cluster->world_size();
-  auto const chunks = build_chunk_descriptors(row_group_row_counts, soft_row_limit, rank, world_size);
+  auto const chunks =
+    build_chunk_descriptors(row_group_row_counts, soft_row_limit, rank, world_size);
 
   std::size_t partition_count    = catalog.get_partitions(table_name).size();
   MachineTopology const topology = MachineTopology::discover();

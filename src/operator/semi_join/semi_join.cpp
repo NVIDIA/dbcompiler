@@ -397,12 +397,11 @@ SemiJoinBuildLeftEmitOperator::~SemiJoinBuildLeftEmitOperator() = default;
 SemiJoinBuildLeftEmitOperator::SemiJoinBuildLeftEmitOperator(
   JoinBuildMultiChunkOperator const* build,
   std::unique_ptr<ExchangeInput> masks,
-  SizeType num_instances,
-  cuda::stream_ref stream)
+  SizeType num_instances)
   : build_{build},
     probe_{nullptr},
     merged_masks_{std::make_unique<join_common::MergedMaskEmitOperator>(
-      build, std::move(masks), num_instances, stream, join_common::MaskPolarity::match)}
+      build, std::move(masks), num_instances, join_common::MaskPolarity::match)}
 {
 }
 

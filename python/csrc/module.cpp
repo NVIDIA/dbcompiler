@@ -244,7 +244,9 @@ class Session {
           dbcompiler::DevicePoolKind pool_kind,
           std::optional<std::vector<int>> const& gpus,
           SizeType compile_threads,
+          std::optional<SizeType> num_threads,
           std::optional<ClusterJoinRequest> const& cluster)
+    : num_threads_{num_threads}
   {
     std::vector<dbcompiler::GPUDeviceId> devices;
     if (gpus.has_value()) {
@@ -256,19 +258,28 @@ class Session {
       DBCOMPILER_CUDA_TRY(cudaGetDevice(&device));
       devices.push_back(dbcompiler::GPUDeviceId{device});
     }
+    DBCOMPILER_EXPECTS(!num_threads.has_value() || *num_threads >= devices.size(),
+                       "num_threads must provide at least one thread per enabled GPU");
     dbcompiler::GPURuntimeOptions const options{
       pool_percent_of_total_memory, device_cache_percent_of_pool, pool_kind};
+    std::unique_ptr<dbcompiler::ClusterRuntime> joined;
+    std::vector<std::shared_ptr<dbcompiler::GPURuntime>> runtimes;
+    if (cluster.has_value()) {
+      dbcompiler::ClusterRuntimeOptions cluster_options = cluster->options;
+      cluster_options.num_threads                       = num_threads;
+      joined =
+        dbcompiler::ClusterRuntime::create(cluster->environment, devices, options, cluster_options);
+      runtimes.assign(joined->runtimes().begin(), joined->runtimes().end());
+    } else {
+      runtimes = dbcompiler::GPURuntime::create_group(devices, options);
+    }
     resources_ = std::shared_ptr<SessionResources>{
-      new SessionResources{dbcompiler::GPURuntime::create_group(devices, options), compile_threads},
-      [](SessionResources* resources) {
+      new SessionResources{std::move(runtimes), compile_threads}, [](SessionResources* resources) {
         rmm::cuda_set_device_raii const guard{
           rmm::cuda_device_id{resources->runtimes.front()->device().value}};
         delete resources;
       }};
-    if (cluster.has_value()) {
-      resources_->cluster = dbcompiler::ClusterRuntime::join(
-        cluster->environment, resources_->runtimes, cluster->options);
-    }
+    resources_->cluster = std::move(joined);
   }
 
   /// The cluster this session runs across, or null when its queries run only on this node.
@@ -291,6 +302,9 @@ class Session {
     }
     throw dbcompiler::LogicError{"GPU is not enabled in this session"};
   }
+
+  /// Threads that a run uses when it does not choose, or null for one per selected GPU.
+  [[nodiscard]] std::optional<SizeType> num_threads() const { return num_threads_; }
 
   [[nodiscard]] std::vector<int> gpus() const
   {
@@ -396,8 +410,9 @@ class Session {
       } else if (gpus.has_value()) {
         for (int device : *gpus) {
           auto candidate = runtime(device);
-          DBCOMPILER_EXPECTS(std::find(selected.begin(), selected.end(), candidate) == selected.end(),
-                             "Duplicate GPU in loading group");
+          DBCOMPILER_EXPECTS(
+            std::find(selected.begin(), selected.end(), candidate) == selected.end(),
+            "Duplicate GPU in loading group");
           selected.push_back(std::move(candidate));
         }
       } else {
@@ -425,7 +440,8 @@ class Session {
                              dbcompiler::NotImplementedError);
           storage = candidate->host_runtime()->host_mr();
         }
-        destinations.push_back({candidate->device(), candidate->stream(), candidate->mr(), storage});
+        destinations.push_back(
+          {candidate->device(), candidate->stream(), candidate->mr(), storage});
       }
       std::lock_guard resource_lock{parquet_default_resource_mutex};
       std::vector<std::unique_ptr<ScopedParquetResource>> resource_guards;
@@ -433,7 +449,12 @@ class Session {
         resource_guards.push_back(std::make_unique<ScopedParquetResource>(*candidate));
       }
       dbcompiler::load_parquet_to_catalog(
-        resources_->catalog, table_name, parquet_paths, column_names, soft_row_limit, destinations,
+        resources_->catalog,
+        table_name,
+        parquet_paths,
+        column_names,
+        soft_row_limit,
+        destinations,
         shard_cluster == nullptr ? nullptr : &shard_cluster->control_plane());
     });
   }
@@ -449,6 +470,7 @@ class Session {
   }
 
  private:
+  std::optional<SizeType> num_threads_;
   std::shared_ptr<SessionResources> resources_;
   // Serialize loading, maintenance, and the transition into query compilation.
   std::mutex setup_mutex_;
@@ -1255,7 +1277,8 @@ NB_MODULE(_native, m)
   nb::enum_<dbcompiler::DevicePoolKind>(m, "DevicePoolKind")
     .value("AUTOMATIC", dbcompiler::DevicePoolKind::automatic)
     .value("RMM", dbcompiler::DevicePoolKind::rmm)
-    .value("CUDA_ASYNC", dbcompiler::DevicePoolKind::cuda_async);
+    .value("CUDA_ASYNC", dbcompiler::DevicePoolKind::cuda_async)
+    .value("RMM_FABRIC", dbcompiler::DevicePoolKind::rmm_fabric);
 
   // The launcher's variables, which Python's Cluster object reads and passes to Session.
   nb::class_<dbcompiler::ClusterEnvironment>(m, "ClusterEnvironment")
@@ -1313,12 +1336,14 @@ NB_MODULE(_native, m)
                   dbcompiler::DevicePoolKind,
                   std::optional<std::vector<int>> const&,
                   SizeType,
+                  std::optional<SizeType>,
                   std::optional<ClusterJoinRequest> const&>(),
          "pool_percent_of_total_memory"_a = 90,
          "device_cache_percent_of_pool"_a = 80,
          "pool_kind"_a                    = dbcompiler::DevicePoolKind::automatic,
          "gpus"_a.none()                  = nb::none(),
          "compile_threads"_a              = 0,
+         "num_threads"_a.none()           = nb::none(),
          "cluster"_a.none()               = nb::none(),
          nb::call_guard<nb::gil_scoped_release>())
     .def_prop_ro("gpus", &Session::gpus)
@@ -1459,8 +1484,8 @@ NB_MODULE(_native, m)
         return session.abort_cluster_on_failure([&]() -> std::optional<PyTable> {
           DBCOMPILER_EXPECTS(!(gpu.has_value() && gpus.has_value()), "Specify either gpu or gpus");
           dbcompiler::ExecuteOptions options;
-          options.num_threads         = num_threads;
-          options.num_instances       = num_instances;
+          options.num_threads   = num_threads.has_value() ? num_threads : session.num_threads();
+          options.num_instances = num_instances;
           options.num_hash_partitions = num_hash_partitions;
           if (exchange_delivery.has_value()) {
             DBCOMPILER_EXPECTS(*exchange_delivery == "borrow" || *exchange_delivery == "copy",

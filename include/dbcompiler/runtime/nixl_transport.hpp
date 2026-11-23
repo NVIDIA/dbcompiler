@@ -148,9 +148,15 @@ class NIXLAgent {
    *                 processes that exchange metadata.
    * @param backends NIXL backend names, such as "UCX" or "LIBFABRIC". NIXL chooses among the
    *                 initialized backends for each transfer.
+   * @param num_ucx_workers Communication workers that the UCX backend creates. Concurrent read
+   *                        batches use different workers until there are more batches than
+   *                        workers, and then share them, so pass the number of batches that may be
+   *                        in progress at once. Other backends ignore it. Must be positive.
    * @throw NIXLError if a backend is unavailable or fails to initialize.
    */
-  NIXLAgent(std::string name, std::span<std::string const> backends);
+  NIXLAgent(std::string name,
+            std::span<std::string const> backends,
+            std::size_t num_ucx_workers = 1);
   ~NIXLAgent();
   NIXLAgent(NIXLAgent const&)            = delete;
   NIXLAgent& operator=(NIXLAgent const&) = delete;

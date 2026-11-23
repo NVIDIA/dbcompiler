@@ -102,14 +102,21 @@ resolve_latest_release_url() {
 
 dataset_is_complete() {
   local dataset_dir=$1
-  local table_name
 
-  for table_name in customer lineitem nation orders part partsupp region supplier; do
-    if [[ ! -f "${dataset_dir}/${table_name}.parquet" ]]; then
-      return 1
-    fi
-  done
-  return 0
+  "${mamba_executable}" run --name "${environment_name}" \
+    python -c '
+import sys
+from pathlib import Path
+
+sys.path.insert(0, sys.argv[1])
+from tpch_dataset import table_parquet_paths, tpch_tables
+
+try:
+    for table in tpch_tables:
+        table_parquet_paths(Path(sys.argv[2]), table)
+except (ValueError, OSError) as error:
+    sys.exit(f"Error: {error}")
+' "${script_dir}" "${dataset_dir}"
 }
 
 reference_is_complete() {
@@ -151,6 +158,10 @@ echo
 
 install_root=$(prompt_for_path "Installation and dataset root directory" "${HOME}/dbcompiler")
 scale_factor=$(prompt_for_scale_factor "${default_scale_factor}")
+printf 'Parquet parts per large table [1]: '
+IFS= read -r parquet_parts || fail "could not read the part count"
+parquet_parts=${parquet_parts:-1}
+[[ "${parquet_parts}" =~ ^[1-9][0-9]*$ ]] || fail "part count must be a positive integer"
 
 miniforge_dir="${install_root}/miniforge3"
 environment_prefix="${miniforge_dir}/envs/${environment_name}"
@@ -165,10 +176,6 @@ if [[ -e "${miniforge_dir}" && ! -x "${miniforge_dir}/bin/mamba" ]]; then
 fi
 if [[ -e "${environment_prefix}" && ! -d "${environment_prefix}/conda-meta" ]]; then
   fail "${environment_prefix} already exists but is not a Conda environment"
-fi
-if [[ -d "${dataset_dir}" ]] && ! dataset_is_complete "${dataset_dir}" &&
-  [[ -n $(find "${dataset_dir}" -mindepth 1 -maxdepth 1 -print -quit) ]]; then
-  fail "${dataset_dir} is not empty and does not contain a complete TPC-H dataset"
 fi
 if [[ -d "${reference_dir}" ]] && ! reference_is_complete "${reference_dir}" &&
   [[ -n $(find "${reference_dir}" -mindepth 1 -maxdepth 1 -print -quit) ]]; then
@@ -244,14 +251,17 @@ echo "Installing the TPC-H dataset generator..."
 "${mamba_executable}" run --name "${environment_name}" \
   python -m pip install --upgrade tpchgen-cli
 
-if dataset_is_complete "${dataset_dir}"; then
+if [[ -d "${dataset_dir}" ]] &&
+  [[ -n $(find "${dataset_dir}" -mindepth 1 -maxdepth 1 -print -quit) ]]; then
+  dataset_is_complete "${dataset_dir}" ||
+    fail "${dataset_dir} is not empty and does not contain a complete TPC-H dataset"
   echo "A complete TPC-H dataset already exists at ${dataset_dir}; skipping generation."
 else
   mkdir -p "${dataset_dir}"
   echo "Generating the SF${scale_factor} TPC-H dataset at ${dataset_dir}..."
-  "${mamba_executable}" run --name "${environment_name}" tpchgen-cli parquet \
-    --scale-factor "${scale_factor}" \
-    --output-dir "${dataset_dir}" \
+  "${mamba_executable}" run --name "${environment_name}" \
+    python "${script_dir}/gen_tpch_data.py" "${dataset_dir}" \
+    --scale-factor "${scale_factor}" --parts "${parquet_parts}" \
     --row-group-bytes "${parquet_row_group_bytes}"
 
   dataset_is_complete "${dataset_dir}" ||

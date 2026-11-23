@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
 """Generate TPC-H reference results with DuckDB.
 
-Loads the eight TPC-H tables from a directory of parquet files (one file per
-table, e.g. ``lineitem.parquet``) and runs the official query texts shipped in
-DuckDB's ``tpch`` extension. Each result is written to both CSV and Parquet so
-it can be diffed against GPU implementations.
+Loads the eight TPC-H tables from ``<table>.parquet`` or ``<table>/*.parquet`` and runs the
+official query texts shipped in DuckDB's ``tpch`` extension. Each result is written to both CSV
+and Parquet so it can be diffed against GPU implementations.
 
 Q11 is the one query whose text depends on the scale factor: its FRACTION substitution parameter
 is 0.0001 / SF, but DuckDB ships the SF1 value. Pass ``--scale-factor`` so Q11 uses the right one.
@@ -19,17 +18,7 @@ from pathlib import Path
 
 import duckdb
 
-
-tpch_tables = (
-    "customer",
-    "lineitem",
-    "nation",
-    "orders",
-    "part",
-    "partsupp",
-    "region",
-    "supplier",
-)
+from tpch_dataset import table_parquet_paths, tpch_tables
 
 all_query_ids = tuple(range(1, 23))
 
@@ -117,7 +106,7 @@ def main() -> int:
     parser.add_argument(
         "dataset_dir",
         type=Path,
-        help="Directory containing the eight TPC-H parquet files",
+        help="Directory containing single-file or partitioned TPC-H tables",
     )
     parser.add_argument(
         "-o",
@@ -139,18 +128,23 @@ def main() -> int:
         required=True,
         help="TPC-H scale factor of the dataset; only Q11's FRACTION depends on it",
     )
+    parser.add_argument("--threads", type=int, default=None, help="DuckDB worker threads")
+    parser.add_argument("--memory-limit", default=None, help="DuckDB memory limit, e.g. 600GB")
+    parser.add_argument("--temp-directory", type=Path, default=None,
+                        help="Directory for DuckDB spill files; use a large shared filesystem")
     args = parser.parse_args()
+    if args.threads is not None and args.threads < 1:
+        parser.error("--threads must be positive")
+    q11_query_text(args.scale_factor)
 
     if not args.dataset_dir.is_dir():
         print(f"error: dataset directory does not exist: {args.dataset_dir}", file=sys.stderr)
         return 1
 
-    missing = [t for t in tpch_tables if not (args.dataset_dir / f"{t}.parquet").exists()]
-    if missing:
-        print(
-            f"error: missing parquet files in {args.dataset_dir}: {', '.join(missing)}",
-            file=sys.stderr,
-        )
+    try:
+        table_paths = {table: table_parquet_paths(args.dataset_dir, table) for table in tpch_tables}
+    except (ValueError, OSError) as error:
+        print(f"error: {error}", file=sys.stderr)
         return 1
 
     try:
@@ -161,13 +155,20 @@ def main() -> int:
 
     args.output_dir.mkdir(parents=True, exist_ok=True)
 
-    con = duckdb.connect()
+    config = {}
+    if args.threads is not None:
+        config["threads"] = args.threads
+    if args.memory_limit is not None:
+        config["memory_limit"] = args.memory_limit
+    if args.temp_directory is not None:
+        args.temp_directory.mkdir(parents=True, exist_ok=True)
+        config["temp_directory"] = str(args.temp_directory.resolve())
+    con = duckdb.connect(config=config)
     con.execute("INSTALL tpch")
     con.execute("LOAD tpch")
 
     for table in tpch_tables:
-        path = (args.dataset_dir / f"{table}.parquet").resolve()
-        con.execute(f"CREATE VIEW {table} AS SELECT * FROM read_parquet({escape_sql_string(str(path))})")
+        con.from_parquet(table_paths[table]).create_view(table)
 
     queries = {
         row[0]: row[1]
@@ -181,14 +182,23 @@ def main() -> int:
         csv_path = (args.output_dir / f"q{query_id:02d}.csv").resolve()
         parquet_path = (args.output_dir / f"q{query_id:02d}.parquet").resolve()
 
-        print(f"Running TPC-H Q{query_id} -> {csv_path.name}, {parquet_path.name}")
+        print(f"Running TPC-H Q{query_id} -> {csv_path.name}, {parquet_path.name}", flush=True)
+        # Compute the query once, then export the same ordered result in both formats.
+        con.execute(f"CREATE TEMP TABLE reference_result AS {query_text}")
+        csv_temporary = csv_path.with_suffix(".csv.inprogress")
+        parquet_temporary = parquet_path.with_suffix(".parquet.inprogress")
         con.execute(
-            f"COPY ({query_text}) TO {escape_sql_string(str(csv_path))} "
+            f"COPY reference_result TO {escape_sql_string(str(csv_temporary))} "
             "(FORMAT CSV, HEADER, DELIMITER ',')"
         )
         con.execute(
-            f"COPY ({query_text}) TO {escape_sql_string(str(parquet_path))} (FORMAT PARQUET)"
+            f"COPY reference_result TO {escape_sql_string(str(parquet_temporary))} (FORMAT PARQUET)"
         )
+        csv_temporary.replace(csv_path)
+        parquet_temporary.replace(parquet_path)
+        con.execute("DROP TABLE reference_result")
+
+    con.close()
 
     return 0
 

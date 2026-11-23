@@ -166,8 +166,7 @@ class AntiJoinBuildLeftEmitOperator : public Operator {
   /// Emit globally unmatched rows after combining delivered replica masks.
   AntiJoinBuildLeftEmitOperator(JoinBuildMultiChunkOperator const* build,
                                 std::unique_ptr<ExchangeInput> masks,
-                                SizeType num_instances,
-                                cuda::stream_ref stream);
+                                SizeType num_instances);
   ~AntiJoinBuildLeftEmitOperator() override;
 
   /**

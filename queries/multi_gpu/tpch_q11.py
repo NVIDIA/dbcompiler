@@ -73,7 +73,6 @@ def build_query(builder: tpch.QueryBuilder) -> tpch.Query:
         keys=[german_partsupp.column("ps_partkey")],
         aggregates=[dbc.sum(part_value).alias("value")],
         strategy=dbc.GroupbyStrategy.GLOBAL_ONLY,
-        hash_function=dbc.GroupbyHashFunction.IDENTITY,
         aggregate_preload_columns=["ps_supplycost"] if compressed else (),
     )
     gathered = dbc.GatherNode(part_values)
@@ -84,7 +83,6 @@ def build_query(builder: tpch.QueryBuilder) -> tpch.Query:
             dbc.sum(gathered.column("value")).alias("value"),
         ],
         strategy=dbc.GroupbyStrategy.GLOBAL_ONLY,
-        hash_function=dbc.GroupbyHashFunction.IDENTITY,
     )
 
     part_values = dbc.ReusableMaterializeNode(part_values)

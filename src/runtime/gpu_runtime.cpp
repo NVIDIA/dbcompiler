@@ -12,6 +12,7 @@
 
 #include <dbcompiler/error.hpp>
 #include <dbcompiler/ltoir_module.hpp>
+#include <dbcompiler/runtime/fabric_memory_resource.hpp>
 #include <dbcompiler/runtime/gpu_runtime.hpp>
 #include <dbcompiler/runtime/topology.hpp>
 #include <dbcompiler/utilities/device.hpp>
@@ -87,7 +88,12 @@ struct GPURuntime::Impl {
     cache_config.minimum_failure_eviction_bytes = pool_bytes / 5;
     input_cache                                 = std::make_unique<DeviceInputCache>(cache_config);
     // The adaptor shares ownership of its upstream pool.
-    if (resolve_pool_kind(options.pool_kind, cache_enabled) == DevicePoolKind::rmm) {
+    if (options.pool_kind == DevicePoolKind::rmm_fabric) {
+      fabric_pool.emplace(pool_bytes);
+      rmm::mr::pool_memory_resource pool{*fabric_pool, pool_bytes, pool_bytes};
+      pool_allocation = fabric_pool->allocation();
+      device_mr.emplace(std::move(pool), &evict_on_allocation_failure, input_cache.get());
+    } else if (resolve_pool_kind(options.pool_kind, cache_enabled) == DevicePoolKind::rmm) {
       rmm::mr::pool_memory_resource pool{rmm::mr::cuda_memory_resource{}, pool_bytes, pool_bytes};
       pool_allocation = find_pool_allocation(pool, stream);
       device_mr.emplace(std::move(pool), &evict_on_allocation_failure, input_cache.get());
@@ -111,6 +117,7 @@ struct GPURuntime::Impl {
   std::mutex execution_mutex;
   // Set when the runtime uses a CUDA async pool, whose peer access is granted per pool.
   std::optional<CudaAsyncMemoryResource> async_pool;
+  std::optional<FabricMemoryResource> fabric_pool;
   // Whether or not the cache is enabled, device_mr always wraps the pool in CacheEvictingResource.
   // What the wrapper does when the cache is disabled:
   // - A successful allocation passes straight through to the pool.
@@ -183,9 +190,12 @@ std::vector<std::shared_ptr<GPURuntime>> GPURuntime::create_group(
     runtimes.push_back(std::make_shared<GPURuntime>(device, options, std::move(host)));
   }
   // Pool permissions belong to each allocation pool. cudaDeviceEnablePeerAccess alone does not
-  // grant access to CUDA async pools. Traditional cudaMalloc-backed pools use device peer access.
+  // grant access to CUDA async pools or VMM mappings. Traditional cudaMalloc-backed pools use
+  // device peer access.
   for (auto const& runtime : runtimes) {
-    if (runtime->impl_->async_pool.has_value()) {
+    if (runtime->impl_->fabric_pool.has_value()) {
+      runtime->impl_->fabric_pool->enable_access(devices);
+    } else if (runtime->impl_->async_pool.has_value()) {
       runtime->impl_->async_pool->enable_access(devices);
     } else {
       for (GPUDeviceId reader : devices) {

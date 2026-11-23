@@ -13,9 +13,13 @@
 #pragma once
 
 #include <dbcompiler/runtime/cluster_control_plane.hpp>
+#include <dbcompiler/runtime/gpu_runtime.hpp>
+#include <dbcompiler/types.hpp>
 
+#include <cstddef>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <span>
 #include <string>
 #include <vector>
@@ -35,6 +39,15 @@ struct ClusterRuntimeOptions {
    * full bandwidth of AWS EFA. Every rank must list the same backends, which joining checks.
    */
   std::vector<std::string> nixl_backends{"UCX"};
+  /**
+   * @brief Execution threads that each run on this rank uses, including the caller.
+   *
+   * Defaults to one per GPU of this rank and must provide at least that many. Runs default to
+   * this count. Joining gives UCX one communication worker per thread, so that threads read from
+   * other ranks without waiting for each other. A run with more threads still works, but its
+   * extra threads share workers. Ranks may use different counts.
+   */
+  std::optional<SizeType> num_threads;
   ClusterControlPlaneOptions control_plane;
 };
 
@@ -48,9 +61,9 @@ struct ClusterRuntimeOptions {
  * other ranks' chunks over the network with NIXL. Every rank must call execute for the same
  * queries in the same order, and rank 0 receives each result.
  *
- * Joining registers each GPU's whole memory pool with NIXL once, so the runtimes must use the
- * fixed-size pool, which has one address range. It then meets the other ranks through the
- * control plane and loads their NIXL metadata.
+ * With several ranks, creation first connects the control plane, then creates the GPU runtimes
+ * and registers each GPU's whole memory pool with NIXL. The runtimes must use a fixed-size pool
+ * with one address range. The ranks then exchange and load each other's NIXL metadata.
  *
  * Runs on one cluster execute one at a time, because barriers are matched by their order. After
  * any failed run the control plane stays failed, and the cluster must be joined again.
@@ -58,27 +71,32 @@ struct ClusterRuntimeOptions {
 class ClusterRuntime {
  public:
   /**
-   * @brief Joins the cluster that `environment` describes, contributing `runtimes`.
+   * @brief Creates GPU runtimes and joins a cluster.
    *
-   * With a world size of one this opens no connection and needs no NIXL.
+   * Automatic pools try FABRIC on every rank. If any GPU lacks support or authorization, all
+   * ranks use ordinary fixed RMM pools. No NVLink topology check is performed. Other failures,
+   * including out-of-memory, abort initialization. Explicit pool kinds never fall back.
+   * All ranks must call this method with the same pool kind. With a world size of one this
+   * opens no connection and needs no NIXL.
    *
-   * @param environment Where this process sits in the cluster, usually from
-   *                    ClusterEnvironment::from_environment().
-   * @param runtimes    This rank's GPUs, in the order that RunPlacement uses, from one
-   *                    GPURuntime::create_group call.
-   * @param options     NIXL backends and control-plane timeouts.
+   * @param environment This process's rank and connection settings.
+   * @param devices This rank's GPUs, in the order used for execution.
+   * @param gpu_options Device memory pool and input cache settings for each GPU.
+   * @param options NIXL backends, execution threads, and control-plane timeouts.
+   * @param host_options Host memory pool settings for each CPU NUMA node.
    *
-   * @throw LogicError if a runtime is null or, across several ranks, lacks the fixed-size pool.
-   * @throw ClusterError if the cluster cannot form, or ranks disagree about their GPU count,
-   *        GPU model, or NIXL backends.
-   * @throw NotImplementedError if the world size exceeds one and the library was built without
-   *        NIXL.
+   * @throw LogicError if `options.num_threads` is less than the number of `devices`.
+   * @throw ClusterError if ranks disagree about pool kind, GPU count, GPU model, or NIXL backends,
+   *        or if the cluster cannot form.
+   * @throw NotImplementedError if the world size exceeds one and NIXL was not built in.
    * @throw NIXLError if a backend cannot be initialized or memory cannot be registered.
    */
-  [[nodiscard]] static std::unique_ptr<ClusterRuntime> join(
+  [[nodiscard]] static std::unique_ptr<ClusterRuntime> create(
     ClusterEnvironment const& environment,
-    std::vector<std::shared_ptr<GPURuntime>> runtimes,
-    ClusterRuntimeOptions const& options = {});
+    std::span<GPUDeviceId const> devices,
+    GPURuntimeOptions const& gpu_options       = {},
+    ClusterRuntimeOptions const& options       = {},
+    NumaNodeRuntimeOptions const& host_options = {});
 
   /**
    * @brief Releases the NIXL agent and then leaves the control plane.
@@ -94,9 +112,15 @@ class ClusterRuntime {
   [[nodiscard]] int world_size() const;
 
   /**
-   * @brief This rank's GPU runtimes, in the order they were passed to join().
+   * @brief This rank's GPU runtimes, in the device order passed to create().
    */
   [[nodiscard]] std::span<std::shared_ptr<GPURuntime> const> runtimes() const;
+
+  /**
+   * @brief Execution threads per run on this rank: ClusterRuntimeOptions::num_threads, or one per
+   * GPU when that was not set.
+   */
+  [[nodiscard]] SizeType num_threads() const;
 
   /**
    * @brief The control plane that carries barriers and aborts between the ranks.
@@ -105,8 +129,18 @@ class ClusterRuntime {
 
   /**
    * @brief How ranks read each other's memory, or null for a cluster of one rank.
+   *
+   * The returned pointer is borrowed and stays valid until this cluster is destroyed.
    */
   [[nodiscard]] RemoteMemory const* remote_memory() const;
+
+  /**
+   * @brief Prints a warning when a run on this rank uses more threads than num_threads().
+   *
+   * The extra threads share UCX communication workers, so their reads from other ranks may be
+   * slower. Without the UCX backend, or with a single rank, this prints nothing.
+   */
+  void warn_if_run_exceeds_threads(SizeType num_threads) const;
 
   /**
    * @brief Waits until no other run holds the cluster and returns a lock that reserves it.
@@ -114,6 +148,12 @@ class ClusterRuntime {
   [[nodiscard]] std::unique_lock<std::mutex> acquire_run() const;
 
  private:
+  [[nodiscard]] static std::unique_ptr<ClusterRuntime> join_connected(
+    ClusterEnvironment const& environment,
+    std::vector<std::shared_ptr<GPURuntime>> runtimes,
+    ClusterRuntimeOptions const& options,
+    std::unique_ptr<ClusterControlPlane> control_plane);
+
   struct Impl;
   explicit ClusterRuntime(std::unique_ptr<Impl> impl);
   std::unique_ptr<Impl> impl_;

@@ -51,8 +51,8 @@ class IOCache;
  * example, by running a parameter sweep without regenerating the compiled code.
  */
 struct ExecuteOptions {
-  /// Total execution threads, including the caller. Defaults to one per selected GPU.
-  /// Must be positive and provide at least one worker per selected GPU.
+  /// Total execution threads, including the caller. Defaults to one per selected GPU, or on a
+  /// cluster to ClusterRuntime::num_threads(). Must provide at least one worker per selected GPU.
   std::optional<SizeType> num_threads;
   /// Pinned host resource used to stage file-backed data before copying it to the device.
   std::optional<rmm::host_device_async_resource_ref> staging_mr;
@@ -236,9 +236,9 @@ class CompiledQuery {
    * every other rank receives null. Each rank runs the instances on the GPUs it joined the
    * cluster with. `options.num_instances` and `options.num_hash_partitions` count instances and
    * partitions across all ranks, and default to the total GPU count. `options.num_threads` is
-   * this rank's worker budget. A file-backed table must be registered with the same files on
-   * every rank, and each rank scans its own share of its row groups. An in-memory table holds
-   * what this rank loaded, and this rank scans all of it.
+   * this rank's worker budget and defaults to the cluster's num_threads(). A file-backed table must
+   * be registered with the same files on every rank, and each rank scans its own share of its row
+   * groups. An in-memory table holds what this rank loaded, and this rank scans all of it.
    *
    * A cluster of one rank runs exactly like the overload that takes runtimes. When any rank
    * fails, every rank's call throws, and the cluster must be joined again.

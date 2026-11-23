@@ -19,7 +19,9 @@
 #include <dbcompiler/plan/project.hpp>
 #include <dbcompiler/plan/sort.hpp>
 #include <dbcompiler/plan/table_scan.hpp>
+#include <dbcompiler/runtime/cluster_runtime.hpp>
 #include <dbcompiler/runtime/driver.hpp>
+#include <dbcompiler/runtime/fabric_memory_resource.hpp>
 #include <dbcompiler/runtime/gpu_runtime.hpp>
 #include <dbcompiler/runtime/jit_compile_service.hpp>
 #include <dbcompiler/table/cudf_conversion.hpp>
@@ -39,6 +41,7 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <future>
 #include <mutex>
 #include <optional>
@@ -627,6 +630,65 @@ TEST(GPURuntimePoolTest, FixedPoolReportsTheAllocationThatHoldsItsBuffers)
   EXPECT_FALSE(capped.pool_allocation().has_value());
 }
 
+// Opt in on machines with an authorized IMEX domain. Ordinary GPU CI need not have IMEX.
+TEST(GPURuntimePoolTest, FabricAllocationIsExportableAndAccessibleByLocalPeers)
+{
+  if (std::getenv("DBCOMPILER_TEST_FABRIC") == nullptr) {
+    GTEST_SKIP() << "Set DBCOMPILER_TEST_FABRIC=1 in an IMEX-enabled allocation";
+  }
+  int device_count = 0;
+  DBCOMPILER_CUDA_TRY(cudaGetDeviceCount(&device_count));
+  std::vector<GPUDeviceId> devices;
+  for (int device_idx = 0; device_idx < device_count; ++device_idx) {
+    devices.push_back(GPUDeviceId{device_idx});
+  }
+  auto const runtimes = GPURuntime::create_group(devices, small_pool(DevicePoolKind::rmm_fabric));
+  for (auto const& runtime : runtimes) {
+    CUDADeviceGuard const guard{runtime->device()};
+    auto const pool = runtime->pool_allocation();
+    ASSERT_TRUE(pool.has_value());
+    for (GPUDeviceId reader : devices) {
+      CUmemLocation location{CU_MEM_LOCATION_TYPE_DEVICE, reader.value};
+      unsigned long long flags = 0;
+      DBCOMPILER_CU_TRY(
+        cuMemGetAccess(&flags, &location, reinterpret_cast<CUdeviceptr>(pool->data())));
+      EXPECT_EQ(flags, CU_MEM_ACCESS_FLAGS_PROT_READWRITE);
+    }
+    CUmemGenericAllocationHandle handle{};
+    DBCOMPILER_CU_TRY(cuMemRetainAllocationHandle(&handle, pool->data()));
+    CUmemFabricHandle exported{};
+    CUresult const export_result =
+      cuMemExportToShareableHandle(&exported, handle, CU_MEM_HANDLE_TYPE_FABRIC, 0);
+    DBCOMPILER_CU_TRY(cuMemRelease(handle));
+    DBCOMPILER_CU_TRY(export_result);
+    rmm::device_buffer buffer{4096, runtime->stream(), runtime->mr()};
+    EXPECT_GE(reinterpret_cast<std::uintptr_t>(buffer.data()),
+              reinterpret_cast<std::uintptr_t>(pool->data()));
+    EXPECT_LE(reinterpret_cast<std::uintptr_t>(buffer.data()) + buffer.size(),
+              reinterpret_cast<std::uintptr_t>(pool->data()) + pool->size());
+  }
+  // Check non-granularity-aligned capacity, shared ownership, and VMM peer permissions.
+  CUDADeviceGuard const guard{devices.front()};
+  FabricMemoryResource resource{4096};
+  resource.enable_access(devices);
+  FabricMemoryResource copy = resource;
+  void* pointer             = resource.allocate_sync(4096);
+  EXPECT_THROW((void)copy.allocate_sync(1), rmm::out_of_memory);
+  DBCOMPILER_CUDA_TRY(cudaMemset(pointer, 0x5a, 4096));
+  DBCOMPILER_CUDA_TRY(cudaDeviceSynchronize());
+  for (GPUDeviceId device : devices) {
+    CUDADeviceGuard const peer_guard{device};
+    std::array<unsigned char, 4096> output{};
+    DBCOMPILER_CUDA_TRY(cudaMemcpy(output.data(), pointer, output.size(), cudaMemcpyDefault));
+    EXPECT_TRUE(
+      std::all_of(output.begin(), output.end(), [](unsigned char value) { return value == 0x5a; }));
+  }
+  copy.deallocate_sync(pointer, 4096);
+  EXPECT_THROW((void)resource.allocate_sync(4097), rmm::out_of_memory);
+  pointer = copy.allocate_sync(4096);
+  resource.deallocate_sync(pointer, 4096);
+}
+
 TEST_F(SingleGPURuntimeTest, PendingQueriesCompileTogetherOnOneService)
 {
   std::vector<PendingQuery> pending;
@@ -658,6 +720,38 @@ TEST_F(SingleGPURuntimeTest, DroppedPendingQueryWaitsAndLeavesTheServiceUsable)
   CompiledQuery query = compile_plan(*make_plan(), *catalog_, runtimes_);
   auto result         = query.execute(*catalog_, *runtimes_[0], {.num_threads = 2});
   EXPECT_EQ(read_result(std::move(result), runtimes_[0]), expected_result(0));
+}
+
+TEST(GPURuntimePoolTest, ClusterAutomaticMatchesFabricAvailability)
+{
+  std::array const devices{GPUDeviceId{0}};
+  bool fabric_available = true;
+  try {
+    auto const strict = GPURuntime::create_group(devices, small_pool(DevicePoolKind::rmm_fabric));
+  } catch (FabricUnavailableError const&) {
+    fabric_available = false;
+  }
+  auto cluster =
+    ClusterRuntime::create(ClusterEnvironment{}, devices, small_pool(DevicePoolKind::automatic));
+  ASSERT_EQ(cluster->runtimes().size(), 1);
+  auto const& runtime = cluster->runtimes().front();
+  CUDADeviceGuard const guard{runtime->device()};
+  auto const pool = runtime->pool_allocation();
+  ASSERT_TRUE(pool.has_value());
+  if (fabric_available) {
+    CUmemGenericAllocationHandle handle{};
+    DBCOMPILER_CU_TRY(cuMemRetainAllocationHandle(&handle, pool->data()));
+    CUmemFabricHandle exported{};
+    CUresult const result =
+      cuMemExportToShareableHandle(&exported, handle, CU_MEM_HANDLE_TYPE_FABRIC, 0);
+    DBCOMPILER_CU_TRY(cuMemRelease(handle));
+    EXPECT_EQ(result, CUDA_SUCCESS);
+  }
+  rmm::device_buffer buffer{4096, runtime->stream(), runtime->mr()};
+  EXPECT_GE(reinterpret_cast<std::uintptr_t>(buffer.data()),
+            reinterpret_cast<std::uintptr_t>(pool->data()));
+  EXPECT_LE(reinterpret_cast<std::uintptr_t>(buffer.data()) + buffer.size(),
+            reinterpret_cast<std::uintptr_t>(pool->data()) + pool->size());
 }
 
 }  // namespace

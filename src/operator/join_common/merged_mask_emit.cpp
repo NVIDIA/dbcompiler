@@ -27,11 +27,12 @@ namespace dbcompiler::join_common {
 MergedMaskEmitOperator::MergedMaskEmitOperator(JoinBuildMultiChunkOperator const* build,
                                                std::unique_ptr<ExchangeInput> masks,
                                                SizeType num_instances,
-                                               cuda::stream_ref stream,
                                                MaskPolarity polarity)
-  : build_{build}, polarity_{polarity}
+  : build_{build}, polarity_{polarity}, masks_{std::move(masks)}, num_instances_{num_instances}
+{ DBCOMPILER_EXPECTS(build_ != nullptr && masks_ != nullptr, "Missing mask exchange input"); }
+
+void MergedMaskEmitOperator::read_mask_ranges(cuda::stream_ref stream)
 {
-  DBCOMPILER_EXPECTS(build_ != nullptr && masks != nullptr, "Missing mask exchange input");
   std::unordered_map<std::size_t, SizeType> build_chunks;
   for (SizeType chunk_idx = 0; chunk_idx < build_->num_chunks(); ++chunk_idx) {
     auto const& identity = build_->build_chunk(chunk_idx)->exchange_chunk_id;
@@ -40,7 +41,7 @@ MergedMaskEmitOperator::MergedMaskEmitOperator(JoinBuildMultiChunkOperator const
                        "Duplicate broadcast chunk identity");
   }
   std::map<std::pair<std::size_t, SizeType>, MaskRange> ranges;
-  while (std::unique_ptr<Table> chunk = masks->next(stream)) {
+  while (std::unique_ptr<Table> chunk = masks_->next(stream)) {
     DBCOMPILER_EXPECTS(chunk->source_row_range.has_value() && chunk->num_columns() == 1,
                        "Invalid mask exchange fragment");
     Table::SourceRowRange const identity = *chunk->source_row_range;
@@ -66,7 +67,7 @@ MergedMaskEmitOperator::MergedMaskEmitOperator(JoinBuildMultiChunkOperator const
   }
   for (auto& entry : ranges) {
     MaskRange& range = entry.second;
-    DBCOMPILER_EXPECTS(range.fragments.size() == num_instances,
+    DBCOMPILER_EXPECTS(range.fragments.size() == num_instances_,
                        "Mask exchange is missing a replica fragment");
     mask_ranges_.push_back(std::move(range));
   }
@@ -75,6 +76,8 @@ MergedMaskEmitOperator::MergedMaskEmitOperator(JoinBuildMultiChunkOperator const
 void MergedMaskEmitOperator::prepare_mask_indices(cuda::stream_ref stream,
                                                   rmm::device_async_resource_ref mr)
 {
+  read_mask_ranges(stream);
+  if (mask_ranges_.empty()) { return; }
   std::vector<uint8_t const*> pointers;
   for (MaskRange const& range : mask_ranges_) {
     for (auto const& fragment : range.fragments) {
@@ -119,6 +122,16 @@ OperatorState MergedMaskEmitOperator::execute(std::unique_ptr<Table> input,
                                               rmm::device_async_resource_ref mr)
 {
   DBCOMPILER_EXPECTS(input == nullptr, "Merged mask emit does not accept input");
+  // Reading replica masks can block on remote transfers. Do it on a worker, not while the
+  // coordinator serializes pipeline construction. Cache failures because the input is consumable.
+  std::call_once(prepare_masks_once_, [&] {
+    try {
+      prepare_mask_indices(stream, mr);
+    } catch (...) {
+      initialization_failure_ = std::current_exception();
+    }
+  });
+  if (initialization_failure_) { std::rethrow_exception(initialization_failure_); }
   SizeType const num_chunks = static_cast<SizeType>(mask_ranges_.size());
   SizeType const output_idx = next_chunk_.fetch_add(1, std::memory_order_relaxed);
   if (output_idx >= num_chunks) {
@@ -126,8 +139,7 @@ OperatorState MergedMaskEmitOperator::execute(std::unique_ptr<Table> input,
     return OperatorState::finished;
   }
   Table const* build_chunk = build_->build_chunk(mask_ranges_[output_idx].chunk_idx);
-  std::call_once(prepare_masks_once_, [&] { prepare_mask_indices(stream, mr); });
-  MaskRange& range = mask_ranges_[output_idx];
+  MaskRange& range         = mask_ranges_[output_idx];
   range.selected_indices->set_stream(stream);
   output =
     compose_table_pos_list(build_chunk->view(build_->build_output_column_indices()),

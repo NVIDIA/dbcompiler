@@ -145,7 +145,8 @@ def run_compile_failure(cluster, session, directory):
 def run_rank(scenario, directory):
     """One rank of a two-process case. Rank 0 writes what it checked into ``directory``."""
     cluster = dbc.Cluster.from_environment(barrier_timeout=60)
-    session = dbc.Session(20, 0, pool_kind=dbc.DevicePoolKind.RMM, gpus=[0], cluster=cluster)
+    session = dbc.Session(20, 0, pool_kind=dbc.DevicePoolKind.RMM, gpus=[0], num_threads=4,
+                          cluster=cluster)
     path = Path(directory) / f"rank{cluster.rank}.parquet"
     rows = mixed_rows(cluster.rank)
     pq.write_table(pa.table({
@@ -161,7 +162,7 @@ def run_rank(scenario, directory):
     report = {"exchange_layout": query.exchange_layout}
     instances = 4
     for _ in range(2):
-        result = query.execute(num_instances=instances, num_threads=4)
+        result = query.execute(num_instances=instances)
         if cluster.rank != 0:
             assert result is None, "only rank 0 receives a result"
             continue

@@ -33,11 +33,18 @@ namespace dbcompiler {
 /**
  * @brief Selects the allocator behind a GPU runtime's device memory pool.
  *
- * `rmm` uses RMM's `pool_memory_resource`.
+ * `rmm` uses a fixed-size RMM pool backed by cudaMalloc allocations.
+ * `rmm_fabric` uses the same kind of RMM pool backed by CUDA VMM allocations with exportable
+ * FABRIC handles. Explicit selection requires device support and IMEX authorization and never
+ * falls back to `rmm`.
  * `cuda_async` uses a CUDA stream-ordered memory pool.
- * `automatic` picks `rmm` when the device input cache is disabled and `cuda_async` otherwise.
+ *
+ * Outside a cluster, `automatic` picks `rmm` when the device input cache is disabled and
+ * `cuda_async` otherwise. ClusterRuntime::create instead tries `rmm_fabric` and uses `rmm` on all
+ * ranks if any selected GPU lacks FABRIC support or authorization. It does not check NVLink
+ * connectivity. Other initialization errors, including out-of-memory, do not trigger fallback.
  */
-enum class DevicePoolKind { automatic, rmm, cuda_async };
+enum class DevicePoolKind { automatic, rmm, cuda_async, rmm_fabric };
 
 struct GPURuntimeOptions {
   int pool_percent_of_total_memory = 90;
@@ -63,7 +70,8 @@ class GPURuntime {
    *
    * Most callers use `create_group`, which also creates the host runtimes and lets every GPU in
    * the group access every runtime's pool. A runtime created here forms a group of its own: it
-   * cannot join a multi-GPU execution, and other GPUs cannot read a CUDA async pool it owns.
+   * cannot join a multi-GPU execution, and other GPUs cannot read a CUDA async or FABRIC pool it
+   * owns.
    *
    * @param[in] device       GPU to manage.
    * @param[in] options      Device pool and input cache budgets.
@@ -108,8 +116,8 @@ class GPURuntime {
   { return host_runtime_; }
   [[nodiscard]] cuda::stream_ref stream() const;
   [[nodiscard]] rmm::device_async_resource_ref mr() const;
-  /// The single CUDA allocation behind the fixed-size RMM pool, or no value with a CUDA async
-  /// pool. Every allocation from mr() lies inside it, so a network transport can register the
+  /// The single CUDA allocation or VMM mapping behind the fixed-size pool, or no value with an
+  /// async pool. Every allocation from mr() lies inside it, so a network transport can register the
   /// whole pool once instead of registering each buffer. NIXL transport in this repo does not
   /// support the CUDA async pool.
   [[nodiscard]] std::optional<std::span<std::byte>> pool_allocation() const;

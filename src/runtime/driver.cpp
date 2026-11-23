@@ -187,6 +187,7 @@ std::unique_ptr<Table> CompiledQuery::execute(Catalog const& catalog,
                                               ClusterRuntime const& cluster,
                                               ExecuteOptions options) const
 {
+  if (!options.num_threads.has_value()) { options.num_threads = cluster.num_threads(); }
   if (cluster.world_size() == 1) { return execute(catalog, cluster.runtimes(), options); }
   auto const run = cluster.acquire_run();
 
@@ -300,6 +301,7 @@ std::unique_ptr<Table> CompiledQuery::execute_on_ranks(
 
   std::optional<ClusterRunContext> run_context;
   if (cluster != nullptr) {
+    cluster->warn_if_run_exceeds_threads(placement.num_threads);
     Fingerprint fingerprint;
     fingerprint.add(run_fingerprint(structure_fingerprint_, exchange_layout_, placement));
     fingerprint.add(input_fingerprint(pipelines_, catalog));

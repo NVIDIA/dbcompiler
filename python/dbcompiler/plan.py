@@ -1079,7 +1079,7 @@ class SortNode(PlanNode):
     locally, gather, then apply a second limited sort.
     """
 
-    __slots__ = ()
+    __slots__ = ("_sort_key_indices",)
 
     def __init__(
         self,
@@ -1101,8 +1101,10 @@ class SortNode(PlanNode):
             raise ValueError("SortNode must have at least one sort key")
 
         native_keys = []
+        sort_key_indices = []
         for key in normalized_keys:
             column_idx = input.column_index(key.column)
+            sort_key_indices.append(column_idx)
             native_keys.append(
                 dbcompiler._native._SortKey(column_idx, key.ascending, key.nulls_first)
             )
@@ -1110,3 +1112,9 @@ class SortNode(PlanNode):
         super().__init__(
             dbcompiler._native.sort_node(input._native, native_keys, limit), input.output_columns
         )
+        self._sort_key_indices = tuple(sort_key_indices)
+
+    @property
+    def sort_key_indices(self) -> tuple[int, ...]:
+        """Output column indices defining this node's ORDER BY keys, in key order."""
+        return self._sort_key_indices

@@ -282,8 +282,7 @@ class SemiJoinBuildLeftEmitOperator : public Operator {
   /// Combine delivered mask fragments. The publishing endpoint retains borrowed mask storage.
   SemiJoinBuildLeftEmitOperator(JoinBuildMultiChunkOperator const* build,
                                 std::unique_ptr<ExchangeInput> masks,
-                                SizeType num_instances,
-                                cuda::stream_ref stream);
+                                SizeType num_instances);
 
   /**
    * @brief Emits the next chunk of matched left rows. `input` must be null (source operator).

@@ -670,6 +670,8 @@ class LoopbackRemoteMemory final : public RemoteMemory {
       DBCOMPILER_EXPECTS(descriptor != nullptr, "loopback: foreign descriptor");
       DBCOMPILER_EXPECTS(live_.contains(descriptor->address, request.bytes),
                          "loopback: read of memory that its owner already freed");
+      DBCOMPILER_EXPECTS(live_.contains(request.destination, request.bytes),
+                         "loopback: destination freed before its read completed");
       DBCOMPILER_CUDA_TRY(
         cudaMemcpy(request.destination, descriptor->address, request.bytes, cudaMemcpyDefault));
       ++reads;
@@ -963,7 +965,7 @@ TEST_F(MultiRankTest, ChunksOutsideTheRegisteredPoolAreStagedForRemoteReads)
       *std::make_shared<GatherNode>(scan_values()));
     compile(created.pipelines());
   }
-  auto results = run(1);
+  auto results                  = run(1);
   std::unique_ptr<Table> result = results[0].get();
   ASSERT_NE(result, nullptr);
   EXPECT_EQ(sorted_int32(*result, 0, ranks_[0]->runtime().stream()), all_values(2));
@@ -1079,11 +1081,18 @@ TEST(MultiRankProcess, Run)
   options.device_cache_percent_of_pool = 0;
   NumaNodeRuntimeOptions const host_options{.host_pool_bytes    = std::size_t{1} << 28,
                                             .staging_pool_bytes = std::size_t{1} << 28};
-  auto runtimes = GPURuntime::create_group(std::span{&gpu, 1}, options, host_options);
+  std::vector<std::shared_ptr<GPURuntime>> runtimes;
   ClusterRuntimeOptions cluster_options;
+  cluster_options.num_threads                     = 4;
   cluster_options.control_plane.bootstrap_timeout = 60s;
   cluster_options.control_plane.barrier_timeout   = 60s;
-  auto cluster = ClusterRuntime::join(environment, runtimes, cluster_options);
+  if (std::getenv("DBCOMPILER_TEST_POOL_AUTOMATIC") != nullptr) {
+    options.pool_kind = DevicePoolKind::automatic;
+  }
+  auto cluster =
+    ClusterRuntime::create(environment, std::span{&gpu, 1}, options, cluster_options, host_options);
+  ASSERT_EQ(cluster->num_threads(), 4);
+  runtimes.assign(cluster->runtimes().begin(), cluster->runtimes().end());
   Catalog catalog;
   {
     CUDADeviceGuard const guard{gpu};
@@ -1099,7 +1108,6 @@ TEST(MultiRankProcess, Run)
   ExecuteOptions execute_options;
   execute_options.num_instances =
     selected.instances_per_gpu * static_cast<SizeType>(environment.world_size);
-  execute_options.num_threads = 4;
   if (!selected.expected_failure.empty()) {
     try {
       (void)query.execute(catalog, *cluster, execute_options);
@@ -1110,8 +1118,11 @@ TEST(MultiRankProcess, Run)
     }
     return;
   }
-  // Two runs check that a cluster serves one query after another.
-  for (int run = 0; run < 2; ++run) {
+  // Every run reuses the UCX workers made for the cluster's four threads. Rank 0 alone uses fewer
+  // threads, and then more, whose extra threads share workers.
+  std::array<std::optional<SizeType>, 5> const thread_counts{std::nullopt, 2, 1, 6, std::nullopt};
+  for (std::optional<SizeType> num_threads : thread_counts) {
+    execute_options.num_threads = environment.rank == 0 ? num_threads : std::optional<SizeType>{};
     std::unique_ptr<Table> const result = query.execute(catalog, *cluster, execute_options);
     if (environment.rank != 0) {
       EXPECT_EQ(result, nullptr);
@@ -1150,6 +1161,12 @@ std::vector<std::optional<int>> run_processes(int world_size,
     statuses.push_back(rank->wait_for_exit(5min));
   }
   return statuses;
+}
+
+TEST(MultiRankProcessPoolTest, AutomaticPoolsExchangeData)
+{
+  EXPECT_EQ(run_processes(2, "gather", {"DBCOMPILER_TEST_POOL_AUTOMATIC=1"}),
+            (std::vector<std::optional<int>>{0, 0}));
 }
 
 class MultiRankProcessTest : public ::testing::TestWithParam<std::string> {};

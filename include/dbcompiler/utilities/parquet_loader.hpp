@@ -105,11 +105,12 @@ struct ParquetLoadDestination {
  * @brief Loads partitions round-robin over destinations, continuing the catalog partition count.
  *
  * With a non-null shard_cluster, every rank must call with the same ordered files, schema,
- * projection and soft row limit. Row groups are numbered across files within this call and
- * assigned by global index modulo world size before packing local chunks. A rank with no rows
- * appends nothing. Input metadata is compared collectively before reading data. Failures abort
- * the cluster. Without shard_cluster, all row groups are loaded as before.
- * Each partition is synchronized before publication. The calling CUDA device is restored.
+ * projection and soft row limit. Row groups are numbered across files within this call, and each
+ * rank loads one consecutive run of them, so data stored in key order keeps contiguous keys on
+ * every rank. The runs are balanced by row count. A rank with no rows appends nothing. Input
+ * metadata is compared collectively before reading data. Failures abort the cluster. Without
+ * shard_cluster, all row groups are loaded as before. Each partition is synchronized before
+ * publication. The calling CUDA device is restored.
  */
 void load_parquet_to_catalog(Catalog& catalog,
                              std::string const& table_name,

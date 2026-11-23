@@ -589,8 +589,7 @@ std::unique_ptr<Operator> SemiJoinBuildLeftEmitBlueprint::make_operator(
     return std::make_unique<SemiJoinBuildLeftEmitOperator>(
       build,
       context.exchange_backend->make_input(*mask_exchange_, context.endpoint.instance),
-      context.num_instances,
-      context.stream);
+      context.num_instances);
   }
   MatchMaskSource const* probe =
     dynamic_cast<MatchMaskSource*>(&context.get_pipeline_endpoint(probe_pipeline_id_));
@@ -636,8 +635,7 @@ std::unique_ptr<Operator> AntiJoinBuildLeftEmitBlueprint::make_operator(
     return std::make_unique<AntiJoinBuildLeftEmitOperator>(
       build,
       context.exchange_backend->make_input(*mask_exchange_, context.endpoint.instance),
-      context.num_instances,
-      context.stream);
+      context.num_instances);
   }
   MatchMaskSource const* const probe =
     dynamic_cast<MatchMaskSource*>(&context.get_pipeline_endpoint(probe_pipeline_id_));

@@ -42,9 +42,41 @@ cmake --build build -j
 
 `--cuda-arch 120` limits NIXL's device code to one GPU architecture and shortens the build. On a node with AWS EFA, add `--libfabric /opt/amazon/efa` to also build the LIBFABRIC backend against the EFA installer's libfabric. Pass `-DDBCOMPILER_NIXL_ROOT=<prefix>` to CMake if NIXL was installed elsewhere with `--prefix`. The script replaces its installation directory on every run, so it accepts only a missing or empty directory, or one it installed into before.
 
+## Generating TPC-H Data and Reference Results
+
+Run data generation and reference queries on a compute node with the `dbcompiler` environment activated. Install `tpchgen-cli` if needed (`python -m pip install tpchgen-cli`). The generation script uses four independent processes with eight threads each by default. Each process exits after one part, keeping long-running generator memory growth bounded.
+
+For a single-file dataset, omit the part options:
+
+```bash
+python scripts/gen_tpch_data.py /path/to/sf1_chunk1g --scale-factor 1
+```
+
+For a partitioned SF8K dataset with 1 GB target row groups:
+
+```bash
+python scripts/gen_tpch_data.py /path/to/sf8k_chunk1g --scale-factor 8000 \
+  --table-parts lineitem=128,orders=32,partsupp=16,part=8,customer=8,supplier=4 \
+  --jobs 4 --threads 8 --row-group-bytes 1000000000
+```
+
+Tables with one part are written as `<table>.parquet`. Partitioned tables are written as `<table>/<table>.<part>.parquet`. `--parts N` sets the default for all tables except nation and region, and `--table-parts` overrides individual tables. The Python query runners and reference generator also accept a single file inside a table subdirectory, as in the existing SF8K dataset. They sort the file list identically on every rank and reject a table that mixes root-level and subdirectory files. Host loading continues to assign row groups across ranks, independently of file boundaries. Input loading remains outside query execution timing.
+
+Generation requires an empty output directory unless `--resume` is supplied. Repeat the same scale factor, part counts and row-group size with `--resume` to reuse completed parts; the generator version must also match. Interrupted temporary parts are regenerated. A manifest prevents readers from accepting a dataset before all parts are complete. After a hard job termination, confirm the old job has ended before removing its `.generation.lock` and resuming. Datasets produced by other tools can be read without this manifest, but their completeness must be checked separately.
+
+Generate all 22 reference results, or select queries with `--queries 4,6,18`:
+
+```bash
+python scripts/gen_tpch_reference.py /path/to/sf8k_chunk1g \
+  -o /path/to/sf8k_reference --scale-factor 8000 \
+  --threads 32 --memory-limit 600GB --temp-directory /path/to/large-scratch
+```
+
+Choose memory and scratch limits appropriate for the compute node. Large reference queries can spill substantial intermediate data to disk. Each query is computed once and exported as CSV and Parquet; incomplete exports use `.inprogress` suffixes. Reference file names remain `q01.parquet` through `q22.parquet`, so the query command is unchanged. The legacy C++ TPC-H executables still expect single-file table input; partition discovery is supported by the Python runners.
+
 ## Converting a Dataset to NVCOMP-Parquet
 
-Run the conversion script from the project root after building with NVCOMP-Parquet support. It converts every Parquet file in the input dataset while preserving the original file names in a separate output directory.
+Run the conversion script from the project root after building with NVCOMP-Parquet support. It converts all Parquet files belonging to the eight TPC-H tables while preserving file names and table subdirectories. Before conversion, it checks that all tables are present and rejects unfinished input or missing parts recorded in the generation manifest. Without a manifest, it cannot detect missing parts. The output directory must be outside the input directory.
 
 ```bash
 ./scripts/convert_to_nvcomp_parquet.sh /path/to/sf100_chunk1g /path/to/sf100_chunk1g_nvcomp
@@ -84,8 +116,6 @@ python queries/tpch.py <query_number> <dataset_dir> <reference_dir> \
 Python physical plans can use `BroadcastNode`, `ShuffleNode`, and `GatherNode` for cooperative multi-GPU joins. Hash shuffle routes equal keys to the same instance without replicating payloads. Split shuffle balances each producer's rows without using their values. `query.execute` accepts `gpus`, `num_instances`, `num_hash_partitions`, and `num_threads`; plan nodes carry no GPU IDs. See [the Python interface](python_wrapper.md) for explicit broadcast- and shuffle-join examples.
 
 `--scale-factor SF` names the dataset's TPC-H scale factor, which only Q11 depends on: its FRACTION substitution parameter is 0.0001 / SF, and the reference must be generated with the same scale factor (`scripts/gen_tpch_reference.py --scale-factor SF`).
-
-Q3 validation allows full rows to exchange positions only when the reference revenue and order date are exactly equal. Order keys, priorities, and row counts must still match, and revenue retains the usual numeric tolerance. If `LIMIT 10` selects different orders from a boundary tie, the runner uses DuckDB to read all tied boundary candidates from the input Parquet and validate the selected rows. This extra check runs after timing and does not change the reference files.
 
 `--num-threads N` sets the total execution thread budget, including the caller. It defaults to one thread per selected GPU and must provide at least that many. Increasing `--num-instances` does not create extra threads. For in-memory input, `--scan-chunk-rows N` sets the soft row limit for catalog partitions; it has no effect on file-backed input.
 
@@ -155,7 +185,19 @@ On nodes connected by InfiniBand or plain Ethernet, keep the default `UCX` backe
 
 ### Host Input Across Ranks
 
-Use `--cluster --input-location host` to load ordinary Parquet into CPU memory before query compilation and timing. Every rank reads the same file metadata but loads only its row groups, assigned by their index modulo the rank count. Host partitions rotate over the selected GPUs’ nearby NUMA nodes. The runner prints each rank's loaded rows, partitions, and stored bytes per table. Both `--compression plain` and `compressed` are supported by this path; cross-node exchanges deliver plain dense values, while local input retains its configured encoding. Dictionary maintenance stays rank-local, so cluster Q16 groups by string values rather than dictionary IDs.
+Use `--cluster --input-location host` to load ordinary Parquet into CPU memory before query compilation and timing. Every rank reads the same file metadata but loads only its own consecutive run of row groups, balanced by row count, so tables stored in key order keep contiguous keys on each rank. Host partitions rotate over the selected GPUs’ nearby NUMA nodes. The runner prints each rank's loaded rows, partitions, and stored bytes per table. Both `--compression plain` and `compressed` are supported by this path; cross-node exchanges deliver plain dense values, while local input retains its configured encoding. Dictionary maintenance stays rank-local, so cluster Q16 groups by string values rather than dictionary IDs.
+
+On an IMEX-enabled cluster with CUDA FABRIC support, add `--pool-kind rmm_fabric` to use a fixed RMM GPU pool backed by exportable CUDA VMM memory. The Python equivalent is `Session(..., pool_kind=DevicePoolKind.RMM_FABRIC)`. This option grants access to the selected local GPUs and registers the mapped allocation with NIXL as usual. Unsupported hardware or missing export authorization fails explicitly, without falling back to `cudaMalloc`. With `--cluster`, the default `--pool-kind automatic` tries FABRIC and coordinates a fallback to ordinary RMM on all ranks if any selected GPU lacks FABRIC capability or authorization. It does not check NVLink connectivity. OOM and other initialization errors remain errors. Explicit `--pool-kind rmm_fabric` never falls back. Without `--cluster`, the default allocator is unchanged. FABRIC-capable allocations enable a transport to use cross-node NVLink, but do not force UCX to choose that path. Check IMEX access, cross-node handle import, and UCX transport diagnostics on the allocated compute nodes before claiming NVLink transport. Host input sharding and encoding are unchanged. On the tested GB200 IMEX allocation, the following environment selects CUDA IPC for cross-node GPU reads and TCP for control traffic:
+
+```bash
+export UCX_TLS=cuda_ipc,cuda_copy,tcp,self
+export UCX_CUDA_IPC_ENABLE_MNNVL=y
+export UCX_CUDA_IPC_ENABLE_GET_ZCOPY=y
+```
+
+Combine these settings with `--pool-kind rmm_fabric`. To verify the selected path, temporarily set `UCX_LOG_LEVEL=info UCX_PROTO_INFO=y` and look for inter-node `ucp_get` from CUDA memory into CUDA memory with `zero-copy | cuda_ipc/cuda`. Merely seeing `cuda_ipc` in the available endpoint lanes does not confirm it carries the reads. This transport selection is specific to nodes in a working NVLink/IMEX domain; omit it for ordinary RDMA clusters.
+
+Each rank creates one UCX communication worker per execution thread (`--num-threads`, defaulting to the number of selected GPUs) when it joins the cluster, and every query reuses them. No separate communication-worker setting is needed.
 
 Build the Python extension with `DBCOMPILER_ENABLE_NIXL=ON`. Host input does not require NVCOMP-Parquet conversion or `DBCOMPILER_ENABLE_PARQUET`. Input stays in host memory, but decoding during loading and query intermediate results still need GPU memory. `--scan-chunk-rows` limits loading chunks by row count, with one oversized row group permitted. Whole-stage exchange output is retained; spilling is not implemented.
 

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-NvidiaProprietary
+# SPDX-License-Identifier: Apache-2.0
+
 """Start one process per host for a multi-node dbcompiler run.
 
 Rank i runs on the i-th host of the list, and rank 0 coordinates the cluster. Every process

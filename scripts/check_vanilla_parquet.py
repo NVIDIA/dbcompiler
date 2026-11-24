@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
 """Check that vanilla Parquet files written by ``parquet_writer --format=vanilla`` reproduce their
 source files in vanilla readers, and that their footers follow the vanilla Parquet profile.
 

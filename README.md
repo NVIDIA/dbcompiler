@@ -1,6 +1,6 @@
 # DBCompiler
 
-DBCompiler is a GPU-accelerated query engine backend for OLAP queries. It takes a physical plan as input, lowers it into pipelines, and executes on the GPU.
+DBCompiler is a proof-of-concept GPU-accelerated query engine backend for OLAP workloads. It takes a physical plan as input, lowers it into pipelines, and executes them on the GPU.
 
 There are two defining features of this project:
 
@@ -68,3 +68,7 @@ See [Detailed Building and Running Instructions](docs/run_instructions.md) for t
 ## Contributions
 
 This project is currently not accepting contributions.
+
+## License and Dependencies
+
+DBCompiler is released as source code only under the [Apache License, Version 2.0](LICENSE). Building and running DBCompiler requires separately licensed NVIDIA dependencies, including proprietary CUDA Toolkit components, libNVVM, NVRTC, nvJitLink, nvPTXCompiler, nvCOMP, and the NVIDIA Management Library (NVML). These proprietary dependencies are not included in this source release and are not covered by DBCompiler's Apache-2.0 license. See [Third-Party Notices](THIRD_PARTY_NOTICES.md#proprietary-nvidia-dependencies) for details.

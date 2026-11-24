@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
 #
 # Builds NIXL from source against the active conda environment and installs it into
 # $CONDA_PREFIX/nixl, where CMake's DBCOMPILER_NIXL_ROOT looks by default.

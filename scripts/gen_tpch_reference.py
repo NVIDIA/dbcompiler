@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
 """Generate TPC-H reference results with DuckDB.
 
 Loads the eight TPC-H tables from ``<table>.parquet`` or ``<table>/*.parquet`` and runs the

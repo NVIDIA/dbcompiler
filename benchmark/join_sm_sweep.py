@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
 """Run a join SM sweep: python benchmark/join_sm_sweep.py --output-dir /tmp/join-results.
 
 Requires the dbcompiler environment, matplotlib, an idle Hopper-or-newer discrete GPU,

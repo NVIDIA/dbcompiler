@@ -3,16 +3,19 @@
 set -euo pipefail
 
 usage() {
-  echo "Usage: $0 <input_dataset_dir> <output_dataset_dir>" >&2
+  echo "Usage: $0 <input_dataset_dir> <output_dataset_dir> [parquet_writer options...]" >&2
+  echo "  Writes NVCOMP-Parquet unless --format=vanilla is given." >&2
 }
 
-if [[ $# -ne 2 ]]; then
+if [[ $# -lt 2 ]]; then
   usage
   exit 1
 fi
 
 input_dir=$1
 output_dir=$2
+shift 2
+writer_options=("$@")
 script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 project_root=$(cd -- "${script_dir}/.." && pwd)
 parquet_writer="${project_root}/build/parquet_writer"
@@ -69,5 +72,5 @@ while IFS= read -r -d '' relative_path; do
   output_path="${output_dir}/${relative_path}"
   mkdir -p -- "$(dirname -- "${output_path}")"
   echo "Converting ${input_path} to ${output_path}"
-  "${parquet_writer}" "${input_path}" "${output_path}"
+  "${parquet_writer}" "${writer_options[@]}" "${input_path}" "${output_path}"
 done < "${input_list}"

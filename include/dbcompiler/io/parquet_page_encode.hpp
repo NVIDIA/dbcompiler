@@ -79,6 +79,19 @@ template <typename Value>
   std::span<std::string_view const> strings, std::int64_t block_size);
 
 /**
+ * @brief Encodes integers as Parquet `PLAIN` values, the layout every numeric dictionary page must
+ * use: each value in little-endian byte order at its own width.
+ *
+ * @tparam Value `int32_t` or `int64_t`.
+ *
+ * @param[in] values Values of one page.
+ *
+ * @return The encoded page body.
+ */
+template <typename Value>
+[[nodiscard]] std::vector<std::uint8_t> encode_plain_integers(std::span<Value const> values);
+
+/**
  * @brief Encodes strings as Parquet `PLAIN` byte arrays, the layout every string dictionary page
  * must use: a 4-byte little-endian length before the bytes of each string.
  *

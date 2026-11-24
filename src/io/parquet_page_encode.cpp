@@ -198,6 +198,22 @@ std::vector<std::uint8_t> encode_delta_length_byte_array(std::span<std::string_v
   return out;
 }
 
+template <typename Value>
+std::vector<std::uint8_t> encode_plain_integers(std::span<Value const> values)
+{
+  static_assert(std::is_same_v<Value, std::int32_t> || std::is_same_v<Value, std::int64_t>);
+  static_assert(std::endian::native == std::endian::little,
+                "PLAIN values are little-endian, so the host bytes are copied as they are");
+  Bytes out(values.size_bytes());
+  if (!values.empty()) { std::memcpy(out.data(), values.data(), values.size_bytes()); }
+  return out;
+}
+
+template std::vector<std::uint8_t> encode_plain_integers<std::int32_t>(
+  std::span<std::int32_t const>);
+template std::vector<std::uint8_t> encode_plain_integers<std::int64_t>(
+  std::span<std::int64_t const>);
+
 std::vector<std::uint8_t> encode_plain_byte_array(std::span<std::string_view const> strings)
 {
   Bytes out;

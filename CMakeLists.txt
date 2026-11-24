@@ -61,7 +61,7 @@ if(DBCOMPILER_ENABLE_PARQUET)
     find_program(THRIFT_COMPILER thrift REQUIRED)
   endif()
 
-  # Google's Snappy compresses string character blocks on the host in parquet_writer.
+  # Google's Snappy implementation on the host for parquet_writer.
   find_package(Snappy CONFIG REQUIRED)
 
   # cuDF still uses nvCOMP 5. Link our nvCOMP 6 codecs statically and hide their symbols so neither
@@ -168,6 +168,7 @@ if(DBCOMPILER_ENABLE_PARQUET)
   list(APPEND dbcompiler_parquet_sources
     ${thrift_gen_sources}
     src/io/nvcomp_parquet.cpp
+    src/io/vanilla_parquet.cpp
     src/operator/parquet_scan/parquet_scan.cpp)
 endif()
 
@@ -321,7 +322,7 @@ if(DBCOMPILER_ENABLE_PARQUET)
   # the same reason.
   target_include_directories(dbcompiler SYSTEM PRIVATE "${thrift_gen_dir}")
   set_source_files_properties(${thrift_gen_sources} PROPERTIES COMPILE_OPTIONS "-w")
-  target_link_libraries(dbcompiler PRIVATE thrift::thrift dbcompiler_nvcomp)
+  target_link_libraries(dbcompiler PRIVATE thrift::thrift dbcompiler_nvcomp Snappy::snappy)
 
   # Companion tool that re-encodes standard parquet files into the NVCOMP-parquet layout the
   # streaming scan reads, so this repo owns both sides of the format.

@@ -10,26 +10,23 @@
  * its affiliates is strictly prohibited.
  */
 
-// Standalone tool that re-encodes a Parquet file with nvCOMP instead of the standard Parquet
-// encodings, producing the NVCOMP-parquet files consumed by ParquetScanOperator. It parses the
-// input footer with thrift to plan the output schema, reads the data one row group at a time with
-// cuDF, and compresses it:
+// Standalone tool that re-encodes a Parquet file into one of two layouts read by
+// ParquetScanOperator. It parses the input footer with thrift to plan the output schema, reads the
+// data one row group at a time with cuDF, and writes one output row group per input row group with
+// a thrift (TCompactProtocol) FileMetaData footer generated from the vendored
+// thrift/parquet.thrift.
+//
+// The default `nvcomp` format re-encodes every page with nvCOMP instead of the standard Parquet
+// encodings, producing the NVCOMP-parquet files that only dbcompiler reads:
 //
 //   * Integer columns, string offsets, and dictionary codes -> nvCOMP Cascaded on the GPU.
 //   * Floating-point columns                                -> Cascaded on unsigned raw bits.
 //   * BYTE_ARRAY character data                             -> Snappy on the host.
 //
-// The result is a structurally valid Parquet file: PAR1 magic, one row group per input row group,
-// one column chunk per column, and a thrift (TCompactProtocol) FileMetaData footer generated from
-// the vendored thrift/parquet.thrift.
-//
 // A chunk whose cardinality is below 10% starts with one DICTIONARY_PAGE and stores Cascaded UInt32
 // dictionary codes in its DATA_PAGE_V2 pages. Other chunks store encoded values directly in their
-// DATA_PAGE_V2 pages.
-//
-// Every page is marked with the non-standard Encoding::NVCOMP added to that thrift file.
-//
-// No page-level general-string compressor is applied on top of the encoded blocks
+// DATA_PAGE_V2 pages. Every page is marked with the non-standard Encoding::NVCOMP added to that
+// thrift file, and no page-level codec is applied on top of the encoded blocks
 // (CompressionCodec::UNCOMPRESSED).
 //
 // The per-page payload carries a self-describing framing of the compressed outputs (see
@@ -38,14 +35,25 @@
 // header, so the reader decompresses chunks directly from the staged page stream without alignment
 // issues.
 //
+// The `vanilla` format writes standard Parquet that any reader opens, laid out by the vanilla
+// Parquet profile of vanilla_parquet.hpp with better parallelism suitable for GPU decoding. Each
+// chunk is encoded on the host by io::encode_vanilla_parquet_chunk. This tool adds version 2 data
+// page headers, the offset index, encoding and size statistics, column chunk statistics, and the
+// profile marker in the footer. Floating-point columns are not part of the profile and are
+// rejected, and empty input row groups are dropped.
+//
+// Both formats pad every column chunk to io::column_chunk_file_alignment so the scan can read it
+// with direct I/O.
+//
 // Columns that actually contain nulls are rejected (this writer handles only flat, non-null
 // columns). A column whose schema is OPTIONAL but that is null-free is accepted and written as
 // REQUIRED. Every TPC-H column is non-null.
 //
 // Usage:
-//   parquet_writer <input_path> <output_path> [data_page_size_bytes]
+//   parquet_writer [options] <input_path> <output_path> [data_page_size_bytes]
 //
 // e.g. parquet_writer /data/tpch/nation.parquet /tmp/nation.nvcomp.parquet
+//      parquet_writer --format=vanilla /data/tpch/nation.parquet /tmp/nation.parquet
 
 #include "parquet_types.h"  // generated from thrift/parquet.thrift into the build directory
 
@@ -53,13 +61,18 @@
 #include <dbcompiler/error.hpp>
 #include <dbcompiler/io/detail/nvcomp_options.hpp>
 #include <dbcompiler/io/nvcomp_parquet.hpp>
+#include <dbcompiler/io/vanilla_parquet.hpp>
 #include <dbcompiler/table/cudf_conversion.hpp>
 #include <dbcompiler/table/string_conversion.hpp>
 #include <dbcompiler/utilities/helper.hpp>
 #include <dbcompiler/utilities/memory.hpp>
 
+#include <cudf/aggregation.hpp>
 #include <cudf/column/column_view.hpp>
 #include <cudf/io/parquet.hpp>
+#include <cudf/reduction.hpp>
+#include <cudf/scalar/scalar.hpp>
+#include <cudf/strings/attributes.hpp>
 #include <cudf/strings/strings_column_view.hpp>
 #include <cudf/table/table.hpp>
 
@@ -77,10 +90,14 @@
 #include <thrift/transport/TBufferTransports.h>
 
 #include <algorithm>
+#include <bit>
+#include <charconv>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
@@ -89,6 +106,7 @@
 #include <numeric>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -109,7 +127,12 @@ using dbcompiler::NotImplementedError;
 using dbcompiler::NVCompError;
 using dbcompiler::SizeType;
 using dbcompiler::SystemError;
+using dbcompiler::io::DictionaryCandidate;
 using dbcompiler::io::read_parquet_footer;
+using dbcompiler::io::VanillaChunkEncoding;
+using dbcompiler::io::VanillaParquetChunk;
+using dbcompiler::io::VanillaParquetOptions;
+using dbcompiler::io::VanillaParquetPage;
 using dbcompiler::io::detail::cascaded_compress_opts;
 using BlockAlgorithm = dbcompiler::io::BlockAlgorithm;
 
@@ -437,10 +460,12 @@ std::string plan_type_name(ColumnPlan const& plan)
 // Builds the leaf SchemaElement for a planned column in the output footer, mirroring the standard
 // Parquet logical-type annotations so the file is self-describing. Both the deprecated
 // ConvertedType and the LogicalType are populated, as recommended for format v1 compatibility.
-parquet_format::SchemaElement make_schema_element(ColumnPlan const& plan, std::string const& name)
+parquet_format::SchemaElement make_schema_element(ColumnPlan const& plan,
+                                                  parquet_format::SchemaElement const& source)
 {
   parquet_format::SchemaElement element;
-  element.__set_name(name);
+  element.__set_name(source.name);
+  if (source.__isset.field_id) { element.__set_field_id(source.field_id); }
   element.__set_type(plan.physical_type);
   // The writer only supports flat, non-nullable columns, so the repetition type is REQUIRED.
   element.__set_repetition_type(parquet_format::FieldRepetitionType::REQUIRED);
@@ -579,6 +604,8 @@ struct ColumnStats {
   std::uint64_t pages             = 0;  // dictionary and data pages written
   std::uint64_t dictionary_chunks = 0;  // chunks selected by the cardinality heuristic
   std::uint64_t dictionary_values = 0;  // distinct values across selected chunks
+  std::uint64_t snappy_chunks     = 0;  // vanilla only: chunks that declare the Snappy codec
+  std::uint64_t compressed_pages  = 0;  // vanilla only: pages stored as Snappy output
 };
 
 // Outcome of writing one page.
@@ -744,6 +771,35 @@ std::unique_ptr<Column> make_dictionary_source_column(cudf::column_view const& c
   std::uint8_t const* values =
     column.head<std::uint8_t>() + static_cast<std::size_t>(column.offset()) * element_width;
   return std::make_unique<Column>(type, num_rows, Buffer{values, data_bytes, mr});
+}
+
+// A StringView word stores the string's length in 16 bits, so it describes at most this many bytes.
+constexpr std::int32_t max_string_view_bytes = std::numeric_limits<std::uint16_t>::max();
+
+// Builds the dictionary candidate of a column chunk. The candidate is built from
+// StringViews, which would cut a longer string (>= max_string_view_bytes) short, so a string chunk
+// holding one gets no candidate and is written by the dense writers, which store every string in
+// full. Rejecting such strings is left to our reader with the StringView limit, since other readers
+// (e.g. PyArrow, DuckDB or cuDF) accept them.
+std::optional<DictionaryEncoding> build_dictionary_candidate(cudf::column_view const& column,
+                                                             cuda::stream_ref stream,
+                                                             rmm::device_async_resource_ref mr)
+{
+  if (column.type().id() == cudf::type_id::STRING && column.size() > 0) {
+    std::unique_ptr<cudf::column> const lengths =
+      cudf::strings::count_bytes(cudf::strings_column_view{column}, stream, mr);
+    std::unique_ptr<cudf::scalar> const longest =
+      cudf::reduce(lengths->view(),
+                   *cudf::make_max_aggregation<cudf::reduce_aggregation>(),
+                   cudf::data_type{cudf::type_id::INT32},
+                   stream,
+                   mr);
+    auto const& longest_bytes = static_cast<cudf::numeric_scalar<std::int32_t> const&>(*longest);
+    if (longest_bytes.value(stream) > max_string_view_bytes) { return std::nullopt; }
+  }
+  std::unique_ptr<Column> const dictionary_source =
+    make_dictionary_source_column(column, stream, mr);
+  return dbcompiler::encode_dictionary(*dictionary_source, stream, mr);
 }
 
 // Writes one dictionary-encoded column chunk. The dictionary page stores typed distinct values; a
@@ -1005,6 +1061,23 @@ parquet_format::ColumnChunk write_string_column(FileWriter& writer,
     parquet_format::Type::BYTE_ARRAY, name, num_rows, total_bytes, first_page_offset, std::nullopt);
 }
 
+// Adds the dense size of a column chunk to the report: its values, or for strings 64-bit offsets
+// plus the characters.
+void add_source_bytes(ColumnPlan const& plan,
+                      cudf::column_view const& column,
+                      cuda::stream_ref stream,
+                      ColumnStats& stats)
+{
+  std::uint64_t const num_rows = static_cast<std::uint64_t>(column.size());
+  if (plan.logical == LogicalKind::string) {
+    cudf::strings_column_view const strings{column};
+    stats.source_bytes +=
+      num_rows * sizeof(std::int64_t) + static_cast<std::uint64_t>(strings.chars_size(stream));
+  } else {
+    stats.source_bytes += num_rows * plan.element_width;
+  }
+}
+
 // Builds a dictionary candidate without consuming the dense source, applies the per-chunk 10%
 // cardinality threshold, and dispatches to the selected writer.
 parquet_format::ColumnChunk write_column(FileWriter& writer,
@@ -1016,20 +1089,13 @@ parquet_format::ColumnChunk write_column(FileWriter& writer,
                                          rmm::device_async_resource_ref mr,
                                          ColumnStats& stats)
 {
-  std::uint64_t const num_rows = static_cast<std::uint64_t>(column.size());
-  if (plan.logical == LogicalKind::string) {
-    cudf::strings_column_view const strings{column};
-    stats.source_bytes +=
-      num_rows * sizeof(std::int64_t) + static_cast<std::uint64_t>(strings.chars_size(stream));
-  } else {
-    stats.source_bytes += num_rows * plan.element_width;
-  }
-
-  std::unique_ptr<Column> dictionary_source = make_dictionary_source_column(column, stream, mr);
-  DictionaryEncoding dictionary = dbcompiler::encode_dictionary(*dictionary_source, stream, mr);
-  if (should_dictionary_encode(dictionary.cardinality, dictionary_source->num_rows())) {
+  add_source_bytes(plan, column, stream, stats);
+  std::optional<DictionaryEncoding> const dictionary =
+    build_dictionary_candidate(column, stream, mr);
+  if (dictionary.has_value() &&
+      should_dictionary_encode(dictionary->cardinality, static_cast<SizeType>(column.size()))) {
     return write_dictionary_column(
-      writer, plan, name, dictionary, data_page_size_bytes, stream, mr, stats);
+      writer, plan, name, *dictionary, data_page_size_bytes, stream, mr, stats);
   }
 
   if (plan.logical == LogicalKind::string) {
@@ -1059,45 +1125,460 @@ bool cudf_type_matches_plan(cudf::data_type type, ColumnPlan const& plan)
   return false;
 }
 
-}  // namespace
-
-int main(int argc, char** argv)
+// Copies `count` device values into a new host vector.
+template <typename Value>
+std::vector<Value> copy_to_host(Value const* device_values,
+                                std::size_t count,
+                                cuda::stream_ref stream)
 {
-  if (argc < 3) {
-    std::cerr
-      << "Usage: " << argv[0] << " <input_path> <output_path> [data_page_size_bytes]\n"
-      << "  Re-encodes the input Parquet file into a Parquet file using the non-standard NVCOMP\n"
-      << "  encoding: nvCOMP Cascaded for fixed-width columns (raw bits for floats) and "
-         "string\n"
-      << "  offsets, with Snappy for string characters. A column chunk uses a dictionary page and\n"
-      << "  Cascaded UInt32 codes when its cardinality is strictly below 10% of its row count.\n"
-      << "  Pages have no page-level codec. Columns containing nulls are rejected.\n";
-    return EXIT_FAILURE;
+  std::vector<Value> host_values(count);
+  if (count > 0) {
+    DBCOMPILER_CUDA_TRY(cudaMemcpyAsync(host_values.data(),
+                                        device_values,
+                                        count * sizeof(Value),
+                                        cudaMemcpyDeviceToHost,
+                                        stream.get()));
+    stream.sync();
+  }
+  return host_values;
+}
+
+// Host copy of a string column: the characters, and one view per row into them. It is move-only
+// because a copy would duplicate `chars` while its views still point into the original. A move
+// keeps the vector's buffer, so the views stay valid.
+struct HostStrings {
+  HostStrings()                                  = default;
+  HostStrings(HostStrings const&)                = delete;
+  HostStrings& operator=(HostStrings const&)     = delete;
+  HostStrings(HostStrings&&) noexcept            = default;
+  HostStrings& operator=(HostStrings&&) noexcept = default;
+
+  std::vector<char> chars;
+  std::vector<std::string_view> views;
+};
+
+// Copies `num_rows` strings described by device offsets and characters to the host. The first
+// offset may be nonzero, as in a sliced column.
+template <typename Offset>
+HostStrings copy_strings_to_host(Offset const* device_offsets,
+                                 char const* device_chars,
+                                 std::size_t num_rows,
+                                 cuda::stream_ref stream)
+{
+  std::vector<Offset> const offsets = copy_to_host(device_offsets, num_rows + 1, stream);
+  HostStrings strings;
+  strings.chars = copy_to_host(device_chars + offsets.front(),
+                               static_cast<std::size_t>(offsets.back() - offsets.front()),
+                               stream);
+  strings.views.reserve(num_rows);
+  for (std::size_t row_idx = 0; row_idx < num_rows; ++row_idx) {
+    strings.views.emplace_back(strings.chars.data() + (offsets[row_idx] - offsets.front()),
+                               static_cast<std::size_t>(offsets[row_idx + 1] - offsets[row_idx]));
+  }
+  return strings;
+}
+
+HostStrings copy_cudf_strings_to_host(cudf::column_view const& column, cuda::stream_ref stream)
+{
+  cudf::strings_column_view const strings{column};
+  cudf::column_view const offsets = strings.offsets();
+  std::size_t const num_rows      = static_cast<std::size_t>(column.size());
+  if (offsets.type().id() == cudf::type_id::INT64) {
+    return copy_strings_to_host(offsets.head<std::int64_t>() + column.offset(),
+                                strings.chars_begin(stream),
+                                num_rows,
+                                stream);
+  }
+  DBCOMPILER_EXPECTS(offsets.type().id() == cudf::type_id::INT32,
+                     "parquet_writer: string offsets must be INT32 or INT64");
+  return copy_strings_to_host(
+    offsets.head<std::int32_t>() + column.offset(), strings.chars_begin(stream), num_rows, stream);
+}
+
+// Encodes one integer column chunk in the vanilla profile. `dictionary` is the chunk's dictionary
+// when it passed the cardinality test, and null otherwise.
+template <typename Value>
+VanillaParquetChunk encode_vanilla_integer_column(cudf::column_view const& column,
+                                                  DictionaryEncoding const* dictionary,
+                                                  VanillaParquetOptions const& options,
+                                                  cuda::stream_ref stream)
+{
+  std::vector<Value> const values =
+    copy_to_host(column.data<Value>(), static_cast<std::size_t>(column.size()), stream);
+  if (dictionary == nullptr) {
+    return dbcompiler::io::encode_vanilla_parquet_chunk<Value>(values, std::nullopt, options);
+  }
+  std::vector<Value> const dictionary_values =
+    copy_to_host(static_cast<Value const*>(dictionary->dictionary_values->data()),
+                 dictionary->cardinality,
+                 stream);
+  std::vector<SizeType> const codes =
+    copy_to_host(dictionary->codes.data(), dictionary->codes.size(), stream);
+  return dbcompiler::io::encode_vanilla_parquet_chunk<Value>(
+    values, DictionaryCandidate<Value>{dictionary_values, codes}, options);
+}
+
+// Encodes one string column chunk in the vanilla profile, with `dictionary` as for integers. The
+// dictionary's StringView words are turned back into offsets and characters on the GPU first.
+VanillaParquetChunk encode_vanilla_string_column(cudf::column_view const& column,
+                                                 DictionaryEncoding const* dictionary,
+                                                 VanillaParquetOptions const& options,
+                                                 cuda::stream_ref stream,
+                                                 rmm::device_async_resource_ref mr)
+{
+  HostStrings const strings = copy_cudf_strings_to_host(column, stream);
+  if (dictionary == nullptr) {
+    return dbcompiler::io::encode_vanilla_parquet_chunk<std::string_view>(
+      strings.views, std::nullopt, options);
+  }
+  dbcompiler::OffsetCharsBuffers const dictionary_strings =
+    dbcompiler::convert_string_column_to_offsets<std::int64_t>(
+      static_cast<unsigned long long const*>(dictionary->dictionary_values->data()),
+      static_cast<char const*>(dictionary->dictionary_varlen->data()),
+      dictionary->cardinality,
+      stream,
+      mr);
+  HostStrings const dictionary_values =
+    copy_strings_to_host(static_cast<std::int64_t const*>(dictionary_strings.offsets->data()),
+                         static_cast<char const*>(dictionary_strings.chars->data()),
+                         dictionary->cardinality,
+                         stream);
+  std::vector<SizeType> const codes =
+    copy_to_host(dictionary->codes.data(), dictionary->codes.size(), stream);
+  return dbcompiler::io::encode_vanilla_parquet_chunk<std::string_view>(
+    strings.views, DictionaryCandidate<std::string_view>{dictionary_values.views, codes}, options);
+}
+
+// Encodes one column chunk in the vanilla profile. The dictionary is built on the GPU for every
+// chunk that allows one, as the nvcomp format does, and only handed to the encoder when it passes
+// the cardinality test, so the codes of high-cardinality chunks never leave the device.
+VanillaParquetChunk encode_vanilla_column(ColumnPlan const& plan,
+                                          cudf::column_view const& column,
+                                          VanillaParquetOptions const& options,
+                                          cuda::stream_ref stream,
+                                          rmm::device_async_resource_ref mr)
+{
+  std::optional<DictionaryEncoding> const dictionary =
+    build_dictionary_candidate(column, stream, mr);
+  DictionaryEncoding const* candidate =
+    dictionary.has_value() &&
+        dbcompiler::io::passes_dictionary_cardinality_test(dictionary->cardinality, column.size())
+      ? &*dictionary
+      : nullptr;
+  switch (plan.physical_type) {
+    case parquet_format::Type::INT32:
+      return encode_vanilla_integer_column<std::int32_t>(column, candidate, options, stream);
+    case parquet_format::Type::INT64:
+      return encode_vanilla_integer_column<std::int64_t>(column, candidate, options, stream);
+    case parquet_format::Type::BYTE_ARRAY:
+      return encode_vanilla_string_column(column, candidate, options, stream, mr);
+    default:
+      throw NotImplementedError{
+        "parquet_writer: the vanilla Parquet profile has no encoding for floating-point columns"};
+  }
+}
+
+parquet_format::Encoding::type data_page_encoding(VanillaChunkEncoding encoding)
+{
+  switch (encoding) {
+    case VanillaChunkEncoding::dictionary: return parquet_format::Encoding::RLE_DICTIONARY;
+    case VanillaChunkEncoding::delta_binary_packed:
+      return parquet_format::Encoding::DELTA_BINARY_PACKED;
+    case VanillaChunkEncoding::delta_length_byte_array:
+      return parquet_format::Encoding::DELTA_LENGTH_BYTE_ARRAY;
+  }
+  throw dbcompiler::LogicError{"parquet_writer: unknown vanilla chunk encoding"};
+}
+
+// Checks that a page size fits the signed 32-bit size fields of a page header.
+std::int32_t page_size_field(std::int64_t bytes)
+{
+  DBCOMPILER_EXPECTS(bytes <= std::numeric_limits<std::int32_t>::max(),
+                     "parquet_writer: page exceeds the signed 32-bit Parquet page-size range");
+  return static_cast<std::int32_t>(bytes);
+}
+
+parquet_format::PageEncodingStats make_page_encoding_stats(parquet_format::PageType::type page_type,
+                                                           parquet_format::Encoding::type encoding,
+                                                           std::size_t num_pages)
+{
+  parquet_format::PageEncodingStats stats;
+  stats.__set_page_type(page_type);
+  stats.__set_encoding(encoding);
+  stats.__set_count(static_cast<std::int32_t>(num_pages));
+  return stats;
+}
+
+// Footer entry and offset index of one written vanilla column chunk.
+struct VanillaColumnChunk {
+  parquet_format::ColumnChunk column_chunk;
+  parquet_format::OffsetIndex offset_index;
+};
+
+// Writes the pages of one encoded vanilla column chunk and builds its footer entry and offset
+// index. The dictionary page, when there is one, comes first, and the data pages follow back to
+// back.
+VanillaColumnChunk write_vanilla_chunk(FileWriter& writer,
+                                       ColumnPlan const& plan,
+                                       std::string const& name,
+                                       VanillaParquetChunk const& chunk,
+                                       std::int64_t num_rows,
+                                       ColumnStats& stats)
+{
+  parquet_format::Encoding::type const encoding = data_page_encoding(chunk.encoding);
+  std::int64_t total_uncompressed_bytes         = 0;
+  std::int64_t total_compressed_bytes           = 0;
+  std::vector<parquet_format::PageEncodingStats> encoding_stats;
+
+  // Writes one page and returns the size of its serialized header.
+  auto const write_page = [&](parquet_format::PageHeader const& header,
+                              VanillaParquetPage const& page) {
+    std::string const header_bytes = serialize_compact(header);
+    writer.write(header_bytes);
+    writer.write(page.body);
+    auto const header_size = static_cast<std::int64_t>(header_bytes.size());
+    total_uncompressed_bytes += header_size + page.encoded_bytes;
+    total_compressed_bytes += header_size + static_cast<std::int64_t>(page.body.size());
+    stats.stored_bytes += page.body.size();
+    stats.pages += 1;
+    stats.compressed_pages += page.is_compressed ? 1 : 0;
+    return header_size;
+  };
+
+  std::optional<std::int64_t> dictionary_page_offset;
+  if (chunk.dictionary_page.has_value()) {
+    VanillaParquetPage const& page = *chunk.dictionary_page;
+    parquet_format::DictionaryPageHeader dictionary_header;
+    dictionary_header.__set_num_values(page.num_values);
+    dictionary_header.__set_encoding(parquet_format::Encoding::PLAIN);
+    dictionary_header.__set_is_sorted(false);
+    parquet_format::PageHeader header;
+    header.__set_type(parquet_format::PageType::DICTIONARY_PAGE);
+    header.__set_uncompressed_page_size(page_size_field(page.encoded_bytes));
+    header.__set_compressed_page_size(page_size_field(static_cast<std::int64_t>(page.body.size())));
+    header.__set_dictionary_page_header(dictionary_header);
+    dictionary_page_offset = writer.offset();
+    write_page(header, page);
+    encoding_stats.push_back(make_page_encoding_stats(
+      parquet_format::PageType::DICTIONARY_PAGE, parquet_format::Encoding::PLAIN, 1));
+    stats.dictionary_chunks += 1;
+    stats.dictionary_values += static_cast<std::uint64_t>(page.num_values);
   }
 
-  std::string const input_path  = argv[1];
-  std::string const output_path = argv[2];
+  std::int64_t const data_page_offset = writer.offset();
+  std::vector<parquet_format::PageLocation> page_locations;
+  std::vector<std::int64_t> page_chars;
+  std::int64_t first_row_idx = 0;
+  std::int64_t total_chars   = 0;
+  for (VanillaParquetPage const& page : chunk.data_pages) {
+    // The column is required and flat, so a version 2 page has no level sections and its body is
+    // exactly the encoded values, compressed or not.
+    parquet_format::DataPageHeaderV2 data_header;
+    data_header.__set_num_values(page.num_values);
+    data_header.__set_num_nulls(0);
+    data_header.__set_num_rows(page.num_values);
+    data_header.__set_encoding(encoding);
+    data_header.__set_definition_levels_byte_length(0);
+    data_header.__set_repetition_levels_byte_length(0);
+    data_header.__set_is_compressed(page.is_compressed);
+    parquet_format::PageHeader header;
+    header.__set_type(parquet_format::PageType::DATA_PAGE_V2);
+    header.__set_uncompressed_page_size(page_size_field(page.encoded_bytes));
+    header.__set_compressed_page_size(page_size_field(static_cast<std::int64_t>(page.body.size())));
+    header.__set_data_page_header_v2(data_header);
 
+    parquet_format::PageLocation location;
+    location.__set_offset(writer.offset());
+    std::int64_t const header_size = write_page(header, page);
+    location.__set_compressed_page_size(
+      page_size_field(header_size + static_cast<std::int64_t>(page.body.size())));
+    location.__set_first_row_index(first_row_idx);
+    page_locations.push_back(location);
+    page_chars.push_back(page.num_chars);
+    first_row_idx += page.num_values;
+    total_chars += page.num_chars;
+  }
+  DBCOMPILER_EXPECTS(first_row_idx == num_rows,
+                     "parquet_writer: vanilla data pages do not cover the column chunk");
+  encoding_stats.push_back(make_page_encoding_stats(
+    parquet_format::PageType::DATA_PAGE_V2, encoding, chunk.data_pages.size()));
+  stats.snappy_chunks += chunk.is_snappy ? 1 : 0;
+
+  parquet_format::Statistics statistics;
+  statistics.__set_null_count(0);
+  statistics.__set_min_value(chunk.min_value);
+  statistics.__set_max_value(chunk.max_value);
+  statistics.__set_is_min_value_exact(true);
+  statistics.__set_is_max_value_exact(true);
+
+  parquet_format::ColumnMetaData column_meta;
+  column_meta.__set_type(plan.physical_type);
+  if (chunk.dictionary_page.has_value()) {
+    column_meta.__set_encodings({parquet_format::Encoding::PLAIN, encoding});
+  } else {
+    column_meta.__set_encodings({encoding});
+  }
+  column_meta.__set_path_in_schema({name});
+  column_meta.__set_codec(chunk.is_snappy ? parquet_format::CompressionCodec::SNAPPY
+                                          : parquet_format::CompressionCodec::UNCOMPRESSED);
+  column_meta.__set_num_values(num_rows);
+  column_meta.__set_total_uncompressed_size(total_uncompressed_bytes);
+  column_meta.__set_total_compressed_size(total_compressed_bytes);
+  column_meta.__set_data_page_offset(data_page_offset);
+  if (dictionary_page_offset.has_value()) {
+    column_meta.__set_dictionary_page_offset(*dictionary_page_offset);
+  }
+  column_meta.__set_statistics(statistics);
+  column_meta.__set_encoding_stats(encoding_stats);
+
+  VanillaColumnChunk written;
+  written.offset_index.__set_page_locations(page_locations);
+  // The string sizes let a reader size its output buffers from the footer alone.
+  if (plan.physical_type == parquet_format::Type::BYTE_ARRAY) {
+    parquet_format::SizeStatistics size_statistics;
+    size_statistics.__set_unencoded_byte_array_data_bytes(total_chars);
+    column_meta.__set_size_statistics(size_statistics);
+    written.offset_index.__set_unencoded_byte_array_data_bytes(page_chars);
+  }
+  written.column_chunk.__set_file_offset(0);  // deprecated field; writers should set 0
+  written.column_chunk.__set_meta_data(column_meta);
+  return written;
+}
+
+enum class OutputFormat { nvcomp, vanilla };
+
+struct CommandLine {
+  OutputFormat format = OutputFormat::nvcomp;
+  std::string input_path;
+  std::string output_path;
   std::size_t data_page_size_bytes = default_data_page_size_bytes;
-  if (argc >= 4) {
-    long long const requested = std::atoll(argv[3]);
-    if (requested <= 0 || static_cast<std::size_t>(requested) > max_data_page_size_bytes) {
-      std::cerr << "data_page_size_bytes must be in (0, " << max_data_page_size_bytes << "]\n";
-      return EXIT_FAILURE;
+  VanillaParquetOptions vanilla_options;
+};
+
+void print_usage(char const* program)
+{
+  VanillaParquetOptions const defaults;
+  std::cerr
+    << "Usage: " << program << " [options] <input_path> <output_path> [data_page_size_bytes]\n"
+    << "  Re-encodes the input Parquet file. The default nvcomp format uses the non-standard\n"
+    << "  NVCOMP encoding: nvCOMP Cascaded for fixed-width columns (raw bits for floats) and\n"
+    << "  string offsets, with Snappy for string characters. A column chunk uses a dictionary\n"
+    << "  page and Cascaded UInt32 codes when its cardinality is strictly below 10% of its row\n"
+    << "  count. data_page_size_bytes sets the source bytes per data page (default "
+    << default_data_page_size_bytes << ").\n"
+    << "  The vanilla format writes standard Parquet that any reader opens, with page\n"
+    << "  layouts that a GPU decodes in one parallel pass. Columns containing nulls are\n"
+    << "  rejected in both formats.\n"
+    << "\n"
+    << "Options:\n"
+    << "  --format=nvcomp|vanilla  Output format (default nvcomp).\n"
+    << "  --rows-per-page=N        vanilla: most rows in a data page, a power of two (default "
+    << defaults.rows_per_page << ").\n"
+    << "  --max-page-bytes=N       vanilla: most bytes of string characters in a data page;\n"
+    << "                           (default " << defaults.max_page_bytes << ").\n"
+    << "  --snappy-ratio=R         vanilla: smallest Snappy ratio worth a decompression pass\n"
+    << "                           (default " << defaults.min_snappy_ratio << ").\n";
+}
+
+template <typename Number>
+bool parse_number(std::string_view text, Number& number)
+{
+  auto const [end, error] = std::from_chars(text.data(), text.data() + text.size(), number);
+  return error == std::errc{} && end == text.data() + text.size();
+}
+
+// Parses `--name=value` options and the positional arguments. Prints the problem and the usage and
+// returns nothing when the command line is invalid.
+std::optional<CommandLine> parse_command_line(int argc, char** argv)
+{
+  auto const fail = [&](std::string const& message) -> std::optional<CommandLine> {
+    std::cerr << "parquet_writer: " << message << "\n";
+    print_usage(argv[0]);
+    return std::nullopt;
+  };
+
+  CommandLine command_line;
+  VanillaParquetOptions& vanilla_options = command_line.vanilla_options;
+  bool has_vanilla_option                = false;
+  std::vector<std::string_view> positional;
+  for (int arg_idx = 1; arg_idx < argc; ++arg_idx) {
+    std::string_view const argument = argv[arg_idx];
+    if (!argument.starts_with("--")) {
+      positional.push_back(argument);
+      continue;
     }
-    data_page_size_bytes = static_cast<std::size_t>(requested);
+    std::size_t const equals_pos = argument.find('=');
+    if (equals_pos == std::string_view::npos) {
+      return fail("option needs a value: " + std::string{argument});
+    }
+    std::string_view const name  = argument.substr(0, equals_pos);
+    std::string_view const value = argument.substr(equals_pos + 1);
+    if (name == "--format") {
+      if (value == "nvcomp") {
+        command_line.format = OutputFormat::nvcomp;
+      } else if (value == "vanilla") {
+        command_line.format = OutputFormat::vanilla;
+      } else {
+        return fail("unknown format " + std::string{value});
+      }
+    } else if (name == "--rows-per-page") {
+      if (!parse_number(value, vanilla_options.rows_per_page) ||
+          vanilla_options.rows_per_page <= 0 ||
+          vanilla_options.rows_per_page > std::numeric_limits<std::int32_t>::max() ||
+          !std::has_single_bit(static_cast<std::uint64_t>(vanilla_options.rows_per_page))) {
+        return fail("--rows-per-page must be a power of two that fits in 32 bits");
+      }
+      has_vanilla_option = true;
+    } else if (name == "--max-page-bytes") {
+      if (!parse_number(value, vanilla_options.max_page_bytes) ||
+          vanilla_options.max_page_bytes <= 0) {
+        return fail("--max-page-bytes must be a positive integer");
+      }
+      has_vanilla_option = true;
+    } else if (name == "--snappy-ratio") {
+      if (!parse_number(value, vanilla_options.min_snappy_ratio) ||
+          !(vanilla_options.min_snappy_ratio >= 1.0)) {
+        return fail("--snappy-ratio must be a number of at least 1");
+      }
+      has_vanilla_option = true;
+    } else {
+      return fail("unknown option " + std::string{name});
+    }
   }
 
-  // Device pool for the cuDF reads and the compression scratch.
-  std::size_t const pool_bytes = dbcompiler::percent_of_total_device_memory(90);
-  dbcompiler::CudaAsyncMemoryResource pool_mr{pool_bytes};
-  rmm::mr::set_current_device_resource(pool_mr);
-  rmm::device_async_resource_ref const mr{pool_mr};
-  rmm::cuda_stream stream{};
+  if (positional.size() < 2 || positional.size() > 3) {
+    return fail("expected an input path and an output path");
+  }
+  command_line.input_path  = positional[0];
+  command_line.output_path = positional[1];
+  bool const is_vanilla    = command_line.format == OutputFormat::vanilla;
+  if (has_vanilla_option && !is_vanilla) {
+    return fail("--rows-per-page, --max-page-bytes and --snappy-ratio need --format=vanilla");
+  }
+  if (positional.size() == 3) {
+    if (is_vanilla) { return fail("data_page_size_bytes applies only to the nvcomp format"); }
+    if (!parse_number(positional[2], command_line.data_page_size_bytes) ||
+        command_line.data_page_size_bytes == 0 ||
+        command_line.data_page_size_bytes > max_data_page_size_bytes) {
+      return fail("data_page_size_bytes must be in (0, " +
+                  std::to_string(max_data_page_size_bytes) + "]");
+    }
+  }
+  return command_line;
+}
+
+// Converts one file as the command line asks and prints a report of the stored sizes.
+void convert(CommandLine const& command_line)
+{
+  std::string const& input_path          = command_line.input_path;
+  std::string const& output_path         = command_line.output_path;
+  std::size_t const data_page_size_bytes = command_line.data_page_size_bytes;
+  VanillaParquetOptions const& vanilla   = command_line.vanilla_options;
+  bool const is_vanilla                  = command_line.format == OutputFormat::vanilla;
 
   // Plan every column from the input footer. This rejects nested and unsupported columns before
-  // any output is written, so the writer fails fast. `schema_elements` is the output schema
-  // written to the footer of the transcoded file.
+  // any output is written or the device pool is reserved, so the writer fails fast.
+  // `schema_elements` is the output schema written to the footer of the transcoded file.
   // The vendored thrift definition is a superset of the standard one, so the standard input
   // footer deserializes with it.
   parquet_format::FileMetaData const input_footer = read_parquet_footer(input_path);
@@ -1122,13 +1603,32 @@ int main(int argc, char** argv)
       input_footer.schema[static_cast<std::size_t>(col_idx) + 1];
     plans[col_idx]        = plan_column(element);
     column_names[col_idx] = element.name;
-    schema_elements.push_back(make_schema_element(plans[col_idx], element.name));
+    DBCOMPILER_EXPECTS(!is_vanilla || plans[col_idx].physical_type == parquet_format::Type::INT32 ||
+                         plans[col_idx].physical_type == parquet_format::Type::INT64 ||
+                         plans[col_idx].physical_type == parquet_format::Type::BYTE_ARRAY,
+                       "parquet_writer: the vanilla Parquet profile has no encoding for "
+                       "floating-point columns",
+                       NotImplementedError);
+    schema_elements.push_back(make_schema_element(plans[col_idx], element));
   }
+
+  // Device pool for the cuDF reads and the compression scratch.
+  std::size_t const pool_bytes = dbcompiler::percent_of_total_device_memory(90);
+  dbcompiler::CudaAsyncMemoryResource pool_mr{pool_bytes};
+  rmm::mr::set_current_device_resource(pool_mr);
+  rmm::device_async_resource_ref const mr{pool_mr};
+  rmm::cuda_stream stream{};
 
   std::cout << "input=" << input_path << "\n"
             << "output=" << output_path << " columns=" << num_columns
-            << " row_groups=" << num_row_groups << " total_rows=" << input_footer.num_rows
-            << " data_page_size_bytes=" << data_page_size_bytes << "\n";
+            << " row_groups=" << num_row_groups << " total_rows=" << input_footer.num_rows;
+  if (is_vanilla) {
+    std::cout << " format=vanilla rows_per_page=" << vanilla.rows_per_page
+              << " max_page_bytes=" << vanilla.max_page_bytes
+              << " snappy_ratio=" << vanilla.min_snappy_ratio << "\n";
+  } else {
+    std::cout << " format=nvcomp data_page_size_bytes=" << data_page_size_bytes << "\n";
+  }
 
   FileWriter writer(output_path);
   writer.write("PAR1", 4);
@@ -1136,11 +1636,20 @@ int main(int argc, char** argv)
   std::vector<ColumnStats> column_stats(num_columns);
   std::vector<parquet_format::RowGroup> row_groups;
   row_groups.reserve(num_row_groups);
+  // Vanilla only: the offset index of every column chunk, by output row group.
+  std::vector<std::vector<parquet_format::OffsetIndex>> offset_indexes;
   std::int64_t total_rows = 0;
 
   for (int row_group_idx = 0; row_group_idx < num_row_groups; ++row_group_idx) {
+    auto const row_group_start        = std::chrono::steady_clock::now();
     std::int64_t const row_group_rows = input_footer.row_groups[row_group_idx].num_rows;
-    std::int64_t row_group_bytes      = 0;
+    // A vanilla column chunk always has at least one page, so empty row groups are dropped.
+    if (is_vanilla && row_group_rows == 0) {
+      std::cout << "row_group=" << row_group_idx << " rows=0 skipped\n";
+      continue;
+    }
+    std::int64_t row_group_bytes              = 0;
+    std::int64_t row_group_uncompressed_bytes = 0;
     pad_to_column_chunk_alignment(writer);
     std::int64_t const row_group_first_page = writer.offset();
 
@@ -1158,6 +1667,7 @@ int main(int argc, char** argv)
 
     std::vector<parquet_format::ColumnChunk> column_chunks;
     column_chunks.reserve(num_columns);
+    std::vector<parquet_format::OffsetIndex> row_group_offset_indexes;
     for (int col_idx = 0; col_idx < num_columns; ++col_idx) {
       ColumnPlan const& plan  = plans[col_idx];
       std::string const& name = column_names[col_idx];
@@ -1180,45 +1690,90 @@ int main(int argc, char** argv)
                          "parquet_writer: nullable columns are not supported",
                          NotImplementedError);
 
-      parquet_format::ColumnChunk const column_chunk = write_column(writer,
-                                                                    plan,
-                                                                    name,
-                                                                    column,
-                                                                    data_page_size_bytes,
-                                                                    cuda::stream_ref{stream},
-                                                                    mr,
-                                                                    column_stats[col_idx]);
-      column_chunks.push_back(column_chunk);
+      parquet_format::ColumnChunk column_chunk;
+      if (is_vanilla) {
+        add_source_bytes(plan, column, stream, column_stats[col_idx]);
+        VanillaParquetChunk const chunk = encode_vanilla_column(plan, column, vanilla, stream, mr);
+        VanillaColumnChunk written =
+          write_vanilla_chunk(writer, plan, name, chunk, row_group_rows, column_stats[col_idx]);
+        column_chunk = std::move(written.column_chunk);
+        row_group_offset_indexes.push_back(std::move(written.offset_index));
+      } else {
+        column_chunk = write_column(writer,
+                                    plan,
+                                    name,
+                                    column,
+                                    data_page_size_bytes,
+                                    cuda::stream_ref{stream},
+                                    mr,
+                                    column_stats[col_idx]);
+      }
       row_group_bytes += column_chunk.meta_data.total_compressed_size;
+      row_group_uncompressed_bytes += column_chunk.meta_data.total_uncompressed_size;
+      column_chunks.push_back(std::move(column_chunk));
     }
 
     parquet_format::RowGroup row_group;
     row_group.__set_columns(column_chunks);
-    row_group.__set_total_byte_size(row_group_bytes);
+    row_group.__set_total_byte_size(row_group_uncompressed_bytes);
+    if (is_vanilla) { row_group.__set_total_compressed_size(row_group_bytes); }
     row_group.__set_num_rows(row_group_rows);
     row_group.__set_file_offset(row_group_first_page);
-    row_group.__set_ordinal(static_cast<std::int16_t>(row_group_idx));
+    row_group.__set_ordinal(static_cast<std::int16_t>(row_groups.size()));
     row_groups.push_back(row_group);
+    offset_indexes.push_back(std::move(row_group_offset_indexes));
     total_rows += row_group_rows;
 
+    std::chrono::duration<double> const elapsed =
+      std::chrono::steady_clock::now() - row_group_start;
     std::cout << "row_group=" << row_group_idx << " rows=" << row_group_rows
-              << " bytes=" << row_group_bytes << "\n";
+              << " bytes=" << row_group_bytes << " seconds=" << std::fixed << std::setprecision(2)
+              << elapsed.count() << std::defaultfloat << "\n";
   }
 
   // Pad the last column chunk's extent so every chunk's rounded-up direct-I/O read window stays
   // inside the file.
   pad_to_column_chunk_alignment(writer);
+
+  // The offset indexes go after the row groups and before the footer, where other writers place
+  // them.
+  if (is_vanilla) {
+    for (std::size_t row_group_idx = 0; row_group_idx < row_groups.size(); ++row_group_idx) {
+      for (int col_idx = 0; col_idx < num_columns; ++col_idx) {
+        std::string const index_bytes = serialize_compact(offset_indexes[row_group_idx][col_idx]);
+        parquet_format::ColumnChunk& column_chunk = row_groups[row_group_idx].columns[col_idx];
+        column_chunk.__set_offset_index_offset(writer.offset());
+        column_chunk.__set_offset_index_length(static_cast<std::int32_t>(index_bytes.size()));
+        writer.write(index_bytes);
+      }
+    }
+  }
+
   // Assemble and append the FileMetaData footer, the footer length, and the trailing magic.
   parquet_format::FileMetaData footer;
-  footer.__set_version(1);
   footer.__set_schema(schema_elements);
   footer.__set_num_rows(total_rows);
   footer.__set_row_groups(row_groups);
-  footer.__set_created_by("dbcompiler nvcomp writer");
-  parquet_format::KeyValue framing_version;
-  framing_version.__set_key("nvcomp.framing.version");
-  framing_version.__set_value(dbcompiler::io::nvcomp_framing_version);
-  footer.__set_key_value_metadata({framing_version});
+  if (is_vanilla) {
+    footer.__set_version(2);
+    footer.__set_created_by("dbcompiler parquet_writer");
+    parquet_format::KeyValue profile_marker;
+    profile_marker.__set_key(dbcompiler::io::vanilla_parquet_profile_key);
+    profile_marker.__set_value(dbcompiler::io::vanilla_parquet_profile_version);
+    footer.__set_key_value_metadata({profile_marker});
+    // The type-defined order tells readers they may use the min and max statistics.
+    parquet_format::ColumnOrder column_order;
+    column_order.__set_TYPE_ORDER(parquet_format::TypeDefinedOrder{});
+    footer.__set_column_orders(std::vector<parquet_format::ColumnOrder>(
+      static_cast<std::size_t>(num_columns), column_order));
+  } else {
+    footer.__set_version(1);
+    footer.__set_created_by("dbcompiler nvcomp writer");
+    parquet_format::KeyValue framing_version;
+    framing_version.__set_key("nvcomp.framing.version");
+    framing_version.__set_value(dbcompiler::io::nvcomp_framing_version);
+    footer.__set_key_value_metadata({framing_version});
+  }
 
   std::string const footer_bytes = serialize_compact(footer);
   writer.write(footer_bytes);
@@ -1228,8 +1783,9 @@ int main(int argc, char** argv)
   std::int64_t const total_file_bytes = writer.offset();
   writer.close();
 
-  // Report per-column and overall results. "stored" is the encoded page bodies as written
-  // (Cascaded values and offsets plus Snappy characters); ratio is source / stored.
+  // Report per-column and overall results. "stored" is the page bodies as written: Cascaded values
+  // and offsets plus Snappy characters for nvcomp, and the encoded or Snappy-compressed pages for
+  // vanilla. The ratio is source / stored.
   std::uint64_t total_source_bytes = 0;
   std::uint64_t total_stored_bytes = 0;
   std::uint64_t total_pages        = 0;
@@ -1245,7 +1801,12 @@ int main(int argc, char** argv)
               << " source=" << stats.source_bytes << " stored=" << stats.stored_bytes
               << " ratio=" << std::fixed << std::setprecision(3) << ratio
               << " pages=" << stats.pages << " dictionary_chunks=" << stats.dictionary_chunks
-              << " dictionary_values=" << stats.dictionary_values << "\n";
+              << " dictionary_values=" << stats.dictionary_values;
+    if (is_vanilla) {
+      std::cout << " snappy_chunks=" << stats.snappy_chunks
+                << " compressed_pages=" << stats.compressed_pages;
+    }
+    std::cout << "\n";
   }
 
   double const total_ratio =
@@ -1255,6 +1816,19 @@ int main(int argc, char** argv)
             << "ratio=" << std::fixed << std::setprecision(3) << total_ratio
             << " pages=" << total_pages << "\n"
             << "output_file_bytes=" << total_file_bytes << " (" << output_path << ")\n";
+}
 
+}  // namespace
+
+int main(int argc, char** argv)
+{
+  std::optional<CommandLine> const command_line = parse_command_line(argc, argv);
+  if (!command_line.has_value()) { return EXIT_FAILURE; }
+  try {
+    convert(*command_line);
+  } catch (std::exception const& error) {
+    std::cerr << "parquet_writer: " << error.what() << "\n";
+    return EXIT_FAILURE;
+  }
   return EXIT_SUCCESS;
 }

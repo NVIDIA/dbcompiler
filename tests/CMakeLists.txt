@@ -234,6 +234,25 @@ if(DBCOMPILER_ENABLE_PARQUET)
     DBCOMPILER_PARQUET_WRITER_PATH="$<TARGET_FILE:parquet_writer>")
   add_dependencies(driver_parquet_test parquet_writer)
   gtest_discover_tests(driver_parquet_test WORKING_DIRECTORY ${CMAKE_RUNTIME_OUTPUT_DIRECTORY})
+
+  # Drives the vanilla Parquet chunk encoder through the GPU page decoders, then converts a table
+  # with parquet_writer and checks the file with cuDF, with thrift, and, when the Python interpreter
+  # has pyarrow and DuckDB, with scripts/check_vanilla_parquet.py.
+  add_executable(vanilla_parquet_writer_test vanilla_parquet_writer_test.cpp)
+  target_include_directories(vanilla_parquet_writer_test SYSTEM PRIVATE "${thrift_gen_dir}")
+  target_link_libraries(vanilla_parquet_writer_test
+    PRIVATE dbcompiler thrift::thrift Snappy::snappy GTest::gtest_main)
+  target_compile_definitions(vanilla_parquet_writer_test PRIVATE
+    DBCOMPILER_PARQUET_WRITER_PATH="$<TARGET_FILE:parquet_writer>"
+    DBCOMPILER_VANILLA_CHECK_SCRIPT="${PROJECT_SOURCE_DIR}/scripts/check_vanilla_parquet.py")
+  find_package(Python3 COMPONENTS Interpreter)
+  if(Python3_Interpreter_FOUND)
+    target_compile_definitions(vanilla_parquet_writer_test PRIVATE
+      DBCOMPILER_PYTHON_PATH="${Python3_EXECUTABLE}")
+  endif()
+  add_dependencies(vanilla_parquet_writer_test parquet_writer)
+  gtest_discover_tests(vanilla_parquet_writer_test
+    WORKING_DIRECTORY ${CMAKE_RUNTIME_OUTPUT_DIRECTORY})
 endif()
 
 add_executable(driver_join_test driver_join_test.cpp)

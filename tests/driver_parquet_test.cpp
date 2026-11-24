@@ -389,4 +389,28 @@ TEST_F(DriverParquetTest, DictionaryStringCharsUseSnappyAndScanReturnsGatheredVa
   EXPECT_EQ(decoded, values);
 }
 
+TEST_F(DriverParquetTest, StringsLongerThanAStringViewSkipTheDictionary)
+{
+  // Two distinct values in 40 rows pass the cardinality threshold, but the long one does not fit a
+  // StringView, which the dictionary is built from. The chunk is written densely instead.
+  std::string const long_string(70000, 'x');
+  std::vector<std::string> values(40);
+  for (std::size_t row_idx = 0; row_idx < values.size(); ++row_idx) {
+    values[row_idx] = row_idx % 10 == 0 ? long_string : "short";
+  }
+
+  std::string const standard_path = path("long_strings.parquet");
+  std::string const nvcomp_path   = path("long_strings.nvcomp.parquet");
+  write_standard_string_parquet(standard_path, values, stream());
+  convert_to_nvcomp_parquet(standard_path, nvcomp_path);
+
+  std::vector<CatalogColumnSchema> const schema{{"value", DataType{DataType::STRING}}};
+  Catalog catalog;
+  catalog.register_file_table("strings", schema, {nvcomp_path});
+  io::FileTableMetadata const& file_metadata = catalog.get_file_metadata("strings");
+  ASSERT_EQ(file_metadata.row_groups.size(), 1);
+  ASSERT_EQ(file_metadata.row_groups[0].column_chunks.size(), 1);
+  EXPECT_FALSE(file_metadata.row_groups[0].column_chunks[0].has_dictionary);
+}
+
 }  // namespace

@@ -74,15 +74,22 @@ python scripts/gen_tpch_reference.py /path/to/sf8k_chunk1g \
 
 Choose memory and scratch limits appropriate for the compute node. Large reference queries can spill substantial intermediate data to disk. Each query is computed once and exported as CSV and Parquet; incomplete exports use `.inprogress` suffixes. Reference file names remain `q01.parquet` through `q22.parquet`, so the query command is unchanged. The legacy C++ TPC-H executables still expect single-file table input; partition discovery is supported by the Python runners.
 
-## Converting a Dataset to NVCOMP-Parquet
+## Converting a Parquet Dataset
 
-Run the conversion script from the project root after building with NVCOMP-Parquet support. It converts all Parquet files belonging to the eight TPC-H tables while preserving file names and table subdirectories. Before conversion, it checks that all tables are present and rejects unfinished input or missing parts recorded in the generation manifest. Without a manifest, it cannot detect missing parts. The output directory must be outside the input directory.
+Run the conversion script from the project root after building with NVCOMP-Parquet support. It converts all Parquet files belonging to the eight TPC-H tables while preserving file names and table subdirectories. Before conversion, it checks that all tables are present and rejects unfinished input or missing parts recorded in the generation manifest. Without a manifest, it cannot detect missing parts. The output directory must be outside the input directory. The output is NVCOMP-Parquet unless you pass `--format=vanilla`.
 
 ```bash
-./scripts/convert_to_nvcomp_parquet.sh /path/to/sf100_chunk1g /path/to/sf100_chunk1g_nvcomp
+./scripts/convert_parquet_dataset.sh /path/to/sf100_chunk1g /path/to/sf100_chunk1g_nvcomp
 ```
 
 Run `./build/parquet_writer` without arguments to see its full usage, including the optional data-page-size argument.
+
+To write standard Parquet in the GPU-friendly profile instead, pass `--format=vanilla`. `scripts/check_vanilla_parquet.py` compares the converted files with the source files using pyarrow, DuckDB and cuDF.
+
+```bash
+./scripts/convert_parquet_dataset.sh /path/to/sf100_chunk1g /path/to/sf100_vanilla --format=vanilla
+python -I scripts/check_vanilla_parquet.py /path/to/sf100_chunk1g /path/to/sf100_vanilla
+```
 
 To enable NVCOMP-Parquet in the Python extension, pass the same CMake options used by the C++ build:
 

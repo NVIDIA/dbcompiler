@@ -49,7 +49,7 @@ struct build_dict_args_t {
   const void* __restrict data;
   const char* __restrict varlen_data;
   uint32_t* __restrict hash_table;
-  unsigned n_slots;
+  unsigned long long n_slots;
   uint32_t* __restrict dict_ctr;
   unsigned long long* __restrict dict_varlen_ctr;
   void* __restrict dict_data;
@@ -196,8 +196,9 @@ DictionaryEncoding encode_dictionary(Column const& column,
   auto dictionary_varlen = std::make_unique<rmm::device_buffer>(chars_upper_bound, stream, mr);
   rmm::device_uvector<SizeType> codes(column.num_rows(), stream, mr);
 
-  // Load factor 1.0, since the cardinality upper bound is already pessimistic
-  SizeType const n_slots = cardinality_upper_bound;
+  // Load factor at most 0.5. Linear probing slows down sharply as the table fills, and a column
+  // whose values are all distinct reaches the upper bound.
+  unsigned long long const n_slots = 2ULL * cardinality_upper_bound;
   rmm::device_uvector<uint32_t> hash_table(n_slots, stream, mr);
   DBCOMPILER_CU_TRY(cuMemsetD32Async(
     reinterpret_cast<CUdeviceptr>(hash_table.data()), empty_sentinel, n_slots, stream.get()));

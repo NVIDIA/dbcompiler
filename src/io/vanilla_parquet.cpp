@@ -4,10 +4,12 @@
  */
 
 #include <dbcompiler/error.hpp>
+#include <dbcompiler/io/detail/thrift_compact.hpp>
 #include <dbcompiler/io/parquet_page_encode.hpp>
 #include <dbcompiler/io/vanilla_parquet.hpp>
 #include <dbcompiler/utilities/helper.hpp>
 
+#include <parquet_types.h>  // generated from thrift/parquet.thrift into the build directory
 #include <snappy.h>
 
 #include <algorithm>
@@ -363,5 +365,97 @@ template VanillaParquetChunk encode_vanilla_parquet_chunk<std::string_view>(
   std::span<std::string_view const>,
   std::optional<DictionaryCandidate<std::string_view>> const&,
   VanillaParquetOptions const&);
+
+VanillaParquetChunkLayout parse_vanilla_parquet_chunk_layout(std::uint8_t const* column_chunk,
+                                                             std::size_t column_chunk_size)
+{
+  VanillaParquetChunkLayout layout;
+  std::optional<parquet_format::Encoding::type> data_page_encoding;
+  std::size_t position = 0;
+  while (position < column_chunk_size) {
+    parquet_format::PageHeader header;
+    std::uint32_t const header_bytes =
+      detail::deserialize_compact(header, column_chunk + position, column_chunk_size - position);
+    DBCOMPILER_EXPECTS(header.compressed_page_size >= 0 && header.uncompressed_page_size >= 0,
+                       "parse_vanilla_parquet_chunk_layout: negative page size");
+    VanillaParquetPageLayout page;
+    page.body_offset           = static_cast<std::int64_t>(position + header_bytes);
+    page.stored_bytes          = header.compressed_page_size;
+    page.encoded_bytes         = header.uncompressed_page_size;
+    std::size_t const body_end = static_cast<std::size_t>(page.body_offset + page.stored_bytes);
+    DBCOMPILER_EXPECTS(
+      body_end <= column_chunk_size,
+      "parse_vanilla_parquet_chunk_layout: page body extends past the column chunk");
+
+    if (header.type == parquet_format::PageType::DICTIONARY_PAGE) {
+      DBCOMPILER_EXPECTS(
+        header.__isset.dictionary_page_header && !layout.dictionary_page.has_value() &&
+          layout.data_pages.empty(),
+        "parse_vanilla_parquet_chunk_layout: a dictionary page must come once, before the data "
+        "pages");
+      parquet_format::DictionaryPageHeader const& dictionary_header = header.dictionary_page_header;
+      DBCOMPILER_EXPECTS(dictionary_header.encoding == parquet_format::Encoding::PLAIN,
+                         "parse_vanilla_parquet_chunk_layout: dictionary pages must be PLAIN",
+                         NotImplementedError);
+      DBCOMPILER_EXPECTS(dictionary_header.num_values > 0,
+                         "parse_vanilla_parquet_chunk_layout: dictionary page has no entries");
+      page.num_values       = dictionary_header.num_values;
+      page.uses_chunk_codec = true;
+      layout.dictionary_page.emplace(page);
+    } else if (header.type == parquet_format::PageType::DATA_PAGE_V2) {
+      DBCOMPILER_EXPECTS(header.__isset.data_page_header_v2,
+                         "parse_vanilla_parquet_chunk_layout: DATA_PAGE_V2 has no page header");
+      parquet_format::DataPageHeaderV2 const& data_header = header.data_page_header_v2;
+      DBCOMPILER_EXPECTS(
+        data_header.num_nulls == 0 && data_header.definition_levels_byte_length == 0 &&
+          data_header.repetition_levels_byte_length == 0,
+        "parse_vanilla_parquet_chunk_layout: pages with nulls or level sections are not supported",
+        NotImplementedError);
+      DBCOMPILER_EXPECTS(
+        data_header.num_values > 0 && data_header.num_rows == data_header.num_values,
+        "parse_vanilla_parquet_chunk_layout: a data page must hold one value for "
+        "each of its rows");
+      DBCOMPILER_EXPECTS(
+        !data_page_encoding.has_value() || *data_page_encoding == data_header.encoding,
+        "parse_vanilla_parquet_chunk_layout: the data pages of a chunk must share one encoding",
+        NotImplementedError);
+      data_page_encoding    = data_header.encoding;
+      page.num_values       = data_header.num_values;
+      page.uses_chunk_codec = data_header.is_compressed;
+      layout.num_rows += data_header.num_values;
+      layout.data_pages.push_back(page);
+    } else {
+      throw NotImplementedError{
+        "parse_vanilla_parquet_chunk_layout: only DICTIONARY_PAGE and DATA_PAGE_V2 pages are "
+        "supported"};
+    }
+    DBCOMPILER_EXPECTS(page.uses_chunk_codec || page.stored_bytes == page.encoded_bytes,
+                       "parse_vanilla_parquet_chunk_layout: a page stored raw has different stored "
+                       "and encoded sizes");
+    position = body_end;
+  }
+
+  DBCOMPILER_EXPECTS(data_page_encoding.has_value(),
+                     "parse_vanilla_parquet_chunk_layout: column chunk has no data pages");
+  switch (*data_page_encoding) {
+    case parquet_format::Encoding::RLE_DICTIONARY:
+      layout.encoding = VanillaChunkEncoding::dictionary;
+      break;
+    case parquet_format::Encoding::DELTA_BINARY_PACKED:
+      layout.encoding = VanillaChunkEncoding::delta_binary_packed;
+      break;
+    case parquet_format::Encoding::DELTA_LENGTH_BYTE_ARRAY:
+      layout.encoding = VanillaChunkEncoding::delta_length_byte_array;
+      break;
+    default:
+      throw NotImplementedError{
+        "parse_vanilla_parquet_chunk_layout: data page encoding is outside the profile"};
+  }
+  DBCOMPILER_EXPECTS(
+    layout.dictionary_page.has_value() == (layout.encoding == VanillaChunkEncoding::dictionary),
+    "parse_vanilla_parquet_chunk_layout: a dictionary page needs RLE_DICTIONARY data pages, and "
+    "RLE_DICTIONARY data pages need a dictionary page");
+  return layout;
+}
 
 }  // namespace dbcompiler::io

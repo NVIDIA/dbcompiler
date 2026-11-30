@@ -25,24 +25,6 @@ std::optional<SizeType> ScanWorkQueue::claim()
 }
 bool ScanWorkQueue::has_more() const
 { return next_.load(std::memory_order_relaxed) < partitions_.size(); }
-ScanWork::ScanWork(std::vector<std::shared_ptr<ScanWorkQueue>> queues) : queues_{std::move(queues)}
-{
-  for (auto const& queue : queues_) {
-    DBCOMPILER_EXPECTS(queue != nullptr, "Null scan queue");
-  }
-}
-std::optional<SizeType> ScanWork::claim() const
-{
-  for (auto const& queue : queues_) {
-    if (auto const partition = queue->claim()) { return partition; }
-  }
-  return std::nullopt;
-}
-bool ScanWork::has_more() const
-{
-  return std::any_of(
-    queues_.begin(), queues_.end(), [](auto const& queue) { return queue->has_more(); });
-}
 
 ScanWorkAssignment::ScanWorkAssignment(Catalog const& catalog,
                                        std::string const& table_name,
@@ -53,8 +35,9 @@ ScanWorkAssignment::ScanWorkAssignment(Catalog const& catalog,
 {
   DBCOMPILER_EXPECTS(!devices.empty(), "A scan requires at least one GPU");
   DBCOMPILER_EXPECTS(num_ranks > 0 && rank < num_ranks, "Invalid scan rank");
+  std::map<int, std::optional<CpuNumaNodeId>> homes;
   for (GPUDeviceId device : devices) {
-    DBCOMPILER_EXPECTS(homes_.emplace(device.value, topology.host_node(device)).second,
+    DBCOMPILER_EXPECTS(homes.emplace(device.value, topology.host_node(device)).second,
                        "Duplicate GPU in scan assignment");
   }
   std::map<int, std::vector<SizeType>> host_partitions;
@@ -66,7 +49,7 @@ ScanWorkAssignment::ScanWorkAssignment(Catalog const& catalog,
     std::size_t local_idx = 0;
     for (std::size_t partition_idx = rank; partition_idx < groups.size();
          partition_idx += num_ranks, ++local_idx) {
-      auto const home = homes_.at(devices[local_idx % devices.size()].value);
+      auto const home = homes.at(devices[local_idx % devices.size()].value);
       DBCOMPILER_EXPECTS(
         home.has_value(), "File scan requires a known CPU NUMA home", NotImplementedError);
       host_partitions[home->value].push_back(static_cast<SizeType>(partition_idx));
@@ -82,8 +65,8 @@ ScanWorkAssignment::ScanWorkAssignment(Catalog const& catalog,
                          "Load or copy input into a node-bound host pool.",
                          NotImplementedError);
       if (placement.device.has_value()) {
-        auto const found = homes_.find(placement.device->value);
-        DBCOMPILER_EXPECTS(found != homes_.end(),
+        auto const found = homes.find(placement.device->value);
+        DBCOMPILER_EXPECTS(found != homes.end(),
                            "Table scan input is on another GPU. "
                            "Load device input on a participating GPU.",
                            NotImplementedError);
@@ -92,7 +75,7 @@ ScanWorkAssignment::ScanWorkAssignment(Catalog const& catalog,
                            NotImplementedError);
         device_partitions[placement.device->value].push_back(static_cast<SizeType>(partition_idx));
       } else if (placement.host_node.has_value()) {
-        bool const covered = std::any_of(homes_.begin(), homes_.end(), [&](auto const& entry) {
+        bool const covered = std::any_of(homes.begin(), homes.end(), [&](auto const& entry) {
           return entry.second == placement.host_node;
         });
         DBCOMPILER_EXPECTS(covered,
@@ -105,40 +88,42 @@ ScanWorkAssignment::ScanWorkAssignment(Catalog const& catalog,
       }
     }
   }
-  for (auto& [node, partitions] : host_partitions) {
+  // Each GPU's partitions, keyed by GPU ID: its share of the host partitions, then the partitions
+  // already on it.
+  std::map<int, std::vector<SizeType>> assigned;
+  for (auto const& [node, partitions] : host_partitions) {
     std::vector<GPUDeviceId> local_devices;
     for (GPUDeviceId device : devices) {
-      if (homes_.at(device.value) == CpuNumaNodeId{node}) { local_devices.push_back(device); }
+      if (homes.at(device.value) == CpuNumaNodeId{node}) { local_devices.push_back(device); }
     }
     // Reserve each GPU's share before workers start claiming, including scans that only buffer
     // input and defer their GPU work until finalization.
     for (std::size_t device_idx = 0; device_idx < local_devices.size(); ++device_idx) {
-      std::vector<SizeType> assigned;
+      std::vector<SizeType>& device_work = assigned[local_devices[device_idx].value];
       for (std::size_t partition_idx = device_idx; partition_idx < partitions.size();
            partition_idx += local_devices.size()) {
-        assigned.push_back(partitions[partition_idx]);
+        device_work.push_back(partitions[partition_idx]);
       }
-      host_queues_.emplace(local_devices[device_idx].value,
-                           std::make_shared<ScanWorkQueue>(std::move(assigned)));
     }
   }
-  for (auto& [device, partitions] : device_partitions) {
-    device_queues_.emplace(device, std::make_shared<ScanWorkQueue>(std::move(partitions)));
+  for (auto const& [device, partitions] : device_partitions) {
+    std::vector<SizeType>& device_work = assigned[device];
+    device_work.insert(device_work.end(), partitions.begin(), partitions.end());
+  }
+  for (GPUDeviceId device : devices) {
+    queues_.emplace(device.value,
+                    std::make_shared<ScanWorkQueue>(std::move(assigned[device.value])));
   }
 }
 
-ScanWork ScanWorkAssignment::for_device(GPUDeviceId device) const
+std::shared_ptr<ScanWorkQueue> ScanWorkAssignment::for_device(GPUDeviceId device) const
 {
-  auto const selected = homes_.find(device.value);
-  DBCOMPILER_EXPECTS(selected != homes_.end(), "GPU does not participate in this scan");
-  std::vector<std::shared_ptr<ScanWorkQueue>> queues;
-  auto const host = host_queues_.find(device.value);
-  if (host != host_queues_.end()) { queues.push_back(host->second); }
-  auto const found = device_queues_.find(device.value);
-  if (found != device_queues_.end()) { queues.push_back(found->second); }
-  return ScanWork{std::move(queues)};
+  auto const found = queues_.find(device.value);
+  DBCOMPILER_EXPECTS(found != queues_.end(), "GPU does not participate in this scan");
+  return found->second;
 }
-ScanWork local_scan_work(Catalog const& catalog, std::string const& table_name)
+std::shared_ptr<ScanWorkQueue> local_scan_work_queue(Catalog const& catalog,
+                                                     std::string const& table_name)
 {
   int device = 0;
   DBCOMPILER_CUDA_TRY(cudaGetDevice(&device));

@@ -640,15 +640,15 @@ enum Encoding {
    */
   BYTE_STREAM_SPLIT = 9;
 
-  /** nvCOMP GPU encoding (parquet-next extension).
+  /** dbcompiler's custom encoding (non-standard extension).
    *
-   * Non-standard extension written by the parquet-next writer. Fixed-width columns and BYTE_ARRAY
-   * offset blocks are encoded with Cascaded Next's typed presets; BYTE_ARRAY character blocks use
-   * Snappy. The page payload carries a self-describing framing of the compressed chunks, and the
-   * page CompressionCodec is UNCOMPRESSED. These pages are not readable by standard Parquet
-   * implementations.
+   * Written by dbcompiler's parquet_writer in its custom format. The page payload is a
+   * self-describing framing of compressed blocks, and the page CompressionCodec is UNCOMPRESSED.
+   * Fixed-width columns, BYTE_ARRAY offsets and dictionary codes are currently compressed with
+   * nvCOMP Cascaded, and BYTE_ARRAY characters with Snappy. These pages are not readable by
+   * standard Parquet implementations.
    */
-  NVCOMP = 10;
+  DBCOMPILER_CUSTOM = 10;
 }
 
 /**

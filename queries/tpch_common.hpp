@@ -88,8 +88,8 @@ void register_and_load_tpch(Catalog* catalog,
                             rmm::device_async_resource_ref storage_mr);
 
 /**
- * @brief Registers a TPC-H table, dispatching on `input_location`: file-backed over
- * NVCOMP-parquet files, or loaded into catalog partitions with dense columns
+ * @brief Registers a TPC-H table, dispatching on `input_location`: file-backed over files that
+ * parquet_writer converted, or loaded into catalog partitions with dense columns
  * (`register_and_load_tpch`).
  *
  * `soft_row_limit`, `stream`, and the memory resources only apply to the loading path. Queries

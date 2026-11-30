@@ -16,9 +16,9 @@ ctest --test-dir build
 ctest --test-dir build -V -R FilterTest
 ```
 
-## Building with NVCOMP-Parquet Support
+## Building with Parquet Support
 
-NVCOMP-Parquet support requires nvCOMP 6.0 for CUDA 13. Set `DBCOMPILER_NVCOMP_ROOT` to the package directory containing `include/` and `lib/libnvcomp_static.a`, then configure and build from the project root:
+Parquet support builds the Parquet file scan and `parquet_writer`. Reading ordinary Parquet into memory through cuDF does not need it. Parquet support requires nvCOMP 6.0 for CUDA 13. Set `DBCOMPILER_NVCOMP_ROOT` to the package directory containing `include/` and `lib/libnvcomp_static.a`, then configure and build from the project root:
 
 ```bash
 cmake -S . -B build \
@@ -27,7 +27,7 @@ cmake -S . -B build \
 cmake --build build -j
 ```
 
-This also builds `build/parquet_writer`, which converts standard Parquet files to the NVCOMP-Parquet format consumed by the Parquet scan.
+This also builds `build/parquet_writer`, which converts standard Parquet files to one of the two formats the Parquet scan reads. Custom Parquet, the default, is a Parquet container whose pages use dbcompiler's own encoding, so only dbcompiler can read it. Vanilla Parquet is standard Parquet that any reader opens, with page layouts that a GPU decodes in one parallel pass.
 
 ## Building with the NIXL Transport
 
@@ -76,22 +76,22 @@ Choose memory and scratch limits appropriate for the compute node. Large referen
 
 ## Converting a Parquet Dataset
 
-Run the conversion script from the project root after building with NVCOMP-Parquet support. It converts all Parquet files belonging to the eight TPC-H tables while preserving file names and table subdirectories. Before conversion, it checks that all tables are present and rejects unfinished input or missing parts recorded in the generation manifest. Without a manifest, it cannot detect missing parts. The output directory must be outside the input directory. The output is NVCOMP-Parquet unless you pass `--format=vanilla`.
+Run the conversion script from the project root after building with Parquet support. It converts all Parquet files belonging to the eight TPC-H tables while preserving file names and table subdirectories. Before conversion, it checks that all tables are present and rejects unfinished input or missing parts recorded in the generation manifest. Without a manifest, it cannot detect missing parts. The output directory must be outside the input directory. The output is custom Parquet unless you pass `--format=vanilla`.
 
 ```bash
-./scripts/convert_parquet_dataset.sh /path/to/sf100_chunk1g /path/to/sf100_chunk1g_nvcomp
+./scripts/convert_parquet_dataset.sh /path/to/sf100_chunk1g /path/to/sf100_chunk1g_custom
 ```
 
 Run `./build/parquet_writer` without arguments to see its full usage, including the optional data-page-size argument.
 
-To write standard Parquet in the GPU-friendly profile instead, pass `--format=vanilla`. `scripts/check_vanilla_parquet.py` compares the converted files with the source files using pyarrow, DuckDB and cuDF.
+To write standard Parquet in the GPU-friendly profile instead, pass `--format=vanilla`. The Parquet scan reads both formats, so either dataset works with `--input-location file`. `scripts/check_vanilla_parquet.py` compares the converted files with the source files using pyarrow, DuckDB and cuDF.
 
 ```bash
 ./scripts/convert_parquet_dataset.sh /path/to/sf100_chunk1g /path/to/sf100_vanilla --format=vanilla
 python -I scripts/check_vanilla_parquet.py /path/to/sf100_chunk1g /path/to/sf100_vanilla
 ```
 
-To enable NVCOMP-Parquet in the Python extension, pass the same CMake options used by the C++ build:
+To enable Parquet support in the Python extension, pass the same CMake options used by the C++ build:
 
 ```bash
 CMAKE_ARGS="-DDBCOMPILER_ENABLE_PARQUET=ON -DDBCOMPILER_NVCOMP_ROOT=/path/to/nvcomp_build" \
@@ -106,7 +106,7 @@ Python query plans live in `queries/`. The shared TPC-H runner loads the require
 python queries/tpch.py <1|2|3|4|5|6|7|8|9|10|11|12|13|14|15|16|17|18|19|20|21|22> <dataset_dir> <reference_dir>
 ```
 
-Use `--input-location host` to keep input in host memory without caching, or `--input-location cache` to cache projected columns on the device across executions. Use `--input-location file` to stream a converted NVCOMP-Parquet dataset on every execution.
+Use `--input-location host` to keep input in host memory without caching, or `--input-location cache` to cache projected columns on the device across executions. Use `--input-location file` to stream a dataset converted by `parquet_writer`.
 
 The default `--plan single-gpu` uses the existing query plans with one selected GPU. Use `--plan multi-gpu` for the separate Q1–22 plans in `queries/multi_gpu/`. For example:
 
@@ -168,14 +168,14 @@ The check succeeds when every rank prints `cluster_check: rank N passed` and the
 
 ### Running a Query Across Ranks
 
-A query runs across ranks from the TPC-H runner, which needs the Python extension built with NIXL support. NVCOMP-Parquet support is additionally required for `--input-location file`; host input reads ordinary Parquet without it. To build with support for both input paths:
+A query runs across ranks from the TPC-H runner, which needs the Python extension built with NIXL support. Parquet support is additionally required for `--input-location file`; host input reads ordinary Parquet without it. To build with support for both input paths:
 
 ```bash
 CMAKE_ARGS="-DDBCOMPILER_ENABLE_PARQUET=ON -DDBCOMPILER_NVCOMP_ROOT=/path/to/nvcomp_build -DDBCOMPILER_ENABLE_NIXL=ON" \
   pip install --no-build-isolation -e .
 ```
 
-Every rank runs the same command, and `--cluster` makes it join the ranks that the launcher started. The runner needs the multi-gpu plans. With `--input-location file`, every node needs the same NVCOMP-Parquet files under the same path, for example on its local NVMe drive. Each rank scans only its share of the row groups, but the share depends on the number of ranks, so every node keeps the whole dataset. Only rank 0 reads the reference directory and verifies the result. `--gpus` lists the GPUs that the rank uses on each node. On nodes with several GPUs, list them all, for example `--gpus 0 1 2 3`. `--num-instances` counts across all ranks and defaults to the total GPU count, and `--num-threads` is per rank.
+Every rank runs the same command, and `--cluster` makes it join the ranks that the launcher started. The runner needs the multi-gpu plans. With `--input-location file`, every node needs the same files converted by `parquet_writer` under the same path, for example on its local NVMe drive. Each rank scans only its share of the row groups, but the share depends on the number of ranks, so every node keeps the whole dataset. Only rank 0 reads the reference directory and verifies the result. `--gpus` lists the GPUs that the rank uses on each node. On nodes with several GPUs, list them all, for example `--gpus 0 1 2 3`. `--num-instances` counts across all ranks and defaults to the total GPU count, and `--num-threads` is per rank.
 
 This runs Q4 at scale factor 1000 on four AWS nodes with one GPU each, connected by EFA:
 
@@ -206,7 +206,7 @@ Combine these settings with `--pool-kind rmm_fabric`. To verify the selected pat
 
 Each rank creates one UCX communication worker per execution thread (`--num-threads`, defaulting to the number of selected GPUs) when it joins the cluster, and every query reuses them. No separate communication-worker setting is needed.
 
-Build the Python extension with `DBCOMPILER_ENABLE_NIXL=ON`. Host input does not require NVCOMP-Parquet conversion or `DBCOMPILER_ENABLE_PARQUET`. Input stays in host memory, but decoding during loading and query intermediate results still need GPU memory. `--scan-chunk-rows` limits loading chunks by row count, with one oversized row group permitted. Whole-stage exchange output is retained; spilling is not implemented.
+Build the Python extension with `DBCOMPILER_ENABLE_NIXL=ON`. Host input does not require conversion by `parquet_writer` or `DBCOMPILER_ENABLE_PARQUET`. Input stays in host memory, but decoding during loading and query intermediate results still need GPU memory. `--scan-chunk-rows` limits loading chunks by row count, with one oversized row group permitted. Whole-stage exchange output is retained; spilling is not implemented.
 
 ### Testing on One Machine
 

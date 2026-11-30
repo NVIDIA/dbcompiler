@@ -336,11 +336,11 @@ TEST(ScanWorkAssignmentTest, LogicalScansAndQueryRunsHaveIndependentProgress)
   for (int iteration = 0; iteration < 3; ++iteration) {
     ScanWorkAssignment left{catalog, "input", devices, topology};
     ScanWorkAssignment right{catalog, "input", devices, topology};
-    EXPECT_EQ(left.for_device(devices[0]).claim(), 0);
-    EXPECT_EQ(left.for_device(devices[1]).claim(), 1);
-    EXPECT_EQ(right.for_device(devices[0]).claim(), 0);
-    EXPECT_EQ(right.for_device(devices[1]).claim(), 1);
-    EXPECT_EQ(left.for_device(devices[2]).claim(), 2);
+    EXPECT_EQ(left.for_device(devices[0])->claim(), 0);
+    EXPECT_EQ(left.for_device(devices[1])->claim(), 1);
+    EXPECT_EQ(right.for_device(devices[0])->claim(), 0);
+    EXPECT_EQ(right.for_device(devices[1])->claim(), 1);
+    EXPECT_EQ(left.for_device(devices[2])->claim(), 2);
   }
 }
 
@@ -367,7 +367,7 @@ TEST(ScanWorkAssignmentTest, EmptyInputHasNoWork)
   MachineTopology const topology = shared_node_topology();
   std::array const devices{GPUDeviceId{5}, GPUDeviceId{9}};
   ScanWorkAssignment assignment{catalog, "input", devices, topology};
-  EXPECT_FALSE(assignment.for_device(devices[0]).claim());
-  EXPECT_FALSE(assignment.for_device(devices[1]).has_more());
+  EXPECT_FALSE(assignment.for_device(devices[0])->claim());
+  EXPECT_FALSE(assignment.for_device(devices[1])->has_more());
 }
 }  // namespace

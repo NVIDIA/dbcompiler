@@ -16,7 +16,6 @@
 #include <cuda/stream_ref>
 
 #include <memory>
-#include <optional>
 #include <string>
 #include <vector>
 
@@ -39,13 +38,14 @@ class TableScanOperator : public Operator {
    * @param[in] table_name Name of the table to scan.
    * @param[in] projection Column indices to emit; must be non-empty and contain in-range
    *                       indices into the registered schema.
-   * @param[in] work       Shared partition assignment. When omitted, creates a standalone
-   *                       assignment for the current GPU.
+   * @param[in] work_queue Queue of partitions to claim, shared with the other scan instances on
+   *                       this GPU. When null, the scan creates its own queue that covers every
+   *                       partition of the table on the current GPU.
    */
   TableScanOperator(Catalog const* catalog,
                     std::string table_name,
                     std::vector<SizeType> projection,
-                    std::optional<ScanWork> work = std::nullopt);
+                    std::shared_ptr<ScanWorkQueue> work_queue = nullptr);
 
   /**
    * @brief Emits the next partition.
@@ -71,7 +71,7 @@ class TableScanOperator : public Operator {
  private:
   std::vector<Table const*> partitions_;  ///< Cached partition pointers from the catalog.
   std::vector<SizeType> projection_;
-  ScanWork work_;
+  std::shared_ptr<ScanWorkQueue> work_queue_;
 };
 
 }  // namespace dbcompiler

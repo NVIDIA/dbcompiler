@@ -7,7 +7,7 @@
 
 #include <dbcompiler/compression/codec_spec.hpp>
 #include <dbcompiler/compression/column_encoding.hpp>
-#include <dbcompiler/io/nvcomp_parquet.hpp>
+#include <dbcompiler/io/parquet_metadata.hpp>
 #include <dbcompiler/table/table.hpp>
 #include <dbcompiler/types.hpp>
 
@@ -87,9 +87,9 @@ struct CatalogPartitionPlacement {
  * Every appended partition is validated against the registered schema.
  *
  * File-backed tables are declared with `register_file_table(table_name, schema, file_paths)`,
- * which parses and validates the NVCOMP-parquet footers once at registration; the data stays on
- * disk and is read during query execution by `ParquetScanOperator`. File-backed tables have no
- * partitions.
+ * which parses and validates the footers of files written by `parquet_writer` once at registration;
+ * the data stays on disk and is read during query execution by `ParquetScanOperator`. File-backed
+ * tables have no partitions.
  *
  * The catalog itself is not thread-safe for concurrent mutation at the moment.
  */
@@ -124,14 +124,15 @@ class Catalog {
   /**
    * @brief Declares a file-backed table under the given table name.
    *
-   * Parses the footer of every listed NVCOMP-parquet file once and validates each projected
-   * column against the schema (see `io::read_file_table_metadata`). `schema[i].name` is used as
+   * Parses the footer of every listed file once and validates each projected column against the
+   * schema (see `io::read_file_table_metadata`). The files must be written by `parquet_writer`,
+   * all in the same format, custom Parquet or vanilla Parquet. `schema[i].name` is used as
    * the parquet column name to project, so the files must use the catalog's column names. The
    * table data stays on disk; no partitions can be appended.
    *
    * @param[in] table_name Table name.
    * @param[in] schema     One `CatalogColumnSchema` per projected column.
-   * @param[in] file_paths NVCOMP-parquet files backing the table, in row-group order.
+   * @param[in] file_paths Files backing the table, in row-group order.
    *
    * @throw LogicError if `table_name` is already registered, the schema is invalid (see
    *        `register_table`), `file_paths` is empty, or a file fails footer validation.

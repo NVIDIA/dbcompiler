@@ -27,9 +27,9 @@
 namespace {
 
 using dbcompiler::io::CachedColumnChunkHandle;
+using dbcompiler::io::CustomParquetChunkLayout;
 using dbcompiler::io::IOCache;
 using dbcompiler::io::IOCacheConfig;
-using dbcompiler::io::ParquetColumnChunkLayout;
 
 // A deterministic byte pattern so any window/offset mixup shows up as a content mismatch.
 std::uint8_t pattern_byte(std::size_t file_offset)
@@ -82,7 +82,7 @@ class BytesFile {
 std::vector<std::uint8_t> minimal_column_chunk()
 {
   // Compact-protocol PageHeader for one uncompressed DATA_PAGE_V2 containing one required
-  // NVCOMP-encoded value. Its body is one empty-but-structurally-valid CompressedBlock.
+  // custom-encoded value. Its body is one empty-but-structurally-valid CompressedBlock.
   std::vector<std::uint8_t> bytes = {
     0x15, 0x06,  // type = DATA_PAGE_V2
     0x15, 0x40,  // uncompressed_page_size = 32
@@ -91,7 +91,7 @@ std::vector<std::uint8_t> minimal_column_chunk()
     0x15, 0x02,  // num_values = 1
     0x15, 0x00,  // num_nulls = 0
     0x15, 0x02,  // num_rows = 1
-    0x15, 0x14,  // encoding = NVCOMP
+    0x15, 0x14,  // encoding = DBCOMPILER_CUSTOM
     0x15, 0x00,  // definition_levels_byte_length = 0
     0x15, 0x00,  // repetition_levels_byte_length = 0
     0x12,        // is_compressed = false
@@ -380,14 +380,14 @@ TEST(IOCacheTest, MemoizesChunkLayout)
   IOCache cache(small_pool_config());
   CachedColumnChunkHandle chunk = cache.get_chunk(file.path(), 0, bytes.size());
 
-  std::shared_ptr<ParquetColumnChunkLayout const> first  = cache.chunk_layout(chunk);
-  std::shared_ptr<ParquetColumnChunkLayout const> second = cache.chunk_layout(chunk);
+  std::shared_ptr<CustomParquetChunkLayout const> first  = cache.custom_chunk_layout(chunk);
+  std::shared_ptr<CustomParquetChunkLayout const> second = cache.custom_chunk_layout(chunk);
   EXPECT_EQ(first.get(), second.get());
   EXPECT_EQ(first->num_rows, 1);
   EXPECT_FALSE(first->dictionary_page.has_value());
-  ASSERT_EQ(first->pages.size(), 1);
-  EXPECT_EQ(first->pages[0].info.kind, dbcompiler::io::ParquetPageKind::data);
-  EXPECT_EQ(first->pages[0].blocks.size(), 1);
+  ASSERT_EQ(first->data_pages.size(), 1);
+  EXPECT_EQ(first->data_pages[0].info.kind, dbcompiler::io::CustomParquetPageKind::data);
+  EXPECT_EQ(first->data_pages[0].blocks.size(), 1);
 }
 #else
 TEST(IOCacheTest, RejectsChunkLayoutWithoutParquetSupport)
@@ -396,7 +396,8 @@ TEST(IOCacheTest, RejectsChunkLayoutWithoutParquetSupport)
   IOCache cache(small_pool_config());
   CachedColumnChunkHandle chunk = cache.get_chunk(file.path(), 0, 4096);
 
-  EXPECT_THROW(static_cast<void>(cache.chunk_layout(chunk)), dbcompiler::NotImplementedError);
+  EXPECT_THROW(static_cast<void>(cache.custom_chunk_layout(chunk)),
+               dbcompiler::NotImplementedError);
 }
 #endif
 

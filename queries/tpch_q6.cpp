@@ -201,7 +201,7 @@ int main(int argc, char** argv)
   std::unique_ptr<dbcompiler::Table> result;
   auto const exec_ms = dbcompiler::queries::time_runs(/*num_runs=*/5, /*query_id=*/"TPC-H Q6", [&] {
     // 3. Build the scan / reduce pipeline. The scan source is either the in-memory view
-    // dispenser or the streaming NVCOMP-parquet reader, depending on --input-location.
+    // dispenser or the Parquet file scan, depending on --input-location.
     std::unique_ptr<dbcompiler::Operator> scan = dbcompiler::queries::make_tpch_scan(
       &catalog, "lineitem", {0u, 1u, 2u, 3u}, memory_resources.staging, memory_resources.io_cache);
     dbcompiler::ReduceOperator reduce(

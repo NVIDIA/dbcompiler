@@ -54,7 +54,7 @@ The project supports directly operating on host (CPU) memory input on NVLink-C2C
 python queries/tpch.py --scale-factor 100 --compression compressed --input-location host <query_number> <dataset_dir> <reference_dir>
 ```
 
-See [Detailed Building and Running Instructions](docs/run_instructions.md) for the C++ build, tests, NVCOMP-Parquet, and multi-GPU runs.
+See [Detailed Building and Running Instructions](docs/run_instructions.md) for the C++ build, tests, Parquet support, and multi-GPU runs.
 
 ## Documentation
 

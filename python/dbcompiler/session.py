@@ -409,10 +409,11 @@ class Session:
         schema: Iterable[SchemaEntry],
         paths: Iterable[str],
     ) -> None:
-        """Declares a table whose data are file-backed (NVComp-Parquet).
+        """Declares a table whose data are file-backed, in files written by ``parquet_writer``.
 
-        Registration parses and validates the file metadata. Every execution streams the files
-        by row group and decompresses projected columns on the device. A declared
+        The files may be custom Parquet or vanilla Parquet, all in the same format. Registration
+        parses and validates the file metadata. Every execution streams the files by row group and
+        decodes projected columns on the device. A declared
         :class:`ColumnEncoding` raises ``NotImplementedError``; the scan only yields dense columns.
         """
         self._core.register_file_table(

@@ -5,6 +5,7 @@
 
 #include <dbcompiler/error.hpp>
 #include <dbcompiler/io/io_cache.hpp>
+#include <dbcompiler/io/parquet_metadata.hpp>
 #include <dbcompiler/io/read.hpp>
 #include <dbcompiler/utilities/helper.hpp>
 #include <dbcompiler/utilities/parse.hpp>
@@ -36,8 +37,9 @@ struct IOCacheColumnChunkEntry {
   std::size_t charged_bytes   = 0;      ///< Allocation size accounted against the budget.
   bool ready                  = false;  ///< False while the loading caller populates the entry.
   int pin_count = 0;  ///< Number of active cache pins. Prevents eviction while positive.
-  std::shared_ptr<ParquetColumnChunkLayout const> layout;  ///< Memoized chunk layout.
-  std::list<IOCacheColumnChunkEntry*>::iterator lru_pos;   ///< LRU position; valid once ready.
+  std::shared_ptr<CustomParquetChunkLayout const> custom_layout;    ///< Memoized custom layout.
+  std::shared_ptr<VanillaParquetChunkLayout const> vanilla_layout;  ///< Memoized vanilla layout.
+  std::list<IOCacheColumnChunkEntry*>::iterator lru_pos;  ///< LRU position; valid once ready.
   IOCacheFileChunks* file_chunks = nullptr;  ///< Owning file's map, for erasure on eviction.
   std::int64_t offset            = 0;        ///< Chunk file offset (the key in that map).
 };
@@ -224,27 +226,52 @@ CachedColumnChunkHandle IOCache::get_chunk(std::string const& path,
   }
 }
 
-std::shared_ptr<ParquetColumnChunkLayout const> IOCache::chunk_layout(
+template <typename Layout, typename Parse>
+std::shared_ptr<Layout const> IOCache::memoize_layout(std::shared_ptr<Layout const>& slot,
+                                                      Parse const& parse)
+{
+  {
+    std::lock_guard<std::mutex> const lock(mutex_);
+    if (slot != nullptr) { return slot; }
+  }
+  // Parse outside the lock. Racing parsers are benign and only the first result is kept.
+  auto built = std::make_shared<Layout const>(parse());
+  std::lock_guard<std::mutex> const lock(mutex_);
+  if (slot == nullptr) { slot = std::move(built); }
+  return slot;
+}
+
+std::shared_ptr<CustomParquetChunkLayout const> IOCache::custom_chunk_layout(
   CachedColumnChunkHandle const& chunk)
 {
   DBCOMPILER_EXPECTS(chunk.entry_ != nullptr && chunk.cache_ == this,
-                     "IOCache: chunk_layout requires a non-empty handle from this cache");
+                     "IOCache: custom_chunk_layout requires a non-empty handle from this cache");
 #ifndef DBCOMPILER_ENABLE_PARQUET
   throw NotImplementedError{
-    "IOCache::chunk_layout requires NVCOMP-Parquet support; reconfigure with "
+    "IOCache::custom_chunk_layout requires Parquet support; reconfigure with "
     "-DDBCOMPILER_ENABLE_PARQUET=ON"};
 #else
   detail::IOCacheColumnChunkEntry* const entry = chunk.entry_;
-  {
-    std::lock_guard<std::mutex> const lock(mutex_);
-    if (entry->layout != nullptr) { return entry->layout; }
-  }
-  // Parse outside the lock. Racing parsers are benign and only the first result is kept.
-  auto built = std::make_shared<ParquetColumnChunkLayout const>(
-    parse_column_chunk_layout(entry->payload, entry->payload_bytes));
-  std::lock_guard<std::mutex> const lock(mutex_);
-  if (entry->layout == nullptr) { entry->layout = std::move(built); }
-  return entry->layout;
+  return memoize_layout(entry->custom_layout, [entry] {
+    return parse_custom_parquet_chunk_layout(entry->payload, entry->payload_bytes);
+  });
+#endif
+}
+
+std::shared_ptr<VanillaParquetChunkLayout const> IOCache::vanilla_chunk_layout(
+  CachedColumnChunkHandle const& chunk)
+{
+  DBCOMPILER_EXPECTS(chunk.entry_ != nullptr && chunk.cache_ == this,
+                     "IOCache: vanilla_chunk_layout requires a non-empty handle from this cache");
+#ifndef DBCOMPILER_ENABLE_PARQUET
+  throw NotImplementedError{
+    "IOCache::vanilla_chunk_layout requires Parquet support; reconfigure with "
+    "-DDBCOMPILER_ENABLE_PARQUET=ON"};
+#else
+  detail::IOCacheColumnChunkEntry* const entry = chunk.entry_;
+  return memoize_layout(entry->vanilla_layout, [entry] {
+    return parse_vanilla_parquet_chunk_layout(entry->payload, entry->payload_bytes);
+  });
 #endif
 }
 

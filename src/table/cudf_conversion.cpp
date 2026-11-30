@@ -80,8 +80,6 @@ ColumnContents convert_cudf_string_column(std::unique_ptr<cudf::column> column,
     return {DataType{DataType::STRING}, 0, Buffer{}, Buffer{}, nullptr, Buffer{}};
   }
 
-  // TODO: Check the input string column do not have a row with length > 65535.
-
   // Release parent column. In cudf, chars live in the parent's data buffer and children[0] is the
   // offsets column.
   auto contents     = column->release();

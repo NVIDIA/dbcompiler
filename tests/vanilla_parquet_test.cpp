@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-// Tests for the vanilla Parquet writer.
+// Tests for vanilla Parquet: the writer and the Parquet scan that reads its files.
 //
 // The first group drives the column chunk encoder in vanilla_parquet.hpp: its choice between a
 // dictionary and delta packing, its Snappy decisions per chunk and per page, its page row counts,
@@ -11,16 +11,26 @@
 //
 // The second group converts a small table with `parquet_writer --format=vanilla`, reads the file
 // back with cuDF, walks the footer, the offset index and every page header with thrift, and, when
-// the Python environment has pyarrow and DuckDB, runs scripts/check_vanilla_parquet.py on it.
+// the Python environment has pyarrow and DuckDB, runs scripts/check_vanilla_parquet.py on it. It
+// then registers the file in a catalog and checks that `ParquetScanOperator` reproduces the table,
+// with and without the I/O cache, and that registration rejects files outside the profile.
 
 #include "parquet_types.h"  // generated from thrift/parquet.thrift into the build directory
 #include "test_utils.hpp"
 
+#include <dbcompiler/catalog.hpp>
 #include <dbcompiler/error.hpp>
-#include <dbcompiler/io/nvcomp_parquet.hpp>
+#include <dbcompiler/io/detail/thrift_compact.hpp>
+#include <dbcompiler/io/io_cache.hpp>
+#include <dbcompiler/io/parquet_metadata.hpp>
 #include <dbcompiler/io/parquet_page_decode.hpp>
 #include <dbcompiler/io/vanilla_parquet.hpp>
+#include <dbcompiler/operator/parquet_scan.hpp>
+#include <dbcompiler/runtime/scan_work_queue.hpp>
+#include <dbcompiler/runtime/thp_host_memory_resource.hpp>
+#include <dbcompiler/runtime/topology.hpp>
 #include <dbcompiler/utilities/helper.hpp>
+#include <dbcompiler/utilities/memory.hpp>
 
 #include <cudf/column/column.hpp>
 #include <cudf/column/column_factories.hpp>
@@ -35,8 +45,6 @@
 
 #include <gtest/gtest.h>
 #include <snappy.h>
-#include <thrift/protocol/TCompactProtocol.h>
-#include <thrift/transport/TBufferTransports.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -62,7 +70,9 @@ namespace {
 
 using dbcompiler::Column;
 using dbcompiler::ColumnContents;
+using dbcompiler::DataType;
 using dbcompiler::LogicError;
+using dbcompiler::NotImplementedError;
 using dbcompiler::SizeType;
 using dbcompiler::io::DictionaryCandidate;
 using dbcompiler::io::ParquetDecodeStatus;
@@ -611,6 +621,10 @@ struct SourceTable {
   std::vector<std::string> ship_mode;    // 7 distinct strings including "": dictionary
   std::vector<std::string> comment;      // random words that fill 1 MiB before 32,768 rows
   std::vector<std::string> mixed;        // first page of a row group compresses, the rest do not
+  // Runs of 64 rows share a value, so the dictionary codes compress and the chunk declares Snappy,
+  // which compresses its dictionary page as well.
+  std::vector<std::int64_t> group_key;  // 50 random 64-bit values: Snappy dictionary
+  std::vector<std::string> group_name;  // 7 names: Snappy dictionary
 };
 
 SourceTable make_source_table()
@@ -630,6 +644,12 @@ SourceTable make_source_table()
                                           "packages",
                                           "haggle",
                                           "blithely"};
+  std::vector<std::int64_t> group_keys(50);
+  for (std::int64_t& key : group_keys) {
+    key = static_cast<std::int64_t>(rng());
+  }
+  std::vector<std::string> const group_names = {
+    "Brand#11", "Brand#23", "Brand#35", "Brand#42", "Brand#54", "Manufacturer#3", "Supplier#7"};
   SourceTable table;
   std::int64_t const num_rows = rows_per_row_group * num_row_groups;
   for (std::int64_t row_idx = 0; row_idx < num_rows; ++row_idx) {
@@ -648,6 +668,9 @@ SourceTable make_source_table()
     table.comment.push_back(comment);
     bool const is_first_page = row_idx % rows_per_row_group < default_rows_per_page;
     table.mixed.push_back(is_first_page ? "constant text, constant text" : random_letters(rng, 28));
+    std::size_t const group_idx = static_cast<std::size_t>(row_idx / 64);
+    table.group_key.push_back(group_keys[group_idx * 31 % group_keys.size()]);
+    table.group_name.push_back(group_names[group_idx * 5 % group_names.size()]);
   }
   return table;
 }
@@ -746,21 +769,27 @@ std::vector<std::string> host_strings(cudf::column_view const& column, cuda::str
 
 /// Reads one thrift struct at `offset` of a file held in memory and returns its serialized size.
 template <typename ThriftStruct>
-std::uint32_t read_thrift(std::vector<std::uint8_t>& file, std::int64_t offset, ThriftStruct& value)
+std::uint32_t read_thrift(std::vector<std::uint8_t> const& file,
+                          std::int64_t offset,
+                          ThriftStruct& value)
 {
-  auto transport = std::make_shared<apache::thrift::transport::TMemoryBuffer>(
-    file.data() + offset,
-    static_cast<std::uint32_t>(file.size() - static_cast<std::size_t>(offset)));
-  apache::thrift::protocol::TCompactProtocolT<apache::thrift::transport::TMemoryBuffer> protocol(
-    transport);
-  return value.read(&protocol);
+  return dbcompiler::io::detail::deserialize_compact(
+    value, file.data() + offset, file.size() - static_cast<std::size_t>(offset));
 }
 
-std::vector<std::string> const column_names = {
-  "sorted_key", "random_key", "price", "ship_date", "quantity", "ship_mode", "comment", "mixed"};
-/// Field IDs of the source columns. The last column has none, so the writer must not add one.
+std::vector<std::string> const column_names = {"sorted_key",
+                                               "random_key",
+                                               "price",
+                                               "ship_date",
+                                               "quantity",
+                                               "ship_mode",
+                                               "comment",
+                                               "mixed",
+                                               "group_key",
+                                               "group_name"};
+/// Field IDs of the source columns. The `mixed` column has none, so the writer must not add one.
 std::vector<std::optional<std::int32_t>> const field_ids = {
-  11, 12, 13, 14, 15, 16, 17, std::nullopt};
+  11, 12, 13, 14, 15, 16, 17, std::nullopt, 18, 19};
 
 void write_source_file(SourceTable const& source, std::string const& path, cuda::stream_ref stream)
 {
@@ -778,6 +807,9 @@ void write_source_file(SourceTable const& source, std::string const& path, cuda:
   columns.push_back(make_cudf_column(source.ship_mode, stream));
   columns.push_back(make_cudf_column(source.comment, stream));
   columns.push_back(make_cudf_column(source.mixed, stream));
+  columns.push_back(
+    make_cudf_column(cudf::data_type{cudf::type_id::INT64}, source.group_key, stream));
+  columns.push_back(make_cudf_column(source.group_name, stream));
   cudf::table const table{std::move(columns)};
 
   cudf::io::table_input_metadata metadata{table.view()};
@@ -807,13 +839,13 @@ int convert_to_vanilla_parquet(std::string const& input_path, std::string const&
 }
 
 /// Converts one table for all tests of the suite, since each writer run reserves a device pool.
-class VanillaParquetWriterTest : public dbcompiler::test::TestWithRmm {
+class VanillaParquetFileTest : public dbcompiler::test::TestWithRmm {
  protected:
   static void SetUpTestSuite()
   {
     DBCOMPILER_CUDA_TRY(cudaFree(nullptr));
     temp_dir_ = std::filesystem::temp_directory_path() /
-                ("vanilla_parquet_writer_test_" + std::to_string(::getpid()));
+                ("vanilla_parquet_test_" + std::to_string(::getpid()));
     std::filesystem::create_directories(temp_dir_);
     source_ = new SourceTable(make_source_table());
     write_source_file(*source_, source_path(), cuda::stream_ref{cudaStream_t{nullptr}});
@@ -840,7 +872,7 @@ class VanillaParquetWriterTest : public dbcompiler::test::TestWithRmm {
   static inline bool is_converted_         = false;
 };
 
-TEST_F(VanillaParquetWriterTest, CudfReproducesTheSourceFile)
+TEST_F(VanillaParquetFileTest, CudfReproducesTheSourceFile)
 {
   auto const read = [&](std::string const& path) {
     return cudf::io::read_parquet(
@@ -864,7 +896,7 @@ TEST_F(VanillaParquetWriterTest, CudfReproducesTheSourceFile)
   }
 }
 
-TEST_F(VanillaParquetWriterTest, SchemaKeepsTheSourceNamesAndFieldIds)
+TEST_F(VanillaParquetFileTest, SchemaKeepsTheSourceNamesAndFieldIds)
 {
   parquet_format::FileMetaData const footer = dbcompiler::io::read_parquet_footer(converted_path());
   ASSERT_EQ(footer.schema.size(), column_names.size() + 1);
@@ -910,14 +942,14 @@ std::vector<std::int64_t> string_page_boundaries(std::span<std::string const> st
   return boundaries;
 }
 
-TEST_F(VanillaParquetWriterTest, FooterAndPagesFollowTheProfile)
+TEST_F(VanillaParquetFileTest, FooterAndPagesFollowTheProfile)
 {
   parquet_format::FileMetaData const footer = dbcompiler::io::read_parquet_footer(converted_path());
   std::ifstream file_stream(converted_path(), std::ios::binary);
-  std::vector<std::uint8_t> file{std::istreambuf_iterator<char>(file_stream), {}};
+  std::vector<std::uint8_t> const file{std::istreambuf_iterator<char>(file_stream), {}};
   EXPECT_EQ(footer.version, 2);
   ASSERT_EQ(footer.key_value_metadata.size(), 1u);
-  EXPECT_EQ(footer.key_value_metadata[0].key, dbcompiler::io::vanilla_parquet_profile_key);
+  EXPECT_EQ(footer.key_value_metadata[0].key, dbcompiler::io::parquet_profile_key);
   EXPECT_EQ(footer.key_value_metadata[0].value, dbcompiler::io::vanilla_parquet_profile_version);
   EXPECT_EQ(footer.column_orders.size(), column_names.size());
   ASSERT_EQ(footer.row_groups.size(), static_cast<std::size_t>(num_row_groups));
@@ -937,6 +969,8 @@ TEST_F(VanillaParquetWriterTest, FooterAndPagesFollowTheProfile)
     {Encoding::RLE_DICTIONARY, std::nullopt},
     {Encoding::DELTA_LENGTH_BYTE_ARRAY, std::nullopt},
     {Encoding::DELTA_LENGTH_BYTE_ARRAY, CompressionCodec::SNAPPY},
+    {Encoding::RLE_DICTIONARY, CompressionCodec::SNAPPY},
+    {Encoding::RLE_DICTIONARY, CompressionCodec::SNAPPY},
   };
   std::vector<std::vector<std::string> const*> const string_columns = {nullptr,
                                                                        nullptr,
@@ -945,7 +979,9 @@ TEST_F(VanillaParquetWriterTest, FooterAndPagesFollowTheProfile)
                                                                        nullptr,
                                                                        &source_->ship_mode,
                                                                        &source_->comment,
-                                                                       &source_->mixed};
+                                                                       &source_->mixed,
+                                                                       nullptr,
+                                                                       &source_->group_name};
 
   for (std::size_t row_group_idx = 0; row_group_idx < footer.row_groups.size(); ++row_group_idx) {
     parquet_format::RowGroup const& row_group = footer.row_groups[row_group_idx];
@@ -1044,7 +1080,7 @@ TEST_F(VanillaParquetWriterTest, FooterAndPagesFollowTheProfile)
   }
 }
 
-TEST_F(VanillaParquetWriterTest, PyarrowAndDuckdbReproduceTheSourceFile)
+TEST_F(VanillaParquetFileTest, PyarrowAndDuckdbReproduceTheSourceFile)
 {
 #ifdef DBCOMPILER_PYTHON_PATH
   std::string const python = DBCOMPILER_PYTHON_PATH;
@@ -1060,7 +1096,7 @@ TEST_F(VanillaParquetWriterTest, PyarrowAndDuckdbReproduceTheSourceFile)
 #endif
 }
 
-TEST_F(VanillaParquetWriterTest, StringsLongerThanAStringViewSkipTheDictionary)
+TEST_F(VanillaParquetFileTest, StringsLongerThanAStringViewSkipTheDictionary)
 {
   // Two distinct values in 40 rows pass the cardinality test, but the long one does not fit a
   // StringView, which the dictionary is built from. The chunk is written without a dictionary
@@ -1095,7 +1131,7 @@ TEST_F(VanillaParquetWriterTest, StringsLongerThanAStringViewSkipTheDictionary)
   EXPECT_EQ(host_strings(converted.tbl->view().column(0), stream()), values);
 }
 
-TEST_F(VanillaParquetWriterTest, RejectsFloatingPointColumns)
+TEST_F(VanillaParquetFileTest, RejectsFloatingPointColumns)
 {
   std::vector<double> const values(100, 1.5);
   std::vector<std::unique_ptr<cudf::column>> columns;
@@ -1108,6 +1144,232 @@ TEST_F(VanillaParquetWriterTest, RejectsFloatingPointColumns)
     stream());
   EXPECT_NE(convert_to_vanilla_parquet(source_path, path("double.vanilla.parquet")), 0);
   EXPECT_FALSE(std::filesystem::exists(path("double.vanilla.parquet")));
+}
+
+// -------------------------------------------------------------------------------------------------
+// Reading through the Parquet scan
+// -------------------------------------------------------------------------------------------------
+
+/// Catalog schema of the converted table, in file order.
+std::vector<dbcompiler::CatalogColumnSchema> table_schema()
+{
+  return {{"sorted_key", DataType{DataType::INT64}},
+          {"random_key", DataType{DataType::INT32}},
+          {"price", DataType{DataType::DECIMAL64, 2}},
+          {"ship_date", DataType{DataType::DATE}},
+          {"quantity", DataType{DataType::INT64}},
+          {"ship_mode", DataType{DataType::STRING}},
+          {"comment", DataType{DataType::STRING}},
+          {"mixed", DataType{DataType::STRING}},
+          {"group_key", DataType{DataType::INT64}},
+          {"group_name", DataType{DataType::STRING}}};
+}
+
+/// CPU NUMA node of the current GPU, where the scan requires its staging memory.
+std::optional<dbcompiler::CpuNumaNodeId> gpu_home_node()
+{
+  int device = 0;
+  DBCOMPILER_CUDA_TRY(cudaGetDevice(&device));
+  return dbcompiler::MachineTopology::discover().host_node(dbcompiler::GPUDeviceId{device});
+}
+
+/// Expects equal vectors and names the first differing row, without printing whole columns.
+template <typename Value>
+void expect_equal_rows(std::vector<Value> const& actual, std::vector<Value> const& expected)
+{
+  ASSERT_EQ(actual.size(), expected.size());
+  auto const mismatch = std::mismatch(actual.begin(), actual.end(), expected.begin());
+  EXPECT_TRUE(mismatch.first == actual.end())
+    << "first difference at row " << (mismatch.first - actual.begin());
+}
+
+/// Expects a scanned row group to hold the source table's rows for the projected columns.
+void expect_source_rows(dbcompiler::Table const& table,
+                        SourceTable const& source,
+                        std::int64_t row_group_idx,
+                        std::vector<SizeType> const& projection,
+                        cuda::stream_ref stream,
+                        rmm::device_async_resource_ref mr)
+{
+  ASSERT_EQ(static_cast<std::int64_t>(table.num_rows()), rows_per_row_group);
+  ASSERT_EQ(table.num_columns(), projection.size());
+  SizeType const num_rows = table.num_rows();
+  auto const first_row    = static_cast<std::size_t>(row_group_idx * rows_per_row_group);
+  for (std::size_t output_idx = 0; output_idx < projection.size(); ++output_idx) {
+    SCOPED_TRACE(column_names[projection[output_idx]] + " in row group " +
+                 std::to_string(row_group_idx));
+    Column const* const column = table.column(output_idx);
+    EXPECT_EQ(column->pos_list(), nullptr);
+    auto const expect_column = [&]<typename Value>(std::vector<Value> const& values) {
+      std::vector<Value> const expected(values.begin() + first_row,
+                                        values.begin() + first_row + num_rows);
+      if constexpr (std::is_same_v<Value, std::string>) {
+        expect_equal_rows(dbcompiler::test::read_strings(column, num_rows, stream, mr), expected);
+      } else {
+        expect_equal_rows(dbcompiler::test::read_column<Value>(column, num_rows, stream), expected);
+      }
+    };
+    switch (projection[output_idx]) {
+      case 0: expect_column(source.sorted_key); break;
+      case 1: expect_column(source.random_key); break;
+      case 2: expect_column(source.price); break;
+      case 3: expect_column(source.ship_date); break;
+      case 4: expect_column(source.quantity); break;
+      case 5: expect_column(source.ship_mode); break;
+      case 6: expect_column(source.comment); break;
+      case 7: expect_column(source.mixed); break;
+      case 8: expect_column(source.group_key); break;
+      case 9: expect_column(source.group_name); break;
+      default: FAIL() << "unknown column " << projection[output_idx];
+    }
+  }
+}
+
+/// Copies the converted file to `path` with one footer string replaced by another of equal length.
+void copy_with_replaced_footer_string(std::string const& source_path,
+                                      std::string const& path,
+                                      std::string const& old_string,
+                                      std::string const& new_string)
+{
+  ASSERT_EQ(old_string.size(), new_string.size());
+  std::ifstream input(source_path, std::ios::binary);
+  std::string bytes{std::istreambuf_iterator<char>(input), {}};
+  std::size_t const position = bytes.rfind(old_string);
+  ASSERT_NE(position, std::string::npos);
+  bytes.replace(position, old_string.size(), new_string);
+  std::ofstream(path, std::ios::binary) << bytes;
+}
+
+class VanillaParquetScanTest : public VanillaParquetFileTest {
+ protected:
+  void SetUp() override
+  {
+    VanillaParquetFileTest::SetUp();
+    // Each test passes its own cache, or none. Disabling the environment's cache keeps the scan
+    // from reserving a production-sized pinned pool of its own.
+    ASSERT_EQ(::setenv("DBCOMPILER_IO_CACHE", "0", 1), 0);
+    catalog_.register_file_table("table", table_schema(), {converted_path()});
+  }
+
+  /// Scans every row group of the table in order and checks each against the source table.
+  void scan_and_check(std::vector<SizeType> const& projection,
+                      rmm::host_device_async_resource_ref staging,
+                      dbcompiler::io::IOCache* cache)
+  {
+    std::vector<SizeType> row_groups(num_row_groups);
+    std::iota(row_groups.begin(), row_groups.end(), SizeType{0});
+    dbcompiler::ParquetScanOperator scan{&catalog_,
+                                         "table",
+                                         projection,
+                                         staging,
+                                         std::make_shared<dbcompiler::ScanWorkQueue>(row_groups),
+                                         cache};
+    for (std::int64_t row_group_idx = 0; row_group_idx < num_row_groups; ++row_group_idx) {
+      std::unique_ptr<dbcompiler::Table> output;
+      dbcompiler::OperatorState const state = scan.execute(nullptr, output, stream(), mr());
+      EXPECT_EQ(state,
+                row_group_idx + 1 < num_row_groups ? dbcompiler::OperatorState::has_more_output
+                                                   : dbcompiler::OperatorState::finished);
+      ASSERT_NE(output, nullptr);
+      expect_source_rows(*output, *source_, row_group_idx, projection, stream(), mr());
+    }
+  }
+
+  dbcompiler::Catalog catalog_;
+};
+
+TEST_F(VanillaParquetScanTest, CatalogReadsTheProfileFromTheFooter)
+{
+  dbcompiler::io::FileTableMetadata const& metadata = catalog_.get_file_metadata("table");
+  EXPECT_EQ(metadata.format, dbcompiler::io::ParquetFileFormat::vanilla);
+  EXPECT_EQ(metadata.num_rows, rows_per_row_group * num_row_groups);
+  ASSERT_EQ(metadata.row_groups.size(), static_cast<std::size_t>(num_row_groups));
+  for (std::size_t row_group_idx = 0; row_group_idx < metadata.row_groups.size(); ++row_group_idx) {
+    std::vector<dbcompiler::io::FileColumnChunkMetadata> const& chunks =
+      metadata.row_groups[row_group_idx].column_chunks;
+    ASSERT_EQ(chunks.size(), column_names.size());
+    EXPECT_TRUE(chunks[0].is_snappy);                              // sorted_key
+    EXPECT_FALSE(chunks[1].is_snappy);                             // random_key
+    EXPECT_TRUE(chunks[5].has_dictionary);                         // ship_mode
+    EXPECT_TRUE(chunks[9].has_dictionary && chunks[9].is_snappy);  // group_name
+
+    // Only string chunks without a dictionary carry character counts, one per page.
+    for (std::size_t col_idx = 0; col_idx < chunks.size(); ++col_idx) {
+      SCOPED_TRACE(column_names[col_idx]);
+      bool const has_chars = column_names[col_idx] == "comment" || column_names[col_idx] == "mixed";
+      EXPECT_EQ(chunks[col_idx].page_num_chars.empty(), !has_chars);
+    }
+    // The comment pages end at the byte limit, so their boundaries depend on the strings.
+    std::span<std::string const> const comments =
+      std::span<std::string const>{source_->comment}.subspan(
+        row_group_idx * static_cast<std::size_t>(rows_per_row_group),
+        static_cast<std::size_t>(rows_per_row_group));
+    std::vector<std::int64_t> const boundaries = string_page_boundaries(comments);
+    std::vector<std::int64_t> expected_page_chars(boundaries.size() - 1, 0);
+    for (std::size_t page_idx = 0; page_idx < expected_page_chars.size(); ++page_idx) {
+      for (std::int64_t row_idx = boundaries[page_idx]; row_idx < boundaries[page_idx + 1];
+           ++row_idx) {
+        expected_page_chars[page_idx] +=
+          static_cast<std::int64_t>(comments[static_cast<std::size_t>(row_idx)].size());
+      }
+    }
+    EXPECT_EQ(chunks[6].page_num_chars, expected_page_chars);
+  }
+}
+
+TEST_F(VanillaParquetScanTest, ScanReproducesTheSourceTable)
+{
+  std::optional<dbcompiler::CpuNumaNodeId> const home = gpu_home_node();
+  ASSERT_TRUE(home.has_value());
+  dbcompiler::THPHostMemoryResource pinned_mr{*home, std::size_t{2} << 20, true};
+  dbcompiler::HostDevicePoolMemoryResource staging_pool{pinned_mr, std::size_t{32} << 20};
+  std::vector<SizeType> projection(column_names.size());
+  std::iota(projection.begin(), projection.end(), SizeType{0});
+  scan_and_check(projection, staging_pool, nullptr);
+}
+
+TEST_F(VanillaParquetScanTest, CachedScanReproducesTheSourceTable)
+{
+  std::optional<dbcompiler::CpuNumaNodeId> const home = gpu_home_node();
+  ASSERT_TRUE(home.has_value());
+  dbcompiler::THPHostMemoryResource pinned_mr{*home, std::size_t{2} << 20, true};
+  dbcompiler::HostDevicePoolMemoryResource staging_pool{pinned_mr, std::size_t{32} << 20};
+  dbcompiler::io::IOCacheConfig config;
+  config.budget_bytes = std::size_t{256} << 20;
+  dbcompiler::io::IOCache cache{config, staging_pool};
+  // The second scan finds every chunk and its page layout in the cache. The projection also
+  // reorders the columns.
+  std::vector<SizeType> const projection = {9, 6, 2, 7, 3, 8};
+  scan_and_check(projection, staging_pool, &cache);
+  std::size_t const cached_bytes = cache.cached_bytes();
+  EXPECT_GT(cached_bytes, 0u);
+  scan_and_check(projection, staging_pool, &cache);
+  EXPECT_EQ(cache.cached_bytes(), cached_bytes);
+}
+
+TEST_F(VanillaParquetScanTest, RegistrationRejectsAnotherProfileVersion)
+{
+  std::string const other_version_path = path("other_version.parquet");
+  ASSERT_NO_FATAL_FAILURE(
+    copy_with_replaced_footer_string(converted_path(),
+                                     other_version_path,
+                                     dbcompiler::io::vanilla_parquet_profile_version,
+                                     "vanilla-gpu-0"));
+  dbcompiler::Catalog catalog;
+  try {
+    catalog.register_file_table("table", table_schema(), {other_version_path});
+    FAIL() << "expected the profile version to be rejected";
+  } catch (LogicError const& error) {
+    EXPECT_NE(std::string{error.what()}.find("unsupported dbcompiler.parquet_profile"),
+              std::string::npos);
+  }
+}
+
+TEST_F(VanillaParquetScanTest, RegistrationRejectsFilesFromOtherWriters)
+{
+  dbcompiler::Catalog catalog;
+  EXPECT_THROW(catalog.register_file_table("table", table_schema(), {source_path()}),
+               NotImplementedError);
 }
 
 }  // namespace

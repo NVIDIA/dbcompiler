@@ -8,6 +8,7 @@
 #include <dbcompiler/error.hpp>
 #include <dbcompiler/table/column.hpp>
 #include <dbcompiler/table/cudf_conversion.hpp>
+#include <dbcompiler/table/string_conversion.hpp>
 #include <dbcompiler/table/table.hpp>
 #include <dbcompiler/types.hpp>
 #include <dbcompiler/utilities/memory.hpp>
@@ -887,6 +888,42 @@ TEST_F(CudfConversionTest, FromCudfZeroesPaddingAtMaxStringLength)
     cudaMemcpy(host_varlen.data(), col->varlen(), varlen_size, cudaMemcpyDeviceToHost));
 
   EXPECT_EQ(host_varlen[offset + 65535], std::uint8_t{0}) << "padding byte at slot index 65535";
+}
+
+TEST_F(CudfConversionTest, FromCudfRejectsStringsLongerThanAStringView)
+{
+  // 65535 bytes is the longest string a StringView holds (see the test above). One more byte would
+  // wrap the 16-bit length to 0, so the conversion must throw instead, for both offset widths.
+  std::vector<std::string> const strings = {"a", std::string(65536, 'x'), "b"};
+
+  auto convert = [&](std::unique_ptr<cudf::column> column) {
+    std::vector<std::unique_ptr<cudf::column>> cudf_columns;
+    cudf_columns.push_back(std::move(column));
+    auto cudf_table = std::make_unique<cudf::table>(std::move(cudf_columns));
+    static_cast<void>(dbcompiler::from_cudf(std::move(cudf_table), stream, mr()));
+  };
+  EXPECT_THROW(convert(make_cudf_strings_column(strings)), dbcompiler::LogicError);
+  EXPECT_THROW(
+    convert(make_cudf_strings_column_with_offsets<int64_t>(strings, cudf::type_id::INT64)),
+    dbcompiler::LogicError);
+}
+
+TEST_F(CudfConversionTest, OffsetConversionRejectsDecreasingOffsets)
+{
+  // Corrupt offsets that step backwards give a negative length. Without the check, the scatter
+  // pass would read it as about 4 GiB and write far past the varlen buffer.
+  std::vector<int64_t> const offsets = {0, 8, 4, 12};
+  std::vector<char> const chars(12, 'x');
+  rmm::device_buffer const device_offsets(
+    offsets.data(), offsets.size() * sizeof(int64_t), stream, mr());
+  rmm::device_buffer const device_chars(chars.data(), chars.size(), stream, mr());
+  EXPECT_THROW(static_cast<void>(dbcompiler::convert_offsets_to_string_column<int64_t>(
+                 static_cast<int64_t const*>(device_offsets.data()),
+                 static_cast<char const*>(device_chars.data()),
+                 static_cast<SizeType>(offsets.size() - 1),
+                 stream,
+                 mr())),
+               dbcompiler::LogicError);
 }
 
 TEST_F(CudfConversionTest, ToCudfMaterializesPositionList)

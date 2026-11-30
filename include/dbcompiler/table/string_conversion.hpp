@@ -33,6 +33,8 @@ namespace dbcompiler {
  * @param[in] stream    CUDA stream for kernel launches and allocations
  * @param[in] mr        Device memory resource for allocations
  * @return ColumnContents with data (StringView words) and varlen (long string payload)
+ *
+ * @throws LogicError if any string length is negative or longer than the 65535 bytes.
  */
 template <typename OffsetType>
 ColumnContents convert_offsets_to_string_column(OffsetType const* d_offsets,
@@ -140,8 +142,9 @@ void scatter_compact_varlen(void const* source_views,
  * array of N+1 cumulative offsets and a concatenated chars buffer. Uses a two-pass GPU approach:
  * lengths -> exclusive-scan -> scatter.
  *
- * Explicitly instantiated for OffsetType = int32_t and int64_t. cuDF conversion uses int32_t;
- * NVCOMP-Parquet dictionary pages use int64_t so their character stream is not limited to 2 GiB.
+ * Explicitly instantiated for OffsetType = int32_t and int64_t. cuDF conversion uses int32_t. The
+ * int64_t version is used wherever the character stream can exceed 2 GiB: dictionary pages in both
+ * Parquet writers, and global dictionary maintenance.
  *
  * @tparam OffsetType The integer type of the output offsets array (int32_t or int64_t)
  *

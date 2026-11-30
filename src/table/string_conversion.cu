@@ -17,6 +17,10 @@
 #include <cub/block/block_scan.cuh>
 #include <cub/device/device_scan.cuh>
 
+#include <array>
+#include <cstdint>
+#include <limits>
+
 namespace dbcompiler {
 
 namespace {
@@ -170,20 +174,29 @@ __global__ void compact_varlen_scatter_kernel(unsigned long long const* source_v
   }
 }
 
+// A StringView word stores the length in 16 bits, so it describes at most this many bytes.
+constexpr std::int64_t max_string_view_length = std::numeric_limits<unsigned short>::max();
+
 // offsets_plan_kernel and offsets_scatter_kernel are launched with the same grid and iterate
 // rows with the same block-strided tile mapping, so the per-block varlen totals recorded by the
 // plan kernel are exactly the bytes the scatter kernel consumes per block. Any change to the
 // row-to-block mapping must be made to both kernels together.
+//
+// The plan kernel also sets `*has_invalid_length` when a length is negative or does not fit a
+// StringView. The host checks the flag before the scatter runs, so the scatter only ever sees
+// lengths in range.
 
 template <typename OffsetType>
 __global__ void offsets_plan_kernel(OffsetType const* offsets,
                                     SizeType num_rows,
-                                    unsigned long long* block_varlen_sizes)
+                                    unsigned long long* block_varlen_sizes,
+                                    unsigned long long* has_invalid_length)
 {
   using BlockReduce = cub::BlockReduce<unsigned long long, block_size>;
   __shared__ typename BlockReduce::TempStorage reduce_storage;
 
   unsigned long long block_total = 0;
+  bool thread_has_invalid_length = false;
 
   for (SizeType base_row_idx = blockIdx.x * blockDim.x; base_row_idx < num_rows;
        base_row_idx += gridDim.x * blockDim.x) {
@@ -192,7 +205,11 @@ __global__ void offsets_plan_kernel(OffsetType const* offsets,
     unsigned long long contribution = 0;
     if (row_idx < num_rows) {
       OffsetType const length = offsets[row_idx + 1] - offsets[row_idx];
-      if (length > short_string_inline_max_len) { contribution = align_varlen_size(length); }
+      if (length < 0 || length > max_string_view_length) {
+        thread_has_invalid_length = true;
+      } else if (length > short_string_inline_max_len) {
+        contribution = align_varlen_size(length);
+      }
     }
 
     unsigned long long tile_total = BlockReduce(reduce_storage).Sum(contribution);
@@ -201,6 +218,8 @@ __global__ void offsets_plan_kernel(OffsetType const* offsets,
   }
 
   if (threadIdx.x == 0) { block_varlen_sizes[blockIdx.x] = block_total; }
+  // Racing stores all write the same value, so no atomic is needed.
+  if (thread_has_invalid_length) { *has_invalid_length = 1; }
 }
 
 // Copies one string into the varlen buffer with 4-byte word stores: the destination is 4-byte
@@ -462,20 +481,32 @@ ColumnContents convert_offsets_to_string_column(OffsetType const* d_offsets,
                               static_cast<SizeType>(max_grid_size)));
 
   // Per-block varlen totals from the plan pass, scanned in place into per-block base offsets.
-  // The extra trailing element is zeroed so the exclusive scan writes the grand total there.
+  // Two trailing elements follow the per-block totals and are zeroed up front. The exclusive scan
+  // writes the grand total into the first. The second lies outside the scan and receives the plan
+  // kernel's invalid-length flag. One copy then reads both, so the check adds no extra wait.
   rmm::device_uvector<unsigned long long> block_varlen_offsets(
-    static_cast<std::size_t>(grid_size) + 1, stream, mr);
+    static_cast<std::size_t>(grid_size) + 2, stream, mr);
+  unsigned long long* const plan_summary = block_varlen_offsets.data() + grid_size;
+  DBCOMPILER_CUDA_TRY(
+    cudaMemsetAsync(plan_summary, 0, 2 * sizeof(unsigned long long), stream.get()));
 
   offsets_plan_kernel<<<grid_size, block_size, 0, stream.get()>>>(
-    d_offsets, num_rows, block_varlen_offsets.data());
+    d_offsets, num_rows, block_varlen_offsets.data(), plan_summary + 1);
 
-  DBCOMPILER_CUDA_TRY(cudaMemsetAsync(
-    block_varlen_offsets.data() + grid_size, 0, sizeof(unsigned long long), stream.get()));
   exclusive_sum_in_place(
     block_varlen_offsets.data(), static_cast<std::size_t>(grid_size) + 1, stream, mr);
 
-  auto const varlen_bytes =
-    static_cast<std::size_t>(block_varlen_offsets.element(grid_size, stream));
+  std::array<unsigned long long, 2> host_plan_summary{};
+  DBCOMPILER_CUDA_TRY(cudaMemcpyAsync(host_plan_summary.data(),
+                                      plan_summary,
+                                      sizeof(host_plan_summary),
+                                      cudaMemcpyDeviceToHost,
+                                      stream.get()));
+  stream.sync();
+  DBCOMPILER_EXPECTS(host_plan_summary[1] == 0,
+                     "convert_offsets_to_string_column: a string length is negative or exceeds "
+                     "the 65535 bytes a StringView holds");
+  auto const varlen_bytes = static_cast<std::size_t>(host_plan_summary[0]);
 
   std::unique_ptr<rmm::device_buffer> varlen;
   if (varlen_bytes > 0) { varlen = std::make_unique<rmm::device_buffer>(varlen_bytes, stream, mr); }

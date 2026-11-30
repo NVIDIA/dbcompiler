@@ -267,12 +267,12 @@ std::shared_ptr<PlanNode const> replicated_semi_join(int)
 }
 
 #ifdef DBCOMPILER_ENABLE_PARQUET
-/// Names the NVComp-Parquet file that every rank of the file scenario registers.
+/// Names the custom Parquet file that every rank of the file scenario registers.
 constexpr char const* file_variable        = "DBCOMPILER_MULTI_RANK_FILE";
 constexpr std::int32_t file_row_groups     = 10;
 constexpr std::int32_t file_rows_per_group = 1000;
 
-/// Writes 10,000 consecutive values from `first_value` in ten row groups as NVComp-Parquet at
+/// Writes 10,000 consecutive values from `first_value` in ten row groups as custom Parquet at
 /// `path`.
 void write_row_group_file(std::string const& path, std::int32_t first_value = 0)
 {

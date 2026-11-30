@@ -6,7 +6,7 @@ set -euo pipefail
 
 usage() {
   echo "Usage: $0 <input_dataset_dir> <output_dataset_dir> [parquet_writer options...]" >&2
-  echo "  Writes NVCOMP-Parquet unless --format=vanilla is given." >&2
+  echo "  Writes custom Parquet unless --format=vanilla is given." >&2
 }
 
 if [[ $# -lt 2 ]]; then

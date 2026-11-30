@@ -176,12 +176,14 @@ class QueryExecution {
                                       topology,
                                       rank_sliced ? placement.rank : 0,
                                       rank_sliced ? placement.num_ranks : 1};
-        auto& work = scan_work_[scan];
+        std::vector<std::shared_ptr<ScanWorkQueue>>& work_queues = scan_work_queues_[scan];
         for (SizeType instance_idx = 0; instance_idx < width; ++instance_idx) {
-          work.push_back(
+          // An instance on another rank gets an empty queue, so it could never scan this rank's
+          // partitions.
+          work_queues.push_back(
             placement.is_local(instance_idx)
               ? assignment.for_device(placement.gpus[placement.gpu_index(instance_idx)])
-              : ScanWork{{}});
+              : std::make_shared<ScanWorkQueue>(std::vector<SizeType>{}));
         }
       }
     }
@@ -361,8 +363,9 @@ class QueryExecution {
     context.stage_completion    = &completion_;
     context.exchange_backend    = exchange_backend_;
     for (auto const& blueprint : pipelines_[pipeline_id].operators) {
-      auto const scan   = scan_work_.find(blueprint.get());
-      context.scan_work = scan == scan_work_.end() ? nullptr : &scan->second[instance_idx];
+      auto const scan = scan_work_queues_.find(blueprint.get());
+      context.scan_work_queue =
+        scan == scan_work_queues_.end() ? nullptr : scan->second[instance_idx];
       instance.operators.push_back(blueprint->make_operator(context));
       DBCOMPILER_EXPECTS(instance.operators.back() != nullptr,
                          "Blueprint returned a null operator");
@@ -676,7 +679,8 @@ class QueryExecution {
   std::span<ExecutionResource const> resources_;
   std::vector<PipelineGroup> groups_;
   PipelineLifetimeTracker lifetime_;
-  std::unordered_map<OperatorBlueprint const*, std::vector<ScanWork>> scan_work_;
+  std::unordered_map<OperatorBlueprint const*, std::vector<std::shared_ptr<ScanWorkQueue>>>
+    scan_work_queues_;
   std::vector<WorkerGroup> worker_groups_;
   std::mutex coordinator_mutex_;
   StageCompletion completion_;

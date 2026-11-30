@@ -13,8 +13,8 @@ namespace dbcompiler {
 TableScanOperator::TableScanOperator(Catalog const* catalog,
                                      std::string table_name,
                                      std::vector<SizeType> projection,
-                                     std::optional<ScanWork> work)
-  : projection_(std::move(projection)), work_{std::vector<std::shared_ptr<ScanWorkQueue>>{}}
+                                     std::shared_ptr<ScanWorkQueue> work_queue)
+  : projection_(std::move(projection))
 {
   DBCOMPILER_EXPECTS(catalog != nullptr, "TableScanOperator: catalog must not be null");
   DBCOMPILER_EXPECTS(!projection_.empty(), "TableScanOperator: projection must be non-empty");
@@ -26,7 +26,8 @@ TableScanOperator::TableScanOperator(Catalog const* catalog,
     DBCOMPILER_EXPECTS(col_idx < num_columns, "TableScanOperator: projection index out of range");
   }
 
-  work_ = work.has_value() ? std::move(*work) : local_scan_work(*catalog, table_name);
+  work_queue_ =
+    work_queue != nullptr ? std::move(work_queue) : local_scan_work_queue(*catalog, table_name);
 
   auto const& source_partitions = catalog->get_partitions(table_name);
   partitions_.reserve(source_partitions.size());
@@ -43,7 +44,7 @@ OperatorState TableScanOperator::execute(std::unique_ptr<Table> input,
   DBCOMPILER_EXPECTS(input == nullptr,
                      "TableScanOperator::execute: input must be null (source operator)");
 
-  auto const partition_idx = work_.claim();
+  auto const partition_idx = work_queue_->claim();
   if (!partition_idx.has_value()) {
     output = nullptr;
     return OperatorState::finished;
@@ -52,7 +53,7 @@ OperatorState TableScanOperator::execute(std::unique_ptr<Table> input,
   DBCOMPILER_EXPECTS(*partition_idx < partitions_.size(), "Scan queue partition exceeds input");
 
   output = partitions_[*partition_idx]->view(projection_);
-  return work_.has_more() ? OperatorState::has_more_output : OperatorState::finished;
+  return work_queue_->has_more() ? OperatorState::has_more_output : OperatorState::finished;
 }
 
 }  // namespace dbcompiler

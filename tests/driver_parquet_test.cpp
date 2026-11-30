@@ -139,7 +139,7 @@ void write_standard_string_parquet(std::string const& path,
   cudf::io::write_parquet(options, stream);
 }
 
-void convert_to_nvcomp_parquet(std::string const& input_path,
+void convert_to_custom_parquet(std::string const& input_path,
                                std::string const& output_path,
                                std::size_t data_page_bytes = std::size_t{1} << 20)
 {
@@ -170,16 +170,16 @@ TEST_F(DriverParquetTest, RoundTripsFixedWidthBitsAcrossCascadedChunksAndPages)
     }
     std::copy(edge_bits.begin(), edge_bits.end(), values.begin());
     std::string const standard_path = path("bits.parquet");
-    std::string const nvcomp_path   = path("bits.nvcomp.parquet");
+    std::string const custom_path   = path("bits.custom.parquet");
     write_standard_parquet(standard_path,
                            values,
                            stream(),
                            cudf::data_type{cudf_type},
                            static_cast<cudf::size_type>(values.size()));
-    ASSERT_NO_FATAL_FAILURE(convert_to_nvcomp_parquet(standard_path, nvcomp_path, 128 * 1024));
+    ASSERT_NO_FATAL_FAILURE(convert_to_custom_parquet(standard_path, custom_path, 128 * 1024));
 
     Catalog catalog;
-    catalog.register_file_table("values", {{"value", type}}, {nvcomp_path});
+    catalog.register_file_table("values", {{"value", type}}, {custom_path});
     io::FileTableMetadata const& metadata = catalog.get_file_metadata("values");
     ASSERT_EQ(metadata.row_groups.size(), 1);
     ASSERT_FALSE(metadata.row_groups[0].column_chunks[0].has_dictionary);
@@ -216,7 +216,7 @@ TEST_F(DriverParquetTest, RoundTripsFixedWidthBitsAcrossCascadedChunksAndPages)
                    DataType{DataType::FLOAT64});
 }
 
-TEST_F(DriverParquetTest, RejectsPreviousFramingVersionBeforeReadingPages)
+TEST_F(DriverParquetTest, RejectsPreviousCustomVersionBeforeReadingPages)
 {
   std::string const legacy_path = path("legacy.parquet");
   write_standard_parquet(legacy_path,
@@ -224,11 +224,11 @@ TEST_F(DriverParquetTest, RejectsPreviousFramingVersionBeforeReadingPages)
                          stream(),
                          cudf::data_type{cudf::type_id::INT32},
                          512,
-                         {{"nvcomp.framing.version", "5"}});
+                         {{"dbcompiler.parquet_profile", "custom-5"}});
   Catalog catalog;
   try {
     catalog.register_file_table("values", {{"value", DataType{DataType::INT32}}}, {legacy_path});
-    FAIL() << "Expected the previous framing version to be rejected";
+    FAIL() << "Expected the previous custom Parquet version to be rejected";
   } catch (LogicError const& error) {
     EXPECT_NE(std::string{error.what()}.find("re-encode the file with the current parquet_writer"),
               std::string::npos);
@@ -242,15 +242,15 @@ TEST_F(DriverParquetTest, DispatchesFileScanAtExecutionAndUsesMultipleWorkers)
   int64_t const expected_sum = std::accumulate(values.begin(), values.end(), int64_t{0});
 
   std::string const standard_path = path("values.parquet");
-  std::string const nvcomp_path   = path("values.nvcomp.parquet");
+  std::string const custom_path   = path("values.custom.parquet");
   write_standard_parquet(standard_path, values, stream());
-  convert_to_nvcomp_parquet(standard_path, nvcomp_path);
+  convert_to_custom_parquet(standard_path, custom_path);
 
   std::vector<CatalogColumnSchema> const schema{{"value", DataType{DataType::INT32}}};
   Catalog compile_catalog;
   compile_catalog.register_table("values", schema);
   Catalog execution_catalog;
-  execution_catalog.register_file_table("values", schema, {nvcomp_path});
+  execution_catalog.register_file_table("values", schema, {custom_path});
 
   auto scan  = std::make_shared<TableScanNode>("values", std::vector<std::string>{"value"});
   auto value = std::make_shared<ColumnRefExpression>(0u, DataType{DataType::INT32});
@@ -295,17 +295,17 @@ TEST_F(DriverParquetTest, UsesStrictTenPercentDictionaryThresholdAndGathersFixed
   }
 
   std::string const below_standard_path = path("below_threshold.parquet");
-  std::string const below_nvcomp_path   = path("below_threshold.nvcomp.parquet");
+  std::string const below_custom_path   = path("below_threshold.custom.parquet");
   std::string const at_standard_path    = path("at_threshold.parquet");
-  std::string const at_nvcomp_path      = path("at_threshold.nvcomp.parquet");
+  std::string const at_custom_path      = path("at_threshold.custom.parquet");
   write_standard_parquet(below_standard_path, below_threshold, stream());
   write_standard_parquet(at_standard_path, at_threshold, stream());
-  convert_to_nvcomp_parquet(below_standard_path, below_nvcomp_path);
-  convert_to_nvcomp_parquet(at_standard_path, at_nvcomp_path);
+  convert_to_custom_parquet(below_standard_path, below_custom_path);
+  convert_to_custom_parquet(at_standard_path, at_custom_path);
 
   std::vector<CatalogColumnSchema> const schema{{"value", DataType{DataType::INT32}}};
   Catalog below_catalog;
-  below_catalog.register_file_table("values", schema, {below_nvcomp_path});
+  below_catalog.register_file_table("values", schema, {below_custom_path});
   EXPECT_EQ(below_catalog.num_rows("values"), below_threshold.size());
   io::FileTableMetadata const& below_metadata = below_catalog.get_file_metadata("values");
   ASSERT_EQ(below_metadata.row_groups.size(), 1);
@@ -313,7 +313,7 @@ TEST_F(DriverParquetTest, UsesStrictTenPercentDictionaryThresholdAndGathersFixed
   EXPECT_TRUE(below_metadata.row_groups[0].column_chunks[0].has_dictionary);
 
   Catalog at_catalog;
-  at_catalog.register_file_table("values", schema, {at_nvcomp_path});
+  at_catalog.register_file_table("values", schema, {at_custom_path});
   EXPECT_EQ(at_catalog.num_rows("values"), at_threshold.size());
   io::FileTableMetadata const& at_metadata = at_catalog.get_file_metadata("values");
   ASSERT_EQ(at_metadata.row_groups.size(), 1);
@@ -346,13 +346,13 @@ TEST_F(DriverParquetTest, DictionaryStringCharsUseSnappyAndScanReturnsGatheredVa
   }
 
   std::string const standard_path = path("strings.parquet");
-  std::string const nvcomp_path   = path("strings.nvcomp.parquet");
+  std::string const custom_path   = path("strings.custom.parquet");
   write_standard_string_parquet(standard_path, values, stream());
-  convert_to_nvcomp_parquet(standard_path, nvcomp_path);
+  convert_to_custom_parquet(standard_path, custom_path);
 
   std::vector<CatalogColumnSchema> const schema{{"value", DataType{DataType::STRING}}};
   Catalog catalog;
-  catalog.register_file_table("strings", schema, {nvcomp_path});
+  catalog.register_file_table("strings", schema, {custom_path});
   io::FileTableMetadata const& file_metadata = catalog.get_file_metadata("strings");
   ASSERT_FALSE(file_metadata.row_groups.empty());
   for (io::FileRowGroupMetadata const& row_group : file_metadata.row_groups) {
@@ -382,10 +382,11 @@ TEST_F(DriverParquetTest, DictionaryStringCharsUseSnappyAndScanReturnsGatheredVa
   EXPECT_EQ(decoded, values);
 }
 
-TEST_F(DriverParquetTest, StringsLongerThanAStringViewSkipTheDictionary)
+TEST_F(DriverParquetTest, StringsLongerThanAStringViewSkipTheDictionaryAndFailTheScan)
 {
   // Two distinct values in 40 rows pass the cardinality threshold, but the long one does not fit a
-  // StringView, which the dictionary is built from. The chunk is written densely instead.
+  // StringView, which the dictionary is built from. The chunk is written densely instead, with
+  // every string in full, and the scan must reject it rather than wrap the length to 16 bits.
   std::string const long_string(70000, 'x');
   std::vector<std::string> values(40);
   for (std::size_t row_idx = 0; row_idx < values.size(); ++row_idx) {
@@ -393,17 +394,27 @@ TEST_F(DriverParquetTest, StringsLongerThanAStringViewSkipTheDictionary)
   }
 
   std::string const standard_path = path("long_strings.parquet");
-  std::string const nvcomp_path   = path("long_strings.nvcomp.parquet");
+  std::string const custom_path   = path("long_strings.custom.parquet");
   write_standard_string_parquet(standard_path, values, stream());
-  convert_to_nvcomp_parquet(standard_path, nvcomp_path);
+  convert_to_custom_parquet(standard_path, custom_path);
 
   std::vector<CatalogColumnSchema> const schema{{"value", DataType{DataType::STRING}}};
   Catalog catalog;
-  catalog.register_file_table("strings", schema, {nvcomp_path});
+  catalog.register_file_table("strings", schema, {custom_path});
   io::FileTableMetadata const& file_metadata = catalog.get_file_metadata("strings");
   ASSERT_EQ(file_metadata.row_groups.size(), 1);
   ASSERT_EQ(file_metadata.row_groups[0].column_chunks.size(), 1);
   EXPECT_FALSE(file_metadata.row_groups[0].column_chunks[0].has_dictionary);
+
+  int device = 0;
+  DBCOMPILER_CUDA_TRY(cudaGetDevice(&device));
+  auto const home = MachineTopology::discover().host_node(GPUDeviceId{device});
+  ASSERT_TRUE(home.has_value());
+  THPHostMemoryResource pinned_mr{*home, std::size_t{2} << 20, true};
+  HostDevicePoolMemoryResource staging_pool{pinned_mr, std::size_t{1} << 20};
+  ParquetScanOperator scan{&catalog, "strings", {0}, staging_pool};
+  std::unique_ptr<Table> output;
+  EXPECT_THROW(static_cast<void>(scan.execute(nullptr, output, stream(), mr())), LogicError);
 }
 
 }  // namespace

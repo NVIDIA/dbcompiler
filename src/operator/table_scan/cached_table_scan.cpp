@@ -18,12 +18,11 @@ CachedTableScanOperator::CachedTableScanOperator(
   std::vector<CachedBufferReleasePolicy> buffer_release_policies,
   DeviceInputCache* cache,
   CachedColumnPinSet* escaping_pins,
-  std::optional<ScanWork> work)
+  std::shared_ptr<ScanWorkQueue> work_queue)
   : projection_(std::move(projection)),
     buffer_release_policies_{std::move(buffer_release_policies)},
     cache_{cache},
-    escaping_pins_{escaping_pins},
-    work_{std::vector<std::shared_ptr<ScanWorkQueue>>{}}
+    escaping_pins_{escaping_pins}
 {
   DBCOMPILER_EXPECTS(catalog != nullptr, "CachedTableScanOperator: catalog must not be null");
   DBCOMPILER_EXPECTS(cache != nullptr, "CachedTableScanOperator: cache must not be null");
@@ -40,7 +39,8 @@ CachedTableScanOperator::CachedTableScanOperator(
                        "CachedTableScanOperator: projection index out of range");
   }
 
-  work_ = work.has_value() ? std::move(*work) : local_scan_work(*catalog, table_name);
+  work_queue_ =
+    work_queue != nullptr ? std::move(work_queue) : local_scan_work_queue(*catalog, table_name);
 
   std::vector<std::unique_ptr<Table const>> const& source_partitions =
     catalog->get_partitions(table_name);
@@ -61,7 +61,7 @@ OperatorState CachedTableScanOperator::execute(std::unique_ptr<Table> input,
   // A worker no longer reads its previous partition when it requests the next one.
   streaming_pins_.release_for_stream(stream);
 
-  auto const partition_idx = work_.claim();
+  auto const partition_idx = work_queue_->claim();
   if (!partition_idx.has_value()) {
     output = nullptr;
     return OperatorState::finished;
@@ -131,7 +131,7 @@ OperatorState CachedTableScanOperator::execute(std::unique_ptr<Table> input,
   escaping_pins_->add(std::move(escaping_pins));
 
   output = std::make_unique<Table>(partition->num_rows(), std::move(columns));
-  return work_.has_more() ? OperatorState::has_more_output : OperatorState::finished;
+  return work_queue_->has_more() ? OperatorState::has_more_output : OperatorState::finished;
 }
 
 void CachedTableScanOperator::finalize(cuda::stream_ref /*stream*/,

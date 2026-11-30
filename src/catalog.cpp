@@ -64,8 +64,8 @@ void Catalog::register_file_table(std::string table_name,
 {
 #ifndef DBCOMPILER_ENABLE_PARQUET
   throw NotImplementedError{
-    "Catalog::register_file_table: this build does not include the NVCOMP-parquet streaming "
-    "scan; reconfigure with -DDBCOMPILER_ENABLE_PARQUET=ON"};
+    "Catalog::register_file_table: this build does not include the Parquet file scan; "
+    "reconfigure with -DDBCOMPILER_ENABLE_PARQUET=ON"};
 #else
   validate_schema(schema);
   for (CatalogColumnSchema& column : schema) {

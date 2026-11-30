@@ -9,7 +9,13 @@
 // identifies such a file, the settings a conversion may change, and the column chunk encoder that
 // applies the profile's rules. The encoder works on host values and returns finished page bodies.
 // Page headers, the file layout and the footer are written by parquet_writer.
+//
+// For the reader, the header also holds the page layout of a column chunk, which the Parquet scan
+// parses from the page headers once per cached chunk. The footer is read by
+// `read_file_table_metadata` in parquet_metadata.hpp, which serves both of parquet_writer's
+// formats.
 
+#include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <span>
@@ -18,10 +24,8 @@
 
 namespace dbcompiler::io {
 
-/// Key of the footer key-value entry that marks a file as written in the vanilla Parquet profile.
-inline constexpr char vanilla_parquet_profile_key[] = "dbcompiler.parquet_profile";
-
-/// Value of the marker entry. A profile change that a reader must know about gets a new value.
+/// Value of the `parquet_profile_key` footer entry that marks a vanilla Parquet file. A profile
+/// change that a reader must know about gets a new value.
 inline constexpr char vanilla_parquet_profile_version[] = "vanilla-gpu-1";
 
 /// Settings of the vanilla Parquet profile.
@@ -136,5 +140,61 @@ template <typename Value>
   std::span<Value const> values,
   std::optional<DictionaryCandidate<Value>> const& dictionary,
   VanillaParquetOptions const& options);
+
+/**
+ * @brief Where one page of a column chunk lies and what its header says about it.
+ *
+ * This is the reader's view of a page, as `parse_vanilla_parquet_chunk_layout` finds it in an
+ * existing chunk. `VanillaParquetPage` is the writer's view of the same page before it is written.
+ * The two differ in three ways:
+ *
+ * - The layout holds no bytes. `body_offset` and `stored_bytes` locate the body within the chunk
+ *   the layout was parsed from, so the same layout serves any copy of that chunk, such as one in
+ *   device memory.
+ * - The layout has no character count for string pages. Page headers do not record it, so a reader
+ *   takes it from the chunk's offset index instead.
+ * - The layout does not say whether a page body is Snappy compressed, because the chunk's codec is
+ *   in the footer, not in the page headers. The body is Snappy compressed exactly when
+ *   `uses_chunk_codec` is set and the footer gives the chunk the Snappy codec.
+ */
+struct VanillaParquetPageLayout {
+  std::int64_t body_offset   = 0;  ///< Offset of the page body from the start of the chunk.
+  std::int64_t stored_bytes  = 0;  ///< Size of the body as stored in the file.
+  std::int64_t encoded_bytes = 0;  ///< Size of the encoded values, the body after decompression.
+  std::int32_t num_values    = 0;  ///< Values in the page. For a dictionary page, its entries.
+  /// Whether the chunk's codec applies to the page. A data page states this in its header's
+  /// `is_compressed` field. A dictionary page header has no such field, so the codec always applies
+  /// to it. A page whose chunk is UNCOMPRESSED is stored raw either way.
+  bool uses_chunk_codec = false;
+};
+
+/// The pages of one column chunk as its page headers describe them.
+struct VanillaParquetChunkLayout {
+  /// The encoding of the chunk, which every data page shares.
+  VanillaChunkEncoding encoding = VanillaChunkEncoding::delta_binary_packed;
+  /// Set exactly when `encoding` is `dictionary`.
+  std::optional<VanillaParquetPageLayout> dictionary_page;
+  std::vector<VanillaParquetPageLayout> data_pages;  ///< Data pages, in row order.
+  std::int64_t num_rows = 0;                         ///< Values in all data pages.
+};
+
+/**
+ * @brief Walks the page headers of one vanilla column chunk and returns its pages.
+ *
+ * The chunk may start with a `PLAIN` dictionary page, followed by `RLE_DICTIONARY` data pages.
+ * Otherwise all its data pages share one encoding, `DELTA_BINARY_PACKED` or
+ * `DELTA_LENGTH_BYTE_ARRAY`. Data pages must be version 2 pages without nulls or level sections,
+ * which is what the profile writes, and a page stored raw must have equal stored and encoded sizes.
+ *
+ * @param[in] column_chunk      Host pointer to the column chunk, from its first page header.
+ * @param[in] column_chunk_size Size of the column chunk.
+ *
+ * @return The pages of the chunk.
+ *
+ * @throw LogicError if the page headers are malformed or extend past the chunk.
+ * @throw NotImplementedError for page types or encodings outside the profile.
+ */
+[[nodiscard]] VanillaParquetChunkLayout parse_vanilla_parquet_chunk_layout(
+  std::uint8_t const* column_chunk, std::size_t column_chunk_size);
 
 }  // namespace dbcompiler::io

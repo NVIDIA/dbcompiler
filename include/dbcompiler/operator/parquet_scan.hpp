@@ -6,7 +6,7 @@
 #pragma once
 
 #include <dbcompiler/catalog.hpp>
-#include <dbcompiler/io/nvcomp_parquet.hpp>
+#include <dbcompiler/io/parquet_metadata.hpp>
 #include <dbcompiler/operator/base.hpp>
 #include <dbcompiler/runtime/scan_work_queue.hpp>
 #include <dbcompiler/table/table.hpp>
@@ -32,12 +32,12 @@ class IOCache;
  * @brief Source operator that streams Parquet files from disk in row-group partitions.
  *
  * Unlike `TableScanOperator`, which dispenses views over in-memory partitions, this operator
- * performs I/O and decoding during query execution: each `execute()` call reads from the
- * NVCOMP-parquet files with `pread` into pinned host memory, copies the compressed bytes to the
- * device, and decompresses them there with nvCOMP. The emitted partition is an owning, dense
- * `Table` allocated from the `mr` passed to `execute()`. When a node-local I/O cache is enabled,
- * chunk bytes and their parsed layouts come from the cache instead, so repeated scans skip the disk
- * read and the host-side parse.
+ * performs I/O and decoding during query execution: each `execute()` call reads from the files
+ * with `pread` into pinned host memory, copies the compressed bytes to the device, and decodes them
+ * there. The files are those `parquet_writer` produces, in either of its formats. The emitted
+ * partition is an owning, dense `Table` allocated from the `mr` passed to `execute()`. When a
+ * node-local I/O cache is enabled, chunk bytes and their parsed layouts come from the cache
+ * instead, so repeated scans skip the disk read and the host-side parse.
  *
  * Each `execute()` call emits exactly one row group as one partition, so the files' row-group
  * size decides the streaming granularity. Row groups are never split or packed together.
@@ -52,8 +52,9 @@ class ParquetScanOperator : public Operator {
    * @param[in] projection Column indices to emit. Must be non-empty and contain in-range
    *                       indices into the registered schema in the catalog.
    * @param[in] staging_mr Pinned memory resource the scan's staging buffers come from.
-   * @param[in] work       Shared row-group assignment. When omitted, creates a standalone
-   *                       assignment for the current GPU.
+   * @param[in] work_queue Queue of row groups to claim, shared with the other scan instances on
+   *                       this GPU. When null, the scan creates its own queue that covers every
+   *                       row group of the table on the current GPU.
    *
    * @throw LogicError if the table is not file-backed, the projection is invalid, or a backing
    *        file cannot be opened.
@@ -62,8 +63,8 @@ class ParquetScanOperator : public Operator {
                       std::string table_name,
                       std::vector<SizeType> projection,
                       rmm::host_device_async_resource_ref staging_mr,
-                      std::optional<ScanWork> work = std::nullopt,
-                      io::IOCache* cache           = nullptr);
+                      std::shared_ptr<ScanWorkQueue> work_queue = nullptr,
+                      io::IOCache* cache                        = nullptr);
 
   ~ParquetScanOperator() override;
 
@@ -103,7 +104,7 @@ class ParquetScanOperator : public Operator {
   /// Pinned memory resource the staging scratch buffers are allocated from.
   rmm::host_device_async_resource_ref staging_mr_;
 
-  ScanWork work_;
+  std::shared_ptr<ScanWorkQueue> work_queue_;
   std::optional<CpuNumaNodeId> host_node_;
 };
 

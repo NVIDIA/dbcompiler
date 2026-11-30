@@ -8,7 +8,7 @@ The incorporated Apache Parquet and Apache Arrow source files are licensed under
 
 DBCompiler is released as source code under the Apache License, Version 2.0. DBCompiler releases do not include proprietary NVIDIA dependency binaries. Users obtain these dependencies separately.
 
-Building and running DBCompiler uses separately licensed NVIDIA software, including proprietary components of the CUDA Toolkit, libNVVM, NVRTC, nvJitLink, nvPTXCompiler, nvCOMP, and the NVIDIA Management Library (NVML). Enabling DBCompiler's optional NVCOMP-Parquet support additionally requires a separate nvCOMP 6.0 package.
+Building and running DBCompiler uses separately licensed NVIDIA software, including proprietary components of the CUDA Toolkit, libNVVM, NVRTC, nvJitLink, nvPTXCompiler, nvCOMP, and the NVIDIA Management Library (NVML). Enabling DBCompiler's optional Parquet support additionally requires a separate nvCOMP 6.0 package.
 
 These proprietary components are outside the scope of DBCompiler's Apache-2.0 license and remain subject to their separate license agreements. DBCompiler's Apache-2.0 license grants no rights to these proprietary components. Their use is governed by the license terms accompanying the respective dependency versions.
 
@@ -23,12 +23,12 @@ License references: [NVIDIA CUDA Toolkit EULA](https://docs.nvidia.com/cuda/arch
 - Local file: [thrift/parquet.thrift](thrift/parquet.thrift).
 - License: `Apache-2.0`. See the [upstream LICENSE](https://github.com/apache/parquet-format/blob/c47e2a66e88943fc46fde1b028a9432f14fdf5c0/LICENSE) and the included [license text](LICENSE).
 
-The file was introduced in DBCompiler commit `8d1a2299b352d71c8313399f8641a1fb830e2227` on July 21, 2026, in the America/Los_Angeles time zone. Reversing the namespace rename and the NVCOMP encoding extension in that original import produces a byte-for-byte match to the upstream file in release 2.13.0. This establishes the upstream content baseline. The import did not record which upstream checkout supplied that content.
+The file was introduced in DBCompiler commit `8d1a2299b352d71c8313399f8641a1fb830e2227` on July 21, 2026, in the America/Los_Angeles time zone. Reversing the namespace rename and the encoding extension (then named `NVCOMP`) in that original import produces a byte-for-byte match to the upstream file in release 2.13.0. This establishes the upstream content baseline. The import did not record which upstream checkout supplied that content.
 
 Local modifications:
 
 - Rename the C++ namespace from `parquet` to `parquet_format` to avoid collisions with Arrow's Parquet library.
-- Add the nonstandard `Encoding.NVCOMP = 10` value and document the local encoding.
+- Add the nonstandard `Encoding.DBCOMPILER_CUSTOM = 10` value and document the local encoding.
 
 The following attribution is reproduced from the release's [NOTICE](https://github.com/apache/parquet-format/blob/c47e2a66e88943fc46fde1b028a9432f14fdf5c0/NOTICE):
 

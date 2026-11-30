@@ -253,11 +253,11 @@ std::unique_ptr<Operator> make_tpch_scan(
       staging.has_value(),
       "make_tpch_scan: file-backed tables need the pinned staging resource from MemoryResources");
     return std::make_unique<ParquetScanOperator>(
-      catalog, table_name, std::move(projection), *staging, std::nullopt, io_cache);
+      catalog, table_name, std::move(projection), *staging, nullptr, io_cache);
 #else
     // Guarded so this translation unit never references the uncompiled ParquetScanOperator.
     throw NotImplementedError{
-      "make_tpch_scan: this build does not include the NVCOMP-parquet streaming scan; "
+      "make_tpch_scan: this build does not include the Parquet file scan; "
       "reconfigure with -DDBCOMPILER_ENABLE_PARQUET=ON"};
 #endif
   } else {

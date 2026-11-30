@@ -176,8 +176,6 @@ The gather composes one value reader with one position reader. Plain, FOR-bitpac
 
 The catalog rejects malformed encodings and partitions whose type or encoding differs from the registered schema.
 
-The NVCOMP-Parquet writer compresses every integer stream with nvCOMP 6.0 Cascaded in asymmetric mode at compression level 7, favoring compression ratio because the files are written once and scanned repeatedly. This covers plain fixed-width columns (`INT32`, `DATE`, `INT64`, and `INT64`-backed decimals), fixed-width dictionary values, string end offsets, and UInt32 dictionary codes. Floating-point values are compressed as unsigned integers of the same width, preserving their raw bits, and string characters use Snappy. The writer considers dictionary encoding independently for each nonempty column chunk. The file scan decodes the dictionary and codes into an ordinary position-list-backed column, then gathers it before returning, so its observable output remains dense and code generation does not need to predict the writer's heuristic.
-
 Query assembly may select an encoding based on input residency. The compressed TPC-H queries keep device-resident RLE run ends plain and delta-bitpack host-resident run ends, which are restored to device memory before search. This policy is resolved to one `ColumnEncoding` before table registration, so the catalog, loader, and code generation remain residency-agnostic.
 
 Plan compilation combines a projected scan column's registered type and encoding into a `ColumnDescriptor`, which is what code generation consumes.

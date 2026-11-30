@@ -798,7 +798,7 @@ def parse_cmd_arguments(argv: Sequence[str] | None = None) -> argparse.Namespace
         default="device",
         help=(
             "Load standard Parquet into device or host memory, load it into host memory with a "
-            "device cache, or stream NVComp-Parquet files"
+            "device cache, or stream files converted by parquet_writer"
         ),
     )
     parser.add_argument(
@@ -1195,7 +1195,8 @@ def run_query(
         num_runs: Number of timed query executions.
         input_location: ``"device"`` or ``"host"`` to load standard Parquet into that memory,
             ``"cache"`` to load it into host memory and keep projected scan columns in the device
-            cache across executions, or ``"file"`` to stream NVComp-Parquet during execution.
+            cache across executions, or ``"file"`` to stream files converted by
+            ``parquet_writer`` during execution.
         compression: ``"plain"`` to register every column dense, or ``"compressed"`` to register
             each with the encoding the canonical schema gives it.
         probe_filter_mode: For eligible compressed RLE probes, evaluate a probe-only predicate in a

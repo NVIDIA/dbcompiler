@@ -49,9 +49,8 @@ class ExchangeBackend;
 /**
  * @brief Everything an operator needs from the run it is being built for.
  *
- * Grouped into one struct so that a new per-run input -- a later pipeline's reference to an
- * earlier one's build operator, for instance -- is added in one place rather than in every
- * blueprint's signature.
+ * A new `RunContext` is built for each pipeline instance, and each instance runs on exactly one
+ * GPU.
  */
 struct RunContext {
   /// Catalog the run reads; must outlive the operators built from it.
@@ -88,9 +87,10 @@ struct RunContext {
   DeviceInputCache* input_cache;
   /// Cache pins keeping buffers referenced by retained endpoint storage alive.
   CachedColumnPinSet* escaping_cache_pins;
-  /// Local work for this source, owned by the query run.
-  ScanWork const* scan_work = nullptr;
-  io::IOCache* io_cache     = nullptr;
+  /// For a table scan, the queue of partitions it claims, shared with the other scan instances on
+  /// the same GPU.
+  std::shared_ptr<ScanWorkQueue> scan_work_queue;
+  io::IOCache* io_cache = nullptr;
   PipelineEndpointId endpoint{0, 0};
   SizeType num_instances       = 1;
   SizeType num_hash_partitions = 1;

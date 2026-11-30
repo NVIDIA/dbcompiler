@@ -5,7 +5,8 @@
 
 #pragma once
 
-#include <dbcompiler/io/nvcomp_parquet.hpp>
+#include <dbcompiler/io/custom_parquet.hpp>
+#include <dbcompiler/io/vanilla_parquet.hpp>
 #include <dbcompiler/utilities/memory.hpp>
 
 #include <rmm/resource_ref.hpp>
@@ -86,7 +87,7 @@ struct IOCacheConfig {
 };
 
 /**
- * @brief Thread-safe I/O cache of NVCOMP-parquet column chunks.
+ * @brief Thread-safe I/O cache of the column chunks of parquet files.
  *
  * Retains whole compressed column chunks, byte-identical to their on-disk form, in pinned host
  * memory keyed by (file path, chunk offset). A hit skips the disk read and feeds the H2D copy
@@ -129,7 +130,7 @@ class IOCache {
                                                   std::size_t bytes);
 
   /**
-   * @brief Returns the column chunk's memoized parsed layout.
+   * @brief Returns the memoized page layout of a custom Parquet column chunk.
    *
    * Parsing runs without the cache lock and may run concurrently in racing callers. The first
    * completed result is kept, the rest discarded.
@@ -138,9 +139,21 @@ class IOCache {
    *
    * @return The memoized layout.
    *
-   * @throw NotImplementedError when built without NVCOMP-Parquet support.
+   * @throw NotImplementedError when built without Parquet support.
    */
-  [[nodiscard]] std::shared_ptr<ParquetColumnChunkLayout const> chunk_layout(
+  [[nodiscard]] std::shared_ptr<CustomParquetChunkLayout const> custom_chunk_layout(
+    CachedColumnChunkHandle const& chunk);
+
+  /**
+   * @brief Returns the memoized page layout of a vanilla Parquet column chunk.
+   *
+   * @param[in] chunk Handle from `get_chunk` on this cache; must not be empty.
+   *
+   * @return The memoized layout.
+   *
+   * @throw NotImplementedError when built without Parquet support.
+   */
+  [[nodiscard]] std::shared_ptr<VanillaParquetChunkLayout const> vanilla_chunk_layout(
     CachedColumnChunkHandle const& chunk);
 
   /// Bytes of retained chunk allocations currently counted against the budget.
@@ -158,6 +171,12 @@ class IOCache {
   /// Evicts unpinned entries, least recently used first, until `incoming_bytes` more fit in the
   /// budget or nothing evictable remains. Must be called with `mutex_` held.
   void evict_unpinned(std::size_t incoming_bytes);
+
+  /// Returns the layout in `slot`, which belongs to a pinned entry, after filling it with `parse()`
+  /// if it is empty.
+  template <typename Layout, typename Parse>
+  [[nodiscard]] std::shared_ptr<Layout const> memoize_layout(std::shared_ptr<Layout const>& slot,
+                                                             Parse const& parse);
 
   IOCacheConfig const config_;
 

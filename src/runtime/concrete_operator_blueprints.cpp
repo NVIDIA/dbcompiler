@@ -99,17 +99,19 @@ void TableScanBlueprint::promote_cached_buffers(SizeType column_idx,
 
 std::unique_ptr<Operator> TableScanBlueprint::make_operator(RunContext const& context) const
 {
-  std::optional<ScanWork> work;
-  if (context.scan_work != nullptr) { work = *context.scan_work; }
   if (context.catalog->is_file_backed(table_name_)) {
 #ifdef DBCOMPILER_ENABLE_PARQUET
     DBCOMPILER_EXPECTS(context.staging_mr.has_value(),
                        "TableScanBlueprint: file-backed tables require a pinned staging resource");
-    return std::make_unique<ParquetScanOperator>(
-      context.catalog, table_name_, projection_, *context.staging_mr, work, context.io_cache);
+    return std::make_unique<ParquetScanOperator>(context.catalog,
+                                                 table_name_,
+                                                 projection_,
+                                                 *context.staging_mr,
+                                                 context.scan_work_queue,
+                                                 context.io_cache);
 #else
     throw NotImplementedError{
-      "TableScanBlueprint: this build does not include the NVCOMP-parquet streaming scan; "
+      "TableScanBlueprint: this build does not include the Parquet file scan; "
       "reconfigure with -DDBCOMPILER_ENABLE_PARQUET=ON"};
 #endif
   }
@@ -120,9 +122,10 @@ std::unique_ptr<Operator> TableScanBlueprint::make_operator(RunContext const& co
                                                      cached_buffer_policies_,
                                                      context.input_cache,
                                                      context.escaping_cache_pins,
-                                                     work);
+                                                     context.scan_work_queue);
   }
-  return std::make_unique<TableScanOperator>(context.catalog, table_name_, projection_, work);
+  return std::make_unique<TableScanOperator>(
+    context.catalog, table_name_, projection_, context.scan_work_queue);
 }
 
 void TableScanBlueprint::add_to_fingerprint(Fingerprint& fingerprint) const

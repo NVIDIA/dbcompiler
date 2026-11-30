@@ -37,7 +37,7 @@ class IOCache;
 namespace dbcompiler::queries {
 
 /// Where the input table lives during the query: device memory (default), THP-backed host
-/// memory, or on disk as NVCOMP-parquet files.
+/// memory, or on disk as files that parquet_writer converted.
 enum class InputLocation { device, host, file };
 
 struct CmdArguments {

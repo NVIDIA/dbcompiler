@@ -9,8 +9,8 @@
 // a thrift (TCompactProtocol) FileMetaData footer generated from the vendored
 // thrift/parquet.thrift.
 //
-// The default `nvcomp` format re-encodes every page with nvCOMP instead of the standard Parquet
-// encodings, producing the NVCOMP-parquet files that only dbcompiler reads:
+// The default `custom` format re-encodes every page with dbcompiler's own encoding instead of the
+// standard Parquet encodings, producing custom Parquet files that only dbcompiler reads:
 //
 //   * Integer columns, string offsets, and dictionary codes -> nvCOMP Cascaded on the GPU.
 //   * Floating-point columns                                -> Cascaded on unsigned raw bits.
@@ -18,8 +18,8 @@
 //
 // A chunk whose cardinality is below 10% starts with one DICTIONARY_PAGE and stores Cascaded UInt32
 // dictionary codes in its DATA_PAGE_V2 pages. Other chunks store encoded values directly in their
-// DATA_PAGE_V2 pages. Every page is marked with the non-standard Encoding::NVCOMP added to that
-// thrift file, and no page-level codec is applied on top of the encoded blocks
+// DATA_PAGE_V2 pages. Every page is marked with the non-standard Encoding::DBCOMPILER_CUSTOM added
+// to that thrift file, and no page-level codec is applied on top of the encoded blocks
 // (CompressionCodec::UNCOMPRESSED).
 //
 // The per-page payload carries a self-describing framing of the compressed outputs (see
@@ -32,7 +32,7 @@
 // Parquet profile of vanilla_parquet.hpp with better parallelism suitable for GPU decoding. Each
 // chunk is encoded on the host by io::encode_vanilla_parquet_chunk. This tool adds version 2 data
 // page headers, the offset index, encoding and size statistics, column chunk statistics, and the
-// profile marker in the footer. Floating-point columns are not part of the profile and are
+// profile entry in the footer. Floating-point columns are not part of the profile and are
 // rejected, and empty input row groups are dropped.
 //
 // Both formats pad every column chunk to io::column_chunk_file_alignment so the scan can read it
@@ -45,15 +45,17 @@
 // Usage:
 //   parquet_writer [options] <input_path> <output_path> [data_page_size_bytes]
 //
-// e.g. parquet_writer /data/tpch/nation.parquet /tmp/nation.nvcomp.parquet
+// e.g. parquet_writer /data/tpch/nation.parquet /tmp/nation.custom.parquet
 //      parquet_writer --format=vanilla /data/tpch/nation.parquet /tmp/nation.parquet
 
 #include "parquet_types.h"  // generated from thrift/parquet.thrift into the build directory
 
 #include <dbcompiler/compression/dictionary.hpp>
 #include <dbcompiler/error.hpp>
+#include <dbcompiler/io/custom_parquet.hpp>
 #include <dbcompiler/io/detail/nvcomp_options.hpp>
-#include <dbcompiler/io/nvcomp_parquet.hpp>
+#include <dbcompiler/io/detail/thrift_compact.hpp>
+#include <dbcompiler/io/parquet_metadata.hpp>
 #include <dbcompiler/io/vanilla_parquet.hpp>
 #include <dbcompiler/table/cudf_conversion.hpp>
 #include <dbcompiler/table/string_conversion.hpp>
@@ -79,8 +81,6 @@
 
 #include <nvcomp/cascaded.h>
 #include <snappy.h>
-#include <thrift/protocol/TCompactProtocol.h>
-#include <thrift/transport/TBufferTransports.h>
 
 #include <algorithm>
 #include <bit>
@@ -103,9 +103,6 @@
 #include <utility>
 #include <vector>
 
-namespace thrift_transport = apache::thrift::transport;
-namespace thrift_protocol  = apache::thrift::protocol;
-
 namespace {
 
 using dbcompiler::align_up;
@@ -127,6 +124,7 @@ using dbcompiler::io::VanillaParquetChunk;
 using dbcompiler::io::VanillaParquetOptions;
 using dbcompiler::io::VanillaParquetPage;
 using dbcompiler::io::detail::cascaded_compress_opts;
+using dbcompiler::io::detail::serialize_compact;
 using BlockAlgorithm = dbcompiler::io::BlockAlgorithm;
 
 // Granularity at which each page buffer is split into chunks before being handed to the
@@ -495,21 +493,6 @@ parquet_format::SchemaElement make_schema_element(ColumnPlan const& plan,
   return element;
 }
 
-// Serializes a thrift struct with the compact protocol into a byte string (used for page headers
-// and the file footer).
-template <typename ThriftStruct>
-std::string serialize_compact(ThriftStruct const& obj)
-{
-  auto transport = std::make_shared<thrift_transport::TMemoryBuffer>();
-  thrift_protocol::TCompactProtocolFactoryT<thrift_transport::TMemoryBuffer> factory;
-  std::shared_ptr<thrift_protocol::TProtocol> protocol = factory.getProtocol(transport);
-  obj.write(protocol.get());
-  std::uint8_t* buffer_ptr = nullptr;
-  std::uint32_t buffer_len = 0;
-  transport->getBuffer(&buffer_ptr, &buffer_len);
-  return std::string(reinterpret_cast<char const*>(buffer_ptr), buffer_len);
-}
-
 // Thin wrapper over an output stream that tracks the current byte offset (needed for the column
 // chunk / row group offsets recorded in the footer). The stream throws on any write error.
 class FileWriter {
@@ -547,9 +530,9 @@ void pad_to_column_chunk_alignment(FileWriter& writer)
   }
 }
 
-// Builds a DATA_PAGE_V2 header for a page holding `num_values` required values encoded with
-// NVCOMP. The column is REQUIRED and flat, so there are no definition/repetition levels (both byte
-// lengths are 0) and num_nulls is 0. The whole page body is the data section, stored without a
+// Builds a DATA_PAGE_V2 header for a page holding `num_values` required values in the custom
+// encoding. The column is REQUIRED and flat, so there are no definition/repetition levels (both
+// byte lengths are 0) and num_nulls is 0. The whole page body is the data section, stored without a
 // page-level codec.
 parquet_format::PageHeader make_data_page_v2_header(std::int32_t num_values,
                                                     std::int32_t payload_bytes)
@@ -558,7 +541,7 @@ parquet_format::PageHeader make_data_page_v2_header(std::int32_t num_values,
   data_page_header.__set_num_values(num_values);
   data_page_header.__set_num_nulls(0);
   data_page_header.__set_num_rows(num_values);
-  data_page_header.__set_encoding(parquet_format::Encoding::NVCOMP);
+  data_page_header.__set_encoding(parquet_format::Encoding::DBCOMPILER_CUSTOM);
   data_page_header.__set_definition_levels_byte_length(0);
   data_page_header.__set_repetition_levels_byte_length(0);
   data_page_header.__set_is_compressed(false);
@@ -572,13 +555,13 @@ parquet_format::PageHeader make_data_page_v2_header(std::int32_t num_values,
 }
 
 // Builds a DICTIONARY_PAGE header for `num_values` distinct values. The page body uses the same
-// private NVCOMP block framing as data pages rather than Parquet's standard PLAIN dictionary body.
+// CompressedBlock framing as data pages rather than Parquet's standard PLAIN dictionary body.
 parquet_format::PageHeader make_dictionary_page_header(std::int32_t num_values,
                                                        std::int32_t payload_bytes)
 {
   parquet_format::DictionaryPageHeader dictionary_page_header;
   dictionary_page_header.__set_num_values(num_values);
-  dictionary_page_header.__set_encoding(parquet_format::Encoding::NVCOMP);
+  dictionary_page_header.__set_encoding(parquet_format::Encoding::DBCOMPILER_CUSTOM);
   dictionary_page_header.__set_is_sorted(false);
 
   parquet_format::PageHeader page_header;
@@ -685,7 +668,7 @@ parquet_format::ColumnChunk make_column_chunk(parquet_format::Type::type physica
 {
   parquet_format::ColumnMetaData column_meta;
   column_meta.__set_type(physical_type);
-  column_meta.__set_encodings({parquet_format::Encoding::NVCOMP});
+  column_meta.__set_encodings({parquet_format::Encoding::DBCOMPILER_CUSTOM});
   column_meta.__set_path_in_schema({name});
   column_meta.__set_codec(parquet_format::CompressionCodec::UNCOMPRESSED);
   column_meta.__set_num_values(num_values);
@@ -902,7 +885,7 @@ parquet_format::ColumnChunk write_dictionary_column(FileWriter& writer,
     plan.physical_type, name, num_rows, total_bytes, data_page_offset, dictionary_page_offset);
 }
 
-// Encodes one fixed-width column chunk into one or more NVCOMP-encoded data pages, writing them
+// Encodes one fixed-width column chunk into one or more custom-encoded data pages, writing them
 // to the output file and returning the assembled ColumnChunk metadata.
 parquet_format::ColumnChunk write_fixed_width_column(FileWriter& writer,
                                                      ColumnPlan const& plan,
@@ -948,7 +931,7 @@ parquet_format::ColumnChunk write_fixed_width_column(FileWriter& writer,
     plan.physical_type, name, num_rows, total_bytes, first_page_offset, std::nullopt);
 }
 
-// Encodes one BYTE_ARRAY (string) column chunk into one or more NVCOMP-encoded data pages. Each
+// Encodes one BYTE_ARRAY (string) column chunk into one or more custom-encoded data pages. Each
 // page stores Cascaded Int64 end offsets followed by Snappy-compressed character bytes. The
 // offsets are absolute offsets to the column chunk, not relative to the page.
 parquet_format::ColumnChunk write_string_column(FileWriter& writer,
@@ -1243,7 +1226,7 @@ VanillaParquetChunk encode_vanilla_string_column(cudf::column_view const& column
 }
 
 // Encodes one column chunk in the vanilla profile. The dictionary is built on the GPU for every
-// chunk that allows one, as the nvcomp format does, and only handed to the encoder when it passes
+// chunk that allows one, as the custom format does, and only handed to the encoder when it passes
 // the cardinality test, so the codes of high-cardinality chunks never leave the device.
 VanillaParquetChunk encode_vanilla_column(ColumnPlan const& plan,
                                           cudf::column_view const& column,
@@ -1438,10 +1421,10 @@ VanillaColumnChunk write_vanilla_chunk(FileWriter& writer,
   return written;
 }
 
-enum class OutputFormat { nvcomp, vanilla };
+enum class OutputFormat { custom, vanilla };
 
 struct CommandLine {
-  OutputFormat format = OutputFormat::nvcomp;
+  OutputFormat format = OutputFormat::custom;
   std::string input_path;
   std::string output_path;
   std::size_t data_page_size_bytes = default_data_page_size_bytes;
@@ -1453,18 +1436,18 @@ void print_usage(char const* program)
   VanillaParquetOptions const defaults;
   std::cerr
     << "Usage: " << program << " [options] <input_path> <output_path> [data_page_size_bytes]\n"
-    << "  Re-encodes the input Parquet file. The default nvcomp format uses the non-standard\n"
-    << "  NVCOMP encoding: nvCOMP Cascaded for fixed-width columns (raw bits for floats) and\n"
-    << "  string offsets, with Snappy for string characters. A column chunk uses a dictionary\n"
-    << "  page and Cascaded UInt32 codes when its cardinality is strictly below 10% of its row\n"
-    << "  count. data_page_size_bytes sets the source bytes per data page (default "
-    << default_data_page_size_bytes << ").\n"
+    << "  Re-encodes the input Parquet file. The default custom format uses dbcompiler's own\n"
+    << "  encoding, which only dbcompiler reads: nvCOMP Cascaded for fixed-width columns (raw\n"
+    << "  bits for floats) and string offsets, with Snappy for string characters. A column\n"
+    << "  chunk uses a dictionary page and Cascaded UInt32 codes when its cardinality is\n"
+    << "  strictly below 10% of its row count. data_page_size_bytes sets the source bytes per\n"
+    << "  data page (default " << default_data_page_size_bytes << ").\n"
     << "  The vanilla format writes standard Parquet that any reader opens, with page\n"
     << "  layouts that a GPU decodes in one parallel pass. Columns containing nulls are\n"
     << "  rejected in both formats.\n"
     << "\n"
     << "Options:\n"
-    << "  --format=nvcomp|vanilla  Output format (default nvcomp).\n"
+    << "  --format=custom|vanilla  Output format (default custom).\n"
     << "  --rows-per-page=N        vanilla: most rows in a data page, a power of two (default "
     << defaults.rows_per_page << ").\n"
     << "  --max-page-bytes=N       vanilla: most bytes of string characters in a data page;\n"
@@ -1507,8 +1490,8 @@ std::optional<CommandLine> parse_command_line(int argc, char** argv)
     std::string_view const name  = argument.substr(0, equals_pos);
     std::string_view const value = argument.substr(equals_pos + 1);
     if (name == "--format") {
-      if (value == "nvcomp") {
-        command_line.format = OutputFormat::nvcomp;
+      if (value == "custom") {
+        command_line.format = OutputFormat::custom;
       } else if (value == "vanilla") {
         command_line.format = OutputFormat::vanilla;
       } else {
@@ -1549,7 +1532,7 @@ std::optional<CommandLine> parse_command_line(int argc, char** argv)
     return fail("--rows-per-page, --max-page-bytes and --snappy-ratio need --format=vanilla");
   }
   if (positional.size() == 3) {
-    if (is_vanilla) { return fail("data_page_size_bytes applies only to the nvcomp format"); }
+    if (is_vanilla) { return fail("data_page_size_bytes applies only to the custom format"); }
     if (!parse_number(positional[2], command_line.data_page_size_bytes) ||
         command_line.data_page_size_bytes == 0 ||
         command_line.data_page_size_bytes > max_data_page_size_bytes) {
@@ -1620,7 +1603,7 @@ void convert(CommandLine const& command_line)
               << " max_page_bytes=" << vanilla.max_page_bytes
               << " snappy_ratio=" << vanilla.min_snappy_ratio << "\n";
   } else {
-    std::cout << " format=nvcomp data_page_size_bytes=" << data_page_size_bytes << "\n";
+    std::cout << " format=custom data_page_size_bytes=" << data_page_size_bytes << "\n";
   }
 
   FileWriter writer(output_path);
@@ -1747,13 +1730,14 @@ void convert(CommandLine const& command_line)
   footer.__set_schema(schema_elements);
   footer.__set_num_rows(total_rows);
   footer.__set_row_groups(row_groups);
+  footer.__set_created_by("dbcompiler parquet_writer");
+  parquet_format::KeyValue profile_marker;
+  profile_marker.__set_key(dbcompiler::io::parquet_profile_key);
+  profile_marker.__set_value(is_vanilla ? dbcompiler::io::vanilla_parquet_profile_version
+                                        : dbcompiler::io::custom_parquet_profile_version);
+  footer.__set_key_value_metadata({profile_marker});
   if (is_vanilla) {
     footer.__set_version(2);
-    footer.__set_created_by("dbcompiler parquet_writer");
-    parquet_format::KeyValue profile_marker;
-    profile_marker.__set_key(dbcompiler::io::vanilla_parquet_profile_key);
-    profile_marker.__set_value(dbcompiler::io::vanilla_parquet_profile_version);
-    footer.__set_key_value_metadata({profile_marker});
     // The type-defined order tells readers they may use the min and max statistics.
     parquet_format::ColumnOrder column_order;
     column_order.__set_TYPE_ORDER(parquet_format::TypeDefinedOrder{});
@@ -1761,11 +1745,6 @@ void convert(CommandLine const& command_line)
       static_cast<std::size_t>(num_columns), column_order));
   } else {
     footer.__set_version(1);
-    footer.__set_created_by("dbcompiler nvcomp writer");
-    parquet_format::KeyValue framing_version;
-    framing_version.__set_key("nvcomp.framing.version");
-    framing_version.__set_value(dbcompiler::io::nvcomp_framing_version);
-    footer.__set_key_value_metadata({framing_version});
   }
 
   std::string const footer_bytes = serialize_compact(footer);
@@ -1777,7 +1756,7 @@ void convert(CommandLine const& command_line)
   writer.close();
 
   // Report per-column and overall results. "stored" is the page bodies as written: Cascaded values
-  // and offsets plus Snappy characters for nvcomp, and the encoded or Snappy-compressed pages for
+  // and offsets plus Snappy characters for custom, and the encoded or Snappy-compressed pages for
   // vanilla. The ratio is source / stored.
   std::uint64_t total_source_bytes = 0;
   std::uint64_t total_stored_bytes = 0;

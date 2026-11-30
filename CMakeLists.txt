@@ -39,14 +39,17 @@ find_package(rmm CONFIG REQUIRED)
 find_package(cudf CONFIG REQUIRED)
 find_package(CUDAToolkit REQUIRED)
 
-# The NVCOMP-parquet scan pulls in thrift and an out-of-tree nvCOMP 6.0 package, so it is
-# opt-in; when disabled, Catalog::register_file_table throws NotImplementedError.
+# Parquet support (the Parquet file scan and parquet_writer, for both of the writer's formats)
+# pulls in thrift and an out-of-tree nvCOMP 6.0 package, so it is opt-in. When it is disabled,
+# Catalog::register_file_table throws NotImplementedError. Loading ordinary Parquet into memory
+# through cuDF does not need it.
 option(DBCOMPILER_ENABLE_PARQUET
-       "Build the NVCOMP-parquet streaming scan (requires thrift and DBCOMPILER_NVCOMP_ROOT)" OFF)
+       "Build the Parquet file scan and parquet_writer (requires thrift and DBCOMPILER_NVCOMP_ROOT)"
+       OFF)
 
 if(DBCOMPILER_ENABLE_PARQUET)
-  # Thrift supplies the TCompactProtocol used to parse the footers and page headers of
-  # NVCOMP-encoded parquet files, plus the `thrift` compiler that generates the C++ bindings from
+  # Thrift supplies the TCompactProtocol used to read and write Parquet footers and page headers,
+  # plus the `thrift` compiler that generates the C++ bindings from
   # the vendored thrift/parquet.thrift. Provides the thrift::thrift imported target and the
   # THRIFT_COMPILER variable.
   find_package(Thrift CONFIG REQUIRED)
@@ -141,12 +144,12 @@ endif()
 # ##################################################################################################
 # * targets ---------------------------------------------------------------------------------------
 
-# NVCOMP-parquet-only sources; empty when the feature is disabled. The corresponding public
+# Sources of Parquet support; empty when the feature is disabled. The corresponding public
 # headers are dependency-free and always usable.
 set(dbcompiler_parquet_sources "")
 if(DBCOMPILER_ENABLE_PARQUET)
   # Generate the Parquet thrift C++ bindings (parquet_types.{h,cpp}) from the vendored,
-  # nvcomp-extended thrift definition at build time.
+  # extended thrift definition at build time.
   set(thrift_gen_dir "${CMAKE_CURRENT_BINARY_DIR}/thrift_gen")
   set(thrift_input "${CMAKE_CURRENT_LIST_DIR}/thrift/parquet.thrift")
   set(thrift_gen_sources "${thrift_gen_dir}/parquet_types.cpp")
@@ -160,7 +163,8 @@ if(DBCOMPILER_ENABLE_PARQUET)
     VERBATIM)
   list(APPEND dbcompiler_parquet_sources
     ${thrift_gen_sources}
-    src/io/nvcomp_parquet.cpp
+    src/io/custom_parquet.cpp
+    src/io/parquet_metadata.cpp
     src/io/vanilla_parquet.cpp
     src/operator/parquet_scan/parquet_scan.cpp)
 endif()
@@ -304,7 +308,7 @@ target_compile_definitions(dbcompiler PRIVATE
 # code and -Werror does not trip on issues outside our control.
 target_include_directories(dbcompiler SYSTEM PRIVATE ${LLVM_INCLUDE_DIRS} ${NVVM_INCLUDE_DIR})
 if(DBCOMPILER_ENABLE_PARQUET)
-  # PUBLIC so consumers (queries, tests) can compile their NVCOMP-parquet code paths behind
+  # PUBLIC so consumers (queries, tests) can compile their Parquet file scan code paths behind
   # `#ifdef DBCOMPILER_ENABLE_PARQUET`.
   target_compile_definitions(dbcompiler PUBLIC DBCOMPILER_ENABLE_PARQUET)
   # The vendored-nvcomp headers must shadow the conda nvcomp headers that arrive through cudf's
@@ -317,8 +321,8 @@ if(DBCOMPILER_ENABLE_PARQUET)
   set_source_files_properties(${thrift_gen_sources} PROPERTIES COMPILE_OPTIONS "-w")
   target_link_libraries(dbcompiler PRIVATE thrift::thrift dbcompiler_nvcomp Snappy::snappy)
 
-  # Companion tool that re-encodes standard parquet files into the NVCOMP-parquet layout the
-  # streaming scan reads, so this repo owns both sides of the format.
+  # Companion tool that re-encodes standard parquet files into the custom or vanilla Parquet
+  # format the file scan reads, so this repo owns both sides of each format.
   add_executable(parquet_writer src/io/parquet_writer.cpp)
   target_include_directories(parquet_writer SYSTEM PRIVATE "${thrift_gen_dir}")
   target_include_directories(parquet_writer BEFORE PRIVATE "${DBCOMPILER_NVCOMP_ROOT}/include")

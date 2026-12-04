@@ -16,7 +16,8 @@ namespace dbcompiler {
 
 namespace io {
 class IOCache;
-}
+struct IOCacheStats;
+}  // namespace io
 
 /**
  * @brief Sizes of the host memory pools owned by a `NumaNodeRuntime`.
@@ -150,6 +151,27 @@ class NumaNodeRuntime {
    * @throw LogicError if `DBCOMPILER_IO_CACHE_BYTES` is malformed.
    */
   [[nodiscard]] io::IOCache* io_cache();
+
+  /**
+   * @brief Returns the counters of this node's I/O cache.
+   *
+   * Unlike `io_cache()`, this only reads the existing cache’s counters. If there’s no cache yet,
+   * it returns all zeros without creating the cache or its pool.
+   *
+   * @return The cache's counters, or all zeros while this runtime has no cache, either because
+   *         caching is disabled or because no file scan has asked for the cache yet.
+   */
+  [[nodiscard]] io::IOCacheStats io_cache_stats() const;
+
+  /**
+   * @brief Returns how many bytes the pinned pool behind `staging_mr()` currently reserves.
+   *
+   * Call this only while no thread allocates from the pool, for example between query executions.
+   * An allocation can grow the pool, and reading the size during that growth is a data race.
+   *
+   * @return The pool's current size in bytes, or zero before the pool is created.
+   */
+  [[nodiscard]] std::size_t staging_pool_bytes() const;
 
  private:
   struct Impl;

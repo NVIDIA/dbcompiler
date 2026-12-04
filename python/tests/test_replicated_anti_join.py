@@ -151,7 +151,9 @@ class ReplicatedAntiJoinTest(unittest.TestCase):
                 with self.subTest(compression=compression, module=module.__name__, gpus=gpus):
                     session = self.session(gpus)
                     query = module.build_query(tpch.QueryBuilder(compression=compression))
-                    tpch._prepare_query_inputs(session, query, self.root, "device", compression, 16)
+                    tpch.prepare_inputs(
+                        session, query.inputs, self.root, "device", compression, 16
+                    )
                     compiled = session.compile(query.plan)
                     for instances in widths:
                         result = compiled.execute(gpus=gpus, num_instances=instances, num_threads=3)

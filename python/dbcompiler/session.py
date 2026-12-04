@@ -39,6 +39,30 @@ class TableStorageStats(TypedDict):
     columns: list[ColumnStorageStats]
 
 
+class IOCacheStats(TypedDict):
+    """Activity of the I/O cache on one CPU NUMA node.
+
+    The I/O cache keeps the column chunks that file scans read in pinned host memory, so that a
+    later scan of the same chunk reads no file. ``hits``, ``misses``, and ``evictions`` are
+    cumulative since the session was created. The other sizes report the current state.
+    """
+
+    numa_node: int
+    """ID of the CPU NUMA node that holds the cache."""
+    hits: int
+    """Column chunk requests served from memory."""
+    misses: int
+    """Column chunk requests that read the chunk from its file."""
+    evictions: int
+    """Chunks dropped to stay within the budget that ``DBCOMPILER_IO_CACHE_BYTES`` sets."""
+    resident_bytes: int
+    """Bytes of the chunks currently held."""
+    num_entries: int
+    """Chunks currently held."""
+    staging_pool_bytes: int
+    """Current size of the node's pinned pool, which holds the chunks and grows on demand."""
+
+
 class LinkUnitTimings(TypedDict):
     """How long one link unit of a compiled query took to compile and link, and where it comes from.
 
@@ -293,6 +317,7 @@ class Session:
         compile_threads: int | None = None,
         num_threads: int | None = None,
         cluster: Cluster | None = None,
+        staging_pool_bytes: int | None = None,
     ):
         """Configure the device-memory pool and input-cache budget.
 
@@ -330,6 +355,15 @@ class Session:
                 ranks needs a fixed ``RMM`` or ``RMM_FABRIC`` pool, because each GPU's pool is registered
                 for network reads once, and a build with NIXL. Queries compile for several nodes,
                 which makes their exchange layout ``"dense"``.
+            staging_pool_bytes: Initial size, in bytes, of the pinned host pool that file scans
+                read through and that the I/O cache keeps its column chunks in. Each CPU NUMA node
+                near an enabled GPU gets its own pool of this size, rounded down to whole huge
+                pages. It defaults to the smaller of 8 GiB and 10% of the node's RAM. The pool
+                grows on demand, but growing it populates and pins the new memory in the middle of
+                a query. Creating the session does not create the pools.
+                :meth:`create_staging_pools` does, and otherwise the first execution that scans
+                a file. A size below one huge page or above the node's RAM makes that creation
+                raise.
         """
         if isinstance(compile_threads, bool) or (
             compile_threads is not None and not isinstance(compile_threads, int)
@@ -345,6 +379,12 @@ class Session:
             raise ValueError("num_threads must be a positive integer or None")
         if not isinstance(pool_kind, DevicePoolKind):
             raise TypeError("pool_kind must be a DevicePoolKind")
+        if isinstance(staging_pool_bytes, bool) or (
+            staging_pool_bytes is not None and not isinstance(staging_pool_bytes, int)
+        ):
+            raise TypeError("staging_pool_bytes must be a positive integer or None")
+        if staging_pool_bytes is not None and staging_pool_bytes <= 0:
+            raise ValueError("staging_pool_bytes must be a positive integer or None")
         self._cluster = cluster
         self._core = dbcompiler._native.Session(
             pool_percent_of_total_memory,
@@ -354,6 +394,7 @@ class Session:
             0 if compile_threads is None else compile_threads,
             num_threads,
             None if cluster is None else cluster._join_request(),
+            staging_pool_bytes,
         )
 
     @property
@@ -373,6 +414,36 @@ class Session:
         ``resident_bytes`` and ``num_entries`` report current occupancy.
         """
         return self._core.cache_stats(gpu)
+
+    def io_cache_stats(self) -> list[IOCacheStats]:
+        """Counters for the I/O cache of file scans, one entry per CPU NUMA node.
+
+        The entries cover the nodes near the session's GPUs, ordered by each node's first GPU.
+        GPUs near the same node share one cache, so there can be fewer entries than GPUs. The
+        cache's counters and occupancy are zero on a node whose cache no file scan has used, and
+        on every node when ``DBCOMPILER_IO_CACHE=0`` disables the cache. ``staging_pool_bytes`` is
+        zero until the node's pool is created.
+
+        Call this between executions rather than from another thread while a query runs. A file
+        scan can grow the pool, and ``staging_pool_bytes`` is read without waiting for that growth.
+        """
+        return self._core.io_cache_stats()
+
+    def create_staging_pools(self) -> None:
+        """Creates the pinned host pools that file scans read through, if they do not exist yet.
+
+        Each CPU NUMA node near an enabled GPU gets one pool of the session's
+        ``staging_pool_bytes``. Creating a pool populates and pins all of that memory, which takes
+        time proportional to its size. Without this call, the first execution that scans a file
+        creates its node's pool, and that execution's time includes the cost. Call it before
+        timing queries on file-backed tables. Sessions that only register or compile such tables
+        do not need the pools.
+
+        Raises an error when the pool size is below one huge page or above the node's RAM, or when
+        the node cannot supply the memory. A failed call changes no registered table and may be
+        repeated.
+        """
+        self._core.create_staging_pools()
 
     def register_table(self, table_name: str, schema: Iterable[SchemaEntry]) -> None:
         """Declares a table from :data:`SchemaEntry` columns."""

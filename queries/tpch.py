@@ -1115,15 +1115,15 @@ def compare_to_reference(
     return num_mismatches
 
 
-def _prepare_query_inputs(
+def prepare_inputs(
     session: dbc.Session,
-    query: Query,
+    inputs: Sequence[QueryInput],
     dataset_dir: pathlib.Path,
     input_location: str,
     compression: str,
     soft_row_limit: int,
 ) -> None:
-    """Register every table scanned by the query.
+    """Register every table in ``inputs`` and, unless the input is file-backed, load its data.
 
     Loaded tables use the encoding for their device or host residency. File-backed scans produce
     dense columns and therefore only support a plain schema. Cache mode loads into host memory and
@@ -1134,7 +1134,7 @@ def _prepare_query_inputs(
             "compressed input requires a loaded table: the file-backed scan decompresses each "
             "row group into dense columns, so it cannot deliver a declared encoding"
         )
-    for query_input in query.inputs:
+    for query_input in inputs:
         parquet_paths = table_parquet_paths(dataset_dir, query_input.table_name)
         if input_location == "file":
             session.register_file_table(
@@ -1324,14 +1324,17 @@ def run_query(
             multi_node=cluster is not None,
         )
     )
-    _prepare_query_inputs(
+    prepare_inputs(
         session,
-        query,
+        query.inputs,
         dataset_dir,
         input_location,
         compression,
         soft_row_limit,
     )
+    if input_location == "file":
+        # Otherwise the first timed run would create the pinned I/O pools.
+        session.create_staging_pools()
 
     if compression == "compressed":
         session.maintain_dictionaries()

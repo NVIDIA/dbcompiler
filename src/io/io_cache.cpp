@@ -151,6 +151,7 @@ CachedColumnChunkHandle IOCache::get_chunk(std::string const& path,
       DBCOMPILER_EXPECTS(entry.payload_bytes == bytes,
                          "IOCache: cached column chunk size mismatch");
       ++entry.pin_count;
+      ++hits_;
       // Move the entry to the end of the LRU list.
       lru_.splice(lru_.end(), lru_, entry.lru_pos);
       return CachedColumnChunkHandle{this, &entry};
@@ -195,6 +196,8 @@ CachedColumnChunkHandle IOCache::get_chunk(std::string const& path,
   file_chunks.emplace(offset, std::move(entry_owner));
   evict_unpinned(alloc_bytes);
   total_bytes_ += alloc_bytes;
+  ++num_entries_;
+  ++misses_;
   lock.unlock();
 
   // Allocate the pinned-memory buffer and read the chunk from disk.
@@ -220,6 +223,7 @@ CachedColumnChunkHandle IOCache::get_chunk(std::string const& path,
   } catch (...) {
     if (!lock.owns_lock()) { lock.lock(); }
     total_bytes_ -= entry->charged_bytes;
+    --num_entries_;
     file_chunks.erase(offset);
     ready_cv_.notify_all();
     throw;
@@ -281,6 +285,12 @@ std::size_t IOCache::cached_bytes() const
   return total_bytes_;
 }
 
+IOCacheStats IOCache::stats() const
+{
+  std::lock_guard<std::mutex> const lock(mutex_);
+  return IOCacheStats{hits_, misses_, evictions_, total_bytes_, num_entries_};
+}
+
 void IOCache::release_pin(detail::IOCacheColumnChunkEntry* entry) noexcept
 {
   std::lock_guard<std::mutex> const lock(mutex_);
@@ -299,6 +309,8 @@ void IOCache::evict_unpinned(std::size_t incoming_bytes)
     }
     lru_it = lru_.erase(lru_it);
     total_bytes_ -= victim->charged_bytes;
+    --num_entries_;
+    ++evictions_;
     victim->file_chunks->erase(victim->offset);
   }
 }

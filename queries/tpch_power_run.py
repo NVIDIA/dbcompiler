@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Benchmark repeated TPC-H rounds over host-resident compressed input.
+"""Benchmark repeated TPC-H rounds over host-resident compressed input or file-backed input.
 
 The workload loads compressed input into host memory, maintains dictionaries, compiles each query
 once, and runs four rounds of all 22 queries in numeric order by default. ``--queries 6 1`` selects
@@ -9,6 +9,22 @@ queries to run in the supplied order, once each per round, and loads only the ta
 they require. Scans read host memory directly through zero-copy on every round, or share one device
 input cache with ``--input-location cache``. Timed results are released without conversion or
 reference validation unless ``--reference-dir`` names a directory of ``q<NN>.parquet`` results.
+
+``--input-location file`` instead leaves the data in files converted by ``parquet_writer`` and
+streams them during execution. File-backed scans deliver dense columns, so this mode runs the plain
+plans. All queries share one I/O cache per CPU NUMA node, which keeps the column chunks they read in
+pinned host memory. Round 1 therefore reads each chunk from its file once, and later rounds read no
+files as long as the cache budget, ``DBCOMPILER_IO_CACHE_BYTES`` per node, holds every chunk the
+workload reads. Each query's line reports the I/O cache's hits, misses, and evictions, summed over
+the nodes, and the summary warns when a later round read files again. The summary also reports each
+node's cache when the selected GPUs are near several nodes.
+
+Round 1 of a file-backed run also pays for growing the pinned pool behind the I/O cache. The run
+creates the pool right after it registers the tables, so ``load_ms`` covers its initial size, but
+every later growth step populates and pins new memory inside a timed query.
+``--staging-pool-bytes`` sets the initial size of each node's pool. Give it at least the bytes the
+node's cache will hold to keep that cost out of round 1. ``staging_pool_bytes`` in each query's
+line is the pools' total size after the query, so an increase shows which queries paid for growth.
 
 With ``--reference-dir``, every result of every round is converted to pandas and compared with its
 reference right after it executes, in the NVTX range ``Verify TPC-H Q<n>``. ``exec_ms`` excludes
@@ -32,11 +48,14 @@ Usage:
     python queries/tpch_power_run.py <dataset_dir> --scale-factor <SF> --queries 6 1
     python queries/tpch_power_run.py <dataset_dir> --scale-factor <SF> --plan multi-gpu --gpus 0 1
     python queries/tpch_power_run.py <dataset_dir> --scale-factor <SF> --reference-dir <dir>
+    python queries/tpch_power_run.py <converted_dir> --scale-factor <SF> --input-location file \\
+        --num-threads 8
 """
 
 from __future__ import annotations
 
 import argparse
+import os
 import pathlib
 import time
 from collections.abc import Mapping, Sequence
@@ -48,9 +67,13 @@ import tpch
 
 default_query_numbers = tuple(range(1, 23))
 default_num_rounds = 4
-supported_input_locations = ("host", "cache")
+supported_input_locations = ("host", "cache", "file")
 default_input_location = "host"
 cache_counter_names = ("hits", "misses", "evictions", "fallbacks")
+cache_gauge_names = ("resident_bytes", "num_entries")
+io_cache_counter_names = ("hits", "misses", "evictions")
+io_cache_gauge_names = ("resident_bytes", "num_entries")
+byte_count_suffix_shifts = {"k": 10, "m": 20, "g": 30}
 nvtx_domain = "DBCompiler"
 power_run_range_name = "TPC-H power run"
 round_range_name = "TPC-H power run round"
@@ -74,6 +97,24 @@ def _cache_percent(text: str) -> int:
     value = int(text)
     if value < 1 or value > 100:
         raise argparse.ArgumentTypeError("must be between 1 and 100")
+    return value
+
+
+def _byte_count(text: str) -> int:
+    """Parse a byte count with an optional binary K, M, or G suffix, such as ``96G``.
+
+    This is the format of ``DBCOMPILER_IO_CACHE_BYTES``, so the pool size and the cache budget it
+    has to hold can be written the same way.
+    """
+    shift = byte_count_suffix_shifts.get(text[-1:].lower(), 0)
+    digits = text[:-1] if shift else text
+    if not (digits.isascii() and digits.isdecimal()):
+        raise argparse.ArgumentTypeError(
+            "must be a byte count with an optional K, M, or G suffix, such as 96G"
+        )
+    value = int(digits) << shift
+    if value < 1:
+        raise argparse.ArgumentTypeError("must be positive")
     return value
 
 
@@ -137,9 +178,10 @@ def parse_cmd_arguments(argv: Sequence[str] | None = None) -> argparse.Namespace
         choices=supported_input_locations,
         default=default_input_location,
         help=(
-            "Where scans read the loaded input: 'host' reads host memory through zero-copy "
-            "without caching, 'cache' copies projected columns into the device input cache "
-            "(default: host)"
+            "Where scans read their input: 'host' reads loaded host memory through zero-copy "
+            "without caching, 'cache' copies projected columns of the loaded input into the "
+            "device input cache, and 'file' streams files converted by parquet_writer through "
+            "the I/O cache (default: host)"
         ),
     )
     parser.add_argument(
@@ -151,11 +193,28 @@ def parse_cmd_arguments(argv: Sequence[str] | None = None) -> argparse.Namespace
             "--input-location cache (default: 80)"
         ),
     )
+    parser.add_argument(
+        "--staging-pool-bytes",
+        type=_byte_count,
+        default=None,
+        metavar="BYTES",
+        help=(
+            "Initial size of the pinned pool behind the I/O cache on each CPU NUMA node, as a "
+            "byte count with an optional binary K, M, or G suffix such as 96G. The pool is "
+            "created during loading and grows inside timed queries when the cached chunks "
+            "outgrow it; only used with --input-location file (default: the smaller of 8G and "
+            "10%% of the node's RAM)"
+        ),
+    )
     return parser.parse_args(argv)
 
 
 def _build_queries(
-    plan: str, enable_device_cache: bool, scale_factor: float, query_numbers: Sequence[int]
+    plan: str,
+    compression: str,
+    enable_device_cache: bool,
+    scale_factor: float,
+    query_numbers: Sequence[int],
 ) -> dict[int, tpch.Query]:
     if not query_numbers:
         raise ValueError("at least one query must be selected")
@@ -174,7 +233,7 @@ def _build_queries(
         query_number: factories[query_number](
             tpch.make_query_builder(
                 query_number,
-                compression="compressed",
+                compression=compression,
                 enable_device_cache=enable_device_cache,
                 scale_factor=scale_factor,
             )
@@ -208,30 +267,46 @@ def _merge_query_inputs(queries: dict[int, tpch.Query]) -> tuple[tpch.QueryInput
     )
 
 
-def _load_compressed_host_inputs(
+def _prepare_inputs(
     session: dbc.Session,
     inputs: tuple[tpch.QueryInput, ...],
     dataset_dir: pathlib.Path,
+    input_location: str,
+    compression: str,
     soft_row_limit: int,
 ) -> float:
-    load_start = time.perf_counter()
+    """Make every input table scannable and return how long that took, in milliseconds.
+
+    Host and cache input load each table into host memory on every GPU of the session, because
+    scans claim only host partitions near their GPU. File input registers each table's files
+    instead and reads no data. It then creates the pinned I/O pools at their initial size, which
+    the first timed query would otherwise pay for.
+    """
+    prepare_start = time.perf_counter()
     for query_input in inputs:
-        parquet_paths = tpch.table_parquet_paths(dataset_dir, query_input.table_name)
-        print(
-            f"loading table={query_input.table_name} columns={len(query_input.columns)}",
-            flush=True,
+        table_start = time.perf_counter()
+        if input_location != "file":
+            print(
+                f"loading table={query_input.table_name} columns={len(query_input.columns)}",
+                flush=True,
+            )
+        tpch.prepare_inputs(
+            session, (query_input,), dataset_dir, input_location, compression, soft_row_limit
         )
-        # Scans claim only host partitions near their GPU, so loading must cover every GPU that
-        # executes the queries.
-        session.load_parquet(
-            query_input.table_name,
-            parquet_paths,
-            schema=query_input.schema("compressed", residency="host"),
-            soft_row_limit=soft_row_limit,
-            residency="host",
-            gpus=session.gpus,
-        )
-    return 1e3 * (time.perf_counter() - load_start)
+        if input_location == "file":
+            register_ms = 1e3 * (time.perf_counter() - table_start)
+            print(
+                f"registered table={query_input.table_name} "
+                f"columns={len(query_input.columns)} register_ms={register_ms:.3f}",
+                flush=True,
+            )
+    if input_location == "file":
+        pool_start = time.perf_counter()
+        session.create_staging_pools()
+        create_ms = 1e3 * (time.perf_counter() - pool_start)
+        pool_bytes = _total_io_cache_stats(session)["staging_pool_bytes"]
+        print(f"created staging_pool_bytes={pool_bytes} create_ms={create_ms:.3f}", flush=True)
+    return 1e3 * (time.perf_counter() - prepare_start)
 
 
 def _compile_queries(
@@ -261,8 +336,108 @@ def _total_cache_stats(session: dbc.Session) -> dict[str, int]:
     return totals
 
 
-def _cache_delta(before: dict[str, int], after: dict[str, int], name: str) -> int:
-    return after[name] - before[name]
+def _io_cache_is_disabled() -> bool:
+    """Whether ``DBCOMPILER_IO_CACHE`` turns the I/O cache off, by the rule the runtime applies."""
+    return os.environ.get("DBCOMPILER_IO_CACHE", "").startswith("0")
+
+
+def _total_io_cache_stats(session: dbc.Session) -> dict[str, int]:
+    """Sum the I/O cache counters, occupancy, and pinned pool size of every CPU NUMA node."""
+    totals = dict.fromkeys(
+        (*io_cache_counter_names, *io_cache_gauge_names, "staging_pool_bytes"), 0
+    )
+    for node_stats in session.io_cache_stats():
+        for name in totals:
+            totals[name] += node_stats[name]
+    return totals
+
+
+def _cache_fields(
+    label: str,
+    before: dict[str, int],
+    after: dict[str, int],
+    counter_names: Sequence[str],
+    gauge_names: Sequence[str],
+) -> str:
+    """Format how a cache's counters changed over one query, then its occupancy afterwards."""
+    fields = [f"{label}_{name}_delta={after[name] - before[name]}" for name in counter_names]
+    fields += [f"{label}_{name}={after[name]}" for name in gauge_names]
+    return " ".join(fields)
+
+
+class _DeviceCacheReport:
+    """Reports the device input cache, which the scans of host and cache input use."""
+
+    label = "cache"
+
+    def read(self, session: dbc.Session) -> dict[str, int]:
+        return _total_cache_stats(session)
+
+    def after_query(
+        self, round_number: int, query_number: int, before: dict[str, int], after: dict[str, int]
+    ) -> str:
+        """Return the cache fields of one execution's line."""
+        return _cache_fields(self.label, before, after, cache_counter_names, cache_gauge_names)
+
+    def print_summary(self, session: dbc.Session) -> None:
+        print(f"cache_stats={_total_cache_stats(session)}")
+        if len(session.gpus) > 1:
+            for gpu in session.gpus:
+                print(f"gpu={gpu} cache_stats={session.cache_stats(gpu=gpu)}")
+
+
+class _IOCacheReport:
+    """Reports the I/O cache and the pinned pool behind it, which the scans of file input use.
+
+    Every round runs the same queries, so a round after the first finds each chunk it needs in the
+    cache unless the budget forced the chunk out in between. The report records the executions
+    after round 1 that read files, and the summary names them.
+    """
+
+    label = "io_cache"
+
+    def __init__(self):
+        self.late_file_reads: list[tuple[int, int]] = []
+
+    def read(self, session: dbc.Session) -> dict[str, int]:
+        return _total_io_cache_stats(session)
+
+    def after_query(
+        self, round_number: int, query_number: int, before: dict[str, int], after: dict[str, int]
+    ) -> str:
+        """Record whether one execution read files and return the cache fields of its line."""
+        if round_number > 1 and after["misses"] > before["misses"]:
+            self.late_file_reads.append((round_number, query_number))
+        cache_fields = _cache_fields(
+            self.label, before, after, io_cache_counter_names, io_cache_gauge_names
+        )
+        return f"{cache_fields} staging_pool_bytes={after['staging_pool_bytes']}"
+
+    def print_summary(self, session: dbc.Session) -> None:
+        totals = _total_io_cache_stats(session)
+        print(f"io_cache_stats={totals}")
+        node_stats = session.io_cache_stats()
+        if len(node_stats) > 1:
+            for stats in node_stats:
+                print(f"numa_node={stats['numa_node']} io_cache_stats={stats}")
+        if _io_cache_is_disabled():
+            print(
+                "note: the I/O cache is disabled (DBCOMPILER_IO_CACHE=0), so every execution "
+                "read its input from files"
+            )
+        elif totals["hits"] + totals["misses"] == 0:
+            print("note: no execution requested a column chunk from the I/O cache")
+        elif self.late_file_reads:
+            late_executions = ",".join(
+                f"round{round_number}:Q{query_number}"
+                for round_number, query_number in self.late_file_reads
+            )
+            print(
+                f"warning: {len(self.late_file_reads)} executions after round 1 read column "
+                f"chunks from files again ({late_executions}). The I/O cache evicted those "
+                "chunks to stay within its budget. Raise DBCOMPILER_IO_CACHE_BYTES to keep the "
+                "whole workload in memory"
+            )
 
 
 class _ReferenceVerifier:
@@ -314,6 +489,7 @@ def _run_round(
     execute_options: Mapping[str, object],
     query_samples: dict[int, list[float]],
     verifier: _ReferenceVerifier | None,
+    cache_report: _DeviceCacheReport | _IOCacheReport,
 ) -> float:
     """Execute every workload query once, append the samples, and return the round's total.
 
@@ -321,7 +497,7 @@ def _run_round(
     """
     round_exec_ms = 0.0
     for query_number, compiled in compiled_queries.items():
-        cache_before = _total_cache_stats(session)
+        cache_before = cache_report.read(session)
         execute_start = time.perf_counter()
         try:
             with nvtx.annotate(
@@ -331,23 +507,21 @@ def _run_round(
         except Exception:
             print(
                 f"round={round_number} query={query_number:02d} failed "
-                f"cache_stats={_total_cache_stats(session)}",
+                f"{cache_report.label}_stats={cache_report.read(session)}",
                 flush=True,
             )
             raise
         exec_ms = 1e3 * (time.perf_counter() - execute_start)
-        cache_after = _total_cache_stats(session)
+        cache_after = cache_report.read(session)
         query_samples[query_number].append(exec_ms)
         round_exec_ms += exec_ms
 
-        counter_fields = " ".join(
-            f"cache_{name}_delta={_cache_delta(cache_before, cache_after, name)}"
-            for name in cache_counter_names
+        cache_fields = cache_report.after_query(
+            round_number, query_number, cache_before, cache_after
         )
         print(
             f"round={round_number} query={query_number:02d} exec_ms={exec_ms:.3f} "
-            f"{counter_fields} cache_resident_bytes={cache_after['resident_bytes']} "
-            f"cache_num_entries={cache_after['num_entries']}",
+            f"{cache_fields}",
             flush=True,
         )
         if verifier is not None:
@@ -371,6 +545,7 @@ def _run_rounds(
     num_rounds: int,
     execute_options: Mapping[str, object],
     verifier: _ReferenceVerifier | None,
+    cache_report: _DeviceCacheReport | _IOCacheReport,
 ) -> tuple[dict[int, list[float]], list[float]]:
     query_samples = {query_number: [] for query_number in compiled_queries}
     round_samples: list[float] = []
@@ -390,6 +565,7 @@ def _run_rounds(
                     execute_options,
                     query_samples,
                     verifier,
+                    cache_report,
                 )
             round_samples.append(round_exec_ms)
             print(f"round={round_number} total_exec_ms={round_exec_ms:.3f}", flush=True)
@@ -410,6 +586,7 @@ def run_workload(
     exchange_delivery: str | None = None,
     reference_dir: pathlib.Path | None = None,
     query_numbers: Sequence[int] = default_query_numbers,
+    staging_pool_bytes: int | None = None,
 ) -> int:
     if not scale_factor > 0:
         raise ValueError("scale_factor must be positive")
@@ -424,8 +601,13 @@ def run_workload(
     device_cache_enabled = input_location == "cache"
     if not device_cache_enabled:
         device_cache_percent_of_pool = 0
+    # File-backed scans deliver dense columns, so file input runs the plain plans.
+    file_backed = input_location == "file"
+    compression = "plain" if file_backed else "compressed"
+    cache_report = _IOCacheReport() if file_backed else _DeviceCacheReport()
     queries = _build_queries(
         plan,
+        compression=compression,
         enable_device_cache=device_cache_enabled,
         scale_factor=scale_factor,
         query_numbers=query_numbers,
@@ -435,7 +617,11 @@ def run_workload(
         if reference_dir is None
         else _ReferenceVerifier(queries, reference_dir)
     )
-    session = dbc.Session(device_cache_percent_of_pool=device_cache_percent_of_pool, gpus=gpus)
+    session = dbc.Session(
+        device_cache_percent_of_pool=device_cache_percent_of_pool,
+        gpus=gpus,
+        staging_pool_bytes=staging_pool_bytes,
+    )
     inputs = _merge_query_inputs(queries)
 
     print("workload_queries=" + ",".join(str(query_number) for query_number in queries))
@@ -449,14 +635,20 @@ def run_workload(
     print(f"scale_factor={scale_factor:g}")
     print(f"device_cache_percent_of_pool={device_cache_percent_of_pool}")
     print(f"input_location={input_location}")
-    print("compression=compressed")
+    print(f"compression={compression}")
+    if file_backed:
+        print(f"staging_pool_bytes={staging_pool_bytes or 'default'}")
     print(f"verification={'disabled' if verifier is None else 'enabled'}")
     if reference_dir is not None:
         print(f"reference_dir={reference_dir}")
-    load_ms = _load_compressed_host_inputs(session, inputs, dataset_dir, soft_row_limit)
+    load_ms = _prepare_inputs(
+        session, inputs, dataset_dir, input_location, compression, soft_row_limit
+    )
     print(f"load_ms={load_ms:.3f}")
 
-    session.maintain_dictionaries()
+    # Only loaded tables have dictionaries to maintain.
+    if not file_backed:
+        session.maintain_dictionaries()
 
     compiled_queries, jit_ms = _compile_queries(
         session, queries, tpch.exchange_layout_for(exchange_delivery)
@@ -467,8 +659,16 @@ def run_workload(
         "num_threads": num_threads,
         "exchange_delivery": exchange_delivery,
     }
+    if file_backed:
+        print(
+            "note: round 1 reads every column chunk from its file, and grows the pinned I/O "
+            "pool inside timed queries whenever the cached chunks outgrow it. Later rounds "
+            "read from the I/O cache. staging_pool_bytes shows the pool's size after each "
+            "query, and --staging-pool-bytes sets its initial size",
+            flush=True,
+        )
     query_samples, round_samples = _run_rounds(
-        session, compiled_queries, num_rounds, execute_options, verifier
+        session, compiled_queries, num_rounds, execute_options, verifier, cache_report
     )
 
     print("summary")
@@ -480,10 +680,7 @@ def run_workload(
             + ",".join(f"{sample:.3f}" for sample in query_samples[query_number])
         )
     print("round_total_ms=" + ",".join(f"{sample:.3f}" for sample in round_samples))
-    print(f"cache_stats={_total_cache_stats(session)}")
-    if len(session.gpus) > 1:
-        for gpu in session.gpus:
-            print(f"gpu={gpu} cache_stats={session.cache_stats(gpu=gpu)}")
+    cache_report.print_summary(session)
     if verifier is None:
         return 0
     if verifier.failed_executions:
@@ -519,6 +716,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         exchange_delivery=args.exchange_delivery,
         reference_dir=args.reference_dir,
         query_numbers=args.queries,
+        staging_pool_bytes=args.staging_pool_bytes,
     )
 
 

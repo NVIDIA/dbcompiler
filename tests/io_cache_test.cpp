@@ -30,6 +30,7 @@ using dbcompiler::io::CachedColumnChunkHandle;
 using dbcompiler::io::CustomParquetChunkLayout;
 using dbcompiler::io::IOCache;
 using dbcompiler::io::IOCacheConfig;
+using dbcompiler::io::IOCacheStats;
 
 // A deterministic byte pattern so any window/offset mixup shows up as a content mismatch.
 std::uint8_t pattern_byte(std::size_t file_offset)
@@ -191,8 +192,17 @@ TEST_P(NumaIOCacheTest, RetainsUnpinnedChunksBeyondInitialPoolSize)
                                          GetParam() ? "0" : std::to_string(2 * chunk_bytes)};
   dbcompiler::NumaNodeRuntime runtime{*node, {.staging_pool_bytes = chunk_bytes}};
   PatternFile file(2 * chunk_bytes, "_numa_growth");
+
+  // Reporting must not create the cache or its pool, which would reserve memory just to say that
+  // nothing has happened yet.
+  IOCacheStats const unused_stats = runtime.io_cache_stats();
+  EXPECT_EQ(unused_stats.misses, 0u);
+  EXPECT_EQ(unused_stats.num_entries, 0u);
+  EXPECT_EQ(runtime.staging_pool_bytes(), 0u);
+
   IOCache* const cache = runtime.io_cache();
   ASSERT_NE(cache, nullptr);
+  EXPECT_EQ(runtime.staging_pool_bytes(), chunk_bytes);
 
   // Release each handle before the next miss. Retention must follow the configured cache budget,
   // even when keeping the chunks requires growing the pool beyond its initial allocation.
@@ -208,12 +218,23 @@ TEST_P(NumaIOCacheTest, RetainsUnpinnedChunksBeyondInitialPoolSize)
   rmm::device_buffer staging{
     chunk_bytes, cuda::stream_ref{cudaStream_t{nullptr}}, runtime.staging_mr()};
   EXPECT_EQ(dbcompiler::pointer_memory_location(staging.data()).numa_node_id(), home);
+  // The pool started at one chunk and now holds both cached chunks and the staging buffer.
+  EXPECT_GE(runtime.staging_pool_bytes(), 3 * chunk_bytes);
   ASSERT_TRUE(std::filesystem::remove(file.path()));
   for (std::size_t chunk_idx = 0; chunk_idx < 2; ++chunk_idx) {
     std::int64_t const offset     = static_cast<std::int64_t>(chunk_idx * chunk_bytes);
     CachedColumnChunkHandle chunk = cache->get_chunk(file.path(), offset, chunk_bytes);
     expect_pattern(chunk, offset, chunk_bytes);
   }
+
+  // The runtime reports its cache's counters: two reads from the file, then two requests that the
+  // retained chunks served after the file was gone.
+  IOCacheStats const stats = runtime.io_cache_stats();
+  EXPECT_EQ(stats.misses, 2u);
+  EXPECT_EQ(stats.hits, 2u);
+  EXPECT_EQ(stats.evictions, 0u);
+  EXPECT_EQ(stats.resident_bytes, 2 * chunk_bytes);
+  EXPECT_EQ(stats.num_entries, 2u);
 }
 
 INSTANTIATE_TEST_SUITE_P(CacheBudgets, NumaIOCacheTest, ::testing::Bool(), [](auto const& info) {
@@ -230,6 +251,11 @@ TEST(IOCacheTest, LoadsAndHitsBufferedChunks)
   std::size_t const bytes       = 12345;
   CachedColumnChunkHandle first = cache.get_chunk(file.path(), offset, bytes);
   expect_pattern(first, offset, bytes);
+  IOCacheStats const stats_after_load = cache.stats();
+  EXPECT_EQ(stats_after_load.misses, 1u);
+  EXPECT_EQ(stats_after_load.hits, 0u);
+  EXPECT_EQ(stats_after_load.num_entries, 1u);
+  EXPECT_EQ(stats_after_load.resident_bytes, cache.cached_bytes());
 
   // A hit returns the same retained bytes without growing the cache.
   std::size_t const bytes_after_load = cache.cached_bytes();
@@ -239,6 +265,12 @@ TEST(IOCacheTest, LoadsAndHitsBufferedChunks)
 
   // A different size for a cached chunk is a caller bug.
   EXPECT_THROW((void)cache.get_chunk(file.path(), offset, bytes + 1), dbcompiler::LogicError);
+
+  // Only the request that returned the retained bytes is a hit. The rejected one is neither.
+  IOCacheStats const stats_after_hit = cache.stats();
+  EXPECT_EQ(stats_after_hit.misses, 1u);
+  EXPECT_EQ(stats_after_hit.hits, 1u);
+  EXPECT_EQ(stats_after_hit.num_entries, 1u);
 }
 
 TEST(IOCacheTest, LoadsDirectIOChunks)
@@ -323,6 +355,8 @@ TEST(IOCacheTest, EvictsLeastRecentlyUsedButSkipsPinned)
     (void)cache.get_chunk(file.path(), 16384, bytes);
   }
   EXPECT_EQ(cache.cached_bytes(), 2 * bytes);
+  EXPECT_EQ(cache.stats().evictions, 1u);
+  EXPECT_EQ(cache.stats().num_entries, 2u);
 
   // Pinned entries survive eviction: hold every cached chunk and load one more. The budget is
   // soft, so the cache overshoots instead of evicting a pinned entry.
@@ -330,6 +364,8 @@ TEST(IOCacheTest, EvictsLeastRecentlyUsedButSkipsPinned)
   CachedColumnChunkHandle pinned_b = cache.get_chunk(file.path(), 16384, bytes);
   CachedColumnChunkHandle extra    = cache.get_chunk(file.path(), 24576, bytes);
   EXPECT_EQ(cache.cached_bytes(), 3 * bytes);
+  EXPECT_EQ(cache.stats().evictions, 1u);
+  EXPECT_EQ(cache.stats().num_entries, 3u);
   expect_pattern(pinned_a, 8192, bytes);
   expect_pattern(pinned_b, 16384, bytes);
   expect_pattern(extra, 24576, bytes);
@@ -342,6 +378,14 @@ TEST(IOCacheTest, EvictsLeastRecentlyUsedButSkipsPinned)
     (void)cache.get_chunk(file.path(), 0, bytes);
   }
   EXPECT_LE(cache.cached_bytes(), 2 * bytes);
+
+  // Making room for that load dropped the two least recently used chunks. Offset 0 was read
+  // twice because its first copy had been evicted, which is what a too-small budget costs.
+  IOCacheStats const stats = cache.stats();
+  EXPECT_EQ(stats.evictions, 3u);
+  EXPECT_EQ(stats.misses, 5u);
+  EXPECT_EQ(stats.hits, 2u);
+  EXPECT_EQ(stats.num_entries, 2u);
 }
 
 TEST(IOCacheTest, DeduplicatesConcurrentLoads)
@@ -370,6 +414,13 @@ TEST(IOCacheTest, DeduplicatesConcurrentLoads)
     EXPECT_EQ(seen[static_cast<std::size_t>(thread_idx)], seen[0]);
   }
   EXPECT_EQ(cache.cached_bytes(), bytes);
+
+  // One thread read the file. The others were served by its entry, whether they waited for the
+  // read or arrived after it.
+  IOCacheStats const stats = cache.stats();
+  EXPECT_EQ(stats.misses, 1u);
+  EXPECT_EQ(stats.hits, static_cast<std::size_t>(num_threads - 1));
+  EXPECT_EQ(stats.num_entries, 1u);
 }
 
 #ifdef DBCOMPILER_ENABLE_PARQUET

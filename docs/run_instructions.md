@@ -126,6 +126,19 @@ Python physical plans can use `BroadcastNode`, `ShuffleNode`, and `GatherNode` f
 
 `--num-threads N` sets the total execution thread budget, including the caller. It defaults to one thread per selected GPU and must provide at least that many. Increasing `--num-instances` does not create extra threads. For in-memory input, `--scan-chunk-rows N` sets the soft row limit for catalog partitions; it has no effect on file-backed input.
 
+### Power Runs
+
+`queries/tpch_power_run.py` runs several rounds of all 22 queries in one session, four by default, and reports every execution's time. `--queries` selects a subset, and `--reference-dir` verifies every result. It loads compressed input into host memory by default. With `--input-location file` it streams a dataset converted by `parquet_writer` instead and runs the plain plans:
+
+```bash
+DBCOMPILER_IO_CACHE_BYTES=96G python queries/tpch_power_run.py <converted_dataset_dir> \
+  --scale-factor <SF> --input-location file --staging-pool-bytes 96G
+```
+
+All queries of a file-backed power run share one I/O cache per CPU NUMA node, so round 1 reads each column chunk from its file once and later rounds read no files. That holds only while the cache budget, `DBCOMPILER_IO_CACHE_BYTES` per node, covers every chunk the workload reads.
+
+Round 1 also pays for growing the pinned pool that holds the cached chunks, because growth populates and pins new memory inside a timed query. `--staging-pool-bytes` sets each node's initial pool size, which is created during loading and counted in `load_ms`. Setting it to the cache budget, or to the size of the data the node will cache if that is smaller, keeps pool growth out of round 1. `staging_pool_bytes` in each query's line shows the pools' total size after the query. Run the script with `--help` for the remaining options.
+
 ## Scale Out
 
 ### Launching a Cluster

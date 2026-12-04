@@ -92,4 +92,18 @@ io::IOCache* NumaNodeRuntime::io_cache()
   return impl_->io_cache.get();
 }
 
+io::IOCacheStats NumaNodeRuntime::io_cache_stats() const
+{
+  std::lock_guard const lock{impl_->mutex};
+  return impl_->io_cache == nullptr ? io::IOCacheStats{} : impl_->io_cache->stats();
+}
+
+std::size_t NumaNodeRuntime::staging_pool_bytes() const
+{
+  // `mutex` guards only the pool pointer. RMM's `pool_size()` reads the size without the pool's own
+  // lock, which is why callers must not ask while another thread allocates from the pool.
+  std::lock_guard const lock{impl_->mutex};
+  return impl_->staging_pool == nullptr ? std::size_t{0} : impl_->staging_pool->pool_size();
+}
+
 }  // namespace dbcompiler

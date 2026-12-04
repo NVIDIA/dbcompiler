@@ -86,6 +86,22 @@ struct IOCacheConfig {
   bool direct_io = false;
 };
 
+/// Cumulative activity and current occupancy of an `IOCache`.
+struct IOCacheStats {
+  /// Chunk requests served from retained bytes. A request that waited for another caller to
+  /// finish reading the same chunk counts here, because it read no file itself.
+  std::size_t hits = 0;
+  /// Chunk requests that read the chunk from its file, including reads that failed.
+  std::size_t misses = 0;
+  /// Chunks dropped to keep the cache within its budget. A later request for a dropped chunk reads
+  /// it from its file again.
+  std::size_t evictions = 0;
+  /// Bytes of retained chunk allocations, as `IOCache::cached_bytes()` reports.
+  std::size_t resident_bytes = 0;
+  /// Chunks currently retained, including chunks that are still being read.
+  std::size_t num_entries = 0;
+};
+
 /**
  * @brief Thread-safe I/O cache of the column chunks of parquet files.
  *
@@ -159,6 +175,14 @@ class IOCache {
   /// Bytes of retained chunk allocations currently counted against the budget.
   [[nodiscard]] std::size_t cached_bytes() const;
 
+  /**
+   * @brief Returns the cache's request counters and its current occupancy.
+   *
+   * The counters cover the cache's whole lifetime, so a caller measures one stretch of work by
+   * subtracting the values it read before that work from the values it reads afterwards.
+   */
+  [[nodiscard]] IOCacheStats stats() const;
+
   /// The pinned pool backing the cache entries.
   [[nodiscard]] rmm::host_device_async_resource_ref pinned_resource() { return staging_mr_; }
 
@@ -190,6 +214,10 @@ class IOCache {
   std::unordered_map<std::string, detail::IOCacheFileChunks> files_;
   std::list<detail::IOCacheColumnChunkEntry*> lru_;  ///< Ready entries, least recently used first.
   std::size_t total_bytes_ = 0;                      ///< Sum of retained entry allocations.
+  std::size_t num_entries_ = 0;                      ///< Retained entries, ready or loading.
+  std::size_t hits_        = 0;                      ///< Requests served by a retained entry.
+  std::size_t misses_      = 0;                      ///< Requests that started a file read.
+  std::size_t evictions_   = 0;                      ///< Entries dropped to honor the budget.
 };
 
 /// Reads cache settings without allocating storage. An empty value means caching is disabled.

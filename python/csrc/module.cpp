@@ -238,7 +238,8 @@ class Session {
           std::optional<std::vector<int>> const& gpus,
           SizeType compile_threads,
           std::optional<SizeType> num_threads,
-          std::optional<ClusterJoinRequest> const& cluster)
+          std::optional<ClusterJoinRequest> const& cluster,
+          std::optional<std::size_t> staging_pool_bytes)
     : num_threads_{num_threads}
   {
     std::vector<dbcompiler::GPUDeviceId> devices;
@@ -255,16 +256,20 @@ class Session {
                        "num_threads must provide at least one thread per enabled GPU");
     dbcompiler::GPURuntimeOptions const options{
       pool_percent_of_total_memory, device_cache_percent_of_pool, pool_kind};
+    // Zero keeps each node's default initial size.
+    dbcompiler::NumaNodeRuntimeOptions host_options;
+    host_options.staging_pool_bytes = staging_pool_bytes.value_or(0);
     std::unique_ptr<dbcompiler::ClusterRuntime> joined;
     std::vector<std::shared_ptr<dbcompiler::GPURuntime>> runtimes;
     if (cluster.has_value()) {
       dbcompiler::ClusterRuntimeOptions cluster_options = cluster->options;
       cluster_options.num_threads                       = num_threads;
-      joined =
-        dbcompiler::ClusterRuntime::create(cluster->environment, devices, options, cluster_options);
+
+      joined = dbcompiler::ClusterRuntime::create(
+        cluster->environment, devices, options, cluster_options, host_options);
       runtimes.assign(joined->runtimes().begin(), joined->runtimes().end());
     } else {
-      runtimes = dbcompiler::GPURuntime::create_group(devices, options);
+      runtimes = dbcompiler::GPURuntime::create_group(devices, options, host_options);
     }
     resources_ = std::shared_ptr<SessionResources>{
       new SessionResources{std::move(runtimes), compile_threads}, [](SessionResources* resources) {
@@ -318,6 +323,19 @@ class Session {
     return ordered;
   }
 
+  /// The CPU NUMA node runtimes of the session's GPUs, each once, ordered by their first GPU.
+  [[nodiscard]] std::vector<std::shared_ptr<dbcompiler::NumaNodeRuntime>> host_runtimes() const
+  {
+    std::vector<std::shared_ptr<dbcompiler::NumaNodeRuntime>> hosts;
+    for (auto const& runtime : resources_->runtimes) {
+      auto const& host = runtime->host_runtime();
+      if (host != nullptr && std::find(hosts.begin(), hosts.end(), host) == hosts.end()) {
+        hosts.push_back(host);
+      }
+    }
+    return hosts;
+  }
+
   [[nodiscard]] std::shared_ptr<SessionResources> resources() const { return resources_; }
   [[nodiscard]] auto const& runtimes() const { return resources_->runtimes; }
   [[nodiscard]] dbcompiler::Catalog const& catalog() const { return resources_->catalog; }
@@ -334,6 +352,21 @@ class Session {
   {
     dbcompiler::CUDADeviceGuard const guard{runtime()->device()};
     resources_->catalog.register_file_table(table_name, std::move(schema), parquet_paths);
+  }
+
+  /// Creates the pinned staging pool of every CPU NUMA node near a session GPU that has none yet.
+  /// A file scan would otherwise create its node's pool inside the first execution, where
+  /// populating and pinning the pool's whole initial size would be timed as query work.
+  void create_staging_pools()
+  {
+    for (auto const& gpu_runtime : resources_->runtimes) {
+      auto const& host = gpu_runtime->host_runtime();
+      if (host == nullptr) { continue; }
+      // A new pool asks how the current device reaches host memory, so a GPU near the node is
+      // made current. GPUs that share a node find its pool already created.
+      dbcompiler::CUDADeviceGuard const guard{gpu_runtime->device()};
+      static_cast<void>(host->staging_mr());
+    }
   }
 
   void unregister_table(std::string const& table_name)
@@ -1330,7 +1363,8 @@ NB_MODULE(_native, m)
                   std::optional<std::vector<int>> const&,
                   SizeType,
                   std::optional<SizeType>,
-                  std::optional<ClusterJoinRequest> const&>(),
+                  std::optional<ClusterJoinRequest> const&,
+                  std::optional<std::size_t>>(),
          "pool_percent_of_total_memory"_a = 90,
          "device_cache_percent_of_pool"_a = 80,
          "pool_kind"_a                    = dbcompiler::DevicePoolKind::automatic,
@@ -1338,6 +1372,7 @@ NB_MODULE(_native, m)
          "compile_threads"_a              = 0,
          "num_threads"_a.none()           = nb::none(),
          "cluster"_a.none()               = nb::none(),
+         "staging_pool_bytes"_a.none()    = nb::none(),
          nb::call_guard<nb::gil_scoped_release>())
     .def_prop_ro("gpus", &Session::gpus)
     .def(
@@ -1354,6 +1389,25 @@ NB_MODULE(_native, m)
         return result;
       },
       "gpu"_a.none() = nb::none())
+    // One entry per CPU NUMA node, because the GPUs near a node share its I/O cache and summing
+    // per GPU would count that cache more than once.
+    .def("io_cache_stats",
+         [](Session& self) {
+           nb::list result;
+           for (auto const& host : self.host_runtimes()) {
+             dbcompiler::io::IOCacheStats const stats = host->io_cache_stats();
+             nb::dict node_stats;
+             node_stats["numa_node"]          = host->node().value;
+             node_stats["hits"]               = stats.hits;
+             node_stats["misses"]             = stats.misses;
+             node_stats["evictions"]          = stats.evictions;
+             node_stats["resident_bytes"]     = stats.resident_bytes;
+             node_stats["num_entries"]        = stats.num_entries;
+             node_stats["staging_pool_bytes"] = host->staging_pool_bytes();
+             result.append(node_stats);
+           }
+           return result;
+         })
     .def(
       "register_table",
       [](Session& self, std::string const& table_name, nb::sequence const& schema) {
@@ -1379,6 +1433,9 @@ NB_MODULE(_native, m)
       "table_name"_a,
       "schema"_a,
       "parquet_paths"_a)
+    .def("create_staging_pools",
+         &Session::create_staging_pools,
+         nb::call_guard<nb::gil_scoped_release>())
     .def("load_parquet",
          &Session::load_parquet,
          "table_name"_a,

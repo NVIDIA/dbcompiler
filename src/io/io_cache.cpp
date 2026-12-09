@@ -250,16 +250,10 @@ std::shared_ptr<CustomParquetChunkLayout const> IOCache::custom_chunk_layout(
 {
   DBCOMPILER_EXPECTS(chunk.entry_ != nullptr && chunk.cache_ == this,
                      "IOCache: custom_chunk_layout requires a non-empty handle from this cache");
-#ifndef DBCOMPILER_ENABLE_PARQUET
-  throw NotImplementedError{
-    "IOCache::custom_chunk_layout requires Parquet support; reconfigure with "
-    "-DDBCOMPILER_ENABLE_PARQUET=ON"};
-#else
   detail::IOCacheColumnChunkEntry* const entry = chunk.entry_;
   return memoize_layout(entry->custom_layout, [entry] {
     return parse_custom_parquet_chunk_layout(entry->payload, entry->payload_bytes);
   });
-#endif
 }
 
 std::shared_ptr<VanillaParquetChunkLayout const> IOCache::vanilla_chunk_layout(
@@ -267,16 +261,10 @@ std::shared_ptr<VanillaParquetChunkLayout const> IOCache::vanilla_chunk_layout(
 {
   DBCOMPILER_EXPECTS(chunk.entry_ != nullptr && chunk.cache_ == this,
                      "IOCache: vanilla_chunk_layout requires a non-empty handle from this cache");
-#ifndef DBCOMPILER_ENABLE_PARQUET
-  throw NotImplementedError{
-    "IOCache::vanilla_chunk_layout requires Parquet support; reconfigure with "
-    "-DDBCOMPILER_ENABLE_PARQUET=ON"};
-#else
   detail::IOCacheColumnChunkEntry* const entry = chunk.entry_;
   return memoize_layout(entry->vanilla_layout, [entry] {
     return parse_vanilla_parquet_chunk_layout(entry->payload, entry->payload_bytes);
   });
-#endif
 }
 
 std::size_t IOCache::cached_bytes() const

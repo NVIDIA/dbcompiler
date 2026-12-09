@@ -6,8 +6,7 @@
 #pragma once
 
 // Converts the thrift structs generated from parquet.thrift (footers, page headers, offset indexes)
-// to and from the compact-protocol bytes that Parquet stores. Only sources built with the generated
-// thrift types (DBCOMPILER_ENABLE_PARQUET) include this.
+// to and from the compact-protocol bytes that Parquet stores.
 
 #include <thrift/protocol/TCompactProtocol.h>
 #include <thrift/transport/TBufferTransports.h>

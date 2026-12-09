@@ -62,11 +62,6 @@ void Catalog::register_file_table(std::string table_name,
                                   std::vector<CatalogColumnSchema> schema,
                                   std::vector<std::string> file_paths)
 {
-#ifndef DBCOMPILER_ENABLE_PARQUET
-  throw NotImplementedError{
-    "Catalog::register_file_table: this build does not include the Parquet file scan; "
-    "reconfigure with -DDBCOMPILER_ENABLE_PARQUET=ON"};
-#else
   validate_schema(schema);
   for (CatalogColumnSchema& column : schema) {
     column.dict_is_global = false;
@@ -91,7 +86,6 @@ void Catalog::register_file_table(std::string table_name,
   auto const [_, inserted] =
     tables_.emplace(std::move(table_name), Entry{std::move(schema), {}, std::move(metadata), {}});
   DBCOMPILER_EXPECTS(inserted, "Catalog::register_file_table: table name already registered");
-#endif
 }
 
 void Catalog::unregister_table(std::string const& table_name)

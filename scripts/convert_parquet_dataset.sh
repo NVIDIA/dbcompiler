@@ -43,7 +43,7 @@ fi
 
 if [[ ! -x "${parquet_writer}" ]]; then
   echo "Error: parquet writer is not built: ${parquet_writer}" >&2
-  echo "Build the project with DBCOMPILER_ENABLE_PARQUET=ON first." >&2
+  echo "Build the writer with cmake --build build --target parquet_writer." >&2
   exit 1
 fi
 

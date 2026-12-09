@@ -21,7 +21,6 @@
 #include <dbcompiler/utilities/device.hpp>
 #include <dbcompiler/utilities/helper.hpp>
 
-#include <rmm/aligned.hpp>
 #include <rmm/cuda_stream.hpp>
 #include <rmm/mr/callback_memory_resource.hpp>
 
@@ -904,14 +903,16 @@ TEST_F(BufferedShuffleTest, SplitShuffleDecodesValueStreamsOncePerChunk)
       SizeType full_decode_allocations = 0;
       rmm::device_async_resource_ref upstream = mr();
       rmm::mr::callback_memory_resource counted_resource{
-        [&](std::size_t bytes, cuda::stream_ref allocation_stream, void*) {
+        [&](cuda::stream_ref allocation_stream, std::size_t bytes, std::size_t alignment, void*) {
           // RMM may round allocations up for alignment, and delta decode adds tail padding.
           if (bytes >= decoded_bytes && bytes < decoded_bytes + 256) { ++full_decode_allocations; }
-          return upstream.allocate(allocation_stream, bytes, rmm::CUDA_ALLOCATION_ALIGNMENT);
+          return upstream.allocate(allocation_stream, bytes, alignment);
         },
-        [&](void* pointer, std::size_t bytes, cuda::stream_ref allocation_stream, void*) {
-          upstream.deallocate(allocation_stream, pointer, bytes, rmm::CUDA_ALLOCATION_ALIGNMENT);
-        }};
+        [&](cuda::stream_ref allocation_stream,
+            void* pointer,
+            std::size_t bytes,
+            std::size_t alignment,
+            void*) { upstream.deallocate(allocation_stream, pointer, bytes, alignment); }};
       auto state = std::make_shared<RecordedPublicationState>(num_receivers);
       SplitShuffleSinkOperator split{num_receivers, std::make_unique<RecordedPublication>(state)};
       std::vector<std::unique_ptr<Column>> columns;
@@ -958,13 +959,15 @@ TEST_F(BufferedShuffleTest, SplitShuffleReadsRangesWithoutAllocatingRowIndices)
     SizeType column_sized_allocations       = 0;
     rmm::device_async_resource_ref upstream = mr();
     rmm::mr::callback_memory_resource counted_resource{
-      [&](std::size_t bytes, cuda::stream_ref allocation_stream, void*) {
+      [&](cuda::stream_ref allocation_stream, std::size_t bytes, std::size_t alignment, void*) {
         if (bytes >= column_bytes && bytes < column_bytes + 256) { ++column_sized_allocations; }
-        return upstream.allocate(allocation_stream, bytes, rmm::CUDA_ALLOCATION_ALIGNMENT);
+        return upstream.allocate(allocation_stream, bytes, alignment);
       },
-      [&](void* pointer, std::size_t bytes, cuda::stream_ref allocation_stream, void*) {
-        upstream.deallocate(allocation_stream, pointer, bytes, rmm::CUDA_ALLOCATION_ALIGNMENT);
-      }};
+      [&](cuda::stream_ref allocation_stream,
+          void* pointer,
+          std::size_t bytes,
+          std::size_t alignment,
+          void*) { upstream.deallocate(allocation_stream, pointer, bytes, alignment); }};
     auto state = std::make_shared<RecordedPublicationState>(1);
     SplitShuffleSinkOperator split{1, std::make_unique<RecordedPublication>(state)};
     std::vector<std::unique_ptr<Column>> columns;
@@ -1004,16 +1007,19 @@ TEST_F(BufferedShuffleTest, SplitShuffleBorrowsDenseValuesMasksAndStringsUntilCo
   SizeType allocations                    = 0;
   rmm::device_async_resource_ref upstream = mr();
   rmm::mr::callback_memory_resource counted_resource{
-    [&](std::size_t bytes, cuda::stream_ref allocation_stream, void*) {
-      void* allocation =
-        upstream.allocate(allocation_stream, bytes, rmm::CUDA_ALLOCATION_ALIGNMENT);
+    [&](cuda::stream_ref allocation_stream, std::size_t bytes, std::size_t alignment, void*) {
+      void* allocation = upstream.allocate(allocation_stream, bytes, alignment);
       live_buffers.insert(allocation);
       ++allocations;
       return allocation;
     },
-    [&](void* pointer, std::size_t bytes, cuda::stream_ref allocation_stream, void*) {
+    [&](cuda::stream_ref allocation_stream,
+        void* pointer,
+        std::size_t bytes,
+        std::size_t alignment,
+        void*) {
       EXPECT_EQ(live_buffers.erase(pointer), 1);
-      upstream.deallocate(allocation_stream, pointer, bytes, rmm::CUDA_ALLOCATION_ALIGNMENT);
+      upstream.deallocate(allocation_stream, pointer, bytes, alignment);
     }};
   std::vector<std::unique_ptr<Column>> columns;
   columns.push_back(std::make_unique<Column>(
@@ -1156,9 +1162,8 @@ TEST_F(BufferedShuffleTest, SplitShuffleReleasesDecodedChunksBeforePreparingTheN
   std::size_t peak_decoded_buffers        = 0;
   rmm::device_async_resource_ref upstream = mr();
   rmm::mr::callback_memory_resource counted_resource{
-    [&](std::size_t bytes, cuda::stream_ref allocation_stream, void*) {
-      void* allocation =
-        upstream.allocate(allocation_stream, bytes, rmm::CUDA_ALLOCATION_ALIGNMENT);
+    [&](cuda::stream_ref allocation_stream, std::size_t bytes, std::size_t alignment, void*) {
+      void* allocation                = upstream.allocate(allocation_stream, bytes, alignment);
       std::size_t const decoded_bytes = chunk_rows * sizeof(int32_t);
       if (bytes >= decoded_bytes && bytes < decoded_bytes + 256) {
         decoded_buffers.insert(allocation);
@@ -1167,11 +1172,15 @@ TEST_F(BufferedShuffleTest, SplitShuffleReleasesDecodedChunksBeforePreparingTheN
       }
       return allocation;
     },
-    [&](void* pointer, std::size_t bytes, cuda::stream_ref allocation_stream, void*) {
+    [&](cuda::stream_ref allocation_stream,
+        void* pointer,
+        std::size_t bytes,
+        std::size_t alignment,
+        void*) {
       if (decoded_buffers.erase(pointer) != 0) {
         EXPECT_EQ(allocation_stream, cuda::stream_ref{split_stream});
       }
-      upstream.deallocate(allocation_stream, pointer, bytes, rmm::CUDA_ALLOCATION_ALIGNMENT);
+      upstream.deallocate(allocation_stream, pointer, bytes, alignment);
     }};
   auto state = std::make_shared<RecordedPublicationState>(num_receivers);
   SplitShuffleSinkOperator split{num_receivers, std::make_unique<RecordedPublication>(state)};
@@ -1345,14 +1354,16 @@ TEST_F(BufferedShuffleTest, SplitShuffleReusesSharedDecodedPositionLists)
     SizeType full_decode_allocations        = 0;
     rmm::device_async_resource_ref upstream = mr();
     rmm::mr::callback_memory_resource counted_resource{
-      [&](std::size_t bytes, cuda::stream_ref allocation_stream, void*) {
+      [&](cuda::stream_ref allocation_stream, std::size_t bytes, std::size_t alignment, void*) {
         std::size_t const decoded_bytes = num_rows * sizeof(SizeType);
         if (bytes >= decoded_bytes && bytes < decoded_bytes + 256) { ++full_decode_allocations; }
-        return upstream.allocate(allocation_stream, bytes, rmm::CUDA_ALLOCATION_ALIGNMENT);
+        return upstream.allocate(allocation_stream, bytes, alignment);
       },
-      [&](void* pointer, std::size_t bytes, cuda::stream_ref allocation_stream, void*) {
-        upstream.deallocate(allocation_stream, pointer, bytes, rmm::CUDA_ALLOCATION_ALIGNMENT);
-      }};
+      [&](cuda::stream_ref allocation_stream,
+          void* pointer,
+          std::size_t bytes,
+          std::size_t alignment,
+          void*) { upstream.deallocate(allocation_stream, pointer, bytes, alignment); }};
     constexpr SizeType num_receivers = 5;
     auto state                       = std::make_shared<RecordedPublicationState>(num_receivers);
     SplitShuffleSinkOperator split{num_receivers, std::make_unique<RecordedPublication>(state)};

@@ -16,10 +16,11 @@
 #include <cudf/column/column_factories.hpp>
 #include <cudf/io/parquet.hpp>
 #include <cudf/io/types.hpp>
+#include <cudf/null_mask.hpp>
 #include <cudf/table/table.hpp>
 #include <cudf/types.hpp>
 
-#include <rmm/device_buffer.hpp>
+#include <cuda/buffer>
 
 #include <gtest/gtest.h>
 
@@ -124,8 +125,7 @@ void write_single_nullable_column_parquet(std::string const& path,
   auto const num_rows = static_cast<cudf::size_type>(host_data.size());
 
   // Build cudf bitmask from host validity bytes.
-  auto const num_words = cudf::num_bitmask_words(num_rows);
-  std::vector<cudf::bitmask_type> host_bitmask(num_words, 0);
+  std::vector<cudf::bitmask_type> host_bitmask(cudf::bitmask_allocation_size_words(num_rows), 0);
   cudf::size_type null_count = 0;
   for (cudf::size_type row_idx = 0; row_idx < num_rows; ++row_idx) {
     if (host_validity[row_idx]) {
@@ -134,8 +134,8 @@ void write_single_nullable_column_parquet(std::string const& path,
       ++null_count;
     }
   }
-  rmm::device_buffer mask_buffer{
-    host_bitmask.data(), host_bitmask.size() * sizeof(cudf::bitmask_type), stream};
+  cuda::device_buffer<cudf::bitmask_type> mask_buffer{
+    stream, cudf::get_current_device_resource_ref(), host_bitmask};
   stream.sync();
 
   auto column = cudf::make_fixed_width_column(

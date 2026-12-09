@@ -37,16 +37,13 @@
 #include <dbcompiler/utilities/helper.hpp>
 #include <dbcompiler/utilities/parquet_loader.hpp>
 
-#include <rmm/aligned.hpp>
-#include <rmm/mr/callback_memory_resource.hpp>
-#include <rmm/mr/cuda_memory_resource.hpp>
-
-#ifdef DBCOMPILER_ENABLE_PARQUET
 #include <cudf/column/column.hpp>
 #include <cudf/io/parquet.hpp>
 #include <cudf/null_mask.hpp>
 #include <cudf/table/table.hpp>
-#endif
+
+#include <rmm/mr/callback_memory_resource.hpp>
+#include <rmm/mr/cuda_memory_resource.hpp>
 
 #include <gtest/gtest.h>
 #include <netinet/in.h>
@@ -276,7 +273,6 @@ std::shared_ptr<PlanNode const> replicated_semi_join(int)
   return std::make_shared<GatherNode>(join);
 }
 
-#ifdef DBCOMPILER_ENABLE_PARQUET
 /// Names the custom Parquet file that every rank of the file scenario registers.
 constexpr char const* file_variable        = "DBCOMPILER_MULTI_RANK_FILE";
 constexpr std::int32_t file_row_groups     = 10;
@@ -340,7 +336,6 @@ void load_files_out_of_order(Catalog& catalog,
   if (rank == 1) { std::swap(paths[0], paths[1]); }
   catalog.register_file_table("input", {{"value", DataType{DataType::INT32}}}, paths);
 }
-#endif
 
 /// Adds a table whose row count, which bounds the aggregate scenario's groups, differs by rank.
 void load_values_with_uneven_bound(Catalog& catalog,
@@ -490,7 +485,6 @@ Scenario scenario(std::string_view name)
                         (std::vector<std::int32_t>{0, 16, 32, 116, 132, 166}));
             }};
   }
-#ifdef DBCOMPILER_ENABLE_PARQUET
   if (name == "file_gather") {
     return {load_file,
             [](int) { return std::make_shared<GatherNode>(scan_values()); },
@@ -507,7 +501,6 @@ Scenario scenario(std::string_view name)
             {},
             "different plan"};
   }
-#endif
   if (name == "uneven_bound") {
     // Every rank's bound exceeds the groups its instances see, but the ranks resolve different
     // bounds from their own catalogs. That is the same plan, so the run must succeed.
@@ -703,14 +696,15 @@ class InProcessRank {
     runtimes_ = GPURuntime::create_group(std::span{&gpu, 1}, options, host_options);
     upstream_ = runtimes_.front()->mr();
     tracked_  = std::make_unique<rmm::mr::callback_memory_resource>(
-      [this](std::size_t bytes, cuda::stream_ref stream, void*) {
-        void* pointer = upstream_->allocate(stream, bytes, rmm::CUDA_ALLOCATION_ALIGNMENT);
+      [this](cuda::stream_ref stream, std::size_t bytes, std::size_t alignment, void*) {
+        void* pointer = upstream_->allocate(stream, bytes, alignment);
         live_.add(pointer, bytes);
         return pointer;
       },
-      [this](void* pointer, std::size_t bytes, cuda::stream_ref stream, void*) {
+      [this](
+        cuda::stream_ref stream, void* pointer, std::size_t bytes, std::size_t alignment, void*) {
         live_.remove(pointer);
-        upstream_->deallocate(stream, pointer, bytes, rmm::CUDA_ALLOCATION_ALIGNMENT);
+        upstream_->deallocate(stream, pointer, bytes, alignment);
       });
     memory_ = std::make_unique<LoopbackRemoteMemory>(*runtimes_.front()->pool_allocation(), live_);
   }
@@ -870,7 +864,6 @@ TEST_F(MultiRankTest, HashShuffleCarriesNullsAndLongStringsAcrossRanks)
 TEST_F(MultiRankTest, ReplicatedSemiJoinNumbersBroadcastChunksAlikeOnEveryRank)
 { run_scenario("semi_join", 2); }
 
-#ifdef DBCOMPILER_ENABLE_PARQUET
 TEST_F(MultiRankTest, EachRankScansItsShareOfTheRowGroups)
 {
   std::filesystem::path const directory =
@@ -884,7 +877,6 @@ TEST_F(MultiRankTest, EachRankScansItsShareOfTheRowGroups)
   ranks_.clear();
   std::filesystem::remove_all(directory);
 }
-#endif
 
 TEST_F(MultiRankTest, PublicationsOutliveRemoteReadsUntilTheConsumingStageEnds)
 {
@@ -1370,7 +1362,6 @@ INSTANTIATE_TEST_SUITE_P(Scenarios,
                                            "uneven_bound",
                                            "scan_mismatch"));
 
-#ifdef DBCOMPILER_ENABLE_PARQUET
 TEST(MultiRankProcessFileTest, TwoProcessesScanTheirShareOfOneFile)
 {
   std::filesystem::path const directory =
@@ -1396,7 +1387,6 @@ TEST(MultiRankProcessFileTest, RanksThatRegisterFilesInAnotherOrderFailAtTheFirs
             (std::vector<std::optional<int>>{0, 0}));
   std::filesystem::remove_all(directory);
 }
-#endif
 
 #endif
 

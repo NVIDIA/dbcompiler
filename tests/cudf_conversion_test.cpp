@@ -23,6 +23,7 @@
 #include <rmm/device_buffer.hpp>
 #include <rmm/mr/per_device_resource.hpp>
 
+#include <cuda/buffer>
 #include <cuda/stream_ref>
 #include <cuda_runtime.h>
 
@@ -32,6 +33,7 @@
 #include <cstring>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -93,18 +95,12 @@ std::unique_ptr<dbcompiler::Column> make_column(DataType type,
     type, static_cast<SizeType>(data.size()), dbcompiler::Buffer{std::move(data_buf)});
 }
 
-template <typename T>
-std::unique_ptr<cudf::column> make_cudf_column_with_nulls(cudf::data_type cudf_type,
-                                                          std::vector<T> const& data,
-                                                          std::vector<bool> const& valid)
+std::pair<cuda::device_buffer<cudf::bitmask_type>, cudf::size_type> make_cudf_null_mask(
+  std::vector<bool> const& valid, cuda::stream_ref stream)
 {
-  auto const num_rows = static_cast<cudf::size_type>(data.size());
-  auto data_buf       = rmm::device_buffer(
-    data.data(), data.size() * sizeof(T), cuda::stream_ref{cudaStream_t{nullptr}});
-
+  auto const num_rows = static_cast<cudf::size_type>(valid.size());
+  std::vector<cudf::bitmask_type> h_bitmask(cudf::bitmask_allocation_size_words(num_rows), 0);
   cudf::size_type null_count = 0;
-  auto const num_words       = (num_rows + 31) / 32;
-  std::vector<cudf::bitmask_type> h_bitmask(num_words, 0);
   for (cudf::size_type row_idx = 0; row_idx < num_rows; ++row_idx) {
     if (valid[row_idx]) {
       h_bitmask[row_idx / 32] |= (cudf::bitmask_type{1} << (row_idx % 32));
@@ -112,10 +108,21 @@ std::unique_ptr<cudf::column> make_cudf_column_with_nulls(cudf::data_type cudf_t
       ++null_count;
     }
   }
-  auto bitmask_buf = rmm::device_buffer(h_bitmask.data(),
-                                        h_bitmask.size() * sizeof(cudf::bitmask_type),
-                                        cuda::stream_ref{cudaStream_t{nullptr}});
+  cuda::device_buffer<cudf::bitmask_type> mask{
+    stream, cudf::get_current_device_resource_ref(), h_bitmask};
+  stream.sync();
+  return {std::move(mask), null_count};
+}
 
+template <typename T>
+std::unique_ptr<cudf::column> make_cudf_column_with_nulls(cudf::data_type cudf_type,
+                                                          std::vector<T> const& data,
+                                                          std::vector<bool> const& valid)
+{
+  cuda::stream_ref const stream{cudaStream_t{nullptr}};
+  auto const num_rows = static_cast<cudf::size_type>(data.size());
+  rmm::device_buffer data_buf{data.data(), data.size() * sizeof(T), stream};
+  auto [bitmask_buf, null_count] = make_cudf_null_mask(valid, stream);
   return std::make_unique<cudf::column>(
     cudf_type, num_rows, std::move(data_buf), std::move(bitmask_buf), null_count);
 }
@@ -124,13 +131,14 @@ template <typename T>
 std::unique_ptr<cudf::column> make_cudf_column(cudf::data_type cudf_type,
                                                std::vector<T> const& data)
 {
-  auto data_buf = rmm::device_buffer(
-    data.data(), data.size() * sizeof(T), cuda::stream_ref{cudaStream_t{nullptr}});
-  return std::make_unique<cudf::column>(cudf_type,
-                                        static_cast<cudf::size_type>(data.size()),
-                                        std::move(data_buf),
-                                        rmm::device_buffer{},
-                                        0);
+  cuda::stream_ref const stream{cudaStream_t{nullptr}};
+  rmm::device_buffer data_buf{data.data(), data.size() * sizeof(T), stream};
+  return std::make_unique<cudf::column>(
+    cudf_type,
+    static_cast<cudf::size_type>(data.size()),
+    std::move(data_buf),
+    cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream),
+    0);
 }
 
 }  // namespace
@@ -285,6 +293,19 @@ TEST_F(CudfConversionTest, ToCudfAllNull)
   auto cudf_table     = dbcompiler::to_cudf(std::move(table), stream, mr());
   auto const col_view = cudf_table->view().column(0);
   EXPECT_EQ(col_view.null_count(), 3);
+}
+
+TEST_F(CudfConversionTest, ToCudfPreservesAnAllValidMask)
+{
+  std::vector<std::unique_ptr<dbcompiler::Column>> columns;
+  columns.push_back(
+    make_nullable_column<int32_t>(DataType{DataType::INT32, true}, {10, 20}, {1, 1}, stream));
+  auto table = std::make_unique<dbcompiler::Table>(2, std::move(columns));
+
+  auto cudf_table                = dbcompiler::to_cudf(std::move(table), stream, mr());
+  cudf::column_view const column = cudf_table->view().column(0);
+  EXPECT_TRUE(column.nullable());
+  EXPECT_EQ(column.null_count(), 0);
 }
 
 TEST_F(CudfConversionTest, FromCudfInt32WithNulls)
@@ -599,7 +620,7 @@ template <typename OffsetType>
 std::unique_ptr<cudf::column> make_cudf_strings_column_with_offsets(
   std::vector<std::string> const& strings,
   cudf::type_id offsets_type,
-  std::vector<bool> const* valid = nullptr)
+  std::vector<bool> const& valid = {})
 {
   auto const num_rows = static_cast<cudf::size_type>(strings.size());
 
@@ -614,38 +635,22 @@ std::unique_ptr<cudf::column> make_cudf_strings_column_with_offsets(
                 strings[row_idx].size());
   }
 
-  auto offsets_buf = rmm::device_buffer(h_offsets.data(),
-                                        h_offsets.size() * sizeof(OffsetType),
-                                        cuda::stream_ref{cudaStream_t{nullptr}});
-  auto chars_buf =
-    rmm::device_buffer(h_chars.data(), h_chars.size(), cuda::stream_ref{cudaStream_t{nullptr}});
-
-  auto offsets_col = std::make_unique<cudf::column>(
-    cudf::data_type{offsets_type}, num_rows + 1, std::move(offsets_buf), rmm::device_buffer{}, 0);
-
-  cudf::size_type null_count = 0;
-  rmm::device_buffer null_mask{};
-  if (valid != nullptr) {
-    auto const num_words = (num_rows + 31) / 32;
-    std::vector<cudf::bitmask_type> h_bitmask(num_words, 0);
-    for (cudf::size_type row_idx = 0; row_idx < num_rows; ++row_idx) {
-      if ((*valid)[row_idx]) {
-        h_bitmask[row_idx / 32] |= (cudf::bitmask_type{1} << (row_idx % 32));
-      } else {
-        ++null_count;
-      }
-    }
-    null_mask = rmm::device_buffer(h_bitmask.data(),
-                                   h_bitmask.size() * sizeof(cudf::bitmask_type),
-                                   cuda::stream_ref{cudaStream_t{nullptr}});
-  }
-
+  cuda::stream_ref const stream{cudaStream_t{nullptr}};
+  rmm::device_buffer offsets_buf{h_offsets.data(), h_offsets.size() * sizeof(OffsetType), stream};
+  rmm::device_buffer chars_buf{h_chars.data(), h_chars.size(), stream};
+  auto offsets_col =
+    std::make_unique<cudf::column>(cudf::data_type{offsets_type},
+                                   num_rows + 1,
+                                   std::move(offsets_buf),
+                                   cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream),
+                                   0);
+  auto [null_mask, null_count] = make_cudf_null_mask(valid, stream);
   return cudf::make_strings_column(
     num_rows, std::move(offsets_col), std::move(chars_buf), null_count, std::move(null_mask));
 }
 
 std::unique_ptr<cudf::column> make_cudf_strings_column(std::vector<std::string> const& strings,
-                                                       std::vector<bool> const* valid = nullptr)
+                                                       std::vector<bool> const& valid = {})
 { return make_cudf_strings_column_with_offsets<int32_t>(strings, cudf::type_id::INT32, valid); }
 
 }  // namespace
@@ -671,6 +676,7 @@ TEST_F(CudfConversionTest, RoundTripStringsNoNulls)
   auto const& cudf_view = cudf_again->view();
   EXPECT_EQ(cudf_view.column(0).type().id(), cudf::type_id::STRING);
   EXPECT_EQ(cudf_view.column(0).size(), static_cast<cudf::size_type>(num_rows));
+  EXPECT_FALSE(cudf_view.column(0).nullable());
   EXPECT_EQ(cudf_view.column(0).null_count(), 0);
 
   // Verify roundtripped chars match original.
@@ -735,7 +741,7 @@ TEST_F(CudfConversionTest, RoundTripStringsWithNulls)
   auto const num_rows              = static_cast<SizeType>(strings.size());
 
   std::vector<std::unique_ptr<cudf::column>> cudf_cols;
-  cudf_cols.push_back(make_cudf_strings_column(strings, &valid));
+  cudf_cols.push_back(make_cudf_strings_column(strings, valid));
   auto cudf_table = std::make_unique<cudf::table>(std::move(cudf_cols));
 
   auto dbc_table  = dbcompiler::from_cudf(std::move(cudf_table), stream, mr());
@@ -759,6 +765,31 @@ TEST_F(CudfConversionTest, RoundTripStringsWithNulls)
   EXPECT_EQ(cudf_again->view().column(0).null_count(), 2);
 }
 
+TEST_F(CudfConversionTest, StringExportAcceptsAnUnpaddedNullMask)
+{
+  auto column = dbcompiler::test::make_string_column({"a", "", "a longer string"}, stream, mr());
+  SizeType const num_rows             = column->num_rows();
+  auto contents                       = column->release();
+  cudf::bitmask_type const valid_bits = 0b101;
+  auto mask = std::make_unique<rmm::device_buffer>(&valid_bits, sizeof(valid_bits), stream, mr());
+
+  auto result =
+    dbcompiler::convert_dbcompiler_string_to_cudf_column(num_rows,
+                                                         contents.data.slot(0).buffer.release(),
+                                                         contents.varlen.release(),
+                                                         std::move(mask),
+                                                         1,
+                                                         stream,
+                                                         mr());
+  ASSERT_EQ(result->null_count(), 1);
+  auto buffers = result->release();
+  ASSERT_EQ(buffers.null_mask->size(), cudf::bitmask_allocation_size_words(num_rows));
+  cudf::bitmask_type result_bits;
+  DBCOMPILER_CUDA_TRY(cudaMemcpy(
+    &result_bits, buffers.null_mask->data(), sizeof(result_bits), cudaMemcpyDeviceToHost));
+  EXPECT_EQ(result_bits, valid_bits);
+}
+
 TEST_F(CudfConversionTest, ToCudfCopiesNonOwningStringBuffers)
 {
   std::vector<std::string> strings = {"alpha", "beta_long_string_value", "", "delta"};
@@ -766,7 +797,7 @@ TEST_F(CudfConversionTest, ToCudfCopiesNonOwningStringBuffers)
   auto const num_rows              = static_cast<SizeType>(strings.size());
 
   std::vector<std::unique_ptr<cudf::column>> cudf_cols;
-  cudf_cols.push_back(make_cudf_strings_column(strings, &valid));
+  cudf_cols.push_back(make_cudf_strings_column(strings, valid));
   auto cudf_table = std::make_unique<cudf::table>(std::move(cudf_cols));
   auto dbc_table  = dbcompiler::from_cudf(std::move(cudf_table), stream, mr());
   auto table_view = dbc_table->view();

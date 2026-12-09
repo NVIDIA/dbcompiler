@@ -19,6 +19,7 @@
 
 #include <cudf/column/column_factories.hpp>
 #include <cudf/io/parquet.hpp>
+#include <cudf/null_mask.hpp>
 #include <cudf/table/table.hpp>
 
 #include <rmm/device_buffer.hpp>
@@ -120,10 +121,14 @@ void write_standard_string_parquet(std::string const& path,
     std::make_unique<cudf::column>(cudf::data_type{cudf::type_id::INT32},
                                    num_rows + 1,
                                    std::move(offsets_buffer),
-                                   rmm::device_buffer{},
+                                   cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream),
                                    0);
-  std::unique_ptr<cudf::column> column = cudf::make_strings_column(
-    num_rows, std::move(offsets_column), std::move(chars_buffer), 0, rmm::device_buffer{});
+  std::unique_ptr<cudf::column> column =
+    cudf::make_strings_column(num_rows,
+                              std::move(offsets_column),
+                              std::move(chars_buffer),
+                              0,
+                              cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream));
   stream.sync();
 
   std::vector<std::unique_ptr<cudf::column>> columns;

@@ -220,33 +220,31 @@ add_executable(driver_test driver_test.cpp)
 target_link_libraries(driver_test PRIVATE dbcompiler compile_utilities GTest::gtest_main)
 gtest_discover_tests(driver_test WORKING_DIRECTORY ${CMAKE_RUNTIME_OUTPUT_DIRECTORY})
 
-if(DBCOMPILER_ENABLE_PARQUET)
-  add_executable(driver_parquet_test driver_parquet_test.cpp)
-  target_link_libraries(driver_parquet_test PRIVATE dbcompiler compile_utilities GTest::gtest_main)
-  target_compile_definitions(driver_parquet_test PRIVATE
-    DBCOMPILER_PARQUET_WRITER_PATH="$<TARGET_FILE:parquet_writer>")
-  add_dependencies(driver_parquet_test parquet_writer)
-  gtest_discover_tests(driver_parquet_test WORKING_DIRECTORY ${CMAKE_RUNTIME_OUTPUT_DIRECTORY})
+add_executable(driver_parquet_test driver_parquet_test.cpp)
+target_link_libraries(driver_parquet_test PRIVATE dbcompiler compile_utilities GTest::gtest_main)
+target_compile_definitions(driver_parquet_test PRIVATE
+  DBCOMPILER_PARQUET_WRITER_PATH="$<TARGET_FILE:parquet_writer>")
+add_dependencies(driver_parquet_test parquet_writer)
+gtest_discover_tests(driver_parquet_test WORKING_DIRECTORY ${CMAKE_RUNTIME_OUTPUT_DIRECTORY})
 
-  # Drives the vanilla Parquet chunk encoder through the GPU page decoders, then converts a table
-  # with parquet_writer and checks the file with cuDF, with thrift, with the Parquet scan, and,
-  # when the Python interpreter has pyarrow and DuckDB, with scripts/check_vanilla_parquet.py.
-  add_executable(vanilla_parquet_test vanilla_parquet_test.cpp)
-  target_include_directories(vanilla_parquet_test SYSTEM PRIVATE "${thrift_gen_dir}")
-  target_link_libraries(vanilla_parquet_test
-    PRIVATE dbcompiler thrift::thrift Snappy::snappy GTest::gtest_main)
+# Drives the vanilla Parquet chunk encoder through the GPU page decoders, then converts a table
+# with parquet_writer and checks the file with cuDF, with thrift, with the Parquet scan, and,
+# when the Python interpreter has pyarrow and DuckDB, with scripts/check_vanilla_parquet.py.
+add_executable(vanilla_parquet_test vanilla_parquet_test.cpp)
+target_include_directories(vanilla_parquet_test SYSTEM PRIVATE "${thrift_gen_dir}")
+target_link_libraries(vanilla_parquet_test
+  PRIVATE dbcompiler thrift::thrift Snappy::snappy GTest::gtest_main)
+target_compile_definitions(vanilla_parquet_test PRIVATE
+  DBCOMPILER_PARQUET_WRITER_PATH="$<TARGET_FILE:parquet_writer>"
+  DBCOMPILER_VANILLA_CHECK_SCRIPT="${PROJECT_SOURCE_DIR}/scripts/check_vanilla_parquet.py")
+find_package(Python3 COMPONENTS Interpreter)
+if(Python3_Interpreter_FOUND)
   target_compile_definitions(vanilla_parquet_test PRIVATE
-    DBCOMPILER_PARQUET_WRITER_PATH="$<TARGET_FILE:parquet_writer>"
-    DBCOMPILER_VANILLA_CHECK_SCRIPT="${PROJECT_SOURCE_DIR}/scripts/check_vanilla_parquet.py")
-  find_package(Python3 COMPONENTS Interpreter)
-  if(Python3_Interpreter_FOUND)
-    target_compile_definitions(vanilla_parquet_test PRIVATE
-      DBCOMPILER_PYTHON_PATH="${Python3_EXECUTABLE}")
-  endif()
-  add_dependencies(vanilla_parquet_test parquet_writer)
-  gtest_discover_tests(vanilla_parquet_test
-    WORKING_DIRECTORY ${CMAKE_RUNTIME_OUTPUT_DIRECTORY})
+    DBCOMPILER_PYTHON_PATH="${Python3_EXECUTABLE}")
 endif()
+add_dependencies(vanilla_parquet_test parquet_writer)
+gtest_discover_tests(vanilla_parquet_test
+  WORKING_DIRECTORY ${CMAKE_RUNTIME_OUTPUT_DIRECTORY})
 
 add_executable(driver_join_test driver_join_test.cpp)
 target_link_libraries(driver_join_test PRIVATE dbcompiler compile_utilities GTest::gtest_main)
@@ -314,12 +312,10 @@ gtest_discover_tests(cluster_test WORKING_DIRECTORY ${CMAKE_RUNTIME_OUTPUT_DIREC
 # Forms clusters inside one process, and across processes with NIXL or CUDA FABRIC mappings.
 add_executable(multi_rank_test multi_rank_test.cpp)
 target_link_libraries(multi_rank_test PRIVATE dbcompiler GTest::gtest_main)
-if(DBCOMPILER_ENABLE_PARQUET)
-  # The file scenario converts its input with parquet_writer.
-  target_compile_definitions(multi_rank_test PRIVATE
-    DBCOMPILER_PARQUET_WRITER_PATH="$<TARGET_FILE:parquet_writer>")
-  add_dependencies(multi_rank_test parquet_writer)
-endif()
+# The file scenario converts its input with parquet_writer.
+target_compile_definitions(multi_rank_test PRIVATE
+  DBCOMPILER_PARQUET_WRITER_PATH="$<TARGET_FILE:parquet_writer>")
+add_dependencies(multi_rank_test parquet_writer)
 gtest_discover_tests(multi_rank_test WORKING_DIRECTORY ${CMAKE_RUNTIME_OUTPUT_DIRECTORY})
 
 if(DBCOMPILER_ENABLE_NIXL)

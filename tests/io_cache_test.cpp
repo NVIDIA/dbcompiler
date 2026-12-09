@@ -60,7 +60,6 @@ class PatternFile {
   std::string path_;
 };
 
-#ifdef DBCOMPILER_ENABLE_PARQUET
 class BytesFile {
  public:
   explicit BytesFile(std::vector<std::uint8_t> const& contents)
@@ -113,7 +112,6 @@ std::vector<std::uint8_t> minimal_column_chunk()
   std::memcpy(bytes.data() + body_offset + 2, &payload_pad, sizeof(payload_pad));
   return bytes;
 }
-#endif
 
 void expect_pattern(CachedColumnChunkHandle const& chunk, std::int64_t offset, std::size_t bytes)
 {
@@ -423,7 +421,6 @@ TEST(IOCacheTest, DeduplicatesConcurrentLoads)
   EXPECT_EQ(stats.num_entries, 1u);
 }
 
-#ifdef DBCOMPILER_ENABLE_PARQUET
 TEST(IOCacheTest, MemoizesChunkLayout)
 {
   std::vector<std::uint8_t> const bytes = minimal_column_chunk();
@@ -440,16 +437,5 @@ TEST(IOCacheTest, MemoizesChunkLayout)
   EXPECT_EQ(first->data_pages[0].info.kind, dbcompiler::io::CustomParquetPageKind::data);
   EXPECT_EQ(first->data_pages[0].blocks.size(), 1);
 }
-#else
-TEST(IOCacheTest, RejectsChunkLayoutWithoutParquetSupport)
-{
-  PatternFile file(4096);
-  IOCache cache(small_pool_config());
-  CachedColumnChunkHandle chunk = cache.get_chunk(file.path(), 0, 4096);
-
-  EXPECT_THROW(static_cast<void>(cache.custom_chunk_layout(chunk)),
-               dbcompiler::NotImplementedError);
-}
-#endif
 
 }  // namespace

@@ -8,7 +8,7 @@ The incorporated Apache Parquet and Apache Arrow source files are licensed under
 
 DBCompiler is released as source code under the Apache License, Version 2.0. DBCompiler releases do not include proprietary NVIDIA dependency binaries. Users obtain these dependencies separately.
 
-Building and running DBCompiler uses separately licensed NVIDIA software, including proprietary components of the CUDA Toolkit, libNVVM, NVRTC, nvJitLink, nvPTXCompiler, nvCOMP, and the NVIDIA Management Library (NVML). Enabling DBCompiler's optional Parquet support additionally requires a separate nvCOMP 6.0 package.
+Building and running DBCompiler uses separately licensed NVIDIA software, including proprietary components of the CUDA Toolkit, libNVVM, NVRTC, nvJitLink, nvPTXCompiler, nvCOMP, and the NVIDIA Management Library (NVML).
 
 These proprietary components are outside the scope of DBCompiler's Apache-2.0 license and remain subject to their separate license agreements. DBCompiler's Apache-2.0 license grants no rights to these proprietary components. Their use is governed by the license terms accompanying the respective dependency versions.
 

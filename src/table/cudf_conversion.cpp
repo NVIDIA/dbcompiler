@@ -12,6 +12,8 @@
 
 #include <cudf/column/column.hpp>
 #include <cudf/column/column_factories.hpp>
+#include <cudf/null_mask.hpp>
+#include <cudf/transform.hpp>
 #include <cudf/types.hpp>
 #include <cudf/utilities/traits.hpp>
 
@@ -19,6 +21,7 @@
 #include <rmm/device_buffer.hpp>
 #include <rmm/resource_ref.hpp>
 
+#include <cuda/buffer>
 #include <cuda/stream_ref>
 
 #include <numeric>
@@ -120,24 +123,35 @@ std::unique_ptr<cudf::column> convert_dbcompiler_string_to_cudf_column(
   auto const* views_ptr = static_cast<unsigned long long const*>(data->data());
   auto const varlen_ptr = varlen ? static_cast<char const*>(varlen->data()) : nullptr;
 
+  auto const cudf_rows = static_cast<cudf::size_type>(num_rows);
+  cuda::device_buffer<cudf::bitmask_type> cudf_mask{stream, mr};
+  if (null_mask && !null_mask->is_empty()) {
+    // Callers may supply just the packed words. cuDF pads its allocation to an Arrow boundary.
+    std::size_t const mask_bytes = cudf::num_bitmask_words(cudf_rows) * sizeof(cudf::bitmask_type);
+    DBCOMPILER_EXPECTS(null_mask->size() >= mask_bytes, "String null mask is too small");
+    cudf_mask = cudf::create_null_mask(cudf_rows, cudf::mask_state::UNINITIALIZED, stream, mr);
+    Buffer mask_source{std::move(null_mask)};
+    DBCOMPILER_CUDA_TRY(cudaMemcpyAsync(
+      cudf_mask.data(), mask_source.data(), mask_bytes, cudaMemcpyDefault, stream.get()));
+    // The source is released when this scope ends, while the copy may still be pending. Order the
+    // release after the copy on the GPU that allocated the source, which may not be the stream's.
+    mask_source.order_release_after(stream);
+  }
+
   auto result =
     convert_string_column_to_offsets<int32_t>(views_ptr, varlen_ptr, num_rows, stream, mr);
-
   DBCOMPILER_CUDA_TRY(cudaStreamSynchronize(stream.get()));
 
   // Build offsets column (INT32, N+1 entries, no nulls).
-  auto const num_offsets = static_cast<cudf::size_type>(num_rows) + 1;
-  auto offsets_col       = std::make_unique<cudf::column>(cudf::data_type{cudf::type_id::INT32},
-                                                          num_offsets,
-                                                          std::move(*result.offsets),
-                                                          rmm::device_buffer{},
-                                                          0);
+  auto offsets_col =
+    std::make_unique<cudf::column>(cudf::data_type{cudf::type_id::INT32},
+                                   cudf_rows + 1,
+                                   std::move(*result.offsets),
+                                   cuda::device_buffer<cudf::bitmask_type>{stream, mr},
+                                   0);
 
-  return cudf::make_strings_column(static_cast<cudf::size_type>(num_rows),
-                                   std::move(offsets_col),
-                                   std::move(*result.chars),
-                                   null_count,
-                                   null_mask ? std::move(*null_mask) : rmm::device_buffer{});
+  return cudf::make_strings_column(
+    cudf_rows, std::move(offsets_col), std::move(*result.chars), null_count, std::move(cudf_mask));
 }
 
 std::unique_ptr<Table> from_cudf(std::unique_ptr<cudf::table> cudf_table,
@@ -248,8 +262,9 @@ std::unique_ptr<cudf::table> to_cudf(std::unique_ptr<Table> table,
     }
   }
 
-  auto const num_rows = table->num_rows();
-  auto columns        = table->release();
+  auto const num_rows  = table->num_rows();
+  auto const cudf_rows = static_cast<cudf::size_type>(num_rows);
+  auto columns         = table->release();
   std::vector<std::unique_ptr<cudf::column>> cudf_columns;
   cudf_columns.reserve(columns.size());
 
@@ -257,36 +272,26 @@ std::unique_ptr<cudf::table> to_cudf(std::unique_ptr<Table> table,
     bool const has_validity = columns[col_idx]->has_validity_mask();
     auto contents           = columns[col_idx]->release();
     auto const cudf_type    = dbcompiler_type_to_cudf(contents.type);
-    auto const is_string    = cudf_type.id() == cudf::type_id::STRING;
-
-    // Pack byte-per-row validity into cudf bitmask if present.
-    std::unique_ptr<rmm::device_buffer> null_mask;
-    cudf::size_type null_count = 0;
-    if (has_validity && !contents.validity.empty()) {
-      null_mask = pack_validity_to_bitmask(contents.validity.data(), num_rows, stream, mr);
-      null_count =
-        static_cast<cudf::size_type>(count_nulls(contents.validity.data(), num_rows, stream));
-    }
-
-    if (is_string) {
-      auto data_storage   = materialize_buffer(std::move(contents.data.slot(0).buffer), stream, mr);
+    auto data_storage = materialize_buffer(std::move(contents.data.slot(0).buffer), stream, mr);
+    if (cudf_type.id() == cudf::type_id::STRING) {
       auto varlen_storage = materialize_buffer(std::move(contents.varlen), stream, mr);
-      cudf_columns.push_back(convert_dbcompiler_string_to_cudf_column(num_rows,
-                                                                      std::move(data_storage),
-                                                                      std::move(varlen_storage),
-                                                                      std::move(null_mask),
-                                                                      null_count,
-                                                                      stream,
-                                                                      mr));
+      cudf_columns.push_back(convert_dbcompiler_string_to_cudf_column(
+        num_rows, std::move(data_storage), std::move(varlen_storage), nullptr, 0, stream, mr));
     } else {
-      auto data_storage = materialize_buffer(std::move(contents.data.slot(0).buffer), stream, mr);
-      auto data_buffer  = data_storage ? std::move(*data_storage) : rmm::device_buffer{};
+      auto data_buffer = data_storage ? std::move(*data_storage) : rmm::device_buffer{};
       cudf_columns.push_back(
         std::make_unique<cudf::column>(cudf_type,
-                                       static_cast<cudf::size_type>(num_rows),
+                                       cudf_rows,
                                        std::move(data_buffer),
-                                       null_mask ? std::move(*null_mask) : rmm::device_buffer{},
-                                       null_count));
+                                       cuda::device_buffer<cudf::bitmask_type>{stream, mr},
+                                       0));
+    }
+
+    if (has_validity && !contents.validity.empty()) {
+      cudf::column_view const validity{
+        cudf::data_type{cudf::type_id::BOOL8}, cudf_rows, contents.validity.data(), nullptr, 0};
+      auto [null_mask, null_count] = cudf::bools_to_mask(validity, stream, {mr, mr});
+      cudf_columns.back()->set_null_mask(std::move(*null_mask), null_count);
     }
   }
 

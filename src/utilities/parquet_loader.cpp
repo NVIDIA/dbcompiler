@@ -30,7 +30,9 @@
 #include <cudf/types.hpp>
 #include <cudf/unary.hpp>
 
-#include <rmm/device_buffer.hpp>
+#include <rmm/resource_ref.hpp>
+
+#include <cuda/buffer>
 
 #include <algorithm>
 #include <cstddef>
@@ -196,7 +198,7 @@ std::unique_ptr<cudf::table> read_chunk(ChunkDescriptor const& chunk,
       .column_names(column_names)
       .row_groups(std::move(chunk_row_groups))
       .build();
-  auto result = cudf::io::read_parquet(options, stream, mr);
+  auto result = cudf::io::read_parquet(options, stream, {mr, mr});
   return std::move(result.tbl);
 }
 
@@ -215,14 +217,14 @@ std::unique_ptr<cudf::table> cast_and_strip_columns(std::unique_ptr<cudf::table>
   for (std::size_t col_idx = 0; col_idx < columns.size(); ++col_idx) {
     auto const target_type = dbcompiler_type_to_cudf(schema[col_idx].type);
     if (columns[col_idx]->type() != target_type) {
-      columns[col_idx] = cudf::cast(columns[col_idx]->view(), target_type, stream, mr);
+      columns[col_idx] = cudf::cast(columns[col_idx]->view(), target_type, stream, {mr, mr});
     }
     if (!schema[col_idx].type.nullable() && columns[col_idx]->nullable()) {
       DBCOMPILER_EXPECTS(!columns[col_idx]->has_nulls(),
                          "load_parquet_to_catalog: parquet column has null values but the catalog "
                          "column is declared non-nullable");
       // After setting the null mask to empty, `nullable()` returns false.
-      columns[col_idx]->set_null_mask(rmm::device_buffer{}, 0);
+      columns[col_idx]->set_null_mask(cuda::device_buffer<cudf::bitmask_type>{stream, mr}, 0);
     }
   }
   return std::make_unique<cudf::table>(std::move(columns));

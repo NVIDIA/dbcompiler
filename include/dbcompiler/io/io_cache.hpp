@@ -155,7 +155,7 @@ class IOCache {
    *
    * @return The memoized layout.
    *
-   * @throw NotImplementedError when built without Parquet support.
+   * @throw LogicError if the handle is empty or belongs to another cache.
    */
   [[nodiscard]] std::shared_ptr<CustomParquetChunkLayout const> custom_chunk_layout(
     CachedColumnChunkHandle const& chunk);
@@ -167,7 +167,7 @@ class IOCache {
    *
    * @return The memoized layout.
    *
-   * @throw NotImplementedError when built without Parquet support.
+   * @throw LogicError if the handle is empty or belongs to another cache.
    */
   [[nodiscard]] std::shared_ptr<VanillaParquetChunkLayout const> vanilla_chunk_layout(
     CachedColumnChunkHandle const& chunk);

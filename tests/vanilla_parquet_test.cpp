@@ -35,6 +35,7 @@
 #include <cudf/column/column.hpp>
 #include <cudf/column/column_factories.hpp>
 #include <cudf/io/parquet.hpp>
+#include <cudf/null_mask.hpp>
 #include <cudf/strings/strings_column_view.hpp>
 #include <cudf/table/table.hpp>
 
@@ -705,14 +706,14 @@ std::unique_ptr<cudf::column> make_cudf_column(std::vector<std::string> const& s
     cudf::data_type{cudf::type_id::INT32},
     num_rows + 1,
     rmm::device_buffer(offsets.data(), offsets.size() * sizeof(std::int32_t), stream),
-    rmm::device_buffer{},
+    cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream),
     0);
   std::unique_ptr<cudf::column> column =
     cudf::make_strings_column(num_rows,
                               std::move(offsets_column),
                               rmm::device_buffer(chars.data(), chars.size(), stream),
                               0,
-                              rmm::device_buffer{});
+                              cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream));
   stream.sync();
   return column;
 }

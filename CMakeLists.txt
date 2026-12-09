@@ -35,63 +35,19 @@ add_compile_options("$<$<COMPILE_LANGUAGE:CUDA>:--nvvm-version=nvvm-latest>")
 # ##################################################################################################
 # * dependencies ----------------------------------------------------------------------------------
 
-find_package(rmm CONFIG REQUIRED)
-find_package(cudf CONFIG REQUIRED)
+find_package(rmm 26.12 CONFIG REQUIRED)
+find_package(cudf 26.12 CONFIG REQUIRED)
 find_package(CUDAToolkit REQUIRED)
 
-# Parquet support (the Parquet file scan and parquet_writer, for both of the writer's formats)
-# pulls in thrift and an out-of-tree nvCOMP 6.0 package, so it is opt-in. When it is disabled,
-# Catalog::register_file_table throws NotImplementedError. Loading ordinary Parquet into memory
-# through cuDF does not need it.
-option(DBCOMPILER_ENABLE_PARQUET
-       "Build the Parquet file scan and parquet_writer (requires thrift and DBCOMPILER_NVCOMP_ROOT)"
-       OFF)
-
-if(DBCOMPILER_ENABLE_PARQUET)
-  # Thrift supplies the TCompactProtocol used to read and write Parquet footers and page headers,
-  # plus the `thrift` compiler that generates the C++ bindings from
-  # the vendored thrift/parquet.thrift. Provides the thrift::thrift imported target and the
-  # THRIFT_COMPILER variable.
-  find_package(Thrift CONFIG REQUIRED)
-  if(NOT THRIFT_COMPILER)
-    find_program(THRIFT_COMPILER thrift REQUIRED)
-  endif()
-
-  # Google's Snappy implementation on the host for parquet_writer.
-  find_package(Snappy CONFIG REQUIRED)
-
-  # cuDF still uses nvCOMP 5. Link our nvCOMP 6 codecs statically and hide their symbols so neither
-  # version can interpose on the other's ABI. This also works when Python has already loaded cuDF.
-  # Link cuDF's shared nvCOMP dependency explicitly so its references resolve to visible v5 symbols
-  # instead of the hidden v6 definitions when the final executable or module is linked.
-  # Use a separate target because cuDF's v5 package owns the nvcomp:: namespace.
-  set(DBCOMPILER_NVCOMP_ROOT "$ENV{DBCOMPILER_NVCOMP_ROOT}" CACHE PATH
-      "nvCOMP 6.0 CUDA package directory containing include/ and lib/")
-  if(NOT DBCOMPILER_NVCOMP_ROOT)
-    message(FATAL_ERROR
-      "DBCOMPILER_ENABLE_PARQUET is ON but DBCOMPILER_NVCOMP_ROOT is not set. Pass "
-      "-DDBCOMPILER_NVCOMP_ROOT=/path/to/nvcomp-linux-x86_64-6.0.0/cuda13 (or set the "
-      "environment variable) pointing at the nvCOMP 6.0 CUDA package.")
-  endif()
-  foreach(required_file include/nvcomp/version.h include/nvcomp/cascaded.h lib/libnvcomp_static.a)
-    if(NOT EXISTS "${DBCOMPILER_NVCOMP_ROOT}/${required_file}")
-      message(FATAL_ERROR "nvCOMP 6.0 package is missing ${DBCOMPILER_NVCOMP_ROOT}/${required_file}")
-    endif()
-  endforeach()
-  file(STRINGS "${DBCOMPILER_NVCOMP_ROOT}/include/nvcomp/version.h" nvcomp_version_defines
-       REGEX "^#define NVCOMP_VER_(MAJOR|MINOR) ")
-  if(NOT "#define NVCOMP_VER_MAJOR 6" IN_LIST nvcomp_version_defines OR
-     NOT "#define NVCOMP_VER_MINOR 0" IN_LIST nvcomp_version_defines)
-    message(FATAL_ERROR "DBCOMPILER_NVCOMP_ROOT must point to an nvCOMP 6.0 CUDA package")
-  endif()
-  # cuDF links nvCOMP privately and does not export it to consumers, so find its v5 package here.
-  find_package(nvcomp 5 CONFIG REQUIRED)
-  add_library(dbcompiler_nvcomp STATIC IMPORTED)
-  set_target_properties(dbcompiler_nvcomp PROPERTIES
-    IMPORTED_LOCATION "${DBCOMPILER_NVCOMP_ROOT}/lib/libnvcomp_static.a"
-    INTERFACE_LINK_LIBRARIES "CUDA::cudart_static;nvcomp::nvcomp"
-    INTERFACE_LINK_OPTIONS "LINKER:--exclude-libs,libnvcomp_static.a")
+# Thrift generates the C++ bindings for the Parquet schema and reads and writes page headers
+# and footers using its compact protocol.
+find_package(Thrift CONFIG REQUIRED)
+if(NOT THRIFT_COMPILER)
+  find_program(THRIFT_COMPILER thrift REQUIRED)
 endif()
+find_package(Snappy CONFIG REQUIRED)
+# The custom Parquet format uses the nvCOMP 6.0 Cascaded bitstream.
+find_package(nvcomp 6.0...<6.1 CONFIG REQUIRED)
 
 # The NIXL buffer transport reads buffers that other processes have registered, for multi-node
 # execution. It is opt-in. scripts/build_nixl.sh builds NIXL from source and installs it under the
@@ -144,30 +100,17 @@ endif()
 # ##################################################################################################
 # * targets ---------------------------------------------------------------------------------------
 
-# Sources of Parquet support; empty when the feature is disabled. The corresponding public
-# headers are dependency-free and always usable.
-set(dbcompiler_parquet_sources "")
-if(DBCOMPILER_ENABLE_PARQUET)
-  # Generate the Parquet thrift C++ bindings (parquet_types.{h,cpp}) from the vendored,
-  # extended thrift definition at build time.
-  set(thrift_gen_dir "${CMAKE_CURRENT_BINARY_DIR}/thrift_gen")
-  set(thrift_input "${CMAKE_CURRENT_LIST_DIR}/thrift/parquet.thrift")
-  set(thrift_gen_sources "${thrift_gen_dir}/parquet_types.cpp")
-  set(thrift_gen_headers "${thrift_gen_dir}/parquet_types.h")
-  add_custom_command(
-    OUTPUT ${thrift_gen_sources} ${thrift_gen_headers}
-    COMMAND ${CMAKE_COMMAND} -E make_directory ${thrift_gen_dir}
-    COMMAND ${THRIFT_COMPILER} --gen cpp -out ${thrift_gen_dir} ${thrift_input}
-    DEPENDS ${thrift_input}
-    COMMENT "Generating Parquet thrift C++ bindings from ${thrift_input}"
-    VERBATIM)
-  list(APPEND dbcompiler_parquet_sources
-    ${thrift_gen_sources}
-    src/io/custom_parquet.cpp
-    src/io/parquet_metadata.cpp
-    src/io/vanilla_parquet.cpp
-    src/operator/parquet_scan/parquet_scan.cpp)
-endif()
+set(thrift_gen_dir "${CMAKE_CURRENT_BINARY_DIR}/thrift_gen")
+set(thrift_input "${CMAKE_CURRENT_LIST_DIR}/thrift/parquet.thrift")
+set(thrift_gen_sources "${thrift_gen_dir}/parquet_types.cpp")
+set(thrift_gen_headers "${thrift_gen_dir}/parquet_types.h")
+add_custom_command(
+  OUTPUT ${thrift_gen_sources} ${thrift_gen_headers}
+  COMMAND ${CMAKE_COMMAND} -E make_directory ${thrift_gen_dir}
+  COMMAND ${THRIFT_COMPILER} --gen cpp -out ${thrift_gen_dir} ${thrift_input}
+  DEPENDS ${thrift_input}
+  COMMENT "Generating Parquet thrift C++ bindings from ${thrift_input}"
+  VERBATIM)
 
 # NIXL-only sources; empty when the transport is disabled.
 set(dbcompiler_nixl_sources "")
@@ -176,7 +119,7 @@ if(DBCOMPILER_ENABLE_NIXL)
 endif()
 
 add_library(dbcompiler
-  ${dbcompiler_parquet_sources}
+  ${thrift_gen_sources}
   ${dbcompiler_nixl_sources}
   src/catalog.cpp
   src/codegen/access_plan.cpp
@@ -192,10 +135,13 @@ add_library(dbcompiler
   src/compression/linear.cu
   src/compression/materialization_plan.cpp
   src/compression/rle.cu
+  src/io/custom_parquet.cpp
   src/io/io_cache.cpp
+  src/io/parquet_metadata.cpp
   src/io/parquet_page_decode.cu
   src/io/parquet_page_encode.cpp
   src/io/read.cpp
+  src/io/vanilla_parquet.cpp
   src/ltoir_module.cpp
   src/operator/code_container.cpp
   src/operator/string_id_mapping/string_id_mapping.cpp
@@ -224,6 +170,7 @@ add_library(dbcompiler
   src/operator/exchange/exchange.cpp
   src/operator/shuffle/partition_materialization.cu
   src/operator/shuffle/shuffle.cpp
+  src/operator/parquet_scan/parquet_scan.cpp
   src/operator/project/project.cpp
   src/operator/rle_inner_join/rle_distinct_key_inner_join.cpp
   src/operator/rle_semi_join/rle_semi_join.cpp
@@ -308,28 +255,9 @@ target_compile_definitions(dbcompiler PRIVATE
 # Treat LLVM and libNVVM headers as SYSTEM so GCC suppresses diagnostics inside third-party
 # code and -Werror does not trip on issues outside our control.
 target_include_directories(dbcompiler SYSTEM PRIVATE ${LLVM_INCLUDE_DIRS} ${NVVM_INCLUDE_DIR})
-if(DBCOMPILER_ENABLE_PARQUET)
-  # PUBLIC so consumers (queries, tests) can compile their Parquet file scan code paths behind
-  # `#ifdef DBCOMPILER_ENABLE_PARQUET`.
-  target_compile_definitions(dbcompiler PUBLIC DBCOMPILER_ENABLE_PARQUET)
-  # The vendored-nvcomp headers must shadow the conda nvcomp headers that arrive through cudf's
-  # include directories: a plain -I is searched ahead of the imported targets' -isystem dirs.
-  target_include_directories(dbcompiler BEFORE PRIVATE "${DBCOMPILER_NVCOMP_ROOT}/include")
-  # The generated thrift headers are included as system headers so thrift's own codegen does not
-  # trip the project's -Wall -Werror; the generated .cpp is compiled with warnings disabled for
-  # the same reason.
-  target_include_directories(dbcompiler SYSTEM PRIVATE "${thrift_gen_dir}")
-  set_source_files_properties(${thrift_gen_sources} PROPERTIES COMPILE_OPTIONS "-w")
-  target_link_libraries(dbcompiler PRIVATE thrift::thrift dbcompiler_nvcomp Snappy::snappy)
-
-  # Companion tool that re-encodes standard parquet files into the custom or vanilla Parquet
-  # format the file scan reads, so this repo owns both sides of each format.
-  add_executable(parquet_writer src/io/parquet_writer.cpp)
-  target_include_directories(parquet_writer SYSTEM PRIVATE "${thrift_gen_dir}")
-  target_include_directories(parquet_writer BEFORE PRIVATE "${DBCOMPILER_NVCOMP_ROOT}/include")
-  target_link_libraries(parquet_writer PRIVATE dbcompiler thrift::thrift dbcompiler_nvcomp
-                                               Snappy::snappy)
-endif()
+# Thrift's generated code can trigger warnings under the project's -Wall -Werror.
+target_include_directories(dbcompiler SYSTEM PRIVATE "${thrift_gen_dir}")
+set_source_files_properties(${thrift_gen_sources} PROPERTIES COMPILE_OPTIONS "-w")
 if(DBCOMPILER_ENABLE_NIXL)
   # PUBLIC so that tests can compile their NIXL code paths behind `#ifdef DBCOMPILER_ENABLE_NIXL`.
   # NIXL's own headers stay private to the transport's source file.
@@ -343,9 +271,14 @@ endif()
 target_link_libraries(dbcompiler
   PUBLIC rmm::rmm cudf::cudf CUDA::cudart
   PRIVATE CUDA::nvrtc CUDA::cuda_driver CUDA::nvml CUDA::nvptxcompiler_static ${DBCOMPILER_LLVM_LIBS}
-          ${NVVM_LIB})
+          ${NVVM_LIB} thrift::thrift nvcomp::nvcomp Snappy::snappy)
 find_library(NVJITLINK_LIB nvJitLink HINTS ${CUDAToolkit_LIBRARY_DIR})
 target_link_libraries(dbcompiler PRIVATE ${NVJITLINK_LIB})
+
+# Convert standard Parquet files to either of the formats supported by the file scan.
+add_executable(parquet_writer src/io/parquet_writer.cpp)
+target_include_directories(parquet_writer SYSTEM PRIVATE "${thrift_gen_dir}")
+target_link_libraries(parquet_writer PRIVATE dbcompiler thrift::thrift nvcomp::nvcomp Snappy::snappy)
 
 # ##################################################################################################
 # * pre-compiled kernels ----------------------------------------------------------------------
@@ -642,9 +575,6 @@ if(DBCOMPILER_ENABLE_CPU_BACKEND)
     "-I${CMAKE_CURRENT_LIST_DIR}/include"
     -DDBCOMPILER_ENABLE_CPU_BACKEND
     "$<$<CONFIG:Release,RelWithDebInfo,MinSizeRel>:-DNDEBUG>")
-  if(DBCOMPILER_ENABLE_PARQUET)
-    list(APPEND host_kernel_common_flags -DDBCOMPILER_ENABLE_PARQUET)
-  endif()
 
   # Project headers that host kernels may include, relative to the project root. Each must be free
   # of CUDA and rmm, and so must every project header it includes. Standard library headers are

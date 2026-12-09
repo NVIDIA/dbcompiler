@@ -7,8 +7,8 @@ channels:
   - nvidia
   - conda-forge
 dependencies:
-  - libcudf=26.10
-  - librmm=26.10
+  - libcudf=26.12
+  - librmm=26.12
   - cuda-cccl
   - cuda-cudart
   - cuda-cudart-dev
@@ -24,6 +24,7 @@ dependencies:
   - sysroot_linux-64==2.28
   - clang-format
   - nvcomp
+  - libnvcomp-dev  # C++ headers and CMake target for the Parquet codecs.
   - libthrift
   - thrift-compiler
   - snappy
@@ -55,5 +56,5 @@ dependencies:
   - nanobind
   - scikit-build-core
   - ninja
-  - cudf=26.10
+  - cudf=26.12
   - pyarrow

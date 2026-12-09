@@ -16,19 +16,6 @@ ctest --test-dir build
 ctest --test-dir build -V -R FilterTest
 ```
 
-## Building with Parquet Support
-
-Parquet support builds the Parquet file scan and `parquet_writer`. Reading ordinary Parquet into memory through cuDF does not need it. Parquet support requires nvCOMP 6.0 for CUDA 13. Set `DBCOMPILER_NVCOMP_ROOT` to the package directory containing `include/` and `lib/libnvcomp_static.a`, then configure and build from the project root:
-
-```bash
-cmake -S . -B build \
-  -DDBCOMPILER_ENABLE_PARQUET=ON \
-  -DDBCOMPILER_NVCOMP_ROOT=/path/to/nvcomp_build
-cmake --build build -j
-```
-
-This also builds `build/parquet_writer`, which converts standard Parquet files to one of the two formats the Parquet scan reads. Custom Parquet, the default, is a Parquet container whose pages use dbcompiler's own encoding, so only dbcompiler can read it. Vanilla Parquet is standard Parquet that any reader opens, with page layouts that a GPU decodes in one parallel pass.
-
 ## Building with the NIXL Transport
 
 The NIXL transport reads buffers that belong to other processes and is the groundwork for multi-node execution. NIXL is not packaged for conda, so `scripts/build_nixl.sh` builds it from source against the environment's UCX and installs it into `$CONDA_PREFIX/nixl`, which is where CMake looks by default. The build takes a few minutes and needs network access to fetch NIXL:
@@ -76,7 +63,7 @@ Choose memory and scratch limits appropriate for the compute node. Large referen
 
 ## Converting a Parquet Dataset
 
-Run the conversion script from the project root after building with Parquet support. It converts all Parquet files belonging to the eight TPC-H tables while preserving file names and table subdirectories. Before conversion, it checks that all tables are present and rejects unfinished input or missing parts recorded in the generation manifest. Without a manifest, it cannot detect missing parts. The output directory must be outside the input directory. The output is custom Parquet unless you pass `--format=vanilla`.
+Run the conversion script from the project root after building `parquet_writer`. It converts all Parquet files belonging to the eight TPC-H tables while preserving file names and table subdirectories. Before conversion, it checks that all tables are present and rejects unfinished input or missing parts recorded in the generation manifest. Without a manifest, it cannot detect missing parts. The output directory must be outside the input directory. The default output uses DBCompiler's custom page encoding, which only DBCompiler can read.
 
 ```bash
 ./scripts/convert_parquet_dataset.sh /path/to/sf100_chunk1g /path/to/sf100_chunk1g_custom
@@ -84,21 +71,20 @@ Run the conversion script from the project root after building with Parquet supp
 
 Run `./build/parquet_writer` without arguments to see its full usage, including the optional data-page-size argument.
 
-To write standard Parquet in the GPU-friendly profile instead, pass `--format=vanilla`. The Parquet scan reads both formats, so either dataset works with `--input-location file`. `scripts/check_vanilla_parquet.py` compares the converted files with the source files using pyarrow, DuckDB and cuDF.
+To write standard Parquet in the GPU-friendly profile instead, pass `--format=vanilla`. Other Parquet readers can open these files. The Parquet scan reads both formats, so either dataset works with `--input-location file`. `scripts/check_vanilla_parquet.py` compares the converted files with the source files using pyarrow, DuckDB and cuDF.
 
 ```bash
 ./scripts/convert_parquet_dataset.sh /path/to/sf100_chunk1g /path/to/sf100_vanilla --format=vanilla
 python -I scripts/check_vanilla_parquet.py /path/to/sf100_chunk1g /path/to/sf100_vanilla
 ```
 
-To enable Parquet support in the Python extension, pass the same CMake options used by the C++ build:
+## Run with Python
+
+Install the Python extension from the repository root in the `dbcompiler` Conda environment.
 
 ```bash
-CMAKE_ARGS="-DDBCOMPILER_ENABLE_PARQUET=ON -DDBCOMPILER_NVCOMP_ROOT=/path/to/nvcomp_build" \
-  pip install --no-build-isolation -e .
+pip install --no-build-isolation -e .
 ```
-
-## Run with Python
 
 Python query plans live in `queries/`. The shared TPC-H runner loads the required table projections, compiles and times the selected plan, and verifies it against the reference output:
 
@@ -181,11 +167,10 @@ The check succeeds when every rank prints `cluster_check: rank N passed` and the
 
 ### Running a Query Across Ranks
 
-For multi-rank queries, the default VMM transport works with `DBCOMPILER_ENABLE_NIXL=OFF`. Build the Python extension with `DBCOMPILER_ENABLE_NIXL=ON` to use `--cluster-transport nixl`. File input requires `DBCOMPILER_ENABLE_PARQUET=ON`. The following command enables both NIXL and file input.
+Multi-rank queries use the VMM transport by default. To use `--cluster-transport nixl`, enable NIXL when building the Python extension.
 
 ```bash
-CMAKE_ARGS="-DDBCOMPILER_ENABLE_PARQUET=ON -DDBCOMPILER_NVCOMP_ROOT=/path/to/nvcomp_build -DDBCOMPILER_ENABLE_NIXL=ON" \
-  pip install --no-build-isolation -e .
+CMAKE_ARGS="-DDBCOMPILER_ENABLE_NIXL=ON" pip install --no-build-isolation -e .
 ```
 
 Every rank runs the same command, and `--cluster` makes it join the ranks that the launcher started. The runner needs the multi-gpu plans. With `--input-location file`, every node needs the same files converted by `parquet_writer` under the same path, for example on its local NVMe drive. Each rank scans only its share of the row groups, but the share depends on the number of ranks, so every node keeps the whole dataset. Only rank 0 reads the reference directory and verifies the result. `--gpus` lists the GPUs that the rank uses on each node. On nodes with several GPUs, list them all, for example `--gpus 0 1 2 3`. `--num-instances` counts across all ranks and defaults to the total GPU count, and `--num-threads` is per rank.
@@ -222,8 +207,6 @@ export UCX_CUDA_IPC_ENABLE_GET_ZCOPY=y
 Combine these settings with `--cluster --cluster-transport nixl --nixl-backends UCX --pool-kind rmm_fabric`. To verify the selected path, temporarily set `UCX_LOG_LEVEL=info UCX_PROTO_INFO=y` and look for inter-node `ucp_get` from CUDA memory into CUDA memory with `zero-copy | cuda_ipc/cuda`. Merely seeing `cuda_ipc` in the available endpoint lanes does not confirm it carries the reads. This transport selection is specific to nodes in a working NVLink/IMEX domain; omit it for ordinary RDMA clusters.
 
 With the NIXL UCX backend, each rank creates one UCX communication worker per execution thread (`--num-threads`, defaulting to the number of selected GPUs) when it joins the cluster, and every query reuses them. No separate communication-worker setting is needed.
-
-Host input reads ordinary Parquet without conversion by `parquet_writer` or enabling `DBCOMPILER_ENABLE_PARQUET`. Input stays in host memory, but decoding during loading and query intermediate results still need GPU memory. `--scan-chunk-rows` limits loading chunks by row count, with one oversized row group permitted. The runtime retains whole-stage exchange output in memory and does not implement spilling.
 
 ### Testing on One Machine
 

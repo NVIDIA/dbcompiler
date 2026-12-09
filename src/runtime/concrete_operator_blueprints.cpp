@@ -7,10 +7,8 @@
 
 #include <dbcompiler/catalog.hpp>
 #include <dbcompiler/error.hpp>
-#include <dbcompiler/operator/string_id_mapping.hpp>
-#ifdef DBCOMPILER_ENABLE_PARQUET
 #include <dbcompiler/operator/parquet_scan.hpp>
-#endif
+#include <dbcompiler/operator/string_id_mapping.hpp>
 
 #include <algorithm>
 #include <cstddef>
@@ -100,7 +98,6 @@ void TableScanBlueprint::promote_cached_buffers(SizeType column_idx,
 std::unique_ptr<Operator> TableScanBlueprint::make_operator(RunContext const& context) const
 {
   if (context.catalog->is_file_backed(table_name_)) {
-#ifdef DBCOMPILER_ENABLE_PARQUET
     DBCOMPILER_EXPECTS(context.staging_mr.has_value(),
                        "TableScanBlueprint: file-backed tables require a pinned staging resource");
     return std::make_unique<ParquetScanOperator>(context.catalog,
@@ -109,11 +106,6 @@ std::unique_ptr<Operator> TableScanBlueprint::make_operator(RunContext const& co
                                                  *context.staging_mr,
                                                  context.scan_work_queue,
                                                  context.io_cache);
-#else
-    throw NotImplementedError{
-      "TableScanBlueprint: this build does not include the Parquet file scan; "
-      "reconfigure with -DDBCOMPILER_ENABLE_PARQUET=ON"};
-#endif
   }
   if (context.input_cache != nullptr && !cached_buffer_policies_.empty()) {
     return std::make_unique<CachedTableScanOperator>(context.catalog,

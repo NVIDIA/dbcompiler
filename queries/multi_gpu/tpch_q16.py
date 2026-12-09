@@ -25,6 +25,7 @@ def build_query(builder: tpch.QueryBuilder) -> tpch.Query:
     complaints = dbc.ProjectNode(complaints, ["s_suppkey"])
 
     complaints = dbc.BroadcastNode(dbc.ReusableMaterializeNode(complaints))
+    complaints = dbc.MaterializeNode(complaints, relocate_columns=["s_suppkey"])
 
     part_scan = builder.scan("part", ["p_partkey", "p_brand", "p_type", "p_size"])
     size = part_scan.column("p_size")
@@ -86,6 +87,10 @@ def build_query(builder: tpch.QueryBuilder) -> tpch.Query:
     )
     distinct_suppliers = dbc.ShuffleNode(
         distinct_suppliers, dbc.HashPartitioner([distinct_suppliers.column("ps_suppkey")])
+    )
+    # Deduplication and string extraction revisit the received keys.
+    distinct_suppliers = dbc.MaterializeNode(
+        distinct_suppliers, relocate_columns=[*group_names, "ps_suppkey"]
     )
     distinct_suppliers = dbc.AggregationNode(
         input=distinct_suppliers,

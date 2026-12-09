@@ -22,26 +22,32 @@ namespace dbcompiler {
 class GPURuntime;
 class RemoteMemory;
 
+/** @brief Selects how an exchange consumes buffers published by another rank. */
+enum class ClusterTransport { nixl, vmm };
+
 /// How a process joins a cluster that runs queries across several nodes.
 struct ClusterRuntimeOptions {
   /**
-   * @brief NIXL backends that every rank initializes.
+   * @brief Backends to initialize for a multi-rank run using NIXL.
    *
    * "UCX" works on any machine, including two processes that share one GPU, and moves device
    * memory through the host when the network cannot reach it directly. "LIBFABRIC" reaches the
-   * full bandwidth of AWS EFA. Every rank must list the same backends, which joining checks.
+   * full bandwidth of AWS EFA. Multi-rank NIXL runs require the same backend list on every rank.
    */
   std::vector<std::string> nixl_backends{"UCX"};
   /**
    * @brief Execution threads that each run on this rank uses, including the caller.
    *
-   * Defaults to one per GPU of this rank and must provide at least that many. Runs default to
-   * this count. Joining gives UCX one communication worker per thread, so that threads read from
-   * other ranks without waiting for each other. A run with more threads still works, but its
-   * extra threads share workers. Ranks may use different counts.
+   * Defaults to one thread per GPU on this rank and must provide at least that many. Runs default
+   * to this count. Ranks may use different counts.
+   *
+   * When a multi-rank NIXL run uses the UCX backend, joining the cluster creates one UCX
+   * communication worker per configured thread. A run that uses more threads shares these workers.
    */
   std::optional<SizeType> num_threads;
   ClusterControlPlaneOptions control_plane;
+  /// VMM exposes peer FABRIC pools to consuming GPU kernels.
+  ClusterTransport transport = ClusterTransport::vmm;
 };
 
 /**
@@ -51,37 +57,41 @@ struct ClusterRuntimeOptions {
  * contributes. Every rank contributes the same number of identical GPUs.
  * CompiledQuery::execute with a cluster runs one query across all ranks: each rank runs the
  * instances on its own GPUs, the ranks meet at a barrier after every stage, and exchanges read
- * other ranks' chunks over the network with NIXL. Every rank must call execute for the same
+ * other ranks' chunks with the selected transport. Every rank must call execute for the same
  * queries in the same order, and rank 0 receives each result.
  *
  * With several ranks, creation first connects the control plane, then creates the GPU runtimes
- * and registers each GPU's whole memory pool with NIXL. The runtimes must use a fixed-size pool
- * with one address range. The ranks then exchange and load each other's NIXL metadata.
+ * with fixed-size GPU pools. Ranks exchange NIXL registration metadata or CUDA FABRIC handles
+ * according to the selected transport.
  *
  * Runs on one cluster execute one at a time, because barriers are matched by their order. After
- * any failed run the control plane stays failed, and the cluster must be joined again.
+ * any failed run the control plane stays failed, and the cluster must be joined again. A rank
+ * whose run failed also retires its GPU runtimes. Later work on them throws ClusterError.
  */
 class ClusterRuntime {
  public:
   /**
    * @brief Creates GPU runtimes and joins a cluster.
    *
-   * Automatic pools try FABRIC on every rank. If any GPU lacks support or authorization, all
-   * ranks use ordinary fixed RMM pools. No NVLink topology check is performed. Other failures,
+   * With NIXL, automatic pools try FABRIC on every rank. If any GPU lacks support or authorization,
+   * all ranks use ordinary fixed RMM pools. No NVLink topology check is performed. Other failures,
    * including out-of-memory, abort initialization. Explicit pool kinds never fall back.
-   * All ranks must call this method with the same pool kind. With a world size of one this
-   * opens no connection and needs no NIXL.
+   * Multi-rank VMM requires a FABRIC pool on every GPU. Both `automatic` and `rmm_fabric` select
+   * FABRIC, and initialization fails if it is unavailable. All ranks must request the same
+   * transport and pool kind. A single rank can use an ordinary RMM pool with either transport
+   * and skips peer connections and mappings.
    *
    * @param environment This process's rank and connection settings.
    * @param devices This rank's GPUs, in the order used for execution.
    * @param gpu_options Device memory pool and input cache settings for each GPU.
-   * @param options NIXL backends, execution threads, and control-plane timeouts.
+   * @param options Transport, NIXL backends, execution threads, and control-plane timeouts.
    * @param host_options Host memory pool settings for each CPU NUMA node.
    *
    * @throw LogicError if `options.num_threads` is less than the number of `devices`.
-   * @throw ClusterError if ranks disagree about pool kind, GPU count, GPU model, or NIXL backends,
-   *        or if the cluster cannot form.
-   * @throw NotImplementedError if the world size exceeds one and NIXL was not built in.
+   * @throw ClusterError if ranks disagree about pool kind, transport, protocol version, GPU count,
+   *        or GPU model, if a multi-rank NIXL run has different backend lists across ranks, or if
+   *        the cluster cannot form.
+   * @throw NotImplementedError if a multi-rank run selects NIXL in a build without NIXL.
    * @throw NIXLError if a backend cannot be initialized or memory cannot be registered.
    */
   [[nodiscard]] static std::unique_ptr<ClusterRuntime> create(
@@ -92,7 +102,7 @@ class ClusterRuntime {
     NumaNodeRuntimeOptions const& host_options = {});
 
   /**
-   * @brief Releases the NIXL agent and then leaves the control plane.
+   * @brief Releases peer mappings or the NIXL agent before leaving the control plane.
    *
    * Every run ends with a barrier after which no rank reads another rank's memory, so a rank may
    * leave once its last run has returned.

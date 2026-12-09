@@ -36,7 +36,8 @@ void check_nixl(nixl_status_t status, std::string const& operation)
 
 nixl_mem_t nixl_memory_type(MemoryLocation location)
 {
-  DBCOMPILER_EXPECTS(location.kind() != MemoryLocation::Kind::empty,
+  DBCOMPILER_EXPECTS(location.kind() == MemoryLocation::Kind::device ||
+                       location.kind() == MemoryLocation::Kind::host,
                      "NIXL memory requires a host or device placement");
   return location.kind() == MemoryLocation::Kind::device ? VRAM_SEG : DRAM_SEG;
 }

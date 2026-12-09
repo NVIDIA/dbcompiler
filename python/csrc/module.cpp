@@ -292,6 +292,19 @@ class Session {
   decltype(auto) abort_cluster_on_failure(Action&& action) const
   { return ::abort_cluster_on_failure(*resources_, std::forward<Action>(action)); }
 
+  /**
+   * @brief Waits for every rank to reach this barrier. A local session returns immediately.
+   */
+  void barrier() const
+  {
+    abort_cluster_on_failure([this] {
+      dbcompiler::ClusterRuntime const* const cluster = multi_node_cluster();
+      if (cluster == nullptr) { return; }
+      auto const run = cluster->acquire_run();
+      cluster->control_plane().barrier();
+    });
+  }
+
   [[nodiscard]] std::shared_ptr<dbcompiler::GPURuntime> runtime(std::optional<int> gpu = {}) const
   {
     if (!gpu.has_value()) { return resources_->runtimes.front(); }
@@ -1341,8 +1354,12 @@ NB_MODULE(_native, m)
       [](ClusterJoinRequest* self,
          dbcompiler::ClusterEnvironment environment,
          std::vector<std::string> nixl_backends,
-         std::optional<double> barrier_timeout_seconds) {
+         std::optional<double> barrier_timeout_seconds,
+         std::string const& transport) {
+        DBCOMPILER_EXPECTS(transport == "vmm" || transport == "nixl", "Invalid cluster transport");
         dbcompiler::ClusterRuntimeOptions options;
+        options.transport     = transport == "vmm" ? dbcompiler::ClusterTransport::vmm
+                                                   : dbcompiler::ClusterTransport::nixl;
         options.nixl_backends = std::move(nixl_backends);
         if (barrier_timeout_seconds.has_value()) {
           options.control_plane.barrier_timeout =
@@ -1352,7 +1369,8 @@ NB_MODULE(_native, m)
       },
       "environment"_a,
       "nixl_backends"_a,
-      "barrier_timeout_seconds"_a.none() = nb::none());
+      "barrier_timeout_seconds"_a.none() = nb::none(),
+      "transport"_a                      = "vmm");
 
   nb::class_<Session>(m, "Session")
     // A compile_threads of zero uses one compile thread per hardware thread. Joining a cluster
@@ -1375,6 +1393,16 @@ NB_MODULE(_native, m)
          "staging_pool_bytes"_a.none()    = nb::none(),
          nb::call_guard<nb::gil_scoped_release>())
     .def_prop_ro("gpus", &Session::gpus)
+    .def("barrier", &Session::barrier, nb::call_guard<nb::gil_scoped_release>())
+    .def(
+      "abort_cluster",
+      [](Session const& session, std::string const& reason) {
+        if (auto const* cluster = session.multi_node_cluster()) {
+          cluster->control_plane().abort(reason);
+        }
+      },
+      "reason"_a,
+      nb::call_guard<nb::gil_scoped_release>())
     .def(
       "cache_stats",
       [](Session& self, std::optional<int> gpu) {

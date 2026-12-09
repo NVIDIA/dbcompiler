@@ -11,6 +11,7 @@
 #include <dbcompiler/error.hpp>
 #include <dbcompiler/utilities/cuda_event.hpp>
 #include <dbcompiler/utilities/device.hpp>
+#include <dbcompiler/utilities/nvtx.hpp>
 
 #include <rmm/cuda_stream.hpp>
 #include <rmm/device_buffer.hpp>
@@ -153,11 +154,14 @@ class ClusterExchangeBackend::Impl {
     }
   }
 
-  /// A remote receiver reads each chunk into its own memory, so its chunks are prepared as for a
-  /// copying receiver.
+  /// A remote receiver borrows when its transport can map the producer's buffers.
   [[nodiscard]] LocalPublications::Route route(SizeType producer, SizeType receiver) const
   {
-    if (!placement_.is_local(receiver)) { return {ExchangeDeliveryClass::copy, true}; }
+    if (!placement_.is_local(receiver)) {
+      return {remote_memory_.supports_borrow() ? ExchangeDeliveryClass::borrow
+                                               : ExchangeDeliveryClass::copy,
+              true};
+    }
     return within_process_(producer, receiver);
   }
 
@@ -167,6 +171,12 @@ class ClusterExchangeBackend::Impl {
       throw ClusterError{"Stopped reading another rank's chunk because the cluster failed: " +
                          *failure};
     }
+  }
+
+  void write_buffer(ByteWriter& writer, void const* address, std::size_t bytes) const
+  {
+    writer.write(static_cast<std::uint64_t>(bytes));
+    if (bytes != 0) { remote_memory_.describe(address, bytes, writer.output()); }
   }
 
   /// Appends the announcement of one chunk to `outbox`. Changing the encoding needs a new
@@ -188,41 +198,34 @@ class ClusterExchangeBackend::Impl {
     writer.write(static_cast<std::uint64_t>(table.num_columns()));
     for (SizeType column_idx = 0; column_idx < table.num_columns(); ++column_idx) {
       Column const& column = *table.column(column_idx);
-      // An announcement describes each column as three plain buffers. Describing the value streams
-      // of an encoded column, or the storage that a position list indexes, is left for later.
+      // Dense announcements need only the value, validity and character buffers.
       DBCOMPILER_EXPECTS(column.data_spec().is_plain() && column.pos_list() == nullptr,
                          "Exchange " + std::to_string(chunk.exchange) + " sends column " +
                            std::to_string(column_idx) +
                            " to another node, which needs plain values without a position list",
                          NotImplementedError);
       write_type(writer, column.type());
-      std::array<std::pair<void const*, std::size_t>, buffers_per_column> const buffers{
-        std::pair{column.data(), column.data_size()},
-        std::pair{column.validity(), column.validity_size()},
-        std::pair{column.varlen(), column.varlen_size()}};
-      for (auto const& [address, bytes] : buffers) {
-        writer.write(static_cast<std::uint64_t>(bytes));
-        if (bytes == 0) { continue; }
-        try {
-          remote_memory_.describe(address, bytes, writer.output());
-        } catch (LogicError const& error) {
-          throw NotImplementedError{
-            "Exchange " + std::to_string(chunk.exchange) + " sends column " +
-            std::to_string(column_idx) +
-            " to another node, but a buffer of the column is outside the registered device "
-            "pool: " +
-            error.what()};
-        }
+      try {
+        write_buffer(writer, column.data(), column.data_size());
+        write_buffer(writer, column.validity(), column.validity_size());
+        write_buffer(writer, column.varlen(), column.varlen_size());
+      } catch (LogicError const& error) {
+        throw NotImplementedError{
+          "Exchange " + std::to_string(chunk.exchange) + " sends column " +
+          std::to_string(column_idx) +
+          " to another node, but a buffer of the column is outside the registered device pool: " +
+          error.what()};
       }
     }
-    ++outbox.count;
   }
 
   [[nodiscard]] std::vector<ClusterPayload> take_announcements()
   {
     std::vector<Outbox> outboxes(placement_.num_ranks);
     for (LocalPublications::RemoteBoundChunk const& chunk : publications_.take_remote_bound()) {
-      announce(chunk, outboxes[placement_.rank_of(chunk.receiver)]);
+      Outbox& outbox = outboxes[placement_.rank_of(chunk.receiver)];
+      announce(chunk, outbox);
+      ++outbox.count;
     }
     std::vector<ClusterPayload> payloads(placement_.num_ranks);
     for (SizeType destination = 0; destination < placement_.num_ranks; ++destination) {
@@ -262,7 +265,9 @@ class ClusterExchangeBackend::Impl {
           chunk.columns.emplace_back(AnnouncedColumn{read_type(reader), {}});
         for (AnnouncedBuffer& buffer : column.buffers) {
           buffer.bytes = reader.read<std::uint64_t>();
-          if (buffer.bytes > 0) { buffer.descriptor = remote_memory_.decode(reader.remaining()); }
+          if (buffer.bytes > 0) {
+            buffer.descriptor = remote_memory_.deserialize_descriptor(reader.remaining());
+          }
         }
       }
       inbox_[{exchange, receiver}].push_back(std::move(chunk));
@@ -304,7 +309,7 @@ class ClusterExchangeBackend::Impl {
       *this, receiver, std::move(local_chunks), std::move(remote_chunks), std::move(entries));
   }
 
-  /// Reads an announced chunk into the receiver's GPU and returns the owned copy.
+  /// Delivers a chunk in the transport's mapped or locally owned storage.
   [[nodiscard]] std::unique_ptr<Table> read(AnnouncedChunk const& chunk,
                                             SizeType receiver,
                                             std::size_t chunk_id,
@@ -313,6 +318,41 @@ class ClusterExchangeBackend::Impl {
     throw_if_cluster_failed();
     Receiver const& target = receivers_[placement_.gpu_index(receiver)];
     CUDADeviceGuard const guard{target.device};
+    std::vector<Buffer> payloads;
+    if (remote_memory_.supports_borrow()) {
+      ScopedRange range{"Borrow VMM exchange chunk"};
+      int const source_rank = placement_.rank_of(chunk.producer);
+      for (AnnouncedColumn const& column : chunk.columns) {
+        for (AnnouncedBuffer const& buffer : column.buffers) {
+          payloads.push_back(
+            buffer.bytes == 0
+              ? Buffer{}
+              : remote_memory_.borrow(*buffer.descriptor, source_rank, buffer.bytes, target.mr));
+        }
+      }
+    } else {
+      payloads = copy_payloads(chunk, target, stream);
+    }
+    std::vector<std::unique_ptr<Column>> columns;
+    columns.reserve(chunk.columns.size());
+    for (std::size_t column_idx = 0; column_idx < chunk.columns.size(); ++column_idx) {
+      std::size_t const first = column_idx * buffers_per_column;
+      columns.push_back(std::make_unique<Column>(chunk.columns[column_idx].type,
+                                                 chunk.num_rows,
+                                                 std::move(payloads[first]),
+                                                 std::move(payloads[first + 1]),
+                                                 std::move(payloads[first + 2])));
+    }
+    auto output               = std::make_unique<Table>(chunk.num_rows, std::move(columns));
+    output->source_row_range  = chunk.source_row_range;
+    output->exchange_chunk_id = chunk_id;
+    return output;
+  }
+
+  std::vector<Buffer> copy_payloads(AnnouncedChunk const& chunk,
+                                    Receiver const& target,
+                                    cuda::stream_ref stream) const
+  {
     cuda::stream_ref const receive_stream{target.stream->value()};
     MemoryLocation const location = MemoryLocation::device(target.device);
     std::vector<std::unique_ptr<rmm::device_buffer>> destinations;
@@ -340,27 +380,13 @@ class ClusterExchangeBackend::Impl {
     // writing to a destination when an exception frees them.
     remote_memory_.read(reads);
     throw_if_cluster_failed();
-    std::vector<std::unique_ptr<Column>> columns;
-    columns.reserve(chunk.columns.size());
-    for (std::size_t column_idx = 0; column_idx < chunk.columns.size(); ++column_idx) {
-      std::array<Buffer, buffers_per_column> buffers;
-      for (std::size_t buffer_idx = 0; buffer_idx < buffers_per_column; ++buffer_idx) {
-        auto& destination = destinations[column_idx * buffers_per_column + buffer_idx];
-        if (destination == nullptr) { continue; }
-        // The consuming worker's kernels are the last users, so release after them.
-        buffers[buffer_idx] = Buffer{std::move(destination)};
-        buffers[buffer_idx].set_stream(stream);
-      }
-      columns.push_back(std::make_unique<Column>(chunk.columns[column_idx].type,
-                                                 chunk.num_rows,
-                                                 std::move(buffers[0]),
-                                                 std::move(buffers[1]),
-                                                 std::move(buffers[2])));
+    std::vector<Buffer> buffers;
+    buffers.reserve(destinations.size());
+    for (auto& destination : destinations) {
+      Buffer& buffer = buffers.emplace_back(std::move(destination));
+      buffer.set_stream(stream);
     }
-    auto output               = std::make_unique<Table>(chunk.num_rows, std::move(columns));
-    output->source_row_range  = chunk.source_row_range;
-    output->exchange_chunk_id = chunk_id;
-    return output;
+    return buffers;
   }
 
   RunPlacement placement_;

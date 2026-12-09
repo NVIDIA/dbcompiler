@@ -23,15 +23,15 @@ namespace dbcompiler {
  *
  * Each rank runs one of these over its own GPUs. Receivers in the same process borrow or copy as
  * the delivery matrix says, exactly as with CUDAExchangeBackend. A receiver in another process is
- * remote. Its chunks are prepared as for a copying receiver and travel in two steps:
+ * remote. Its chunks travel in two steps:
  *
  * 1. When the producer's stage ends, the query calls take_announcements(), which announces every
  *    chunk for a remote receiver: the chunk's shape, its control metadata, and a descriptor of
  *    each buffer. The query sends the announcements with its stage barrier, and each rank passes
  *    what it received to receive_announcements().
  * 2. During the consuming stage, a worker that draws an announced chunk from its input reads the
- *    buffers into its own GPU's memory and returns the owned copy. The read runs on that worker,
- *    so the other workers of the GPU keep processing chunks meanwhile.
+ *    buffers using the selected transport. NIXL returns an owned local copy. VMM returns views
+ *    into peer pools mapped during cluster initialization.
  *
  * Every receiver orders its chunks by producer instance and then by the producer's publication
  * order, so all receivers of a broadcast see each chunk at the same position, wherever the
@@ -76,8 +76,9 @@ class ClusterExchangeBackend final : public ExchangeBackend {
    * Element r holds what this rank announces to rank r. The element for this rank is always
    * empty of announcements, because a local receiver needs none.
    *
-   * @throw NotImplementedError if such a chunk has a compressed column, a column with a position
-   *        list, or a buffer outside the registered memory.
+   * @throw NotImplementedError for a dense announcement if a column is encoded or has a position
+   *        list, or if the transport raises LogicError while describing a buffer (for example,
+   *        when the buffer is outside registered memory).
    */
   [[nodiscard]] std::vector<ClusterPayload> take_announcements();
 

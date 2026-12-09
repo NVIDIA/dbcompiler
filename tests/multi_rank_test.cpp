@@ -9,9 +9,11 @@
 // and failure propagation in every build. Builds with NIXL also run the same scenarios as separate
 // processes that share the GPU and read each other's pools through NIXL over UCX.
 
+#include "../src/runtime/cluster_exchange.hpp"
 #include "../src/runtime/plan_lowering.hpp"
 #include "../src/runtime/query_execution.hpp"
 #include "../src/runtime/remote_memory.hpp"
+#include "../src/runtime/stage_completion.hpp"
 #include "../src/runtime/stage_schedule.hpp"
 #include "child_test_process.hpp"
 #include "test_utils.hpp"
@@ -30,7 +32,9 @@
 #include <dbcompiler/runtime/driver.hpp>
 #include <dbcompiler/runtime/gpu_runtime.hpp>
 #include <dbcompiler/runtime/jit_compile_service.hpp>
+#include <dbcompiler/runtime/thp_host_memory_resource.hpp>
 #include <dbcompiler/utilities/device.hpp>
+#include <dbcompiler/utilities/helper.hpp>
 #include <dbcompiler/utilities/parquet_loader.hpp>
 
 #include <rmm/aligned.hpp>
@@ -76,6 +80,12 @@ using namespace std::chrono_literals;
 
 constexpr GPUDeviceId gpu{0};
 constexpr std::size_t pool_bytes = std::size_t{256} << 20;
+
+NumaNodeRuntimeOptions test_host_options()
+{
+  std::size_t const bytes = std::max(pool_bytes, THPHostMemoryResource{}.huge_page_size());
+  return {.host_pool_bytes = bytes, .staging_pool_bytes = bytes};
+}
 
 // ------------------------------------------------------------------------------------------------
 // Scenarios shared by the in-process and the multi-process tests.
@@ -643,7 +653,7 @@ class LoopbackRemoteMemory final : public RemoteMemory {
     output.insert(output.end(), encoded.begin(), encoded.end());
   }
 
-  std::shared_ptr<RemoteBufferDescriptor const> decode(
+  std::shared_ptr<RemoteBufferDescriptor const> deserialize_descriptor(
     std::span<std::byte const>& input) const override
   {
     std::array<std::uint64_t, 2> fields{};
@@ -686,11 +696,10 @@ class InProcessRank {
   explicit InProcessRank(LiveAllocations& live) : live_{live}
   {
     GPURuntimeOptions options;
-    options.pool_kind                    = DevicePoolKind::rmm;
-    options.pool_bytes                   = pool_bytes;
-    options.device_cache_percent_of_pool = 0;
-    NumaNodeRuntimeOptions const host_options{.host_pool_bytes    = std::size_t{1} << 28,
-                                              .staging_pool_bytes = std::size_t{1} << 28};
+    options.pool_kind                         = DevicePoolKind::rmm;
+    options.pool_bytes                        = pool_bytes;
+    options.device_cache_percent_of_pool      = 0;
+    NumaNodeRuntimeOptions const host_options = test_host_options();
     runtimes_ = GPURuntime::create_group(std::span{&gpu, 1}, options, host_options);
     upstream_ = runtimes_.front()->mr();
     tracked_  = std::make_unique<rmm::mr::callback_memory_resource>(
@@ -1057,9 +1066,77 @@ TEST_F(MultiNodeDictionaryTest, RejectsConversionsBetweenStringsAndDictionaryIds
 // ------------------------------------------------------------------------------------------------
 // Ranks in separate processes, reading each other's memory through NIXL.
 
-#ifdef DBCOMPILER_ENABLE_NIXL
-
 constexpr char const* scenario_variable = "DBCOMPILER_MULTI_RANK_SCENARIO";
+
+// Both ranks publish a string slice. Only a slice that needs staging should compact its characters.
+void check_dense_vmm_string_slice(ClusterRuntime& cluster, bool registered_source)
+{
+  GPURuntime& runtime = *cluster.runtimes().front();
+  CUDADeviceGuard const guard{runtime.device()};
+  std::array const devices{runtime.device()};
+  SizeType const rank = static_cast<SizeType>(cluster.rank());
+  SizeType const peer = 1 - rank;
+  RunPlacement const placement{devices, {}, rank, 2};
+  std::array const resources{CUDAExchangeResource{runtime.device(), runtime.mr()}};
+  ClusterExchangeBackend exchange{resources,
+                                  {{ExchangeDeliveryClass::borrow}},
+                                  placement,
+                                  *cluster.remote_memory(),
+                                  cluster.control_plane()};
+  std::vector<std::string> const labels{std::string(4096, 'x'),
+                                        "second long string on rank " + std::to_string(rank),
+                                        "another long string from rank " + std::to_string(rank)};
+  rmm::mr::cuda_memory_resource outside_pool;
+  std::vector<std::unique_ptr<Column>> columns;
+  rmm::device_async_resource_ref const source_mr =
+    registered_source ? runtime.mr() : rmm::device_async_resource_ref{outside_pool};
+  columns.push_back(test::make_string_column(labels, runtime.stream(), source_mr));
+  Table const source{3, std::move(columns)};
+  StageCompletion completion;
+  std::array const receivers{rank, peer};
+  auto publication = exchange.make_publication(0, rank, receivers, completion);
+  publication->append_to(peer, source.view(1, 3, {0}), runtime.stream(), runtime.mr());
+  runtime.synchronize();
+  publication->finish();
+  completion.wait();
+  auto messages = cluster.control_plane().barrier(exchange.take_announcements());
+  exchange.receive_announcements(peer, messages[peer]);
+  auto input = exchange.make_input(0, rank);
+  auto chunk = input->next(runtime.stream());
+  ASSERT_NE(chunk, nullptr);
+  Column const* label = chunk->column(0);
+  std::size_t const expected_bytes =
+    registered_source
+      ? source.column(0)->varlen_size()
+      : align_up(labels[1].size(), std::size_t{4}) + align_up(labels[2].size(), std::size_t{4});
+  EXPECT_EQ(label->varlen_size(), expected_bytes);
+  EXPECT_EQ(test::read_strings(label, 2, runtime.stream(), runtime.mr()),
+            (std::vector<std::string>{"second long string on rank " + std::to_string(peer),
+                                      "another long string from rank " + std::to_string(peer)}));
+  // Split the peer's chunk between the two receivers and publish it again.
+  auto split = exchange.make_publication(1, rank, receivers, completion);
+  split->append_to(rank, chunk->view(0, 1, {0}), runtime.stream(), runtime.mr());
+  split->append_to(peer, chunk->view(1, 2, {0}), runtime.stream(), runtime.mr());
+  runtime.synchronize();
+  split->finish();
+  completion.wait();
+  messages = cluster.control_plane().barrier(exchange.take_announcements());
+  exchange.receive_announcements(peer, messages[peer]);
+  auto partitions = exchange.make_input(1, rank);
+  // Inputs are ordered by producer. Our own producer kept row 0 from the peer; the peer's
+  // producer sent back row 1 from our original chunk.
+  for (SizeType producer = 0; producer < 2; ++producer) {
+    auto partition = partitions->next(runtime.stream());
+    ASSERT_NE(partition, nullptr);
+    std::string const expected =
+      producer == rank ? "second long string on rank " + std::to_string(peer) : labels[2];
+    Column const* value = partition->column(0);
+    EXPECT_EQ(value->varlen_size(), align_up(expected.size(), std::size_t{4}));
+    EXPECT_EQ(test::read_strings(value, 1, runtime.stream(), runtime.mr()),
+              std::vector<std::string>{expected});
+  }
+  cluster.control_plane().barrier();
+}
 
 /// Runs one rank of a scenario. MultiRankProcessTest starts this test in one process per rank.
 TEST(MultiRankProcess, Run)
@@ -1069,11 +1146,10 @@ TEST(MultiRankProcess, Run)
   ClusterEnvironment const environment = ClusterEnvironment::from_environment();
   Scenario const selected              = scenario(name);
   GPURuntimeOptions options;
-  options.pool_kind                    = DevicePoolKind::rmm;
-  options.pool_bytes                   = pool_bytes;
-  options.device_cache_percent_of_pool = 0;
-  NumaNodeRuntimeOptions const host_options{.host_pool_bytes    = std::size_t{1} << 28,
-                                            .staging_pool_bytes = std::size_t{1} << 28};
+  options.pool_kind                         = DevicePoolKind::rmm;
+  options.pool_bytes                        = pool_bytes;
+  options.device_cache_percent_of_pool      = 0;
+  NumaNodeRuntimeOptions const host_options = test_host_options();
   std::vector<std::shared_ptr<GPURuntime>> runtimes;
   ClusterRuntimeOptions cluster_options;
   cluster_options.num_threads                     = 4;
@@ -1082,9 +1158,76 @@ TEST(MultiRankProcess, Run)
   if (std::getenv("DBCOMPILER_TEST_POOL_AUTOMATIC") != nullptr) {
     options.pool_kind = DevicePoolKind::automatic;
   }
+  bool const vmm = std::getenv("DBCOMPILER_TEST_VMM") != nullptr;
+  if (vmm) {
+    options.pool_kind = DevicePoolKind::rmm_fabric;
+  } else {
+    cluster_options.transport = ClusterTransport::nixl;
+  }
+  if (std::getenv("DBCOMPILER_TEST_TRANSPORT_MISMATCH")) {
+    cluster_options.transport =
+      environment.rank == 0 ? ClusterTransport::vmm : ClusterTransport::nixl;
+    try {
+      (void)ClusterRuntime::create(
+        environment, std::span{&gpu, 1}, options, cluster_options, host_options);
+      FAIL() << "Cluster accepted mismatched transports";
+    } catch (ClusterError const& error) {
+      std::string const message = error.what();
+      EXPECT_NE(message.find("same GPU pool kind, transport, and protocol version"),
+                std::string::npos)
+        << message;
+    }
+    return;
+  }
+  if (std::getenv("DBCOMPILER_TEST_VMM_RMM")) {
+    cluster_options.transport = ClusterTransport::vmm;
+    EXPECT_THROW((void)ClusterRuntime::create(
+                   environment, std::span{&gpu, 1}, options, cluster_options, host_options),
+                 LogicError);
+    return;
+  }
+  std::vector<GPUDeviceId> devices{gpu};
+  bool const check_vmm_buffers = std::getenv("DBCOMPILER_TEST_VMM_BUFFERS") != nullptr;
+  if (check_vmm_buffers) {
+    int count = 0;
+    DBCOMPILER_CUDA_TRY(cudaGetDeviceCount(&count));
+    if (count >= 2) { devices.push_back(GPUDeviceId{1}); }
+  }
   auto cluster =
-    ClusterRuntime::create(environment, std::span{&gpu, 1}, options, cluster_options, host_options);
+    ClusterRuntime::create(environment, devices, options, cluster_options, host_options);
   ASSERT_EQ(cluster->num_threads(), 4);
+  if (check_vmm_buffers) {
+    RemoteMemory const& memory = *cluster->remote_memory();
+    ASSERT_TRUE(memory.supports_borrow());
+    check_dense_vmm_string_slice(*cluster, /*registered_source=*/true);
+    check_dense_vmm_string_slice(*cluster, /*registered_source=*/false);
+    auto const& owner = *cluster->runtimes().back();
+    CUDADeviceGuard const owner_guard{owner.device()};
+    constexpr std::size_t source_bytes = 2 * sizeof(int);
+    rmm::device_buffer source{source_bytes, owner.stream(), owner.mr()};
+    owner.stream().sync();
+    ClusterPayload descriptor;
+    // Publish only the first value so a two-value borrow is in the pool but outside the slice.
+    memory.describe(source.data(), sizeof(int), descriptor);
+    auto messages = cluster->control_plane().barrier(
+      std::vector<ClusterPayload>(environment.world_size, descriptor));
+    int const peer = 1 - environment.rank;
+    std::span<std::byte const> bytes{messages.at(peer)};
+    auto remote = memory.deserialize_descriptor(bytes);
+    ASSERT_TRUE(bytes.empty());
+    for (auto const& receiver : cluster->runtimes()) {
+      CUDADeviceGuard const guard{receiver->device()};
+      Buffer view = memory.borrow(*remote, peer, sizeof(int), receiver->mr());
+      EXPECT_FALSE(view.owns());
+      EXPECT_EQ(view.location(), MemoryLocation::remote_device(peer, owner.device()));
+      EXPECT_THROW((void)memory.borrow(*remote, peer, source_bytes, receiver->mr()), LogicError);
+      EXPECT_THROW((void)memory.borrow(*remote, peer, SIZE_MAX, receiver->mr()), LogicError);
+      EXPECT_THROW((void)memory.borrow(*remote, environment.rank, sizeof(int), receiver->mr()),
+                   LogicError);
+    }
+    cluster->control_plane().barrier();
+    return;
+  }
   runtimes.assign(cluster->runtimes().begin(), cluster->runtimes().end());
   Catalog catalog;
   {
@@ -1109,6 +1252,12 @@ TEST(MultiRankProcess, Run)
       EXPECT_NE(std::string{error.what()}.find(selected.expected_failure), std::string::npos)
         << error.what();
     }
+    // The peer may still read chunks that the failed run freed, so no later work on this rank may
+    // reuse their memory, not even a run outside the cluster.
+    for (auto const& runtime : runtimes) {
+      EXPECT_THROW((void)runtime->acquire_execution(), ClusterError);
+    }
+    EXPECT_THROW((void)query.execute(catalog, runtimes, {.num_threads = 1}), ClusterError);
     return;
   }
   // Every run reuses the UCX workers made for the cluster's four threads. Rank 0 alone uses fewer
@@ -1156,6 +1305,49 @@ std::vector<std::optional<int>> run_processes(int world_size,
   return statuses;
 }
 
+#ifdef DBCOMPILER_ENABLE_NIXL
+TEST(MultiRankProcessPoolTest, RejectsMismatchedTransports)
+{
+  EXPECT_EQ(run_processes(2, "gather", {"DBCOMPILER_TEST_TRANSPORT_MISMATCH=1"}),
+            (std::vector<std::optional<int>>{0, 0}));
+}
+#else
+TEST(MultiRankProcessPoolTest, RejectsUnavailableNIXLBeforeConnecting)
+{
+  ClusterEnvironment environment;
+  environment.world_size     = 2;
+  environment.master_address = "localhost";
+  environment.master_port    = unused_port();
+  environment.job_token      = random_token();
+  ClusterRuntimeOptions options;
+  options.transport                       = ClusterTransport::nixl;
+  options.control_plane.bootstrap_timeout = 100ms;
+  EXPECT_THROW((void)ClusterRuntime::create(environment, std::span{&gpu, 1}, {}, options),
+               NotImplementedError);
+}
+#endif
+
+TEST(MultiRankProcessPoolTest, RejectsNonexportablePoolForVMM)
+{
+  EXPECT_EQ(run_processes(2, "gather", {"DBCOMPILER_TEST_VMM_RMM=1"}),
+            (std::vector<std::optional<int>>{0, 0}));
+}
+
+TEST(MultiRankProcessPoolTest, FabricMappingsDeliverQueryInputs)
+{
+  if (!std::getenv("DBCOMPILER_TEST_FABRIC")) {
+    GTEST_SKIP() << "Set DBCOMPILER_TEST_FABRIC=1 on an IMEX-enabled GPU";
+  }
+  ASSERT_EQ(run_processes(2, "gather", {"DBCOMPILER_TEST_VMM=1", "DBCOMPILER_TEST_VMM_BUFFERS=1"}),
+            (std::vector<std::optional<int>>{0, 0}));
+  for (std::string const name : {"hash_shuffle", "aggregate", "semi_join", "gather"}) {
+    ASSERT_EQ(run_processes(2, name, {"DBCOMPILER_TEST_VMM=1"}),
+              (std::vector<std::optional<int>>{0, 0}))
+      << name;
+  }
+}
+
+#ifdef DBCOMPILER_ENABLE_NIXL
 TEST(MultiRankProcessPoolTest, AutomaticPoolsExchangeData)
 {
   EXPECT_EQ(run_processes(2, "gather", {"DBCOMPILER_TEST_POOL_AUTOMATIC=1"}),

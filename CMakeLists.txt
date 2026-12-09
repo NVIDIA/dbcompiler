@@ -268,6 +268,7 @@ add_library(dbcompiler
   src/runtime/cluster_control_plane.cpp
   src/runtime/cluster_exchange.cpp
   src/runtime/cluster_runtime.cpp
+  src/runtime/vmm_remote_memory.cpp
   src/runtime/cuda_transport.cpp
   src/runtime/cuda_exchange.cpp
   src/runtime/local_publications.cpp

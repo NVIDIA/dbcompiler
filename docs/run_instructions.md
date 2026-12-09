@@ -118,11 +118,11 @@ python queries/tpch.py <query_number> <dataset_dir> <reference_dir> \
 
 `--gpus` selects the ordered GPU group for both loading and execution. Omitting it keeps the current CUDA device. IDs refer to the devices visible to CUDA, so `CUDA_VISIBLE_DEVICES` still filters and renumbers them when set. Host partitions rotate over the selected GPUs' nearby CPU NUMA nodes, and the runtime sets CPU affinity during loading and execution; `numactl` is not required. `--num-instances` defaults to the selected GPU count and must provide at least one instance per selected GPU. Instances map round-robin to the group, and the gathered result uses the first GPU. Reload input for each GPU group when comparing one- and two-GPU runs so scans retain local host storage.
 
-`--exchange-delivery borrow` or `copy` forces how every exchange receiver obtains chunks from every GPU, including its own. By default receivers borrow chunks in place on the same GPU and over NVLink and copy them over PCIe, as `docs/runtime.md` explains. Copying needs a plan that resolves position lists before broadcast and gather, so `--exchange-delivery copy` compiles the query with the dense exchange layout. Otherwise the selected GPUs choose the layout: dense when any two are linked only by PCIe. Neither choice changes results, only timing and memory.
+Within each rank, `--exchange-delivery borrow` or `copy` sets delivery for every GPU pair, including instances on the same GPU. The default borrows on the same GPU and over NVLink and copies over PCIe. Across ranks, VMM borrows and NIXL copies. The runner selects dense layout for `--exchange-delivery copy` so broadcast and gather resolve position lists. Multi-rank plans require the dense exchange layout. For a single rank, the default layout follows the selected GPUs’ topology.
 
 Python physical plans can use `BroadcastNode`, `ShuffleNode`, and `GatherNode` for cooperative multi-GPU joins. Hash shuffle routes equal keys to the same instance without replicating payloads. Split shuffle balances each producer's rows without using their values. `query.execute` accepts `gpus`, `num_instances`, `num_hash_partitions`, and `num_threads`; plan nodes carry no GPU IDs. See [the Python interface](python_wrapper.md) for explicit broadcast- and shuffle-join examples.
 
-`--scale-factor SF` names the dataset's TPC-H scale factor, which only Q11 depends on: its FRACTION substitution parameter is 0.0001 / SF, and the reference must be generated with the same scale factor (`scripts/gen_tpch_reference.py --scale-factor SF`).
+Use `--scale-factor SF` for the dataset and its reference (`scripts/gen_tpch_reference.py --scale-factor SF`). Q11 uses 0.0001 / SF for its FRACTION substitution parameter.
 
 `--num-threads N` sets the total execution thread budget, including the caller. It defaults to one thread per selected GPU and must provide at least that many. Increasing `--num-instances` does not create extra threads. For in-memory input, `--scan-chunk-rows N` sets the soft row limit for catalog partitions; it has no effect on file-backed input.
 
@@ -181,7 +181,7 @@ The check succeeds when every rank prints `cluster_check: rank N passed` and the
 
 ### Running a Query Across Ranks
 
-A query runs across ranks from the TPC-H runner, which needs the Python extension built with NIXL support. Parquet support is additionally required for `--input-location file`; host input reads ordinary Parquet without it. To build with support for both input paths:
+For multi-rank queries, the default VMM transport works with `DBCOMPILER_ENABLE_NIXL=OFF`. Build the Python extension with `DBCOMPILER_ENABLE_NIXL=ON` to use `--cluster-transport nixl`. File input requires `DBCOMPILER_ENABLE_PARQUET=ON`. The following command enables both NIXL and file input.
 
 ```bash
 CMAKE_ARGS="-DDBCOMPILER_ENABLE_PARQUET=ON -DDBCOMPILER_NVCOMP_ROOT=/path/to/nvcomp_build -DDBCOMPILER_ENABLE_NIXL=ON" \
@@ -194,20 +194,24 @@ This runs Q4 at scale factor 1000 on four AWS nodes with one GPU each, connected
 
 ```bash
 "${cluster_command[@]}" \
-  --env LD_PRELOAD=/lib/x86_64-linux-gnu/libibverbs.so.1:/lib/x86_64-linux-gnu/libefa.so.1 -- env -u UCX_TLS python queries/tpch.py 4 /path/to/dataset "/path/to/reference" --cluster --nixl-backends LIBFABRIC --scale-factor 1000 --plan multi-gpu --gpus 0 --num-instances 4 --input-location file --pool-percent 95 --num-threads 8
+  --env LD_PRELOAD=/lib/x86_64-linux-gnu/libibverbs.so.1:/lib/x86_64-linux-gnu/libefa.so.1 -- env -u UCX_TLS python queries/tpch.py 4 /path/to/dataset "/path/to/reference" --cluster --cluster-transport nixl --nixl-backends LIBFABRIC --scale-factor 1000 --plan multi-gpu --gpus 0 --num-instances 4 --input-location file --pool-percent 95 --num-threads 8
 ```
 
 File input reads each rank's row groups from disk on every run. The I/O cache keeps them in pinned host memory between runs, and `DBCOMPILER_IO_CACHE_BYTES` raises its budget from the default of 48 GiB per CPU NUMA node. Size it to hold the node's share of the columns that the query reads, so that runs after the first one read no files.
 
 `--nixl-backends` names the NIXL backends that every rank initializes, `UCX` by default. On AWS EFA, use `LIBFABRIC`, which needs NIXL built with `--libfabric /opt/amazon/efa`. The conda environment ships its own `libibverbs` and `libefa`, so `LD_PRELOAD` makes every rank load the system's copies, which the EFA installer's libfabric was built against. The rank on `localhost` inherits the launcher's shell environment, while the ranks reached over ssh start from a login shell. `env -u UCX_TLS` runs on every rank and removes a `UCX_TLS` that the launcher's shell exported, for example for the local testing described below. Adding `--env NIXL_LOG_LEVEL=INFO` makes NIXL log which backends it loads, which helps when ranks fail to connect.
 
-On nodes connected by InfiniBand or plain Ethernet, keep the default `UCX` backend and drop `LD_PRELOAD` and `env -u UCX_TLS`. UCX reads its own variables, such as `UCX_TLS`, which `--env UCX_TLS=...` sets on every rank. On a node whose locked-memory limit is too low for InfiniBand, `UCX_TLS=tcp,cuda_copy,cuda_ipc,self` keeps UCX off it.
+On nodes connected by InfiniBand or plain Ethernet, select `--cluster-transport nixl` with its default `UCX` backend and drop `LD_PRELOAD` and `env -u UCX_TLS`. UCX reads its own variables, such as `UCX_TLS`, which `--env UCX_TLS=...` sets on every rank. On a node whose locked-memory limit is too low for InfiniBand, `UCX_TLS=tcp,cuda_copy,cuda_ipc,self` keeps UCX off it.
 
 ### Host Input Across Ranks
 
-Use `--cluster --input-location host` to load ordinary Parquet into CPU memory before query compilation and timing. Every rank reads the same file metadata but loads only its own consecutive run of row groups, balanced by row count, so tables stored in key order keep contiguous keys on each rank. Host partitions rotate over the selected GPUs’ nearby NUMA nodes. The runner prints each rank's loaded rows, partitions, and stored bytes per table. Both `--compression plain` and `compressed` are supported by this path; cross-node exchanges deliver plain dense values, while local input retains its configured encoding. Dictionary maintenance stays rank-local, so cluster Q16 groups by string values rather than dictionary IDs.
+Use `--cluster --input-location host` to load ordinary Parquet into CPU memory before query compilation and timing. Every rank reads the same file metadata but loads only its own consecutive run of row groups, balanced by row count, so tables stored in key order keep contiguous keys on each rank. Host partitions rotate over the selected GPUs’ nearby NUMA nodes. The runner prints each rank's loaded rows, partitions, and stored bytes per table. This path supports both `--compression plain` and `compressed`. Local input retains its configured encoding. Exchanges across ranks require the dense layout. Dictionary maintenance stays rank-local, so cluster Q16 groups by string values rather than dictionary IDs.
 
-On an IMEX-enabled cluster with CUDA FABRIC support, add `--pool-kind rmm_fabric` to use a fixed RMM GPU pool backed by exportable CUDA VMM memory. The Python equivalent is `Session(..., pool_kind=DevicePoolKind.RMM_FABRIC)`. This option grants access to the selected local GPUs and registers the mapped allocation with NIXL as usual. Unsupported hardware or missing export authorization fails explicitly, without falling back to `cudaMalloc`. With `--cluster`, the default `--pool-kind automatic` tries FABRIC and coordinates a fallback to ordinary RMM on all ranks if any selected GPU lacks FABRIC capability or authorization. It does not check NVLink connectivity. OOM and other initialization errors remain errors. Explicit `--pool-kind rmm_fabric` never falls back. Without `--cluster`, the default allocator is unchanged. FABRIC-capable allocations enable a transport to use cross-node NVLink, but do not force UCX to choose that path. Check IMEX access, cross-node handle import, and UCX transport diagnostics on the allocated compute nodes before claiming NVLink transport. Host input sharding and encoding are unchanged. On the tested GB200 IMEX allocation, the following environment selects CUDA IPC for cross-node GPU reads and TCP for control traffic:
+For direct GPU reads across ranks in an IMEX-enabled NVLink domain, pass `--cluster --cluster-transport vmm` to the query or power runner. In Python use `Cluster.from_environment(transport="vmm")`. Every rank must select the same transport. VMM requires FABRIC pools and fails at startup if a participating GPU cannot map a peer pool. Multi-rank runs use dense exchange.
+
+To isolate transport cost, use the same physical plan, dense exchange layout, and `--pool-kind rmm_fabric` for both runs. Switch `--cluster-transport` between `vmm` and `nixl`. Each query plan specifies which columns to materialize for both transports.
+
+On an IMEX-enabled cluster with CUDA FABRIC support, add `--pool-kind rmm_fabric` to use a fixed RMM GPU pool backed by exportable CUDA VMM memory. The Python equivalent is `Session(..., pool_kind=DevicePoolKind.RMM_FABRIC)`. The selected local GPUs can access the pool. When using NIXL, each rank registers its pool with the transport. Unsupported hardware or missing export authorization fails explicitly, without falling back to `cudaMalloc`. With multi-rank VMM, `--pool-kind automatic` selects `rmm_fabric`, and startup fails if FABRIC is unavailable. With the NIXL transport, `--cluster --pool-kind automatic` tries FABRIC and coordinates a fallback to ordinary RMM on all ranks if any selected GPU lacks FABRIC capability or authorization. It does not check NVLink connectivity. OOM and other initialization errors remain errors. Explicit `--pool-kind rmm_fabric` never falls back. Without `--cluster`, the default allocator is unchanged. FABRIC-capable allocations enable a transport to use cross-node NVLink, but do not force UCX to choose that path. Check IMEX access, cross-node handle import, and UCX transport diagnostics on the allocated compute nodes before claiming NVLink transport. Host input sharding and encoding are unchanged. On the tested GB200 IMEX allocation, the following environment selects CUDA IPC for cross-node GPU reads and TCP for control traffic:
 
 ```bash
 export UCX_TLS=cuda_ipc,cuda_copy,tcp,self
@@ -215,11 +219,11 @@ export UCX_CUDA_IPC_ENABLE_MNNVL=y
 export UCX_CUDA_IPC_ENABLE_GET_ZCOPY=y
 ```
 
-Combine these settings with `--pool-kind rmm_fabric`. To verify the selected path, temporarily set `UCX_LOG_LEVEL=info UCX_PROTO_INFO=y` and look for inter-node `ucp_get` from CUDA memory into CUDA memory with `zero-copy | cuda_ipc/cuda`. Merely seeing `cuda_ipc` in the available endpoint lanes does not confirm it carries the reads. This transport selection is specific to nodes in a working NVLink/IMEX domain; omit it for ordinary RDMA clusters.
+Combine these settings with `--cluster --cluster-transport nixl --nixl-backends UCX --pool-kind rmm_fabric`. To verify the selected path, temporarily set `UCX_LOG_LEVEL=info UCX_PROTO_INFO=y` and look for inter-node `ucp_get` from CUDA memory into CUDA memory with `zero-copy | cuda_ipc/cuda`. Merely seeing `cuda_ipc` in the available endpoint lanes does not confirm it carries the reads. This transport selection is specific to nodes in a working NVLink/IMEX domain; omit it for ordinary RDMA clusters.
 
-Each rank creates one UCX communication worker per execution thread (`--num-threads`, defaulting to the number of selected GPUs) when it joins the cluster, and every query reuses them. No separate communication-worker setting is needed.
+With the NIXL UCX backend, each rank creates one UCX communication worker per execution thread (`--num-threads`, defaulting to the number of selected GPUs) when it joins the cluster, and every query reuses them. No separate communication-worker setting is needed.
 
-Build the Python extension with `DBCOMPILER_ENABLE_NIXL=ON`. Host input does not require conversion by `parquet_writer` or `DBCOMPILER_ENABLE_PARQUET`. Input stays in host memory, but decoding during loading and query intermediate results still need GPU memory. `--scan-chunk-rows` limits loading chunks by row count, with one oversized row group permitted. Whole-stage exchange output is retained; spilling is not implemented.
+Host input reads ordinary Parquet without conversion by `parquet_writer` or enabling `DBCOMPILER_ENABLE_PARQUET`. Input stays in host memory, but decoding during loading and query intermediate results still need GPU memory. `--scan-chunk-rows` limits loading chunks by row count, with one oversized row group permitted. The runtime retains whole-stage exchange output in memory and does not implement spilling.
 
 ### Testing on One Machine
 
@@ -229,5 +233,5 @@ For development, listing `localhost` more than once runs several ranks on one ma
 scripts/launch_cluster.py --hosts localhost,localhost --env DBCOMPILER_IO_CACHE_BYTES=12G -- \
   python queries/tpch.py 4 /path/to/dataset /path/to/reference \
   --scale-factor 100 --plan multi-gpu --gpus 0 --input-location file \
-  --cluster --pool-percent 40 --num-threads 8
+  --cluster --cluster-transport nixl --pool-percent 40 --num-threads 8
 ```

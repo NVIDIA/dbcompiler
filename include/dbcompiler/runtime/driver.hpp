@@ -61,11 +61,10 @@ struct ExecuteOptions {
   std::optional<SizeType> num_instances;
   /// Hash partition count for exchange routing. Defaults to the parallel instance count.
   std::optional<SizeType> num_hash_partitions;
-  /// How exchange receivers obtain chunks published on a GPU. A query compiled with the preserve
-  /// exchange layout always borrows. For a dense query, a receiver by default borrows chunks from
-  /// its own GPU and from GPUs connected to it by NVLink, and copies chunks from GPUs connected
-  /// only by PCIe. Setting this applies one class to every pair of GPUs, including a receiver on
-  /// the producer's own GPU. Requesting copy for a preserve query throws NotImplementedError.
+  /// Controls delivery between GPUs within one rank, including a GPU receiving its own chunks.
+  /// Dense plans default to borrowing on the same GPU and over NVLink and copying over PCIe.
+  /// Preserve plans always borrow. Requesting copy for a preserve plan throws NotImplementedError.
+  /// Across ranks, the transport determines delivery: VMM borrows and NIXL copies.
   std::optional<ExchangeDeliveryClass> exchange_delivery;
 };
 
@@ -83,7 +82,7 @@ struct CompileOptions {
   /**
    * @brief Compiles the plan for runs that span several nodes.
    *
-   * Receivers on another node always copy chunks, so such a plan has the dense exchange layout.
+   * Multi-node plans require the dense exchange layout.
    * Lowering also rejects any dependency between a single pipeline and a parallel pipeline that
    * does not go through an exchange. A single pipeline runs only on the first node, a parallel
    * pipeline has instances on every node, and only exchanges move data between nodes. A query
@@ -234,7 +233,8 @@ class CompiledQuery {
    * groups. An in-memory table holds what this rank loaded, and this rank scans all of it.
    *
    * A cluster of one rank runs exactly like the overload that takes runtimes. When any rank
-   * fails, every rank's call throws, and the cluster must be joined again.
+   * fails, every rank's call throws, and the cluster must be joined again. A call that throws
+   * after the run has started also retires this rank's runtimes (see GPURuntime::retire).
    *
    * @throw LogicError if the query was not compiled with CompileOptions::multi_node and the
    *        cluster has several ranks, or `options` selects GPUs, or ranks disagree about the plan

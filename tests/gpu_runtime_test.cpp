@@ -40,6 +40,7 @@
 #include <optional>
 #include <set>
 #include <span>
+#include <string>
 #include <thread>
 
 namespace {
@@ -184,6 +185,39 @@ TEST(GPURuntimeAllocatorTest, CacheBudgetSelectsPoolUnlessExplicitlyOverridden)
       EXPECT_EQ(pool == nullptr, expected_rmm);
     }
   }
+}
+
+TEST(GPURuntimeRetirementTest, RetiredRuntimeRefusesEveryLaterQuerySlot)
+{
+  std::vector<std::shared_ptr<GPURuntime>> const runtimes =
+    GPURuntime::create_group(std::array{GPUDeviceId{current_device()}}, small_pool());
+  GPURuntime& runtime       = *runtimes.front();
+  Catalog const catalog     = make_catalog(runtime);
+  CompiledQuery const query = compile_plan(*make_plan(), catalog);
+  std::future<void> waiter;
+  {
+    // A failed run retires its runtime while it still holds the query slot. A caller that was
+    // already waiting for the slot must be refused too.
+    std::unique_lock<std::mutex> const slot = runtime.acquire_execution();
+    waiter = std::async(std::launch::async, [&runtime] { (void)runtime.acquire_execution(); });
+    runtime.retire("injected failure");
+    runtime.retire("later failure");
+  }
+  auto const expect_retired = [](auto const& action) {
+    try {
+      action();
+      ADD_FAILURE() << "A retired runtime took more work";
+    } catch (ClusterError const& error) {
+      std::string const message = error.what();
+      EXPECT_NE(message.find("injected failure"), std::string::npos) << message;
+      EXPECT_EQ(message.find("later failure"), std::string::npos) << message;
+    }
+  };
+  expect_retired([&] { waiter.get(); });
+  expect_retired([&] { (void)runtime.acquire_execution(); });
+  expect_retired([&] { (void)query.execute(catalog, runtimes, {.num_threads = 1}); });
+  // Work that does not take the query slot, such as draining the runtime, still runs.
+  runtime.synchronize();
 }
 
 TEST_F(GPURuntimeTest, AlternatingExecutionsUseLocalInput)

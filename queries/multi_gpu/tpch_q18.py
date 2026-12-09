@@ -45,6 +45,8 @@ def build_query(builder: tpch.QueryBuilder) -> tpch.Query:
     order_totals = dbc.ShuffleNode(
         order_totals, dbc.HashPartitioner([order_totals.column("l_orderkey")])
     )
+    # Stage the partial sums on the receiving GPU for the next aggregation.
+    order_totals = dbc.MaterializeNode(order_totals, relocate_columns=[sum_quantity_name])
     order_totals = dbc.AggregationNode(
         input=order_totals,
         algorithm=dbc.AggregateAlgorithm.HASH,

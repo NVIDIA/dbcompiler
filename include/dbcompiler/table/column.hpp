@@ -285,6 +285,13 @@ class Column {
    */
   [[nodiscard]] bool owns_varlen() const { return varlen_.owns(); }
 
+  /** @brief Returns whether plain, directly indexed string words borrow a character buffer. */
+  [[nodiscard]] bool has_borrowed_dense_string_chars() const
+  {
+    return type().type_id() == DataType::STRING && data_spec().is_plain() && !pos_list() &&
+           varlen_size() > 0 && !owns_varlen();
+  }
+
   /**
    * @brief Returns whether this column owns its validity mask buffer.
    */

@@ -399,8 +399,8 @@ class QueryBuilder:
                 join residual. Defaults to a residual for compressed input and a filter otherwise.
             enable_device_cache: Whether to cache projected scan columns on the device.
             cache_exclusions: Projected columns to leave uncached, grouped by table name.
-            scale_factor: TPC-H scale factor of the dataset. Only Q11 reads it, because its
-                FRACTION substitution parameter is 0.0001 / SF.
+            scale_factor: TPC-H scale factor of the dataset. Q11 uses it to calculate its FRACTION
+                substitution parameter of 0.0001 / SF.
             multi_node: Use plans that do not assume dictionaries are shared across ranks.
         """
         if compression not in supported_compressions:
@@ -681,7 +681,7 @@ def add_execution_arguments(parser: argparse.ArgumentParser) -> None:
         "--exchange-delivery",
         choices=supported_exchange_deliveries,
         help=(
-            "Force how exchange receivers obtain chunks from every GPU, including their own "
+            "Select delivery within each rank, including on the same GPU "
             "(default: borrow over NVLink and on the same GPU, copy over PCIe)"
         ),
     )
@@ -709,7 +709,7 @@ def validate_execution_options(
         num_threads: Execution threads of this rank, including the caller, defaulting to and no
             fewer than this rank's GPU count.
         exchange_delivery: ``"borrow"`` or ``"copy"`` to force how exchange receivers obtain
-            chunks from every GPU. The default borrows over NVLink and copies over PCIe.
+            chunks within each rank. Across ranks, VMM borrows and NIXL copies.
         world_size: Number of ranks in a cluster, each driving as many GPUs as ``gpus`` lists.
             Defaults to a single process.
 
@@ -751,7 +751,8 @@ def exchange_layout_for(exchange_delivery: str | None) -> str | None:
     """Return the exchange layout to compile with for a forced exchange delivery.
 
     Copying a chunk to another GPU cannot carry position lists, so forcing ``"copy"`` needs the
-    dense layout. Otherwise ``None`` lets the session's GPUs choose the layout.
+    dense layout. With ``None``, multi-rank plans default to dense and single-rank plans use
+    the GPU topology.
     """
     return "dense" if exchange_delivery == "copy" else None
 
@@ -788,7 +789,7 @@ def parse_cmd_arguments(argv: Sequence[str] | None = None) -> argparse.Namespace
         type=float,
         default=default_scale_factor,
         help=(
-            "TPC-H scale factor of the dataset; only Q11 depends on it, through its FRACTION "
+            "TPC-H scale factor used for the Q11 FRACTION "
             "substitution parameter of 0.0001 / SF (default: 100)"
         ),
     )
@@ -826,6 +827,12 @@ def parse_cmd_arguments(argv: Sequence[str] | None = None) -> argparse.Namespace
             "the in-memory scan emits one partition per chunk (default: 200000000)"
         ),
     )
+    add_cluster_arguments(parser)
+    return parser.parse_args(argv)
+
+
+def add_cluster_arguments(parser: argparse.ArgumentParser) -> None:
+    """Add per-rank pool, GPU placement, and transport options shared by the runners."""
     parser.add_argument(
         "--pool-percent",
         type=_positive_int,
@@ -840,7 +847,7 @@ def parse_cmd_arguments(argv: Sequence[str] | None = None) -> argparse.Namespace
         choices=("automatic", "rmm", "cuda_async", "rmm_fabric"),
         default="automatic",
         help=(
-            "GPU pool allocator. In cluster mode automatic prefers FABRIC, falling back to RMM "
+            "GPU pool allocator. Multi-rank VMM requires FABRIC. With NIXL, automatic falls back to RMM "
             "when FABRIC support or authorization is unavailable. Explicit rmm_fabric never falls back."
         ),
     )
@@ -858,12 +865,17 @@ def parse_cmd_arguments(argv: Sequence[str] | None = None) -> argparse.Namespace
         ),
     )
     cluster.add_argument(
+        "--cluster-transport", choices=("nixl", "vmm"), default="vmm",
+        help="Read cross-rank exchange input with direct CUDA VMM loads (default) or NIXL transfers.",
+    )
+    cluster.add_argument(
         "--nixl-backends",
         nargs="+",
         default=["UCX"],
         metavar="BACKEND",
         help=(
-            "NIXL backends that every rank initializes, in order of preference (default: UCX). "
+            "Backends for multi-rank runs with --cluster-transport nixl, in order of preference "
+            "(default: UCX). For example, use --cluster-transport nixl --nixl-backends UCX. "
             "Use LIBFABRIC on AWS EFA."
         ),
     )
@@ -876,7 +888,6 @@ def parse_cmd_arguments(argv: Sequence[str] | None = None) -> argparse.Namespace
             "ranks on one host a GPU each."
         ),
     )
-    return parser.parse_args(argv)
 
 
 def _to_decimal(value: object) -> Decimal | None:
@@ -1205,7 +1216,7 @@ def run_query(
         num_threads: Total execution threads, including the caller. Defaults to one per selected
             GPU and must provide at least that many.
         soft_row_limit: Soft upper bound on rows per catalog partition during in-memory loading.
-        scale_factor: TPC-H scale factor of the dataset, which only Q11's plan depends on.
+        scale_factor: TPC-H scale factor used for Q11's fraction.
         gpus: Ordered CUDA device IDs used for loading and execution, defaulting to the current
             device. More than one GPU requires the multi-gpu plan family.
         plan: Physical plan family, single-gpu by default. The multi-gpu family currently supplies
@@ -1214,11 +1225,11 @@ def run_query(
         num_instances: Parallel pipeline instances, defaulting to and no fewer than the selected
             GPU count.
         exchange_delivery: ``"borrow"`` or ``"copy"`` to force how exchange receivers obtain
-            chunks from every GPU. The default borrows over NVLink and copies over PCIe. Forcing
+            chunks within each rank. Across ranks, VMM borrows and NIXL copies. Forcing
             copy compiles the query with the dense exchange layout, which copying needs. Otherwise
-            the session's GPUs choose the layout.
+            multi-rank plans default to dense and single-rank plans use the GPU topology.
         pool_percent: Percentage of each GPU's memory for the session pool.
-        pool_kind: GPU pool allocator. Cluster automatic prefers FABRIC with capability/permission fallback.
+        pool_kind: GPU pool allocator. Multi-rank VMM requires FABRIC. NIXL automatic can fall back to RMM.
         cluster: Runs across the ranks of a multi-node cluster, which needs the multi-gpu plans
             and file or host input. ``gpus`` then lists the host's GPUs, ``num_instances`` counts across
             all ranks, ``num_threads`` is per rank, and only rank 0 verifies the result.
@@ -1304,11 +1315,10 @@ def run_query(
     )
     print(f"plan={plan}", flush=True)
     if cluster is not None:
-        print(
-            f"cluster rank={cluster.rank} world_size={cluster.world_size} "
-            f"nixl_backends={','.join(cluster.nixl_backends)}",
-            flush=True,
-        )
+        cluster_info = f"cluster rank={cluster.rank} world_size={world_size} transport={cluster.transport}"
+        if world_size > 1 and cluster.transport == "nixl":
+            cluster_info += f" nixl_backends={','.join(cluster.nixl_backends)}"
+        print(cluster_info, flush=True)
     print("gpus=" + ",".join(str(gpu) for gpu in session.gpus), flush=True)
     print(f"num_instances={num_instances or len(session.gpus) * world_size}", flush=True)
     print(f"num_threads={num_threads or len(session.gpus)}", flush=True)
@@ -1347,6 +1357,9 @@ def run_query(
     exec_ms: list[float] = []
     result: dbc.Table | None = None
     run_range_name = f"Run TPC-H Q{query_number}"
+    if cluster is not None:
+        # Finish setup on every rank before any rank starts its first execution timer.
+        session.barrier()
     # One capture range keeps startup and result verification outside an execution-only profile.
     with nvtx.annotate(f"Timed TPC-H Q{query_number}", domain="DBCompiler"):
         for run_idx in range(num_runs):
@@ -1406,7 +1419,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         pool_percent=args.pool_percent,
         pool_kind=args.pool_kind,
         cluster=(
-            dbc.Cluster.from_environment(nixl_backends=args.nixl_backends)
+            dbc.Cluster.from_environment(
+                transport=args.cluster_transport, nixl_backends=args.nixl_backends
+            )
             if args.cluster
             else None
         ),

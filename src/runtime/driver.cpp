@@ -34,6 +34,23 @@ namespace dbcompiler {
 
 namespace {
 
+/// Retires every runtime of a run across nodes that failed with `error`.
+void retire_runtimes(std::span<std::shared_ptr<GPURuntime> const> runtimes,
+                     std::exception_ptr const& error) noexcept
+{
+  try {
+    std::rethrow_exception(error);
+  } catch (std::exception const& exception) {
+    for (auto const& runtime : runtimes) {
+      runtime->retire(exception.what());
+    }
+  } catch (...) {
+    for (auto const& runtime : runtimes) {
+      runtime->retire("unknown exception");
+    }
+  }
+}
+
 /// Identifies a run of a query by everything the ranks of a cluster must agree on: the compiled
 /// plan and the options that decide placement and delivery. The thread budget is per rank and is
 /// left out.
@@ -184,14 +201,8 @@ std::unique_ptr<Table> CompiledQuery::execute(Catalog const& catalog,
   if (cluster.world_size() == 1) { return execute(catalog, cluster.runtimes(), options); }
   auto const run = cluster.acquire_run();
 
-  // execute() refuses to start a new cluster run once the cluster has failed.
-  // A failed rank may already have returned chunks it announced to its pool. The abort reaches the
-  // other ranks asynchronously, through rank 0 over TCP. A peer that hasn't heard yet may have just
-  // posted a read of one of those chunks. As long as nothing reuses the freed blocks, that late
-  // read is harmless. The whole pool stays registered with NIXL, and a freed block still holds the
-  // bytes that were announced. If the failed rank started a new run, its pool would give those
-  // freed blocks to new allocations, and the new run would write into them. A peer's late read
-  // would then pull in a mix of old and new bytes.
+  // A failed control plane cannot carry another run. The cluster may have failed between runs, so
+  // this check is needed even though a failed run also retires its runtimes.
   if (auto const failure = cluster.control_plane().failure()) {
     throw ClusterError{"The cluster failed in an earlier run and must be joined again: " +
                        *failure};
@@ -301,15 +312,25 @@ std::unique_ptr<Table> CompiledQuery::execute_on_ranks(
     run_context =
       ClusterRunContext{&cluster->control_plane(), cluster->remote_memory(), fingerprint.value()};
   }
-  return execute_pipeline_stages(pipelines_,
-                                 stages_,
-                                 catalog,
-                                 placement,
-                                 resources,
-                                 selected.front()->topology(),
-                                 exchange_layout_,
-                                 nullptr,
-                                 run_context.has_value() ? &*run_context : nullptr);
+  try {
+    return execute_pipeline_stages(pipelines_,
+                                   stages_,
+                                   catalog,
+                                   placement,
+                                   resources,
+                                   selected.front()->topology(),
+                                   exchange_layout_,
+                                   nullptr,
+                                   run_context.has_value() ? &*run_context : nullptr);
+  } catch (...) {
+    // Other ranks may still read chunks that this run published and has now freed. The abort
+    // reaches them asynchronously, and with VMM their kernels read this rank's pool directly until
+    // they stop their stage. If later work on these runtimes were given those blocks, it would
+    // overwrite them under the readers. Retiring the runtimes while this call still holds their
+    // query slots keeps every later caller out.
+    if (cluster != nullptr) { retire_runtimes(selected, std::current_exception()); }
+    throw;
+  }
 }
 
 std::vector<CodeContainer*> CompiledQuery::code_containers() const
@@ -486,8 +507,7 @@ PendingQuery compile_plan_async(PlanNode const& root,
   // With the first GPU current, lowering validates the JIT target against it and the submission
   // records its context, so the code links and first loads there.
   CUDADeviceGuard const guard{devices.front()};
-  // Receivers on other nodes copy, so a multi-node plan is dense. One GPU has no links to
-  // inspect, so it skips the topology discovery.
+  // Multi-node plans require dense exchange.
   ExchangeLayout const exchange_layout = options.exchange_layout.value_or(
     options.multi_node    ? ExchangeLayout::dense
     : devices.size() == 1 ? ExchangeLayout::preserve

@@ -103,15 +103,17 @@ def main():
                         help="worker threads of this rank (default: its GPU count)")
     parser.add_argument("--partitions", type=positive_int, nargs="+", default=[2, 4, 8, 16])
     parser.add_argument("--exchange-delivery", choices=("borrow", "copy"),
-                        help="force borrow or copy for every GPU pair (default: by link)")
+                        help="force borrow or copy within each rank (default: by link)")
     parser.add_argument("--exchange-layout", choices=("preserve", "dense"),
                         help="compiled broadcast and gather shape (default: dense when copying)")
     parser.add_argument("--pool-percent", type=positive_int, default=90,
                         help="share of GPU memory for the pool; ranks sharing a GPU need less")
     parser.add_argument("--cluster", action="store_true",
                         help="run across the ranks that scripts/launch_cluster.py started")
+    parser.add_argument("--cluster-transport", choices=("vmm", "nixl"), default="vmm",
+                        help="transport used with --cluster (default: %(default)s)")
     parser.add_argument("--nixl-backends", nargs="+", default=["UCX"],
-                        help="NIXL backends every rank initializes (default: UCX)")
+                        help="backends used only with --cluster-transport nixl (default: UCX)")
     parser.add_argument("--gpus-per-rank", type=positive_int,
                         help="GPUs each rank takes from --gpus (default: all)")
     parser.add_argument("--warmup", type=positive_int, default=3)
@@ -129,7 +131,9 @@ def main():
 
     cluster = None
     if args.cluster:
-        cluster = dbc.Cluster.from_environment(nixl_backends=args.nixl_backends)
+        cluster = dbc.Cluster.from_environment(
+            transport=args.cluster_transport, nixl_backends=args.nixl_backends
+        )
     rank = cluster.rank if cluster else 0
     world_size = cluster.world_size if cluster else 1
     gpus = cluster.select_gpus(args.gpus, args.gpus_per_rank) if cluster else args.gpus
@@ -138,8 +142,10 @@ def main():
     if instances < len(gpus) * world_size or threads < len(gpus):
         parser.error("instances and threads must be at least the GPU count")
 
-    # A cluster registers each GPU's pool for network reads once, which needs an RMM pool.
-    pool_kind = dbc.DevicePoolKind.RMM if cluster else dbc.DevicePoolKind.CUDA_ASYNC
+    pool_kind = dbc.DevicePoolKind.CUDA_ASYNC
+    if cluster:
+        pool_kind = (dbc.DevicePoolKind.AUTOMATIC if cluster.transport == "vmm"
+                     else dbc.DevicePoolKind.RMM)
     session = dbc.Session(args.pool_percent, device_cache_percent_of_pool=0, pool_kind=pool_kind,
                           gpus=gpus, cluster=cluster)
     with tempfile.TemporaryDirectory(prefix="fact-fact-") as directory:

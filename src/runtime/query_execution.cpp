@@ -125,6 +125,9 @@ class QueryExecution {
         pipeline_stages[pipeline_id] = stage_idx;
       }
     }
+    if (cluster_ != nullptr && cluster_->remote_memory->supports_borrow()) {
+      extend_join_build_leases(pipeline_stages);
+    }
     for (PipelineId pipeline_id = 0; pipeline_id < pipelines.size(); ++pipeline_id) {
       Pipeline const& pipeline = pipelines[pipeline_id];
       DBCOMPILER_EXPECTS(pipeline.operators.size() >= 2, "A pipeline needs a source and sink");
@@ -295,6 +298,31 @@ class QueryExecution {
     std::atomic<SizeType> remaining_instances{0};
     PipelineGroupState state = PipelineGroupState::executing;
   };
+
+  void extend_join_build_leases(std::vector<SizeType> const& pipeline_stages)
+  {
+    // Pipeline IDs are topologically ordered. A reader needs its inputs through its own stage.
+    // An endpoint retaining input storage also needs that storage through its last reader.
+    std::vector<SizeType> last_use_stage = pipeline_stages;
+    for (std::size_t end = pipelines_.size(); end > 0; --end) {
+      std::size_t const pipeline_id = end - 1;
+      Pipeline const& pipeline      = pipelines_[pipeline_id];
+      for (PipelineId producer : pipeline.execution_dependencies) {
+        last_use_stage[producer] = std::max(last_use_stage[producer], pipeline_stages[pipeline_id]);
+      }
+      // A multi-chunk build keeps its input buffers for probes. Carry that deadline back to
+      // their owners along retained-storage edges. Only exchange producers acquire a lease.
+      SizeType deadline = lease_end_stage_[pipeline_id];
+      if (!pipeline.operators.empty() &&
+          dynamic_cast<JoinBuildBlueprint const*>(pipeline.operators.back().get()) != nullptr) {
+        deadline = std::max(deadline, last_use_stage[pipeline_id]);
+      }
+      for (PipelineId producer : pipeline.retained_provenance_dependencies) {
+        last_use_stage[producer] = std::max(last_use_stage[producer], last_use_stage[pipeline_id]);
+        lease_end_stage_[producer] = std::max(lease_end_stage_[producer], deadline);
+      }
+    }
+  }
 
   void require_all_groups_released() const
   {
@@ -538,9 +566,8 @@ class QueryExecution {
    *
    * Each rank sends every other rank the announcements of chunks it published for that rank's
    * receivers, behind a header that names the run and the stage, so a rank that compiled another
-   * plan or chose other options fails here before any chunk crosses ranks. When the barrier
-   * returns, every rank has finished the stage, so every read of a chunk that a consumer of this
-   * stage made has returned and the leases that protected those chunks end.
+   * plan or chose other options fails here before any chunk crosses ranks. After the barrier,
+   * publications whose last reader was in this stage can be released.
    */
   void cluster_barrier(SizeType stage_idx)
   {

@@ -24,15 +24,19 @@ struct TransferBuffer {
  * @brief Enqueues a copy of `bytes` bytes between two borrowed allocations on a CUDA stream.
  *
  * The copy reads `source` from `source_offset` and writes `destination` from
- * `destination_offset`. It runs on the stream's GPU. A device destination must be on that GPU, and
- * a copy from GPU memory into host memory runs on a stream of the source GPU. A source on another
- * GPU must be readable from the stream's GPU: the two GPUs must be peer-capable, and a source
- * allocated from a CUDA memory pool must come from a pool that grants the stream's GPU access.
+ * `destination_offset`. A GPU destination must be on the stream's GPU. A copy from a local GPU
+ * to host memory uses a stream on the source GPU. Copies between local GPUs require peer access.
+ * If the source belongs to a CUDA memory pool, the pool must also grant the stream's GPU access.
  * GPURuntime::create_group grants that access between all GPUs of a group.
  *
- * Stream order is the only synchronization. The caller enqueues the work that writes the source
- * and allocates the destination before the copy, and keeps both alive until the stream has
- * finished the copy. A call that throws has enqueued nothing.
+ * An imported FABRIC mapping is a read-only source. Copies from it to host memory or local GPU
+ * memory use a stream on a local GPU that has read access to the mapping.
+ *
+ * The caller must ensure that source writes and destination allocation complete before the copy
+ * begins. For an imported FABRIC mapping, the publishing rank must make its writes visible to the
+ * receiver before the copy begins. The receiver's stream orders the copy with local work on that
+ * stream. Both allocations must remain valid until the copy completes. A call that throws has
+ * enqueued nothing.
  *
  * @param[in] source             Allocation to read.
  * @param[in] source_offset      Offset of the first byte to read.
@@ -44,7 +48,8 @@ struct TransferBuffer {
  * @throw LogicError if a range exceeds its allocation, a nonempty copy lacks storage or placement,
  *        the two ranges overlap, the destination is not on the stream's GPU, or the source's memory
  *        pool does not grant the stream's GPU access.
- * @throw NotImplementedError if the copy crosses GPUs that are not peer-capable.
+ * @throw LogicError if a nonempty copy targets an imported FABRIC mapping.
+ * @throw NotImplementedError if a copy between local GPUs requires unsupported peer access.
  * @throw CUDAError if CUDA rejects the copy.
  */
 void copy_buffers_async(TransferBuffer const& source,

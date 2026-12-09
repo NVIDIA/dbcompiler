@@ -154,6 +154,7 @@ def parse_cmd_arguments(argv: Sequence[str] | None = None) -> argparse.Namespace
         help="Number of complete query-sequence executions (default: 4)",
     )
     tpch.add_execution_arguments(parser)
+    tpch.add_cluster_arguments(parser)
     parser.add_argument(
         "--scan-chunk-rows",
         dest="soft_row_limit",
@@ -169,7 +170,7 @@ def parse_cmd_arguments(argv: Sequence[str] | None = None) -> argparse.Namespace
         type=_positive_float,
         required=True,
         help=(
-            "TPC-H scale factor of the dataset; only Q11 depends on it, through its FRACTION "
+            "TPC-H scale factor used for the Q11 FRACTION "
             "substitution parameter of 0.0001 / SF"
         ),
     )
@@ -193,6 +194,7 @@ def parse_cmd_arguments(argv: Sequence[str] | None = None) -> argparse.Namespace
             "--input-location cache (default: 80)"
         ),
     )
+    parser.add_argument("--exchange-layout", choices=("dense", "preserve"))
     parser.add_argument(
         "--staging-pool-bytes",
         type=_byte_count,
@@ -215,6 +217,7 @@ def _build_queries(
     enable_device_cache: bool,
     scale_factor: float,
     query_numbers: Sequence[int],
+    multi_node: bool = False,
 ) -> dict[int, tpch.Query]:
     if not query_numbers:
         raise ValueError("at least one query must be selected")
@@ -236,6 +239,7 @@ def _build_queries(
                 compression=compression,
                 enable_device_cache=enable_device_cache,
                 scale_factor=scale_factor,
+                multi_node=multi_node,
             )
         )
         for query_number in query_numbers
@@ -498,6 +502,9 @@ def _run_round(
     round_exec_ms = 0.0
     for query_number, compiled in compiled_queries.items():
         cache_before = cache_report.read(session)
+        if session.cluster is not None:
+            # Other ranks may still be verifying or releasing the previous query's result.
+            session.barrier()
         execute_start = time.perf_counter()
         try:
             with nvtx.annotate(
@@ -555,6 +562,9 @@ def _run_rounds(
             "its reference between timed executions, so timings may be skewed",
             flush=True,
         )
+    if session.cluster is not None:
+        # Finish registration and compilation everywhere before the profiling range starts.
+        session.barrier()
     with nvtx.annotate(power_run_range_name, domain=nvtx_domain):
         for round_number in range(1, num_rounds + 1):
             with nvtx.annotate(round_range_name, domain=nvtx_domain, payload=round_number):
@@ -586,6 +596,11 @@ def run_workload(
     exchange_delivery: str | None = None,
     reference_dir: pathlib.Path | None = None,
     query_numbers: Sequence[int] = default_query_numbers,
+    cluster: dbc.Cluster | None = None,
+    gpus_per_rank: int | None = None,
+    pool_kind: str = "automatic",
+    pool_percent: int = 90,
+    exchange_layout: str | None = None,
     staging_pool_bytes: int | None = None,
 ) -> int:
     if not scale_factor > 0:
@@ -595,7 +610,17 @@ def run_workload(
             f"unsupported input location {input_location!r}; "
             f"choose one of {supported_input_locations}"
         )
-    tpch.validate_execution_options(plan, gpus, num_instances, num_threads, exchange_delivery)
+    world_size = cluster.world_size if cluster else 1
+    if cluster:
+        if plan != "multi-gpu" or input_location != "host":
+            raise ValueError("Cluster power runs require multi-gpu plans and host input")
+        host_gpus = gpus if gpus is not None else [tpch.cupy.cuda.runtime.getDevice()]
+        gpus = cluster.select_gpus(host_gpus, gpus_per_rank)
+    elif gpus_per_rank is not None:
+        raise ValueError("gpus_per_rank applies only to a cluster")
+    tpch.validate_execution_options(
+        plan, gpus, num_instances, num_threads, exchange_delivery, world_size=world_size
+    )
     # Without a cache budget the scans read every host-resident buffer through zero-copy, and the
     # plans carry no cache hints so the counters stay at zero.
     device_cache_enabled = input_location == "cache"
@@ -611,65 +636,76 @@ def run_workload(
         enable_device_cache=device_cache_enabled,
         scale_factor=scale_factor,
         query_numbers=query_numbers,
-    )
-    verifier = (
-        None
-        if reference_dir is None
-        else _ReferenceVerifier(queries, reference_dir)
+        multi_node=world_size > 1,
     )
     session = dbc.Session(
-        device_cache_percent_of_pool=device_cache_percent_of_pool,
+        pool_percent,
+        device_cache_percent_of_pool,
         gpus=gpus,
+        cluster=cluster,
+        pool_kind=getattr(dbc.DevicePoolKind, pool_kind.upper()),
+        num_threads=num_threads,
         staging_pool_bytes=staging_pool_bytes,
     )
-    inputs = _merge_query_inputs(queries)
+    try:
+        verifier = None
+        if reference_dir is not None:
+            if cluster is None or cluster.rank == 0:
+                verifier = _ReferenceVerifier(queries, reference_dir)
+            if world_size > 1:
+                session.barrier()
+        inputs = _merge_query_inputs(queries)
 
-    print("workload_queries=" + ",".join(str(query_number) for query_number in queries))
-    print(f"workload_rounds={num_rounds}")
-    print(f"plan={plan}")
-    print("gpus=" + ",".join(str(gpu) for gpu in session.gpus))
-    print(f"num_instances={num_instances or len(session.gpus)}")
-    print(f"num_threads={num_threads or len(session.gpus)}")
-    print(f"exchange_delivery={exchange_delivery or 'default'}")
-    print(f"scan_chunk_rows={soft_row_limit}")
-    print(f"scale_factor={scale_factor:g}")
-    print(f"device_cache_percent_of_pool={device_cache_percent_of_pool}")
-    print(f"input_location={input_location}")
-    print(f"compression={compression}")
-    if file_backed:
-        print(f"staging_pool_bytes={staging_pool_bytes or 'default'}")
-    print(f"verification={'disabled' if verifier is None else 'enabled'}")
-    if reference_dir is not None:
-        print(f"reference_dir={reference_dir}")
-    load_ms = _prepare_inputs(
-        session, inputs, dataset_dir, input_location, compression, soft_row_limit
-    )
-    print(f"load_ms={load_ms:.3f}")
-
-    # Only loaded tables have dictionaries to maintain.
-    if not file_backed:
-        session.maintain_dictionaries()
-
-    compiled_queries, jit_ms = _compile_queries(
-        session, queries, tpch.exchange_layout_for(exchange_delivery)
-    )
-    execute_options = {
-        "gpus": session.gpus,
-        "num_instances": num_instances,
-        "num_threads": num_threads,
-        "exchange_delivery": exchange_delivery,
-    }
-    if file_backed:
-        print(
-            "note: round 1 reads every column chunk from its file, and grows the pinned I/O "
-            "pool inside timed queries whenever the cached chunks outgrow it. Later rounds "
-            "read from the I/O cache. staging_pool_bytes shows the pool's size after each "
-            "query, and --staging-pool-bytes sets its initial size",
-            flush=True,
+        print("workload_queries=" + ",".join(str(query_number) for query_number in queries))
+        print(f"workload_rounds={num_rounds}")
+        if cluster:
+            print(f"cluster rank={cluster.rank} world_size={world_size} transport={cluster.transport}")
+        print(f"plan={plan}")
+        print("gpus=" + ",".join(str(gpu) for gpu in session.gpus))
+        print(f"num_instances={num_instances or len(session.gpus) * world_size}")
+        print(f"num_threads={num_threads or len(session.gpus)}")
+        print(f"exchange_delivery={exchange_delivery or 'default'}")
+        print(f"scan_chunk_rows={soft_row_limit}")
+        print(f"scale_factor={scale_factor:g}")
+        print(f"device_cache_percent_of_pool={device_cache_percent_of_pool}")
+        print(f"input_location={input_location}")
+        print(f"compression={compression}")
+        if file_backed:
+            print(f"staging_pool_bytes={staging_pool_bytes or 'default'}")
+        print(f"verification={'disabled' if verifier is None else 'enabled'}")
+        if reference_dir is not None:
+            print(f"reference_dir={reference_dir}")
+        load_ms = _prepare_inputs(
+            session, inputs, dataset_dir, input_location, compression, soft_row_limit
         )
-    query_samples, round_samples = _run_rounds(
-        session, compiled_queries, num_rounds, execute_options, verifier, cache_report
-    )
+        print(f"load_ms={load_ms:.3f}")
+
+        if not file_backed:
+            session.maintain_dictionaries()
+
+        compiled_queries, jit_ms = _compile_queries(
+            session, queries, exchange_layout or tpch.exchange_layout_for(exchange_delivery)
+        )
+        execute_options = {
+            "gpus": None if world_size > 1 else session.gpus,
+            "num_instances": num_instances,
+            "num_threads": num_threads,
+            "exchange_delivery": exchange_delivery,
+        }
+        if file_backed:
+            print(
+                "note: round 1 reads every column chunk from its file, and grows the pinned I/O "
+                "pool inside timed queries whenever the cached chunks outgrow it. Later rounds "
+                "read from the I/O cache. staging_pool_bytes shows the pool's size after each "
+                "query, and --staging-pool-bytes sets its initial size",
+                flush=True,
+            )
+        query_samples, round_samples = _run_rounds(
+            session, compiled_queries, num_rounds, execute_options, verifier, cache_report
+        )
+    except Exception as error:
+        session.abort_cluster(str(error))
+        raise
 
     print("summary")
     if verifier is not None:
@@ -714,8 +750,19 @@ def main(argv: Sequence[str] | None = None) -> int:
         gpus=args.gpus,
         num_instances=args.num_instances,
         exchange_delivery=args.exchange_delivery,
+        exchange_layout=args.exchange_layout,
         reference_dir=args.reference_dir,
         query_numbers=args.queries,
+        cluster=(
+            dbc.Cluster.from_environment(
+                transport=args.cluster_transport, nixl_backends=args.nixl_backends
+            )
+            if args.cluster
+            else None
+        ),
+        gpus_per_rank=args.gpus_per_rank,
+        pool_kind=args.pool_kind,
+        pool_percent=args.pool_percent,
         staging_pool_bytes=args.staging_pool_bytes,
     )
 

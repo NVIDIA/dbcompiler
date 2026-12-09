@@ -52,6 +52,7 @@ OperatorState ReusableMaterializeSinkOperator::execute(std::unique_ptr<Table> in
   DBCOMPILER_EXPECTS(state == OperatorState::finished && materialized != nullptr,
                      "ReusableMaterializeSinkOperator: materializer produced no chunk");
 
+  materialized->own_remote_buffers(stream, mr);
   std::lock_guard<std::mutex> lock(chunks_mutex_);
   DBCOMPILER_EXPECTS(!finalized_,
                      "ReusableMaterializeSinkOperator::execute called after finalization");

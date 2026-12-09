@@ -145,9 +145,8 @@ class ByteReader {
   /**
    * @brief The unread bytes, returned by reference.
    *
-   * A decoder that advances a span past what it decodes, such as RemoteMemory::decode(), can
-   * consume its field from this reader through the reference. Later reads continue after that
-   * field.
+   * RemoteMemory::deserialize_descriptor() can consume a descriptor through this reference.
+   * Subsequent reads continue at the next field.
    */
   [[nodiscard]] std::span<std::byte const>& remaining() { return input_; }
 

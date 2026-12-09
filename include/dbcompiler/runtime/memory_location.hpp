@@ -30,7 +30,7 @@ struct CpuNumaNodeId {
  */
 class MemoryLocation {
  public:
-  enum class Kind { empty, host, device };
+  enum class Kind { empty, host, device, remote_device };
 
   /**
    * @brief Constructs the location of an empty buffer.
@@ -63,6 +63,13 @@ class MemoryLocation {
   [[nodiscard]] static MemoryLocation device(GPUDeviceId device);
 
   /**
+   * @brief Describes a read-only mapping of GPU `device` in the publishing rank `rank`.
+   *
+   * @throw LogicError if either the rank or the device ordinal is negative.
+   */
+  [[nodiscard]] static MemoryLocation remote_device(int rank, GPUDeviceId device);
+
+  /**
    * @brief Reports whether the storage is empty, in host memory, or on a GPU.
    *
    * @return The kind of this location.
@@ -70,9 +77,10 @@ class MemoryLocation {
   [[nodiscard]] Kind kind() const { return kind_; }
 
   /**
-   * @brief Returns the GPU that owns device storage.
+   * @brief Returns the owning GPU's ordinal in this process, if applicable.
    *
-   * @return The owning GPU for a device location, and no value for an empty or host location.
+   * @return The GPU for a local device location, or std::nullopt for remote, host, or empty
+   * storage.
    */
   [[nodiscard]] std::optional<GPUDeviceId> device_id() const
   { return kind_ == Kind::device ? std::optional{GPUDeviceId{resource_id_}} : std::nullopt; }
@@ -95,13 +103,18 @@ class MemoryLocation {
    * @param[in] other Location to compare with.
    *
    * @return True if both have the same kind and name the same GPU or NUMA node. Two host locations
-   *         without a guaranteed node are equal.
+   *         without a guaranteed node are equal. Remote device locations must match both the
+   *         publishing rank and its GPU ordinal.
    */
   bool operator==(MemoryLocation const& other) const = default;
 
  private:
-  MemoryLocation(Kind kind, int resource_id) : kind_(kind), resource_id_(resource_id) {}
+  MemoryLocation(Kind kind, int resource_id, int rank = -1)
+    : rank_(rank), kind_(kind), resource_id_(resource_id)
+  {
+  }
 
+  int rank_        = -1;
   Kind kind_       = Kind::empty;
   int resource_id_ = -1;
 };

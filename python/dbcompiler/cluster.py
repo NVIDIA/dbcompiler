@@ -23,7 +23,7 @@ class Cluster:
     in the same order, and rank 0 receives each result.
     """
 
-    __slots__ = ("_environment", "_nixl_backends", "_barrier_timeout")
+    __slots__ = ("_environment", "_nixl_backends", "_barrier_timeout", "_transport")
 
     def __init__(
         self,
@@ -34,6 +34,7 @@ class Cluster:
         job_token: str,
         *,
         local_rank: int = 0,
+        transport: str = "vmm",
         nixl_backends: Sequence[str] = ("UCX",),
         barrier_timeout: float | None = None,
     ):
@@ -47,39 +48,48 @@ class Cluster:
             job_token: Value that every rank of one job shares, so that two jobs using the same
                 port cannot join each other by accident.
             local_rank: Position of this rank among the ranks on its host.
-            nixl_backends: NIXL backends every rank initializes, in order of preference.
+            transport: Defaults to "vmm" for direct GPU reads of FABRIC pools. Use "nixl" for transfers.
+            nixl_backends: Backends to initialize for a multi-rank run with ``transport="nixl"``,
+                in order of preference. All participating NIXL ranks must use the same list.
                 ``"UCX"`` works anywhere, including two ranks on one GPU, and stages device
                 memory through the host when the network cannot reach it directly.
-                ``"LIBFABRIC"`` reaches full AWS EFA bandwidth. Every rank must list the same
-                backends.
+                ``"LIBFABRIC"`` reaches full AWS EFA bandwidth.
             barrier_timeout: Seconds a stage barrier waits for the other ranks before failing the
                 run. ``None`` waits without a limit.
         """
         self._environment = dbcompiler._native.ClusterEnvironment(
             rank, world_size, local_rank, master_address, master_port, job_token
         )
-        self._nixl_backends = list(nixl_backends)
-        if not self._nixl_backends:
-            raise ValueError("nixl_backends must name at least one backend")
+        self._configure_transport(transport, nixl_backends)
         self._barrier_timeout = barrier_timeout
+
+    def _configure_transport(self, transport: str, nixl_backends: Sequence[str]) -> None:
+        if transport not in ("nixl", "vmm"):
+            raise ValueError("transport must be nixl or vmm")
+        self._transport = transport
+        self._nixl_backends = list(nixl_backends)
+        if transport == "nixl" and not self._nixl_backends:
+            raise ValueError("nixl_backends must name at least one backend")
 
     @classmethod
     def from_environment(
         cls,
         *,
+        transport: str = "vmm",
         nixl_backends: Sequence[str] = ("UCX",),
         barrier_timeout: float | None = None,
     ) -> Cluster:
         """Reads this rank's place from the variables that ``scripts/launch_cluster.py`` sets.
+
+        Omitting ``transport`` selects VMM even when ``nixl_backends`` is supplied. For NIXL
+        over AWS EFA, pass ``transport="nixl", nixl_backends=["LIBFABRIC"]``.
 
         Raises:
             RuntimeError: If a variable is missing, empty, or out of range.
         """
         cluster = cls.__new__(cls)
         cluster._environment = dbcompiler._native.ClusterEnvironment.from_environment()
-        cluster._nixl_backends = list(nixl_backends)
-        if not cluster._nixl_backends:
-            raise ValueError("nixl_backends must name at least one backend")
+        cluster._configure_transport(transport, nixl_backends)
         cluster._barrier_timeout = barrier_timeout
         return cluster
 
@@ -99,8 +109,13 @@ class Cluster:
         return self._environment.local_rank
 
     @property
+    def transport(self) -> str:
+        """How this rank reads remote exchange buffers."""
+        return self._transport
+
+    @property
     def nixl_backends(self) -> list[str]:
-        """NIXL backends this rank initializes."""
+        """Configured backend list, used only for multi-rank runs with ``transport="nixl"``."""
         return list(self._nixl_backends)
 
     def select_gpus(self, gpus: Sequence[int], gpus_per_rank: int | None = None) -> list[int]:
@@ -126,11 +141,12 @@ class Cluster:
 
     def _join_request(self):
         return dbcompiler._native.ClusterJoinRequest(
-            self._environment, self._nixl_backends, self._barrier_timeout
+            self._environment, self._nixl_backends, self._barrier_timeout, self._transport
         )
 
     def __repr__(self) -> str:
         return (
             f"Cluster(rank={self.rank}, world_size={self.world_size}, "
-            f"local_rank={self.local_rank}, nixl_backends={self._nixl_backends})"
+            f"local_rank={self.local_rank}, transport={self.transport!r}, "
+            f"nixl_backends={self._nixl_backends})"
         )

@@ -78,6 +78,10 @@ class Buffer {
    *
    * The caller must supply the actual location and keep the storage alive. Use view() or slice()
    * when borrowing another Buffer so placement follows the source.
+   *
+   * Pass the memory resource the storage resides on as `mr`. Storage borrowed from another rank
+   * is the exception as it lives in that rank's pool. Any resource that outlives this Buffer and
+   * its views works.
    */
   Buffer(void const* data,
          std::size_t size,
@@ -107,6 +111,10 @@ class Buffer {
 
   /**
    * @brief Returns the memory resource the buffer's bytes reside on.
+   *
+   * A buffer borrowed from another rank is the exception. Its bytes live in that rank's pool,
+   * which has no resource in this process. Check location() to tell the two apart before treating
+   * the bytes as local.
    */
   [[nodiscard]] rmm::device_async_resource_ref memory_resource() const { return mr_; }
 

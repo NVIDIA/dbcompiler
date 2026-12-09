@@ -72,6 +72,20 @@ TEST(MemoryLocationValueTest, DistinguishesUnknownHostAndEmptyLocations)
   EXPECT_EQ(pointer_memory_location(host_values.data()), MemoryLocation::host());
 }
 
+TEST(MemoryLocationValueTest, RemoteDeviceUsesPublishingRankAndGpuOrdinal)
+{
+  GPUDeviceId const gpu{0};
+  MemoryLocation const remote = MemoryLocation::remote_device(0, gpu);
+  EXPECT_EQ(remote.kind(), MemoryLocation::Kind::remote_device);
+  EXPECT_FALSE(remote.device_id().has_value());
+  EXPECT_EQ(remote, MemoryLocation::remote_device(0, gpu));
+  EXPECT_NE(remote, MemoryLocation::remote_device(1, gpu));
+  EXPECT_NE(remote, MemoryLocation::remote_device(0, GPUDeviceId{1}));
+  EXPECT_NE(remote, MemoryLocation::device(gpu));
+  EXPECT_THROW((void)MemoryLocation::remote_device(-1, gpu), LogicError);
+  EXPECT_THROW((void)MemoryLocation::remote_device(0, GPUDeviceId{-1}), LogicError);
+}
+
 TEST_F(MemoryLocationTest, ViewsMovesAndReleasePreserveOrClearPlacement)
 {
   Buffer original               = host_buffer(32);

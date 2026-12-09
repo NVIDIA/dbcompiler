@@ -232,14 +232,14 @@ class CompiledQuery:
                 Omitting both gpu and gpus selects the session's first GPU for compatibility.
             num_instances: Parallel instance count, defaulting to the selected GPU count.
             num_hash_partitions: Exchange hash partition count, defaulting to num_instances.
-            exchange_delivery: How an exchange receiver obtains chunks from a GPU. ``"borrow"``
+            exchange_delivery: How a receiver obtains chunks from a GPU on the same rank. ``"borrow"``
                 reads the producer's memory in place, and ``"copy"`` copies each chunk into the
                 receiver's GPU before reading it. A query whose ``exchange_layout`` is
                 ``"preserve"`` always borrows, and requesting ``"copy"`` for it raises
                 NotImplementedError. For a ``"dense"`` query, a receiver by default borrows from
                 its own GPU and from NVLink-connected GPUs and copies from GPUs linked only by
                 PCIe. Setting it applies to every pair of GPUs, including a receiver on the
-                producer's GPU.
+                producer's GPU. Across ranks, VMM borrows and NIXL copies.
 
         Cooperative plans use explicit exchange nodes such as BroadcastNode and GatherNode. A
         multi-instance result needs a gathered continuation at instance 0. Host input must be
@@ -248,11 +248,11 @@ class CompiledQuery:
         In a session with a :class:`Cluster` of several ranks, every rank must call this with the
         same arguments. The query runs on every rank's GPUs, so ``gpu`` and ``gpus`` must be
         ``None``. ``num_instances`` and ``num_hash_partitions`` count across all ranks and default
-        to the total GPU count, while ``num_threads`` is this rank's budget. A run with more
-        threads than the session's ``num_threads`` prints a warning, because its extra threads
-        share UCX communication workers. Each rank scans its own share of a file-backed table's
-        row groups, and all of an in-memory table that it loaded itself. If any rank fails, every
-        rank raises.
+        to the total GPU count, while ``num_threads`` is this rank's budget. With the NIXL UCX
+        backend, a run that exceeds the session's thread budget prints a warning because the
+        extra threads share UCX communication workers. Each rank scans its own share of a
+        file-backed table's row groups, and all of an in-memory table that it loaded itself.
+        If any rank fails, every rank raises.
 
         Returns:
             A handle to the GPU-resident result table, or ``None`` on every rank of a cluster
@@ -331,7 +331,8 @@ class Session:
             pool_kind: Allocator behind each GPU's pool. ``RMM_FABRIC`` uses exportable CUDA VMM
                 memory and requires FABRIC support and IMEX authorization. ``RMM`` uses RMM's
                 ``pool_memory_resource``, and ``CUDA_ASYNC`` uses a CUDA stream-ordered memory pool.
-                With a cluster, ``AUTOMATIC`` tries ``RMM_FABRIC`` and falls back to ``RMM`` on all
+                Multi-rank VMM requires ``RMM_FABRIC``, which ``AUTOMATIC`` selects.
+                With NIXL, ``AUTOMATIC`` tries ``RMM_FABRIC`` and falls back to ``RMM`` on all
                 ranks if any selected GPU lacks FABRIC support or authorization. It does not
                 check NVLink connectivity or fall back on out-of-memory errors. Without a cluster,
                 it selects ``RMM`` when ``device_cache_percent_of_pool`` is zero and ``CUDA_ASYNC``
@@ -346,15 +347,14 @@ class Session:
                 :meth:`CompiledQuery.execute` chooses another count. Must provide at least one
                 per enabled GPU. Without a cluster, or with a cluster of one rank, it defaults to
                 one per GPU that each run selects. In a cluster of several ranks, every run uses
-                all enabled GPUs, so it defaults to one per enabled GPU. Such a session also creates
+                all enabled GPUs, so it defaults to one per enabled GPU. With the NIXL UCX backend it creates
                 one UCX communication worker per thread when it joins, so that threads read from
                 other ranks without waiting for the lock.
             cluster: Runs every query across the ranks of a multi-node cluster, with ``gpus`` as
                 this rank's GPUs. Creating the session joins the other ranks, which must create
-                their sessions with the same GPU count and NIXL backends. A cluster of several
-                ranks needs a fixed ``RMM`` or ``RMM_FABRIC`` pool, because each GPU's pool is registered
-                for network reads once, and a build with NIXL. Queries compile for several nodes,
-                which makes their exchange layout ``"dense"``.
+                their sessions with the same GPU count and transport. The default VMM transport
+                maps FABRIC pools. NIXL requires a NIXL-enabled build, fixed GPU pools, and
+                matching backend lists. Multi-rank queries default to dense exchange.
             staging_pool_bytes: Initial size, in bytes, of the pinned host pool that file scans
                 read through and that the I/O cache keeps its column chunks in. Each CPU NUMA node
                 near an enabled GPU gets its own pool of this size, rounded down to whole huge
@@ -406,6 +406,24 @@ class Session:
     def gpus(self) -> tuple[int, ...]:
         """Enabled CUDA device IDs, in selection order."""
         return tuple(self._core.gpus)
+
+    def barrier(self) -> None:
+        """Wait until every rank of this session's cluster reaches the barrier.
+
+        All ranks must call barriers and execute queries in the same order. The barrier uses
+        the cluster's configured timeout and raises if the cluster has failed. Pending GPU work
+        and asynchronous compilation must be completed separately.
+
+        Sessions without a cluster, or with only one rank, return immediately.
+        """
+        self._core.barrier()
+
+    def abort_cluster(self, reason: str) -> None:
+        """Fail a multi-rank session and wake peers waiting at a barrier with the given reason.
+
+        A local or single-rank session returns immediately.
+        """
+        self._core.abort_cluster(reason)
 
     def cache_stats(self, *, gpu: int | None = None) -> dict[str, int]:
         """Counters for the selected GPU's input cache (the first GPU by default).
@@ -575,9 +593,10 @@ class Session:
         ``exchange_layout`` fixes the column shape of the chunks that broadcast and gather
         deliver. ``"dense"`` resolves position lists before those exchanges, so that runs can copy
         chunks between GPUs without copying the storage the lists point into. ``"preserve"``
-        keeps the shape and makes runs borrow. The default is ``"dense"`` when any two of the
-        session's GPUs are connected only by PCIe or the session spans several nodes, and
-        ``"preserve"`` otherwise. A session that spans several nodes cannot use ``"preserve"``.
+        keeps the shape and makes runs borrow. Multi-rank sessions require ``"dense"``. Compiling
+        with ``exchange_layout="preserve"`` across ranks raises ``NotImplementedError``. For a local
+        or single-rank session, the default is ``"dense"`` if any pair of selected GPUs is
+        connected only by PCIe, and ``"preserve"`` otherwise.
 
         Raises:
             RuntimeError: If the plan does not match the registered schemas, for example because

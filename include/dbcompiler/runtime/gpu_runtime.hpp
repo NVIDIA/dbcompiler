@@ -19,9 +19,12 @@
 #include <mutex>
 #include <optional>
 #include <span>
+#include <string_view>
 #include <vector>
 
 namespace dbcompiler {
+
+class FabricMemoryResource;
 
 /**
  * @brief Selects the allocator behind a GPU runtime's device memory pool.
@@ -33,9 +36,10 @@ namespace dbcompiler {
  * `cuda_async` uses a CUDA stream-ordered memory pool.
  *
  * Outside a cluster, `automatic` picks `rmm` when the device input cache is disabled and
- * `cuda_async` otherwise. ClusterRuntime::create instead tries `rmm_fabric` and uses `rmm` on all
- * ranks if any selected GPU lacks FABRIC support or authorization. It does not check NVLink
- * connectivity. Other initialization errors, including out-of-memory, do not trigger fallback.
+ * `cuda_async` otherwise. In a multi-rank VMM cluster, `automatic` requires `rmm_fabric`.
+ * For NIXL and single-rank clusters, it tries `rmm_fabric` and uses `rmm` on all ranks if any
+ * selected GPU lacks FABRIC support or authorization. Other errors, including out-of-memory,
+ * abort initialization.
  */
 enum class DevicePoolKind { automatic, rmm, cuda_async, rmm_fabric };
 
@@ -114,6 +118,9 @@ class GPURuntime {
   /// whole pool once instead of registering each buffer. NIXL transport in this repo does not
   /// support the CUDA async pool.
   [[nodiscard]] std::optional<std::span<std::byte>> pool_allocation() const;
+
+  /** @brief Returns the exportable pool when this runtime uses FABRIC memory. */
+  [[nodiscard]] FabricMemoryResource const* fabric_pool() const;
   [[nodiscard]] DeviceInputCache* input_cache() const;
   [[nodiscard]] DeviceInputCacheStats cache_stats() const;
   [[nodiscard]] ExecutionWorkers& workers() const;
@@ -121,8 +128,29 @@ class GPURuntime {
   /// `create_group` call lists all of that call's GPUs, in the order given to it.
   [[nodiscard]] std::span<GPUDeviceId const> group_devices() const { return group_devices_; }
 
-  /// Holds the runtime's query slot through construction, execution, and finalization.
+  /**
+   * @brief Holds the runtime's query slot through construction, execution, and finalization.
+   *
+   * @throw ClusterError if the runtime was retired, naming the failure that retired it.
+   */
   [[nodiscard]] std::unique_lock<std::mutex> acquire_execution() const;
+
+  /**
+   * @brief Retires the runtime after a run across nodes failed on it.
+   *
+   * Other ranks map this runtime's pool, and some may still be reading chunks that the failed run
+   * published and has since freed. Any new work on this runtime could be given those blocks and
+   * overwrite them while a peer reads them. A retired runtime therefore takes no more work: every
+   * later acquire_execution() throws ClusterError, which refuses queries, cudf conversions, and
+   * anything else that holds the query slot. Retiring cannot be undone. Joining a new cluster
+   * creates new runtimes.
+   *
+   * Call it while holding the query slot. Only the first failure is kept.
+   *
+   * @param failure Why the run failed. Later errors from acquire_execution() repeat it.
+   */
+  void retire(std::string_view failure) noexcept;
+
   void synchronize() const;
   void clear_input_cache();
 

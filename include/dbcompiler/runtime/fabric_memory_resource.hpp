@@ -10,6 +10,7 @@
 
 #include <rmm/aligned.hpp>
 
+#include <cuda.h>
 #include <cuda/memory_resource>
 #include <cuda/stream_ref>
 
@@ -46,6 +47,9 @@ class FabricMemoryResource final {
 
   /** @brief Grants read/write access to the backing allocation from the selected local GPUs. */
   void enable_access(std::span<GPUDeviceId const> devices);
+
+  /** @brief Returns the handle that another rank can import to map this pool. */
+  [[nodiscard]] CUmemFabricHandle fabric_handle() const;
 
   /** @brief Returns the complete mapped allocation, including granularity padding. */
   [[nodiscard]] std::span<std::byte> allocation() const;

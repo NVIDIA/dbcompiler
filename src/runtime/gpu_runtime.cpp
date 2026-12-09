@@ -22,6 +22,7 @@
 
 #include <map>
 #include <optional>
+#include <string>
 #include <string_view>
 
 namespace dbcompiler {
@@ -108,6 +109,10 @@ struct GPURuntime::Impl {
 
   MachineTopology topology;
   std::mutex execution_mutex;
+  // A separate mutex, because retire() is called while the query slot is held.
+  std::mutex retirement_mutex;
+  bool retired = false;
+  std::string retirement_failure;
   // Set when the runtime uses a CUDA async pool, whose peer access is granted per pool.
   std::optional<CudaAsyncMemoryResource> async_pool;
   std::optional<FabricMemoryResource> fabric_pool;
@@ -213,14 +218,42 @@ MachineTopology const& GPURuntime::topology() const { return impl_->topology; }
 
 cuda::stream_ref GPURuntime::stream() const { return impl_->stream; }
 rmm::device_async_resource_ref GPURuntime::mr() const { return *impl_->device_mr; }
+FabricMemoryResource const* GPURuntime::fabric_pool() const
+{ return impl_->fabric_pool ? &*impl_->fabric_pool : nullptr; }
+
 std::optional<std::span<std::byte>> GPURuntime::pool_allocation() const
 { return impl_->pool_allocation; }
 DeviceInputCache* GPURuntime::input_cache() const
 { return impl_->cache_enabled ? impl_->input_cache.get() : nullptr; }
 DeviceInputCacheStats GPURuntime::cache_stats() const { return impl_->input_cache->stats(); }
 ExecutionWorkers& GPURuntime::workers() const { return impl_->workers; }
+
 std::unique_lock<std::mutex> GPURuntime::acquire_execution() const
-{ return std::unique_lock<std::mutex>{impl_->execution_mutex}; }
+{
+  // Check after taking the slot, so that a caller who waited behind the failed run sees it.
+  std::unique_lock<std::mutex> execution{impl_->execution_mutex};
+  std::lock_guard const lock{impl_->retirement_mutex};
+  if (impl_->retired) {
+    throw ClusterError{
+      "GPU " + std::to_string(device_.value) +
+      " takes no more work, because a run across nodes failed on it: " + impl_->retirement_failure +
+      ". Other ranks may still read memory that the run freed into its pool. "
+      "Join a new cluster, which creates new GPU runtimes."};
+  }
+  return execution;
+}
+
+void GPURuntime::retire(std::string_view failure) noexcept
+{
+  std::lock_guard const lock{impl_->retirement_mutex};
+  if (impl_->retired) { return; }
+  impl_->retired = true;
+  try {
+    impl_->retirement_failure = failure;
+  } catch (...) {
+    // The runtime stays retired even if its reason cannot be stored.
+  }
+}
 
 void GPURuntime::synchronize() const
 {

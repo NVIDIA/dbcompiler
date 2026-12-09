@@ -311,7 +311,7 @@ add_executable(cluster_test cluster_test.cpp)
 target_link_libraries(cluster_test PRIVATE dbcompiler GTest::gtest_main)
 gtest_discover_tests(cluster_test WORKING_DIRECTORY ${CMAKE_RUNTIME_OUTPUT_DIRECTORY})
 
-# Forms clusters inside one process, and with NIXL also across processes that share the GPU.
+# Forms clusters inside one process, and across processes with NIXL or CUDA FABRIC mappings.
 add_executable(multi_rank_test multi_rank_test.cpp)
 target_link_libraries(multi_rank_test PRIVATE dbcompiler GTest::gtest_main)
 if(DBCOMPILER_ENABLE_PARQUET)

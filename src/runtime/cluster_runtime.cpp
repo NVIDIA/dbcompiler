@@ -30,11 +30,12 @@ namespace dbcompiler {
 
 namespace {
 
-#ifdef DBCOMPILER_ENABLE_NIXL
 /// Version of every message the ranks exchange: this hello blob, the stage barriers, and the
 /// chunk announcements those carry. Ranks compare it when they join, so a change to any of these
 /// layouts bumps it, and ranks built from sources with different layouts fail before any run.
-constexpr std::uint8_t cluster_protocol_version = 3;
+constexpr std::uint8_t cluster_protocol_version = 4;
+
+#ifdef DBCOMPILER_ENABLE_NIXL
 
 /// Lets the exchange hold a NIXL descriptor without depending on NIXL.
 struct NIXLRemoteDescriptor final : RemoteBufferDescriptor {
@@ -51,7 +52,7 @@ class NIXLRemoteMemory final : public RemoteMemory {
                 std::vector<std::byte>& output) const override
   { agent_->describe(address, bytes).serialize(output); }
 
-  std::shared_ptr<RemoteBufferDescriptor const> decode(
+  std::shared_ptr<RemoteBufferDescriptor const> deserialize_descriptor(
     std::span<std::byte const>& input) const override
   { return std::make_shared<NIXLRemoteDescriptor const>(NIXLBufferDescriptor::deserialize(input)); }
 
@@ -60,7 +61,7 @@ class NIXLRemoteMemory final : public RemoteMemory {
     std::vector<NIXLRead> nixl_reads;
     nixl_reads.reserve(reads.size());
     for (RemoteRead const& read : reads) {
-      // Every descriptor this process reads from came from decode().
+      // Every descriptor this process reads from came from deserialize_descriptor().
       auto const& source = static_cast<NIXLRemoteDescriptor const&>(read.source);
       nixl_reads.push_back(
         NIXLRead{source.nixl, 0, read.destination, read.destination_location, read.bytes});
@@ -157,11 +158,11 @@ std::string gpu_model(GPURuntime const& runtime)
          std::to_string(properties.minor) + ")";
 }
 #else
-/// Rejects a cluster of several ranks in a build that cannot read other ranks' memory.
+/// Reports an unavailable NIXL transport before waiting for peer ranks.
 [[noreturn]] void throw_without_nixl()
 {
   throw NotImplementedError{
-    "A cluster of several ranks needs NIXL. Configure the build with "
+    "The NIXL transport requires NIXL support. Configure the build with "
     "-DDBCOMPILER_ENABLE_NIXL=ON."};
 }
 #endif
@@ -190,19 +191,29 @@ std::unique_ptr<ClusterRuntime> ClusterRuntime::create(ClusterEnvironment const&
                                                        NumaNodeRuntimeOptions const& host_options)
 {
 #ifndef DBCOMPILER_ENABLE_NIXL
-  // Fail before connecting, which would otherwise wait for the other ranks first.
-  if (environment.world_size > 1) { throw_without_nixl(); }
+  if (environment.world_size > 1 && options.transport == ClusterTransport::nixl) {
+    throw_without_nixl();
+  }
 #endif
-  std::array const requested{static_cast<std::byte>(gpu_options.pool_kind)};
+  std::array const requested{static_cast<std::byte>(gpu_options.pool_kind),
+                             static_cast<std::byte>(options.transport),
+                             static_cast<std::byte>(cluster_protocol_version)};
   auto control_plane = ClusterControlPlane::connect(environment, requested, options.control_plane);
   try {
     for (auto const& peer : control_plane->bootstrap_blobs()) {
-      DBCOMPILER_EXPECTS(peer == ClusterPayload(requested.begin(), requested.end()),
-                         "Cluster ranks must request the same GPU pool kind",
-                         ClusterError);
+      DBCOMPILER_EXPECTS(
+        peer == ClusterPayload(requested.begin(), requested.end()),
+        "Cluster ranks must request the same GPU pool kind, transport, and protocol version",
+        ClusterError);
     }
     GPURuntimeOptions selected = gpu_options;
     std::vector<std::shared_ptr<GPURuntime>> runtimes;
+    if (options.transport == ClusterTransport::vmm && environment.world_size > 1) {
+      DBCOMPILER_EXPECTS(selected.pool_kind == DevicePoolKind::automatic ||
+                           selected.pool_kind == DevicePoolKind::rmm_fabric,
+                         "VMM transport requires rmm_fabric GPU pools");
+      selected.pool_kind = DevicePoolKind::rmm_fabric;
+    }
     if (selected.pool_kind == DevicePoolKind::automatic) {
       selected.pool_kind = DevicePoolKind::rmm_fabric;
       bool available     = true;
@@ -226,7 +237,14 @@ std::unique_ptr<ClusterRuntime> ClusterRuntime::create(ClusterEnvironment const&
                 << (use_fabric ? "rmm_fabric" : "rmm (FABRIC unavailable on at least one rank)")
                 << '\n';
     } else {
-      runtimes = GPURuntime::create_group(devices, selected, host_options);
+      try {
+        runtimes = GPURuntime::create_group(devices, selected, host_options);
+      } catch (FabricUnavailableError const& error) {
+        throw FabricUnavailableError{"Rank " + std::to_string(environment.rank) + ": " +
+                                     error.what()};
+      } catch (CUDAError const& error) {
+        throw CUDAError{"Rank " + std::to_string(environment.rank) + ": " + error.what()};
+      }
     }
     return join_connected(environment, std::move(runtimes), options, std::move(control_plane));
   } catch (std::exception const& error) {
@@ -257,6 +275,10 @@ std::unique_ptr<ClusterRuntime> ClusterRuntime::join_connected(
       impl->num_threads >= impl->runtimes.size(),
       "ClusterRuntimeOptions::num_threads must provide at least one thread per GPU");
     if (environment.world_size == 1) {
+      return std::unique_ptr<ClusterRuntime>{new ClusterRuntime{std::move(impl)}};
+    }
+    if (options.transport == ClusterTransport::vmm) {
+      impl->remote_memory = map_peer_pools(*impl->control_plane, impl->runtimes);
       return std::unique_ptr<ClusterRuntime>{new ClusterRuntime{std::move(impl)}};
     }
 #ifdef DBCOMPILER_ENABLE_NIXL

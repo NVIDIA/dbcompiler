@@ -22,14 +22,17 @@ namespace dbcompiler {
 
 namespace {
 
-void check_fabric_support(CUresult status)
+void check_fabric_support(CUresult status, char const* operation, GPUDeviceId device)
 {
+  if (status == CUDA_SUCCESS) { return; }
+  char const* name = nullptr;
+  cuGetErrorName(status, &name);
+  std::string const reason = std::string{operation} + " on GPU " + std::to_string(device.value) +
+                             ": " + (name ? name : "unknown CUDA error");
   if (status == CUDA_ERROR_NOT_SUPPORTED || status == CUDA_ERROR_NOT_PERMITTED) {
-    char const* name = nullptr;
-    cuGetErrorName(status, &name);
-    throw FabricUnavailableError{std::string{"FABRIC unavailable: "} + (name ? name : "unknown")};
+    throw FabricUnavailableError{reason};
   }
-  DBCOMPILER_CU_TRY(status);
+  throw CUDAError{reason};
 }
 
 }  // namespace
@@ -40,14 +43,24 @@ struct FabricMemoryResource::Impl {
     DBCOMPILER_EXPECTS(bytes > 0, "FABRIC pool size must be positive");
     DBCOMPILER_CUDA_TRY(cudaGetDevice(&device.value));
     int supported = 0;
-    check_fabric_support(cuDeviceGetAttribute(
-      &supported, CU_DEVICE_ATTRIBUTE_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED, device.value));
+    check_fabric_support(
+      cuDeviceGetAttribute(
+        &supported, CU_DEVICE_ATTRIBUTE_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED, device.value),
+      "cuDeviceGetAttribute",
+      device);
     DBCOMPILER_EXPECTS(
-      supported != 0, "CUDA VMM is required for a FABRIC pool", FabricUnavailableError);
-    check_fabric_support(cuDeviceGetAttribute(
-      &supported, CU_DEVICE_ATTRIBUTE_HANDLE_TYPE_FABRIC_SUPPORTED, device.value));
+      supported != 0,
+      "cuDeviceGetAttribute: no CUDA VMM support on GPU " + std::to_string(device.value),
+      FabricUnavailableError);
+    check_fabric_support(
+      cuDeviceGetAttribute(
+        &supported, CU_DEVICE_ATTRIBUTE_HANDLE_TYPE_FABRIC_SUPPORTED, device.value),
+      "cuDeviceGetAttribute",
+      device);
     DBCOMPILER_EXPECTS(
-      supported != 0, "CUDA FABRIC handles are unsupported on this GPU", FabricUnavailableError);
+      supported != 0,
+      "cuDeviceGetAttribute: no FABRIC handle support on GPU " + std::to_string(device.value),
+      FabricUnavailableError);
 
     CUmemAllocationProp properties{};
     properties.type          = CU_MEM_ALLOCATION_TYPE_PINNED;
@@ -57,22 +70,29 @@ struct FabricMemoryResource::Impl {
     properties.requestedHandleTypes = static_cast<CUmemAllocationHandleType>(
       CU_MEM_HANDLE_TYPE_FABRIC | CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR);
     int rdma_supported = 0;
-    check_fabric_support(cuDeviceGetAttribute(
-      &rdma_supported, CU_DEVICE_ATTRIBUTE_GPU_DIRECT_RDMA_WITH_CUDA_VMM_SUPPORTED, device.value));
+    check_fabric_support(
+      cuDeviceGetAttribute(
+        &rdma_supported, CU_DEVICE_ATTRIBUTE_GPU_DIRECT_RDMA_WITH_CUDA_VMM_SUPPORTED, device.value),
+      "cuDeviceGetAttribute",
+      device);
     properties.allocFlags.gpuDirectRDMACapable = rdma_supported != 0;
     std::size_t granularity                    = 0;
     check_fabric_support(
-      cuMemGetAllocationGranularity(&granularity, &properties, CU_MEM_ALLOC_GRANULARITY_MINIMUM));
+      cuMemGetAllocationGranularity(&granularity, &properties, CU_MEM_ALLOC_GRANULARITY_MINIMUM),
+      "cuMemGetAllocationGranularity",
+      device);
     DBCOMPILER_EXPECTS(bytes <= std::numeric_limits<std::size_t>::max() - (granularity - 1),
                        "FABRIC allocation size overflows");
     mapped_bytes = ((bytes + granularity - 1) / granularity) * granularity;
     try {
-      check_fabric_support(cuMemCreate(&handle, mapped_bytes, &properties, 0));
+      check_fabric_support(
+        cuMemCreate(&handle, mapped_bytes, &properties, 0), "cuMemCreate", device);
       has_handle = true;
       // Fail at construction if IMEX permissions do not permit export, before registering NIXL.
-      CUmemFabricHandle fabric_handle{};
       check_fabric_support(
-        cuMemExportToShareableHandle(&fabric_handle, handle, CU_MEM_HANDLE_TYPE_FABRIC, 0));
+        cuMemExportToShareableHandle(&fabric_handle, handle, CU_MEM_HANDLE_TYPE_FABRIC, 0),
+        "cuMemExportToShareableHandle",
+        device);
       DBCOMPILER_CU_TRY(cuMemAddressReserve(&address, mapped_bytes, 0, 0, 0));
       reserved = true;
       DBCOMPILER_CU_TRY(cuMemMap(address, mapped_bytes, 0, handle, 0));
@@ -80,7 +100,8 @@ struct FabricMemoryResource::Impl {
       CUmemAccessDesc access{};
       access.location = properties.location;
       access.flags    = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
-      check_fabric_support(cuMemSetAccess(address, mapped_bytes, &access, 1));
+      check_fabric_support(
+        cuMemSetAccess(address, mapped_bytes, &access, 1), "cuMemSetAccess", device);
     } catch (...) {
       release();
       throw;
@@ -101,6 +122,7 @@ struct FabricMemoryResource::Impl {
   std::size_t capacity;
   std::size_t mapped_bytes = 0;
   CUmemGenericAllocationHandle handle{};
+  CUmemFabricHandle fabric_handle{};
   CUdeviceptr address = 0;
   std::atomic<bool> borrowed{false};
   bool has_handle = false;
@@ -111,6 +133,8 @@ struct FabricMemoryResource::Impl {
 FabricMemoryResource::FabricMemoryResource(std::size_t bytes) : impl_{std::make_shared<Impl>(bytes)}
 {
 }
+
+CUmemFabricHandle FabricMemoryResource::fabric_handle() const { return impl_->fabric_handle; }
 
 void FabricMemoryResource::enable_access(std::span<GPUDeviceId const> devices)
 {
@@ -125,7 +149,9 @@ void FabricMemoryResource::enable_access(std::span<GPUDeviceId const> devices)
   }
   if (!access.empty()) {
     check_fabric_support(
-      cuMemSetAccess(impl_->address, impl_->mapped_bytes, access.data(), access.size()));
+      cuMemSetAccess(impl_->address, impl_->mapped_bytes, access.data(), access.size()),
+      "cuMemSetAccess",
+      impl_->device);
   }
 }
 

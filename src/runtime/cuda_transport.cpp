@@ -69,6 +69,9 @@ void copy_buffers_async(TransferBuffer const& source,
   auto const destination_gpu = destination.location.device_id();
   DBCOMPILER_EXPECTS(!destination_gpu || *destination_gpu == execution_gpu,
                      "copy_buffers_async: device destination must be on the stream's GPU");
+  bool const remote_source = source.location.kind() == MemoryLocation::Kind::remote_device;
+  DBCOMPILER_EXPECTS(destination.location.kind() != MemoryLocation::Kind::remote_device,
+                     "Imported FABRIC mappings are read-only");
   if (!destination_gpu && source_gpu) {
     DBCOMPILER_EXPECTS(*source_gpu == execution_gpu,
                        "copy_buffers_async: host copies use a stream of the source GPU");
@@ -92,8 +95,9 @@ void copy_buffers_async(TransferBuffer const& source,
                                             stream.get()));
   } else {
     cudaMemcpyKind const kind =
-      source_gpu ? (destination_gpu ? cudaMemcpyDeviceToDevice : cudaMemcpyDeviceToHost)
-                 : (destination_gpu ? cudaMemcpyHostToDevice : cudaMemcpyHostToHost);
+      (source_gpu || remote_source)
+        ? (destination_gpu ? cudaMemcpyDeviceToDevice : cudaMemcpyDeviceToHost)
+        : (destination_gpu ? cudaMemcpyHostToDevice : cudaMemcpyHostToHost);
     DBCOMPILER_CUDA_TRY(
       cudaMemcpyAsync(writable_destination, source_start, bytes, kind, stream.get()));
   }

@@ -196,9 +196,12 @@ class Table {
    *
    * @param[in] stream CUDA stream used for async copies.
    * @param[in] mr     Device memory resource used for copied buffers.
+   * @param[in] copy_only_referenced_chars For plain, directly indexed strings with borrowed
+   *             characters, copy only the characters referenced by the rows and adjust offsets.
    */
   [[nodiscard]] std::unique_ptr<Table> copy(cuda::stream_ref stream,
-                                            rmm::device_async_resource_ref mr) const;
+                                            rmm::device_async_resource_ref mr,
+                                            bool copy_only_referenced_chars = false) const;
 
   /**
    * @brief Releases all columns from this table.
@@ -208,6 +211,17 @@ class Table {
    * @return The vector of columns
    */
   std::vector<std::unique_ptr<Column>> release() { return std::move(columns_); }
+
+  /**
+   * @brief Replaces buffers borrowed from another rank with local copies in this table.
+   *
+   * Copies may still be in flight when this method returns. The caller must keep the remote source
+   * buffers alive until the copies complete on `stream`.
+   *
+   * @param[in] stream CUDA stream on the destination GPU used for the copies.
+   * @param[in] mr Device memory resource that allocates on the same GPU as `stream`.
+   */
+  void own_remote_buffers(cuda::stream_ref stream, rmm::device_async_resource_ref mr);
 
   /// Makes selected buffers local to target, preserving encoding and shared position lists.
   /// Already-local buffers remain borrowed or owning as before. The caller keeps borrowed

@@ -84,6 +84,13 @@ MemoryLocation MemoryLocation::device(GPUDeviceId device)
   return {Kind::device, device.value};
 }
 
+MemoryLocation MemoryLocation::remote_device(int rank, GPUDeviceId device)
+{
+  DBCOMPILER_EXPECTS(rank >= 0, "MemoryLocation: publishing rank must be nonnegative");
+  DBCOMPILER_EXPECTS(device.value >= 0, "MemoryLocation: CUDA device ID must be nonnegative");
+  return {Kind::remote_device, device.value, rank};
+}
+
 MemoryLocation pointer_memory_location(void const* pointer)
 {
   if (pointer == nullptr) { return {}; }

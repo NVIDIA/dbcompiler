@@ -8,11 +8,14 @@
 #include <dbcompiler/plan/tma_preload.hpp>
 #include <dbcompiler/table/pos_list.hpp>
 #include <dbcompiler/table/table.hpp>
+#include <dbcompiler/utilities/device.hpp>
 #include <dbcompiler/utilities/helper.hpp>
 #include <dbcompiler/utilities/memory.hpp>
+#include <dbcompiler/utilities/nvtx.hpp>
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -185,7 +188,13 @@ ColumnLayoutResult Table::column_layout(std::vector<SizeType> const& preload_col
     // probe reads `num_runs` from the interior node, whose buffer is null.
     EncodedSequence const& values = table_column->data_sequence();
     for (unsigned int offset = 0; offset < values.num_slots(); ++offset) {
-      cols.buffer_ptr[slots.data + offset]    = values.slot(offset).buffer.data();
+      Buffer const& buffer                 = values.slot(offset).buffer;
+      cols.buffer_ptr[slots.data + offset] = buffer.data();
+      if (buffer.location().kind() == MemoryLocation::Kind::remote_device) {
+        nvtx3::mark_in<DBCompilerDomain>(
+          "Kernel layout uses VMM input",
+          nvtx3::payload{reinterpret_cast<std::uintptr_t>(buffer.data())});
+      }
       cols.comp_metadata[slots.data + offset] = values.slot(offset).metadata;
     }
     // Only an unencoded root needs a width synthesized for it; every other node's metadata is what
@@ -193,11 +202,24 @@ ColumnLayoutResult Table::column_layout(std::vector<SizeType> const& preload_col
     cols.comp_metadata[slots.data] =
       slot_metadata(values.spec(), values.slot(0).metadata, elem_size);
     // Varlen buffer
-    if (slots.varlen != no_slot) { cols.buffer_ptr[slots.varlen] = table_column->varlen(); }
+    if (slots.varlen != no_slot) {
+      void const* pointer = table_column->varlen();
+      cols.buffer_ptr[slots.varlen] = pointer;
+      if (pointer != nullptr &&
+          table_column->varlen_location().kind() == MemoryLocation::Kind::remote_device) {
+        nvtx3::mark_in<DBCompilerDomain>(
+          "Kernel layout uses VMM string characters", nvtx3::payload{reinterpret_cast<std::uintptr_t>(pointer)});
+      }
+    }
     // Position list
     std::shared_ptr<PositionList> const& pos_list = table_column->pos_list();
     if (pos_list) {
       cols.buffer_ptr[slots.pos_list] = pos_list->raw_data();
+      if (pos_list->location().kind() == MemoryLocation::Kind::remote_device) {
+        nvtx3::mark_in<DBCompilerDomain>(
+          "Kernel layout uses VMM position list",
+          nvtx3::payload{reinterpret_cast<std::uintptr_t>(pos_list->raw_data())});
+      }
       cols.comp_metadata[slots.pos_list] =
         slot_metadata(pos_list->spec(), pos_list->metadata(), sizeof(SizeType));
     }
@@ -206,7 +228,15 @@ ColumnLayoutResult Table::column_layout(std::vector<SizeType> const& preload_col
     DBCOMPILER_EXPECTS(!table_column->has_validity_mask() || slots.validity != no_slot,
                        "Table::column_layout: a validity mask on a column whose type is not "
                        "nullable has no layout slot");
-    if (slots.validity != no_slot) { cols.buffer_ptr[slots.validity] = table_column->validity(); }
+    if (slots.validity != no_slot) {
+      void const* pointer = table_column->validity();
+      cols.buffer_ptr[slots.validity] = pointer;
+      if (pointer != nullptr &&
+          table_column->validity_location().kind() == MemoryLocation::Kind::remote_device) {
+        nvtx3::mark_in<DBCompilerDomain>(
+          "Kernel layout uses VMM validity mask", nvtx3::payload{reinterpret_cast<std::uintptr_t>(pointer)});
+      }
+    }
   }
 
   // Reserve a 16B-aligned shared tile slice for each staged buffer: one tile's packed bytes padded
@@ -355,7 +385,9 @@ std::unique_ptr<Table> Table::view(SizeType start_idx,
   return std::make_unique<Table>(slice_rows, std::move(view_columns));
 }
 
-std::unique_ptr<Table> Table::copy(cuda::stream_ref stream, rmm::device_async_resource_ref mr) const
+std::unique_ptr<Table> Table::copy(cuda::stream_ref stream,
+                                   rmm::device_async_resource_ref mr,
+                                   bool copy_only_referenced_chars) const
 {
   std::vector<std::unique_ptr<Column>> copied_columns;
   copied_columns.reserve(columns_.size());
@@ -379,13 +411,16 @@ std::unique_ptr<Table> Table::copy(cuda::stream_ref stream, rmm::device_async_re
         pos_list        = copy_pos_list(column->pos_list(), copied_pos_lists, stream, mr);
         data            = column->data_sequence().copy(stream, mr);
         copied_validity = validity.copy(stream, mr);
-        copied_varlen   = varlen.copy(stream, mr);
-        copied_column   = std::make_unique<Column>(column->type(),
-                                                   column->num_rows(),
-                                                   std::move(data),
-                                                   std::move(copied_validity),
-                                                   std::move(copied_varlen),
-                                                   std::move(pos_list));
+        bool const compact_chars =
+          copy_only_referenced_chars && column->has_borrowed_dense_string_chars();
+        copied_varlen = compact_chars ? std::move(varlen) : varlen.copy(stream, mr);
+        copied_column = std::make_unique<Column>(column->type(),
+                                                 column->num_rows(),
+                                                 std::move(data),
+                                                 std::move(copied_validity),
+                                                 std::move(copied_varlen),
+                                                 std::move(pos_list));
+        if (compact_chars) { copied_column->gather_varlen(stream, mr); }
       } catch (...) {
         // Keep this column's completed destinations alive while the stream drains.
         try {
@@ -406,6 +441,40 @@ std::unique_ptr<Table> Table::copy(cuda::stream_ref stream, rmm::device_async_re
     throw;
   }
   return std::make_unique<Table>(num_rows_, std::move(copied_columns));
+}
+
+void Table::own_remote_buffers(cuda::stream_ref stream, rmm::device_async_resource_ref mr)
+{
+  std::vector<BufferRelocationRequest> requests;
+  for (SizeType column_idx = 0; column_idx < num_columns(); ++column_idx) {
+    Column& source = *column(column_idx);
+    if (source.varlen_location().kind() == MemoryLocation::Kind::remote_device &&
+        source.has_borrowed_dense_string_chars()) {
+      // A slice still points at the whole peer character buffer. Gather its rows while the
+      // upstream stage owns that buffer. This also makes its words and validity mask local.
+      source.gather_varlen(stream, mr);
+      continue;
+    }
+    BufferMask mask{};
+    auto const has_remote_storage = [](EncodedSequence const& sequence) {
+      return std::any_of(
+        sequence.slots().begin(), sequence.slots().end(), [](EncodedSlot const& slot) {
+          return slot.buffer.location().kind() == MemoryLocation::Kind::remote_device;
+        });
+    };
+    if (has_remote_storage(source.data_sequence())) { mask = mask | data_buffer; }
+    if (source.varlen_location().kind() == MemoryLocation::Kind::remote_device) {
+      mask = mask | varlen_buffer;
+    }
+    if (source.validity_location().kind() == MemoryLocation::Kind::remote_device) {
+      mask = mask | validity_buffer;
+    }
+    if (source.pos_list() && has_remote_storage(source.pos_list()->sequence())) {
+      mask = mask | pos_list_buffer;
+    }
+    if (mask != 0) { requests.push_back({column_idx, mask}); }
+  }
+  if (!requests.empty()) { relocate_to_gpu(requests, stream_device(stream), stream, mr); }
 }
 
 void Table::relocate_to_gpu(std::span<BufferRelocationRequest const> requests,
@@ -429,14 +498,19 @@ void Table::relocate_to_gpu(std::span<BufferRelocationRequest const> requests,
       static_cast<BufferMask>(request.buffers & ~pos_list_buffer);
     selected->relocate_buffers_to_gpu(target, stream, mr, without_positions);
     std::shared_ptr<PositionList> positions = selected->pos_list();
-    if ((request.buffers & pos_list_buffer) == 0 || !positions || positions->byte_size() == 0 ||
-        positions->location() == MemoryLocation::device(target)) {
+    auto const on_target                    = [target](PositionList const& list) {
+      auto const& slots = list.sequence().slots();
+      return std::all_of(slots.begin(), slots.end(), [target](EncodedSlot const& slot) {
+        return slot.buffer.empty() || slot.buffer.location() == MemoryLocation::device(target);
+      });
+    };
+    if ((request.buffers & pos_list_buffer) == 0 || !positions || on_target(*positions)) {
       continue;
     }
     auto& copied = copied_positions[positions.get()];
     if (!copied) {
       copied = positions->copy(stream, mr);
-      DBCOMPILER_EXPECTS(copied->location() == MemoryLocation::device(target),
+      DBCOMPILER_EXPECTS(on_target(*copied),
                          "Table::relocate_to_gpu: destination resource is not on the target GPU");
       positions->order_release_after(stream);
       original_positions.push_back(positions);

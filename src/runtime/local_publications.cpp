@@ -21,12 +21,6 @@ namespace dbcompiler {
 
 namespace {
 
-bool is_dense_string_with_borrowed_chars(Column const& column)
-{
-  return column.type().type_id() == DataType::STRING && column.data_spec().is_plain() &&
-         column.pos_list() == nullptr && column.varlen_size() > 0 && !column.owns_varlen();
-}
-
 // A dense string view, such as a split-shuffle slice, can borrow a character buffer far larger
 // than the characters its rows use. Replacing it with a compact owned copy on the producer means a
 // copying receiver moves only the characters it needs and never reads another GPU's buffer.
@@ -36,7 +30,7 @@ void compact_borrowed_strings(Table& chunk,
 {
   for (SizeType column_idx = 0; column_idx < chunk.num_columns(); ++column_idx) {
     Column& column = *chunk.column(column_idx);
-    if (is_dense_string_with_borrowed_chars(column)) { column.gather_varlen(stream, mr); }
+    if (column.has_borrowed_dense_string_chars()) { column.gather_varlen(stream, mr); }
   }
 }
 
@@ -102,6 +96,7 @@ class LocalPublications::Publication final : public ExchangePublication {
   {
     DBCOMPILER_EXPECTS(chunk != nullptr, "Exchange publication requires a table");
     DBCOMPILER_EXPECTS(!finished_, "Cannot append after exchange finalization");
+    chunk->own_remote_buffers(stream, mr);
     if (any_copying_receiver_) {
       require_no_position_lists(*chunk);
       compact_borrowed_strings(*chunk, stream, mr);
@@ -124,6 +119,7 @@ class LocalPublications::Publication final : public ExchangePublication {
       });
     DBCOMPILER_EXPECTS(destination != destinations_.end(),
                        "Exchange publication receiver is not configured");
+    chunk->own_remote_buffers(stream, mr);
     if (destination->route.delivery == ExchangeDeliveryClass::copy) {
       require_no_position_lists(*chunk);
       compact_borrowed_strings(*chunk, stream, mr);
@@ -139,24 +135,32 @@ class LocalPublications::Publication final : public ExchangePublication {
                               cuda::stream_ref stream,
                               rmm::device_async_resource_ref mr)
   {
-    auto const registered = [&](rmm::device_async_resource_ref resource) {
-      return std::any_of(owner_.resources_.begin(), owner_.resources_.end(),
-                         [&](CUDAExchangeResource const& candidate) {
-                           return candidate.mr == resource;
-                         });
+    // A buffer borrowed from another rank reports this rank's resource, although its bytes stay in
+    // the peer's pool, so its location must be checked too. append_to() and append_to_all() already
+    // make such buffers local, and this check keeps the decision correct without relying on that.
+    auto const registered = [&](rmm::device_async_resource_ref resource, MemoryLocation location) {
+      return location.kind() != MemoryLocation::Kind::remote_device &&
+             std::any_of(
+               owner_.resources_.begin(),
+               owner_.resources_.end(),
+               [&](CUDAExchangeResource const& candidate) { return candidate.mr == resource; });
     };
     bool needs_copy = false;
     for (SizeType column_idx = 0; column_idx < chunk->num_columns(); ++column_idx) {
       Column const& column = *chunk->column(column_idx);
       DBCOMPILER_EXPECTS(column.data_spec().is_plain() && column.pos_list() == nullptr,
-                         "Remote exchange requires plain dense columns", NotImplementedError);
+                         "Remote exchange requires plain dense columns",
+                         NotImplementedError);
       needs_copy = needs_copy ||
-        (column.data_size() != 0 && !registered(column.data_memory_resource())) ||
-        (column.varlen_size() != 0 && !registered(column.varlen_memory_resource())) ||
-        (column.validity_size() != 0 && !registered(column.validity_memory_resource()));
+                   (column.data_size() != 0 &&
+                    !registered(column.data_memory_resource(), column.data_location())) ||
+                   (column.varlen_size() != 0 &&
+                    !registered(column.varlen_memory_resource(), column.varlen_location())) ||
+                   (column.validity_size() != 0 &&
+                    !registered(column.validity_memory_resource(), column.validity_location()));
     }
     if (needs_copy) {
-      auto replacement = chunk->copy(stream, mr);
+      auto replacement              = chunk->copy(stream, mr, /*copy_only_referenced_chars=*/true);
       replacement->source_row_range = chunk->source_row_range;
       // A host-backed source may be owned by this chunk. Finish the copy before releasing it.
       stream.sync();

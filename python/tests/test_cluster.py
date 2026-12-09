@@ -20,8 +20,10 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
+from unittest import mock
 
 import cupy
 import dbcompiler as dbc
@@ -42,6 +44,7 @@ class ClusterTest(unittest.TestCase):
                                "DBCOMPILER_JOB_TOKEN": "token"})
             cluster = dbc.Cluster.from_environment(nixl_backends=["LIBFABRIC", "UCX"])
             self.assertEqual((cluster.rank, cluster.world_size, cluster.local_rank), (1, 3, 1))
+            self.assertEqual(cluster.transport, "vmm")
             self.assertEqual(cluster.nixl_backends, ["LIBFABRIC", "UCX"])
             del os.environ["MASTER_PORT"]
             with self.assertRaises(RuntimeError):
@@ -66,11 +69,30 @@ class ClusterTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             cluster(0).select_gpus([0, 0], 1)
         with self.assertRaises(ValueError):
-            dbc.Cluster(0, 2, "localhost", 29500, "token", nixl_backends=[])
+            dbc.Cluster(0, 2, "localhost", 29500, "token", transport="nixl", nixl_backends=[])
+
+    def test_join_request_forwards_transport(self):
+        for options, backends, expected in (
+            ({}, [], "vmm"),
+            ({"transport": "nixl"}, ["UCX"], "nixl"),
+        ):
+            with self.subTest(transport=expected):
+                cluster = dbc.Cluster(0, 2, "localhost", 29500, "token",
+                                      nixl_backends=backends, **options)
+                self.assertEqual(cluster.transport, expected)
+                with mock.patch.object(dbcompiler._native, "ClusterJoinRequest",
+                                       wraps=dbcompiler._native.ClusterJoinRequest) as constructor:
+                    cluster._join_request()
+                constructor.assert_called_once_with(mock.ANY, backends, None, expected)
+
+    def test_rejects_unknown_transport(self):
+        with self.assertRaises(ValueError):
+            dbc.Cluster(0, 2, "localhost", 29500, "token", transport="unknown")
 
     def test_a_cluster_of_one_runs_like_a_plain_session(self):
         session = dbc.Session(5, 0, pool_kind=dbc.DevicePoolKind.RMM,
                               cluster=dbc.Cluster(0, 1, "localhost", 29500, "token"))
+        session.barrier()
         schema = [("value", dbc.int32())]
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "values.parquet"
@@ -81,6 +103,10 @@ class ClusterTest(unittest.TestCase):
         with cupy.cuda.Device(result.device):
             values = result.to_cudf(["value"])["value"].to_arrow().to_pylist()
         self.assertEqual(values, [1, 2, 3])
+
+    def test_barrier_without_a_cluster_returns(self):
+        session = dbc.Session(5, 0, pool_kind=dbc.DevicePoolKind.RMM)
+        session.barrier()
 
 
 # --------------------------------------------------------------------------------------------
@@ -142,11 +168,41 @@ def run_compile_failure(cluster, session, directory):
     done.touch()
 
 
+def check_session_barrier(cluster, session, directory):
+    """Keep rank 0 waiting while a Python thread releases rank 1 to join the barrier."""
+    ready = Path(directory) / "rank0_ready"
+    finished = Path(directory) / "rank0_finished"
+    if cluster.rank == 0:
+        def release_peer():
+            time.sleep(0.25)
+            ready.touch()
+
+        # The thread must still be able to acquire the GIL while the main thread waits.
+        release_thread = threading.Thread(target=release_peer, daemon=True)
+        release_thread.start()
+        session.barrier()
+        finished.touch()
+        release_thread.join(timeout=10)
+        assert not release_thread.is_alive(), "barrier did not release the GIL"
+    else:
+        deadline = time.monotonic() + 10
+        while not ready.exists():
+            assert time.monotonic() < deadline, "rank 0 did not release the waiting Python thread"
+            time.sleep(0.01)
+        assert not finished.exists(), "barrier returned before rank 1 entered it"
+        session.barrier()
+    session.barrier()
+    assert finished.exists(), "rank 0 did not finish the first barrier"
+
+
 def run_rank(scenario, directory):
     """One rank of a two-process case. Rank 0 writes what it checked into ``directory``."""
-    cluster = dbc.Cluster.from_environment(barrier_timeout=60)
+    cluster = dbc.Cluster.from_environment(transport="nixl", barrier_timeout=60)
     session = dbc.Session(20, 0, pool_kind=dbc.DevicePoolKind.RMM, gpus=[0], num_threads=4,
                           cluster=cluster)
+    if scenario == "barrier":
+        check_session_barrier(cluster, session, directory)
+        scenario = "gather"
     path = Path(directory) / f"rank{cluster.rank}.parquet"
     rows = mixed_rows(cluster.rank)
     pq.write_table(pa.table({
@@ -219,6 +275,10 @@ class TwoRankTest(unittest.TestCase):
         self.assertEqual(report["exchange_layout"], "dense")
         self.assertTrue(report["gpus_rejected"])
         self.assertTrue(report["failed_cluster_rejected"])
+        self.assertEqual(report["rows"], self.expected_rows())
+
+    def test_barrier_waits_for_all_ranks_before_running_a_query(self):
+        report = self.run_ranks("barrier")
         self.assertEqual(report["rows"], self.expected_rows())
 
     def test_hash_shuffle_moves_rows_and_strings_between_ranks(self):

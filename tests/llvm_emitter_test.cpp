@@ -191,10 +191,14 @@ TEST(LlvmEmitterTest, ProjectStoresMultipleFixedWidthExpressions)
   llvm::Function const* function = module->getFunction("project_row");
   ASSERT_NE(function, nullptr);
 
-  std::size_t store_count   = 0;
-  bool found_bool_extension = false;
+  std::size_t input_value_loads = 0;
+  std::size_t store_count       = 0;
+  bool found_bool_extension     = false;
   for (llvm::BasicBlock const& block : *function) {
     for (llvm::Instruction const& instruction : block) {
+      if (llvm::isa<llvm::LoadInst>(instruction) && instruction.getType()->isIntegerTy(32)) {
+        ++input_value_loads;
+      }
       if (llvm::isa<llvm::StoreInst>(instruction)) { ++store_count; }
       if (llvm::ZExtInst const* extension = llvm::dyn_cast<llvm::ZExtInst>(&instruction)) {
         found_bool_extension = found_bool_extension || (extension->getSrcTy()->isIntegerTy(1) &&
@@ -202,8 +206,40 @@ TEST(LlvmEmitterTest, ProjectStoresMultipleFixedWidthExpressions)
       }
     }
   }
+  EXPECT_EQ(input_value_loads, 2u);  // Both projections read the same two input columns.
   EXPECT_EQ(store_count, 2u);
   EXPECT_TRUE(found_bool_extension);
+}
+
+TEST(LlvmEmitterTest, RewindingBuilderDefinesColumnValueBeforeUse)
+{
+  using namespace dbcompiler;
+  llvm::LLVMContext context;
+  llvm::Module module{"rewind", context};
+  llvm::IRBuilder<> builder{context};
+  llvm::FunctionType* function_type =
+    llvm::FunctionType::get(builder.getInt32Ty(), {builder.getPtrTy()}, false);
+  llvm::Function* function =
+    llvm::Function::Create(function_type, llvm::Function::ExternalLinkage, "read_row", module);
+  llvm::BasicBlock* entry = llvm::BasicBlock::Create(context, "entry", function);
+  builder.SetInsertPoint(entry);
+
+  DataType const type{DataType::INT32};
+  ColumnRefExpression const column{0u, type};
+  DualIndexAccess const access{function->getArg(0),
+                               llvm::ConstantPointerNull::get(builder.getPtrTy()),
+                               builder.getInt32(0),
+                               builder.getInt32(0),
+                               make_access_plans({ColumnDescriptor{type}}, {})};
+  llvm::Value* later_value = access.emit_column_data(builder, column);
+  builder.SetInsertPoint(entry, entry->begin());
+  llvm::Value* earlier_value = access.emit_column_data(builder, column);
+  llvm::Value* incremented   = builder.CreateAdd(earlier_value, builder.getInt32(1));
+  builder.SetInsertPoint(entry);
+  builder.CreateRet(builder.CreateAdd(incremented, later_value));
+
+  EXPECT_NE(earlier_value, later_value);
+  EXPECT_FALSE(llvm::verifyModule(module, &llvm::errs()));
 }
 
 dbcompiler::AggregationNode::Aggregate make_sum(dbcompiler::SizeType column_idx, int32_t scale)
@@ -272,6 +308,81 @@ std::vector<dbcompiler::AggregationNode::Aggregate> extract_aggregates()
 }  // namespace
 
 // ===== Groupby assembly metadata =====
+
+TEST(LlvmEmitterTest, LocalGroupbyReusesDecodedColumnsAcrossSumPartials)
+{
+  using namespace dbcompiler;
+  using Function = AggregationNode::AggregateFunction;
+  DataType const type{DataType::INT64};
+  auto key    = std::make_shared<ColumnRefExpression>(0u, type);
+  auto first  = std::make_shared<ColumnRefExpression>(1u, type);
+  auto second = std::make_shared<ColumnRefExpression>(2u, type);
+  // Independent AST nodes for the same two logical inputs to the third SUM.
+  auto sum = std::make_shared<BinaryExpression>(BinaryOperator::ADD,
+                                                std::make_shared<ColumnRefExpression>(1u, type),
+                                                std::make_shared<ColumnRefExpression>(2u, type));
+  ColumnDescriptor const packed{.type = type, .value_spec = for_bitpack_spec()};
+  auto bitcode =
+    emit_local_groupby(nullptr,
+                       {key},
+                       {{first, Function::SUM}, {second, Function::SUM}, {sum, Function::SUM}},
+                       {ColumnDescriptor{.type = type}, packed, packed},
+                       {},
+                       {1u, 2u});
+  llvm::LLVMContext context;
+  auto module = parse_bitcode(bitcode.update_source.bitcode, context);
+  ASSERT_FALSE(llvm::verifyModule(*module, &llvm::errs()));
+  auto const* update = module->getFunction("aggregate_update");
+  ASSERT_NE(update, nullptr);
+  std::vector<llvm::Value const*> contributions;
+  for (llvm::BasicBlock const& block : *update) {
+    for (llvm::Instruction const& instruction : block) {
+      if (auto const* atomic = llvm::dyn_cast<llvm::AtomicRMWInst>(&instruction)) {
+        contributions.push_back(atomic->getValOperand());
+      }
+    }
+  }
+  ASSERT_EQ(contributions.size(), 3u);
+  EXPECT_NE(contributions[0], contributions[1]);
+  auto const* addition = llvm::dyn_cast<llvm::BinaryOperator>(contributions[2]);
+  ASSERT_NE(addition, nullptr);
+  ASSERT_EQ(addition->getOpcode(), llvm::Instruction::Add);
+  EXPECT_EQ(addition->getOperand(0), contributions[0]);
+  EXPECT_EQ(addition->getOperand(1), contributions[1]);
+}
+
+TEST(LlvmEmitterTest, LocalGroupbyKeepsConditionalColumnReadInsideBranch)
+{
+  using namespace dbcompiler;
+  using Function = AggregationNode::AggregateFunction;
+  DataType const type{DataType::INT64};
+  auto key       = std::make_shared<ColumnRefExpression>(0u, type);
+  auto value     = std::make_shared<ColumnRefExpression>(1u, type);
+  auto zero      = std::make_shared<LiteralExpression>(LiteralExpression::int64(0));
+  auto condition = std::make_shared<BinaryExpression>(BinaryOperator::GREATER, key, zero);
+  auto select    = std::make_shared<IfThenElseExpression>(condition, value, zero);
+  // The first aggregate needs value only on its true branch. The second also needs it on
+  // rows that took the false branch, where the first decode's result is unavailable.
+  auto bitcode =
+    emit_local_groupby(nullptr,
+                       {key},
+                       {{select, Function::SUM}, {value, Function::SUM}},
+                       {ColumnDescriptor{.type = type},
+                        ColumnDescriptor{.type = type, .value_spec = for_bitpack_spec()}},
+                       {},
+                       {});
+  llvm::LLVMContext context;
+  auto module = parse_bitcode(bitcode.update_source.bitcode, context);
+  ASSERT_FALSE(llvm::verifyModule(*module, &llvm::errs()));
+  auto const* update = module->getFunction("aggregate_update");
+  ASSERT_NE(update, nullptr);
+  auto const* then_block = find_block(*update, "if_then");
+  auto const* else_block = find_block(*update, "if_else");
+  ASSERT_NE(then_block, nullptr);
+  ASSERT_NE(else_block, nullptr);
+  EXPECT_GT(count_load_instructions(*then_block), 0u);
+  EXPECT_EQ(count_load_instructions(*else_block), 0u);
+}
 
 // Local assembly reports the operator metadata: state size, key mapping/types, partial columns,
 // and a fused filter when a predicate is given.

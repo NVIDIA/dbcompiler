@@ -34,27 +34,35 @@ class ColumnRefExpression;
 [[nodiscard]] llvm::StructType* column_layout_struct_type(llvm::LLVMContext& context);
 
 /**
- * @brief Emits IR to read a column's value at the operator's current row through the dual-index
- * `(ColumnLayout cols, void const* shared_base, uint32_t local_idx, uint32_t global_idx)` ABI:
- * staged columns are read from the shared tile at `local_idx` and the rest from global memory at
- * `global_idx`.
+ * @brief Emits LLVM IR to read the current row through the dual-index column layout.
+ *
+ * Staged columns use `local_idx` in the shared tile and other columns use `global_idx` in global
+ * memory.
+ *
+ * The input row must not change while the generated code evaluates it. `emit_column_data()` may
+ * return the value an earlier read of the same column already loaded, so generated code that
+ * writes to an input column and then reads it again would get the value from before the write.
  */
 class DualIndexAccess {
  public:
-  /// @param[in] cols        SSA value for the `ColumnLayout const* cols` parameter (ptr).
-  /// @param[in] shared_base SSA value for the `void const* shared_base` parameter (ptr).
-  /// @param[in] local_idx   SSA value for the tile-local row index (i32).
-  /// @param[in] global_idx  SSA value for the absolute row index (i32).
-  /// @param[in] access_plans Per-column routing, indexed by column index.
+  /**
+   * @param[in] cols SSA value for the `ColumnLayout const* cols` parameter (ptr).
+   * @param[in] shared_base SSA value for the `void const* shared_base` parameter (ptr).
+   * @param[in] local_idx SSA value for the tile-local row index (i32).
+   * @param[in] global_idx SSA value for the absolute row index (i32).
+   * @param[in] access_plans Per-column routing, indexed by column index.
+   */
   DualIndexAccess(llvm::Value* cols,
                   llvm::Value* shared_base,
                   llvm::Value* local_idx,
                   llvm::Value* global_idx,
                   std::vector<std::optional<AccessPlan>> access_plans);
 
-  /// Emits IR loading `column_ref_expr`'s value at the current row. The returned SSA value's
-  /// LLVM type matches the column DataType's storage (For example, i32 for INT32/DATE, i64 for
-  /// INT64/DECIMAL64).
+  /**
+   * @brief Returns the column value at the current row as an SSA value in its LLVM storage type.
+   *
+   * For example, INT32 and DATE use i32, while INT64 and DECIMAL64 use i64.
+   */
   [[nodiscard]] llvm::Value* emit_column_data(llvm::IRBuilder<>& builder,
                                               ColumnRefExpression const& column_ref_expr) const;
 
@@ -101,6 +109,17 @@ class DualIndexAccess {
                                              SlotAccess const& slot,
                                              llvm::Type* elem_ty) const;
 
+  [[nodiscard]] llvm::Value* load_column_data(llvm::IRBuilder<>& builder,
+                                              ColumnRefExpression const& column_ref_expr) const;
+
+  struct RowValue {
+    SizeType column_idx;
+    DataType type;
+    llvm::Value* value;
+  };
+
+  mutable llvm::BasicBlock* row_values_block_ = nullptr;
+  mutable std::vector<RowValue> row_values_;
   llvm::Value* cols_;
   llvm::Value* shared_base_;
   llvm::Value* local_idx_;

@@ -341,6 +341,28 @@ llvm::Value* DualIndexAccess::emit_slot_value(llvm::IRBuilder<>& builder,
 llvm::Value* DualIndexAccess::emit_column_data(llvm::IRBuilder<>& builder,
                                                ColumnRefExpression const& column_ref_expr) const
 {
+  // CASE and short-circuit expressions may switch to a block where a previous value is
+  // undefined. Reuse only along the current evaluation path. A builder positioned before the end
+  // of its block may also sit ahead of a cached value's definition, so reuse only while appending.
+  bool const appending = builder.GetInsertPoint() == builder.GetInsertBlock()->end();
+  if (!appending || builder.GetInsertBlock() != row_values_block_) { row_values_.clear(); }
+  for (RowValue const& cached : row_values_) {
+    if (cached.column_idx == column_ref_expr.column_idx() &&
+        cached.type == column_ref_expr.type()) {
+      return cached.value;
+    }
+  }
+  llvm::Value* value = load_column_data(builder, column_ref_expr);
+  // A decode can branch internally, but every path rejoins at this block. Values available
+  // before the decode still dominate subsequent reads here.
+  row_values_block_ = builder.GetInsertBlock();
+  row_values_.push_back({column_ref_expr.column_idx(), column_ref_expr.type(), value});
+  return value;
+}
+
+llvm::Value* DualIndexAccess::load_column_data(llvm::IRBuilder<>& builder,
+                                               ColumnRefExpression const& column_ref_expr) const
+{
   DBCOMPILER_EXPECTS(!column_ref_expr.type().nullable(),
                      "DualIndexAccess: nullable ColumnRefExpression loads are not supported",
                      NotImplementedError);

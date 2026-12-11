@@ -58,10 +58,9 @@ constexpr uint8_t invalid_mapping_index = 0xFFu;
  * kernel emits all of those copies as partial results; downstream aggregation combines rows with
  * the same keys.
  *
- * Dynamic shared-memory size is fixed when the kernel is launched, before the per-block cardinality
- * is known inside this kernel. The launch therefore reserves capacity for the worst allowed case,
- * `max_agg_locations`, while each block only initializes and emits the active states it actually
- * needs: `num_agg_locations = cardinality * multiplication_factor`.
+ * The dictionary cardinality is known before launch, so the host chooses `copies_per_group` and
+ * sizes dynamic shared memory for exactly `cardinality * copies_per_group` aggregate states plus
+ * one representative row per group.
  *
  * @param[in]  cols                    Input table columns descriptor.
  * @param[in]  num_rows                Number of input rows.
@@ -71,7 +70,7 @@ constexpr uint8_t invalid_mapping_index = 0xFFu;
  * states.
  * @param[out] output_count            Global counter used to reserve output rows.
  * @param[in]  agg_state_size          Size in bytes of one generated aggregate state.
- * @param[in]  max_agg_locations       Maximum aggregate states available in shared memory.
+ * @param[in]  copies_per_group        Independent aggregate states per group (at least 1).
  * @param[in]  dict_key_cols           Key position-list slots for the dict-encoding preagg path.
  */
 extern "C" __global__ void preagg_dict_aggregate_kernel(__grid_constant__ const ColumnLayout cols,
@@ -81,7 +80,7 @@ extern "C" __global__ void preagg_dict_aggregate_kernel(__grid_constant__ const 
                                                         void* const* output_cols,
                                                         SizeType* output_count,
                                                         SizeType agg_state_size,
-                                                        SizeType max_agg_locations,
+                                                        SizeType copies_per_group,
                                                         __grid_constant__ const DictKeyColumns
                                                           dict_key_cols)
 {
@@ -91,15 +90,19 @@ extern "C" __global__ void preagg_dict_aggregate_kernel(__grid_constant__ const 
     cardinality *= static_cast<SizeType>(dict_key_cols.cardinalities[key_idx]);
   }
 
+  // Spreading each group's updates across `copies_per_group` independent states reduces
+  // shared-memory atomic contention in the update function.
+  SizeType const num_agg_locations = copies_per_group * cardinality;
+
   // Dynamic shared memory layout: [tile_buffer | agg_states | rep_rows].
-  // The 16B-aligned tile buffer comes first; the aggregate-state array follows (sized by
-  // max_agg_locations to allow multiplication_factor > 1); then a SizeType array holding the
-  // first global row seen for each group (sentinel = SizeType max means no row seen yet).
+  // The 16B-aligned tile buffer comes first; the aggregate-state array follows with
+  // `num_agg_locations` states; then a SizeType array holding the first global row seen for each
+  // group (sentinel = SizeType max means no row seen yet).
   extern __shared__ __align__(16) char shared_mem[];
   auto* tile_buffer  = reinterpret_cast<std::byte*>(shared_mem);
   auto* agg_states   = reinterpret_cast<std::byte*>(shared_mem + tile_buffer_bytes);
   SizeType* rep_rows = reinterpret_cast<SizeType*>(
-    agg_states + static_cast<std::size_t>(max_agg_locations) * agg_state_size);
+    agg_states + static_cast<std::size_t>(num_agg_locations) * agg_state_size);
 
 #pragma nv_diag_suppress static_var_with_dynamic_init
   __shared__ cuda::barrier<cuda::thread_scope_block> bar;  // per-tile bulk-copy completion barrier
@@ -110,25 +113,10 @@ extern "C" __global__ void preagg_dict_aggregate_kernel(__grid_constant__ const 
     cuda::ptx::fence_proxy_async(cuda::ptx::space_shared);
   }
 
-  // Compute a multiplication factor that spreads threads across independent copies of each
-  // aggregate state, reducing shared-memory atomic contention in the update function.
-  // Target at least min_agg_locations active states while respecting the launch-time shared-memory
-  // capacity and the number of threads that can feed distinct copies.
-  constexpr SizeType min_agg_locations = 32;
-  SizeType multiplication_factor       = divide_round_up(min_agg_locations, cardinality);
-  if (multiplication_factor > max_agg_locations / cardinality) {
-    multiplication_factor = max_agg_locations / cardinality;
-  }
-  if (multiplication_factor > blockDim.x) {
-    multiplication_factor = static_cast<SizeType>(blockDim.x);
-  }
-  if (multiplication_factor < 1) { multiplication_factor = 1; }
-
-  SizeType const num_agg_locations = multiplication_factor * cardinality;
   // Select the copy of the aggregate-state array this thread updates; `group_idx` is added below.
   // Layout: agg_states[copy * cardinality + group_idx].
   SizeType const agg_copy_offset =
-    multiplication_factor > 1 ? (threadIdx.x % multiplication_factor) * cardinality : 0;
+    copies_per_group > 1 ? (threadIdx.x % copies_per_group) * cardinality : 0;
 
   // Initialize all aggregate locations and rep_rows sentinel.
   constexpr SizeType empty_sentinel = std::numeric_limits<SizeType>::max();

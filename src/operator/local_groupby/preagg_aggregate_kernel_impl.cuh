@@ -6,6 +6,7 @@
 #pragma once
 
 #include "../tma_preload.cuh"
+#include "local_groupby_config.hpp"
 
 #include <dbcompiler/nvrtc/table.hpp>
 #include <dbcompiler/types.hpp>
@@ -110,15 +111,8 @@ extern "C" __global__ void preagg_aggregate_kernel(__grid_constant__ const Colum
   // aggregate state, reducing shared-memory atomic contention in the update function.
   // Target at least min_agg_locations active states while respecting the launch-time shared-memory
   // capacity and the number of threads that can feed distinct copies.
-  constexpr SizeType min_agg_locations = 32;
-  SizeType multiplication_factor       = divide_round_up(min_agg_locations, cardinality);
-  if (multiplication_factor > max_agg_locations / cardinality) {
-    multiplication_factor = max_agg_locations / cardinality;
-  }
-  if (multiplication_factor > blockDim.x) {
-    multiplication_factor = static_cast<SizeType>(blockDim.x);
-  }
-  if (multiplication_factor < 1) { multiplication_factor = 1; }
+  SizeType const multiplication_factor = local_groupby_internal::compute_agg_multiplication_factor(
+    cardinality, max_agg_locations, static_cast<SizeType>(blockDim.x));
 
   SizeType const num_agg_locations = multiplication_factor * cardinality;
   // Select the copy of the aggregate-state array this thread updates; `group_idx` is added below.

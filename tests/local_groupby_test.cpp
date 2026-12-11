@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include "../src/operator/local_groupby/local_groupby_config.hpp"
 #include "compile_utilities.hpp"
 #include "groupby_test_utils.hpp"
 
@@ -172,6 +173,22 @@ TEST_F(LocalGroupbyTest, StringKeyUsesInputColumnMapping)
   EXPECT_EQ(results[2].key, "zeta_long_string_key");
   EXPECT_EQ(results[2].sum, 40);
   EXPECT_EQ(results[2].count, 2);
+}
+
+TEST(LocalGroupbyMultiplicationFactorTest, ScalesAndClampsStateCopies)
+{
+  using dbcompiler::local_groupby_internal::compute_agg_multiplication_factor;
+
+  // Low-cardinality groups replicate enough copies to reach min_agg_locations (32).
+  EXPECT_EQ(compute_agg_multiplication_factor(6u, 128u, 128u), 6u);
+  EXPECT_EQ(compute_agg_multiplication_factor(1u, 128u, 128u), 32u);
+  // High-cardinality groups need only one copy per group.
+  EXPECT_EQ(compute_agg_multiplication_factor(64u, 128u, 128u), 1u);
+  // Shared-memory capacity and block thread count each clamp the factor from above.
+  EXPECT_EQ(compute_agg_multiplication_factor(6u, 24u, 128u), 4u);
+  EXPECT_EQ(compute_agg_multiplication_factor(1u, 128u, 16u), 16u);
+  EXPECT_EQ(compute_agg_multiplication_factor(20u, 20u, 128u), 1u);
+  EXPECT_EQ(compute_agg_multiplication_factor(0u, 128u, 128u), 1u);
 }
 
 }  // namespace

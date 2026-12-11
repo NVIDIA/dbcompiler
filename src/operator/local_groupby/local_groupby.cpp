@@ -554,9 +554,12 @@ OperatorState LocalGroupbyOperator::execute(std::unique_ptr<Table> input,
 
     SizeType dict_cardinality = 1;
     DictKeyColumns dict_key_cols{};
-    bool do_dict_opt           = false;
-    CUfunction agg_kernel      = nullptr;
-    SizeType max_agg_locations = 0;
+    bool do_dict_opt      = false;
+    CUfunction agg_kernel = nullptr;
+    // Aggregate-state slots each preaggregation block reserves in dynamic shared memory.
+    SizeType reserved_agg_locations = 0;
+    // Independent state copies per group that the dictionary kernel spreads updates across.
+    SizeType copies_per_group = 0;
     // The dictionary path does not evaluate key expressions to determine groups. It reads each
     // key’s dictionary code directly from the backing column’s position-list slot. So a key must
     // have a backing column, and derived keys are not supported.
@@ -568,12 +571,14 @@ OperatorState LocalGroupbyOperator::execute(std::unique_ptr<Table> input,
         num_key_columns() <= dict_preagg_max_key_columns) {
       // The kernel reads each key's dictionary codes from its position-list slot, so resolve the
       // slots here through the same assignment the layout was built from.
-      SlotMap const slot_map = input->slot_map();
-      dict_key_cols.num_keys = static_cast<unsigned int>(num_key_columns());
+      SlotMap const slot_map              = input->slot_map();
+      dict_key_cols.num_keys              = static_cast<unsigned int>(num_key_columns());
+      std::uint64_t full_dict_cardinality = 1;
       for (unsigned int key_idx = 0; key_idx < dict_key_cols.num_keys; ++key_idx) {
-        SizeType const key_col         = key_input_column_indices_[key_idx];
-        SizeType const col_cardinality = input->column(key_col)->data_size() /
-                                         fixed_element_size(key_column_types_[key_idx].type_id());
+        SizeType const key_col = key_input_column_indices_[key_idx];
+        std::size_t const col_cardinality =
+          input->column(key_col)->data_size() /
+          fixed_element_size(key_column_types_[key_idx].type_id());
         // The dict path exists only for key columns whose rows indirect through a position list of
         // codes; without one there is nothing to read a group id from.
         DBCOMPILER_EXPECTS(slot_map.columns[key_col].pos_list != no_slot,
@@ -581,20 +586,32 @@ OperatorState LocalGroupbyOperator::execute(std::unique_ptr<Table> input,
                            "column to be position-list-backed");
         dict_key_cols.pos_list_slots[key_idx] = slot_map.columns[key_col].pos_list;
         dict_key_cols.cardinalities[key_idx]  = static_cast<unsigned int>(col_cardinality);
-        dict_cardinality *= col_cardinality;
+        full_dict_cardinality *= col_cardinality;
       }
-      max_agg_locations = compute_max_agg_locations(code_->preagg_dict_aggregate_kernel(),
-                                                    agg_state_stride,
-                                                    occupancy_floor_,
-                                                    union_layout.tile_buffer_bytes);
-      if (dict_cardinality <= std::min(max_agg_locations, max_mapping_index_value)) {
-        do_dict_opt = true;
-        agg_kernel  = code_->preagg_dict_aggregate_kernel();
+      if (full_dict_cardinality > 0 && full_dict_cardinality <= max_mapping_index_value) {
+        dict_cardinality = static_cast<SizeType>(full_dict_cardinality);
+        std::size_t const dict_overhead_bytes =
+          static_cast<std::size_t>(dict_cardinality) * sizeof(SizeType);
+        SizeType const agg_location_budget =
+          compute_max_agg_locations(code_->preagg_dict_aggregate_kernel(),
+                                    agg_state_stride,
+                                    occupancy_floor_,
+                                    union_layout.tile_buffer_bytes + dict_overhead_bytes);
+        if (dict_cardinality <= agg_location_budget) {
+          do_dict_opt = true;
+          agg_kernel  = code_->preagg_dict_aggregate_kernel();
+          // Reserve only the state copies the dictionary kernel uses, so unused budget slots do
+          // not cap SM occupancy on low-cardinality groups.
+          copies_per_group = local_groupby_internal::compute_agg_multiplication_factor(
+            dict_cardinality, agg_location_budget, local_groupby_internal::block_size);
+          reserved_agg_locations = copies_per_group * dict_cardinality;
+        }
       }
     }
     if (!do_dict_opt) {
-      agg_kernel        = code_->preagg_aggregate_kernel();
-      max_agg_locations = compute_max_agg_locations(
+      agg_kernel = code_->preagg_aggregate_kernel();
+      // Each block learns its group count only inside the kernel, so reserve the whole budget.
+      reserved_agg_locations = compute_max_agg_locations(
         agg_kernel, agg_state_stride, occupancy_floor_, aggregate_layout.tile_buffer_bytes);
     }
 
@@ -607,7 +624,7 @@ OperatorState LocalGroupbyOperator::execute(std::unique_ptr<Table> input,
         : compute_max_mapping_threshold(
             code_->preagg_mapping_kernel(), occupancy_floor_, mapping_layout.tile_buffer_bytes);
     SizeType const cardinality_threshold =
-      std::min({mapping_threshold, max_agg_locations, max_mapping_index_value});
+      std::min({mapping_threshold, reserved_agg_locations, max_mapping_index_value});
 
     // Try the preaggregation fast path when the per-block cardinality threshold fits in shared
     // memory. The mapping kernel builds a block-local shared-memory hash map before the aggregate
@@ -670,11 +687,11 @@ OperatorState LocalGroupbyOperator::execute(std::unique_ptr<Table> input,
       }
 
       if (do_dict_opt || spilled_flag.value(stream) == 0) {
-        SizeType const max_preagg_rows = preagg_grid_size * max_agg_locations;
+        SizeType const max_preagg_rows = preagg_grid_size * reserved_agg_locations;
         output                         = groupby::make_output_table(
           key_column_types_, output_agg_column_types_, max_preagg_rows, stream, mr);
-        auto const output_cols_owner = output->mutable_column_layout(stream, mr);
-        void* const* output_cols     = output_cols_owner->data();
+        auto const output_cols_owner              = output->mutable_column_layout(stream, mr);
+        void* const* output_cols                  = output_cols_owner->data();
         rmm::device_scalar<SizeType> output_count = zeroed_device_scalar<SizeType>(stream, mr);
 
         // For the dict path, dynamic shared memory also holds rep_rows (one SizeType per group).
@@ -682,9 +699,9 @@ OperatorState LocalGroupbyOperator::execute(std::unique_ptr<Table> input,
           do_dict_opt ? static_cast<std::size_t>(dict_cardinality) * sizeof(SizeType) : 0;
         std::size_t const agg_tile_buffer_bytes =
           do_dict_opt ? union_layout.tile_buffer_bytes : aggregate_layout.tile_buffer_bytes;
-        unsigned int const aggregate_shared_bytes =
-          static_cast<unsigned int>(static_cast<std::size_t>(max_agg_locations) * agg_state_stride +
-                                    agg_tile_buffer_bytes + dict_active_overhead);
+        unsigned int const aggregate_shared_bytes = static_cast<unsigned int>(
+          static_cast<std::size_t>(reserved_agg_locations) * agg_state_stride +
+          agg_tile_buffer_bytes + dict_active_overhead);
         {
           SizeType num_rows_arg          = num_rows;
           SizeType tile_rows_arg         = tile_rows_;
@@ -695,7 +712,8 @@ OperatorState LocalGroupbyOperator::execute(std::unique_ptr<Table> input,
           SizeType* output_count_ptr     = output_count.data();
           SizeType state_size_arg        = agg_state_stride;
           SizeType threshold_arg         = cardinality_threshold;
-          SizeType max_locations_arg     = max_agg_locations;
+          SizeType max_locations_arg     = reserved_agg_locations;
+          SizeType copies_per_group_arg  = copies_per_group;
 
           std::array<void*, 12> args;
           if (do_dict_opt) {
@@ -706,7 +724,7 @@ OperatorState LocalGroupbyOperator::execute(std::unique_ptr<Table> input,
                     &output_cols,
                     &output_count_ptr,
                     &state_size_arg,
-                    &max_locations_arg,
+                    &copies_per_group_arg,
                     &dict_key_cols};
           } else {
             args = {&aggregate_layout.cols,
@@ -820,8 +838,8 @@ OperatorState LocalGroupbyOperator::execute(std::unique_ptr<Table> input,
 
   output = groupby::make_output_table(
     key_column_types_, output_agg_column_types_, output_cardinality, stream, mr);
-  auto const output_cols_owner = output->mutable_column_layout(stream, mr);
-  void* const* output_cols     = output_cols_owner->data();
+  auto const output_cols_owner              = output->mutable_column_layout(stream, mr);
+  void* const* output_cols                  = output_cols_owner->data();
   rmm::device_scalar<SizeType> output_count = zeroed_device_scalar<SizeType>(stream, mr);
 
   {

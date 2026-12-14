@@ -104,8 +104,6 @@ def main():
     parser.add_argument("--partitions", type=positive_int, nargs="+", default=[2, 4, 8, 16])
     parser.add_argument("--exchange-delivery", choices=("borrow", "copy"),
                         help="force borrow or copy within each rank (default: by link)")
-    parser.add_argument("--exchange-layout", choices=("preserve", "dense"),
-                        help="compiled broadcast and gather shape (default: dense when copying)")
     parser.add_argument("--pool-percent", type=positive_int, default=90,
                         help="share of GPU memory for the pool; ranks sharing a GPU need less")
     parser.add_argument("--cluster", action="store_true",
@@ -160,10 +158,7 @@ def main():
     build = shuffled_scan("build", build_schema)
     joined = dbc.InnerJoinNode(probe, build, [probe.column("probe_key")],
                                [build.column("build_key")])
-    exchange_layout = args.exchange_layout
-    if exchange_layout is None and args.exchange_delivery == "copy":
-        exchange_layout = "dense"
-    plan = session.compile(global_count(joined), exchange_layout=exchange_layout)
+    plan = session.compile(global_count(joined))
     print(json.dumps({**vars(args), "rank": rank, "world_size": world_size, "rank_gpus": gpus,
                       "instances": instances, "threads": threads}, default=str), flush=True)
     records = []
@@ -181,7 +176,6 @@ def main():
         record = dict(partitions=partitions, gpus=" ".join(map(str, gpus)), rank=rank,
                       world_size=world_size, instances=instances, threads=threads,
                       exchange_delivery=args.exchange_delivery or "default",
-                      exchange_layout=plan.exchange_layout,
                       build_rows=args.build_rows,
                       probe_rows=args.probe_rows, columns=args.columns, fanout=args.fanout,
                       match_percent=args.match_percent, chunk_rows=args.chunk_rows,

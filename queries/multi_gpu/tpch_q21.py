@@ -22,7 +22,8 @@ def build_query(builder: tpch.QueryBuilder) -> tpch.Query:
         nation_scan.column("n_name") == dbc.lit_string("SAUDI ARABIA"),
     )
 
-    saudi_nation = dbc.BroadcastNode(dbc.ReusableMaterializeNode(saudi_nation))
+    saudi_nation = dbc.MaterializeNode(saudi_nation, ["n_nationkey"], compact_columns=["n_name"])
+    saudi_nation = dbc.BroadcastNode(saudi_nation)
 
     supplier = builder.scan("supplier", ["s_suppkey", "s_name", "s_nationkey"])
     supplier_nation_join = dbc.InnerJoinNode(
@@ -59,7 +60,8 @@ def build_query(builder: tpch.QueryBuilder) -> tpch.Query:
         lineitem_supplier_join,
         ["l_orderkey", "l_suppkey"],
     )
-    lineitem_supplier = dbc.BroadcastNode(dbc.ReusableMaterializeNode(lineitem_supplier))
+    lineitem_supplier = dbc.MaterializeNode(lineitem_supplier, ["l_orderkey", "l_suppkey"])
+    lineitem_supplier = dbc.BroadcastNode(lineitem_supplier)
 
     lineitem_l3 = builder.scan(
         "lineitem", ["l_orderkey", "l_suppkey", "l_commitdate", "l_receiptdate"]
@@ -83,7 +85,7 @@ def build_query(builder: tpch.QueryBuilder) -> tpch.Query:
         no_late_other_supplier_join, ["l_orderkey", "l_suppkey"]
     )
     no_late_other_supplier = dbc.BroadcastNode(
-        dbc.ReusableMaterializeNode(no_late_other_supplier)
+        dbc.MaterializeNode(no_late_other_supplier, ["l_orderkey", "l_suppkey"])
     )
 
     orders = builder.scan("orders", ["o_orderkey", "o_orderstatus"])
@@ -97,7 +99,8 @@ def build_query(builder: tpch.QueryBuilder) -> tpch.Query:
         replicated_build=True,
         right_preload_columns=["o_orderkey"] if compressed else (),
     )
-    finalized_orders = dbc.BroadcastNode(dbc.ReusableMaterializeNode(finalized_orders))
+    finalized_orders = dbc.MaterializeNode(finalized_orders, ["l_orderkey", "l_suppkey"])
+    finalized_orders = dbc.BroadcastNode(finalized_orders)
 
     lineitem_l2 = builder.scan("lineitem", ["l_orderkey", "l_suppkey"])
     has_other_supplier_join = dbc.SemiJoinNode(

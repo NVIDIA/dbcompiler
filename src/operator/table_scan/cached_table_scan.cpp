@@ -5,8 +5,11 @@
 
 #include <dbcompiler/error.hpp>
 #include <dbcompiler/operator/cached_table_scan.hpp>
+#include <dbcompiler/table/pos_list.hpp>
 
 #include <cstddef>
+#include <memory>
+#include <unordered_map>
 #include <utility>
 
 namespace dbcompiler {
@@ -75,6 +78,7 @@ OperatorState CachedTableScanOperator::execute(std::unique_ptr<Table> input,
   std::vector<CachedDeviceColumnHandle> pipeline_retained_pins;
   std::vector<CachedDeviceColumnHandle> escaping_pins;
   columns.reserve(projection_.size());
+  std::unordered_map<PositionList const*, std::shared_ptr<PositionList>> pos_list_views;
   for (SizeType output_idx = 0; output_idx < projection_.size(); ++output_idx) {
     SizeType const column_idx  = projection_[output_idx];
     Column const* const source = partition->column(column_idx);
@@ -111,6 +115,14 @@ OperatorState CachedTableScanOperator::execute(std::unique_ptr<Table> input,
       }
     }
 
+    // Each source list is viewed once per chunk, so columns that shared it still share one view.
+    std::shared_ptr<PositionList> pos_list = pos_list_source->pos_list();
+    if (pos_list != nullptr) {
+      std::shared_ptr<PositionList>& pos_list_view = pos_list_views[pos_list.get()];
+      if (pos_list_view == nullptr) { pos_list_view = pos_list->view(); }
+      pos_list = pos_list_view;
+    }
+
     columns.push_back(
       std::make_unique<Column>(ColumnContents{source->type(),
                                               source->num_rows(),
@@ -119,7 +131,7 @@ OperatorState CachedTableScanOperator::execute(std::unique_ptr<Table> input,
                                                      varlen_source->varlen_size(),
                                                      varlen_source->varlen_memory_resource(),
                                                      varlen_source->varlen_location()},
-                                              pos_list_source->pos_list(),
+                                              std::move(pos_list),
                                               Buffer{validity_source->validity(),
                                                      validity_source->validity_size(),
                                                      validity_source->validity_memory_resource(),

@@ -8,6 +8,7 @@
 #include <dbcompiler/catalog.hpp>
 #include <dbcompiler/error.hpp>
 #include <dbcompiler/operator/table_scan.hpp>
+#include <dbcompiler/table/pos_list.hpp>
 #include <dbcompiler/types.hpp>
 
 #include <gtest/gtest.h>
@@ -18,6 +19,7 @@
 #include <mutex>
 #include <numeric>
 #include <set>
+#include <string>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -26,13 +28,18 @@ namespace {
 
 using dbcompiler::Column;
 using dbcompiler::DataType;
+using dbcompiler::PositionList;
 using dbcompiler::SizeType;
 using dbcompiler::Table;
+using dbcompiler::test::make_for_bitpack_pos_list;
 using dbcompiler::test::make_int32_column;
 using dbcompiler::test::make_int32_column_with_validity;
 using dbcompiler::test::make_int32_partition;
 using dbcompiler::test::make_int64_column;
+using dbcompiler::test::make_string_column;
+using dbcompiler::test::make_table;
 using dbcompiler::test::read_int32_column;
+using dbcompiler::test::read_strings;
 using dbcompiler::test::read_validity;
 
 class TableScanTest : public dbcompiler::test::TestWithRmm {};
@@ -297,6 +304,72 @@ TEST_F(TableScanTest, ScanRejectsNonNullInput)
   std::unique_ptr<Table> chunk;
   EXPECT_THROW(scan.execute(make_int32_partition(0, 4, stream()), chunk, stream(), mr()),
                dbcompiler::LogicError);
+}
+
+// Later queries are compiled against the catalog's encoding, so decoding a scanned position list
+// must leave the catalog's list compressed. Columns that shared the list share its view, so the
+// one decode serves both of them.
+TEST_F(TableScanTest, DecodingScannedPositionListLeavesCatalogEncoded)
+{
+  std::vector<std::string> const dictionary{"short", "a string longer than the inline limit", ""};
+  std::vector<SizeType> const codes{1u, 0u, 2u, 1u, 1u, 0u, 2u, 0u};
+  std::vector<std::string> expected_names;
+  std::vector<int32_t> expected_ids;
+  for (SizeType const code : codes) {
+    expected_names.push_back(dictionary[code]);
+    expected_ids.push_back(10 * static_cast<int32_t>(code));
+  }
+
+  std::shared_ptr<PositionList> const stored_codes =
+    make_for_bitpack_pos_list(codes, stream(), mr());
+  std::unique_ptr<Column> names = make_string_column(dictionary, stream(), mr());
+  names->reindex(stored_codes);
+  std::unique_ptr<Column> ids = make_int32_column({0, 10, 20}, stream());
+  ids->reindex(stored_codes);
+
+  dbcompiler::Catalog catalog;
+  catalog.register_table("t",
+                         {{"name", DataType{DataType::STRING}, names->encoding()},
+                          {"id", DataType{DataType::INT32}, ids->encoding()}});
+  std::vector<std::unique_ptr<Column>> columns;
+  columns.push_back(std::move(names));
+  columns.push_back(std::move(ids));
+  catalog.append_partition("t", make_table(std::move(columns)));
+  Table const& stored            = *catalog.get_partitions("t")[0];
+  std::size_t const stored_bytes = stored_codes->byte_size();
+
+  for (int scan_idx = 0; scan_idx < 2; ++scan_idx) {
+    SCOPED_TRACE(scan_idx);
+    dbcompiler::TableScanOperator scan(&catalog, "t", {0u, 1u});
+    std::unique_ptr<Table> chunk;
+    ASSERT_EQ(scan.execute(nullptr, chunk, stream(), mr()), dbcompiler::OperatorState::finished);
+    ASSERT_NE(chunk, nullptr);
+
+    std::shared_ptr<PositionList> const scanned_codes = chunk->column(0)->pos_list();
+    ASSERT_NE(scanned_codes, nullptr);
+    EXPECT_NE(scanned_codes, stored_codes);
+    EXPECT_EQ(chunk->column(1)->pos_list(), scanned_codes);
+    EXPECT_EQ(scanned_codes->raw_data(), stored_codes->raw_data());
+    ASSERT_TRUE(scanned_codes->is_compressed());
+
+    chunk->column(0)->gather_varlen(stream(), mr());
+    EXPECT_FALSE(scanned_codes->is_compressed());
+    EXPECT_EQ(chunk->column(1)->pos_list(), scanned_codes);
+    chunk->column(1)->materialize(stream(),
+                                  mr(),
+                                  dbcompiler::MaterializationTarget{dbcompiler::AccessClass::plain,
+                                                                    dbcompiler::RowLayout::dense});
+    EXPECT_EQ(read_strings(chunk->column(0), chunk->num_rows(), stream(), mr()), expected_names);
+    EXPECT_EQ(read_int32_column(chunk->column(1), chunk->num_rows(), stream()), expected_ids);
+
+    for (SizeType column_idx = 0; column_idx < stored.num_columns(); ++column_idx) {
+      EXPECT_EQ(stored.column(column_idx)->pos_list(), stored_codes);
+      EXPECT_EQ(stored.column(column_idx)->encoding(),
+                catalog.get_schema("t")[column_idx].encoding);
+    }
+    EXPECT_TRUE(stored_codes->is_compressed());
+    EXPECT_EQ(stored_codes->byte_size(), stored_bytes);
+  }
 }
 
 }  // namespace

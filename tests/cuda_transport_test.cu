@@ -328,7 +328,7 @@ TEST_P(CUDATransportTest, DeepCopyIsIndependentAndPartialRelocationKeepsBorrows)
   partial->relocate_to_gpu(requests, target->device(), target->stream(), target->mr());
   target->stream().sync();
   EXPECT_NE(partial->column(0)->data(), source->column(0)->data());
-  EXPECT_EQ(partial->column(0)->pos_list(), source->column(0)->pos_list());
+  EXPECT_EQ(partial->column(0)->pos_list()->raw_data(), source->column(0)->pos_list()->raw_data());
   EXPECT_EQ(partial->column(2)->varlen(), source->column(2)->varlen());
   EXPECT_EQ(partial->column(2)->varlen_location(), MemoryLocation::device(runtimes_[0]->device()));
   check_encoded_values(*partial, *target);
@@ -347,7 +347,7 @@ TEST_P(CUDATransportTest, LocalBorrowedBuffersAreReusedAcrossAllocators)
   std::unique_ptr<Table> output;
   relocate.execute(source->view(), output, target->stream(), other_pool);
   EXPECT_EQ(output->column(0)->data(), source->column(0)->data());
-  EXPECT_EQ(output->column(0)->pos_list(), source->column(0)->pos_list());
+  EXPECT_EQ(output->column(0)->pos_list()->raw_data(), source->column(0)->pos_list()->raw_data());
   EXPECT_EQ(output->column(2)->varlen(), source->column(2)->varlen());
   EXPECT_FALSE(output->column(0)->data_sequence().slot(0).buffer.owns());
   check_encoded_values(*output, *target);

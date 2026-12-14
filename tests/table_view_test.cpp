@@ -22,10 +22,12 @@ namespace {
 using dbcompiler::AccessClass;
 using dbcompiler::Column;
 using dbcompiler::DataType;
+using dbcompiler::PositionList;
 using dbcompiler::SizeType;
 using dbcompiler::Table;
 using dbcompiler::test::make_dict_delta_bitpack_int32_column;
 using dbcompiler::test::make_dict_for_bitpack_int32_column;
+using dbcompiler::test::make_for_bitpack_pos_list;
 using dbcompiler::test::make_int32_column;
 using dbcompiler::test::make_int64_column;
 using dbcompiler::test::make_pos_list;
@@ -221,8 +223,46 @@ TEST_F(TableViewTest, ProjectionOnlyViewPreservesPositionList)
   ASSERT_EQ(view->num_rows(), 3u);
   ASSERT_EQ(view->num_columns(), 2);
   EXPECT_EQ(view->column(0)->pos_list(), nullptr);
-  EXPECT_EQ(view->column(1)->pos_list(), pos_list);
+  ASSERT_NE(view->column(1)->pos_list(), nullptr);
+  EXPECT_EQ(view->column(1)->pos_list()->raw_data(), pos_list->raw_data());
   EXPECT_EQ(view->column(1)->data(), table.column(0)->data());
+}
+
+// Every whole-table view borrows position lists through descriptors of its own, so decoding one
+// leaves the source compressed. Columns that shared a list share one descriptor in the view.
+TEST_F(TableViewTest, DecodingViewedPositionListLeavesSourceEncoded)
+{
+  std::vector<SizeType> const codes{0u, 1u, 2u, 3u, 3u, 2u, 1u, 0u};
+  std::shared_ptr<PositionList> const source_codes =
+    make_for_bitpack_pos_list(codes, stream(), mr());
+  std::vector<std::unique_ptr<Column>> columns;
+  for (std::vector<int32_t> const& dictionary :
+       {std::vector<int32_t>{10, 20, 30, 40}, std::vector<int32_t>{5, 6, 7, 8}}) {
+    columns.push_back(make_int32_column(dictionary, stream()));
+    columns.back()->reindex(source_codes);
+  }
+  Table table(8u, std::move(columns));
+  std::size_t const source_bytes = source_codes->byte_size();
+
+  for (int variant_idx = 0; variant_idx < 3; ++variant_idx) {
+    SCOPED_TRACE(variant_idx);
+    std::unique_ptr<Table> view = variant_idx == 0   ? table.view()
+                                  : variant_idx == 1 ? table.view({1u, 0u})
+                                                     : table.view(0u, 8u, {0u, 1u});
+    std::shared_ptr<PositionList> const view_codes = view->column(0)->pos_list();
+    ASSERT_NE(view_codes, nullptr);
+    EXPECT_NE(view_codes, source_codes);
+    EXPECT_EQ(view->column(1)->pos_list(), view_codes);
+    EXPECT_EQ(view_codes->raw_data(), source_codes->raw_data());
+
+    view_codes->decode_indices(stream(), mr());
+    EXPECT_FALSE(view_codes->is_compressed());
+    EXPECT_TRUE(source_codes->is_compressed());
+    EXPECT_EQ(source_codes->byte_size(), source_bytes);
+    for (SizeType column_idx = 0; column_idx < table.num_columns(); ++column_idx) {
+      EXPECT_EQ(table.column(column_idx)->pos_list(), source_codes);
+    }
+  }
 }
 
 TEST_F(TableViewTest, RejectsInvalidRange)

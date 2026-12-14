@@ -54,6 +54,26 @@ std::shared_ptr<PositionList> copy_pos_list(
   }
 }
 
+/// The position-list views made for one table view, keyed by the source list.
+using PositionListViews = std::unordered_map<PositionList const*, std::shared_ptr<PositionList>>;
+
+/**
+ * @brief Views a whole column, giving the table view its own descriptor for the position list.
+ *
+ * Each source list is viewed once per table view, so columns that shared the list keep sharing one
+ * descriptor and a single decode serves them all.
+ */
+std::unique_ptr<Column> view_column(Column const& column, PositionListViews& pos_list_views)
+{
+  std::unique_ptr<Column> view = column.view();
+  if (std::shared_ptr<PositionList> const& pos_list = column.pos_list()) {
+    std::shared_ptr<PositionList>& pos_list_view = pos_list_views[pos_list.get()];
+    if (pos_list_view == nullptr) { pos_list_view = pos_list->view(); }
+    view->reindex(pos_list_view);
+  }
+  return view;
+}
+
 }  // namespace
 
 Table::Table(SizeType num_rows, std::vector<std::unique_ptr<Column>> columns)
@@ -279,8 +299,9 @@ std::unique_ptr<Table> Table::view() const
 {
   std::vector<std::unique_ptr<Column>> view_columns;
   view_columns.reserve(columns_.size());
+  PositionListViews pos_list_views;
   for (auto const& col : columns_) {
-    view_columns.push_back(col->view());
+    view_columns.push_back(view_column(*col, pos_list_views));
   }
   return std::make_unique<Table>(num_rows_, std::move(view_columns));
 }
@@ -291,9 +312,10 @@ std::unique_ptr<Table> Table::view(std::vector<SizeType> const& projection) cons
 
   std::vector<std::unique_ptr<Column>> view_columns;
   view_columns.reserve(projection.size());
+  PositionListViews pos_list_views;
   for (SizeType const col_idx : projection) {
     DBCOMPILER_EXPECTS(col_idx < num_columns(), "Table::view: projection index out of range");
-    view_columns.push_back(columns_[col_idx]->view());
+    view_columns.push_back(view_column(*columns_[col_idx], pos_list_views));
   }
   return std::make_unique<Table>(num_rows_, std::move(view_columns));
 }
@@ -313,6 +335,7 @@ std::unique_ptr<Table> Table::view(SizeType start_idx,
   SizeType const slice_rows = end_idx - start_idx;
   std::vector<std::unique_ptr<Column>> view_columns;
   view_columns.reserve(projection.size());
+  PositionListViews pos_list_views;
   for (SizeType const col_idx : projection) {
     Column const* col = columns_[col_idx].get();
 
@@ -323,7 +346,7 @@ std::unique_ptr<Table> Table::view(SizeType start_idx,
       DBCOMPILER_EXPECTS(start_idx == 0 && end_idx == num_rows_,
                          "Table::view: row-slicing a compressed column is not yet supported",
                          NotImplementedError);
-      view_columns.push_back(col->view());
+      view_columns.push_back(view_column(*col, pos_list_views));
       continue;
     }
 
@@ -334,7 +357,7 @@ std::unique_ptr<Table> Table::view(SizeType start_idx,
         DBCOMPILER_EXPECTS(start_idx == 0 && end_idx == num_rows_,
                            "Table::view: row-slicing a compressed position list is not supported",
                            NotImplementedError);
-        view_columns.push_back(col->view());
+        view_columns.push_back(view_column(*col, pos_list_views));
         continue;
       }
       SizeType const* pos_list_data = slice_rows > 0 ? pos_list->indices() + start_idx : nullptr;
@@ -447,14 +470,7 @@ void Table::own_remote_buffers(cuda::stream_ref stream, rmm::device_async_resour
 {
   std::vector<BufferRelocationRequest> requests;
   for (SizeType column_idx = 0; column_idx < num_columns(); ++column_idx) {
-    Column& source = *column(column_idx);
-    if (source.varlen_location().kind() == MemoryLocation::Kind::remote_device &&
-        source.has_borrowed_dense_string_chars()) {
-      // A slice still points at the whole peer character buffer. Gather its rows while the
-      // upstream stage owns that buffer. This also makes its words and validity mask local.
-      source.gather_varlen(stream, mr);
-      continue;
-    }
+    Column const& source = *column(column_idx);
     BufferMask mask{};
     auto const has_remote_storage = [](EncodedSequence const& sequence) {
       return std::any_of(

@@ -19,10 +19,12 @@
 
 namespace dbcompiler {
 
-/// @brief Identifies a column and both requirements it must meet after materialization.
+/// @brief Identifies a column and the requirements it must meet after materialization.
 struct MaterializeRequest {
   SizeType column_idx;           ///< Index of the column to rewrite.
   MaterializationTarget target;  ///< Required codec access and row layout.
+  /// Whether a STRING column also compacts its characters. Requires a plain dense target.
+  bool gather_varlen = false;
 };
 
 /// @brief Builds materialization requests with the same target for each named column.
@@ -47,14 +49,13 @@ struct MaterializeRequest {
  *     are preserved. Borrowed storage still needs its original owner.
  *  2. Resolve: `Column::materialize()` rewrites each requested column until it reaches that
  *     column's codec-access and row-layout target. The resulting buffers are allocated from `mr`.
- *  3. Gather varlen: selected resolved STRING columns compact their referenced long-string bytes
- *     into owning storage and rewrite their offsets. This is an explicit ownership operation;
- *     resolving StringView words alone leaves their varlen buffer unchanged.
+ *  3. Gather varlen: requests that set `gather_varlen` also compact their STRING column's
+ *     referenced long-string bytes into new owning storage and rewrite their offsets. Resolving
+ *     StringView words alone leaves their varlen buffer unchanged.
  *
- * A column may appear in multiple sets; the varlen set must be a subset of the materialize set, and
- * only a column materialized to dense plain values can be gathered. Relocation runs first, so later
- * phases consume any device-local copy. Every newly allocated buffer uses `mr`. Columns absent from
- * all three sets pass through unchanged.
+ * A column may appear in both sets. Only a request with a dense plain target can gather varlen.
+ * Relocation runs first, so later phases consume any device-local copy. Every newly allocated
+ * buffer uses `mr`. Columns absent from both sets pass through unchanged.
  *
  * This trades a copy/gather now for cheaper repeated access later -- for example a join key read
  * once per build row and again on every probe match, or a groupby key hashed and compared many
@@ -63,19 +64,18 @@ struct MaterializeRequest {
 class MaterializeOperator : public Operator {
  public:
   /**
-   * @brief Constructs a materialize operator with separate relocation, materialize, and varlen
-   * sets.
+   * @brief Constructs a materialize operator with separate relocation and materialize sets.
    *
    * @param[in] relocation_requests Column buffers to make local to the execution GPU before the
    *                                materialize pass. New storage is allocated from `mr`.
-   * @param[in] materialize_requests Columns to rewrite and the target each one's consumer needs.
-   * @param[in] gather_varlen_columns Subset of the plain-dense targets in
-   *                                  `materialize_requests` whose STRING storage must become
-   *                                  self-contained.
+   * @param[in] materialize_requests Columns to rewrite, the target each one's consumer needs, and
+   *                                 whether each also compacts its STRING characters.
+   *
+   * @throw LogicError if a relocation request selects no buffers, or if a request gathers varlen
+   *        without a dense plain target.
    */
   explicit MaterializeOperator(std::vector<BufferRelocationRequest> relocation_requests,
-                               std::vector<MaterializeRequest> materialize_requests,
-                               std::vector<SizeType> gather_varlen_columns = {});
+                               std::vector<MaterializeRequest> materialize_requests);
 
   /**
    * @brief Relocates, resolves, then gathers varlen for the configured columns in place.
@@ -95,7 +95,6 @@ class MaterializeOperator : public Operator {
  private:
   std::vector<BufferRelocationRequest> relocation_requests_;
   std::vector<MaterializeRequest> materialize_requests_;
-  std::vector<SizeType> gather_varlen_columns_;
 };
 
 }  // namespace dbcompiler

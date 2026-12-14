@@ -44,31 +44,10 @@ class CUDAExchangeInput final : public ExchangeInput {
 
 }  // namespace
 
-ExchangeLayout choose_exchange_layout(std::span<GPUDeviceId const> gpus,
-                                      MachineTopology const& topology)
-{
-  for (std::size_t first_idx = 0; first_idx < gpus.size(); ++first_idx) {
-    for (std::size_t second_idx = first_idx + 1; second_idx < gpus.size(); ++second_idx) {
-      if (!topology.nvlink_connected(gpus[first_idx], gpus[second_idx])) {
-        return ExchangeLayout::dense;
-      }
-    }
-  }
-  return ExchangeLayout::preserve;
-}
-
 ExchangeDeliveryMatrix resolve_exchange_delivery(std::span<GPUDeviceId const> gpus,
                                                  MachineTopology const& topology,
-                                                 ExchangeLayout layout,
                                                  std::optional<ExchangeDeliveryClass> requested)
 {
-  if (layout == ExchangeLayout::preserve) {
-    DBCOMPILER_EXPECTS(requested != ExchangeDeliveryClass::copy,
-                       "Copying exchange delivery needs a plan compiled with the dense exchange "
-                       "layout",
-                       NotImplementedError);
-    requested = ExchangeDeliveryClass::borrow;
-  }
   ExchangeDeliveryMatrix delivery(gpus.size());
   for (std::size_t producer_idx = 0; producer_idx < gpus.size(); ++producer_idx) {
     for (std::size_t receiver_idx = 0; receiver_idx < gpus.size(); ++receiver_idx) {

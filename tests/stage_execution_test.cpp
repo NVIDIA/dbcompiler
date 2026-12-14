@@ -248,13 +248,8 @@ class StageExecutionTest : public ::testing::Test {
                            nullptr});
     }
     auto const stages = make_stages(pipelines);
-    return execute_pipeline_stages(pipelines,
-                                   stages,
-                                   catalog,
-                                   placement,
-                                   resources,
-                                   runtimes.front()->topology(),
-                                   ExchangeLayout::preserve);
+    return execute_pipeline_stages(
+      pipelines, stages, catalog, placement, resources, runtimes.front()->topology());
   }
   Catalog make_input(SizeType count = 40)
   {

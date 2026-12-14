@@ -134,9 +134,7 @@ class ExchangeFixture : public ::testing::Test {
     }
     return catalog;
   }
-  std::vector<Pipeline> broadcast_gather(Catalog const& catalog,
-                                         bool cached           = false,
-                                         ExchangeLayout layout = ExchangeLayout::preserve)
+  std::vector<Pipeline> broadcast_gather(Catalog const& catalog, bool cached = false)
   {
     auto scan = std::make_shared<TableScanNode>(
       "input",
@@ -144,7 +142,7 @@ class ExchangeFixture : public ::testing::Test {
       cached ? std::vector<TableScanNode::CachedColumn>{{"value", data_buffer}}
              : std::vector<TableScanNode::CachedColumn>{});
     GatherNode plan{std::make_shared<BroadcastNode>(scan)};
-    return PlanLowering{catalog, layout}.lower(plan);
+    return PlanLowering{catalog}.lower(plan);
   }
   /// A null `exchange` makes the run build its own, choosing delivery from `delivery`.
   std::unique_ptr<Table> run(std::vector<Pipeline> const& pipelines,
@@ -152,8 +150,7 @@ class ExchangeFixture : public ::testing::Test {
                              ExchangeBackend* exchange,
                              SizeType instances                            = 2,
                              SizeType threads                              = 4,
-                             std::optional<ExchangeDeliveryClass> delivery = std::nullopt,
-                             ExchangeLayout layout = ExchangeLayout::preserve)
+                             std::optional<ExchangeDeliveryClass> delivery = std::nullopt)
   {
     ExecuteOptions options;
     options.num_instances     = instances;
@@ -181,7 +178,6 @@ class ExchangeFixture : public ::testing::Test {
                                    placement,
                                    resources,
                                    runtimes.front()->topology(),
-                                   layout,
                                    exchange);
   }
   /// Copying receivers fill chunks on the stream passed to next(), which these tests take from
@@ -198,15 +194,8 @@ class ExchangeFixture : public ::testing::Test {
   }
   void expect_split_ranges_alias_or_copy();
   void expect_copying_inputs_deliver_every_chunk();
-  void expect_private_positions_and_rejected_copies();
   void expect_concurrent_workers_emit_every_chunk_once(ExchangeDeliveryClass delivery);
   void expect_replicated_semi_join();
-  /// Copying receivers need chunks without position lists, which only dense plans guarantee.
-  static ExchangeLayout layout_for(ExchangeDeliveryClass delivery)
-  {
-    return delivery == ExchangeDeliveryClass::copy ? ExchangeLayout::dense
-                                                   : ExchangeLayout::preserve;
-  }
   void compile(std::vector<Pipeline> const& pipelines)
   {
     CUDADeviceGuard const guard{GPUDeviceId{0}};
@@ -289,11 +278,9 @@ TEST_F(ExchangeTest, BroadcastJoinAcceptsBorrowedAndOwningDeliveries)
                                               build,
                                               std::vector<std::shared_ptr<Expression const>>{key},
                                               std::vector<std::shared_ptr<Expression const>>{key});
+  std::vector<Pipeline> const pipelines = PlanLowering{input}.lower(GatherNode{join});
+  compile(pipelines);
   for (ExchangeDeliveryClass const delivery : delivery_classes) {
-    // The gathered join output reaches its rows through position lists, so copying needs them
-    // resolved first.
-    auto pipelines = PlanLowering{input, layout_for(delivery)}.lower(GatherNode{join});
-    compile(pipelines);
     ObservedExchange exchange{delivery_resources(), delivery};
     auto result = run(pipelines, input, &exchange, 4, 2);
     ASSERT_EQ(result->num_columns(), 2);
@@ -621,77 +608,24 @@ TEST_F(ExchangeTest, MissingReceiverIsRejectedWithoutConfusingItWithEmptyInput)
   EXPECT_EQ(empty_input->next(runtimes[0]->stream()), nullptr);
 }
 
-TEST_F(ExchangeTest, BorrowedPositionListsArePrivateAndCopyingReceiversRejectThem)
-{ expect_private_positions_and_rejected_copies(); }
-
-TEST_F(SingleGPUExchangeTest, BorrowedPositionListsArePrivateAndCopyingReceiversRejectThem)
-{ expect_private_positions_and_rejected_copies(); }
-
-void ExchangeFixture::expect_private_positions_and_rejected_copies()
+TEST_F(SingleGPUExchangeTest, PublicationsRejectPositionLists)
 {
   auto const& producer = runtimes[0];
-  CUDADeviceGuard producer_guard{producer->device()};
-  std::vector<std::unique_ptr<Column>> columns;
-  columns.push_back(
-    test::make_for_bitpack_int32_column({10, 20, 30}, producer->stream(), producer->mr()));
-  columns.push_back(test::make_string_column(
-    {"first long string", "second long string", "third"}, producer->stream(), producer->mr()));
-  auto encoded_indices =
-    test::make_for_bitpack_int32_column({2, 0, 0}, producer->stream(), producer->mr());
-  auto positions = PositionList::from_encoded(encoded_indices->release().data, 3);
-  for (auto& column : columns) {
-    column->reindex(positions);
-  }
-  auto original = std::make_unique<Table>(3, std::move(columns));
-  producer->synchronize();
-  ColumnEncoding const original_encoding = original->column(0)->encoding();
-
-  {
-    CUDAExchangeBackend exchange{delivery_resources(), ExchangeDeliveryClass::borrow};
-    StageCompletion completion;
-    std::array receivers{SizeType{0}, SizeType{1}};
-    auto publication = exchange.make_publication(9, 0, receivers, completion);
-    publication->append_to_all(original->view(), producer->stream(), producer->mr());
-    publication->finish();
-    completion.wait();
-    std::array<std::unique_ptr<Table>, 2> received;
-    for (SizeType receiver : receivers) {
-      auto const& runtime = runtimes[receiver % num_gpus];
-      CUDADeviceGuard guard{runtime->device()};
-      auto source        = exchange.make_input(9, receiver);
-      received[receiver] = source->next(runtime->stream());
-      EXPECT_FALSE(source->next(runtime->stream()));
-      EXPECT_NE(received[receiver]->column(0)->pos_list().get(), positions.get());
-      EXPECT_EQ(received[receiver]->column(0)->pos_list().get(),
-                received[receiver]->column(1)->pos_list().get());
-      EXPECT_EQ(received[receiver]->column(0)->encoding(), original_encoding);
-    }
-    for (SizeType receiver : receivers) {
-      auto const& runtime = runtimes[receiver % num_gpus];
-      CUDADeviceGuard guard{runtime->device()};
-      auto& chunk = received[receiver];
-      chunk->column(0)->materialize(
-        runtime->stream(), runtime->mr(), {AccessClass::plain, RowLayout::dense});
-      chunk->column(1)->gather_varlen(runtime->stream(), runtime->mr());
-      runtime->synchronize();
-      EXPECT_TRUE(positions->is_compressed());
-      EXPECT_EQ(read(*chunk, receiver % num_gpus), (std::vector<int>{10, 10, 30}));
-      EXPECT_EQ(test::read_strings(chunk->column(1), 3, runtime->stream(), runtime->mr()),
-                (std::vector<std::string>{"third", "first long string", "first long string"}));
-      chunk.reset();
-    }
-  }
-
-  // A copy would carry the whole storage behind the position list, so copying receivers refuse
-  // such chunks. Plans with the dense exchange layout resolve the lists before publishing.
-  CUDAExchangeBackend exchange{delivery_resources(), ExchangeDeliveryClass::copy};
-  StageCompletion completion;
+  CUDADeviceGuard const guard{producer->device()};
+  auto positioned = table(0, {10, 20, 30});
+  auto indices = test::make_for_bitpack_int32_column({2, 0, 0}, producer->stream(), producer->mr());
+  positioned->column(0)->reindex(PositionList::from_encoded(indices->release().data, 3));
   std::array receivers{SizeType{0}, SizeType{1}};
-  auto publication = exchange.make_publication(9, 0, receivers, completion);
-  EXPECT_THROW(publication->append_to_all(original->view(), producer->stream(), producer->mr()),
-               NotImplementedError);
-  EXPECT_THROW(publication->append_to(1, original->view(), producer->stream(), producer->mr()),
-               NotImplementedError);
+  for (ExchangeDeliveryClass const delivery : delivery_classes) {
+    SCOPED_TRACE(static_cast<int>(delivery));
+    CUDAExchangeBackend exchange{delivery_resources(), delivery};
+    StageCompletion completion;
+    auto publication = exchange.make_publication(9, 0, receivers, completion);
+    EXPECT_THROW(publication->append_to_all(positioned->view(), producer->stream(), producer->mr()),
+                 NotImplementedError);
+    EXPECT_THROW(publication->append_to(1, positioned->view(), producer->stream(), producer->mr()),
+                 NotImplementedError);
+  }
 }
 
 TEST_F(ExchangeTest, EmptyGatherPreservesSchemaWithoutAnyPublishedChunks)
@@ -738,10 +672,9 @@ void ExchangeFixture::expect_replicated_semi_join()
                                              TmaPreloadConfig{},
                                              TmaPreloadConfig{},
                                              true);
+  std::vector<Pipeline> const pipelines = PlanLowering{input}.lower(GatherNode{join});
+  compile(pipelines);
   for (ExchangeDeliveryClass const delivery : delivery_classes) {
-    std::vector<Pipeline> pipelines =
-      PlanLowering{input, layout_for(delivery)}.lower(GatherNode{join});
-    compile(pipelines);
     for (SizeType const instances : {2, 4, 8}) {
       SCOPED_TRACE(static_cast<int>(delivery));
       SCOPED_TRACE(instances);
@@ -784,10 +717,9 @@ TEST_F(ExchangeTest, ReplicatedAntiJoinUsesMaskExchangeWithEmptyInputs)
                                                TmaPreloadConfig{},
                                                TmaPreloadConfig{},
                                                true);
+    std::vector<Pipeline> const pipelines = PlanLowering{input}.lower(GatherNode{join});
+    compile(pipelines);
     for (ExchangeDeliveryClass const delivery : delivery_classes) {
-      std::vector<Pipeline> pipelines =
-        PlanLowering{input, layout_for(delivery)}.lower(GatherNode{join});
-      compile(pipelines);
       for (SizeType const instances : {2, 4, 8}) {
         SCOPED_TRACE(static_cast<int>(delivery));
         SCOPED_TRACE(instances);
@@ -813,7 +745,7 @@ TEST_F(ExchangeTest, ReplicatedAntiJoinUsesMaskExchangeWithEmptyInputs)
   }
 }
 
-TEST(ExchangeDeliveryPolicyTest, LayoutAndLinksDecideWhetherReceiversBorrowOrCopy)
+TEST(ExchangeDeliveryPolicyTest, GPUConnectivityDeterminesDefaultDelivery)
 {
   // GPUs 0 and 1 share NVLink. GPU 2 reaches both of them only over PCIe.
   std::vector<GPUDeviceTopology> gpus{{GPUDeviceId{0}, std::nullopt, 1024},
@@ -828,29 +760,13 @@ TEST(ExchangeDeliveryPolicyTest, LayoutAndLinksDecideWhetherReceiversBorrowOrCop
   // The matrix follows the selected order, not the device IDs.
   std::array const selected{GPUDeviceId{2}, GPUDeviceId{0}, GPUDeviceId{1}};
   EXPECT_EQ(
-    resolve_exchange_delivery(selected, topology, ExchangeLayout::dense, std::nullopt),
+    resolve_exchange_delivery(selected, topology, std::nullopt),
     (ExchangeDeliveryMatrix{{borrow, copy, copy}, {copy, borrow, borrow}, {copy, borrow, borrow}}));
   // A requested class applies to every pair, including each GPU paired with itself.
   for (ExchangeDeliveryClass const requested : delivery_classes) {
-    EXPECT_EQ(resolve_exchange_delivery(selected, topology, ExchangeLayout::dense, requested),
+    EXPECT_EQ(resolve_exchange_delivery(selected, topology, requested),
               ExchangeDeliveryMatrix(3, std::vector<ExchangeDeliveryClass>(3, requested)));
   }
-  // A plan that keeps position lists in its exchanged chunks borrows over every link.
-  ExchangeDeliveryMatrix const all_borrow(3, std::vector<ExchangeDeliveryClass>(3, borrow));
-  EXPECT_EQ(resolve_exchange_delivery(selected, topology, ExchangeLayout::preserve, std::nullopt),
-            all_borrow);
-  EXPECT_EQ(resolve_exchange_delivery(selected, topology, ExchangeLayout::preserve, borrow),
-            all_borrow);
-  EXPECT_THROW((void)resolve_exchange_delivery(selected, topology, ExchangeLayout::preserve, copy),
-               NotImplementedError);
-
-  // Compiling for GPUs that are all NVLinked, or for one GPU, keeps shapes. Any PCIe pair among
-  // the compile GPUs makes the plan dense.
-  std::array const nvlinked{GPUDeviceId{0}, GPUDeviceId{1}};
-  std::array const one_gpu{GPUDeviceId{2}};
-  EXPECT_EQ(choose_exchange_layout(nvlinked, topology), ExchangeLayout::preserve);
-  EXPECT_EQ(choose_exchange_layout(one_gpu, topology), ExchangeLayout::preserve);
-  EXPECT_EQ(choose_exchange_layout(selected, topology), ExchangeLayout::dense);
   std::vector<CUDAExchangeResource> const resources(
     2, CUDAExchangeResource{GPUDeviceId{0}, rmm::mr::get_current_device_resource_ref()});
   EXPECT_THROW((CUDAExchangeBackend{resources, ExchangeDeliveryMatrix{{borrow, borrow}}}),
@@ -962,32 +878,25 @@ TEST_F(SingleGPUExchangeTest, PublicationCompactsBorrowedCharactersOnlyForCopyin
 TEST_F(SingleGPUExchangeTest, ConcurrentCopyingWorkersEmitEveryChunkOnce)
 { expect_concurrent_workers_emit_every_chunk_once(ExchangeDeliveryClass::copy); }
 
-TEST_F(SingleGPUExchangeTest, RunOptionForcesDeliveryThatThePlanLayoutAllows)
+TEST_F(SingleGPUExchangeTest, RunOptionSelectsDelivery)
 {
   Catalog input = catalog();
   std::vector<int> expected;
   for (int value = 0; value < 12; ++value) {
     expected.insert(expected.end(), 3, value);
   }
-  auto dense = broadcast_gather(input, false, ExchangeLayout::dense);
+  auto pipelines = broadcast_gather(input);
   for (std::optional<ExchangeDeliveryClass> const delivery :
        {std::optional<ExchangeDeliveryClass>{},
         std::optional{ExchangeDeliveryClass::borrow},
         std::optional{ExchangeDeliveryClass::copy}}) {
     SCOPED_TRACE(delivery.has_value() ? static_cast<int>(*delivery) : -1);
-    std::unique_ptr<Table> result =
-      run(dense, input, nullptr, 3, 2, delivery, ExchangeLayout::dense);
+    std::unique_ptr<Table> result = run(pipelines, input, nullptr, 3, 2, delivery);
     EXPECT_EQ(read(*result), expected);
   }
-
-  // A plan that keeps its exchange shapes borrows by default and refuses a forced copy.
-  auto preserve = broadcast_gather(input);
-  EXPECT_EQ(read(*run(preserve, input, nullptr, 3, 2, std::nullopt)), expected);
-  EXPECT_THROW((void)run(preserve, input, nullptr, 3, 2, ExchangeDeliveryClass::copy),
-               NotImplementedError);
 }
 
-TEST_F(SingleGPUExchangeTest, DenseLayoutResolvesPositionListsBeforeGather)
+TEST_F(SingleGPUExchangeTest, GatherResolvesPositionLists)
 {
   Catalog input = catalog();
   auto scan     = std::make_shared<TableScanNode>("input", std::vector<std::string>{"value"});
@@ -1007,27 +916,40 @@ TEST_F(SingleGPUExchangeTest, DenseLayoutResolvesPositionListsBeforeGather)
   };
   std::vector<int> const expected{0, 1, 2, 3, 4, 5};
 
-  std::vector<Pipeline> const preserve = PlanLowering{input}.lower(plan);
-  EXPECT_FALSE(ends_with_materialization(preserve.front()));
-  compile(preserve);
-  EXPECT_EQ(read(*run(preserve, input, nullptr, 2, 2)), expected);
-  // Copying the preserved chunks would copy every scanned partition behind the position lists.
-  ObservedExchange copying{delivery_resources(), ExchangeDeliveryClass::copy};
-  EXPECT_THROW((void)run(preserve, input, &copying, 2, 2), NotImplementedError);
-
-  std::vector<Pipeline> const dense = PlanLowering{input, ExchangeLayout::dense}.lower(plan);
-  EXPECT_TRUE(ends_with_materialization(dense.front()));
-  compile(dense);
+  std::vector<Pipeline> const pipelines = PlanLowering{input}.lower(plan);
+  EXPECT_TRUE(ends_with_materialization(pipelines.front()));
+  compile(pipelines);
   for (ExchangeDeliveryClass const delivery : delivery_classes) {
     SCOPED_TRACE(static_cast<int>(delivery));
-    EXPECT_EQ(read(*run(dense, input, nullptr, 2, 2, delivery, ExchangeLayout::dense)), expected);
+    EXPECT_EQ(read(*run(pipelines, input, nullptr, 2, 2, delivery)), expected);
+  }
+}
+
+TEST_F(SingleGPUExchangeTest, BroadcastDecodesDenseEncodedColumnsOnlyForRemoteTransfers)
+{
+  Catalog input;
+  input.register_table(
+    "encoded",
+    {{"key", DataType{DataType::INT32}, ColumnEncoding{.value_spec = for_bitpack_spec()}}});
+  auto scan = std::make_shared<TableScanNode>("encoded", std::vector<std::string>{"key"});
+  GatherNode const plan{std::make_shared<BroadcastNode>(scan)};
+  CUDADeviceGuard const guard{GPUDeviceId{0}};
+  initialize_jit_compiler();
+  for (bool const multi_node : {false, true}) {
+    SCOPED_TRACE(multi_node);
+    std::vector<Pipeline> const pipelines = PlanLowering{input, multi_node}.lower(plan);
+    auto const& producer                  = pipelines.front().operators;
+    ASSERT_GE(producer.size(), 2);
+    EXPECT_EQ(
+      dynamic_cast<MaterializeBlueprint const*>(producer[producer.size() - 2].get()) != nullptr,
+      multi_node);
   }
 }
 
 // The case from review: late-materialized join output holds position lists into each instance's
 // whole build table, and a gather retains every chunk until it finishes. Copying those chunks as
 // they are would hold one build table per probe chunk, about 512 MiB here against a 64 MiB pool.
-TEST_F(SingleGPUExchangeTest, DenseLayoutCopiesOnlyTheRowsOfManySmallJoinChunks)
+TEST_F(SingleGPUExchangeTest, GatherCopiesOnlyTheRowsOfManySmallJoinChunks)
 {
   constexpr int num_build_rows   = 1 << 18;
   constexpr int num_probe_chunks = 512;
@@ -1052,10 +974,9 @@ TEST_F(SingleGPUExchangeTest, DenseLayoutCopiesOnlyTheRowsOfManySmallJoinChunks)
                                               build,
                                               std::vector<std::shared_ptr<Expression const>>{key},
                                               std::vector<std::shared_ptr<Expression const>>{key});
-  auto pipelines = PlanLowering{input, ExchangeLayout::dense}.lower(GatherNode{join});
+  auto pipelines = PlanLowering{input}.lower(GatherNode{join});
   compile(pipelines);
-  std::unique_ptr<Table> result =
-    run(pipelines, input, nullptr, 2, 2, ExchangeDeliveryClass::copy, ExchangeLayout::dense);
+  std::unique_ptr<Table> result = run(pipelines, input, nullptr, 2, 2, ExchangeDeliveryClass::copy);
   ASSERT_EQ(result->num_columns(), 2);
   EXPECT_EQ(read(*result), expected);
 }

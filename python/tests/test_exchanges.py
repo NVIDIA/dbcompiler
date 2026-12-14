@@ -206,7 +206,7 @@ class ExchangeTest(ExchangeFixture, unittest.TestCase):
                                          (None, "a long nullable string"),
                                          (0, "short"), (1, "short")]))
 
-    def test_terminal_gather_preserves_duplicates_and_encoded_positions(self):
+    def test_terminal_gather_returns_duplicate_rows_from_encoded_positions(self):
         session = self.session(cached=True)
         self.load(session, "gather_", encoded=True)
         scan = dbc.TableScanNode("gather_probe", self.probe_schema,
@@ -230,31 +230,21 @@ class ExchangeDeliveryTest(ExchangeFixture, unittest.TestCase):
         return dbc.Session(gpus=[0], pool_percent_of_total_memory=1,
                            device_cache_percent_of_pool=10 if cached else 0)
 
-    def test_layout_decides_which_delivery_classes_a_run_may_use(self):
+    def test_delivery_classes_return_the_same_join_rows(self):
         for encoded in (False, True):
             with self.subTest(encoded=encoded):
                 session = self.session()
                 self.load(session, "local_", encoded=encoded, gpus=[0])
                 plan = self.plan("local_", relocate=encoded)
-                # One GPU has no links between GPUs, so plans keep their exchange shapes.
-                preserve = session.compile(plan)
-                self.assertEqual(preserve.exchange_layout, "preserve")
-                dense = session.compile(plan, exchange_layout="dense")
-                self.assertEqual(dense.exchange_layout, "dense")
-                for query, deliveries in ((preserve, (None, "borrow")),
-                                          (dense, (None, "borrow", "copy"))):
-                    for delivery in deliveries:
-                        for instances in (2, 3):
-                            result = query.execute(gpus=[0], num_instances=instances,
-                                                   num_threads=3, exchange_delivery=delivery)
-                            self.assertEqual(self.records(result), self.expected())
-                with self.assertRaises(NotImplementedError):
-                    preserve.execute(gpus=[0], num_instances=2, exchange_delivery="copy")
+                query = session.compile(plan)
+                for delivery in (None, "borrow", "copy"):
+                    for instances in (2, 3):
+                        result = query.execute(gpus=[0], num_instances=instances,
+                                               num_threads=3, exchange_delivery=delivery)
+                        self.assertEqual(self.records(result), self.expected())
                 with self.assertRaises(RuntimeError):
-                    dense.execute(gpus=[0], num_instances=2, exchange_delivery="peer")
-                with self.assertRaises(RuntimeError):
-                    session.compile(plan, exchange_layout="sparse")
-                del preserve, dense, session
+                    query.execute(gpus=[0], num_instances=2, exchange_delivery="peer")
+                del query, session
                 gc.collect()
 
 if __name__ == "__main__":

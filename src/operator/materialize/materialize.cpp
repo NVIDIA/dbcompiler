@@ -9,36 +9,26 @@
 #include <dbcompiler/table/table.hpp>
 #include <dbcompiler/utilities/device.hpp>
 
-#include <algorithm>
 #include <utility>
 
 namespace dbcompiler {
 
 MaterializeOperator::MaterializeOperator(std::vector<BufferRelocationRequest> relocation_requests,
-                                         std::vector<MaterializeRequest> materialize_requests,
-                                         std::vector<SizeType> gather_varlen_columns)
+                                         std::vector<MaterializeRequest> materialize_requests)
   : relocation_requests_{std::move(relocation_requests)},
-    materialize_requests_{std::move(materialize_requests)},
-    gather_varlen_columns_{std::move(gather_varlen_columns)}
+    materialize_requests_{std::move(materialize_requests)}
 {
   for (BufferRelocationRequest const& request : relocation_requests_) {
     DBCOMPILER_EXPECTS(
       request.buffers != 0,
       "MaterializeOperator: buffer relocation request must select at least one buffer");
   }
-  for (SizeType const column_idx : gather_varlen_columns_) {
+  for (MaterializeRequest const& request : materialize_requests_) {
     // Varlen gathering requires directly indexed plain StringView data.
-    bool const has_plain_request =
-      std::any_of(materialize_requests_.begin(),
-                  materialize_requests_.end(),
-                  [column_idx](MaterializeRequest const& request) {
-                    return request.column_idx == column_idx &&
-                           request.target.codec_access == AccessClass::plain &&
-                           request.target.row_layout == RowLayout::dense;
-                  });
     DBCOMPILER_EXPECTS(
-      has_plain_request,
-      "MaterializeOperator: gather-varlen column must also be materialized to plain");
+      !request.gather_varlen || (request.target.codec_access == AccessClass::plain &&
+                                 request.target.row_layout == RowLayout::dense),
+      "MaterializeOperator: a varlen gather needs a dense plain target");
   }
 }
 
@@ -69,10 +59,7 @@ OperatorState MaterializeOperator::execute(std::unique_ptr<Table> input,
     DBCOMPILER_EXPECTS(
       request.column_idx < num_columns,
       "MaterializeOperator: materialize column index out of range for input chunk");
-    bool const gathers_varlen =
-      std::find(gather_varlen_columns_.begin(), gather_varlen_columns_.end(), request.column_idx) !=
-      gather_varlen_columns_.end();
-    if (gathers_varlen) {
+    if (request.gather_varlen) {
       // gather_varlen resolves its position list and compacts the referenced bytes in one pass.
       input->column(request.column_idx)->gather_varlen(stream, mr);
     } else {

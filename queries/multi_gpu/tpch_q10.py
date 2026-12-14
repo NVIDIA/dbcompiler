@@ -155,8 +155,12 @@ def build_query(builder: tpch.QueryBuilder) -> tpch.Query:
         ],
     )
     result = dbc.SortNode(result, [dbc.SortKey("revenue", ascending=False, nulls_first=True)], limit=20)
-    # Compact selected customer values and string bytes on each producer before gathering.
-    result = dbc.ReusableMaterializeNode(result)
+    # Compact the top customers' character bytes on their producer GPUs before gathering.
+    result = dbc.MaterializeNode(
+        result,
+        ["c_custkey", "revenue", "c_acctbal"],
+        compact_columns=["c_name", "n_name", "c_address", "c_phone", "c_comment"],
+    )
     result = dbc.GatherNode(result)
     result = dbc.SortNode(
         result,

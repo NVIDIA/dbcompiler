@@ -803,7 +803,7 @@ class LoweringContext {
    * @param[in] catalog Catalog whose registered schemas are used while lowering table scans; must
    *                    outlive this context.
    */
-  LoweringContext(Catalog const& catalog, ExchangeLayout exchange_layout, bool multi_node);
+  LoweringContext(Catalog const& catalog, bool multi_node);
 
   /**
    * @brief Recursively lowers a plan subtree.
@@ -956,17 +956,14 @@ class LoweringContext {
   [[nodiscard]] LoweredPlan lower_sort(SortNode const& sort);
 
   Catalog const& catalog_;
-  ExchangeLayout exchange_layout_;
   bool multi_node_;
   PhysicalPipelineBuilder pipeline_builder_;
   std::unordered_map<ReusableMaterializeNode const*, ReusableMaterialization>
     reusable_materializations_;
 };
 
-LoweringContext::LoweringContext(Catalog const& catalog,
-                                 ExchangeLayout exchange_layout,
-                                 bool multi_node)
-  : catalog_{catalog}, exchange_layout_{exchange_layout}, multi_node_{multi_node}
+LoweringContext::LoweringContext(Catalog const& catalog, bool multi_node)
+  : catalog_{catalog}, multi_node_{multi_node}
 {
 }
 
@@ -1120,28 +1117,26 @@ LoweredPlan LoweringContext::lower_broadcast_or_gather(PlanNode const& child,
                                                        BroadcastGatherMode mode)
 {
   LoweredPlan input = ensure_open(lower(child));
-  if (exchange_layout_ == ExchangeLayout::dense) {
-    // A position list can index storage that every chunk shares, such as a join's whole build
-    // table, and a copying receiver would copy that storage once per chunk. Resolving the lists
-    // here lets each chunk carry only its own rows. It must happen in lowering rather than in the
-    // exchange because receivers' kernels are compiled for the shape recorded below. Compressed
-    // values without a position list stay encoded within one process. Remote exchanges need plain
-    // values, so multi-node lowering decodes those streams too.
-    std::vector<MaterializeRequest> requests;
-    for (SizeType column_idx = 0; column_idx < input.columns.size(); ++column_idx) {
-      if (!multi_node_ && !input.columns[column_idx].has_pos_list) { continue; }
-      requests.push_back(MaterializeRequest{
-        column_idx,
-        MaterializationTarget{multi_node_ ? AccessClass::plain : AccessClass::sequential,
-                              RowLayout::dense}});
-    }
-    materialize_if_needed(
-      input, requests, mode == BroadcastGatherMode::broadcast ? "broadcast" : "gather");
+  // A position list can index storage that every chunk shares, such as a join's whole build
+  // table, and a copying receiver would copy that storage once per chunk. Resolving the lists
+  // here lets each chunk carry only its own rows. It must happen in lowering rather than in the
+  // exchange because receivers' kernels are compiled for the shape recorded below. Compressed
+  // values without a position list stay encoded within one process. Remote exchanges need plain
+  // values, so multi-node lowering decodes those streams too.
+  std::vector<MaterializeRequest> requests;
+  for (SizeType column_idx = 0; column_idx < input.columns.size(); ++column_idx) {
+    if (!multi_node_ && !input.columns[column_idx].has_pos_list) { continue; }
+    requests.push_back(MaterializeRequest{
+      column_idx,
+      MaterializationTarget{multi_node_ ? AccessClass::plain : AccessClass::sequential,
+                            RowLayout::dense}});
   }
+  materialize_if_needed(
+    input, requests, mode == BroadcastGatherMode::broadcast ? "broadcast" : "gather");
   PipelineId const producer            = input.pipeline_id;
   std::vector<PipelineId> const owners = collect_input_dependencies(input);
-  // The sink retains whole chunks, including position lists and borrowed cache buffers. Every
-  // receiving view depends on this endpoint, which in turn retains the older storage owners.
+  // The sink retains whole chunks, including borrowed cache buffers. Receiving views depend on this
+  // endpoint to keep the upstream storage owners alive.
   promote_cached_buffers(input, CachedBufferReleaseClass::escaping);
   finish_pipeline(input, std::make_unique<BroadcastGatherSinkBlueprint>(mode, owners), owners);
   PipelineWidth const scope =
@@ -1195,8 +1190,7 @@ LoweredPlan LoweringContext::lower_shuffle(ShuffleNode const& shuffle)
 
 LoweredPlan LoweringContext::collect_result(LoweredPlan input)
 {
-  // Delivery preserves representation. The final collector needs plain input and owns every
-  // output buffer after concatenation, including string characters and gathered position lists.
+  // The final collector needs plain input and owns the concatenated values and string characters.
   normalize_concatenated_build_columns(input, "gather result");
   std::vector<DataType> const types = column_types(input.columns);
   finish_pipeline(input,
@@ -1220,7 +1214,12 @@ void LoweringContext::materialize_if_needed(
                        "compile_plan: materialization request names a column outside the input "
                        "schema");
     validate_nullable_encoding_read(input, request.column_idx, consumer);
-    if (input.columns[request.column_idx].encoding().satisfies(request.target)) { continue; }
+    ColumnDescriptor const& column = input.columns[request.column_idx];
+    DBCOMPILER_EXPECTS(!request.gather_varlen || column.type.type_id() == DataType::STRING,
+                       "compile_plan: " + std::string{consumer} +
+                         " can compact only STRING columns, not " +
+                         describe_column(input, request.column_idx));
+    if (!request.gather_varlen && column.encoding().satisfies(request.target)) { continue; }
     auto const existing =
       std::find_if(required.begin(), required.end(), [&request](MaterializeRequest const& pending) {
         return pending.column_idx == request.column_idx;
@@ -1232,6 +1231,7 @@ void LoweringContext::materialize_if_needed(
         std::min(existing->target.codec_access, request.target.codec_access);
       DBCOMPILER_EXPECTS(existing->target.row_layout == request.target.row_layout,
                          "compile_plan: one materialization cannot produce two exact row layouts");
+      existing->gather_varlen = existing->gather_varlen || request.gather_varlen;
     }
   }
   // Relocation is independent of layout and must survive even when nothing needs decoding.
@@ -1242,6 +1242,14 @@ void LoweringContext::materialize_if_needed(
                   std::make_unique<MaterializeBlueprint>(
                     required, collect_input_dependencies(input), std::move(relocation_requests)));
   update_materialized_descriptors(input, required, consumer);
+  // The gathered words, characters and optional validity mask are now independent of the input.
+  for (MaterializeRequest const& request : required) {
+    if (!request.gather_varlen) { continue; }
+    input.column_provenance[request.column_idx].clear();
+    if (!input.cached_buffer_provenance.empty()) {
+      input.cached_buffer_provenance[request.column_idx].clear();
+    }
+  }
 }
 
 void LoweringContext::prepare_columns_for_codegen(LoweredPlan& input,
@@ -1306,12 +1314,17 @@ LoweredPlan LoweringContext::lower_materialize(MaterializeNode const& materializ
                          std::to_string(input.columns.size()) + " columns)");
     relocations.push_back(BufferRelocationRequest{column_idx, all_buffers});
   }
-  materialize_if_needed(
-    input,
-    build_materialize_requests(materialize.column_indices(),
-                               MaterializationTarget{AccessClass::plain, RowLayout::dense}),
-    "materialization",
-    std::move(relocations));
+  MaterializationTarget const plain_dense{AccessClass::plain, RowLayout::dense};
+  std::vector<MaterializeRequest> requests =
+    build_materialize_requests(materialize.column_indices(), plain_dense);
+  for (SizeType const column_idx : materialize.compact_column_indices()) {
+    DBCOMPILER_EXPECTS(column_idx < input.columns.size(),
+                       "compile_plan: compact column index " + std::to_string(column_idx) +
+                         " is out of range of its input schema (" +
+                         std::to_string(input.columns.size()) + " columns)");
+    requests.push_back(MaterializeRequest{column_idx, plain_dense, /*gather_varlen=*/true});
+  }
+  materialize_if_needed(input, requests, "materialization", std::move(relocations));
   return input;
 }
 
@@ -1347,11 +1360,6 @@ LoweredPlan LoweringContext::lower_reusable_materialize(
 
   // The reusable sink stores chunks that later pipelines borrow. Detach those chunks from storage
   // owned by earlier pipelines so those owners can be released after this pipeline completes.
-  // Columns are gathered by the ReusableMaterializeSinkOperator through an internal
-  // MaterializeOperator.
-  // Resolving a string column only gathers fixed-width StringView words; long
-  // strings still reference bytes in the original variable-length buffer. The string-column indices
-  // tell MaterializeOperator which columns need the additional `gather_varlen`.
   std::vector<SizeType> string_columns;
   for (SizeType column_idx = 0; column_idx < input.columns.size(); ++column_idx) {
     if (input.columns[column_idx].type.type_id() == DataType::STRING) {
@@ -3026,14 +3034,14 @@ LoweredPlan LoweringContext::lower_sort(SortNode const& sort)
 
 }  // namespace
 
-PlanLowering::PlanLowering(Catalog const& catalog, ExchangeLayout exchange_layout, bool multi_node)
-  : catalog_{catalog}, exchange_layout_{exchange_layout}, multi_node_{multi_node}
+PlanLowering::PlanLowering(Catalog const& catalog, bool multi_node)
+  : catalog_{catalog}, multi_node_{multi_node}
 {
 }
 
 std::vector<Pipeline> PlanLowering::lower(PlanNode const& root) const
 {
-  LoweringContext lowering{catalog_, exchange_layout_, multi_node_};
+  LoweringContext lowering{catalog_, multi_node_};
   LoweredPlan output = lowering.lower(root);
   if (dynamic_cast<GatherNode const*>(&root) != nullptr) {
     output = lowering.collect_result(std::move(output));

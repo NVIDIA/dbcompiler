@@ -4,7 +4,6 @@
  */
 
 #include "concrete_operator_blueprints.hpp"
-#include "cuda_exchange.hpp"
 #include "operator_blueprint.hpp"
 #include "plan_lowering.hpp"
 #include "query_execution.hpp"
@@ -54,13 +53,10 @@ void retire_runtimes(std::span<std::shared_ptr<GPURuntime> const> runtimes,
 /// Identifies a run of a query by everything the ranks of a cluster must agree on: the compiled
 /// plan and the options that decide placement and delivery. The thread budget is per rank and is
 /// left out.
-std::uint64_t run_fingerprint(std::uint64_t structure_fingerprint,
-                              ExchangeLayout exchange_layout,
-                              RunPlacement const& placement)
+std::uint64_t run_fingerprint(std::uint64_t structure_fingerprint, RunPlacement const& placement)
 {
   Fingerprint fingerprint;
   fingerprint.add(structure_fingerprint);
-  fingerprint.add(static_cast<std::uint8_t>(exchange_layout));
   fingerprint.add(static_cast<std::uint64_t>(placement.gpus.size()));
   fingerprint.add(static_cast<std::uint64_t>(placement.num_ranks));
   fingerprint.add(static_cast<std::uint64_t>(placement.num_instances));
@@ -134,7 +130,7 @@ std::unique_ptr<Table> CompiledQuery::execute(Catalog const& catalog,
                                    options.io_cache};
   try {
     auto result = execute_pipeline_stages(
-      pipelines_, stages_, catalog, placement, std::span{&resource, 1}, topology, exchange_layout_);
+      pipelines_, stages_, catalog, placement, std::span{&resource, 1}, topology);
     if (options.input_cache != nullptr) { options.input_cache->retarget_unpinned_entries(stream); }
     return result;
   } catch (...) {
@@ -177,13 +173,8 @@ std::unique_ptr<Table> CompiledQuery::execute(Catalog const& catalog,
       }
     }
   }
-  std::unique_ptr<Table> result = execute_pipeline_stages(pipelines_,
-                                                          stages_,
-                                                          catalog,
-                                                          placement,
-                                                          std::span{&resource, 1},
-                                                          runtime.topology(),
-                                                          exchange_layout_);
+  std::unique_ptr<Table> result = execute_pipeline_stages(
+    pipelines_, stages_, catalog, placement, std::span{&resource, 1}, runtime.topology());
   runtime.synchronize();
   return result;
 }
@@ -210,7 +201,7 @@ std::unique_ptr<Table> CompiledQuery::execute(Catalog const& catalog,
 
   try {
     DBCOMPILER_EXPECTS(multi_node_,
-                       "Compile the query with CompileOptions::multi_node to run it across nodes");
+                       "Compile the query with multi_node=true to run it across nodes");
     DBCOMPILER_EXPECTS(!options.gpus.has_value(),
                        "A run across nodes uses the GPUs that each rank joined the cluster with");
     return execute_on_ranks(catalog,
@@ -307,7 +298,7 @@ std::unique_ptr<Table> CompiledQuery::execute_on_ranks(
   if (cluster != nullptr) {
     cluster->warn_if_run_exceeds_threads(placement.num_threads);
     Fingerprint fingerprint;
-    fingerprint.add(run_fingerprint(structure_fingerprint_, exchange_layout_, placement));
+    fingerprint.add(run_fingerprint(structure_fingerprint_, placement));
     fingerprint.add(input_fingerprint(pipelines_, catalog));
     run_context =
       ClusterRunContext{&cluster->control_plane(), cluster->remote_memory(), fingerprint.value()};
@@ -319,7 +310,6 @@ std::unique_ptr<Table> CompiledQuery::execute_on_ranks(
                                    placement,
                                    resources,
                                    selected.front()->topology(),
-                                   exchange_layout_,
                                    nullptr,
                                    run_context.has_value() ? &*run_context : nullptr);
   } catch (...) {
@@ -380,18 +370,14 @@ std::vector<LinkUnitTimings> CompiledQuery::link_unit_timings() const
   return link_units;
 }
 
-CompiledQuery CompiledQuery::lower(PlanNode const& root,
-                                   Catalog const& catalog,
-                                   ExchangeLayout exchange_layout,
-                                   bool multi_node)
+CompiledQuery CompiledQuery::lower(PlanNode const& root, Catalog const& catalog, bool multi_node)
 {
   initialize_jit_compiler();
 
   CompiledQuery query;
-  query.exchange_layout_ = exchange_layout;
-  query.multi_node_      = multi_node;
-  query.pipelines_       = PlanLowering{catalog, exchange_layout, multi_node}.lower(root);
-  query.stages_          = make_stages(query.pipelines_);
+  query.multi_node_ = multi_node;
+  query.pipelines_  = PlanLowering{catalog, multi_node}.lower(root);
+  query.stages_     = make_stages(query.pipelines_);
   if (multi_node) {
     require_node_local_dependencies(query.pipelines_);
     reject_dictionary_id_conversions(query.pipelines_);
@@ -412,7 +398,6 @@ CompiledQuery CompiledQuery::lower(PlanNode const& root,
   // Ranks of a cluster each compile the plan themselves, so they compare this before running.
   // Compiling releases the generated sources, so the code is hashed now.
   Fingerprint fingerprint;
-  fingerprint.add(static_cast<std::uint8_t>(exchange_layout));
   fingerprint.add(multi_node);
   for (Pipeline const& pipeline : query.pipelines_) {
     fingerprint.add(static_cast<std::uint8_t>(pipeline.width));
@@ -501,21 +486,13 @@ PendingQuery compile_plan_async(PlanNode const& root,
                                 Catalog const& catalog,
                                 std::span<GPUDeviceId const> devices,
                                 JitCompileService& service,
-                                CompileOptions const& options)
+                                bool multi_node)
 {
   DBCOMPILER_EXPECTS(!devices.empty(), "compile_plan_async requires at least one GPU");
   // With the first GPU current, lowering validates the JIT target against it and the submission
   // records its context, so the code links and first loads there.
   CUDADeviceGuard const guard{devices.front()};
-  // Multi-node plans require dense exchange.
-  ExchangeLayout const exchange_layout = options.exchange_layout.value_or(
-    options.multi_node    ? ExchangeLayout::dense
-    : devices.size() == 1 ? ExchangeLayout::preserve
-                          : choose_exchange_layout(devices, MachineTopology::discover()));
-  DBCOMPILER_EXPECTS(!options.multi_node || exchange_layout == ExchangeLayout::dense,
-                     "A plan compiled for several nodes needs the dense exchange layout",
-                     NotImplementedError);
-  CompiledQuery query = CompiledQuery::lower(root, catalog, exchange_layout, options.multi_node);
+  CompiledQuery query = CompiledQuery::lower(root, catalog, multi_node);
   std::vector<GPUDeviceId> device_list(devices.begin(), devices.end());
   JitCompileService::Handle handle = service.submit(query.code_containers());
   return PendingQuery{std::move(query), std::move(handle), std::move(device_list)};

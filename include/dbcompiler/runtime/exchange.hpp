@@ -36,24 +36,6 @@ enum class ExchangeDeliveryClass {
 };
 
 /**
- * @brief The column shape a compiled plan gives the chunks that broadcast and gather deliver.
- *
- * Kernels are compiled for the exact shape the plan predicts, so this is chosen when a plan is
- * lowered. It decides which delivery classes a run may use. Hash and split shuffles always deliver
- * dense chunks.
- */
-enum class ExchangeLayout {
-  /// Chunks keep the shape they had before the exchange. A column can reach its rows through a
-  /// position list. Runs of these plans always borrow. This suits a single GPU and GPUs that are
-  /// all connected by NVLink.
-  preserve,
-  /// Lowering resolves every position list before a broadcast or gather, so each delivered chunk
-  /// references only its own rows and copying it moves only those rows. Compressed values without
-  /// a position list keep their encoding. Runs of these plans may borrow or copy.
-  dense,
-};
-
-/**
  * @brief The chunks that one producer instance sends through an exchange.
  *
  * Each exchange sink owns one publication. While the producer stage runs, the sink's workers
@@ -63,11 +45,9 @@ enum class ExchangeLayout {
  * stream when the chunk is appended. Once recorded, a chunk is never modified, so its receivers
  * can share it.
  *
- * Appending takes the worker's stream and memory resource because a publication may prepare a
- * chunk for its receivers before recording it. For example, when a receiver of the chunk copies,
- * the publication replaces a string column's borrowed character buffer with a compact owned copy.
- * The receiver then copies only the characters that the chunk's rows use rather than the whole
- * borrowed buffer.
+ * A publication uses the appending worker's stream and memory resource to stage buffers for
+ * remote receivers when the transport requires registered storage. If any receiver copies a
+ * chunk, the publication first compacts borrowed string characters on the producer.
  *
  * Several workers may append concurrently. The publication must outlive every ExchangeInput that
  * reads from it and every borrowed chunk those inputs return. The owners of any storage that the
@@ -88,9 +68,8 @@ class ExchangePublication {
    *                   the chunk.
    *
    * @throw LogicError if `chunk` is null or finish() has been called.
-   * @throw NotImplementedError if any receiver copies and a column of `chunk` has a position list.
-   *        Plans compiled with ExchangeLayout::dense resolve position lists before every broadcast
-   *        and gather.
+   * @throw NotImplementedError if a column of `chunk` has a position list.
+   *        Broadcast and gather resolve position lists before publishing chunks.
    */
   virtual void append_to_all(std::unique_ptr<Table> chunk,
                              cuda::stream_ref stream,
@@ -110,7 +89,7 @@ class ExchangePublication {
    *
    * @throw LogicError if `chunk` is null, finish() has been called, or `receiver` is not a
    *        receiver of this publication.
-   * @throw NotImplementedError if `receiver` copies and a column of `chunk` has a position list.
+   * @throw NotImplementedError if a column of `chunk` has a position list.
    */
   virtual void append_to(SizeType receiver,
                          std::unique_ptr<Table> chunk,
@@ -147,11 +126,9 @@ class ExchangeInput {
    * order.
    *
    * A borrowed chunk reads the published chunk's buffers in the producer's memory, so it is valid
-   * only while the publication lives, and the caller must not write into those buffers. Its table,
-   * column, and position-list descriptors are new objects, although columns that shared a position
-   * list still share one. Operations that allocate new buffers and point a descriptor at them, such
-   * as Column::materialize(), therefore change only this chunk, never the published chunk or
-   * another receiver's chunk.
+   * only while the publication lives, and the caller must not write into those buffers. Its table
+   * and column descriptors are private to the receiver. Column::materialize() can therefore
+   * replace this chunk's buffers without changing the published chunk or another receiver's view.
    *
    * A copied chunk owns its storage in the receiver's GPU memory. The storage is allocated and
    * filled on `stream` and released in stream order on `stream`, so work on `stream` can read the

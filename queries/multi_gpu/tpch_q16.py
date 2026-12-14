@@ -24,7 +24,7 @@ def build_query(builder: tpch.QueryBuilder) -> tpch.Query:
     )
     complaints = dbc.ProjectNode(complaints, ["s_suppkey"])
 
-    complaints = dbc.BroadcastNode(dbc.ReusableMaterializeNode(complaints))
+    complaints = dbc.BroadcastNode(dbc.MaterializeNode(complaints, ["s_suppkey"]))
     complaints = dbc.MaterializeNode(complaints, relocate_columns=["s_suppkey"])
 
     part_scan = builder.scan("part", ["p_partkey", "p_brand", "p_type", "p_size"])
@@ -50,8 +50,18 @@ def build_query(builder: tpch.QueryBuilder) -> tpch.Query:
         qualifying_parts = dbc.StringToIdNode(
             qualifying_parts, "part", ["p_brand", "p_type"]
         )
+        # The brand and type IDs are fixed-width, so they have no character bytes to compact.
+        qualifying_parts = dbc.MaterializeNode(
+            qualifying_parts, ["p_partkey", "p_brand", "p_type", "p_size"]
+        )
+    else:
+        qualifying_parts = dbc.MaterializeNode(
+            qualifying_parts,
+            ["p_partkey", "p_size"],
+            compact_columns=["p_brand", "p_type"],
+        )
 
-    qualifying_parts = dbc.BroadcastNode(dbc.ReusableMaterializeNode(qualifying_parts))
+    qualifying_parts = dbc.BroadcastNode(qualifying_parts)
 
     partsupp = builder.scan("partsupp", ["ps_partkey", "ps_suppkey"])
     part_join = dbc.InnerJoinNode(

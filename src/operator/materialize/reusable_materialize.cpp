@@ -5,37 +5,40 @@
 
 #include <dbcompiler/error.hpp>
 #include <dbcompiler/operator/reusable_materialize.hpp>
+#include <dbcompiler/table/column.hpp>
 #include <dbcompiler/table/table.hpp>
 #include <dbcompiler/types.hpp>
 
 #include <algorithm>
 #include <memory>
 #include <mutex>
-#include <numeric>
 #include <utility>
 #include <vector>
 
 namespace dbcompiler {
 namespace {
 
-[[nodiscard]] std::vector<SizeType> column_indices(SizeType num_columns)
+/**
+ * Returns whether a STRING column has plain, directly indexed words and owns them, its validity
+ * mask and its characters. Such a column no longer depends on the pipeline that produced it.
+ */
+[[nodiscard]] bool owns_dense_string_storage(Column const& column)
 {
-  std::vector<SizeType> indices(num_columns);
-  std::iota(indices.begin(), indices.end(), SizeType{0});
-  return indices;
+  return column.pos_list() == nullptr && column.data_spec().is_plain() && column.owns_data() &&
+         (!column.has_validity_mask() || column.owns_validity()) &&
+         (column.varlen_size() == 0 || column.owns_varlen());
 }
 
 }  // namespace
 
 ReusableMaterializeSinkOperator::ReusableMaterializeSinkOperator(
   SizeType num_columns, std::vector<SizeType> string_columns)
-  : num_columns_{num_columns},
-    materializer_{
-      std::vector<BufferRelocationRequest>{},
-      build_materialize_requests(column_indices(num_columns),
-                                 MaterializationTarget{AccessClass::plain, RowLayout::dense}),
-      std::move(string_columns)}
+  : num_columns_{num_columns}, string_columns_{std::move(string_columns)}
 {
+  for (SizeType const column_idx : string_columns_) {
+    DBCOMPILER_EXPECTS(column_idx < num_columns_,
+                       "ReusableMaterializeSinkOperator: string column index out of range");
+  }
 }
 
 OperatorState ReusableMaterializeSinkOperator::execute(std::unique_ptr<Table> input,
@@ -45,18 +48,27 @@ OperatorState ReusableMaterializeSinkOperator::execute(std::unique_ptr<Table> in
 {
   DBCOMPILER_EXPECTS(input != nullptr && input->num_columns() == num_columns_,
                      "ReusableMaterializeSinkOperator: input schema does not match its blueprint");
-  // The materializer keeps no state across calls, so it runs unlocked on the caller's stream. Only
-  // appending the finished chunk has to be serialized against the other workers.
-  std::unique_ptr<Table> materialized;
-  OperatorState const state = materializer_.execute(std::move(input), materialized, stream, mr);
-  DBCOMPILER_EXPECTS(state == OperatorState::finished && materialized != nullptr,
-                     "ReusableMaterializeSinkOperator: materializer produced no chunk");
+  // Each chunk is rewritten unlocked on the caller's stream. Only appending the finished chunk has
+  // to be serialized against the other workers.
+  for (SizeType column_idx = 0; column_idx < num_columns_; ++column_idx) {
+    Column& column = *input->column(column_idx);
+    bool const is_string_column =
+      std::find(string_columns_.begin(), string_columns_.end(), column_idx) !=
+      string_columns_.end();
+    if (!is_string_column) {
+      column.materialize(stream, mr, MaterializationTarget{AccessClass::plain, RowLayout::dense});
+    } else if (!owns_dense_string_storage(column)) {
+      // Compacting the characters is how a STRING column stops borrowing them. A column that
+      // already owns its storage keeps it, because compacting it again is not needed for reuse.
+      column.gather_varlen(stream, mr);
+    }
+  }
 
-  materialized->own_remote_buffers(stream, mr);
+  input->own_remote_buffers(stream, mr);
   std::lock_guard<std::mutex> lock(chunks_mutex_);
   DBCOMPILER_EXPECTS(!finalized_,
                      "ReusableMaterializeSinkOperator::execute called after finalization");
-  chunks_.push_back(std::move(materialized));
+  chunks_.push_back(std::move(input));
   output = nullptr;
   return OperatorState::finished;
 }

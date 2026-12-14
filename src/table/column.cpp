@@ -312,9 +312,10 @@ void Column::gather_varlen_dense(cuda::stream_ref stream, rmm::device_async_reso
   if (!owns_data()) { data_ = data_.copy(stream, mr); }
   if (!validity_.empty() && !validity_.owns()) { validity_ = validity_.copy(stream, mr); }
 
-  if (varlen_.owns()) { return; }
   std::unique_ptr<rmm::device_buffer> gathered_varlen = compact_string_varlen(
     data_.slot(0).buffer.mutable_data(), num_rows_, varlen(), validity(), stream, mr);
+  // The compaction still reads the old characters on `stream`, so order their release after it.
+  varlen_.order_release_after(stream);
   varlen_ = gathered_varlen != nullptr ? Buffer{std::move(gathered_varlen)} : Buffer{};
 }
 

@@ -98,6 +98,12 @@ def build_query(builder: tpch.QueryBuilder) -> tpch.Query:
         supplier_revenue_join,
         ["s_suppkey", "s_name", "s_address", "s_phone", "total_revenue"],
     )
+    # Compact the winning suppliers' character bytes on their producer GPUs.
+    result = dbc.MaterializeNode(
+        result,
+        ["s_suppkey", "total_revenue"],
+        compact_columns=["s_name", "s_address", "s_phone"],
+    )
     result = dbc.GatherNode(result)
     result = dbc.SortNode(result, ["s_suppkey"])
     return builder.query(result)

@@ -95,7 +95,7 @@ def build_query(builder: tpch.QueryBuilder) -> tpch.Query:
     )
 
     # Only a few orders pass HAVING. Broadcast them and keep customer names on their home GPU.
-    qualified_orders = dbc.BroadcastNode(dbc.ReusableMaterializeNode(qualified_orders))
+    qualified_orders = dbc.BroadcastNode(qualified_orders)
     orders_customer_join = dbc.InnerJoinNode(
         left=customer,
         right=qualified_orders,
@@ -116,7 +116,12 @@ def build_query(builder: tpch.QueryBuilder) -> tpch.Query:
             sum_quantity_name,
         ],
     )
-    result = dbc.GatherNode(dbc.ReusableMaterializeNode(result))
+    result = dbc.MaterializeNode(
+        result,
+        ["c_custkey", "o_orderkey", "o_orderdate", "o_totalprice", sum_quantity_name],
+        compact_columns=["c_name"],
+    )
+    result = dbc.GatherNode(result)
     result = dbc.SortNode(
         result,
         [dbc.SortKey("o_totalprice", ascending=False), "o_orderdate"],

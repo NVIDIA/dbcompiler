@@ -52,7 +52,6 @@ class QueryExecution {
                  RunPlacement const& placement,
                  std::span<ExecutionResource const> resources,
                  MachineTopology const& topology,
-                 ExchangeLayout exchange_layout,
                  ExchangeBackend* exchange_backend,
                  ClusterRunContext const* cluster)
     : pipelines_{pipelines},
@@ -75,9 +74,6 @@ class QueryExecution {
       "A run across ranks needs its cluster");
     DBCOMPILER_EXPECTS(cluster_ == nullptr || exchange_backend == nullptr,
                        "A run across ranks creates its own exchange delivery");
-    DBCOMPILER_EXPECTS(cluster_ == nullptr || exchange_layout == ExchangeLayout::dense,
-                       "A run across nodes needs a plan compiled with the dense exchange layout",
-                       NotImplementedError);
     for (SizeType gpu_idx = 0; gpu_idx < resources.size(); ++gpu_idx) {
       auto const& resource = resources[gpu_idx];
       DBCOMPILER_EXPECTS(resource.device == placement.gpus[gpu_idx], "Execution resource mismatch");
@@ -91,8 +87,8 @@ class QueryExecution {
       for (auto const& resource : resources_) {
         exchange_resources.push_back({resource.device, resource.mr});
       }
-      ExchangeDeliveryMatrix delivery = resolve_exchange_delivery(
-        placement.gpus, topology, exchange_layout, placement.exchange_delivery);
+      ExchangeDeliveryMatrix delivery =
+        resolve_exchange_delivery(placement.gpus, topology, placement.exchange_delivery);
       if (cluster_ != nullptr) {
         auto backend = std::make_unique<ClusterExchangeBackend>(exchange_resources,
                                                                 std::move(delivery),
@@ -732,20 +728,12 @@ std::unique_ptr<Table> execute_pipeline_stages(std::span<Pipeline const> pipelin
                                                RunPlacement const& placement,
                                                std::span<ExecutionResource const> resources,
                                                MachineTopology const& topology,
-                                               ExchangeLayout exchange_layout,
                                                ExchangeBackend* exchange_backend,
                                                ClusterRunContext const* cluster)
 {
   try {
-    return QueryExecution{pipelines,
-                          stages,
-                          catalog,
-                          placement,
-                          resources,
-                          topology,
-                          exchange_layout,
-                          exchange_backend,
-                          cluster}
+    return QueryExecution{
+      pipelines, stages, catalog, placement, resources, topology, exchange_backend, cluster}
       .run();
   } catch (...) {
     // A failure outside a stage, such as invalid options on this rank only, must also release

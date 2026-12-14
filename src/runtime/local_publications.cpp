@@ -14,7 +14,6 @@
 #include <atomic>
 #include <mutex>
 #include <optional>
-#include <unordered_map>
 #include <utility>
 
 namespace dbcompiler {
@@ -35,14 +34,12 @@ void compact_borrowed_strings(Table& chunk,
 }
 
 // A position list can index storage that many chunks share, such as a join's whole build table.
-// Copying the chunk would copy all of that storage, so plans resolve position lists before any
-// exchange whose receivers may copy.
+// Broadcast and gather resolve position lists before publication. Shuffle already emits dense rows.
 void require_no_position_lists(Table const& chunk)
 {
   for (SizeType column_idx = 0; column_idx < chunk.num_columns(); ++column_idx) {
     DBCOMPILER_EXPECTS(chunk.column(column_idx)->pos_list() == nullptr,
-                       "A copying exchange receiver needs chunks without position lists. Compile "
-                       "the plan with the dense exchange layout.",
+                       "Exchange chunks must have dense rows without position lists.",
                        NotImplementedError);
   }
 }
@@ -96,11 +93,9 @@ class LocalPublications::Publication final : public ExchangePublication {
   {
     DBCOMPILER_EXPECTS(chunk != nullptr, "Exchange publication requires a table");
     DBCOMPILER_EXPECTS(!finished_, "Cannot append after exchange finalization");
+    require_no_position_lists(*chunk);
+    if (any_copying_receiver_) { compact_borrowed_strings(*chunk, stream, mr); }
     chunk->own_remote_buffers(stream, mr);
-    if (any_copying_receiver_) {
-      require_no_position_lists(*chunk);
-      compact_borrowed_strings(*chunk, stream, mr);
-    }
     if (any_remote_receiver_) { prepare_remote_storage(chunk, stream, mr); }
     std::lock_guard lock{mutex_};
     chunks_.push_back({std::move(chunk), std::nullopt});
@@ -119,11 +114,11 @@ class LocalPublications::Publication final : public ExchangePublication {
       });
     DBCOMPILER_EXPECTS(destination != destinations_.end(),
                        "Exchange publication receiver is not configured");
-    chunk->own_remote_buffers(stream, mr);
+    require_no_position_lists(*chunk);
     if (destination->route.delivery == ExchangeDeliveryClass::copy) {
-      require_no_position_lists(*chunk);
       compact_borrowed_strings(*chunk, stream, mr);
     }
+    chunk->own_remote_buffers(stream, mr);
     if (destination->route.remote) { prepare_remote_storage(chunk, stream, mr); }
     std::lock_guard lock{mutex_};
     chunks_.push_back({std::move(chunk), receiver});
@@ -160,7 +155,7 @@ class LocalPublications::Publication final : public ExchangePublication {
                     !registered(column.validity_memory_resource(), column.validity_location()));
     }
     if (needs_copy) {
-      auto replacement              = chunk->copy(stream, mr, /*copy_only_referenced_chars=*/true);
+      auto replacement              = chunk->copy(stream, mr);
       replacement->source_row_range = chunk->source_row_range;
       // A host-backed source may be owned by this chunk. Finish the copy before releasing it.
       stream.sync();
@@ -260,19 +255,6 @@ std::unique_ptr<Table> LocalPublications::deliver(LocalChunk const& chunk,
   std::unique_ptr<Table> output = chunk.table->view();
   output->source_row_range      = chunk.table->source_row_range;
   output->exchange_chunk_id     = chunk_id;
-  // `positions` maps from the raw address of the original PositionList in producer's published
-  // table, to a new PositionList view on this receiver's GPU. The new PositionList view borrows
-  // the same bytes, but has its own metadata. This is needed because we want each receiver to
-  // get its own descriptor, but the columns that shared a list keep sharing one.
-  std::unordered_map<PositionList const*, std::shared_ptr<PositionList>> positions;
-  for (SizeType column_idx = 0; column_idx < output->num_columns(); ++column_idx) {
-    Column* column       = output->column(column_idx);
-    auto const& original = column->pos_list();
-    if (original == nullptr) { continue; }
-    auto& local = positions[original.get()];
-    if (local == nullptr) { local = original->view(); }
-    column->reindex(local);
-  }
   return output;
 }
 

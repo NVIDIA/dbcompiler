@@ -26,11 +26,11 @@ def build_query(builder: tpch.QueryBuilder) -> tpch.Query:
     )
     green_part_keys = dbc.ProjectNode(green_parts, ["p_partkey"])
 
-    green_part_keys = dbc.BroadcastNode(dbc.ReusableMaterializeNode(green_part_keys))
+    green_part_keys = dbc.BroadcastNode(dbc.MaterializeNode(green_part_keys, ["p_partkey"]))
 
     supplier = builder.scan("supplier", ["s_suppkey", "s_nationkey"])
 
-    supplier = dbc.BroadcastNode(dbc.ReusableMaterializeNode(supplier))
+    supplier = dbc.BroadcastNode(dbc.MaterializeNode(supplier, ["s_suppkey", "s_nationkey"]))
 
     partsupp = builder.scan(
         "partsupp", ["ps_suppkey", "ps_partkey", "ps_supplycost"]
@@ -60,7 +60,11 @@ def build_query(builder: tpch.QueryBuilder) -> tpch.Query:
         ["ps_suppkey", "ps_partkey", "ps_supplycost", "s_nationkey"],
     )
 
-    partsupp_supplier = dbc.BroadcastNode(dbc.ReusableMaterializeNode(partsupp_supplier))
+    partsupp_supplier = dbc.MaterializeNode(
+        partsupp_supplier,
+        ["ps_suppkey", "ps_partkey", "ps_supplycost", "s_nationkey"],
+    )
+    partsupp_supplier = dbc.BroadcastNode(partsupp_supplier)
 
     lineitem = builder.scan(
         "lineitem",

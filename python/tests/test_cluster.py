@@ -149,7 +149,7 @@ def run_compile_failure(cluster, session, directory):
     plan = plan_for("gather")
     if cluster.rank == 1:
         try:
-            session.compile(plan, exchange_layout="neither")
+            session.compile(dbc.TableScanNode("missing", mixed_schema))
         except RuntimeError:
             pass
         deadline = time.monotonic() + 120
@@ -215,7 +215,7 @@ def run_rank(scenario, directory):
         run_compile_failure(cluster, session, directory)
         return
     query = session.compile(plan_for(scenario))
-    report = {"exchange_layout": query.exchange_layout}
+    report = {}
     instances = 4
     for _ in range(2):
         result = query.execute(num_instances=instances)
@@ -272,7 +272,6 @@ class TwoRankTest(unittest.TestCase):
 
     def test_gather_returns_every_ranks_rows_on_rank_zero(self):
         report = self.run_ranks("gather")
-        self.assertEqual(report["exchange_layout"], "dense")
         self.assertTrue(report["gpus_rejected"])
         self.assertTrue(report["failed_cluster_rejected"])
         self.assertEqual(report["rows"], self.expected_rows())
@@ -286,7 +285,7 @@ class TwoRankTest(unittest.TestCase):
 
     def test_a_rank_that_fails_to_compile_fails_the_others(self):
         report = self.run_ranks("compile_failure")
-        self.assertIn("exchange_layout must be", report["error"])
+        self.assertIn("not registered", report["error"])
         self.assertLess(report["seconds"], 30, "rank 0 waited for its barrier timeout")
 
     def test_broadcast_reaches_every_instance_of_both_ranks(self):

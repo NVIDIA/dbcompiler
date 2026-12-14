@@ -186,7 +186,6 @@ class ShuffleFixture : public ::testing::Test {
                                    placement,
                                    resources,
                                    runtimes_.front()->topology(),
-                                   layout_for(delivery),
                                    &exchange);
   }
 
@@ -222,13 +221,6 @@ class ShuffleFixture : public ::testing::Test {
         container->prepare(runtime->device());
       }
     }
-  }
-
-  /// Copying receivers need chunks without position lists, which only dense plans guarantee.
-  static ExchangeLayout layout_for(ExchangeDeliveryClass delivery)
-  {
-    return delivery == ExchangeDeliveryClass::copy ? ExchangeLayout::dense
-                                                   : ExchangeLayout::preserve;
   }
 
   void expect_hash_shuffle_preserves_rows(ExchangeDeliveryClass delivery);
@@ -750,7 +742,7 @@ void ShuffleFixture::expect_hash_shuffle_preserves_rows(ExchangeDeliveryClass de
   auto key      = std::make_shared<ColumnRefExpression>(0, DataType{DataType::INT32});
   auto shuffled = std::make_shared<ShuffleNode>(scan, HashPartitioner{{key}});
   GatherNode plan{shuffled};
-  std::vector<Pipeline> pipelines = PlanLowering{input, layout_for(delivery)}.lower(plan);
+  std::vector<Pipeline> pipelines = PlanLowering{input}.lower(plan);
   ASSERT_EQ(pipelines.size(), 3);
   EXPECT_EQ(pipelines[0].width, PipelineWidth::parallel);
   EXPECT_EQ(pipelines[1].width, PipelineWidth::parallel);
@@ -876,7 +868,7 @@ void ShuffleFixture::expect_split_chain_supports_tma_consumers(ExchangeDeliveryC
   auto staged =
     std::make_shared<ShuffleNode>(second, HashPartitioner{{key}, TmaPreloadConfig{{0}, 128}});
   GatherNode plan{staged};
-  std::vector<Pipeline> pipelines = PlanLowering{input, layout_for(delivery)}.lower(plan);
+  std::vector<Pipeline> pipelines = PlanLowering{input}.lower(plan);
   compile(pipelines, runtimes_);
   std::vector<int> expected(total_rows);
   std::iota(expected.begin(), expected.end(), 0);

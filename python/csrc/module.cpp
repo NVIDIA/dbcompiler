@@ -1207,13 +1207,18 @@ NB_MODULE(_native, m)
     "materialize_node",
     [](PyPlanNode const& input,
        std::vector<dbcompiler::SizeType> column_indices,
-       std::vector<dbcompiler::SizeType> relocate_column_indices) {
-      return PyPlanNode{std::make_shared<dbcompiler::MaterializeNode>(
-        input.node, std::move(column_indices), std::move(relocate_column_indices))};
+       std::vector<dbcompiler::SizeType> relocate_column_indices,
+       std::vector<dbcompiler::SizeType> compact_column_indices) {
+      return PyPlanNode{
+        std::make_shared<dbcompiler::MaterializeNode>(input.node,
+                                                      std::move(column_indices),
+                                                      std::move(relocate_column_indices),
+                                                      std::move(compact_column_indices))};
     },
     "input"_a,
     "column_indices"_a,
-    "relocate_column_indices"_a = std::vector<SizeType>{});
+    "relocate_column_indices"_a = std::vector<SizeType>{},
+    "compact_column_indices"_a  = std::vector<SizeType>{});
 
   m.def(
     "reusable_materialize_node",
@@ -1601,12 +1606,6 @@ NB_MODULE(_native, m)
       "num_hash_partitions"_a.none() = nb::none(),
       "exchange_delivery"_a.none()   = nb::none(),
       nb::call_guard<nb::gil_scoped_release>())
-    .def_prop_ro("exchange_layout",
-                 [](PyCompiledQuery const& self) {
-                   return self.query.exchange_layout() == dbcompiler::ExchangeLayout::dense
-                            ? "dense"
-                            : "preserve";
-                 })
     .def_prop_ro("link_timings", [](PyCompiledQuery const& self) {
       nb::list entries;
       for (dbcompiler::LinkUnitTimings const& link_unit : self.query.link_unit_timings()) {
@@ -1642,31 +1641,21 @@ NB_MODULE(_native, m)
   // continue on the session's compile service.
   m.def(
     "compile_plan_async",
-    [](
-      Session& session, PyPlanNode const& plan, std::optional<std::string> const& exchange_layout) {
+    [](Session& session, PyPlanNode const& plan) {
       session.begin_compilation();
       return session.abort_cluster_on_failure([&] {
         std::vector<dbcompiler::GPUDeviceId> devices;
         for (auto const& runtime : session.runtimes()) {
           devices.push_back(runtime->device());
         }
-        dbcompiler::CompileOptions options;
-        options.multi_node = session.multi_node_cluster() != nullptr;
-        if (exchange_layout.has_value()) {
-          DBCOMPILER_EXPECTS(*exchange_layout == "preserve" || *exchange_layout == "dense",
-                             "exchange_layout must be 'preserve' or 'dense'");
-          options.exchange_layout = *exchange_layout == "dense"
-                                      ? dbcompiler::ExchangeLayout::dense
-                                      : dbcompiler::ExchangeLayout::preserve;
-        }
+        bool const multi_node = session.multi_node_cluster() != nullptr;
         return PyPendingQuery{
           session.resources(),
           dbcompiler::compile_plan_async(
-            *plan.node, session.catalog(), devices, session.compile_service(), options)};
+            *plan.node, session.catalog(), devices, session.compile_service(), multi_node)};
       });
     },
     "session"_a,
     "plan"_a,
-    "exchange_layout"_a.none() = nb::none(),
     nb::call_guard<nb::gil_scoped_release>());
 }

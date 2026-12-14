@@ -86,15 +86,17 @@ TEST_F(MaterializeOperatorTest, MaterializeNodeFetchesOnlySelectedColumnBuffers)
       "comments", {{"key", DataType{DataType::INT32}}, {"comment", DataType{DataType::STRING}}});
     catalog.append_partition("comments", std::move(partition));
 
-    for (bool const fetch_comment : {false, true}) {
-      SCOPED_TRACE(::testing::Message()
-                   << "host_input=" << host_input << " fetch_comment=" << fetch_comment);
+    for (auto const& [fetch_comment, compact_comment] :
+         {std::pair{false, false}, std::pair{true, false}, std::pair{false, true}}) {
+      SCOPED_TRACE(::testing::Message() << "host_input=" << host_input << " fetch_comment="
+                                        << fetch_comment << " compact_comment=" << compact_comment);
       auto scan =
         std::make_shared<TableScanNode>("comments", std::vector<std::string>{"key", "comment"});
       auto materialized = std::make_shared<MaterializeNode>(
         scan,
-        fetch_comment ? std::vector<SizeType>{} : std::vector<SizeType>{1},
-        fetch_comment ? std::vector<SizeType>{1} : std::vector<SizeType>{});
+        fetch_comment || compact_comment ? std::vector<SizeType>{} : std::vector<SizeType>{1},
+        fetch_comment ? std::vector<SizeType>{1} : std::vector<SizeType>{},
+        compact_comment ? std::vector<SizeType>{1} : std::vector<SizeType>{});
       SortNode const plan{materialized, {{0}}};
       std::vector<Pipeline> pipelines = PlanLowering{catalog}.lower(plan);
       ASSERT_EQ(pipelines.size(), 1u);
@@ -112,11 +114,11 @@ TEST_F(MaterializeOperatorTest, MaterializeNodeFetchesOnlySelectedColumnBuffers)
         ASSERT_NE(output, nullptr);
         EXPECT_EQ(output->column(0)->data(), source->column(0)->data());
         Column const* const comment = output->column(1);
-        bool const fetched          = host_input && fetch_comment;
-        EXPECT_EQ(comment->data() != source->column(1)->data(), fetched);
-        EXPECT_EQ(comment->varlen() != source->column(1)->varlen(), fetched);
+        bool const copied           = (host_input && fetch_comment) || compact_comment;
+        EXPECT_EQ(comment->data() != source->column(1)->data(), copied);
+        EXPECT_EQ(comment->varlen() != source->column(1)->varlen(), copied);
         cudaMemoryType const expected_type =
-          host_input && !fetch_comment ? cudaMemoryTypeHost : cudaMemoryTypeDevice;
+          host_input && !copied ? cudaMemoryTypeHost : cudaMemoryTypeDevice;
         for (void const* buffer : {comment->data(), comment->varlen()}) {
           cudaPointerAttributes attributes{};
           DBCOMPILER_CUDA_TRY(cudaPointerGetAttributes(&attributes, buffer));
@@ -126,6 +128,61 @@ TEST_F(MaterializeOperatorTest, MaterializeNodeFetchesOnlySelectedColumnBuffers)
       }
     }
   }
+}
+
+// One node can make two string columns dense while compacting the characters of only one. Lowering
+// rejects compaction of any column that is not a STRING.
+TEST_F(MaterializeOperatorTest, MaterializeNodeCompactsOnlySelectedStringColumns)
+{
+  std::vector<std::string> const labels{"first-long-label", "second-long-label"};
+  std::vector<std::string> const comments{"first-long-comment", "second-long-comment"};
+  std::vector<std::unique_ptr<Column>> columns;
+  columns.push_back(make_int32_column({0, 1}, stream()));
+  columns.push_back(make_string_column(labels, stream(), mr()));
+  columns.push_back(make_string_column(comments, stream(), mr()));
+  std::unique_ptr<Table> partition = dbcompiler::test::make_table(std::move(columns));
+  stream().sync();
+  Table const* const source = partition.get();
+  Catalog catalog;
+  catalog.register_table("labels",
+                         {{"key", DataType{DataType::INT32}},
+                          {"label", DataType{DataType::STRING}},
+                          {"comment", DataType{DataType::STRING}}});
+  catalog.append_partition("labels", std::move(partition));
+  auto scan =
+    std::make_shared<TableScanNode>("labels", std::vector<std::string>{"key", "label", "comment"});
+
+  SortNode const plan{
+    std::make_shared<MaterializeNode>(scan,
+                                      /*column_indices=*/std::vector<SizeType>{1},
+                                      /*relocate_column_indices=*/std::vector<SizeType>{},
+                                      /*compact_column_indices=*/std::vector<SizeType>{2}),
+    {{0}}};
+  std::vector<Pipeline> pipelines = PlanLowering{catalog}.lower(plan);
+  ASSERT_EQ(pipelines.size(), 1u);
+  RunContext const context{&catalog, std::nullopt, {}, stream(), mr(), nullptr, nullptr};
+  std::unique_ptr<Table> output;
+  for (std::unique_ptr<OperatorBlueprint> const& blueprint : pipelines[0].operators) {
+    if (blueprint->is_pipeline_sink()) { break; }
+    std::unique_ptr<Operator> op = blueprint->make_operator(context);
+    std::unique_ptr<Table> input = std::move(output);
+    ASSERT_EQ(op->execute(std::move(input), output, stream(), mr()), OperatorState::finished);
+  }
+  stream().sync();
+  ASSERT_NE(output, nullptr);
+  EXPECT_EQ(output->column(1)->varlen(), source->column(1)->varlen());
+  EXPECT_NE(output->column(2)->varlen(), source->column(2)->varlen());
+  EXPECT_TRUE(output->column(2)->owns_varlen());
+  EXPECT_EQ(read_strings(output->column(1), 2u, stream(), mr()), labels);
+  EXPECT_EQ(read_strings(output->column(2), 2u, stream(), mr()), comments);
+
+  SortNode const compact_key{
+    std::make_shared<MaterializeNode>(scan,
+                                      /*column_indices=*/std::vector<SizeType>{},
+                                      /*relocate_column_indices=*/std::vector<SizeType>{},
+                                      /*compact_column_indices=*/std::vector<SizeType>{0}),
+    {{0}}};
+  EXPECT_THROW(static_cast<void>(PlanLowering{catalog}.lower(compact_key)), LogicError);
 }
 
 TEST_F(MaterializeOperatorTest, MaterializeNodeRelocatesAndResolvesIndependentSelections)
@@ -408,8 +465,8 @@ TEST_F(MaterializeOperatorTest, ExplicitVarlenGatherMakesBorrowedStringSelfConta
                          /*materialize_requests=*/
                          {{0u,
                            dbcompiler::MaterializationTarget{dbcompiler::AccessClass::plain,
-                                                             dbcompiler::RowLayout::dense}}},
-                         /*gather_varlen_columns=*/{0u});
+                                                             dbcompiler::RowLayout::dense},
+                           /*gather_varlen=*/true}});
   std::unique_ptr<Table> output;
   ASSERT_EQ(op.execute(std::move(input), output, stream(), pool_ref()), OperatorState::finished);
   stream().sync();
@@ -446,8 +503,8 @@ TEST_F(MaterializeOperatorTest, ExplicitVarlenGatherCopiesDenseBorrowedStringBuf
                          /*materialize_requests=*/
                          {{0u,
                            dbcompiler::MaterializationTarget{dbcompiler::AccessClass::plain,
-                                                             dbcompiler::RowLayout::dense}}},
-                         /*gather_varlen_columns=*/{0u});
+                                                             dbcompiler::RowLayout::dense},
+                           /*gather_varlen=*/true}});
   std::unique_ptr<Table> output;
   ASSERT_EQ(op.execute(std::move(input), output, stream(), pool_ref()), OperatorState::finished);
   stream().sync();
@@ -458,6 +515,44 @@ TEST_F(MaterializeOperatorTest, ExplicitVarlenGatherCopiesDenseBorrowedStringBuf
   source_column.reset();
   EXPECT_EQ(read_strings(output->column(0), 2u, stream(), mr()),
             (std::vector<std::string>{"alpha-long-value", "beta-long-value"}));
+}
+
+// Relocation copies a column's whole character buffer, so the column then owns characters its rows
+// do not reference. An explicit varlen gather must still compact them, or every later copy of the
+// chunk carries the whole source buffer.
+TEST_F(MaterializeOperatorTest, ExplicitVarlenGatherCompactsRelocatedCharacters)
+{
+  THPHostMemoryResource host_mr{std::size_t{2} << 20};
+  std::vector<std::string> const source_strings = {
+    "alpha-long-value", std::string(256, 'x'), "gamma-long-value"};
+  std::unique_ptr<Table> device_table =
+    single_col_table(make_string_column(source_strings, stream(), mr()));
+  std::unique_ptr<Table> host_table = device_table->copy(stream(), host_mr);
+  stream().sync();
+  device_table.reset();
+
+  // The one-row slice still borrows the whole host character buffer.
+  std::unique_ptr<Table> input = host_table->view(2u, 3u, {0u});
+  ASSERT_TRUE(input->column(0)->has_borrowed_dense_string_chars());
+  ASSERT_GT(input->column(0)->varlen_size(), source_strings[2].size());
+
+  MaterializeOperator op(/*relocation_requests=*/{{.column_idx = 0u, .buffers = all_buffers}},
+                         /*materialize_requests=*/
+                         {{0u,
+                           dbcompiler::MaterializationTarget{dbcompiler::AccessClass::plain,
+                                                             dbcompiler::RowLayout::dense},
+                           /*gather_varlen=*/true}});
+  std::unique_ptr<Table> output;
+  ASSERT_EQ(op.execute(std::move(input), output, stream(), pool_ref()), OperatorState::finished);
+  stream().sync();
+
+  Column const* const output_column = output->column(0);
+  EXPECT_TRUE(output_column->owns_varlen());
+  EXPECT_EQ(output_column->varlen_size(), source_strings[2].size());
+  EXPECT_TRUE(output_column->varlen_memory_resource() == pool_ref());
+  host_table.reset();
+  EXPECT_EQ(read_strings(output_column, 1u, stream(), mr()),
+            (std::vector<std::string>{"gamma-long-value"}));
 }
 
 // A sequential leaf has no read at a row, so resolve is not an optimization for it but the only way
@@ -748,6 +843,40 @@ TEST_F(MaterializeOperatorTest, ReusableSinkCollectsChunksFromConcurrentWorkers)
   std::vector<int32_t> expected(total_chunks);
   std::iota(expected.begin(), expected.end(), 0);
   EXPECT_EQ(collected, expected);
+}
+
+// The sink needs each stored chunk to own its storage, not to hold only the characters its rows
+// reference. A STRING column that already owns everything is stored as is, and a borrowed one is
+// compacted.
+TEST_F(MaterializeOperatorTest, ReusableSinkCompactsOnlyBorrowedStrings)
+{
+  ReusableMaterializeSinkOperator sink{/*num_columns=*/1u, /*string_columns=*/{0u}};
+  std::vector<std::string> const strings = {
+    "alpha-long-value", std::string(256, 'x'), "gamma-long-value"};
+
+  std::unique_ptr<Table> owned_input =
+    single_col_table(make_string_column(strings, stream(), mr()));
+  void const* const owned_varlen = owned_input->column(0)->varlen();
+  std::unique_ptr<Table> source  = single_col_table(make_string_column(strings, stream(), mr()));
+  std::unique_ptr<Table> borrowed_input = source->view(2u, 3u, {0u});
+
+  std::unique_ptr<Table> output;
+  ASSERT_EQ(sink.execute(std::move(owned_input), output, stream(), mr()), OperatorState::finished);
+  ASSERT_EQ(sink.execute(std::move(borrowed_input), output, stream(), mr()),
+            OperatorState::finished);
+  sink.finalize(stream(), mr());
+  stream().sync();
+  source.reset();
+  ASSERT_EQ(sink.num_result_chunks(), 2u);
+
+  std::unique_ptr<Table> const owned_chunk = sink.result_chunk_view(0u);
+  EXPECT_EQ(owned_chunk->column(0)->varlen(), owned_varlen);
+  EXPECT_EQ(read_strings(owned_chunk->column(0), 3u, stream(), mr()), strings);
+
+  std::unique_ptr<Table> const borrowed_chunk = sink.result_chunk_view(1u);
+  EXPECT_EQ(borrowed_chunk->column(0)->varlen_size(), strings[2].size());
+  EXPECT_EQ(read_strings(borrowed_chunk->column(0), 1u, stream(), mr()),
+            (std::vector<std::string>{strings[2]}));
 }
 
 }  // namespace

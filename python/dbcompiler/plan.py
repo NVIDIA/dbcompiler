@@ -316,8 +316,10 @@ class MaterializeNode(PlanNode):
     reuses buffers already in the execution memory resource.
 
     ``columns`` then selects columns to make dense and plain by resolving position lists and
-    decoding values. Either selection can be empty, and the selections may overlap. Both arguments
-    accept column names or zero-based input positions.
+    decoding values. For STRING columns, ``compact_columns`` copies into new storage only the
+    characters their rows reference. A compacted column need not also appear in ``columns``. Any
+    selection can be empty, and the selections may overlap. Every argument accepts column names or
+    zero-based input positions.
     """
 
     __slots__ = ()
@@ -328,20 +330,33 @@ class MaterializeNode(PlanNode):
         columns: Iterable[str | int] = (),
         *,
         relocate_columns: Iterable[str | int] = (),
+        compact_columns: Iterable[str | int] = (),
     ):
         column_indices = [input.column_index(column) for column in columns]
         relocate_column_indices = [input.column_index(column) for column in relocate_columns]
-        if not column_indices and not relocate_column_indices:
+        compact_column_indices = [input.column_index(column) for column in compact_columns]
+        if not column_indices and not relocate_column_indices and not compact_column_indices:
             raise ValueError("MaterializeNode must select at least one column")
         for argument_name, indices in (
             ("columns", column_indices),
             ("relocate_columns", relocate_column_indices),
+            ("compact_columns", compact_column_indices),
         ):
             if len(set(indices)) != len(indices):
                 raise ValueError(f"MaterializeNode {argument_name} must be unique")
+        for column_idx in compact_column_indices:
+            column = input.output_columns[column_idx]
+            if column.data_type.type_id != dbcompiler._native.DataType.TypeId.STRING:
+                raise TypeError(
+                    "MaterializeNode compact_columns must name STRING columns, but column "
+                    f"{column_idx} ({column.name!r}) is {column.data_type.type_id.name}"
+                )
         super().__init__(
             dbcompiler._native.materialize_node(
-                input._native, column_indices, relocate_column_indices
+                input._native,
+                column_indices,
+                relocate_column_indices,
+                compact_column_indices,
             ),
             input.output_columns,
         )

@@ -115,7 +115,7 @@ def build_query(builder: tpch.QueryBuilder) -> tpch.Query:
     )
 
     qualifying_supplier_keys = dbc.BroadcastNode(
-        dbc.ReusableMaterializeNode(qualifying_supplier_keys)
+        dbc.MaterializeNode(qualifying_supplier_keys, ["ps_suppkey"])
     )
 
     nation_scan = builder.scan("nation", ["n_nationkey", "n_name"])
@@ -147,7 +147,8 @@ def build_query(builder: tpch.QueryBuilder) -> tpch.Query:
         build_strategy=dbc.JoinBuildStrategy.BUILD_RIGHT,
     )
     result = dbc.ProjectNode(selected_suppliers, ["s_name", "s_address"])
-    result = dbc.GatherNode(dbc.ReusableMaterializeNode(result))
+    result = dbc.MaterializeNode(result, compact_columns=["s_name", "s_address"])
+    result = dbc.GatherNode(result)
     result = dbc.SortNode(
         result, [dbc.SortKey("s_name", nulls_first=True)]
     )

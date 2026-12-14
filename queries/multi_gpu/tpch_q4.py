@@ -28,7 +28,8 @@ def build_query(builder: tpch.QueryBuilder) -> tpch.Query:
     )
     orders = dbc.ProjectNode(orders, ["o_orderkey", "o_orderpriority"])
     # Broadcast only selected values and string bytes, rather than their full source buffers.
-    orders = dbc.BroadcastNode(dbc.ReusableMaterializeNode(orders))
+    orders = dbc.MaterializeNode(orders, ["o_orderkey"], compact_columns=["o_orderpriority"])
+    orders = dbc.BroadcastNode(orders)
 
     lineitem = builder.scan(
         "lineitem", ["l_orderkey", "l_commitdate", "l_receiptdate"]

@@ -194,16 +194,6 @@ class CompiledQuery:
         """
         return self._core.link_timings
 
-    @property
-    def exchange_layout(self) -> Literal["preserve", "dense"]:
-        """Column shape this query gives broadcast and gather chunks, fixed when it was compiled.
-
-        ``"dense"`` queries resolve position lists before broadcast and gather, so their runs may
-        copy chunks between GPUs. ``"preserve"`` queries always borrow. See
-        :meth:`Session.compile_async`.
-        """
-        return self._core.exchange_layout
-
     def execute(
         self,
         num_threads: int | None = None,
@@ -234,9 +224,7 @@ class CompiledQuery:
             num_hash_partitions: Exchange hash partition count, defaulting to num_instances.
             exchange_delivery: How a receiver obtains chunks from a GPU on the same rank. ``"borrow"``
                 reads the producer's memory in place, and ``"copy"`` copies each chunk into the
-                receiver's GPU before reading it. A query whose ``exchange_layout`` is
-                ``"preserve"`` always borrows, and requesting ``"copy"`` for it raises
-                NotImplementedError. For a ``"dense"`` query, a receiver by default borrows from
+                receiver's GPU before reading it. By default a receiver borrows from
                 its own GPU and from NVLink-connected GPUs and copies from GPUs linked only by
                 PCIe. Setting it applies to every pair of GPUs, including a receiver on the
                 producer's GPU. Across ranks, VMM borrows and NIXL copies.
@@ -354,7 +342,7 @@ class Session:
                 this rank's GPUs. Creating the session joins the other ranks, which must create
                 their sessions with the same GPU count and transport. The default VMM transport
                 maps FABRIC pools. NIXL requires a NIXL-enabled build, fixed GPU pools, and
-                matching backend lists. Multi-rank queries default to dense exchange.
+                matching backend lists.
             staging_pool_bytes: Initial size, in bytes, of the pinned host pool that file scans
                 read through and that the I/O cache keeps its column chunks in. Each CPU NUMA node
                 near an enabled GPU gets its own pool of this size, rounded down to whole huge
@@ -581,22 +569,12 @@ class Session:
         """
         return self._core.table_storage_stats(table_name)
 
-    def compile_async(
-        self, plan: PlanNode, *, exchange_layout: Literal["preserve", "dense"] | None = None
-    ) -> PendingQuery:
+    def compile_async(self, plan: PlanNode) -> PendingQuery:
         """Starts compiling ``plan`` to GPU code and returns without waiting for the code.
 
         The plan is validated and lowered before this returns, so a malformed plan raises here.
         Compiling and linking, which take nearly all of the time, continue on the session's
         compile threads. One Python thread can therefore keep several plans compiling at once.
-
-        ``exchange_layout`` fixes the column shape of the chunks that broadcast and gather
-        deliver. ``"dense"`` resolves position lists before those exchanges, so that runs can copy
-        chunks between GPUs without copying the storage the lists point into. ``"preserve"``
-        keeps the shape and makes runs borrow. Multi-rank sessions require ``"dense"``. Compiling
-        with ``exchange_layout="preserve"`` across ranks raises ``NotImplementedError``. For a local
-        or single-rank session, the default is ``"dense"`` if any pair of selected GPUs is
-        connected only by PCIe, and ``"preserve"`` otherwise.
 
         Raises:
             RuntimeError: If the plan does not match the registered schemas, for example because
@@ -606,11 +584,9 @@ class Session:
         """
         return PendingQuery(
             self,
-            dbcompiler._native.compile_plan_async(self._core, plan._native, exchange_layout),
+            dbcompiler._native.compile_plan_async(self._core, plan._native),
         )
 
-    def compile(
-        self, plan: PlanNode, *, exchange_layout: Literal["preserve", "dense"] | None = None
-    ) -> CompiledQuery:
+    def compile(self, plan: PlanNode) -> CompiledQuery:
         """Compiles ``plan`` to GPU code and waits for it, like ``compile_async(plan).result()``."""
-        return self.compile_async(plan, exchange_layout=exchange_layout).result()
+        return self.compile_async(plan).result()

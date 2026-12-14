@@ -34,7 +34,6 @@
 #include <dbcompiler/runtime/jit_compile_service.hpp>
 #include <dbcompiler/runtime/thp_host_memory_resource.hpp>
 #include <dbcompiler/utilities/device.hpp>
-#include <dbcompiler/utilities/helper.hpp>
 #include <dbcompiler/utilities/parquet_loader.hpp>
 
 #include <cudf/column/column.hpp>
@@ -753,7 +752,6 @@ class InProcessRank {
                                                             placement,
                                                             std::span{&resource, 1},
                                                             runtime.topology(),
-                                                            ExchangeLayout::dense,
                                                             nullptr,
                                                             &cluster);
     runtime.synchronize();
@@ -787,7 +785,7 @@ class MultiRankTest : public ::testing::Test {
       CUDADeviceGuard const guard{gpu};
       scenario.load(created->catalog(), rank, created->runtime().stream(), created->mr());
       std::shared_ptr<PlanNode const> const plan = scenario.plan(rank);
-      created->pipelines() = PlanLowering{created->catalog(), ExchangeLayout::dense}.lower(*plan);
+      created->pipelines() = PlanLowering{created->catalog(), /*multi_node=*/true}.lower(*plan);
       require_node_local_dependencies(created->pipelines());
       compile(created->pipelines());
     }
@@ -955,7 +953,7 @@ TEST_F(MultiRankTest, ChunksOutsideTheRegisteredPoolAreStagedForRemoteReads)
     rmm::device_async_resource_ref const mr =
       rank == 0 ? created.mr() : rmm::device_async_resource_ref{outside_pool};
     load_values(created.catalog(), rank, created.runtime().stream(), mr);
-    created.pipelines() = PlanLowering{created.catalog(), ExchangeLayout::dense}.lower(
+    created.pipelines() = PlanLowering{created.catalog(), /*multi_node=*/true}.lower(
       *std::make_shared<GatherNode>(scan_values()));
     compile(created.pipelines());
   }
@@ -1008,14 +1006,12 @@ TEST(MultiNodeLoweringTest, RejectsDependenciesAcrossWidthsWithoutAnExchange)
   auto above = std::make_shared<BinaryExpression>(BinaryOperator::GREATER, value, sum);
   // Every parallel probe instance reads the single total directly, which only one node holds.
   GatherNode const direct{std::make_shared<SingletonJoinNode>(scan, total, above)};
-  std::vector<Pipeline> const pipelines =
-    PlanLowering{catalog, ExchangeLayout::dense}.lower(direct);
+  std::vector<Pipeline> const pipelines = PlanLowering{catalog}.lower(direct);
   EXPECT_THROW(require_node_local_dependencies(pipelines), NotImplementedError);
   // Broadcasting the total gives every instance its own copy through an exchange.
   GatherNode const broadcast{
     std::make_shared<SingletonJoinNode>(scan, std::make_shared<BroadcastNode>(total), above)};
-  EXPECT_NO_THROW(
-    require_node_local_dependencies(PlanLowering{catalog, ExchangeLayout::dense}.lower(broadcast)));
+  EXPECT_NO_THROW(require_node_local_dependencies(PlanLowering{catalog}.lower(broadcast)));
 }
 
 using MultiNodeDictionaryTest = test::TestWithRmm;
@@ -1036,7 +1032,7 @@ TEST_F(MultiNodeDictionaryTest, RejectsConversionsBetweenStringsAndDictionaryIds
 
   // A rank's dictionary is global only within its own process, so neither direction may run
   // across nodes. Lowering accepts both plans, and only the multi-node check rejects them.
-  PlanLowering const lowering{catalog, ExchangeLayout::dense};
+  PlanLowering const lowering{catalog};
   std::vector<StringIdMappingColumn> const fruit_name{{0, "fruit", "name"}};
   auto fruit  = std::make_shared<TableScanNode>("fruit", std::vector<std::string>{"name"});
   auto orders = std::make_shared<TableScanNode>("orders", std::vector<std::string>{"fruit_id"});
@@ -1060,7 +1056,7 @@ TEST_F(MultiNodeDictionaryTest, RejectsConversionsBetweenStringsAndDictionaryIds
 
 constexpr char const* scenario_variable = "DBCOMPILER_MULTI_RANK_SCENARIO";
 
-// Both ranks publish a string slice. Only a slice that needs staging should compact its characters.
+// Both ranks publish string slices with their original character offsets, including after staging.
 void check_dense_vmm_string_slice(ClusterRuntime& cluster, bool registered_source)
 {
   GPURuntime& runtime = *cluster.runtimes().front();
@@ -1097,10 +1093,7 @@ void check_dense_vmm_string_slice(ClusterRuntime& cluster, bool registered_sourc
   auto chunk = input->next(runtime.stream());
   ASSERT_NE(chunk, nullptr);
   Column const* label = chunk->column(0);
-  std::size_t const expected_bytes =
-    registered_source
-      ? source.column(0)->varlen_size()
-      : align_up(labels[1].size(), std::size_t{4}) + align_up(labels[2].size(), std::size_t{4});
+  std::size_t const expected_bytes = source.column(0)->varlen_size();
   EXPECT_EQ(label->varlen_size(), expected_bytes);
   EXPECT_EQ(test::read_strings(label, 2, runtime.stream(), runtime.mr()),
             (std::vector<std::string>{"second long string on rank " + std::to_string(peer),
@@ -1123,7 +1116,7 @@ void check_dense_vmm_string_slice(ClusterRuntime& cluster, bool registered_sourc
     std::string const expected =
       producer == rank ? "second long string on rank " + std::to_string(peer) : labels[2];
     Column const* value = partition->column(0);
-    EXPECT_EQ(value->varlen_size(), align_up(expected.size(), std::size_t{4}));
+    EXPECT_EQ(value->varlen_size(), expected_bytes);
     EXPECT_EQ(test::read_strings(value, 1, runtime.stream(), runtime.mr()),
               std::vector<std::string>{expected});
   }
@@ -1227,12 +1220,9 @@ TEST(MultiRankProcess, Run)
     selected.load(catalog, environment.rank, runtimes.front()->stream(), runtimes.front()->mr());
   }
   JitCompileService service{4};
-  CompileOptions compile_options;
-  compile_options.multi_node                 = true;
   std::shared_ptr<PlanNode const> const plan = selected.plan(environment.rank);
   CompiledQuery const query =
-    compile_plan_async(*plan, catalog, std::span{&gpu, 1}, service, compile_options).get();
-  ASSERT_EQ(query.exchange_layout(), ExchangeLayout::dense);
+    compile_plan_async(*plan, catalog, std::span{&gpu, 1}, service, /*multi_node=*/true).get();
   ExecuteOptions execute_options;
   execute_options.num_instances =
     selected.instances_per_gpu * static_cast<SizeType>(environment.world_size);

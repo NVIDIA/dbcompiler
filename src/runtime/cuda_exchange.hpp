@@ -26,28 +26,14 @@ struct CUDAExchangeResource {
 using ExchangeDeliveryMatrix = std::vector<std::vector<ExchangeDeliveryClass>>;
 
 /**
- * @brief Chooses the exchange layout for a plan compiled for `gpus`.
- *
- * Returns dense when any two of the GPUs are connected only by PCIe, because their receivers will
- * copy. Returns preserve for one GPU or for GPUs that are all connected by NVLink.
- */
-[[nodiscard]] ExchangeLayout choose_exchange_layout(std::span<GPUDeviceId const> gpus,
-                                                    MachineTopology const& topology);
-
-/**
  * @brief Chooses the delivery class for every ordered pair of `gpus`.
  *
- * A plan with the preserve layout always borrows, because its chunks can reach shared storage
- * through position lists. For a dense plan, a requested class applies to every pair, including a
- * GPU paired with itself. Otherwise a receiver borrows from its own GPU and from GPUs connected to
- * it by NVLink, and copies from GPUs connected only by PCIe.
- *
- * @throw NotImplementedError if `requested` is copy and the plan has the preserve layout.
+ * A requested class applies to every pair, including a GPU paired with itself. By default a
+ * receiver borrows from its own GPU and NVLink peers and copies from GPUs connected only by PCIe.
  */
 [[nodiscard]] ExchangeDeliveryMatrix resolve_exchange_delivery(
   std::span<GPUDeviceId const> gpus,
   MachineTopology const& topology,
-  ExchangeLayout layout,
   std::optional<ExchangeDeliveryClass> requested);
 
 /**
@@ -57,11 +43,10 @@ using ExchangeDeliveryMatrix = std::vector<std::vector<ExchangeDeliveryClass>>;
  * has a delivery class. A borrowing receiver reads the producer's chunks in place, which relies on
  * setup having enabled access to the group's pools. A copying receiver copies each chunk into its
  * own resource inside ExchangeInput::next, on the calling worker's stream, so copies overlap with
- * the consuming stage. A chunk for a copying receiver must have no position lists, which a plan
- * with the dense exchange layout guarantees. When any receiver of a chunk copies, the publication
- * first compacts the chunk's borrowed string characters on the producer, so receivers never gather
- * characters out of another GPU's memory. Publications and inputs must be destroyed before this
- * backend and its borrowed resources.
+ * the consuming stage. Published chunks must have dense rows. When any receiver copies, the
+ * publication first compacts the chunk's borrowed string characters on the producer, so receivers
+ * never gather characters out of another GPU's memory. Publications and inputs must be destroyed
+ * before this backend and its borrowed resources.
  */
 class CUDAExchangeBackend final : public ExchangeBackend {
  public:

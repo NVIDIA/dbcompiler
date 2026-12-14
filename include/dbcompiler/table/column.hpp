@@ -339,7 +339,7 @@ class Column {
    * After the call the column has plain owning StringView words, one per logical row, an owning
    * varlen buffer holding only the long-string bytes those rows reference, an owning per-row
    * validity mask when one exists. Null rows are filled with zero. A position list is resolved as
-   * part of the call.
+   * part of the call. The characters are compacted even when the column already owns them.
    *
    * @throw LogicError if the column is not STRING.
    * @throw NotImplementedError for a position list or value encoding `materialize()` cannot
@@ -475,8 +475,8 @@ class Column {
   void gather_to_dense(cuda::stream_ref stream, rmm::device_async_resource_ref mr);
 
   // Copies borrowed StringView and validity buffers when needed, compacts the referenced
-  // long-string bytes into an owning varlen buffer, and rewrites their offsets in place.
-  // Already-owning buffers are preserved where no rewrite is required. Requires plain, directly
+  // long-string bytes into a new varlen buffer, and rewrites their offsets in place. The
+  // characters are compacted even when the column already owns them. Requires plain, directly
   // indexed StringView data (without position list or compression).
   void gather_varlen_dense(cuda::stream_ref stream, rmm::device_async_resource_ref mr);
 

@@ -616,6 +616,72 @@ TEST_F(TinyPoolTest, CachedScanRoutesEachReleaseClassIndependently)
   EXPECT_EQ(cache().stats().num_entries, 0u);
 }
 
+// A cached scan borrows the catalog's position list, or the cache's copy of it when that buffer is
+// cached. Decoding the scanned list must leave both compressed, because later queries are compiled
+// against the catalog's encoding.
+TEST_F(TinyPoolTest, DecodingCachedScanPositionListLeavesStoredListsEncoded)
+{
+  std::vector<std::string> const dictionary{"northern-hemisphere-region", "south"};
+  std::vector<SizeType> const codes{1u, 0u, 0u, 1u, 0u};
+  std::vector<std::string> expected;
+  for (SizeType const code : codes) {
+    expected.push_back(dictionary[code]);
+  }
+  catalog_ = std::make_unique<Catalog>();
+  {
+    std::unique_ptr<Column> names =
+      dbcompiler::test::make_string_column(dictionary, stream(), host_mr());
+    names->reindex(dbcompiler::test::make_for_bitpack_pos_list(codes, stream(), host_mr()));
+    catalog_->register_table("regions", {{"name", DataType{DataType::STRING}, names->encoding()}});
+    std::vector<std::unique_ptr<Column>> columns;
+    columns.push_back(std::move(names));
+    catalog_->append_partition("regions", dbcompiler::test::make_table(std::move(columns)));
+  }
+  Table const* const stored              = partition("regions", 0);
+  PositionList const* const stored_codes = stored->column(0)->pos_list().get();
+  void const* const stored_bytes         = stored_codes->raw_data();
+
+  for (std::optional<CachedBufferReleaseClass> const pos_list_release :
+       {std::optional<CachedBufferReleaseClass>{},
+        std::optional<CachedBufferReleaseClass>{CachedBufferReleaseClass::streaming}}) {
+    SCOPED_TRACE(pos_list_release.has_value() ? "cached codes" : "catalog codes");
+    CachedColumnPinSet escaping_pins;
+    {
+      CachedTableScanOperator scan{catalog_.get(),
+                                   "regions",
+                                   {0},
+                                   {CachedBufferReleasePolicy{/* data */ std::nullopt,
+                                                              /* varlen */ std::nullopt,
+                                                              /* position list */ pos_list_release,
+                                                              /* validity */ std::nullopt}},
+                                   &cache(),
+                                   &escaping_pins};
+      std::unique_ptr<Table> output;
+      EXPECT_EQ(scan.execute(nullptr, output, stream(), mr()), OperatorState::finished);
+      ASSERT_NE(output, nullptr);
+      ASSERT_NE(output->column(0)->pos_list(), nullptr);
+      EXPECT_EQ(output->column(0)->pos_list()->raw_data() == stored_bytes,
+                !pos_list_release.has_value());
+      ASSERT_TRUE(output->column(0)->pos_list()->is_compressed());
+
+      output->column(0)->gather_varlen(stream(), mr());
+      EXPECT_EQ(read_strings(output->column(0), output->num_rows(), stream(), mr()), expected);
+      output.reset();
+      scan.finalize(stream(), mr());
+    }
+
+    EXPECT_EQ(stored->column(0)->pos_list().get(), stored_codes);
+    EXPECT_EQ(stored->column(0)->encoding(), catalog_->get_schema("regions")[0].encoding);
+    EXPECT_EQ(stored_codes->raw_data(), stored_bytes);
+    if (pos_list_release.has_value()) {
+      CachedDeviceColumnHandle const cached =
+        cache().get_or_copy(stored, 0, pos_list_buffer, stream());
+      ASSERT_TRUE(cached);
+      EXPECT_TRUE(cached.column()->pos_list()->is_compressed());
+    }
+  }
+}
+
 TEST_F(TinyPoolTest, FailedAllocationEvictsAnUnpinnedEntry)
 {
   make_half_pool_catalog();

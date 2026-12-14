@@ -63,10 +63,9 @@ struct ClusterRunContext {
  *                             buffers, worker streams, and owners must outlive the returned table.
  * @param[in] topology         How the GPUs are connected, used to assign scan work and, when
  *                             `exchange_backend` is null, to choose delivery classes.
- * @param[in] exchange_layout  Exchange layout the pipelines were lowered with.
  * @param[in] exchange_backend Backend that routes exchange chunks between instances. Null makes
  *                             the run create a `CUDAExchangeBackend` over `resources`, with
- *                             delivery classes chosen from `topology`, `exchange_layout`, and
+ *                             delivery classes chosen from `topology` and
  *                             `placement.exchange_delivery`. A non-null runtime is used as is and
  *                             must outlive the call. Must be null for a run across ranks.
  * @param[in] cluster          Control plane, remote memory, and run fingerprint for a run across
@@ -79,9 +78,8 @@ struct ClusterRunContext {
  *        cache is bound to another memory resource, a pipeline lacks a source and sink, the final
  *        pipeline has no result sink, or a run across ranks lacks `cluster` or is given
  *        `exchange_backend`.
- * @throw NotImplementedError if the final pipeline runs as several instances, a multi-instance run
- *        has no parallel pipeline, `exchange_backend` is null and copy delivery is requested for
- *        the preserve layout, or a run across ranks uses the preserve layout.
+ * @throw NotImplementedError if the final pipeline runs as several instances or a multi-instance
+ *        run has no parallel pipeline.
  * @throw ClusterError if another rank fails.
  * @throw The first error raised while running operators, after every GPU has stopped.
  */
@@ -92,7 +90,6 @@ struct ClusterRunContext {
   RunPlacement const& placement,
   std::span<ExecutionResource const> resources,
   MachineTopology const& topology,
-  ExchangeLayout exchange_layout,
   ExchangeBackend* exchange_backend = nullptr,
   ClusterRunContext const* cluster  = nullptr);
 

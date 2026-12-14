@@ -194,7 +194,6 @@ def parse_cmd_arguments(argv: Sequence[str] | None = None) -> argparse.Namespace
             "--input-location cache (default: 80)"
         ),
     )
-    parser.add_argument("--exchange-layout", choices=("dense", "preserve"))
     parser.add_argument(
         "--staging-pool-bytes",
         type=_byte_count,
@@ -314,18 +313,17 @@ def _prepare_inputs(
 
 
 def _compile_queries(
-    session: dbc.Session, queries: dict[int, tpch.Query], exchange_layout: str | None
+    session: dbc.Session, queries: dict[int, tpch.Query]
 ) -> tuple[dict[int, dbc.CompiledQuery], dict[int, float]]:
     compiled_queries: dict[int, dbc.CompiledQuery] = {}
     jit_ms: dict[int, float] = {}
     for query_number, query in queries.items():
         compile_start = time.perf_counter()
-        compiled = session.compile(query.plan, exchange_layout=exchange_layout)
+        compiled = session.compile(query.plan)
         jit_ms[query_number] = 1e3 * (time.perf_counter() - compile_start)
         compiled_queries[query_number] = compiled
         print(
-            f"compiled query={query_number:02d} jit_ms={jit_ms[query_number]:.3f} "
-            f"exchange_layout={compiled.exchange_layout}",
+            f"compiled query={query_number:02d} jit_ms={jit_ms[query_number]:.3f}",
             flush=True,
         )
     return compiled_queries, jit_ms
@@ -600,7 +598,6 @@ def run_workload(
     gpus_per_rank: int | None = None,
     pool_kind: str = "automatic",
     pool_percent: int = 90,
-    exchange_layout: str | None = None,
     staging_pool_bytes: int | None = None,
 ) -> int:
     if not scale_factor > 0:
@@ -683,9 +680,7 @@ def run_workload(
         if not file_backed:
             session.maintain_dictionaries()
 
-        compiled_queries, jit_ms = _compile_queries(
-            session, queries, exchange_layout or tpch.exchange_layout_for(exchange_delivery)
-        )
+        compiled_queries, jit_ms = _compile_queries(session, queries)
         execute_options = {
             "gpus": None if world_size > 1 else session.gpus,
             "num_instances": num_instances,
@@ -750,7 +745,6 @@ def main(argv: Sequence[str] | None = None) -> int:
         gpus=args.gpus,
         num_instances=args.num_instances,
         exchange_delivery=args.exchange_delivery,
-        exchange_layout=args.exchange_layout,
         reference_dir=args.reference_dir,
         query_numbers=args.queries,
         cluster=(

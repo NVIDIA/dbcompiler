@@ -29,11 +29,11 @@ namespace dbcompiler {
  * for them.
  *
  * The owner supplies a router that gives the Route from each producer to each receiver. The route
- * decides how a publication prepares a chunk before recording it. When any receiver of a chunk
- * copies, the publication rejects position lists and compacts borrowed string characters, so the
- * copy moves only the chunk's own rows. This holds for a receiver in another process too. Its
- * chunks are staged into the runtime pools if they reference unregistered storage, preserving
- * their source-row coordinates. take_remote_bound() hands them to the owner for delivery.
+ * decides how a publication prepares a dense chunk before recording it. The publication rejects
+ * position lists. If any receiver copies a chunk, the publication compacts its borrowed string
+ * characters before recording it. Chunks for remote receivers are staged into the runtime pools when they
+ * reference unregistered storage. Staging retains the source-row coordinates. take_remote_bound()
+ * hands the chunks to the owner for delivery.
  *
  * Calls to make_publication(), claim(), and take_remote_bound(), and the destruction of
  * publications, must not run concurrently with one another. Publications must be destroyed before

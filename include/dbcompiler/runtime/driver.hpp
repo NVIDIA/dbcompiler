@@ -62,33 +62,9 @@ struct ExecuteOptions {
   /// Hash partition count for exchange routing. Defaults to the parallel instance count.
   std::optional<SizeType> num_hash_partitions;
   /// Controls delivery between GPUs within one rank, including a GPU receiving its own chunks.
-  /// Dense plans default to borrowing on the same GPU and over NVLink and copying over PCIe.
-  /// Preserve plans always borrow. Requesting copy for a preserve plan throws NotImplementedError.
+  /// Delivery defaults to borrowing on the same GPU and over NVLink and copying over PCIe.
   /// Across ranks, the transport determines delivery: VMM borrows and NIXL copies.
   std::optional<ExchangeDeliveryClass> exchange_delivery;
-};
-
-/**
- * @brief Options for `compile_plan_async` that change the generated code.
- *
- * Unlike `ExecuteOptions`, these are fixed once a plan is compiled, because kernels are built for
- * the exact column shapes they decide.
- */
-struct CompileOptions {
-  /// Column shape of the chunks that broadcast and gather deliver. Defaults to dense when any two
-  /// of the compile GPUs are connected only by PCIe or the plan is compiled for several nodes,
-  /// and to preserve otherwise.
-  std::optional<ExchangeLayout> exchange_layout;
-  /**
-   * @brief Compiles the plan for runs that span several nodes.
-   *
-   * Multi-node plans require the dense exchange layout.
-   * Lowering also rejects any dependency between a single pipeline and a parallel pipeline that
-   * does not go through an exchange. A single pipeline runs only on the first node, a parallel
-   * pipeline has instances on every node, and only exchanges move data between nodes. A query
-   * compiled this way can still run on a single node.
-   */
-  bool multi_node = false;
 };
 
 /**
@@ -236,7 +212,7 @@ class CompiledQuery {
    * fails, every rank's call throws, and the cluster must be joined again. A call that throws
    * after the run has started also retires this rank's runtimes (see GPURuntime::retire).
    *
-   * @throw LogicError if the query was not compiled with CompileOptions::multi_node and the
+   * @throw LogicError if the query was not compiled for multiple nodes and the
    *        cluster has several ranks, or `options` selects GPUs, or ranks disagree about the plan
    *        or the options.
    * @throw ClusterError if another rank fails.
@@ -271,29 +247,18 @@ class CompiledQuery {
    */
   [[nodiscard]] std::vector<LinkUnitTimings> link_unit_timings() const;
 
-  /**
-   * @brief Reports the column shape the query gives the chunks that broadcast and gather deliver.
-   *
-   * The layout is fixed at compile time and decides whether runs of this query may copy chunks
-   * between GPUs. Only a dense query accepts `ExchangeDeliveryClass::copy`.
-   *
-   * @return The exchange layout the query was compiled with.
-   */
-  [[nodiscard]] ExchangeLayout exchange_layout() const { return exchange_layout_; }
-
  private:
   friend PendingQuery compile_plan_async(PlanNode const& root,
                                          Catalog const& catalog,
                                          std::span<GPUDeviceId const> devices,
                                          JitCompileService& service,
-                                         CompileOptions const& options);
+                                         bool multi_node);
 
   CompiledQuery() = default;
 
   /// Lowers and validates `root` into pipelines whose code is not compiled yet.
   [[nodiscard]] static CompiledQuery lower(PlanNode const& root,
                                            Catalog const& catalog,
-                                           ExchangeLayout exchange_layout,
                                            bool multi_node);
 
   /// Code containers of the operators that run generated code, in pipeline and operator order.
@@ -311,8 +276,7 @@ class CompiledQuery {
   /// Pipelines in execution order; the last one produces the query result.
   std::vector<Pipeline> pipelines_;
   std::vector<Stage> stages_;
-  ExchangeLayout exchange_layout_ = ExchangeLayout::preserve;
-  bool multi_node_                = false;
+  bool multi_node_ = false;
   /// Hash of the lowered pipelines and their generated code, which ranks compare before running.
   std::uint64_t structure_fingerprint_ = 0;
 };
@@ -388,7 +352,7 @@ class PendingQuery {
                                          Catalog const& catalog,
                                          std::span<GPUDeviceId const> devices,
                                          JitCompileService& service,
-                                         CompileOptions const& options);
+                                         bool multi_node);
 
   PendingQuery(CompiledQuery query,
                JitCompileService::Handle handle,
@@ -423,7 +387,9 @@ class PendingQuery {
  *                    `PendingQuery::get` prepares the code on each of them.
  * @param[in] service Service that compiles and links the code. Destroying it finishes the
  *                    compilation first, so it may go away before the pending query.
- * @param[in] options Options that change the generated code.
+ * @param[in] multi_node Compile for execution across nodes. Broadcast and gather produce plain
+ *                       values, and dependencies across pipeline widths must pass through an
+ *                       exchange. The compiled query can also run on a single node.
  *
  * @return The pending query. Compilation and link failures are reported by `PendingQuery::get`.
  *
@@ -436,6 +402,6 @@ class PendingQuery {
                                               Catalog const& catalog,
                                               std::span<GPUDeviceId const> devices,
                                               JitCompileService& service,
-                                              CompileOptions const& options = {});
+                                              bool multi_node = false);
 
 }  // namespace dbcompiler

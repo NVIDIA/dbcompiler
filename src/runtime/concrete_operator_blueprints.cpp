@@ -220,6 +220,7 @@ void MaterializeBlueprint::add_to_fingerprint(Fingerprint& fingerprint) const
     fingerprint.add(request.column_idx);
     fingerprint.add(request.target.codec_access);
     fingerprint.add(request.target.row_layout);
+    fingerprint.add(request.gather_varlen);
   }
   fingerprint.add(static_cast<std::uint64_t>(relocation_requests_.size()));
   for (BufferRelocationRequest const& request : relocation_requests_) {

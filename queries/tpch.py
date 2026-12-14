@@ -747,16 +747,6 @@ def validate_execution_options(
         raise ValueError("num_threads must provide at least one thread per selected GPU")
 
 
-def exchange_layout_for(exchange_delivery: str | None) -> str | None:
-    """Return the exchange layout to compile with for a forced exchange delivery.
-
-    Copying a chunk to another GPU cannot carry position lists, so forcing ``"copy"`` needs the
-    dense layout. With ``None``, multi-rank plans default to dense and single-rank plans use
-    the GPU topology.
-    """
-    return "dense" if exchange_delivery == "copy" else None
-
-
 def parse_cmd_arguments(argv: Sequence[str] | None = None) -> argparse.Namespace:
     """Parse the command line shared by all Python TPC-H queries."""
     registered_queries = sorted(registered_query_factories())
@@ -1225,9 +1215,7 @@ def run_query(
         num_instances: Parallel pipeline instances, defaulting to and no fewer than the selected
             GPU count.
         exchange_delivery: ``"borrow"`` or ``"copy"`` to force how exchange receivers obtain
-            chunks within each rank. Across ranks, VMM borrows and NIXL copies. Forcing
-            copy compiles the query with the dense exchange layout, which copying needs. Otherwise
-            multi-rank plans default to dense and single-rank plans use the GPU topology.
+            chunks within each rank. Across ranks, VMM borrows and NIXL copies.
         pool_percent: Percentage of each GPU's memory for the session pool.
         pool_kind: GPU pool allocator. Multi-rank VMM requires FABRIC. NIXL automatic can fall back to RMM.
         cluster: Runs across the ranks of a multi-node cluster, which needs the multi-gpu plans
@@ -1323,7 +1311,6 @@ def run_query(
     print(f"num_instances={num_instances or len(session.gpus) * world_size}", flush=True)
     print(f"num_threads={num_threads or len(session.gpus)}", flush=True)
     print(f"exchange_delivery={exchange_delivery or 'default'}", flush=True)
-    exchange_layout = exchange_layout_for(exchange_delivery)
     query = factories[query_number](
         make_query_builder(
             query_number,
@@ -1350,8 +1337,7 @@ def run_query(
         session.maintain_dictionaries()
 
     jit_start = time.perf_counter()
-    compiled = session.compile(query.plan, exchange_layout=exchange_layout)
-    print(f"exchange_layout={compiled.exchange_layout}", flush=True)
+    compiled = session.compile(query.plan)
     jit_ms = 1e3 * (time.perf_counter() - jit_start)
 
     exec_ms: list[float] = []

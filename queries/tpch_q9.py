@@ -14,7 +14,7 @@ if TYPE_CHECKING:
 
 
 def build_query(builder: tpch.QueryBuilder) -> tpch.Query:
-    """Build the same join and materialization structure as ``tpch_q9.cpp``."""
+    """Compute each matching lineitem's profit before building the orders join."""
     compressed = builder.compression == "compressed"
     nation = builder.scan("nation", ["n_nationkey", "n_name"])
 
@@ -78,17 +78,27 @@ def build_query(builder: tpch.QueryBuilder) -> tpch.Query:
             ["l_suppkey", "l_partkey"] if compressed else None
         ),
     )
-    profit_lineitems = dbc.ProjectNode(
-        lineitem_partsupp_join,
-        [
-            "l_orderkey",
-            "l_extendedprice",
-            "l_discount",
-            "l_quantity",
-            "ps_supplycost",
-            "s_nationkey",
-        ],
+    profit_columns = (
+        "l_orderkey",
+        "l_extendedprice",
+        "l_discount",
+        "l_quantity",
+        "ps_supplycost",
+        "s_nationkey",
     )
+    profit_lineitems = dbc.ProjectNode(lineitem_partsupp_join, profit_columns)
+
+    # Compute profit per chunk so the orders join buffers one amount instead of four inputs.
+    one = dbc.lit_decimal64(100, 2)
+    amount = profit_lineitems.column("l_extendedprice") * (
+        one - profit_lineitems.column("l_discount")
+    ) - profit_lineitems.column("ps_supplycost") * profit_lineitems.column("l_quantity")
+    profit_lineitems = dbc.ProjectNode(
+        profit_lineitems, ["l_orderkey", "s_nationkey", amount.alias("amount")]
+    )
+    # The computed amount is dense. Gather the keys to release the underlying scan buffers.
+    profit_lineitems = dbc.MaterializeNode(profit_lineitems, ["l_orderkey", "s_nationkey"])
+
     orders = builder.scan("orders", ["o_orderkey", "o_orderdate"])
     orders_lineitems_join = dbc.InnerJoinNode(
         left=orders,
@@ -99,16 +109,7 @@ def build_query(builder: tpch.QueryBuilder) -> tpch.Query:
         left_preload_columns=["o_orderkey"] if compressed else (),
     )
     orders_lineitems = dbc.ProjectNode(
-        orders_lineitems_join,
-        [
-            "o_orderkey",
-            "o_orderdate",
-            "l_extendedprice",
-            "l_discount",
-            "l_quantity",
-            "ps_supplycost",
-            "s_nationkey",
-        ],
+        orders_lineitems_join, ["o_orderdate", "amount", "s_nationkey"]
     )
     nation_join = dbc.InnerJoinNode(
         left=orders_lineitems,
@@ -117,31 +118,16 @@ def build_query(builder: tpch.QueryBuilder) -> tpch.Query:
         right_keys=[nation.column("n_nationkey")],
         strategy=dbc.InnerJoinStrategy.DISTINCT_RIGHT_KEYS,
     )
-    profit_rows = dbc.ProjectNode(
-        nation_join,
-        [
-            "o_orderkey",
-            "o_orderdate",
-            "l_extendedprice",
-            "l_discount",
-            "l_quantity",
-            "ps_supplycost",
-            "n_name",
-        ],
-    )
+    profit_rows = dbc.ProjectNode(nation_join, ["o_orderdate", "amount", "n_name"])
     profit_rows = dbc.MaterializeNode(profit_rows, ["o_orderdate", "n_name"])
 
-    one = dbc.lit_decimal64(100, 2)
-    amount = profit_rows.column("l_extendedprice") * (
-        one - profit_rows.column("l_discount")
-    ) - profit_rows.column("ps_supplycost") * profit_rows.column("l_quantity")
     plan = dbc.AggregationNode(
         input=profit_rows,
         keys=[
             profit_rows.column("n_name").alias("nation"),
             dbc.year(profit_rows.column("o_orderdate")).alias("o_year"),
         ],
-        aggregates=[dbc.sum(amount).alias("sum_profit")],
+        aggregates=[dbc.sum(profit_rows.column("amount")).alias("sum_profit")],
         strategy=dbc.GroupbyStrategy.LOCAL_THEN_GLOBAL,
     )
     plan = dbc.SortNode(

@@ -114,7 +114,9 @@ def build_query(builder: tpch.QueryBuilder) -> tpch.Query:
     # The join has two columns named n_name. Positional projection keeps the supplier nation first
     # and customer nation second before the aggregate assigns their SQL output aliases.
     shipping_rows = dbc.ProjectNode(supplier_join, [6, 0, 2, 3, 4])
-    shipping_rows = dbc.MaterializeNode(shipping_rows, [0, 1, 2])
+    shipping_rows = dbc.MaterializeNode(
+        shipping_rows, range(len(shipping_rows.output_columns))
+    )
 
     one = dbc.lit_decimal64(100, 2)
     volume = shipping_rows.column(3) * (one - shipping_rows.column(4))

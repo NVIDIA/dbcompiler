@@ -64,10 +64,10 @@ def build_query(builder: tpch.QueryBuilder) -> tpch.Query:
         residual_predicate=probe_residual,
         strategy=dbc.InnerJoinStrategy.DISTINCT_RIGHT_KEYS,
     )
-    revenue_rows = dbc.ProjectNode(
-        lineitem_orders_join,
-        ["l_extendedprice", "l_discount", "o_custkey"],
-    )
+    revenue_columns = ("l_extendedprice", "l_discount", "o_custkey")
+    revenue_rows = dbc.ProjectNode(lineitem_orders_join, revenue_columns)
+    # Gather matching rows so aggregation can buffer them without retaining entire row groups.
+    revenue_rows = dbc.MaterializeNode(revenue_rows, revenue_columns)
 
     one = dbc.lit_decimal64(100, 2)
     revenue = revenue_rows.column("l_extendedprice") * (

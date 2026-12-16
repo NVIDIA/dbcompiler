@@ -15,9 +15,35 @@ if TYPE_CHECKING:
 
 
 def build_query(builder: tpch.QueryBuilder) -> tpch.Query:
-    """Build Q5 with the reference five-inner-join order and measured group-by tuning."""
+    """Restrict customers and orders to Asia before joining them to lineitems."""
     compressed = builder.compression == "compressed"
-    customer = builder.scan("customer", ["c_nationkey", "c_custkey"])
+    region_scan = builder.scan("region", ["r_regionkey", "r_name"])
+    asia_region = dbc.FilterNode(
+        region_scan, region_scan.column("r_name") == dbc.lit_string("ASIA")
+    )
+    asia_region = dbc.ProjectNode(asia_region, ["r_regionkey"])
+
+    nation_scan = builder.scan("nation", ["n_nationkey", "n_regionkey", "n_name"])
+    asian_nations = dbc.SemiJoinNode(
+        left=nation_scan,
+        right=asia_region,
+        left_keys=[nation_scan.column("n_regionkey")],
+        right_keys=[asia_region.column("r_regionkey")],
+        build_strategy=dbc.JoinBuildStrategy.BUILD_RIGHT,
+    )
+    asian_nations = dbc.ProjectNode(asian_nations, ["n_nationkey", "n_name"])
+    asian_nations = dbc.ReusableMaterializeNode(asian_nations)
+
+    # The supplier and customer must share a nation, so we can discard other customers here.
+    customer_scan = builder.scan("customer", ["c_nationkey", "c_custkey"])
+    asian_customers = dbc.SemiJoinNode(
+        left=customer_scan,
+        right=asian_nations,
+        left_keys=[customer_scan.column("c_nationkey")],
+        right_keys=[asian_nations.column("n_nationkey")],
+        build_strategy=dbc.JoinBuildStrategy.BUILD_RIGHT,
+        left_preload_columns=["c_nationkey"] if compressed else (),
+    )
 
     orders_scan = builder.scan("orders", ["o_custkey", "o_orderkey", "o_orderdate"])
     qualifying_orders = dbc.FilterNode(
@@ -37,9 +63,9 @@ def build_query(builder: tpch.QueryBuilder) -> tpch.Query:
     )
     orders_customer_join = dbc.InnerJoinNode(
         left=qualifying_orders,
-        right=customer,
+        right=asian_customers,
         left_keys=[qualifying_orders.column("o_custkey")],
-        right_keys=[customer.column("c_custkey")],
+        right_keys=[asian_customers.column("c_custkey")],
         strategy=dbc.InnerJoinStrategy.DISTINCT_RIGHT_KEYS,
         left_preload_columns=["o_custkey"] if compressed else (),
     )
@@ -81,35 +107,17 @@ def build_query(builder: tpch.QueryBuilder) -> tpch.Query:
         ["l_extendedprice", "l_discount", "s_nationkey"],
     )
 
-    nation = builder.scan("nation", ["n_nationkey", "n_regionkey", "n_name"])
     nation_join = dbc.InnerJoinNode(
         left=revenue_rows,
-        right=nation,
+        right=asian_nations,
         left_keys=[revenue_rows.column("s_nationkey")],
-        right_keys=[nation.column("n_nationkey")],
+        right_keys=[asian_nations.column("n_nationkey")],
         strategy=dbc.InnerJoinStrategy.DISTINCT_RIGHT_KEYS,
     )
-    revenue_rows = dbc.ProjectNode(
-        nation_join,
-        ["l_extendedprice", "l_discount", "n_regionkey", "n_name"],
-    )
-
-    region_scan = builder.scan("region", ["r_regionkey", "r_name"])
-    asia_region = dbc.FilterNode(
-        region_scan, region_scan.column("r_name") == dbc.lit_string("ASIA")
-    )
-    asia_region = dbc.ProjectNode(asia_region, ["r_regionkey"])
-    region_match = dbc.InnerJoinNode(
-        left=revenue_rows,
-        right=asia_region,
-        left_keys=[revenue_rows.column("n_regionkey")],
-        right_keys=[asia_region.column("r_regionkey")],
-        strategy=dbc.InnerJoinStrategy.DISTINCT_RIGHT_KEYS,
-    )
-    revenue_rows = dbc.ProjectNode(
-        region_match, ["l_extendedprice", "l_discount", "n_name"]
-    )
-    revenue_rows = dbc.MaterializeNode(revenue_rows, ["n_name"])
+    revenue_columns = ("l_extendedprice", "l_discount", "n_name")
+    revenue_rows = dbc.ProjectNode(nation_join, revenue_columns)
+    # Gather matching rows so aggregation can buffer them without retaining entire row groups.
+    revenue_rows = dbc.MaterializeNode(revenue_rows, revenue_columns)
 
     one = dbc.lit_decimal64(100, 2)
     revenue = revenue_rows.column("l_extendedprice") * (

@@ -15,9 +15,37 @@ if TYPE_CHECKING:
 
 
 def build_query(builder: tpch.QueryBuilder) -> tpch.Query:
-    """Broadcast the build inputs and gather local revenue sums by nation."""
+    """Restrict customers to Asia before broadcasting orders and gathering nation revenue."""
     compressed = builder.compression == "compressed"
-    customer = builder.scan("customer", ["c_nationkey", "c_custkey"])
+    region_scan = builder.scan("region", ["r_regionkey", "r_name"])
+    asia_region = dbc.FilterNode(
+        region_scan, region_scan.column("r_name") == dbc.lit_string("ASIA")
+    )
+    asia_region = dbc.ProjectNode(asia_region, ["r_regionkey"])
+    asia_region = dbc.BroadcastNode(asia_region)
+
+    nation_scan = builder.scan("nation", ["n_nationkey", "n_regionkey", "n_name"])
+    asian_nations = dbc.SemiJoinNode(
+        left=nation_scan,
+        right=asia_region,
+        left_keys=[nation_scan.column("n_regionkey")],
+        right_keys=[asia_region.column("r_regionkey")],
+        build_strategy=dbc.JoinBuildStrategy.BUILD_RIGHT,
+    )
+    asian_nations = dbc.ProjectNode(asian_nations, ["n_nationkey", "n_name"])
+    asian_nations = dbc.BroadcastNode(dbc.ReusableMaterializeNode(asian_nations))
+
+    # The supplier/customer nation equality makes the Asia restriction valid on customers.
+    # Applying it here also removes irrelevant orders before the large broadcast.
+    customer_scan = builder.scan("customer", ["c_nationkey", "c_custkey"])
+    asian_customers = dbc.SemiJoinNode(
+        left=customer_scan,
+        right=asian_nations,
+        left_keys=[customer_scan.column("c_nationkey")],
+        right_keys=[asian_nations.column("n_nationkey")],
+        build_strategy=dbc.JoinBuildStrategy.BUILD_RIGHT,
+        left_preload_columns=["c_nationkey"] if compressed else (),
+    )
 
     orders_scan = builder.scan("orders", ["o_custkey", "o_orderkey", "o_orderdate"])
     qualifying_orders = dbc.FilterNode(
@@ -36,14 +64,14 @@ def build_query(builder: tpch.QueryBuilder) -> tpch.Query:
         qualifying_orders, ["o_custkey", "o_orderkey"]
     )
     # Decode each customer partition once before broadcasting dense values.
-    customer = dbc.MaterializeNode(customer, ["c_nationkey", "c_custkey"])
-    customer = dbc.BroadcastNode(customer)
+    asian_customers = dbc.MaterializeNode(asian_customers, ["c_nationkey", "c_custkey"])
+    asian_customers = dbc.BroadcastNode(asian_customers)
 
     orders_customer_join = dbc.InnerJoinNode(
         left=qualifying_orders,
-        right=customer,
+        right=asian_customers,
         left_keys=[qualifying_orders.column("o_custkey")],
-        right_keys=[customer.column("c_custkey")],
+        right_keys=[asian_customers.column("c_custkey")],
         strategy=dbc.InnerJoinStrategy.DISTINCT_RIGHT_KEYS,
         left_preload_columns=["o_custkey"] if compressed else (),
     )
@@ -92,39 +120,17 @@ def build_query(builder: tpch.QueryBuilder) -> tpch.Query:
         ["l_extendedprice", "l_discount", "s_nationkey"],
     )
 
-    nation = builder.scan("nation", ["n_nationkey", "n_regionkey", "n_name"])
-    nation = dbc.BroadcastNode(nation)
-
     nation_join = dbc.InnerJoinNode(
         left=revenue_rows,
-        right=nation,
+        right=asian_nations,
         left_keys=[revenue_rows.column("s_nationkey")],
-        right_keys=[nation.column("n_nationkey")],
+        right_keys=[asian_nations.column("n_nationkey")],
         strategy=dbc.InnerJoinStrategy.DISTINCT_RIGHT_KEYS,
     )
-    revenue_rows = dbc.ProjectNode(
-        nation_join,
-        ["l_extendedprice", "l_discount", "n_regionkey", "n_name"],
-    )
-
-    region_scan = builder.scan("region", ["r_regionkey", "r_name"])
-    asia_region = dbc.FilterNode(
-        region_scan, region_scan.column("r_name") == dbc.lit_string("ASIA")
-    )
-    asia_region = dbc.ProjectNode(asia_region, ["r_regionkey"])
-    asia_region = dbc.BroadcastNode(asia_region)
-
-    region_match = dbc.InnerJoinNode(
-        left=revenue_rows,
-        right=asia_region,
-        left_keys=[revenue_rows.column("n_regionkey")],
-        right_keys=[asia_region.column("r_regionkey")],
-        strategy=dbc.InnerJoinStrategy.DISTINCT_RIGHT_KEYS,
-    )
-    revenue_rows = dbc.ProjectNode(
-        region_match, ["l_extendedprice", "l_discount", "n_name"]
-    )
-    revenue_rows = dbc.MaterializeNode(revenue_rows, ["n_name"])
+    revenue_columns = ("l_extendedprice", "l_discount", "n_name")
+    revenue_rows = dbc.ProjectNode(nation_join, revenue_columns)
+    # Gather matching rows so aggregation can buffer them without retaining entire row groups.
+    revenue_rows = dbc.MaterializeNode(revenue_rows, revenue_columns)
 
     one = dbc.lit_decimal64(100, 2)
     revenue = revenue_rows.column("l_extendedprice") * (

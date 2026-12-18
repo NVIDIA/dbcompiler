@@ -2900,9 +2900,15 @@ LoweredPlan LoweringContext::lower_group_join(DistinctBuildKeyGroupJoinNode cons
 
 LoweredPlan LoweringContext::lower_aggregation(AggregationNode const& aggregation)
 {
-  DBCOMPILER_EXPECTS(!aggregation.aggregates().empty(),
-                     "compile_plan cannot lower an aggregation without aggregates yet",
-                     NotImplementedError);
+  if (aggregation.aggregates().empty()) {
+    DBCOMPILER_EXPECTS(!aggregation.key_expressions().empty(),
+                       "An aggregation requires at least one key or aggregate",
+                       NotImplementedError);
+    DBCOMPILER_EXPECTS(
+      aggregation.tuning().algorithm == AggregationNode::Algorithm::hash,
+      "Key-only grouping requires hash aggregation to merge equal keys across runs",
+      NotImplementedError);
+  }
   LoweredPlan input = ensure_open(lower(aggregation.input()));
   validate_column_refs(aggregation, input.columns);
 

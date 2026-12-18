@@ -26,11 +26,11 @@ class Expression;
  * fragments its kernel references. When a predicate is fused into the groupby, `has_filter` is
  * true and `filter_source` defines `filter_predicate`; otherwise `filter_source` is empty.
  *
- * `state_size` is the number of aggregate-state bytes allocated per group. The key index and type
- * vectors describe each output key; a derived fixed-width key uses `no_key_input_column` because
- * the extract fragment evaluates it rather than copying an input column. `partial_column_types`
- * describes the aggregate-state columns appended after the keys, with one entry per partial
- * accumulator.
+ * `state_size` is the number of aggregate-state bytes allocated per group. Key-only grouping
+ * returns zero bytes and no partial columns. The key index and type vectors describe each output
+ * key. A derived fixed-width key uses `no_key_input_column` because the extract fragment evaluates
+ * it directly. `partial_column_types` describes the columns appended after the keys, with one
+ * entry per partial accumulator.
  */
 struct LocalGroupbyBitcode {
   NvvmSource hasher_source;      ///< Defines `row_hash`.
@@ -59,7 +59,7 @@ struct GlobalGroupbyBitcode {
   NvvmSource comparator_source;  ///< Defines 32-bit `row_equal`.
   NvvmSource row_pack_source;    ///< Defines `row_pack` when the query enables packed keys.
   NvvmSource row_unpack_source;  ///< Defines `row_unpack` when the query enables packed keys.
-  NvvmSource init_source;        ///< Defines `aggregate_init`.
+  NvvmSource init_source;        ///< Defines `aggregate_init`. Empty for key-only grouping.
   NvvmSource update_source;      ///< Defines the global `aggregate_update`.
   NvvmSource extract_source;     ///< Defines the global `aggregate_extract`.
   bool has_row_pack{false};
@@ -169,7 +169,7 @@ enum class GlobalGroupbyInputMode {
  *
  * `hash_function` selects how each row's key is mapped into the global hash table.
  *
- * `keys` must not be empty; keyless aggregation is emitted by the reduce path instead.
+ * `keys` must not be empty. An empty aggregate list emits distinct keys with no aggregate state.
  */
 [[nodiscard]] GlobalGroupbyBitcode emit_global_groupby(
   std::vector<std::shared_ptr<Expression const>> const& keys,

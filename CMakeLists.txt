@@ -316,6 +316,8 @@ set(DBCOMPILER_KERNEL_SOURCES
   src/operator/local_groupby/preagg_aggregate_kernel.cu
   src/operator/local_groupby/preagg_mapping_filtered_kernel.cu
   src/operator/local_groupby/preagg_mapping_kernel.cu
+  src/operator/local_groupby/preagg_mapping_keys_only_filtered_kernel.cu
+  src/operator/local_groupby/preagg_mapping_keys_only_kernel.cu
   src/operator/local_groupby/preagg_dict_aggregate_kernel.cu
   src/operator/local_groupby/preagg_dict_aggregate_filtered_kernel.cu
   src/operator/project/project_kernel.cu
@@ -365,6 +367,10 @@ set_kernel_object_paths(LOCAL_GROUPBY_EXTRACT
 set_kernel_object_paths(PREAGG_MAPPING src/operator/local_groupby/preagg_mapping_kernel.cu)
 set_kernel_object_paths(PREAGG_MAPPING_FILTERED
                         src/operator/local_groupby/preagg_mapping_filtered_kernel.cu)
+set_kernel_object_paths(PREAGG_MAPPING_KEYS_ONLY
+                        src/operator/local_groupby/preagg_mapping_keys_only_kernel.cu)
+set_kernel_object_paths(PREAGG_MAPPING_KEYS_ONLY_FILTERED
+                        src/operator/local_groupby/preagg_mapping_keys_only_filtered_kernel.cu)
 set_kernel_object_paths(PREAGG_AGGREGATE src/operator/local_groupby/preagg_aggregate_kernel.cu)
 set_kernel_object_paths(PREAGG_AGGREGATE_FILTERED
                         src/operator/local_groupby/preagg_aggregate_filtered_kernel.cu)
@@ -434,6 +440,10 @@ target_compile_definitions(dbcompiler PRIVATE
   PREAGG_MAPPING_RELOC_PATH="${PREAGG_MAPPING_RELOC_PATH}"
   PREAGG_MAPPING_FILTERED_LTOIR_PATH="${PREAGG_MAPPING_FILTERED_LTOIR_PATH}"
   PREAGG_MAPPING_FILTERED_RELOC_PATH="${PREAGG_MAPPING_FILTERED_RELOC_PATH}"
+  PREAGG_MAPPING_KEYS_ONLY_LTOIR_PATH="${PREAGG_MAPPING_KEYS_ONLY_LTOIR_PATH}"
+  PREAGG_MAPPING_KEYS_ONLY_RELOC_PATH="${PREAGG_MAPPING_KEYS_ONLY_RELOC_PATH}"
+  PREAGG_MAPPING_KEYS_ONLY_FILTERED_LTOIR_PATH="${PREAGG_MAPPING_KEYS_ONLY_FILTERED_LTOIR_PATH}"
+  PREAGG_MAPPING_KEYS_ONLY_FILTERED_RELOC_PATH="${PREAGG_MAPPING_KEYS_ONLY_FILTERED_RELOC_PATH}"
   PREAGG_AGGREGATE_LTOIR_PATH="${PREAGG_AGGREGATE_LTOIR_PATH}"
   PREAGG_AGGREGATE_RELOC_PATH="${PREAGG_AGGREGATE_RELOC_PATH}"
   PREAGG_AGGREGATE_FILTERED_LTOIR_PATH="${PREAGG_AGGREGATE_FILTERED_LTOIR_PATH}"

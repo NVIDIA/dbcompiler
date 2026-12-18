@@ -5,11 +5,27 @@
 
 #include <dbcompiler/error.hpp>
 #include <dbcompiler/plan/aggregate.hpp>
+#include <dbcompiler/plan/expression.hpp>
 #include <dbcompiler/types.hpp>
 
 #include <optional>
+#include <string>
+#include <unordered_set>
 
 namespace dbcompiler {
+
+void validate_groupby_key_references(std::vector<std::shared_ptr<Expression const>> const& keys)
+{
+  if (keys.size() < 2) { return; }
+  std::unordered_set<SizeType> seen_columns;
+  for (std::shared_ptr<Expression const> const& key : keys) {
+    ColumnRefExpression const* column = dynamic_cast<ColumnRefExpression const*>(key.get());
+    if (column == nullptr) { continue; }
+    DBCOMPILER_EXPECTS(
+      seen_columns.insert(column->column_idx()).second,
+      "Duplicate group-by key column index " + std::to_string(column->column_idx()));
+  }
+}
 
 DataType aggregate_output_type(AggregationNode::AggregateFunction function,
                                std::optional<DataType> input_type)

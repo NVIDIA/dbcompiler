@@ -61,12 +61,10 @@ extern "C" __global__ void local_groupby_extract_kernel(__grid_constant__ const 
 
     if (is_occupied) {
       SizeType const output_row_idx = block_offset + thread_prefix;
-      aggregate_extract(&cols,
-                        slot.row_idx,
-                        states + static_cast<std::size_t>(slot_idx) * agg_state_size,
-                        output_cols,
-                        output_row_idx,
-                        0);
+      void const* state = agg_state_size == 0
+                            ? nullptr
+                            : states + static_cast<std::size_t>(slot_idx) * agg_state_size;
+      aggregate_extract(&cols, slot.row_idx, state, output_cols, output_row_idx, 0);
     }
 
     __syncthreads();

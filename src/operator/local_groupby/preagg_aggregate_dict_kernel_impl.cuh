@@ -49,14 +49,11 @@ extern "C" __device__ void aggregate_extract(ColumnLayout const* input_cols,
 constexpr uint8_t invalid_mapping_index = 0xFFu;
 
 /**
- * @brief Builds block-local partial aggregate states from the mapping kernel output.
+ * @brief Groups rows within a block using dictionary codes as group indices.
  *
- * The block walks the same tiles as the mapping kernel (identical grid and tile walk), bulk-copying
- * the aggregate preload columns into the shared tile buffer before folding each row into the
- * block-local group ids stored in `mapping_index`. To reduce shared-memory atomic contention inside
- * generated aggregate code, each logical group may have several independent aggregate states. This
- * kernel emits all of those copies as partial results; downstream aggregation combines rows with
- * the same keys.
+ * A representative row identifies each group that passed the filter. Key-only grouping emits
+ * just those representatives. With aggregates, independent copies of the aggregate state reduce
+ * contention on atomic updates. A downstream global groupby combines all copies with the same key.
  *
  * The dictionary cardinality is known before launch, so the host chooses `copies_per_group` and
  * sizes dynamic shared memory for exactly `cardinality * copies_per_group` aggregate states plus
@@ -66,8 +63,7 @@ constexpr uint8_t invalid_mapping_index = 0xFFu;
  * @param[in]  num_rows                Number of input rows.
  * @param[in]  tile_rows               Rows per processing tile (positive multiple of 128).
  * @param[in]  tile_buffer_bytes       Shared-memory bytes reserved for the staged tile (may be 0).
- * @param[out] output_cols             Output buffers, indexed by slot, receiving keys and partial
- * states.
+ * @param[out] output_cols             Output buffers receiving keys and any partial states.
  * @param[out] output_count            Global counter used to reserve output rows.
  * @param[in]  agg_state_size          Size in bytes of one generated aggregate state.
  * @param[in]  copies_per_group        Independent aggregate states per group (at least 1).
@@ -120,8 +116,10 @@ extern "C" __global__ void preagg_dict_aggregate_kernel(__grid_constant__ const 
 
   // Initialize all aggregate locations and rep_rows sentinel.
   constexpr SizeType empty_sentinel = std::numeric_limits<SizeType>::max();
-  for (SizeType loc = threadIdx.x; loc < num_agg_locations; loc += blockDim.x) {
-    aggregate_init(agg_states + static_cast<std::size_t>(loc) * agg_state_size);
+  if (agg_state_size != 0) {
+    for (SizeType loc = threadIdx.x; loc < num_agg_locations; loc += blockDim.x) {
+      aggregate_init(agg_states + static_cast<std::size_t>(loc) * agg_state_size);
+    }
   }
   for (SizeType g = threadIdx.x; g < cardinality; g += blockDim.x) {
     rep_rows[g] = empty_sentinel;
@@ -147,7 +145,9 @@ extern "C" __global__ void preagg_dict_aggregate_kernel(__grid_constant__ const 
       for (unsigned int key_idx = dict_key_cols.num_keys; key_idx-- > 0;) {
         unsigned int const slot = dict_key_cols.pos_list_slots[key_idx];
         unsigned int const card = dict_key_cols.cardinalities[key_idx];
-        // The codes are FOR-bitpacked in either place; only the base differs.
+        // Plain codes use the same decoder with a zero base and 32 bits per code.
+        // This is needed because preagg_dict_aggregate_kernel is a precompiled CUDA kernel, not a
+        // JIT-generated kernel.
         void const* const codes_base = slot_is_preloaded(&cols, slot)
                                          ? preload_slot_ptr(&cols, tile_buffer, slot)
                                          : slot_ptr(&cols, slot);
@@ -162,12 +162,14 @@ extern "C" __global__ void preagg_dict_aggregate_kernel(__grid_constant__ const 
       if (!filter_predicate(&cols, tile_buffer, local_row, global_row)) { continue; }
 #endif
       if (rep_rows[group_idx] == empty_sentinel) { atomicMin(&rep_rows[group_idx], global_row); }
-      SizeType const loc = agg_copy_offset + group_idx;
-      aggregate_update(agg_states + static_cast<std::size_t>(loc) * agg_state_size,
-                       &cols,
-                       tile_buffer,
-                       local_row,
-                       global_row);
+      if (agg_state_size != 0) {
+        SizeType const loc = agg_copy_offset + group_idx;
+        aggregate_update(agg_states + static_cast<std::size_t>(loc) * agg_state_size,
+                         &cols,
+                         tile_buffer,
+                         local_row,
+                         global_row);
+      }
     }
     __syncthreads();  // finish reading the tile buffer before the next tile reuses it
   }
@@ -178,15 +180,10 @@ extern "C" __global__ void preagg_dict_aggregate_kernel(__grid_constant__ const 
     SizeType const group_idx = loc % cardinality;
     SizeType const rep_row   = rep_rows[group_idx];
     if (rep_row == empty_sentinel) { continue; }
-    SizeType const copy    = loc / cardinality;
-    SizeType const agg_idx = copy * cardinality + group_idx;
     SizeType const out_row = atomicAdd(output_count, static_cast<SizeType>(1));
-    aggregate_extract(&cols,
-                      rep_row,
-                      agg_states + static_cast<std::size_t>(agg_idx) * agg_state_size,
-                      output_cols,
-                      out_row,
-                      0);
+    void const* state =
+      agg_state_size == 0 ? nullptr : agg_states + static_cast<std::size_t>(loc) * agg_state_size;
+    aggregate_extract(&cols, rep_row, state, output_cols, out_row, 0);
   }
 }
 

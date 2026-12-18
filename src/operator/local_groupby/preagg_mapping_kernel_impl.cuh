@@ -21,6 +21,10 @@
 #error "DBCOMPILER_PREAGG_WITH_FILTER must be defined before including this file"
 #endif
 
+#ifndef DBCOMPILER_PREAGG_KEYS_ONLY
+#error "DBCOMPILER_PREAGG_KEYS_ONLY must be defined before including this file"
+#endif
+
 namespace dbcompiler {
 
 extern "C" __device__ uint32_t row_hash(ColumnLayout const* cols,
@@ -41,6 +45,17 @@ extern "C" __device__ uint32_t filter_predicate(ColumnLayout const* cols,
                                                 SizeType global_idx);
 #endif
 
+#if DBCOMPILER_PREAGG_KEYS_ONLY
+// Key-only grouping has a zero-byte aggregate state, so no state is allocated and state is always
+// passed as nullptr.
+extern "C" __device__ void aggregate_extract(ColumnLayout const* input_cols,
+                                             SizeType input_global_idx,
+                                             void const* state,
+                                             void* const* output_cols,
+                                             SizeType output_row_idx,
+                                             uint16_t chunk_idx);
+#endif
+
 namespace {
 
 // Shared-memory hash-table slot used only while mapping rows within one CUDA block.
@@ -48,8 +63,7 @@ struct alignas(8) SharedSlot {
   uint16_t hash_value;
   // Local preaggregation group index assigned in this block
   uint16_t group_idx;
-  // Representative row for that hash-table entry, used to compare keys when another row probing the
-  // the slot
+  // Representative row used to compare keys when another row probes the slot.
   SizeType row_idx;
 };
 
@@ -67,12 +81,15 @@ static_assert(alignof(SharedSlot) == 8, "SharedSlot must be 8-byte aligned");
  * The block-local hash table (slots and rep_rows) persists across all of the block's tiles. The
  * mapping and aggregate kernels share an identical grid and tile walk, so block `blockIdx.x` sees
  * the same rows in both phases and the block-local group ids written here stay valid in the
- * aggregate kernel.
+ * aggregate kernel. Key-only grouping writes keys directly from the representatives before
+ * the block exits. The caller discards that output if any block spills.
  *
  * @param[in]  cols                   Input table columns descriptor.
  * @param[in]  num_rows               Number of input rows.
  * @param[in]  tile_rows              Rows per processing tile (positive multiple of 128).
  * @param[in]  tile_buffer_bytes      Shared-memory bytes reserved for the staged tile (may be 0).
+ * @param[out] output_cols            Key-only output columns.
+ * @param[out] output_count           Key-only output row counter shared by all blocks.
  * @param[out] mapping_index          Per-row block-local group index. The filtered kernel writes
  *                                    `invalid_mapping_index` for rows that fail the predicate.
  * @param[out] block_cardinality      Number of local groups found by each block when no block
@@ -88,9 +105,14 @@ extern "C" __global__ void preagg_mapping_kernel(__grid_constant__ const ColumnL
                                                  SizeType num_rows,
                                                  SizeType tile_rows,
                                                  SizeType tile_buffer_bytes,
+#if DBCOMPILER_PREAGG_KEYS_ONLY
+                                                 void* const* output_cols,
+                                                 SizeType* output_count,
+#else
                                                  uint8_t* mapping_index,
                                                  SizeType* block_cardinality,
                                                  SizeType* rep_rows_global,
+#endif
                                                  SizeType cardinality_threshold,
                                                  SizeType shared_capacity,
                                                  SizeType* spilled_flag)
@@ -105,7 +127,12 @@ extern "C" __global__ void preagg_mapping_kernel(__grid_constant__ const ColumnL
                                 static_cast<std::size_t>(shared_capacity) * sizeof(SharedSlot));
 
   __shared__ SizeType cardinality;
-  __shared__ SizeType spilled;
+  __shared__ SizeType spill_storage;
+
+  // Within a tile the flag only tells other threads to stop work. The tile barrier makes the
+  // decision uniform before the next bulk copy or extraction, so relaxed accesses suffice.
+  // Use exchange when reporting a spill because Racecheck 2026.1 flags concurrent relaxed stores.
+  cuda::atomic_ref<SizeType, cuda::thread_scope_block> block_spilled(spill_storage);
 
 #pragma nv_diag_suppress static_var_with_dynamic_init
   __shared__ cuda::barrier<cuda::thread_scope_block> bar;  // per-tile bulk-copy completion barrier
@@ -120,16 +147,14 @@ extern "C" __global__ void preagg_mapping_kernel(__grid_constant__ const ColumnL
   }
   if (threadIdx.x == 0) {
     cardinality = 0;
-    spilled     = 0;
+    block_spilled.store(0u, cuda::memory_order_relaxed);
   }
   __syncthreads();
 
   SizeType const num_tiles = divide_round_up(num_rows, tile_rows);
   for (SizeType tile_idx = blockIdx.x; tile_idx < num_tiles; tile_idx += gridDim.x) {
-    // A spill is published by the previous tile's trailing __syncthreads, so every thread observes
-    // the same value here and the whole block stops staging further tiles together. The per-tile
-    // bulk-copy barrier needs every thread, so the bail must happen at a tile boundary.
-    if (spilled) { break; }
+    // The bulk-copy barrier needs every thread, so the whole block must stop staging together.
+    if (block_spilled.load(cuda::memory_order_relaxed)) { break; }
 
     SizeType const tile_start_row = tile_idx * tile_rows;
     SizeType const tile_num_rows  = min(tile_rows, num_rows - tile_start_row);
@@ -140,11 +165,13 @@ extern "C" __global__ void preagg_mapping_kernel(__grid_constant__ const ColumnL
     bar.wait(std::move(token));
 
     for (SizeType local_row = threadIdx.x; local_row < tile_num_rows; local_row += blockDim.x) {
-      if (spilled) { break; }
+      if (block_spilled.load(cuda::memory_order_relaxed)) { break; }
       SizeType const global_row = tile_start_row + local_row;
 #if DBCOMPILER_PREAGG_WITH_FILTER
       if (!filter_predicate(&cols, tile_buffer, local_row, global_row)) {
+#if !DBCOMPILER_PREAGG_KEYS_ONLY
         mapping_index[global_row] = invalid_mapping_index;
+#endif
         continue;
       }
 #endif
@@ -168,25 +195,21 @@ extern "C" __global__ void preagg_mapping_kernel(__grid_constant__ const ColumnL
           // block-local group id for the key represented by global_row.
           SizeType const group_idx = atomicAdd(&cardinality, 1u);
           if (group_idx >= cardinality_threshold) {
-            // Publish even the overflow value so any matching threads spinning on this slot can
-            // observe the spill condition and stop waiting.
-            spilled = 1;
-            cuda::atomic_ref<uint16_t, cuda::thread_scope_block> group_ref(
-              slots[slot_idx].group_idx);
-            group_ref.store(static_cast<uint16_t>(group_idx), cuda::memory_order_release);
-            break;
+            block_spilled.exchange(1u, cuda::memory_order_relaxed);
+          } else {
+            // rep_rows stores the first row seen for each local group so the aggregate kernel can
+            // later emit the group's key values. mapping_index lets that kernel update the right
+            // local aggregate state without repeating this hash-table lookup.
+            rep_rows[group_idx] = global_row;
+#if !DBCOMPILER_PREAGG_KEYS_ONLY
+            mapping_index[global_row] = static_cast<uint8_t>(group_idx);
+#endif
           }
-
-          // rep_rows stores the first row seen for each local group so the aggregate kernel can
-          // later emit the group's key values. mapping_index lets that kernel update the right
-          // local aggregate state without repeating this hash-table lookup.
-          rep_rows[group_idx]       = global_row;
-          mapping_index[global_row] = static_cast<uint8_t>(group_idx);
-
+#if !DBCOMPILER_PREAGG_KEYS_ONLY
+          // Publish even the overflow value so matching threads can stop waiting.
           cuda::atomic_ref<uint16_t, cuda::thread_scope_block> group_ref(slots[slot_idx].group_idx);
-          // Release-publish group_idx after rep_rows and mapping_index are initialized for the new
-          // group.
           group_ref.store(static_cast<uint16_t>(group_idx), cuda::memory_order_release);
+#endif
           break;
         }
 
@@ -195,6 +218,7 @@ extern "C" __global__ void preagg_mapping_kernel(__grid_constant__ const ColumnL
         // group assigned by the winner; otherwise this is a collision and we keep probing.
         if (expected.hash_value == hash16 &&
             row_equal(&cols, tile_buffer, local_row, global_row, &cols, expected.row_idx)) {
+#if !DBCOMPILER_PREAGG_KEYS_ONLY
           cuda::atomic_ref<uint16_t, cuda::thread_scope_block> group_ref(slots[slot_idx].group_idx);
           uint16_t group_idx = group_ref.load(cuda::memory_order_acquire);
           // Wait on this slot until the CAS winner has allocated and published group_idx.
@@ -205,6 +229,7 @@ extern "C" __global__ void preagg_mapping_kernel(__grid_constant__ const ColumnL
           // Record the group chosen by the mapping phase so the aggregate phase can index directly
           // into its local aggregate state.
           mapping_index[global_row] = static_cast<uint8_t>(group_idx);
+#endif
           break;
         }
 
@@ -216,20 +241,30 @@ extern "C" __global__ void preagg_mapping_kernel(__grid_constant__ const ColumnL
         // distinct keys than the shared table can store. Record the spill and stop: without this
         // bound a thread searching for an absent key in a full table would loop forever.
         if (++probe_count == shared_capacity) {
-          spilled = 1;
+          block_spilled.exchange(1u, cuda::memory_order_relaxed);
           break;
         }
       }
     }
-    __syncthreads();  // publish `spilled` and finish reading the tile buffer before the next tile
+    __syncthreads();  // Publish any spill and finish reading the tile buffer.
   }
 
-  if (spilled) {
+  if (block_spilled.load(cuda::memory_order_relaxed)) {
     if (threadIdx.x == 0) { atomicExch(spilled_flag, 1u); }
     return;
   }
 
   SizeType const local_cardinality = cardinality;
+#if DBCOMPILER_PREAGG_KEYS_ONLY
+  if (local_cardinality == 0) { return; }
+  __shared__ SizeType block_offset;
+  if (threadIdx.x == 0) { block_offset = atomicAdd(output_count, local_cardinality); }
+  __syncthreads();
+  for (SizeType group_idx = threadIdx.x; group_idx < local_cardinality; group_idx += blockDim.x) {
+    aggregate_extract(
+      &cols, rep_rows[group_idx], nullptr, output_cols, block_offset + group_idx, 0);
+  }
+#else
   if (threadIdx.x == 0) { block_cardinality[blockIdx.x] = local_cardinality; }
 
   SizeType* block_rep_rows =
@@ -237,6 +272,7 @@ extern "C" __global__ void preagg_mapping_kernel(__grid_constant__ const ColumnL
   for (SizeType group_idx = threadIdx.x; group_idx < local_cardinality; group_idx += blockDim.x) {
     block_rep_rows[group_idx] = rep_rows[group_idx];
   }
+#endif
 }
 
 }  // namespace dbcompiler

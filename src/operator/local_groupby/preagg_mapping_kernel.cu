@@ -4,4 +4,5 @@
  */
 
 #define DBCOMPILER_PREAGG_WITH_FILTER 0
+#define DBCOMPILER_PREAGG_KEYS_ONLY   0
 #include "preagg_mapping_kernel_impl.cuh"

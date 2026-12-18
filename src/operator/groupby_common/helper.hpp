@@ -21,6 +21,15 @@
 namespace dbcompiler::groupby {
 
 /**
+ * @brief Checks the key mapping once when a groupby operator is constructed.
+ *
+ * Each key needs one mapping. Only derived keys may repeat the `no_key_input_column` marker.
+ */
+void validate_key_mapping(std::vector<SizeType> const& key_input_column_indices,
+                          std::vector<DataType> const& key_column_types,
+                          std::string const& operator_name);
+
+/**
  * @brief Validates that the mapped key input column indices are in range and type-compatible.
  *
  * `no_key_input_column` is accepted for a derived fixed-width key. Throws `LogicError` (prefixed

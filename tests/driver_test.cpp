@@ -32,6 +32,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <limits>
 #include <map>
@@ -802,6 +803,20 @@ TEST_F(DriverTest, ExplicitRunPartialPreservesDuplicatesAndHashFinalMergesThem)
   auto scan   = std::make_shared<TableScanNode>("runs", std::vector<std::string>{"key", "amount"});
   auto key    = std::make_shared<ColumnRefExpression>(0, type);
   auto amount = std::make_shared<ColumnRefExpression>(1, type);
+  // A key-only hash aggregation must combine nonadjacent runs of the same key.
+  AggregationNode::Tuning distinct_tuning;
+  distinct_tuning.strategy = AggregationNode::GroupbyStrategy::global_only;
+  AggregationNode const distinct{scan, nullptr, {}, {key}, distinct_tuning};
+  CompiledQuery distinct_query = compile_plan(distinct, catalog);
+  auto distinct_result         = distinct_query.execute(catalog, stream(), mr());
+  ASSERT_EQ(distinct_result->num_columns(), 1u);
+  std::vector<int64_t> distinct_keys = read_logical_column<int64_t>(*distinct_result, 0);
+  std::sort(distinct_keys.begin(), distinct_keys.end());
+  EXPECT_EQ(distinct_keys, (std::vector<int64_t>{1, 2}));
+  distinct_tuning.algorithm = Algorithm::rle_run;
+  AggregationNode const per_run{scan, nullptr, {}, {key}, distinct_tuning};
+  EXPECT_THROW((void)compile_plan(per_run, catalog), NotImplementedError);
+
   for (AggregationNode::GroupbyStrategy strategy :
        {AggregationNode::GroupbyStrategy::local_preagg_then_global,
         AggregationNode::GroupbyStrategy::local_then_global,
@@ -1030,6 +1045,80 @@ TEST_F(DriverTest, GroupbyStrategiesProduceTheSameGroups)
   }
 }
 
+TEST_F(DriverTest, KeyOnlyGroupbyDeduplicatesAcrossPartitions)
+{
+  // (-1, -1) packs to the all-ones sentinel. Reorder the keys and repeat pairs within and
+  // across partitions.
+  Catalog catalog = make_sales_catalog({{-1, 3, 3, 4}, {3, -1, 3}}, {{-1, 5, 5, 5}, {6, -1, 5}});
+  auto scan = std::make_shared<TableScanNode>("sales", std::vector<std::string>{"store", "amount"});
+  auto store     = std::make_shared<ColumnRefExpression>(0u, DataType{DataType::INT32});
+  auto amount    = std::make_shared<ColumnRefExpression>(1u, DataType{DataType::INT32});
+  using Strategy = AggregationNode::GroupbyStrategy;
+  for (Strategy strategy :
+       {Strategy::local_preagg_then_global, Strategy::local_then_global, Strategy::global_only}) {
+    SCOPED_TRACE(static_cast<int>(strategy));
+    AggregationNode::Tuning tuning;
+    tuning.strategy                = strategy;
+    tuning.mapping_preload_columns = {0, 1};
+    if (strategy == Strategy::global_only) { tuning.cardinality_upper_bound_table = "sales"; }
+    AggregationNode const plan{scan, nullptr, {}, {amount, store}, tuning};
+    CompiledQuery query           = compile_plan(plan, catalog);
+    std::unique_ptr<Table> result = query.execute(catalog, stream(), mr());
+    ASSERT_EQ(result->num_columns(), 2u);
+    ASSERT_EQ(result->num_rows(), 4u);
+    std::vector<int32_t> const amounts = read_logical_column<int32_t>(*result, 0);
+    std::vector<int32_t> const stores  = read_logical_column<int32_t>(*result, 1);
+    std::vector<std::pair<int32_t, int32_t>> pairs;
+    for (SizeType row_idx = 0; row_idx < result->num_rows(); ++row_idx) {
+      pairs.emplace_back(amounts[row_idx], stores[row_idx]);
+    }
+    std::sort(pairs.begin(), pairs.end());
+    EXPECT_EQ(pairs, (std::vector<std::pair<int32_t, int32_t>>{{-1, -1}, {5, 3}, {5, 4}, {6, 3}}));
+  }
+}
+
+TEST_F(DriverTest, KeyOnlyGroupbyPreservesTheSchemaOnEmptyInput)
+{
+  Catalog catalog = make_sales_catalog({}, {});
+  auto scan       = std::make_shared<TableScanNode>("sales", std::vector<std::string>{"store"});
+  auto store      = std::make_shared<ColumnRefExpression>(0u, DataType{DataType::INT32});
+  AggregationNode const plan{scan, nullptr, {}, {store}, {}};
+  CompiledQuery query           = compile_plan(plan, catalog);
+  std::unique_ptr<Table> result = query.execute(catalog, stream(), mr());
+  ASSERT_EQ(result->num_columns(), 1u);
+  EXPECT_EQ(result->column(0)->type(), store->type());
+  EXPECT_EQ(result->num_rows(), 0u);
+}
+
+TEST_F(DriverTest, KeyOnlyGroupbyExtractsStringKeys)
+{
+  Catalog catalog;
+  DataType const type{DataType::STRING};
+  catalog.register_table("parts", {{"brand", type}});
+  for (char const* brand : {"A", "another long brand"}) {
+    std::vector<std::unique_ptr<Column>> columns;
+    columns.push_back(make_string_column({"shared brand", brand, brand}, stream(), mr()));
+    catalog.append_partition("parts", dbcompiler::test::make_table(std::move(columns)));
+  }
+  auto scan      = std::make_shared<TableScanNode>("parts", std::vector<std::string>{"brand"});
+  auto key       = std::make_shared<ColumnRefExpression>(0u, type);
+  using Strategy = AggregationNode::GroupbyStrategy;
+  for (Strategy strategy :
+       {Strategy::local_preagg_then_global, Strategy::local_then_global, Strategy::global_only}) {
+    SCOPED_TRACE(static_cast<int>(strategy));
+    AggregationNode::Tuning tuning;
+    tuning.strategy = strategy;
+    AggregationNode const plan{scan, nullptr, {}, {key}, tuning};
+    CompiledQuery query           = compile_plan(plan, catalog);
+    std::unique_ptr<Table> result = query.execute(catalog, stream(), mr());
+    ASSERT_EQ(result->num_columns(), 1u);
+    ASSERT_EQ(result->num_rows(), 3u);
+    std::vector<std::string> brands = read_strings(result->column(0), 3, stream(), mr());
+    std::sort(brands.begin(), brands.end());
+    EXPECT_EQ(brands, (std::vector<std::string>{"A", "another long brand", "shared brand"}));
+  }
+}
+
 TEST_F(DriverTest, DecimalMinGroupbyStrategiesProduceTheSameGroups)
 {
   DataType const decimal_type{DataType::DECIMAL64, /*scale=*/2};
@@ -1213,10 +1302,8 @@ TEST_F(DriverTest, RejectsUnsupportedPlanShapes)
                                        AggregationNode::Tuning{}};
   EXPECT_THROW((void)compile_plan(non_scan_input, catalog), NotImplementedError);
 
-  // Keys with no aggregates is the SELECT DISTINCT shape. Its aggregate state would be zero bytes,
-  // so it has to be rejected while compiling rather than by an operator invariant while executing.
-  AggregationNode const no_aggregates{scan, nullptr, {}, {store}, AggregationNode::Tuning{}};
-  EXPECT_THROW((void)compile_plan(no_aggregates, catalog), NotImplementedError);
+  AggregationNode const no_outputs{scan, nullptr, {}, {}, AggregationNode::Tuning{}};
+  EXPECT_THROW((void)compile_plan(no_outputs, catalog), NotImplementedError);
 }
 
 TEST_F(DriverTest, RejectsInvalidColumnsAgainstCatalog)

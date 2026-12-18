@@ -51,13 +51,14 @@ GlobalGroupbyCodeContainer::GlobalGroupbyCodeContainer(NvrtcSource hasher_source
   : preload_columns_{common_preload_columns("GlobalGroupbyCodeContainer",
                                             {hasher_source, comparator_source, update_source})},
     kv_together_{false},
+    keys_only_{init_source.source.empty()},
     output_mode_{output_mode}
 {
   DBCOMPILER_EXPECTS(output_mode == GlobalGroupbyOutputMode::materialize,
                      "a non-packed GlobalGroupbyCodeContainer cannot retain its table");
   // Each unit links one precompiled kernel object with copies of exactly the fragments its kernel
   // references.
-  add_init_unit({std::move(init_source)}, {});
+  if (!keys_only_) { add_init_unit({std::move(init_source)}, {}); }
   add_accumulate_unit(
     {std::move(hasher_source), std::move(comparator_source), std::move(update_source)}, {});
   add_extract_unit({std::move(extract_source)}, {});
@@ -75,9 +76,10 @@ GlobalGroupbyCodeContainer::GlobalGroupbyCodeContainer(NvrtcSource hasher_source
       "GlobalGroupbyCodeContainer",
       {hasher_source, comparator_source, update_source, row_pack_source, row_unpack_source})},
     kv_together_{true},
+    keys_only_{init_source.source.empty()},
     output_mode_{output_mode}
 {
-  add_init_unit({std::move(init_source)}, {});
+  if (!keys_only_) { add_init_unit({std::move(init_source)}, {}); }
   add_accumulate_unit({std::move(hasher_source),
                        std::move(comparator_source),
                        std::move(row_pack_source),
@@ -98,11 +100,12 @@ GlobalGroupbyCodeContainer::GlobalGroupbyCodeContainer(NvvmSource hasher_source,
   : preload_columns_{common_preload_columns("GlobalGroupbyCodeContainer",
                                             {hasher_source, comparator_source, update_source})},
     kv_together_{false},
+    keys_only_{init_source.bitcode.empty()},
     output_mode_{output_mode}
 {
   DBCOMPILER_EXPECTS(output_mode == GlobalGroupbyOutputMode::materialize,
                      "a non-packed GlobalGroupbyCodeContainer cannot retain its table");
-  add_init_unit({}, {std::move(init_source)});
+  if (!keys_only_) { add_init_unit({}, {std::move(init_source)}); }
   add_accumulate_unit(
     {}, {std::move(hasher_source), std::move(comparator_source), std::move(update_source)});
   add_extract_unit({}, {std::move(extract_source)});
@@ -120,9 +123,10 @@ GlobalGroupbyCodeContainer::GlobalGroupbyCodeContainer(NvvmSource hasher_source,
       "GlobalGroupbyCodeContainer",
       {hasher_source, comparator_source, update_source, row_pack_source, row_unpack_source})},
     kv_together_{true},
+    keys_only_{init_source.bitcode.empty()},
     output_mode_{output_mode}
 {
-  add_init_unit({}, {std::move(init_source)});
+  if (!keys_only_) { add_init_unit({}, {std::move(init_source)}); }
   add_accumulate_unit({},
                       {std::move(hasher_source),
                        std::move(comparator_source),
@@ -200,6 +204,8 @@ std::vector<SizeType> const& GlobalGroupbyCodeContainer::preload_columns() const
 { return preload_columns_; }
 
 bool GlobalGroupbyCodeContainer::key_value_together() const { return kv_together_; }
+
+bool GlobalGroupbyCodeContainer::keys_only() const { return keys_only_; }
 
 GlobalGroupbyOutputMode GlobalGroupbyCodeContainer::output_mode() const { return output_mode_; }
 
@@ -280,10 +286,13 @@ GlobalGroupbyOperator::GlobalGroupbyOperator(GlobalGroupbyCodeContainer const* c
   DBCOMPILER_EXPECTS(code_ != nullptr, "GlobalGroupbyOperator: code must not be null");
   DBCOMPILER_EXPECTS(code_->output_mode() == output_mode_,
                      "GlobalGroupbyOperator output mode must match its code container");
-  DBCOMPILER_EXPECTS(agg_state_size_ > 0, "GlobalGroupbyOperator: agg_state_size must be positive");
-  DBCOMPILER_EXPECTS(key_input_column_indices_.size() == key_column_types_.size(),
-                     "GlobalGroupbyOperator: key_input_column_indices size must match key column "
-                     "count");
+  DBCOMPILER_EXPECTS(code_->keys_only() == (agg_state_size_ == 0),
+                     "GlobalGroupbyOperator: key-only mode must match the aggregate state size");
+  DBCOMPILER_EXPECTS(
+    agg_state_size_ > 0 || (!key_column_types_.empty() && output_agg_column_types_.empty()),
+    "GlobalGroupbyOperator: zero state size requires key-only output");
+  groupby::validate_key_mapping(
+    key_input_column_indices_, key_column_types_, "GlobalGroupbyOperator");
   DBCOMPILER_EXPECTS(!uses_rle_runs_ || key_input_column_indices_.size() == 1,
                      "GlobalGroupbyOperator: RLE run folding requires exactly one grouping key");
   DBCOMPILER_EXPECTS(is_valid_preload_tile_rows(tile_rows_),
@@ -454,6 +463,16 @@ std::unique_ptr<GlobalGroupbyOperator::HashTable> GlobalGroupbyOperator::make_ha
     table->slot_storage = std::make_unique<rmm::device_buffer>(
       static_cast<std::size_t>(slot_storage_capacity) * slot_size, stream, mr);
 
+    if (code_->keys_only()) {
+      static_assert(
+        global_groupby_internal::packed_slot_size(0) == sizeof(uint64_t) &&
+          global_groupby_internal::packed_key_sentinel == std::numeric_limits<uint64_t>::max(),
+        "Key-only packed slots must be all ones for memset initialization");
+      DBCOMPILER_CUDA_TRY(cudaMemsetAsync(
+        table->slot_storage->data(), 0xFF, table->slot_storage->size(), stream.get()));
+      return table;
+    }
+
     SizeType const grid_size =
       std::min(divide_round_up(slot_storage_capacity, global_groupby_internal::block_size),
                global_groupby_internal::max_grid_size);
@@ -546,10 +565,10 @@ std::unique_ptr<Table> GlobalGroupbyOperator::extract_groups(
   // row) and aggregates.
   auto output = groupby::make_output_table(
     key_column_types_, output_agg_column_types_, output_cardinality, stream, mr);
-  auto const output_cols_owner = output->mutable_column_layout(stream, mr);
-  void* const* output_cols     = output_cols_owner->data();
+  auto const output_cols_owner              = output->mutable_column_layout(stream, mr);
+  void* const* output_cols                  = output_cols_owner->data();
   rmm::device_scalar<SizeType> output_count = zeroed_device_scalar<SizeType>(stream, mr);
-  SizeType const slot_storage_capacity = kv_together_ ? table.capacity + 1 : table.capacity;
+  SizeType const slot_storage_capacity      = kv_together_ ? table.capacity + 1 : table.capacity;
 
   SizeType const grid_size =
     std::min(divide_round_up(slot_storage_capacity, global_groupby_internal::block_size),

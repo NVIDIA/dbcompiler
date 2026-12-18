@@ -44,6 +44,8 @@ enum class GlobalGroupbyOutputMode {
  * into the state and must be atomic-safe when multiple threads update the same group. For
  * local-to-global chaining, that usually means `aggregate_update` reads the local partial
  * aggregate columns. `aggregate_extract` writes key columns first, then aggregate columns.
+ * An empty `init_source` selects key-only grouping. In this mode `aggregate_extract` receives a
+ * null state pointer for non-packed keys. Packed keys are unpacked directly.
  *
  * `retain_packed_table` omits the extract link unit and is valid only for the packed-key
  * constructors.
@@ -55,7 +57,8 @@ class GlobalGroupbyCodeContainer : public CodeContainer {
    *
    * @param[in] hasher_source     NVRTC source defining `row_hash`.
    * @param[in] comparator_source NVRTC source defining `row_equal`.
-   * @param[in] init_source       NVRTC source defining `aggregate_init`.
+   * @param[in] init_source       NVRTC source defining `aggregate_init`, empty for key-only
+   * grouping.
    * @param[in] update_source     NVRTC source defining `aggregate_update`.
    * @param[in] extract_source    NVRTC source defining `aggregate_extract`.
    */
@@ -91,7 +94,7 @@ class GlobalGroupbyCodeContainer : public CodeContainer {
    *
    * @param[in] hasher_source     Bitcode defining `row_hash`.
    * @param[in] comparator_source Bitcode defining `row_equal`.
-   * @param[in] init_source       Bitcode defining `aggregate_init`.
+   * @param[in] init_source       Bitcode defining `aggregate_init`, empty for key-only grouping.
    * @param[in] update_source     Bitcode defining `aggregate_update`.
    * @param[in] extract_source    Bitcode defining `aggregate_extract`.
    */
@@ -120,7 +123,7 @@ class GlobalGroupbyCodeContainer : public CodeContainer {
     GlobalGroupbyOutputMode output_mode = GlobalGroupbyOutputMode::materialize);
 
   /**
-   * @brief Returns the compiled aggregate-state init kernel.
+   * @brief Returns the compiled aggregate-state init kernel, or nullptr for key-only grouping.
    */
   [[nodiscard]] CUfunction init_kernel() const;
 
@@ -150,6 +153,11 @@ class GlobalGroupbyCodeContainer : public CodeContainer {
   [[nodiscard]] bool key_value_together() const;
 
   /**
+   * @brief Returns whether the groupby produces distinct keys without aggregate state.
+   */
+  [[nodiscard]] bool keys_only() const;
+
+  /**
    * @brief Returns the output mode for which the kernel set was linked.
    */
   [[nodiscard]] GlobalGroupbyOutputMode output_mode() const;
@@ -167,6 +175,7 @@ class GlobalGroupbyCodeContainer : public CodeContainer {
   DeviceKernel extract_kernel_{};
   std::vector<SizeType> preload_columns_;
   bool kv_together_;
+  bool keys_only_;
   GlobalGroupbyOutputMode output_mode_;
 };
 
@@ -190,10 +199,10 @@ class GlobalGroupbyCodeContainer : public CodeContainer {
  * kernels.
  *
  * `key_input_column_indices[i]` identifies the input column that backs output key column `i`, or
- * is `no_key_input_column` for a derived fixed-width key. An ordinary mapped input column's
- * DataType must match `key_column_types[i]` for every chunk passed to execute(). STRING keys always
- * require a mapped source because final varlen gather resolves extracted string references against
- * the stored source chunks.
+ * is `no_key_input_column` for a derived fixed-width key. Mapped input indices must be unique.
+ * Each mapped column's type must match `key_column_types[i]` for every chunk passed to execute().
+ * STRING keys always require a mapped source because final varlen gather resolves extracted string
+ * references against the stored source chunks.
  */
 class GlobalGroupbyOperator : public Operator {
  protected:
@@ -201,7 +210,8 @@ class GlobalGroupbyOperator : public Operator {
    * @brief Constructs a global groupby sink.
    *
    * @param[in] code                     Compiled fragments and kernels; must outlive this object.
-   * @param[in] agg_state_size           Size in bytes of the opaque aggregate state per group.
+   * @param[in] agg_state_size           Bytes per group. Must be zero exactly when
+   *                                     `code->keys_only()` is true.
    * @param[in] key_input_column_indices Backing input column or `no_key_input_column` for each
    *                                     output key.
    * @param[in] key_column_types         Schema of the output key columns.

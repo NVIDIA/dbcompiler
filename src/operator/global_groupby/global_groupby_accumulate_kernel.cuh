@@ -96,6 +96,11 @@ extern "C" __global__ void global_groupby_accumulate_kernel(__grid_constant__ co
   // Number of new groups this thread inserted into the hash table.
   SizeType thread_group_count = 0;
   auto* slot_bytes            = static_cast<std::byte*>(slot_storage);
+#if KV_TOGETHER
+  std::size_t const slot_size = global_groupby_internal::packed_slot_size(agg_state_size);
+#else
+  constexpr std::size_t slot_size = sizeof(hash_map::Slot);
+#endif
 
   SizeType const num_tiles = divide_round_up(num_rows, tile_rows);
   for (SizeType tile_idx = blockIdx.x; tile_idx < num_tiles; tile_idx += gridDim.x) {
@@ -134,15 +139,10 @@ extern "C" __global__ void global_groupby_accumulate_kernel(__grid_constant__ co
       SizeType probe_count = 0;
       while (true) {
 #if KV_TOGETHER
-        std::size_t const slot_size = global_groupby_internal::packed_slot_size(agg_state_size);
         hash_map::Slot& slot_ref =
           *reinterpret_cast<hash_map::Slot*>(slot_bytes + slot_size * slot_idx);
-        std::byte* state =
-          slot_bytes + slot_size * slot_idx + global_groupby_internal::packed_state_offset;
 #else
-        constexpr std::size_t slot_size = sizeof(hash_map::Slot);
-        hash_map::Slot& slot_ref        = slots[slot_idx];
-        std::byte* state = slot_bytes + static_cast<std::size_t>(slot_idx) * agg_state_size;
+        hash_map::Slot& slot_ref = slots[slot_idx];
 #endif
         cuda::atomic_ref<hash_map::Slot, cuda::thread_scope_device> atomic_slot(slot_ref);
         hash_map::Slot expected = hash_map::empty_slot;
@@ -152,21 +152,15 @@ extern "C" __global__ void global_groupby_accumulate_kernel(__grid_constant__ co
         hash_map::Slot observed_slot = atomic_slot.load(cuda::memory_order_relaxed);
         if (observed_slot.packed_key == expected.packed_key) {
           if (atomic_slot.compare_exchange_strong(expected, new_slot, cuda::memory_order_relaxed)) {
-            // CAS won: this row inserted a new key. The slot index also selects the group's
-            // aggregate state, so update that state before moving on.
             ++thread_group_count;
-            aggregate_update(state, &current_cols, tile_buffer, local_row, global_row);
             break;
           }
         } else {
           expected = observed_slot;
         }
 
-        // CAS lost because the slot was already occupied. compare_exchange_strong wrote the slot's
-        // observed value into `expected`. If it represents the same key, update the aggregate
-        // state owned by that slot; otherwise this is a collision and we keep probing. The stored
-        // key may have been inserted by an earlier chunk, so its row is read through
-        // `chunk_layouts[expected.chunk_idx]`.
+        // The occupied slot may hold a representative from an earlier chunk. Stop probing only
+        // if its key matches the current row.
 #if KV_TOGETHER
         bool keys_equal;
         if (__builtin_expect(is_sentinel_key, false)) {
@@ -184,14 +178,20 @@ extern "C" __global__ void global_groupby_accumulate_kernel(__grid_constant__ co
                                                           expected.row_idx);
 #endif
 
-        if (keys_equal) {
-          aggregate_update(state, &current_cols, tile_buffer, local_row, global_row);
-          break;
-        }
+        if (keys_equal) { break; }
 
         slot_idx =
           global_groupby_internal::next_slot_index(slot_idx, probe_count, capacity, slot_size);
         ++probe_count;
+      }
+      if (agg_state_size != 0) {
+#if KV_TOGETHER
+        std::byte* state =
+          slot_bytes + slot_size * slot_idx + global_groupby_internal::packed_state_offset;
+#else
+        std::byte* state = slot_bytes + static_cast<std::size_t>(slot_idx) * agg_state_size;
+#endif
+        aggregate_update(state, &current_cols, tile_buffer, local_row, global_row);
       }
     }
     __syncthreads();  // finish reading the tile buffer before the next tile reuses it

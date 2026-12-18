@@ -21,6 +21,15 @@ namespace dbcompiler {
 class Expression;
 
 /**
+ * @brief Rejects repeated input column indices among direct group-by keys.
+ *
+ * Derived expressions may read any of the same columns.
+ *
+ * @throw LogicError if two direct column references name the same input column.
+ */
+void validate_groupby_key_references(std::vector<std::shared_ptr<Expression const>> const& keys);
+
+/**
  * @brief Aggregate plan node with an optional fused filter predicate.
  */
 class AggregationNode : public PlanNode {
@@ -147,7 +156,8 @@ class AggregationNode : public PlanNode {
    * @param[in] predicate       Row-filter expression of BOOL type, or `nullptr` for an
    *                            unfiltered aggregate.
    * @param[in] aggregates      Aggregate descriptors.
-   * @param[in] key_expressions Group-by key expressions. Empty for a non-grouping aggregate.
+   * @param[in] key_expressions Group-by keys, empty for a keyless aggregate. Direct references
+   *                            must have unique column indices. Derived keys may share inputs.
    * @param[in] tuning          How to carry the aggregation out; see `Tuning`. A non-grouping
    *                            aggregate uses only the preload fields.
    */
@@ -163,6 +173,7 @@ class AggregationNode : public PlanNode {
       tuning_{std::move(tuning)}
   {
     DBCOMPILER_EXPECTS(input_ != nullptr, "AggregationNode input must not be null");
+    validate_groupby_key_references(key_expressions_);
     validate_execution();
   }
 

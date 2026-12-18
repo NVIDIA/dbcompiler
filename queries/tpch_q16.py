@@ -65,13 +65,12 @@ def build_query(builder: tpch.QueryBuilder) -> tpch.Query:
         build_strategy=dbc.JoinBuildStrategy.BUILD_RIGHT,
     )
 
-    # Grouping still requires an aggregate state. Its count is unused: the next group-by counts
-    # the distinct (brand, type, size, supplier) rows, even when a supplier supplies several parts.
+    # A supplier may supply several parts with the same brand, type, and size. Count it once.
     group_names = ["p_brand", "p_type", "p_size"]
     distinct_suppliers = dbc.AggregationNode(
         input=joined,
         keys=[joined.column(name) for name in group_names + ["ps_suppkey"]],
-        aggregates=[dbc.count().alias("unused_count")],
+        aggregates=[],
         strategy=dbc.GroupbyStrategy.GLOBAL_ONLY,
     )
     supplier_counts = dbc.AggregationNode(

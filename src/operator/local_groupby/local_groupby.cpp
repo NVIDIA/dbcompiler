@@ -9,6 +9,7 @@
 #include "dict_preagg_types.hpp"
 #include "local_groupby_config.hpp"
 
+#include <dbcompiler/compression/codec_spec.hpp>
 #include <dbcompiler/error.hpp>
 #include <dbcompiler/operator/local_groupby.hpp>
 #include <dbcompiler/plan/tma_preload.hpp>
@@ -29,11 +30,13 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <array>
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -61,8 +64,15 @@ KernelObject extract_kernel_object()
           "local_groupby_extract_kernel"};
 }
 
-KernelObject preagg_mapping_kernel_object(bool has_filter)
+KernelObject preagg_mapping_kernel_object(bool has_filter, bool keys_only)
 {
+  if (keys_only) {
+    return {has_filter ? PREAGG_MAPPING_KEYS_ONLY_FILTERED_LTOIR_PATH
+                       : PREAGG_MAPPING_KEYS_ONLY_LTOIR_PATH,
+            has_filter ? PREAGG_MAPPING_KEYS_ONLY_FILTERED_RELOC_PATH
+                       : PREAGG_MAPPING_KEYS_ONLY_RELOC_PATH,
+            "preagg_mapping_kernel"};
+  }
   return {has_filter ? PREAGG_MAPPING_FILTERED_LTOIR_PATH : PREAGG_MAPPING_LTOIR_PATH,
           has_filter ? PREAGG_MAPPING_FILTERED_RELOC_PATH : PREAGG_MAPPING_RELOC_PATH,
           "preagg_mapping_kernel"};
@@ -179,28 +189,21 @@ LocalGroupbyCodeContainer::LocalGroupbyCodeContainer(NvrtcSource hasher_source,
                                                      NvrtcSource update_source,
                                                      NvrtcSource extract_source,
                                                      bool use_preagg,
-                                                     bool use_dict_preagg)
+                                                     bool use_dict_preagg,
+                                                     bool keys_only)
   : mapping_preload_columns_{
       common_preload_columns("LocalGroupbyCodeContainer", {hasher_source, comparator_source})},
-    aggregate_preload_columns_{update_source.preload_columns}
+    aggregate_preload_columns_{update_source.preload_columns},
+    keys_only_{keys_only}
 {
-  DBCOMPILER_EXPECTS(use_preagg || !use_dict_preagg,
-                     "LocalGroupbyCodeContainer: use_dict_preagg requires use_preagg");
-  // Each unit links one precompiled kernel object with copies of exactly the fragments its kernel
-  // references.
-  add_init_unit({init_source}, {});
-  add_accumulate_unit({hasher_source, comparator_source, update_source}, {}, false);
-  add_extract_unit({extract_source}, {});
-  if (use_dict_preagg) {
-    add_dict_preagg_unit({init_source, update_source, extract_source}, {}, false);
-  }
-  if (use_preagg) {
-    add_preagg_units({std::move(hasher_source), std::move(comparator_source)},
-                     {},
-                     {std::move(init_source), std::move(update_source), std::move(extract_source)},
-                     {},
-                     false);
-  }
+  add_units<NvrtcSource>(hasher_source,
+                         comparator_source,
+                         init_source,
+                         update_source,
+                         extract_source,
+                         nullptr,
+                         use_preagg,
+                         use_dict_preagg);
 }
 
 LocalGroupbyCodeContainer::LocalGroupbyCodeContainer(NvrtcSource hasher_source,
@@ -210,33 +213,21 @@ LocalGroupbyCodeContainer::LocalGroupbyCodeContainer(NvrtcSource hasher_source,
                                                      NvrtcSource extract_source,
                                                      NvrtcSource filter_source,
                                                      bool use_preagg,
-                                                     bool use_dict_preagg)
+                                                     bool use_dict_preagg,
+                                                     bool keys_only)
   : mapping_preload_columns_{common_preload_columns(
       "LocalGroupbyCodeContainer", {hasher_source, comparator_source, filter_source})},
-    aggregate_preload_columns_{update_source.preload_columns}
+    aggregate_preload_columns_{update_source.preload_columns},
+    keys_only_{keys_only}
 {
-  DBCOMPILER_EXPECTS(use_preagg || !use_dict_preagg,
-                     "LocalGroupbyCodeContainer: use_dict_preagg requires use_preagg");
-  add_init_unit({init_source}, {});
-  add_accumulate_unit({hasher_source, comparator_source, update_source, filter_source}, {}, true);
-  add_extract_unit({extract_source}, {});
-  if (use_dict_preagg) {
-    add_dict_preagg_unit({init_source, update_source, extract_source, filter_source}, {}, true);
-  }
-  if (use_preagg) {
-    // Both link units need filter_source; copy before the call since argument evaluation order
-    // is unspecified and a double std::move of the same object would leave one unit with nothing.
-    NvrtcSource filter_source_copy = filter_source;
-    add_preagg_units(
-      {std::move(hasher_source), std::move(comparator_source), std::move(filter_source_copy)},
-      {},
-      {std::move(init_source),
-       std::move(update_source),
-       std::move(extract_source),
-       std::move(filter_source)},
-      {},
-      true);
-  }
+  add_units<NvrtcSource>(hasher_source,
+                         comparator_source,
+                         init_source,
+                         update_source,
+                         extract_source,
+                         &filter_source,
+                         use_preagg,
+                         use_dict_preagg);
 }
 
 LocalGroupbyCodeContainer::LocalGroupbyCodeContainer(NvvmSource hasher_source,
@@ -245,26 +236,21 @@ LocalGroupbyCodeContainer::LocalGroupbyCodeContainer(NvvmSource hasher_source,
                                                      NvvmSource update_source,
                                                      NvvmSource extract_source,
                                                      bool use_preagg,
-                                                     bool use_dict_preagg)
+                                                     bool use_dict_preagg,
+                                                     bool keys_only)
   : mapping_preload_columns_{
       common_preload_columns("LocalGroupbyCodeContainer", {hasher_source, comparator_source})},
-    aggregate_preload_columns_{update_source.preload_columns}
+    aggregate_preload_columns_{update_source.preload_columns},
+    keys_only_{keys_only}
 {
-  DBCOMPILER_EXPECTS(use_preagg || !use_dict_preagg,
-                     "LocalGroupbyCodeContainer: use_dict_preagg requires use_preagg");
-  add_init_unit({}, {init_source});
-  add_accumulate_unit({}, {hasher_source, comparator_source, update_source}, false);
-  add_extract_unit({}, {extract_source});
-  if (use_dict_preagg) {
-    add_dict_preagg_unit({}, {init_source, update_source, extract_source}, false);
-  }
-  if (use_preagg) {
-    add_preagg_units({},
-                     {std::move(hasher_source), std::move(comparator_source)},
-                     {},
-                     {std::move(init_source), std::move(update_source), std::move(extract_source)},
-                     false);
-  }
+  add_units<NvvmSource>(hasher_source,
+                        comparator_source,
+                        init_source,
+                        update_source,
+                        extract_source,
+                        nullptr,
+                        use_preagg,
+                        use_dict_preagg);
 }
 
 LocalGroupbyCodeContainer::LocalGroupbyCodeContainer(NvvmSource hasher_source,
@@ -274,106 +260,84 @@ LocalGroupbyCodeContainer::LocalGroupbyCodeContainer(NvvmSource hasher_source,
                                                      NvvmSource extract_source,
                                                      NvvmSource filter_source,
                                                      bool use_preagg,
-                                                     bool use_dict_preagg)
+                                                     bool use_dict_preagg,
+                                                     bool keys_only)
   : mapping_preload_columns_{common_preload_columns(
       "LocalGroupbyCodeContainer", {hasher_source, comparator_source, filter_source})},
-    aggregate_preload_columns_{update_source.preload_columns}
+    aggregate_preload_columns_{update_source.preload_columns},
+    keys_only_{keys_only}
+{
+  add_units<NvvmSource>(hasher_source,
+                        comparator_source,
+                        init_source,
+                        update_source,
+                        extract_source,
+                        &filter_source,
+                        use_preagg,
+                        use_dict_preagg);
+}
+
+// All four constructors select the same kernel objects and fragments. Only the compiler that
+// consumes those fragments differs between NVRTC and NVVM.
+template <typename Source>
+void LocalGroupbyCodeContainer::add_units(Source const& hasher,
+                                          Source const& comparator,
+                                          Source const& init,
+                                          Source const& update,
+                                          Source const& extract,
+                                          Source const* filter,
+                                          bool use_preagg,
+                                          bool use_dict_preagg)
 {
   DBCOMPILER_EXPECTS(use_preagg || !use_dict_preagg,
                      "LocalGroupbyCodeContainer: use_dict_preagg requires use_preagg");
-  add_init_unit({}, {init_source});
-  add_accumulate_unit({}, {hasher_source, comparator_source, update_source, filter_source}, true);
-  add_extract_unit({}, {extract_source});
+  auto const add_kernel = [this](KernelObject object,
+                                 std::vector<Source> sources,
+                                 DeviceKernel& kernel,
+                                 bool dynamic_shared_memory) {
+    auto resolve = [&kernel, name = object.name, dynamic_shared_memory](LTOIRModule const& module) {
+      kernel = module.get_kernel(name.c_str());
+      // Opt in once at compilation so concurrent executions never mutate a shared function.
+      if (dynamic_shared_memory) { set_max_dynamic_shared_memory(kernel); }
+    };
+    if constexpr (std::is_same_v<Source, NvvmSource>) {
+      add_link_unit({}, std::move(sources), {std::move(object)}, std::move(resolve));
+    } else {
+      add_link_unit(std::move(sources), {}, {std::move(object)}, std::move(resolve));
+    }
+  };
+
+  bool const has_filter  = filter != nullptr;
+  auto const with_filter = [filter](std::vector<Source> sources) {
+    if (filter != nullptr) { sources.push_back(*filter); }
+    return sources;
+  };
+  if (!keys_only_) { add_kernel(init_kernel_object(), {init}, init_kernel_, false); }
+  add_kernel(accumulate_kernel_object(has_filter),
+             with_filter({hasher, comparator, update}),
+             accumulate_kernel_,
+             true);
+  add_kernel(extract_kernel_object(), {extract}, extract_kernel_, false);
+  if (!use_preagg) { return; }
+
   if (use_dict_preagg) {
-    add_dict_preagg_unit({}, {init_source, update_source, extract_source, filter_source}, true);
+    add_kernel(preagg_dict_aggregate_kernel_object(has_filter),
+               with_filter({init, update, extract}),
+               preagg_dict_aggregate_kernel_,
+               true);
   }
-  if (use_preagg) {
-    // Both preagg units need filter_source; copy for the same reason as the NVRTC ctor above.
-    NvvmSource filter_source_copy = filter_source;
-    add_preagg_units(
-      {},
-      {std::move(hasher_source), std::move(comparator_source), std::move(filter_source_copy)},
-      {},
-      {std::move(init_source),
-       std::move(update_source),
-       std::move(extract_source),
-       std::move(filter_source)},
-      true);
+  std::vector<Source> mapping_sources = with_filter({hasher, comparator});
+  if (keys_only_) { mapping_sources.push_back(extract); }
+  add_kernel(preagg_mapping_kernel_object(has_filter, keys_only_),
+             std::move(mapping_sources),
+             preagg_mapping_kernel_,
+             true);
+  if (!keys_only_) {
+    add_kernel(preagg_aggregate_kernel_object(has_filter),
+               {init, update, extract},
+               preagg_aggregate_kernel_,
+               true);
   }
-}
-
-void LocalGroupbyCodeContainer::add_init_unit(std::vector<NvrtcSource> nvrtc_sources,
-                                              std::vector<NvvmSource> nvvm_sources)
-{
-  add_link_unit(
-    std::move(nvrtc_sources),
-    std::move(nvvm_sources),
-    {init_kernel_object()},
-    [this](LTOIRModule const& module) { init_kernel_ = module.get_kernel("groupby_init_kernel"); });
-}
-
-void LocalGroupbyCodeContainer::add_accumulate_unit(std::vector<NvrtcSource> nvrtc_sources,
-                                                    std::vector<NvvmSource> nvvm_sources,
-                                                    bool has_filter)
-{
-  add_link_unit(std::move(nvrtc_sources),
-                std::move(nvvm_sources),
-                {accumulate_kernel_object(has_filter)},
-                [this](LTOIRModule const& module) {
-                  accumulate_kernel_ = module.get_kernel("local_groupby_accumulate_kernel");
-                  // Opt the dynamic-shared kernels into the per-block maximum once, at
-                  // compilation, so execute() never mutates the (shared) function attribute.
-                  set_max_dynamic_shared_memory(accumulate_kernel_);
-                });
-}
-
-void LocalGroupbyCodeContainer::add_extract_unit(std::vector<NvrtcSource> nvrtc_sources,
-                                                 std::vector<NvvmSource> nvvm_sources)
-{
-  add_link_unit(std::move(nvrtc_sources),
-                std::move(nvvm_sources),
-                {extract_kernel_object()},
-                [this](LTOIRModule const& module) {
-                  extract_kernel_ = module.get_kernel("local_groupby_extract_kernel");
-                });
-}
-
-void LocalGroupbyCodeContainer::add_preagg_units(std::vector<NvrtcSource> mapping_nvrtc_sources,
-                                                 std::vector<NvvmSource> mapping_nvvm_sources,
-                                                 std::vector<NvrtcSource> aggregate_nvrtc_sources,
-                                                 std::vector<NvvmSource> aggregate_nvvm_sources,
-                                                 bool has_filter)
-{
-  add_link_unit(std::move(mapping_nvrtc_sources),
-                std::move(mapping_nvvm_sources),
-                {preagg_mapping_kernel_object(has_filter)},
-                [this](LTOIRModule const& module) {
-                  preagg_mapping_kernel_ = module.get_kernel("preagg_mapping_kernel");
-                  set_max_dynamic_shared_memory(preagg_mapping_kernel_);
-                });
-  add_link_unit(std::move(aggregate_nvrtc_sources),
-                std::move(aggregate_nvvm_sources),
-                {preagg_aggregate_kernel_object(has_filter)},
-                [this](LTOIRModule const& module) {
-                  preagg_aggregate_kernel_ = module.get_kernel("preagg_aggregate_kernel");
-                  set_max_dynamic_shared_memory(preagg_aggregate_kernel_);
-                });
-}
-
-// The dict aggregate kernel references the same aggregate fragments as preagg_aggregate_kernel but
-// links in its own unit. Containers whose operators can never take the dict fast path skip that
-// link entirely.
-void LocalGroupbyCodeContainer::add_dict_preagg_unit(std::vector<NvrtcSource> nvrtc_sources,
-                                                     std::vector<NvvmSource> nvvm_sources,
-                                                     bool has_filter)
-{
-  add_link_unit(std::move(nvrtc_sources),
-                std::move(nvvm_sources),
-                {preagg_dict_aggregate_kernel_object(has_filter)},
-                [this](LTOIRModule const& module) {
-                  preagg_dict_aggregate_kernel_ = module.get_kernel("preagg_dict_aggregate_kernel");
-                  set_max_dynamic_shared_memory(preagg_dict_aggregate_kernel_);
-                });
 }
 
 CUfunction LocalGroupbyCodeContainer::init_kernel() const { return init_kernel_.get(); }
@@ -397,6 +361,8 @@ std::vector<SizeType> const& LocalGroupbyCodeContainer::aggregate_preload_column
 CUfunction LocalGroupbyCodeContainer::preagg_dict_aggregate_kernel() const
 { return preagg_dict_aggregate_kernel_.get(); }
 
+bool LocalGroupbyCodeContainer::keys_only() const { return keys_only_; }
+
 LocalGroupbyOperator::LocalGroupbyOperator(LocalGroupbyCodeContainer const* code,
                                            SizeType agg_state_size,
                                            std::vector<SizeType> key_input_column_indices,
@@ -413,10 +379,13 @@ LocalGroupbyOperator::LocalGroupbyOperator(LocalGroupbyCodeContainer const* code
     occupancy_floor_{occupancy_floor}
 {
   DBCOMPILER_EXPECTS(code_ != nullptr, "LocalGroupbyOperator: code must not be null");
-  DBCOMPILER_EXPECTS(agg_state_size_ > 0, "LocalGroupbyOperator: agg_state_size must be positive");
-  DBCOMPILER_EXPECTS(key_input_column_indices_.size() == key_column_types_.size(),
-                     "LocalGroupbyOperator: key_input_column_indices size must match key column "
-                     "count");
+  DBCOMPILER_EXPECTS(code_->keys_only() == (agg_state_size_ == 0),
+                     "LocalGroupbyOperator: key-only mode must match the aggregate state size");
+  DBCOMPILER_EXPECTS(
+    agg_state_size_ > 0 || (!key_column_types_.empty() && output_agg_column_types_.empty()),
+    "LocalGroupbyOperator: zero state size requires key-only output");
+  groupby::validate_key_mapping(
+    key_input_column_indices_, key_column_types_, "LocalGroupbyOperator");
   // TMA bulk copies need 16B-aligned source offsets and 16B-sized transfers. Requiring
   // tile_rows to be a multiple of 128 makes each bitpacked tile start at a 16B boundary
   // for any bit_width, while also keeping FOR decode word-aligned.
@@ -441,7 +410,7 @@ SizeType LocalGroupbyOperator::num_key_columns() const
 { return static_cast<SizeType>(key_column_types_.size()); }
 
 bool LocalGroupbyOperator::is_preagg_enabled() const
-{ return code_->preagg_mapping_kernel() != nullptr && code_->preagg_aggregate_kernel() != nullptr; }
+{ return code_->preagg_mapping_kernel() != nullptr; }
 
 OperatorState LocalGroupbyOperator::execute(std::unique_ptr<Table> input,
                                             std::unique_ptr<Table>& output,
@@ -519,6 +488,7 @@ OperatorState LocalGroupbyOperator::execute(std::unique_ptr<Table> input,
   };
 
   if (is_preagg_enabled()) {
+    bool const keys_only = code_->keys_only();
     ColumnLayoutResult mapping_layout =
       input->column_layout(code_->mapping_preload_columns(), tile_rows_, stream);
     ColumnLayoutResult aggregate_layout =
@@ -547,28 +517,37 @@ OperatorState LocalGroupbyOperator::execute(std::unique_ptr<Table> input,
     // distinguishing it needs the field alignment, not just the byte size.
     SizeType const agg_state_align = (agg_state_size_ % 8 == 0) ? 8 : 4;
     SizeType agg_state_align_units = divide_round_up(agg_state_size_, agg_state_align);
-    if (agg_state_align_units % 2 == 0) { ++agg_state_align_units; }
+    if (!keys_only && agg_state_align_units % 2 == 0) { ++agg_state_align_units; }
     SizeType const agg_state_stride = agg_state_align_units * agg_state_align;
 
     constexpr SizeType max_mapping_index_value = 255;
 
     SizeType dict_cardinality = 1;
     DictKeyColumns dict_key_cols{};
-    bool do_dict_opt      = false;
-    CUfunction agg_kernel = nullptr;
+    bool do_dict_opt = false;
     // Aggregate-state slots each preaggregation block reserves in dynamic shared memory.
     SizeType reserved_agg_locations = 0;
     // Independent state copies per group that the dictionary kernel spreads updates across.
     SizeType copies_per_group = 0;
-    // The dictionary path does not evaluate key expressions to determine groups. It reads each
-    // key’s dictionary code directly from the backing column’s position-list slot. So a key must
-    // have a backing column, and derived keys are not supported.
-    bool const all_keys_have_backing_columns = std::none_of(
-      key_input_column_indices_.begin(), key_input_column_indices_.end(), [](SizeType column_idx) {
-        return column_idx == no_key_input_column;
-      });
-    if (code_->preagg_dict_aggregate_kernel() != nullptr && all_keys_have_backing_columns &&
-        num_key_columns() <= dict_preagg_max_key_columns) {
+    // The dictionary kernel reads each key's codes with the FOR decoder. Plain codes fit that
+    // layout with a zero base and 32 bits per code. Other codecs need the generic mapping kernel.
+    auto const supports_dict_preagg = [&](SizeType column_idx) {
+      // The dictionary path does not evaluate key expressions to determine groups. It reads each
+      // key’s dictionary code directly from the backing column’s position-list slot. So a key must
+      // have a backing column, and derived keys are not supported.
+      if (column_idx == no_key_input_column) { return false; }
+      auto const& codes = input->column(column_idx)->pos_list();
+      DBCOMPILER_EXPECTS(codes != nullptr,
+                         "LocalGroupbyOperator: the dict preaggregation path needs every key "
+                         "column to be position-list-backed");
+      CodecKind const codec = codes->spec().kind();
+      return codec == CodecKind::plain || codec == CodecKind::for_bitpack;
+    };
+    if (code_->preagg_dict_aggregate_kernel() != nullptr &&
+        num_key_columns() <= dict_preagg_max_key_columns &&
+        std::all_of(key_input_column_indices_.begin(),
+                    key_input_column_indices_.end(),
+                    supports_dict_preagg)) {
       // The kernel reads each key's dictionary codes from its position-list slot, so resolve the
       // slots here through the same assignment the layout was built from.
       SlotMap const slot_map              = input->slot_map();
@@ -579,78 +558,86 @@ OperatorState LocalGroupbyOperator::execute(std::unique_ptr<Table> input,
         std::size_t const col_cardinality =
           input->column(key_col)->data_size() /
           fixed_element_size(key_column_types_[key_idx].type_id());
-        // The dict path exists only for key columns whose rows indirect through a position list of
-        // codes; without one there is nothing to read a group id from.
-        DBCOMPILER_EXPECTS(slot_map.columns[key_col].pos_list != no_slot,
-                           "LocalGroupbyOperator: the dict preaggregation path needs every key "
-                           "column to be position-list-backed");
         dict_key_cols.pos_list_slots[key_idx] = slot_map.columns[key_col].pos_list;
         dict_key_cols.cardinalities[key_idx]  = static_cast<unsigned int>(col_cardinality);
         full_dict_cardinality *= col_cardinality;
       }
       if (full_dict_cardinality > 0 && full_dict_cardinality <= max_mapping_index_value) {
         dict_cardinality = static_cast<SizeType>(full_dict_cardinality);
+        // Key-only grouping reserves just one representative per dictionary entry. Use that
+        // as the entire per-group cost when checking the kernel's shared-memory budget.
         std::size_t const dict_overhead_bytes =
-          static_cast<std::size_t>(dict_cardinality) * sizeof(SizeType);
+          keys_only ? 0 : static_cast<std::size_t>(dict_cardinality) * sizeof(SizeType);
         SizeType const agg_location_budget =
           compute_max_agg_locations(code_->preagg_dict_aggregate_kernel(),
-                                    agg_state_stride,
+                                    keys_only ? sizeof(SizeType) : agg_state_stride,
                                     occupancy_floor_,
                                     union_layout.tile_buffer_bytes + dict_overhead_bytes);
         if (dict_cardinality <= agg_location_budget) {
           do_dict_opt = true;
-          agg_kernel  = code_->preagg_dict_aggregate_kernel();
           // Reserve only the state copies the dictionary kernel uses, so unused budget slots do
           // not cap SM occupancy on low-cardinality groups.
-          copies_per_group = local_groupby_internal::compute_agg_multiplication_factor(
-            dict_cardinality, agg_location_budget, local_groupby_internal::block_size);
+          copies_per_group =
+            keys_only
+              ? 1
+              : local_groupby_internal::compute_agg_multiplication_factor(
+                  dict_cardinality, agg_location_budget, local_groupby_internal::block_size);
           reserved_agg_locations = copies_per_group * dict_cardinality;
         }
       }
     }
-    if (!do_dict_opt) {
-      agg_kernel = code_->preagg_aggregate_kernel();
+    if (!do_dict_opt && !keys_only) {
       // Each block learns its group count only inside the kernel, so reserve the whole budget.
-      reserved_agg_locations = compute_max_agg_locations(
-        agg_kernel, agg_state_stride, occupancy_floor_, aggregate_layout.tile_buffer_bytes);
+      reserved_agg_locations = compute_max_agg_locations(code_->preagg_aggregate_kernel(),
+                                                         agg_state_stride,
+                                                         occupancy_floor_,
+                                                         aggregate_layout.tile_buffer_bytes);
     }
 
-    // The mapping kernel stores per-row group ids in uint8_t and uses 0xFF as the invalid sentinel
-    // for filtered-out rows. Capping the threshold at 255 is required for correctness: valid
-    // non-spilled group ids are strictly below the threshold, leaving 0xFF reserved.
+    // Only the two-kernel path stores per-row group IDs in uint8_t. It reserves 0xFF for
+    // filtered-out rows, so its group count cannot exceed 255.
     SizeType const mapping_threshold =
       do_dict_opt
         ? 0
         : compute_max_mapping_threshold(
             code_->preagg_mapping_kernel(), occupancy_floor_, mapping_layout.tile_buffer_bytes);
+    // Direct extraction needs neither a per-row mapping index nor aggregate state.
     SizeType const cardinality_threshold =
-      std::min({mapping_threshold, reserved_agg_locations, max_mapping_index_value});
+      keys_only ? mapping_threshold
+                : std::min({mapping_threshold, reserved_agg_locations, max_mapping_index_value});
 
-    // Try the preaggregation fast path when the per-block cardinality threshold fits in shared
-    // memory. The mapping kernel builds a block-local shared-memory hash map before the aggregate
-    // kernel emits one row per local group.
+    // Try preaggregation when the block-local groups fit in shared memory.
     if (do_dict_opt || cardinality_threshold > 0) {
       SizeType const rows_per_preagg_block =
         local_groupby_internal::block_size * local_groupby_internal::preagg_min_rows_per_thread;
       SizeType const preagg_grid_size = std::min(divide_round_up(num_rows, rows_per_preagg_block),
                                                  local_groupby_internal::max_grid_size);
 
-      // Maps each input row to its block-local group index (non-dict path only).
-      rmm::device_uvector<uint8_t> mapping_index(do_dict_opt ? 0 : num_rows, stream, mr);
-      // Stores the number of local groups found by each block (non-dict path only).
+      bool const extract_in_mapping = keys_only && !do_dict_opt;
+      bool const needs_mapping      = !keys_only && !do_dict_opt;
+      // Only the two-kernel path passes per-row group ids and representatives through global
+      // memory. Both single-kernel paths extract directly from shared memory.
+      rmm::device_uvector<uint8_t> mapping_index(needs_mapping ? num_rows : 0, stream, mr);
       rmm::device_uvector<SizeType> block_cardinality(
-        do_dict_opt ? 0 : preagg_grid_size, stream, mr);
-      // Stores one representative input row for each block-local group (non-dict path only).
-      // The dict kernel tracks rep_rows per group in shared memory instead.
+        needs_mapping ? preagg_grid_size : 0, stream, mr);
       rmm::device_uvector<SizeType> rep_rows(
-        do_dict_opt ? 0 : static_cast<std::size_t>(preagg_grid_size) * cardinality_threshold,
+        needs_mapping ? static_cast<std::size_t>(preagg_grid_size) * cardinality_threshold : 0,
         stream,
         mr);
-      // Records whether any block exceeded the preaggregation cardinality threshold.
-      rmm::device_scalar<SizeType> spilled_flag = zeroed_device_scalar<SizeType>(stream, mr);
 
-      SizeType const shared_memory_hash_map_capacity = 2 * cardinality_threshold;
-      if (!do_dict_opt) {
+      auto const allocate_output = [&](SizeType groups_per_block) {
+        SizeType const capacity = preagg_grid_size * groups_per_block;
+        output = groupby::make_output_table(key_column_types_,
+                                            output_agg_column_types_,
+                                            keys_only ? std::min(num_rows, capacity) : capacity,
+                                            stream,
+                                            mr);
+        return output->mutable_column_layout(stream, mr);
+      };
+      auto output_cols_owner =
+        extract_in_mapping ? allocate_output(cardinality_threshold) : nullptr;
+
+      auto const launch_mapping = [&](SizeType* spilled_ptr, SizeType* output_count_ptr) {
         SizeType num_rows_arg    = num_rows;
         SizeType tile_rows_arg   = tile_rows_;
         SizeType tile_bytes_arg  = static_cast<SizeType>(mapping_layout.tile_buffer_bytes);
@@ -658,18 +645,31 @@ OperatorState LocalGroupbyOperator::execute(std::unique_ptr<Table> input,
         SizeType* block_card_ptr = block_cardinality.data();
         SizeType* rep_rows_ptr   = rep_rows.data();
         SizeType threshold_arg   = cardinality_threshold;
-        SizeType capacity_arg    = shared_memory_hash_map_capacity;
-        SizeType* spilled_ptr    = spilled_flag.data();
-        void* args[]             = {&mapping_layout.cols,
-                                    &num_rows_arg,
-                                    &tile_rows_arg,
-                                    &tile_bytes_arg,
-                                    &mapping_ptr,
-                                    &block_card_ptr,
-                                    &rep_rows_ptr,
-                                    &threshold_arg,
-                                    &capacity_arg,
-                                    &spilled_ptr};
+        SizeType capacity_arg    = 2 * cardinality_threshold;
+        void* const* output_cols = extract_in_mapping ? output_cols_owner->data() : nullptr;
+        std::array<void*, 10> args;
+        if (extract_in_mapping) {
+          args = {&mapping_layout.cols,
+                  &num_rows_arg,
+                  &tile_rows_arg,
+                  &tile_bytes_arg,
+                  &output_cols,
+                  &output_count_ptr,
+                  &threshold_arg,
+                  &capacity_arg,
+                  &spilled_ptr};
+        } else {
+          args = {&mapping_layout.cols,
+                  &num_rows_arg,
+                  &tile_rows_arg,
+                  &tile_bytes_arg,
+                  &mapping_ptr,
+                  &block_card_ptr,
+                  &rep_rows_ptr,
+                  &threshold_arg,
+                  &capacity_arg,
+                  &spilled_ptr};
+        }
         unsigned int const mapping_shared_bytes = static_cast<unsigned int>(
           static_cast<std::size_t>(mapping_dynamic_shared_mem_bytes(cardinality_threshold)) +
           mapping_layout.tile_buffer_bytes);
@@ -682,34 +682,50 @@ OperatorState LocalGroupbyOperator::execute(std::unique_ptr<Table> input,
                                          1,
                                          mapping_shared_bytes,
                                          stream.get(),
-                                         args,
+                                         args.data(),
                                          nullptr));
+      };
+
+      struct PreaggResult {
+        SizeType spilled;
+        SizeType output_count;
+      };
+      PreaggResult result{};
+      if (extract_in_mapping) {
+        // Direct extraction produces both values in one kernel. Read them back together.
+        auto device_result = zeroed_device_scalar<PreaggResult>(stream, mr);
+        launch_mapping(&device_result.data()->spilled, &device_result.data()->output_count);
+        result = device_result.value(stream);
+      } else if (needs_mapping) {
+        auto spilled_flag = zeroed_device_scalar<SizeType>(stream, mr);
+        launch_mapping(spilled_flag.data(), nullptr);
+        result.spilled = spilled_flag.value(stream);
       }
 
-      if (do_dict_opt || spilled_flag.value(stream) == 0) {
-        SizeType const max_preagg_rows = preagg_grid_size * reserved_agg_locations;
-        output                         = groupby::make_output_table(
-          key_column_types_, output_agg_column_types_, max_preagg_rows, stream, mr);
-        auto const output_cols_owner              = output->mutable_column_layout(stream, mr);
-        void* const* output_cols                  = output_cols_owner->data();
-        rmm::device_scalar<SizeType> output_count = zeroed_device_scalar<SizeType>(stream, mr);
+      if (result.spilled != 0) {
+        // Other blocks may already have emitted keys. Retry the entire chunk in the fallback.
+        if (extract_in_mapping) { output.reset(); }
+      } else {
+        if (!extract_in_mapping) {
+          output_cols_owner          = allocate_output(reserved_agg_locations);
+          void* const* output_cols   = output_cols_owner->data();
+          auto output_count          = zeroed_device_scalar<SizeType>(stream, mr);
+          SizeType* output_count_ptr = output_count.data();
 
-        // For the dict path, dynamic shared memory also holds rep_rows (one SizeType per group).
-        std::size_t const dict_active_overhead =
-          do_dict_opt ? static_cast<std::size_t>(dict_cardinality) * sizeof(SizeType) : 0;
-        std::size_t const agg_tile_buffer_bytes =
-          do_dict_opt ? union_layout.tile_buffer_bytes : aggregate_layout.tile_buffer_bytes;
-        unsigned int const aggregate_shared_bytes = static_cast<unsigned int>(
-          static_cast<std::size_t>(reserved_agg_locations) * agg_state_stride +
-          agg_tile_buffer_bytes + dict_active_overhead);
-        {
+          // For the dict path, dynamic shared memory also holds rep_rows (one SizeType per group).
+          std::size_t const dict_active_overhead =
+            do_dict_opt ? static_cast<std::size_t>(dict_cardinality) * sizeof(SizeType) : 0;
+          std::size_t const agg_tile_buffer_bytes =
+            do_dict_opt ? union_layout.tile_buffer_bytes : aggregate_layout.tile_buffer_bytes;
+          unsigned int const aggregate_shared_bytes = static_cast<unsigned int>(
+            static_cast<std::size_t>(reserved_agg_locations) * agg_state_stride +
+            agg_tile_buffer_bytes + dict_active_overhead);
           SizeType num_rows_arg          = num_rows;
           SizeType tile_rows_arg         = tile_rows_;
           SizeType tile_bytes_arg        = static_cast<SizeType>(agg_tile_buffer_bytes);
           uint8_t const* mapping_ptr     = mapping_index.data();
           SizeType const* block_card_ptr = block_cardinality.data();
           SizeType const* rep_rows_ptr   = rep_rows.data();
-          SizeType* output_count_ptr     = output_count.data();
           SizeType state_size_arg        = agg_state_stride;
           SizeType threshold_arg         = cardinality_threshold;
           SizeType max_locations_arg     = reserved_agg_locations;
@@ -754,17 +770,17 @@ OperatorState LocalGroupbyOperator::execute(std::unique_ptr<Table> input,
                                            stream.get(),
                                            args.data(),
                                            nullptr));
+          result.output_count = output_count.value(stream);
         }
 
-        SizeType const preagg_count = output_count.value(stream);
-        if (preagg_count == 0) {
+        if (result.output_count == 0) {
           output =
             groupby::make_output_table(key_column_types_, output_agg_column_types_, 0, stream, mr);
           return OperatorState::finished;
         }
 
-        rebuild_table_row_count(output, preagg_count);
-        fixup_string_varlen(preagg_count, num_rows);
+        rebuild_table_row_count(output, result.output_count);
+        fixup_string_varlen(result.output_count, num_rows);
         stream.sync();
         return OperatorState::finished;
       }

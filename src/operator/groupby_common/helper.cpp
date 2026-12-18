@@ -10,6 +10,7 @@
 #include <dbcompiler/table/column.hpp>
 #include <dbcompiler/utilities/helper.hpp>
 
+#include <algorithm>
 #include <cstddef>
 #include <utility>
 #include <vector>
@@ -18,10 +19,28 @@ namespace dbcompiler::groupby {
 
 namespace {
 
-[[noreturn]] void throw_key_mapping_error(std::string const& operator_name, char const* reason)
+[[noreturn]] void throw_key_mapping_error(std::string const& operator_name,
+                                          std::string const& reason)
 { throw LogicError{operator_name + ": " + reason}; }
 
 }  // namespace
+
+void validate_key_mapping(std::vector<SizeType> const& key_input_column_indices,
+                          std::vector<DataType> const& key_column_types,
+                          std::string const& operator_name)
+{
+  if (key_input_column_indices.size() != key_column_types.size()) {
+    throw_key_mapping_error(operator_name,
+                            "key_input_column_indices size must match key column count");
+  }
+  for (auto key = key_input_column_indices.begin(); key != key_input_column_indices.end(); ++key) {
+    if (*key == no_key_input_column) { continue; }
+    if (std::find(key_input_column_indices.begin(), key, *key) != key) {
+      throw_key_mapping_error(operator_name,
+                              "duplicate group-by key column index " + std::to_string(*key));
+    }
+  }
+}
 
 void validate_key_input_column_indices(std::vector<SizeType> const& key_input_column_indices,
                                        std::vector<DataType> const& key_column_types,
@@ -82,6 +101,8 @@ std::unique_ptr<rmm::device_buffer> alloc_init_agg_states(CUfunction init_kernel
                                                           cuda::stream_ref stream,
                                                           rmm::device_async_resource_ref mr)
 {
+  if (agg_state_size == 0) { return std::make_unique<rmm::device_buffer>(); }
+  DBCOMPILER_EXPECTS(init_kernel != nullptr, "Nonempty aggregate states require an init kernel");
   auto agg_states = std::make_unique<rmm::device_buffer>(
     static_cast<std::size_t>(capacity) * agg_state_size, stream, mr);
 

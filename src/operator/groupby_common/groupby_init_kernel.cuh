@@ -35,7 +35,9 @@ extern "C" __global__ void groupby_init_kernel(void* slot_storage,
     std::byte* slot_base = slot_bytes + slot_idx * slot_stride;
 #if KV_TOGETHER
     *reinterpret_cast<uint64_t*>(slot_base) = global_groupby_internal::packed_key_sentinel;
-    aggregate_init(slot_base + global_groupby_internal::packed_state_offset);
+    if (agg_state_size != 0) {
+      aggregate_init(slot_base + global_groupby_internal::packed_state_offset);
+    }
 #else
     aggregate_init(slot_base);
 #endif

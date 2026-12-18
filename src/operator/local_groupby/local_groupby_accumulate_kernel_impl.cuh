@@ -122,33 +122,27 @@ extern "C" __global__ void local_groupby_accumulate_kernel(__grid_constant__ con
         cuda::atomic_ref<hash_map::Slot, cuda::thread_scope_device> atomic_slot(slots[slot_idx]);
         hash_map::Slot expected = hash_map::empty_slot;
         if (atomic_slot.compare_exchange_strong(expected, new_slot, cuda::memory_order_relaxed)) {
-          // CAS won: this row inserted a new key. The slot index also selects the group's aggregate
-          // state, so update that state before moving on.
           ++thread_group_count;
-          aggregate_update(states + static_cast<std::size_t>(slot_idx) * agg_state_size,
-                           &cols,
-                           tile_buffer,
-                           local_row,
-                           global_row);
           break;
         }
 
         // CAS lost because the slot was already occupied. compare_exchange_strong wrote the slot's
-        // observed value into `expected`. If it represents the same key, update the aggregate
-        // state owned by that slot; otherwise this is a collision and we keep probing.
+        // observed value into `expected`. Stop probing only if it represents the same key.
         if (expected.hash_value == hash16 &&
             row_equal(&cols, tile_buffer, local_row, global_row, &cols, expected.row_idx)) {
-          aggregate_update(states + static_cast<std::size_t>(slot_idx) * agg_state_size,
-                           &cols,
-                           tile_buffer,
-                           local_row,
-                           global_row);
           break;
         }
 
         // Different key in this slot: continue linear probing until we find the key or an empty
         // slot.
         slot_idx = (slot_idx + 1) % capacity;
+      }
+      if (agg_state_size != 0) {
+        aggregate_update(states + static_cast<std::size_t>(slot_idx) * agg_state_size,
+                         &cols,
+                         tile_buffer,
+                         local_row,
+                         global_row);
       }
     }
     __syncthreads();  // finish reading the tile buffer before the next tile reuses it

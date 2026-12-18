@@ -901,7 +901,8 @@ LocalGroupbyBlueprint::LocalGroupbyBlueprint(LocalGroupbyBitcode bitcode,
                                                         std::move(bitcode.extract_source),
                                                         std::move(bitcode.filter_source),
                                                         use_preagg,
-                                                        use_dict_preagg);
+                                                        use_dict_preagg,
+                                                        /*keys_only=*/state_size_ == 0);
   } else {
     code_ = std::make_unique<LocalGroupbyCodeContainer>(std::move(bitcode.hasher_source),
                                                         std::move(bitcode.comparator_source),
@@ -909,7 +910,8 @@ LocalGroupbyBlueprint::LocalGroupbyBlueprint(LocalGroupbyBitcode bitcode,
                                                         std::move(bitcode.update_source),
                                                         std::move(bitcode.extract_source),
                                                         use_preagg,
-                                                        use_dict_preagg);
+                                                        use_dict_preagg,
+                                                        /*keys_only=*/state_size_ == 0);
   }
 }
 

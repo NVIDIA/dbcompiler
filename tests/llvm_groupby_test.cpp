@@ -31,6 +31,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <map>
 #include <memory>
@@ -440,6 +441,106 @@ TEST_F(LlvmGroupbyTest, RunAggregationEmitsOnlyConsumedFragments)
   EXPECT_EQ(run.key_column_types, hash.key_column_types);
   EXPECT_EQ(run.final_column_types, hash.final_column_types);
   EXPECT_EQ(run.state_size, hash.state_size);
+}
+
+TEST_F(LlvmGroupbyTest, KeyOnlyPreaggEmitsOneRepresentativePerBlockAfterFiltering)
+{
+  using namespace dbcompiler;
+  // Two blocks each see both qualifying keys. The fourth dictionary entry is never referenced.
+  constexpr SizeType num_rows = 25600;
+  std::vector<SizeType> codes(num_rows);
+  for (SizeType row_idx = 0; row_idx < num_rows; ++row_idx) {
+    codes[row_idx] = row_idx % 3;
+  }
+  auto const make_input = [&](std::vector<int32_t> const& dictionary) {
+    return dbcompiler::test::single_col_table(
+      dbcompiler::test::make_dict_for_bitpack_int32_column(dictionary, codes, stream(), mr()));
+  };
+  auto key = std::make_shared<ColumnRefExpression>(0u, DataType{DataType::INT32});
+  BinaryExpression const predicate{
+    BinaryOperator::LESS, key, std::make_shared<LiteralExpression>(30)};
+  for (bool use_dict_preagg : {false, true}) {
+    SCOPED_TRACE(use_dict_preagg);
+    std::unique_ptr<Table> input = make_input({20, 10, 30, 0});
+    LocalGroupbyBitcode bitcode =
+      emit_local_groupby(&predicate, {key}, {}, input->column_descriptors(), {0}, {});
+    ASSERT_EQ(bitcode.state_size, 0u);
+    ASSERT_TRUE(bitcode.partial_column_types.empty());
+    LocalGroupbyCodeContainer code{std::move(bitcode.hasher_source),
+                                   std::move(bitcode.comparator_source),
+                                   std::move(bitcode.init_source),
+                                   std::move(bitcode.update_source),
+                                   std::move(bitcode.extract_source),
+                                   std::move(bitcode.filter_source),
+                                   /*use_preagg=*/true,
+                                   use_dict_preagg,
+                                   /*keys_only=*/true};
+    dbcompiler::test::compile(code);
+    EXPECT_EQ(code.init_kernel(), nullptr);
+    EXPECT_NE(code.preagg_mapping_kernel(), nullptr);
+    EXPECT_EQ(code.preagg_aggregate_kernel(), nullptr);
+    LocalGroupbyOperator op(&code,
+                            bitcode.state_size,
+                            bitcode.key_input_column_indices,
+                            bitcode.key_column_types,
+                            bitcode.partial_column_types,
+                            /*tile_rows=*/128);
+    std::unique_ptr<Table> output;
+    op.execute(std::move(input), output, stream(), mr());
+    ASSERT_EQ(output->num_columns(), 1u);
+    ASSERT_EQ(output->num_rows(), 4u);
+    std::vector<int32_t> keys =
+      read_column<int32_t>(output->column(0), output->num_rows(), stream());
+    std::sort(keys.begin(), keys.end());
+    EXPECT_EQ(keys, (std::vector<int32_t>{10, 10, 20, 20}));
+
+    op.execute(make_input({30, 40, 50, 0}), output, stream(), mr());
+    ASSERT_EQ(output->num_columns(), 1u);
+    EXPECT_EQ(output->num_rows(), 0u);
+  }
+}
+
+TEST_F(LlvmGroupbyTest, KeyOnlyPreaggSpillDiscardsOtherBlocksOutput)
+{
+  using namespace dbcompiler;
+  // Alternating tiles go to different blocks. One sees a single key and can emit it, while
+  // the other overflows shared memory. The fallback must return just one copy of every key.
+  constexpr SizeType tile_rows = 128;
+  constexpr SizeType num_rows  = 25600;
+  std::vector<int32_t> keys(num_rows, 0);
+  int32_t next_key = 0;
+  for (SizeType row_idx = 0; row_idx < num_rows; ++row_idx) {
+    if ((row_idx / tile_rows) % 2 == 0) { keys[row_idx] = next_key++; }
+  }
+  std::unique_ptr<Table> input = dbcompiler::test::make_int32_table(keys, stream());
+  auto key = std::make_shared<ColumnRefExpression>(0u, DataType{DataType::INT32});
+  LocalGroupbyBitcode bitcode =
+    emit_local_groupby(nullptr, {key}, {}, input->column_descriptors(), {}, {});
+  LocalGroupbyCodeContainer code{std::move(bitcode.hasher_source),
+                                 std::move(bitcode.comparator_source),
+                                 std::move(bitcode.init_source),
+                                 std::move(bitcode.update_source),
+                                 std::move(bitcode.extract_source),
+                                 /*use_preagg=*/true,
+                                 /*use_dict_preagg=*/false,
+                                 /*keys_only=*/true};
+  dbcompiler::test::compile(code);
+  LocalGroupbyOperator op(&code,
+                          bitcode.state_size,
+                          bitcode.key_input_column_indices,
+                          bitcode.key_column_types,
+                          bitcode.partial_column_types,
+                          tile_rows);
+  std::unique_ptr<Table> output;
+  op.execute(std::move(input), output, stream(), mr());
+  ASSERT_EQ(output->num_columns(), 1u);
+  ASSERT_EQ(output->num_rows(), num_rows / 2);
+  std::vector<int32_t> result =
+    read_column<int32_t>(output->column(0), output->num_rows(), stream());
+  std::sort(result.begin(), result.end());
+  for (int32_t expected = 0; expected < next_key; ++expected) {
+    ASSERT_EQ(result[expected], expected);
+  }
 }
 
 // Dense, nothing staged: every column read from global memory at global_idx.

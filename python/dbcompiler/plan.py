@@ -959,6 +959,9 @@ class AggregationNode(PlanNode):
     """Aggregation over an input plan node, with optional group-by keys and fused predicate.
 
     ``HASH`` is the default and performs complete aggregation within an instance.
+    With ``HASH``, pass ``aggregates=[]`` to return only distinct key tuples.
+    Each input column can appear only once as a direct key. Derived key expressions
+    may read the same input column.
     ``RLE_RUN`` emits one SUM/COUNT/MIN/MAX value per run and may repeat keys.
     A consumer must merge partial values before treating them as complete groups.
     RLE run AVG is not implemented.

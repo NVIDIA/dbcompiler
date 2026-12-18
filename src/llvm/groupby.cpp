@@ -90,6 +90,11 @@ void emit_groupby_aggregate_update(llvm::Module& module,
 
   auto* entry = llvm::BasicBlock::Create(context, "entry", func);
   llvm::IRBuilder<> builder{entry};
+  // A key-only groupby needs only the run value. Never walk the logical rows of an RLE run.
+  if (layout.partials.empty()) {
+    builder.CreateRetVoid();
+    return;
+  }
   auto const emit_update = [&](DualIndexAccess const& access) {
     llvm::Value* one = llvm::ConstantInt::get(i64_ty, 1);
     for (SizeType idx = 0; idx < static_cast<SizeType>(layout.partials.size()); ++idx) {
@@ -290,6 +295,7 @@ std::vector<GroupbyKey> groupby_keys_from_expressions(
   std::vector<std::shared_ptr<Expression const>> const& keys)
 {
   DBCOMPILER_EXPECTS(!keys.empty(), "groupby requires at least one key");
+  validate_groupby_key_references(keys);
   std::vector<GroupbyKey> result;
   result.reserve(keys.size());
   for (std::shared_ptr<Expression const> const& key : keys) {
@@ -1033,8 +1039,10 @@ GlobalGroupbyBitcode emit_groupby_fragments(
         });
       result.has_row_pack = true;
     }
-    result.init_source = emit_symbol_module(
-      "aggregate_init", {}, [&](llvm::Module& module) { emit_aggregate_init(module, layout); });
+    if (layout.state_size_bytes != 0) {
+      result.init_source = emit_symbol_module(
+        "aggregate_init", {}, [&](llvm::Module& module) { emit_aggregate_init(module, layout); });
+    }
     if (use_rle_groupby) {
       SlotMap const slots = make_slot_map(input_columns);
       unsigned int const run_ends_slot =

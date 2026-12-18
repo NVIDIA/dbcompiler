@@ -82,15 +82,16 @@ extern "C" __global__ void global_groupby_extract_kernel(hash_map::Slot const* s
       SizeType const output_row_idx = block_offset + thread_prefix;
 
 #if KV_TOGETHER
-      void const* state =
-        slot_bytes + slot_idx * slot_stride + global_groupby_internal::packed_state_offset;
-
       uint64_t const packed_key =
         slot_idx == capacity ? global_groupby_internal::packed_key_sentinel : slot.packed_key;
       row_unpack(packed_key, output_cols, output_row_idx);
-      aggregate_extract(nullptr, 0u, state, output_cols, output_row_idx, 0u);
+      if (agg_state_size != 0) {
+        void const* state =
+          slot_bytes + slot_idx * slot_stride + global_groupby_internal::packed_state_offset;
+        aggregate_extract(nullptr, 0u, state, output_cols, output_row_idx, 0u);
+      }
 #else
-      void const* state = slot_bytes + static_cast<std::size_t>(slot_idx) * agg_state_size;
+      void const* state = agg_state_size == 0 ? nullptr : slot_bytes + slot_idx * agg_state_size;
       aggregate_extract(&chunk_layouts[slot.chunk_idx],
                         slot.row_idx,
                         state,

@@ -263,29 +263,33 @@ class BinaryExpression : public Expression {
   /**
    * @brief Type-checks operands and returns the operator's result type.
    *
-   * Arithmetic accepts INT32 / INT64 / DECIMAL64. INT32 and INT64 return the operand type.
-   * DECIMAL64 derives a result scale per op: ADD/SUB require matching scales and preserve them; MUL
-   * sums the operand scales; DIV subtracts them (result scale = lhs_scale - rhs_scale) and
-   * truncates toward zero -- both computed in int64 and checked to fit the int32 scale slot.
+   * Arithmetic accepts INT32, INT64, DECIMAL64, DECIMAL128, and FLOAT64 and preserves the
+   * operand type ID. FLOAT64 division by zero follows IEEE rules for infinities and NaNs.
+   * For both decimal widths, ADD and SUB require matching scales and preserve the scale.
+   * MUL adds the scales. DIV subtracts the right scale from the left and truncates toward zero.
    *
-   * Comparison additionally accepts DATE and returns BOOL; equality and inequality also accept
-   * STRING. DECIMAL64 comparison requires matching scales.
+   * Comparisons accept the arithmetic types and DATE and return BOOL. Equality and inequality
+   * also accept STRING. Decimal comparisons require matching scales.
    *
    * STARTS_WITH and ENDS_WITH require two STRING operands. The constructor additionally
    * requires the right child to be a literal, which cannot be determined from its `DataType`.
    *
-   * Logical AND/OR returns BOOL and requires BOOL operands.
+   * Logical AND/OR returns BOOL and requires non-nullable BOOL operands.
    *
-   * In every category both operands must be non-nullable and share the same `type_id`. Throws
-   * LogicError on type / scale mismatch or scale overflow, and NotImplementedError when the operand
-   * type is well-formed but not supported yet.
+   * Both operands must have the same type ID. Only FLOAT64 arithmetic and comparisons accept
+   * nullable operands and return a nullable result if either operand is nullable. Comparisons
+   * with NaN return false except for NOT_EQUAL.
+   *
+   * @throw LogicError for mismatched operand types, incompatible scales, or scale overflow.
+   * @throw NotImplementedError for unsupported operand types or nullability.
    */
   [[nodiscard]] static DataType result_type(BinaryOperator op, DataType lhs_type, DataType rhs_type)
   {
     DataType::TypeId const lhs_id = lhs_type.type_id();
     DataType::TypeId const rhs_id = rhs_type.type_id();
-    DBCOMPILER_EXPECTS(!lhs_type.nullable() && !rhs_type.nullable(),
-                       "BinaryExpression currently does not support nullable operands",
+    bool const nullable           = lhs_type.nullable() || rhs_type.nullable();
+    DBCOMPILER_EXPECTS(!nullable || (lhs_id == DataType::FLOAT64 && rhs_id == DataType::FLOAT64),
+                       "Only FLOAT64 arithmetic and comparisons support nullable operands",
                        NotImplementedError);
     switch (op) {
       case BinaryOperator::LOGICAL_AND:
@@ -300,27 +304,26 @@ class BinaryExpression : public Expression {
         DBCOMPILER_EXPECTS(lhs_id == rhs_id,
                            "BinaryExpression arithmetic requires matching operand types");
         DBCOMPILER_EXPECTS(
-          lhs_id == DataType::INT32 || lhs_id == DataType::INT64 || lhs_id == DataType::DECIMAL64,
-          "v1 BinaryExpression arithmetic only supports "
-          "INT32 / INT64 / DECIMAL64 operands",
+          lhs_id == DataType::INT32 || lhs_id == DataType::INT64 || lhs_id == DataType::DECIMAL64 ||
+            lhs_id == DataType::FLOAT64 || lhs_id == DataType::DECIMAL128,
+          "BinaryExpression arithmetic supports INT32, INT64, DECIMAL64, DECIMAL128, and FLOAT64",
           NotImplementedError);
-        if (lhs_id == DataType::DECIMAL64) {
+        if (lhs_id == DataType::DECIMAL64 || lhs_id == DataType::DECIMAL128) {
           int32_t const lhs_scale = lhs_type.scale();
           int32_t const rhs_scale = rhs_type.scale();
           switch (op) {
             case BinaryOperator::ADD:
             case BinaryOperator::SUB:
               DBCOMPILER_EXPECTS(lhs_scale == rhs_scale,
-                                 "BinaryExpression ADD/SUB on DECIMAL64 requires matching scales; "
-                                 "callers must rescale explicitly (no implicit promotion in v1)");
-              return DataType{DataType::DECIMAL64, lhs_scale};
+                                 "Decimal ADD/SUB requires matching scales. Rescale explicitly.");
+              return DataType{lhs_id, lhs_scale};
             case BinaryOperator::MUL: {
               // Compute in int64 so signed-int overflow can't happen during the add, then
               // validate the result fits back into the int32 scale slot on DataType.
               int64_t const result_scale = int64_t{lhs_scale} + int64_t{rhs_scale};
               DBCOMPILER_EXPECTS(result_scale >= INT32_MIN && result_scale <= INT32_MAX,
-                                 "DECIMAL64 MUL result scale overflows int32");
-              return DataType{DataType::DECIMAL64, static_cast<int32_t>(result_scale)};
+                                 "Decimal MUL result scale overflows int32");
+              return DataType{lhs_id, static_cast<int32_t>(result_scale)};
             }
             case BinaryOperator::DIV: {
               // Raw integer sdiv: result scale = lhs_scale - rhs_scale, truncated toward zero
@@ -331,13 +334,13 @@ class BinaryExpression : public Expression {
               // numerator's scale.
               int64_t const result_scale = int64_t{lhs_scale} - int64_t{rhs_scale};
               DBCOMPILER_EXPECTS(result_scale >= INT32_MIN && result_scale <= INT32_MAX,
-                                 "DECIMAL64 DIV result scale overflows int32");
-              return DataType{DataType::DECIMAL64, static_cast<int32_t>(result_scale)};
+                                 "Decimal DIV result scale overflows int32");
+              return DataType{lhs_id, static_cast<int32_t>(result_scale)};
             }
             default: break;  // unreachable
           }
         }
-        return lhs_type;
+        return lhs_type.with_nullability(nullable);
       }
       case BinaryOperator::EQUAL:
       case BinaryOperator::NOT_EQUAL:
@@ -345,15 +348,16 @@ class BinaryExpression : public Expression {
                            "BinaryExpression comparison requires matching operand types");
         DBCOMPILER_EXPECTS(lhs_id == DataType::INT32 || lhs_id == DataType::INT64 ||
                              lhs_id == DataType::DATE || lhs_id == DataType::DECIMAL64 ||
+                             lhs_id == DataType::DECIMAL128 || lhs_id == DataType::FLOAT64 ||
                              lhs_id == DataType::STRING,
-                           "v1 BinaryExpression comparison only supports "
-                           "INT32 / INT64 / DATE / DECIMAL64 / STRING",
+                           "BinaryExpression equality and inequality support INT32, INT64, "
+                           "DATE, DECIMAL64, DECIMAL128, FLOAT64, and STRING",
                            NotImplementedError);
-        if (lhs_id == DataType::DECIMAL64) {
+        if (lhs_id == DataType::DECIMAL64 || lhs_id == DataType::DECIMAL128) {
           DBCOMPILER_EXPECTS(lhs_type.scale() == rhs_type.scale(),
-                             "BinaryExpression comparison on DECIMAL64 requires matching scales");
+                             "Decimal comparison requires matching scales");
         }
-        return DataType{DataType::BOOL};
+        return DataType{DataType::BOOL, nullable};
       case BinaryOperator::GREATER:
       case BinaryOperator::LESS:
       case BinaryOperator::GREATER_EQUAL:
@@ -361,15 +365,16 @@ class BinaryExpression : public Expression {
         DBCOMPILER_EXPECTS(lhs_id == rhs_id,
                            "BinaryExpression comparison requires matching operand types");
         DBCOMPILER_EXPECTS(lhs_id == DataType::INT32 || lhs_id == DataType::INT64 ||
-                             lhs_id == DataType::DATE || lhs_id == DataType::DECIMAL64,
-                           "ordered BinaryExpression comparison only supports "
-                           "INT32 / INT64 / DATE / DECIMAL64",
+                             lhs_id == DataType::DATE || lhs_id == DataType::DECIMAL64 ||
+                             lhs_id == DataType::DECIMAL128 || lhs_id == DataType::FLOAT64,
+                           "Ordered BinaryExpression comparisons support INT32, INT64, DATE, "
+                           "DECIMAL64, DECIMAL128, and FLOAT64",
                            NotImplementedError);
-        if (lhs_id == DataType::DECIMAL64) {
+        if (lhs_id == DataType::DECIMAL64 || lhs_id == DataType::DECIMAL128) {
           DBCOMPILER_EXPECTS(lhs_type.scale() == rhs_type.scale(),
-                             "BinaryExpression comparison on DECIMAL64 requires matching scales");
+                             "Decimal comparison requires matching scales");
         }
-        return DataType{DataType::BOOL};
+        return DataType{DataType::BOOL, nullable};
       case BinaryOperator::STARTS_WITH:
       case BinaryOperator::ENDS_WITH: {
         DBCOMPILER_EXPECTS(lhs_id == DataType::STRING && rhs_id == DataType::STRING,
@@ -387,13 +392,10 @@ class BinaryExpression : public Expression {
 };
 
 /**
- * @brief Converts an integer-like expression to a non-nullable DECIMAL64 target type.
+ * @brief Converts an expression between supported numeric types.
  *
- * INT32 and INT64 inputs have an implicit source scale of zero. A DECIMAL64 input retains its
- * represented value while changing scale. Increasing scale multiplies the raw signed integer by
- * a power of ten; decreasing scale divides it with truncation toward zero. Scale changes are
- * limited to 18 decimal places so their power-of-ten factor fits in signed int64. Runtime overflow
- * during an upscale has the same unchecked signed-i64 behavior as DECIMAL64 arithmetic.
+ * Increasing a decimal scale multiplies the stored integer by a power of ten without checking
+ * for value overflow. Decreasing the scale divides by a power of ten and truncates toward zero.
  *
  * @throw LogicError if the child is null.
  */
@@ -413,31 +415,58 @@ class CastExpression : public Expression {
   /**
    * @brief Type-checks a cast and returns its result type.
    *
-   * The source and target must be non-nullable. The target must be DECIMAL64, and the source must
-   * be INT32, INT64, or DECIMAL64. INT32 and INT64 have an implicit scale of zero. The change from
-   * the source scale to the target scale must be between -18 and 18 decimal places, inclusive.
+   * INT64 accepts INT32 or INT64. DECIMAL64 accepts either integer type or DECIMAL64.
+   * DECIMAL128 accepts either integer or decimal width. Integers have scale zero. Decimal
+   * conversions may change the scale by at most 18 places in either direction.
    *
-   * @throw NotImplementedError if either type is nullable or its type is unsupported.
-   * @throw LogicError if the requested scale change is outside the supported range.
+   * FLOAT64 accepts FLOAT64 or either decimal width with a scale from 0 to 18. A decimal is
+   * rounded once to the nearest FLOAT64.
+   * Only FLOAT64 to FLOAT64 permits nullable types. The result is nullable if either the source
+   * or the requested target is nullable.
+   *
+   * @throw NotImplementedError for unsupported conversions or nullability.
+   * @throw LogicError if the source scale or scale change is outside the supported range.
    */
   [[nodiscard]] static DataType result_type(DataType source_type, DataType target_type)
   {
-    DBCOMPILER_EXPECTS(!source_type.nullable() && !target_type.nullable(),
-                       "CastExpression currently does not support nullable types",
-                       NotImplementedError);
-    DBCOMPILER_EXPECTS(target_type.type_id() == DataType::DECIMAL64,
-                       "CastExpression currently supports only DECIMAL64 targets",
+    bool const nullable = source_type.nullable() || target_type.nullable();
+    DBCOMPILER_EXPECTS(!nullable || (source_type.type_id() == DataType::FLOAT64 &&
+                                     target_type.type_id() == DataType::FLOAT64),
+                       "CastExpression permits nullable types only for FLOAT64 to FLOAT64",
                        NotImplementedError);
     DataType::TypeId const source_type_id = source_type.type_id();
-    DBCOMPILER_EXPECTS(source_type_id == DataType::INT32 || source_type_id == DataType::INT64 ||
-                         source_type_id == DataType::DECIMAL64,
-                       "CastExpression to DECIMAL64 requires INT32, INT64, or DECIMAL64 input",
-                       NotImplementedError);
+    if (target_type.type_id() == DataType::FLOAT64) {
+      DBCOMPILER_EXPECTS(source_type_id == DataType::DECIMAL64 ||
+                           source_type_id == DataType::DECIMAL128 ||
+                           source_type_id == DataType::FLOAT64,
+                         "CastExpression to FLOAT64 requires decimal or FLOAT64 input",
+                         NotImplementedError);
+      DBCOMPILER_EXPECTS(source_type_id == DataType::FLOAT64 ||
+                           (source_type.scale() >= 0 && source_type.scale() <= 18),
+                         "CastExpression to FLOAT64 requires a decimal scale between 0 and 18");
+      return target_type.with_nullability(nullable);
+    }
+    if (target_type.type_id() == DataType::INT64 &&
+        (source_type_id == DataType::INT32 || source_type_id == DataType::INT64)) {
+      return target_type;
+    }
+    DBCOMPILER_EXPECTS(
+      target_type.type_id() == DataType::DECIMAL64 || target_type.type_id() == DataType::DECIMAL128,
+      "CastExpression requires INT32 or INT64 input for INT64, or a decimal or FLOAT64 target",
+      NotImplementedError);
+    DBCOMPILER_EXPECTS(
+      source_type_id == DataType::INT32 || source_type_id == DataType::INT64 ||
+        (source_type_id == DataType::DECIMAL128 && target_type.type_id() == DataType::DECIMAL128) ||
+        source_type_id == DataType::DECIMAL64,
+      "Unsupported source type for decimal cast",
+      NotImplementedError);
     int32_t const source_scale =
-      source_type_id == DataType::DECIMAL64 ? source_type.scale() : int32_t{0};
+      (source_type_id == DataType::DECIMAL64 || source_type_id == DataType::DECIMAL128)
+        ? source_type.scale()
+        : int32_t{0};
     int64_t const scale_delta = int64_t{target_type.scale()} - int64_t{source_scale};
     DBCOMPILER_EXPECTS(scale_delta >= -18 && scale_delta <= 18,
-                       "CastExpression DECIMAL64 scale change must be between -18 and 18");
+                       "CastExpression decimal scale change must be between -18 and 18");
     return target_type;
   }
 

@@ -363,9 +363,10 @@ llvm::Value* DualIndexAccess::emit_column_data(llvm::IRBuilder<>& builder,
 llvm::Value* DualIndexAccess::load_column_data(llvm::IRBuilder<>& builder,
                                                ColumnRefExpression const& column_ref_expr) const
 {
-  DBCOMPILER_EXPECTS(!column_ref_expr.type().nullable(),
-                     "DualIndexAccess: nullable ColumnRefExpression loads are not supported",
-                     NotImplementedError);
+  DBCOMPILER_EXPECTS(
+    !column_ref_expr.type().nullable() || column_ref_expr.type().type_id() == DataType::FLOAT64,
+    "DualIndexAccess: nullable column loads require FLOAT64",
+    NotImplementedError);
 
   auto& context       = builder.getContext();
   llvm::Type* elem_ty = column_ref_expr.type().type_id() == DataType::BOOL

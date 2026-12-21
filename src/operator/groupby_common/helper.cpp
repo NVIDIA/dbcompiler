@@ -42,6 +42,19 @@ void validate_key_mapping(std::vector<SizeType> const& key_input_column_indices,
   }
 }
 
+void validate_state_alignment(SizeType agg_state_size,
+                              SizeType agg_state_alignment,
+                              std::string const& operator_name)
+{
+  if (agg_state_alignment != 8 && agg_state_alignment != 16) {
+    throw LogicError{operator_name + ": agg_state_alignment must be 8 or 16"};
+  }
+  if (agg_state_alignment == 16 && agg_state_size % 16 != 0) {
+    throw LogicError{operator_name +
+                     ": a 16-byte aligned aggregate state needs a size that is a multiple of 16"};
+  }
+}
+
 void validate_key_input_column_indices(std::vector<SizeType> const& key_input_column_indices,
                                        std::vector<DataType> const& key_column_types,
                                        Table const& input,
@@ -98,11 +111,14 @@ std::unique_ptr<Table> make_output_table(std::vector<DataType> const& key_column
 std::unique_ptr<rmm::device_buffer> alloc_init_agg_states(CUfunction init_kernel,
                                                           SizeType capacity,
                                                           SizeType agg_state_size,
+                                                          SizeType agg_state_alignment,
                                                           cuda::stream_ref stream,
                                                           rmm::device_async_resource_ref mr)
 {
   if (agg_state_size == 0) { return std::make_unique<rmm::device_buffer>(); }
   DBCOMPILER_EXPECTS(init_kernel != nullptr, "Nonempty aggregate states require an init kernel");
+  // Device allocations are aligned to at least 16 bytes, so the stride alone keeps every state on
+  // its alignment.
   auto agg_states = std::make_unique<rmm::device_buffer>(
     static_cast<std::size_t>(capacity) * agg_state_size, stream, mr);
 
@@ -113,7 +129,8 @@ std::unique_ptr<rmm::device_buffer> alloc_init_agg_states(CUfunction init_kernel
   void* agg_ptr                 = agg_states->data();
   SizeType capacity_arg         = capacity;
   SizeType state_size_arg       = agg_state_size;
-  void* args[]                  = {&agg_ptr, &capacity_arg, &state_size_arg};
+  SizeType state_alignment_arg  = agg_state_alignment;
+  void* args[]                  = {&agg_ptr, &capacity_arg, &state_size_arg, &state_alignment_arg};
   DBCOMPILER_CU_TRY(
     cuLaunchKernel(init_kernel, grid_size, 1, 1, block_size, 1, 1, 0, stream.get(), args, nullptr));
   return agg_states;

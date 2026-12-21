@@ -31,6 +31,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <numeric>
 #include <stdexcept>
@@ -52,6 +53,16 @@ int64_t read_int64_scalar(dbcompiler::Column const* column, cuda::stream_ref str
   int64_t host_value = 0;
   DBCOMPILER_CUDA_TRY(cudaMemcpyAsync(
     &host_value, column->data(), sizeof(int64_t), cudaMemcpyDeviceToHost, stream.get()));
+  stream.sync();
+  return host_value;
+}
+
+/// Copies the signed 128-bit scalar in row 0 of `column` back to the host.
+__int128 read_int128_scalar(dbcompiler::Column const* column, cuda::stream_ref stream)
+{
+  __int128 host_value = 0;
+  DBCOMPILER_CUDA_TRY(cudaMemcpyAsync(
+    &host_value, column->data(), sizeof(__int128), cudaMemcpyDeviceToHost, stream.get()));
   stream.sync();
   return host_value;
 }
@@ -900,6 +911,105 @@ TEST_F(ReduceTest, DecimalExtremaNvvmAcrossChunks)
   EXPECT_EQ(result->column(1)->type(), decimal_type);
   EXPECT_EQ(read_int64_scalar(result->column(0), stream()), int64_t{-12000});
   EXPECT_EQ(read_int64_scalar(result->column(1), stream()), int64_t{-420});
+}
+
+TEST_F(ReduceTest, Decimal128ExtremaNvvmAcrossChunks)
+{
+  // Raising the scale by 18 places moves every nonzero value beyond 64 bits, and the mixed signs
+  // put the answers in different high words. The comparison must therefore use both words.
+  constexpr int32_t wide_scale = 18;
+  dbcompiler::DataType const narrow_type{dbcompiler::DataType::DECIMAL64, /*scale=*/0};
+  dbcompiler::DataType const wide_type{dbcompiler::DataType::DECIMAL128, wide_scale};
+  auto revenue      = std::make_shared<dbcompiler::ColumnRefExpression>(0u, narrow_type);
+  auto wide_revenue = std::make_shared<dbcompiler::CastExpression>(revenue, wide_type);
+  std::vector<dbcompiler::AggregationNode::Aggregate> const aggregates{
+    {wide_revenue, dbcompiler::AggregationNode::AggregateFunction::MIN},
+    {wide_revenue, dbcompiler::AggregationNode::AggregateFunction::MAX}};
+
+  dbcompiler::ReduceBitcode bitcode = dbcompiler::emit_reduce(nullptr, aggregates, {{narrow_type}});
+  ASSERT_EQ(bitcode.output_column_types.size(), 2u);
+  EXPECT_EQ(bitcode.output_column_types[0], wide_type);
+  EXPECT_EQ(bitcode.output_column_types[1], wide_type);
+
+  dbcompiler::ReduceCodeContainer code{std::move(bitcode.aggregate_source)};
+  dbcompiler::test::compile(code);
+  dbcompiler::ReduceOperator reduce(
+    &code, bitcode.state_size, bitcode.output_column_types, stream(), mr());
+
+  std::vector<std::vector<int64_t>> const chunks{{-9000, 3000}, {-12000, 7000}, {420, -4200}};
+  std::unique_ptr<dbcompiler::Table> unused_output;
+  for (std::vector<int64_t> const& chunk : chunks) {
+    reduce.execute(dbcompiler::test::single_col_table(
+                     dbcompiler::test::make_decimal64_column(chunk, 0, stream())),
+                   unused_output,
+                   stream(),
+                   mr());
+  }
+  reduce.finalize(stream(), mr());
+  std::unique_ptr<dbcompiler::Table> result = reduce.release_result();
+
+  ASSERT_NE(result, nullptr);
+  ASSERT_EQ(result->num_rows(), 1u);
+  constexpr __int128 scale_factor = 1'000'000'000'000'000'000;
+  EXPECT_EQ(read_int128_scalar(result->column(0), stream()), -12000 * scale_factor);
+  EXPECT_EQ(read_int128_scalar(result->column(1), stream()), 7000 * scale_factor);
+}
+
+TEST_F(ReduceTest, Decimal128ExtremaStayAlignedBehindAnotherAggregate)
+{
+  // A 128-bit extremum must start on a 16-byte boundary. COUNT(*) is asked for first and would
+  // push the minimum onto an odd slot, and the five slots would put every second per-thread state
+  // on an odd slot as well. The layout moves both extrema to the front and pads the state to six
+  // slots. A value that ended up misaligned would fail the kernel with a misaligned-address error.
+  constexpr int32_t wide_scale = 18;
+  dbcompiler::DataType const narrow_type{dbcompiler::DataType::DECIMAL64, /*scale=*/0};
+  dbcompiler::DataType const wide_type{dbcompiler::DataType::DECIMAL128, wide_scale};
+  auto revenue      = std::make_shared<dbcompiler::ColumnRefExpression>(0u, narrow_type);
+  auto wide_revenue = std::make_shared<dbcompiler::CastExpression>(revenue, wide_type);
+  std::vector<dbcompiler::AggregationNode::Aggregate> const aggregates{
+    {nullptr, dbcompiler::AggregationNode::AggregateFunction::COUNT},
+    {wide_revenue, dbcompiler::AggregationNode::AggregateFunction::MIN},
+    {wide_revenue, dbcompiler::AggregationNode::AggregateFunction::MAX}};
+
+  dbcompiler::ReduceBitcode bitcode = dbcompiler::emit_reduce(nullptr, aggregates, {{narrow_type}});
+  ASSERT_EQ(bitcode.state_size, static_cast<dbcompiler::SizeType>(6 * sizeof(int64_t)));
+
+  dbcompiler::ReduceCodeContainer code{std::move(bitcode.aggregate_source)};
+  dbcompiler::test::compile(code);
+  dbcompiler::ReduceOperator reduce(
+    &code, bitcode.state_size, bitcode.output_column_types, stream(), mr());
+
+  // Enough rows that every thread of a block folds some into its own state.
+  constexpr int64_t rows_per_chunk = 5000;
+  int64_t num_rows                 = 0;
+  int64_t smallest                 = std::numeric_limits<int64_t>::max();
+  int64_t largest                  = std::numeric_limits<int64_t>::min();
+  std::unique_ptr<dbcompiler::Table> unused_output;
+  for (int64_t chunk_idx = 0; chunk_idx < 3; ++chunk_idx) {
+    std::vector<int64_t> chunk(rows_per_chunk);
+    for (int64_t row_idx = 0; row_idx < rows_per_chunk; ++row_idx) {
+      // Spread the values over both signs without sorting them.
+      int64_t const value = (row_idx * 7919 + chunk_idx * 104729) % 20011 - 10005;
+      chunk[row_idx]      = value;
+      smallest            = std::min(smallest, value);
+      largest             = std::max(largest, value);
+    }
+    num_rows += rows_per_chunk;
+    reduce.execute(dbcompiler::test::single_col_table(
+                     dbcompiler::test::make_decimal64_column(chunk, 0, stream())),
+                   unused_output,
+                   stream(),
+                   mr());
+  }
+  reduce.finalize(stream(), mr());
+  std::unique_ptr<dbcompiler::Table> result = reduce.release_result();
+
+  ASSERT_NE(result, nullptr);
+  ASSERT_EQ(result->num_rows(), 1u);
+  constexpr __int128 scale_factor = 1'000'000'000'000'000'000;
+  EXPECT_EQ(read_int64_scalar(result->column(0), stream()), num_rows);
+  EXPECT_EQ(read_int128_scalar(result->column(1), stream()), smallest * scale_factor);
+  EXPECT_EQ(read_int128_scalar(result->column(2), stream()), largest * scale_factor);
 }
 
 TEST_F(ReduceTest, SumInt32MultiChunk)

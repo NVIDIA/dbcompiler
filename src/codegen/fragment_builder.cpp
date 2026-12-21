@@ -198,6 +198,8 @@ char const* cuda_value_type(DataType type)
     case DataType::DATE: return "int";
     case DataType::INT64:
     case DataType::DECIMAL64: return "long long";
+    case DataType::DECIMAL128:
+      throw NotImplementedError{"FragmentBuilder: DECIMAL128 is not implemented"};
     case DataType::FLOAT32: return "float";
     case DataType::FLOAT64: return "double";
     case DataType::STRING: return "unsigned long long";

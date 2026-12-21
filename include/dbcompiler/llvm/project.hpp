@@ -25,7 +25,7 @@ class Expression;
  *     SizeType local_idx, SizeType global_idx, void* const* output_columns);
  * @endcode
  * Each expression is evaluated against the same input row and stored densely in its corresponding
- * output column. STRING and nullable expression outputs are not supported.
+ * output column. Only `FLOAT64` computed columns can be nullable.
  *
  * Columns named in `preload_columns` are compiled to read from the shared-memory tile at
  * `local_idx`; all other columns read global memory at `global_idx`. The returned source records

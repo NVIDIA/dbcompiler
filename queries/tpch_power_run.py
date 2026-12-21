@@ -33,7 +33,7 @@ a warning before the first round. Mismatches do not stop the run: the summary li
 execution, and the script exits with status 1.
 
 The single-gpu plans run on one GPU by default. ``--plan multi-gpu --gpus 0 1`` instead runs every
-query cooperatively on both GPUs with the plans in ``multi_gpu/``. Loading rotates host partitions
+query cooperatively on both GPUs with the plans in ``python/multi_gpu/``. Loading rotates host partitions
 over the selected GPUs' nearby CPU NUMA nodes, each GPU scans the partitions near it, and each
 result is gathered on the first GPU. Cache counters are summed over the selected GPUs, and the
 summary also reports each GPU's cache when more than one is selected.
@@ -65,7 +65,7 @@ import nvtx
 import tpch
 
 
-default_query_numbers = tuple(range(1, 23))
+default_query_numbers = tpch.query_numbers
 default_num_rounds = 4
 supported_input_locations = ("host", "cache", "file")
 default_input_location = "host"

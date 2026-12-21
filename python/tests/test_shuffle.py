@@ -106,7 +106,7 @@ class ShuffleTest(unittest.TestCase):
             left_keys=[probe.column("key")],
             right_keys=[build.column("key")],
         )
-        query = session.compile(dbc.GatherNode(joined))
+        query = session.compile(dbc.ConcatenateNode(dbc.GatherNode(joined)))
         expected = Counter(
             (probe_key, probe_label, build_key, build_label)
             for probe_part in self.parts
@@ -154,7 +154,9 @@ class ShuffleTest(unittest.TestCase):
             left_keys=[string_probe.column("label")],
             right_keys=[string_build.column("label")],
         )
-        string_query = session.compile(dbc.GatherNode(string_join))
+        string_query = session.compile(
+            dbc.ConcatenateNode(dbc.GatherNode(string_join))
+        )
         string_expected = Counter(
             (probe_key, probe_label, build_key, build_label)
             for probe_part in self.parts
@@ -185,7 +187,9 @@ class ShuffleTest(unittest.TestCase):
         self.load(session, "split_input", self.parts, encoded=True)
         scan = dbc.TableScanNode("split_input", self.schema)
         query = session.compile(
-            dbc.GatherNode(dbc.ShuffleNode(scan, dbc.SplitPartitioner()))
+            dbc.ConcatenateNode(
+                dbc.GatherNode(dbc.ShuffleNode(scan, dbc.SplitPartitioner()))
+            )
         )
         expected = Counter(row for part in self.parts for row in part)
         result = query.execute(
@@ -196,8 +200,10 @@ class ShuffleTest(unittest.TestCase):
         session.register_table("empty_split_input", self.schema)
         empty_scan = dbc.TableScanNode("empty_split_input", self.schema)
         empty_query = session.compile(
-            dbc.GatherNode(
-                dbc.ShuffleNode(empty_scan, dbc.SplitPartitioner())
+            dbc.ConcatenateNode(
+                dbc.GatherNode(
+                    dbc.ShuffleNode(empty_scan, dbc.SplitPartitioner())
+                )
             )
         )
         empty_result = empty_query.execute(

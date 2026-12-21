@@ -75,6 +75,15 @@ class ExpressionCompiler : public ExpressionVisitor {
    */
   [[nodiscard]] llvm::Value* compile(Expression const& expr);
 
+  /**
+   * Emits the validity bit of a supported expression. Nullable FLOAT64 arithmetic and comparisons
+   * require both operands to be valid. Logical AND and OR require non-nullable BOOL operands.
+   */
+  [[nodiscard]] llvm::Value* compile_validity(Expression const& expr);
+
+  /** Emits a predicate that is true only when its value is both valid and true. */
+  [[nodiscard]] llvm::Value* compile_predicate(Expression const& expr);
+
  private:
   struct ColumnValueOverride {
     ExpressionInputSide side;

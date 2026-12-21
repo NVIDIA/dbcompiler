@@ -1,3 +1,7 @@
+# Licensing
+
+- Use the Apache License 2.0 for new files merged into `main`. For files that support comments, follow the repository header format with `SPDX-License-Identifier: Apache-2.0`.
+
 # Code Style
 
 - Use descriptive variable names. For example, `row_idx` over `i`, `col_idx` over `j`, `output_idx` over `idx`.

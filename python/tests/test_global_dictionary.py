@@ -137,7 +137,7 @@ class GlobalDictionaryTest(unittest.TestCase):
         scan = dbc.TableScanNode("input", self.schema)
         encoded = dbc.StringToIdNode(scan, "input", ["label"])
         decoded = dbc.IdToStringNode(encoded, "input", ["label"])
-        compiled = session.compile(dbc.GatherNode(decoded))
+        compiled = session.compile(dbc.ConcatenateNode(dbc.GatherNode(decoded)))
         result = compiled.execute()
         self.assertEqual(result.num_rows, 10)
         del result
@@ -152,7 +152,8 @@ class GlobalDictionaryTest(unittest.TestCase):
                                       device_cache_percent_of_pool=0)
                 self.load(session)
                 session.maintain_dictionaries()
-                scan = dbc.GatherNode(dbc.TableScanNode("input", self.schema))
+                scan = dbc.ConcatenateNode(
+                    dbc.GatherNode(dbc.TableScanNode("input", self.schema)))
                 compiled = session.compile_async(scan) if asynchronous else session.compile(scan)
                 with self.assertRaisesRegex(RuntimeError, "before the first query compilation"):
                     session.maintain_dictionaries()
@@ -164,7 +165,8 @@ class GlobalDictionaryTest(unittest.TestCase):
         self.load(session)
         scan = dbc.TableScanNode("input", self.schema)
         with self.assertRaisesRegex(RuntimeError, "maintenance"):
-            session.compile(dbc.GatherNode(dbc.StringToIdNode(scan, "input", ["label"])))
+            session.compile(dbc.ConcatenateNode(
+                dbc.GatherNode(dbc.StringToIdNode(scan, "input", ["label"]))))
         with self.assertRaisesRegex(RuntimeError, "before the first query compilation"):
             session.maintain_dictionaries()
 
@@ -176,7 +178,7 @@ class GlobalDictionaryTest(unittest.TestCase):
         session.maintain_dictionaries()
         encoded = dbc.StringToIdNode(scan, "input", ["label"])
         decoded = dbc.IdToStringNode(encoded, "input", ["label"])
-        compiled = session.compile(dbc.GatherNode(decoded))
+        compiled = session.compile(dbc.ConcatenateNode(dbc.GatherNode(decoded)))
         result = compiled.execute()
         self.assertEqual(result.num_rows, 9)
         del result
@@ -206,13 +208,15 @@ class GlobalDictionaryTest(unittest.TestCase):
         filtered = dbc.FilterNode(scan, scan.column("key") > dbc.lit(100))
         encoded = dbc.StringToIdNode(filtered, "input", ["label"])
         decoded = dbc.IdToStringNode(encoded, "input", ["label"])
-        result = session.compile(dbc.GatherNode(decoded)).execute()
+        result = session.compile(dbc.ConcatenateNode(dbc.GatherNode(decoded))).execute()
         self.assertEqual(result.num_rows, 0)
         with self.assertRaisesRegex(RuntimeError, "wrong catalog dictionary"):
-            session.compile(dbc.GatherNode(dbc.StringToIdNode(scan, "other", ["label"])))
+            session.compile(dbc.ConcatenateNode(
+                dbc.GatherNode(dbc.StringToIdNode(scan, "other", ["label"]))))
         bad = dbc.ProjectNode(scan, [scan.column("key").alias("label")])
         with self.assertRaisesRegex(RuntimeError, "out of range"):
-            session.compile(dbc.GatherNode(dbc.IdToStringNode(bad, "one", ["label"]))).execute()
+            session.compile(dbc.ConcatenateNode(
+                dbc.GatherNode(dbc.IdToStringNode(bad, "one", ["label"])))).execute()
 
 
 if __name__ == "__main__":

@@ -887,6 +887,7 @@ LocalGroupbyBlueprint::LocalGroupbyBlueprint(LocalGroupbyBitcode bitcode,
                                              std::vector<PipelineId> input_storage_dependencies,
                                              SizeType tile_rows)
   : state_size_{bitcode.state_size},
+    state_alignment_{bitcode.state_alignment},
     key_input_column_indices_{std::move(bitcode.key_input_column_indices)},
     key_column_types_{std::move(bitcode.key_column_types)},
     partial_column_types_{std::move(bitcode.partial_column_types)},
@@ -928,12 +929,15 @@ std::unique_ptr<Operator> LocalGroupbyBlueprint::make_operator(
                                                 key_input_column_indices_,
                                                 key_column_types_,
                                                 partial_column_types_,
-                                                tile_rows_);
+                                                tile_rows_,
+                                                LocalGroupbyOperator::default_occupancy_floor,
+                                                state_alignment_);
 }
 
 void LocalGroupbyBlueprint::add_to_fingerprint(Fingerprint& fingerprint) const
 {
   fingerprint.add(state_size_);
+  fingerprint.add(state_alignment_);
   fingerprint.add(key_input_column_indices_);
   fingerprint.add(key_column_types_);
   fingerprint.add(partial_column_types_);
@@ -969,6 +973,7 @@ GlobalGroupbyBlueprint::GlobalGroupbyBlueprint(GlobalGroupbyBitcode bitcode,
                                                SizeType tile_rows,
                                                GlobalGroupbyOutputMode output_mode)
   : state_size_{bitcode.state_size},
+    state_alignment_{bitcode.state_alignment},
     key_input_column_indices_{std::move(bitcode.key_input_column_indices)},
     key_column_types_{std::move(bitcode.key_column_types)},
     final_column_types_{std::move(bitcode.final_column_types)},
@@ -1018,7 +1023,8 @@ std::unique_ptr<Operator> GlobalGroupbyBlueprint::make_operator(
                                                          final_column_types_,
                                                          uses_rle_runs_,
                                                          cardinality_upper_bound_,
-                                                         tile_rows_);
+                                                         tile_rows_,
+                                                         state_alignment_);
   }
   return std::make_unique<GlobalGroupbyRetainedOperator>(code_.get(),
                                                          state_size_,
@@ -1027,12 +1033,14 @@ std::unique_ptr<Operator> GlobalGroupbyBlueprint::make_operator(
                                                          final_column_types_,
                                                          uses_rle_runs_,
                                                          cardinality_upper_bound_,
-                                                         tile_rows_);
+                                                         tile_rows_,
+                                                         state_alignment_);
 }
 
 void GlobalGroupbyBlueprint::add_to_fingerprint(Fingerprint& fingerprint) const
 {
   fingerprint.add(state_size_);
+  fingerprint.add(state_alignment_);
   fingerprint.add(key_input_column_indices_);
   fingerprint.add(key_column_types_);
   fingerprint.add(final_column_types_);

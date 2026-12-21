@@ -93,6 +93,30 @@ TEST_F(LocalGroupbyTest, RequiresKeyInputColumnMapping)
                dbcompiler::LogicError);
 }
 
+// A state is aligned to 8 bytes, or to 16 bytes when its size is a multiple of 16. Anything else
+// would leave some states of an array misaligned.
+TEST_F(LocalGroupbyTest, RejectsStateSizeThatBreaksItsAlignment)
+{
+  auto code = groupby_test::make_local_code();
+  dbcompiler::test::compile(code);
+  auto const make_operator = [&](dbcompiler::SizeType state_size,
+                                 dbcompiler::SizeType state_alignment) {
+    dbcompiler::LocalGroupbyOperator local(
+      &code,
+      state_size,
+      groupby_test::key_input_column_indices(),
+      groupby_test::key_types(),
+      groupby_test::output_agg_types(),
+      /*tile_rows=*/1024,
+      dbcompiler::LocalGroupbyOperator::default_occupancy_floor,
+      state_alignment);
+  };
+  EXPECT_NO_THROW(make_operator(32, 16));
+  EXPECT_THROW(make_operator(24, 16), dbcompiler::LogicError);
+  EXPECT_THROW(make_operator(32, 4), dbcompiler::LogicError);
+  EXPECT_THROW(make_operator(32, 32), dbcompiler::LogicError);
+}
+
 TEST_F(LocalGroupbyTest, RejectsMismatchedKeyInputColumnType)
 {
   auto code = groupby_test::make_local_code();

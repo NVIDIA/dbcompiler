@@ -15,14 +15,35 @@
 
 namespace dbcompiler::global_groupby_internal {
 
-inline constexpr uint64_t packed_key_sentinel    = 0xFFFF'FFFF'FFFF'FFFFull;
-inline constexpr std::size_t packed_state_offset = sizeof(hash_map::Slot);
-inline constexpr std::size_t sector_bytes        = 32;
+inline constexpr uint64_t packed_key_sentinel = 0xFFFF'FFFF'FFFF'FFFFull;
+inline constexpr std::size_t sector_bytes     = 32;
 
-[[nodiscard]] DBCOMPILER_HOST_DEVICE constexpr std::size_t packed_slot_size(SizeType state_size)
+/**
+ * @brief Returns the offset of the aggregate state within a packed slot.
+ *
+ * A packed slot is the 8-byte packed key followed by the state. The state starts right after the
+ * key unless it must be aligned to 16 bytes, in which case 8 unused bytes separate the two.
+ *
+ * @param[in] state_alignment Alignment in bytes that the state requires, either 8 or 16.
+ */
+[[nodiscard]] DBCOMPILER_HOST_DEVICE constexpr std::size_t packed_state_offset(
+  SizeType state_alignment)
+{ return align_up(sizeof(hash_map::Slot), static_cast<std::size_t>(state_alignment)); }
+
+/**
+ * @brief Returns the size in bytes of one packed slot, which is also the stride between slots.
+ *
+ * The size is a multiple of `state_alignment`, so every state of a table that starts on that
+ * alignment is aligned too.
+ *
+ * @param[in] state_size      Size in bytes of the aggregate state. Zero for a key-only table.
+ * @param[in] state_alignment Alignment in bytes that the state requires, either 8 or 16.
+ */
+[[nodiscard]] DBCOMPILER_HOST_DEVICE constexpr std::size_t packed_slot_size(
+  SizeType state_size, SizeType state_alignment)
 {
-  return packed_state_offset +
-         align_up(static_cast<std::size_t>(state_size), alignof(hash_map::Slot));
+  return packed_state_offset(state_alignment) +
+         align_up(static_cast<std::size_t>(state_size), static_cast<std::size_t>(state_alignment));
 }
 
 [[nodiscard]] DBCOMPILER_HOST_DEVICE constexpr SizeType slots_per_sector(std::size_t slot_size)

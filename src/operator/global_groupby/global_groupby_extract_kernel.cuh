@@ -36,6 +36,7 @@ extern "C" __global__ void global_groupby_extract_kernel(hash_map::Slot const* s
                                                          SizeType capacity,
                                                          void const* slot_storage,
                                                          SizeType agg_state_size,
+                                                         SizeType agg_state_alignment,
                                                          ColumnLayout const* chunk_layouts,
                                                          void* const* output_cols,
                                                          SizeType* output_count)
@@ -46,7 +47,10 @@ extern "C" __global__ void global_groupby_extract_kernel(hash_map::Slot const* s
 
   auto const* slot_bytes = static_cast<std::byte const*>(slot_storage);
 #if KV_TOGETHER
-  std::size_t const slot_stride        = global_groupby_internal::packed_slot_size(agg_state_size);
+  std::size_t const slot_stride =
+    global_groupby_internal::packed_slot_size(agg_state_size, agg_state_alignment);
+  std::size_t const state_offset =
+    global_groupby_internal::packed_state_offset(agg_state_alignment);
   SizeType const slot_storage_capacity = capacity + 1;
 #else
   SizeType const slot_storage_capacity = capacity;
@@ -86,8 +90,7 @@ extern "C" __global__ void global_groupby_extract_kernel(hash_map::Slot const* s
         slot_idx == capacity ? global_groupby_internal::packed_key_sentinel : slot.packed_key;
       row_unpack(packed_key, output_cols, output_row_idx);
       if (agg_state_size != 0) {
-        void const* state =
-          slot_bytes + slot_idx * slot_stride + global_groupby_internal::packed_state_offset;
+        void const* state = slot_bytes + slot_idx * slot_stride + state_offset;
         aggregate_extract(nullptr, 0u, state, output_cols, output_row_idx, 0u);
       }
 #else

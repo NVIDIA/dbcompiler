@@ -291,10 +291,13 @@ TEST(ExpressionTest, SubstringExpressionRejectsBadOperandsAndBounds)
                dbcompiler::NotImplementedError);
 }
 
-TEST(ExpressionTest, CastExpressionConvertsAndRescalesToDecimal64)
+TEST(ExpressionTest, CastExpressionSupportsIntegerWideningAndDecimal64Casts)
 {
   auto integer = std::make_shared<dbcompiler::ColumnRefExpression>(
     0u, dbcompiler::DataType{dbcompiler::DataType::INT32});
+  dbcompiler::CastExpression widened{integer, dbcompiler::DataType{dbcompiler::DataType::INT64}};
+  EXPECT_EQ(widened.type(), dbcompiler::DataType{dbcompiler::DataType::INT64});
+
   dbcompiler::CastExpression integer_cast{
     integer, dbcompiler::DataType{dbcompiler::DataType::DECIMAL64, /*scale=*/2}};
   EXPECT_EQ(integer_cast.type(),
@@ -309,12 +312,29 @@ TEST(ExpressionTest, CastExpressionConvertsAndRescalesToDecimal64)
             dbcompiler::DataType(dbcompiler::DataType::DECIMAL64, /*scale=*/2));
 }
 
+TEST(ExpressionTest, CastExpressionConvertsEitherDecimalWidthToFloat64)
+{
+  dbcompiler::DataType const float64{dbcompiler::DataType::FLOAT64};
+  for (dbcompiler::DataType::TypeId decimal_width :
+       {dbcompiler::DataType::DECIMAL64, dbcompiler::DataType::DECIMAL128}) {
+    auto decimal = std::make_shared<dbcompiler::ColumnRefExpression>(
+      0u, dbcompiler::DataType{decimal_width, /*scale=*/2});
+    EXPECT_EQ(dbcompiler::CastExpression(decimal, float64).type(), float64);
+
+    auto excessive_scale = std::make_shared<dbcompiler::ColumnRefExpression>(
+      0u, dbcompiler::DataType{decimal_width, /*scale=*/19});
+    EXPECT_THROW(dbcompiler::CastExpression(excessive_scale, float64), dbcompiler::LogicError);
+  }
+}
+
 TEST(ExpressionTest, CastExpressionRejectsUnsupportedOrExcessiveConversions)
 {
   auto integer = std::make_shared<dbcompiler::ColumnRefExpression>(
     0u, dbcompiler::DataType{dbcompiler::DataType::INT32});
+  auto int64_column = std::make_shared<dbcompiler::ColumnRefExpression>(
+    1u, dbcompiler::DataType{dbcompiler::DataType::INT64});
   EXPECT_THROW(
-    dbcompiler::CastExpression(integer, dbcompiler::DataType{dbcompiler::DataType::INT64}),
+    dbcompiler::CastExpression(int64_column, dbcompiler::DataType{dbcompiler::DataType::INT32}),
     dbcompiler::NotImplementedError);
   EXPECT_THROW(dbcompiler::CastExpression(
                  integer, dbcompiler::DataType{dbcompiler::DataType::DECIMAL64, /*scale=*/19}),

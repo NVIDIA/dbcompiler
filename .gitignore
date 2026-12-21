@@ -2,6 +2,7 @@
 /Testing/
 /.cache/
 /dataset/
+/queries/sql/
 report.md
 __pycache__/
 # Written by cuDF's GPUDirect Storage layer wherever a parquet read runs.

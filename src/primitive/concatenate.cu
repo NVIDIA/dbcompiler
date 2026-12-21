@@ -103,6 +103,14 @@ void gather_fixed_width(void const* src,
         num_rows,
         stream);
       break;
+    case 16:
+      detail::launch_gather<__int128>(
+        detail::PlainValueReader<__int128>{static_cast<__int128 const*>(src)},
+        positions,
+        static_cast<__int128*>(dst),
+        num_rows,
+        stream);
+      break;
     default:
       throw NotImplementedError{
         "concatenate: unsupported fixed-width element size for position-list gather"};

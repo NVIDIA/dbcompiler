@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include "decimal_math.hpp"
 #include "row_comparator.hpp"
 #include "short_circuit.hpp"
 
@@ -83,17 +84,6 @@ llvm::Value* emit_year_from_epoch_days(llvm::IRBuilder<>& builder, llvm::Value* 
   return builder.CreateAdd(year, january_or_february, "date_year");
 }
 
-int64_t decimal_scale_factor(int64_t exponent)
-{
-  DBCOMPILER_EXPECTS(exponent >= 0 && exponent <= 18,
-                     "decimal scale-factor exponent must be between 0 and 18");
-  int64_t factor = 1;
-  for (int64_t decimal_place = 0; decimal_place < exponent; ++decimal_place) {
-    factor *= 10;
-  }
-  return factor;
-}
-
 }  // namespace
 
 ExpressionCompiler::ExpressionCompiler(llvm::IRBuilder<>& builder, DualIndexAccess const& access)
@@ -128,6 +118,40 @@ llvm::Value* ExpressionCompiler::compile(Expression const& expr)
 {
   expr.accept(*this);
   return result_;
+}
+
+llvm::Value* ExpressionCompiler::compile_predicate(Expression const& expression)
+{
+  if (!expression.type().nullable()) { return compile(expression); }
+  return emit_short_circuit_boolean(
+    builder_,
+    true,
+    [&] { return compile_validity(expression); },
+    [&] { return compile(expression); });
+}
+
+llvm::Value* ExpressionCompiler::compile_validity(Expression const& expression)
+{
+  if (!expression.type().nullable()) { return builder_.getTrue(); }
+  if (auto column = dynamic_cast<ColumnRefExpression const*>(&expression)) {
+    return overridden_column_value(*column)
+             ? builder_.getTrue()
+             : resolve_access(*column).emit_column_validity(builder_, *column);
+  }
+  if (auto cast = dynamic_cast<CastExpression const*>(&expression)) {
+    return compile_validity(cast->child());
+  }
+  if (auto unary = dynamic_cast<UnaryExpression const*>(&expression)) {
+    return compile_validity(unary->child());
+  }
+  if (auto binary = dynamic_cast<BinaryExpression const*>(&expression)) {
+    return emit_short_circuit_boolean(
+      builder_,
+      true,
+      [&] { return compile_validity(binary->left()); },
+      [&] { return compile_validity(binary->right()); });
+  }
+  throw NotImplementedError{"Nullable expression validity is not implemented for this node"};
 }
 
 llvm::Value* ExpressionCompiler::overridden_column_value(ColumnRefExpression const& node) const
@@ -735,44 +759,11 @@ void ExpressionCompiler::visit(BinaryExpression const& node)
   // where the LHS does not already determine the result. The arithmetic / comparison ops
   // below evaluate both children unconditionally.
   if (node.op() == BinaryOperator::LOGICAL_AND || node.op() == BinaryOperator::LOGICAL_OR) {
-    auto& context     = builder_.getContext();
-    auto* int1_ty     = llvm::Type::getInt1Ty(context);
-    bool const is_and = node.op() == BinaryOperator::LOGICAL_AND;
-
-    // Evaluate LHS in the current block. Sub-expressions (e.g. IS NULL) may create their
-    // own basic blocks and leave the insert point on a different block, so capture the
-    // post-LHS block as the phi predecessor for the short-circuit path.
-    node.left().accept(*this);
-    auto* lhs           = result_;
-    auto* lhs_end_block = builder_.GetInsertBlock();
-
-    auto* func           = lhs_end_block->getParent();
-    auto* eval_rhs_block = llvm::BasicBlock::Create(context, is_and ? "and_rhs" : "or_rhs", func);
-    auto* merge_block = llvm::BasicBlock::Create(context, is_and ? "and_merge" : "or_merge", func);
-
-    // AND short-circuits to false when LHS is false; OR short-circuits to true when LHS
-    // is true. CondBr's true/false destinations select which side evaluates RHS.
-    if (is_and) {
-      builder_.CreateCondBr(lhs, eval_rhs_block, merge_block);
-    } else {
-      builder_.CreateCondBr(lhs, merge_block, eval_rhs_block);
-    }
-
-    // RHS may itself create blocks; capture its terminal block as the second phi
-    // predecessor.
-    builder_.SetInsertPoint(eval_rhs_block);
-    node.right().accept(*this);
-    auto* rhs           = result_;
-    auto* rhs_end_block = builder_.GetInsertBlock();
-    builder_.CreateBr(merge_block);
-
-    builder_.SetInsertPoint(merge_block);
-    auto* phi = builder_.CreatePHI(int1_ty, /*NumReservedValues=*/2, is_and ? "and" : "or");
-    auto* short_circuit_value =
-      is_and ? llvm::ConstantInt::getFalse(context) : llvm::ConstantInt::getTrue(context);
-    phi->addIncoming(short_circuit_value, lhs_end_block);
-    phi->addIncoming(rhs, rhs_end_block);
-    result_ = phi;
+    result_ = emit_short_circuit_boolean(
+      builder_,
+      node.op() == BinaryOperator::LOGICAL_AND,
+      [&] { return compile(node.left()); },
+      [&] { return compile(node.right()); });
     return;
   }
 
@@ -795,6 +786,24 @@ void ExpressionCompiler::visit(BinaryExpression const& node)
   auto* lhs = result_;
   node.right().accept(*this);
   auto* rhs = result_;
+
+  if (node.left().type().type_id() == DataType::FLOAT64) {
+    // Keep fast-math disabled to preserve division by zero, signed zero, and per-operation
+    // rounding. With NaN operands, only the inequality comparison returns true.
+    switch (node.op()) {
+      case BinaryOperator::ADD: result_ = builder_.CreateFAdd(lhs, rhs, "float_add"); return;
+      case BinaryOperator::SUB: result_ = builder_.CreateFSub(lhs, rhs, "float_sub"); return;
+      case BinaryOperator::MUL: result_ = builder_.CreateFMul(lhs, rhs, "float_mul"); return;
+      case BinaryOperator::DIV: result_ = builder_.CreateFDiv(lhs, rhs, "float_div"); return;
+      case BinaryOperator::EQUAL: result_ = builder_.CreateFCmpOEQ(lhs, rhs); return;
+      case BinaryOperator::NOT_EQUAL: result_ = builder_.CreateFCmpUNE(lhs, rhs); return;
+      case BinaryOperator::GREATER: result_ = builder_.CreateFCmpOGT(lhs, rhs); return;
+      case BinaryOperator::GREATER_EQUAL: result_ = builder_.CreateFCmpOGE(lhs, rhs); return;
+      case BinaryOperator::LESS: result_ = builder_.CreateFCmpOLT(lhs, rhs); return;
+      case BinaryOperator::LESS_EQUAL: result_ = builder_.CreateFCmpOLE(lhs, rhs); return;
+      default: throw NotImplementedError{"Unsupported FLOAT64 binary operator"};
+    }
+  }
 
   switch (node.op()) {
     case BinaryOperator::ADD: result_ = builder_.CreateAdd(lhs, rhs, "add"); break;
@@ -822,23 +831,38 @@ void ExpressionCompiler::visit(CastExpression const& node)
   llvm::LLVMContext& context         = builder_.getContext();
   llvm::Type* i64_type               = llvm::Type::getInt64Ty(context);
   DataType::TypeId const source_type = node.child().type().type_id();
-  llvm::Value* raw_value = source_type == DataType::INT32
-                             ? builder_.CreateSExt(result_, i64_type, "cast_decimal_i64")
-                             : result_;
   int32_t const source_scale =
-    source_type == DataType::DECIMAL64 ? node.child().type().scale() : int32_t{0};
+    (source_type == DataType::DECIMAL64 || source_type == DataType::DECIMAL128)
+      ? node.child().type().scale()
+      : int32_t{0};
+  if (node.type().type_id() == DataType::FLOAT64) {
+    if (source_type == DataType::FLOAT64) { return; }
+    if (source_scale == 0 && source_type != DataType::DECIMAL128) {
+      result_ = builder_.CreateSIToFP(result_, builder_.getDoubleTy());
+    } else {
+      llvm::Type* wide_type = builder_.getInt128Ty();
+      result_ =
+        emit_integer_ratio(builder_,
+                           builder_.CreateSExtOrTrunc(result_, wide_type),
+                           llvm::ConstantInt::get(wide_type, decimal_scale_factor(source_scale)));
+    }
+    return;
+  }
+  llvm::Type* target_storage =
+    node.type().type_id() == DataType::DECIMAL128 ? llvm::Type::getInt128Ty(context) : i64_type;
+  llvm::Value* raw_value = builder_.CreateSExtOrTrunc(result_, target_storage, "cast_decimal_raw");
   int64_t const scale_delta = int64_t{node.type().scale()} - int64_t{source_scale};
   if (scale_delta > 0) {
-    result_ =
-      builder_.CreateMul(raw_value,
-                         llvm::ConstantInt::getSigned(i64_type, decimal_scale_factor(scale_delta)),
-                         "cast_decimal_rescale_up");
+    result_ = builder_.CreateMul(
+      raw_value,
+      llvm::ConstantInt::getSigned(target_storage, decimal_scale_factor(scale_delta)),
+      "cast_decimal_rescale_up");
     return;
   }
   if (scale_delta < 0) {
     result_ = builder_.CreateSDiv(
       raw_value,
-      llvm::ConstantInt::getSigned(i64_type, decimal_scale_factor(-scale_delta)),
+      llvm::ConstantInt::getSigned(target_storage, decimal_scale_factor(-scale_delta)),
       "cast_decimal_rescale_down");
     return;
   }

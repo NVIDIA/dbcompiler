@@ -131,6 +131,47 @@ TEST(AggregateLayoutTest, CountSharedAcrossAvgsAndCountStar)
   EXPECT_EQ(layout.partials[count_idx].kind, PartialAccumulator::Kind::count);
 }
 
+TEST(AggregateLayoutTest, WideSumAndFloatingAverageShareOneSum)
+{
+  auto amount = decimal_column(0, 6);
+  auto wide =
+    std::make_shared<dbcompiler::CastExpression>(amount, DataType{DataType::DECIMAL128, 6});
+  auto const layout =
+    dbcompiler::build_aggregate_layout({sum(wide), {amount, Fn::AVG_FLOAT64}, count_star()});
+
+  ASSERT_EQ(layout.partials.size(), 2u);
+  ASSERT_EQ(layout.outputs.size(), 3u);
+  SizeType const sum_idx   = layout.outputs[0].value_partial_idx;
+  SizeType const count_idx = layout.outputs[2].count_partial_idx;
+  ASSERT_LT(sum_idx, layout.partials.size());
+  ASSERT_LT(count_idx, layout.partials.size());
+  EXPECT_EQ(layout.partials[sum_idx].kind, PartialAccumulator::Kind::sum);
+  EXPECT_EQ(layout.partials[sum_idx].size_bytes, 16u);
+  EXPECT_EQ(layout.partials[count_idx].kind, PartialAccumulator::Kind::count);
+  EXPECT_EQ(layout.partials[count_idx].size_bytes, 8u);
+  EXPECT_EQ(layout.outputs[1].value_partial_idx, sum_idx);
+  EXPECT_EQ(layout.outputs[1].count_partial_idx, count_idx);
+  EXPECT_EQ(layout.outputs[1].input_scale, 6);
+
+  // The 128-bit sum is one DECIMAL128 column of the local output at the scale of its input.
+  std::vector<DataType> const partial_types = dbcompiler::partial_column_types(layout);
+  ASSERT_EQ(partial_types.size(), 2u);
+  EXPECT_EQ(partial_types[sum_idx], (DataType{DataType::DECIMAL128, 6}));
+  EXPECT_EQ(partial_types[count_idx], DataType{DataType::INT64});
+}
+
+// A 128-bit sum of plain integers has no scale, so its column is DECIMAL128 at scale 0.
+TEST(AggregateLayoutTest, WideIntegerSumUsesDecimal128AtScaleZero)
+{
+  auto const input  = std::make_shared<ColumnRefExpression>(0u, DataType{DataType::INT64});
+  auto const layout = dbcompiler::build_aggregate_layout({{input, Fn::AVG_FLOAT64}});
+
+  std::vector<DataType> const partial_types = dbcompiler::partial_column_types(layout);
+  ASSERT_EQ(partial_types.size(), 2u);
+  EXPECT_EQ(partial_types[layout.outputs[0].value_partial_idx],
+            (DataType{DataType::DECIMAL128, 0}));
+}
+
 TEST(AggregateLayoutTest, CountColumnsUsePerExpressionPartials)
 {
   auto const layout = dbcompiler::build_aggregate_layout(
@@ -266,6 +307,98 @@ TEST(AggregateOutputTypeTest, ReturnsTheEngineAggregateTypes)
     dbcompiler::aggregate_output_type(Fn::MIN, DataType{DataType::DECIMAL64, /*scale=*/2}), 2);
   expect_decimal(
     dbcompiler::aggregate_output_type(Fn::MAX, DataType{DataType::DECIMAL64, /*scale=*/6}), 6);
+}
+
+TEST(AggregateOutputTypeTest, MinAndMaxPreserveDecimal128)
+{
+  DataType const wide{DataType::DECIMAL128, 6};
+  for (Fn function : {Fn::MIN, Fn::MAX}) {
+    EXPECT_EQ(dbcompiler::aggregate_output_type(function, wide), wide);
+  }
+}
+
+// The kind, size, and offset of one partial, for comparing a whole layout at once.
+struct PartialPlacement {
+  PartialAccumulator::Kind kind;
+  SizeType size_bytes;
+  SizeType offset_bytes;
+
+  bool operator==(PartialPlacement const&) const = default;
+};
+
+std::vector<PartialPlacement> partial_placements(dbcompiler::AggregateLayout const& layout)
+{
+  std::vector<PartialPlacement> placements;
+  for (PartialAccumulator const& partial : layout.partials) {
+    placements.push_back({partial.kind, partial.size_bytes, partial.offset_bytes});
+  }
+  return placements;
+}
+
+// A 128-bit extremum is one 16-byte value that starts on a 16-byte boundary, which its
+// compare-and-swap needs. The partials keep the order in which the aggregates ask for them, but
+// the state holds these values first, ahead of the COUNT(*) that was asked for first, and its
+// size is rounded up to a multiple of 16. MIN and MAX of the same input keep separate values.
+TEST(AggregateLayoutTest, WideMinAndMaxComeFirstOnSixteenByteBoundaries)
+{
+  DataType const wide_type{DataType::DECIMAL128, 2};
+  auto const wide = std::make_shared<ColumnRefExpression>(0u, wide_type);
+  auto const layout =
+    dbcompiler::build_aggregate_layout({count_star(), min(wide), max(wide), min(wide)});
+
+  using Kind = PartialAccumulator::Kind;
+  EXPECT_EQ(
+    partial_placements(layout),
+    (std::vector<PartialPlacement>{{Kind::count, 8, 32}, {Kind::min, 16, 0}, {Kind::max, 16, 16}}));
+  EXPECT_EQ(layout.state_alignment, 16u);
+  // The 40 bytes of values are rounded up to the next multiple of 16.
+  EXPECT_EQ(layout.state_size_bytes, 48u);
+
+  ASSERT_EQ(layout.outputs.size(), 4u);
+  EXPECT_EQ(layout.outputs[0].count_partial_idx, 0u);
+  EXPECT_EQ(layout.outputs[1].value_partial_idx, 1u);
+  EXPECT_EQ(layout.outputs[2].value_partial_idx, 2u);
+  EXPECT_EQ(layout.outputs[3].value_partial_idx, 1u);  // The repeated MIN shares the first one.
+  EXPECT_EQ(layout.outputs[1].output_type, wide_type);
+  EXPECT_EQ(layout.outputs[2].output_type, wide_type);
+
+  // The local output has one column per partial, and a 128-bit value is one DECIMAL128 column.
+  EXPECT_EQ(dbcompiler::partial_column_types(layout),
+            (std::vector<DataType>{DataType{DataType::INT64}, wide_type, wide_type}));
+}
+
+// The 16-byte alignment and the rounding of the size appear only where they are needed.
+TEST(AggregateLayoutTest, WideExtremumAlignmentOnlyWhereNeeded)
+{
+  using Kind = PartialAccumulator::Kind;
+  auto const wide =
+    std::make_shared<ColumnRefExpression>(0u, DataType{DataType::DECIMAL128, /*scale=*/2});
+  auto const narrow = decimal_column(1, 2);
+
+  // Two 16-byte values already end on a 16-byte boundary. The 128-bit sum follows the maximum in
+  // the state, although it was asked for first.
+  auto const even = dbcompiler::build_aggregate_layout({sum(wide), max(wide)});
+  EXPECT_EQ(partial_placements(even),
+            (std::vector<PartialPlacement>{{Kind::sum, 16, 16}, {Kind::max, 16, 0}}));
+  EXPECT_EQ(even.state_alignment, 16u);
+  EXPECT_EQ(even.state_size_bytes, 32u);
+  EXPECT_EQ(even.outputs[0].value_partial_idx, 0u);
+  EXPECT_EQ(even.outputs[1].value_partial_idx, 1u);
+
+  // Without a 128-bit minimum or maximum the state keeps the order of its aggregates, an 8-byte
+  // alignment, and a size that may be an odd number of 8-byte words. A 128-bit sum does not
+  // change that, because threads update its two halves separately.
+  auto const unaligned = dbcompiler::build_aggregate_layout({count_star(), sum(wide)});
+  EXPECT_EQ(partial_placements(unaligned),
+            (std::vector<PartialPlacement>{{Kind::count, 8, 0}, {Kind::sum, 16, 8}}));
+  EXPECT_EQ(unaligned.state_alignment, 8u);
+  EXPECT_EQ(unaligned.state_size_bytes, 24u);
+
+  auto const narrow_extrema = dbcompiler::build_aggregate_layout({min(narrow), max(narrow)});
+  EXPECT_EQ(partial_placements(narrow_extrema),
+            (std::vector<PartialPlacement>{{Kind::min, 8, 0}, {Kind::max, 8, 8}}));
+  EXPECT_EQ(narrow_extrema.state_alignment, 8u);
+  EXPECT_EQ(narrow_extrema.state_size_bytes, 16u);
 }
 
 TEST(AggregateOutputTypeTest, RejectsMissingAndNullableValueInputs)

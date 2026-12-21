@@ -15,14 +15,16 @@ namespace dbcompiler {
 extern "C" __device__ void aggregate_init(void* state);
 
 // Shared by both the local and global groupby operators: initializing each slot's aggregate state
-// is identical for both and does not depend on the input data layout.
+// is identical for both and does not depend on the input data layout. `agg_state_alignment` places
+// the state within a packed slot and is unused when the states are stored on their own.
 extern "C" __global__ void groupby_init_kernel(void* slot_storage,
                                                SizeType capacity,
-                                               SizeType agg_state_size)
+                                               SizeType agg_state_size,
+                                               SizeType agg_state_alignment)
 {
   std::size_t slot_stride;
 #if KV_TOGETHER
-  slot_stride = global_groupby_internal::packed_slot_size(agg_state_size);
+  slot_stride = global_groupby_internal::packed_slot_size(agg_state_size, agg_state_alignment);
 #else
   slot_stride = agg_state_size;
 #endif
@@ -36,7 +38,7 @@ extern "C" __global__ void groupby_init_kernel(void* slot_storage,
 #if KV_TOGETHER
     *reinterpret_cast<uint64_t*>(slot_base) = global_groupby_internal::packed_key_sentinel;
     if (agg_state_size != 0) {
-      aggregate_init(slot_base + global_groupby_internal::packed_state_offset);
+      aggregate_init(slot_base + global_groupby_internal::packed_state_offset(agg_state_alignment));
     }
 #else
     aggregate_init(slot_base);

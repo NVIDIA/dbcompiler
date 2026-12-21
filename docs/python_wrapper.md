@@ -42,6 +42,25 @@ result = compiled.execute()
 frame = result.to_cudf(plan.result_column_names)
 ```
 
+## Running SQL queries
+
+After loading a table, use `Session.plan_sql()` to bind a SQL query to its catalog schema. The returned plan can be compiled once and executed repeatedly. For example, using the `orders` table above:
+
+```python
+plan = session.plan_sql("SELECT o.price AS amount FROM orders AS o WHERE o.status = 1")
+compiled = session.compile(plan)
+result = compiled.execute()
+frame = result.to_cudf(plan.result_column_names)
+```
+
+The Python wrapper delegates parsing and binding to C++. The binder looks up registered tables in the session catalog and resolves column names, table aliases and CTEs within the query scope. It lowers equality joins, filtering, CASE, grouping, aggregate subqueries, ordering and top-N queries to the same plan nodes as the Python API. SQL support includes the 22 TPC-H queries. SUBSTRING uses one-based byte positions and constant bounds, as in the native expression API. Unsupported shapes such as joins without equality keys and LIMIT without ORDER BY raise `NotImplementedError`.
+
+Prepare the local SQL files as described in [Run SQL queries](run_instructions.md#run-sql-queries), then run `queries.tpch_sql` from the repository root to check all 22 queries on one GPU. The script compares each result row in order with the corresponding Parquet reference. Pass the scale factor used to generate the references so Q11 uses the corresponding threshold.
+
+```bash
+python -m queries.tpch_sql dataset/datasets/sf100_chunk1g dataset/references --scale-factor 100
+```
+
 ## The session is the ownership boundary
 
 `Session` owns the catalog, one shared `NumaNodeRuntime` per used CPU NUMA node, and one core C++ `GPURuntime` for each enabled GPU. Each runtime owns its device pool, input cache, streams, events, and reusable workers. Result handles and exported Arrow/cudf data keep their native resources alive after the Python session is released.
@@ -74,13 +93,13 @@ joined = dbc.InnerJoinNode(
     left_keys=[probe.column("key")],
     right_keys=[build.column("key")],
 )
-plan = dbc.GatherNode(joined)
+plan = dbc.ConcatenateNode(dbc.GatherNode(joined))
 compiled = session.compile(plan)
 result = compiled.execute(gpus=[0, 1], num_instances=2, num_threads=8)
 frame = result.to_cudf(plan.result_column_names)
 ```
 
-Each scan partitions work across instances, and each build instance receives every filtered build chunk. Probe rows are scanned once and use their instance's join build. Gather returns an owning result on the first selected GPU, with unspecified row order. Reversing `gpus` changes that output GPU; changing `num_instances` reuses the same compiled plan, including several instances per GPU. A broadcast source preserves chunks, while the join build performs its own concatenation. `MaterializeNode` can explicitly request receiver-local buffers when needed.
+Each scan partitions work across instances, and each build instance receives every filtered build chunk. Probe rows are scanned once and use their instance's join build. Gather sends the joined rows to the first selected GPU, where `ConcatenateNode` returns them as one owning table with unspecified row order. Reversing `gpus` changes that output GPU; changing `num_instances` reuses the same compiled plan, including several instances per GPU. A broadcast source preserves chunks, while the join build performs its own concatenation. `MaterializeNode` can explicitly request receiver-local buffers when needed.
 
 The physical plan supplies the communication choices. Lowering validates local operator contracts but does not infer row distribution or choose a communication strategy. Local operators process their own instance's rows.
 
@@ -96,7 +115,7 @@ joined = dbc.InnerJoinNode(
     left_keys=[probe.column("key")],
     right_keys=[build.column("key")],
 )
-result = session.compile(dbc.GatherNode(joined)).execute(
+result = session.compile(dbc.ConcatenateNode(dbc.GatherNode(joined))).execute(
     gpus=[0, 1], num_instances=4, num_hash_partitions=257
 )
 ```
@@ -107,7 +126,7 @@ Materializing selected columns before broadcast lets the producer resolve them i
 
 `SemiJoinNode` and `AntiJoinNode` accept `replicated_build=True` with `build_strategy=dbc.JoinBuildStrategy.BUILD_LEFT` and an immediate `BroadcastNode` as the left input. Each instance probes its partition of the right input. The emit stage ORs the match masks for each original left row, then selects matched rows for semi join or unmatched rows for anti join. Each selected original row is emitted once across all instances, including distinct rows with equal values. An empty right input preserves all left rows for anti join. Both ordinary and RLE probes support this mode.
 
-The separate TPC-H plans in `queries/multi_gpu/` cover Q1–7, Q10–12, Q14–15, Q17, Q19, and Q21. Q4 broadcasts filtered orders and combines per-row match masks before emitting each matching order once. Q21 broadcasts candidate lineitems for build-left anti and semi joins, combines their match masks across instances, and gathers supplier counts before the final aggregation and sort. Q1 and Q6 use ordinary aggregations around a gather to combine local sums and counts before any final arithmetic. Q19 broadcasts qualifying parts, while Q12 and Q14 broadcast qualifying lineitems. In each case, disjoint probe scans feed local aggregates, followed by gather and a final aggregation. Q2, Q15, and Q17 combine global minima, revenues, or quantity statistics before dependent joins. Q11 computes its threshold after combining part values. Q10 broadcasts merged revenue to disjoint customer scans.
+The TPC-H plans in `queries/python/single_gpu/` and `queries/python/multi_gpu/` each cover Q1–22. In the multi-GPU plans, Q4 broadcasts filtered orders and combines per-row match masks before emitting each matching order once. Q21 broadcasts candidate lineitems for build-left anti and semi joins, combines their match masks across instances, and gathers supplier counts before the final aggregation and sort. Q1 and Q6 use ordinary aggregations around a gather to combine local sums and counts before any final arithmetic. Q19 broadcasts qualifying parts, while Q12 and Q14 broadcast qualifying lineitems. In each case, disjoint probe scans feed local aggregates, followed by gather and a final aggregation. Q2, Q15, and Q17 combine global minima, revenues, or quantity statistics before dependent joins. Q11 computes its threshold after combining part values. Q10 broadcasts merged revenue to disjoint customer scans.
 
 The shared runner selects these plans with `--plan multi-gpu --gpus 0 1`. Existing query plans remain the default. `--num-instances` defaults to the selected GPU count and must provide at least one instance per selected GPU. The total `--num-threads` budget configures execution independently of the plan.
 
@@ -170,7 +189,7 @@ Literal helpers make storage semantics visible.
 - `cast_decimal64(expression, scale)` converts non-nullable INT32 or INT64 from scale zero and rescales non-nullable DECIMAL64.
 - `if_then_else(condition, then_value, else_value)` lazily selects one of two matching non-nullable fixed-width expressions.
 
-The `sum()`, `avg()`, `min()`, `max()`, and `count()` helpers create aggregate descriptors rather than ordinary expressions. `count()` represents `COUNT(*)` and therefore has no input expression. MIN and MAX currently accept non-nullable DECIMAL64 and preserve its scale. Expressions and aggregates can be named with `.alias(name)` to be used with `node.column(name)` later. An unnamed output remains addressable by its zero-based position.
+The `sum()`, `avg()`, `min()`, `max()`, and `count()` helpers create aggregate descriptors rather than ordinary expressions. `count()` represents `COUNT(*)` and therefore has no input expression. MIN and MAX accept non-nullable DECIMAL64 or DECIMAL128 and preserve the width and scale. Expressions and aggregates can be named with `.alias(name)` to be used with `node.column(name)` later. An unnamed output remains addressable by its zero-based position.
 
 The Python classes deliberately add syntax rather than semantics. Type promotion, null behavior, decimal scale rules, and supported operations remain C++ engine decisions. Keeping one source of truth prevents Python and C++ queries from silently disagreeing.
 

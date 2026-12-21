@@ -16,8 +16,8 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from queries import tpch
-from queries import tpch_q21 as single_q21
-from queries.multi_gpu import tpch_q21 as multi_q21
+from queries.python.single_gpu import tpch_q21 as single_q21
+from queries.python.multi_gpu import tpch_q21 as multi_q21
 
 
 class ReplicatedAntiJoinTest(unittest.TestCase):
@@ -69,7 +69,7 @@ class ReplicatedAntiJoinTest(unittest.TestCase):
                     residual_predicate=left.column("supplier") != right.column("supplier"),
                     build_strategy=dbc.JoinBuildStrategy.BUILD_LEFT, replicated_build=True,
                 )
-                compiled = session.compile(dbc.GatherNode(join))
+                compiled = session.compile(dbc.ConcatenateNode(dbc.GatherNode(join)))
                 for instances in (2, 5):
                     result = compiled.execute(gpus=[0, 1], num_instances=instances, num_threads=3)
                     with cupy.cuda.Device(result.device):

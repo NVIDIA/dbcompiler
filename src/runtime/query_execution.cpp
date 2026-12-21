@@ -105,7 +105,9 @@ class QueryExecution {
     }
     DBCOMPILER_EXPECTS(
       pipelines.back().width == PipelineWidth::single || placement.num_instances == 1,
-      "The final pipeline needs a gather to instance 0",
+      "This plan can run with only one instance, because its result is not gathered to instance "
+      "0, but this run uses " +
+        std::to_string(placement.num_instances) + " instances",
       NotImplementedError);
     bool const has_parallel =
       std::any_of(pipelines.begin(), pipelines.end(), [](Pipeline const& pipeline) {

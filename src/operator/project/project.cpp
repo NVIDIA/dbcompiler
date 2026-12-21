@@ -105,8 +105,8 @@ ProjectOperator::ProjectOperator(ProjectCodeContainer const* code,
   }
 
   for (ComputedColumnPlan const& plan : computed_columns_) {
-    DBCOMPILER_EXPECTS(!plan.type.nullable(),
-                       "ProjectOperator: nullable computed columns are not supported",
+    DBCOMPILER_EXPECTS(!plan.type.nullable() || plan.type.type_id() == DataType::FLOAT64,
+                       "ProjectOperator: nullable computed columns require FLOAT64",
                        NotImplementedError);
     bool const is_string = plan.type.type_id() == DataType::STRING;
     switch (plan.kind) {

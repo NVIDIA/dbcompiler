@@ -21,6 +21,7 @@
 #include <dbcompiler/catalog.hpp>
 #include <dbcompiler/ltoir_module.hpp>
 #include <dbcompiler/plan/aggregate.hpp>
+#include <dbcompiler/plan/concatenate.hpp>
 #include <dbcompiler/plan/exchange.hpp>
 #include <dbcompiler/plan/expression.hpp>
 #include <dbcompiler/plan/semi_join.hpp>
@@ -253,6 +254,10 @@ void load_semi_join(Catalog& catalog,
                                        mr));
 }
 
+/// Ends a plan by sending the rows of `input` to instance 0 and returning them as one table.
+std::shared_ptr<PlanNode const> gathered_result(std::shared_ptr<PlanNode const> input)
+{ return std::make_shared<ConcatenateNode>(std::make_shared<GatherNode>(std::move(input))); }
+
 std::shared_ptr<PlanNode const> replicated_semi_join(int)
 {
   auto build_scan = std::make_shared<TableScanNode>("build", std::vector<std::string>{"value"});
@@ -269,7 +274,7 @@ std::shared_ptr<PlanNode const> replicated_semi_join(int)
                                              TmaPreloadConfig{},
                                              TmaPreloadConfig{},
                                              true);
-  return std::make_shared<GatherNode>(join);
+  return gathered_result(join);
 }
 
 /// Names the custom Parquet file that every rank of the file scenario registers.
@@ -385,7 +390,7 @@ Scenario scenario(std::string_view name)
 {
   if (name == "gather") {
     return {load_values,
-            [](int) { return std::make_shared<GatherNode>(scan_values()); },
+            [](int) { return gathered_result(scan_values()); },
             1,
             [](Table const& result, int world_size, cuda::stream_ref stream, auto) {
               EXPECT_EQ(sorted_int32(result, 0, stream), all_values(world_size));
@@ -393,9 +398,7 @@ Scenario scenario(std::string_view name)
   }
   if (name == "broadcast") {
     return {load_values,
-            [](int) {
-              return std::make_shared<GatherNode>(std::make_shared<BroadcastNode>(scan_values()));
-            },
+            [](int) { return gathered_result(std::make_shared<BroadcastNode>(scan_values())); },
             2,
             [](Table const& result, int world_size, cuda::stream_ref stream, auto) {
               std::vector<std::int32_t> expected;
@@ -407,15 +410,15 @@ Scenario scenario(std::string_view name)
             }};
   }
   if (name == "split_shuffle") {
-    return {load_values,
-            [](int) {
-              return std::make_shared<GatherNode>(
-                std::make_shared<ShuffleNode>(scan_values(), SplitPartitioner{}));
-            },
-            2,
-            [](Table const& result, int world_size, cuda::stream_ref stream, auto) {
-              EXPECT_EQ(sorted_int32(result, 0, stream), all_values(world_size));
-            }};
+    return {
+      load_values,
+      [](int) {
+        return gathered_result(std::make_shared<ShuffleNode>(scan_values(), SplitPartitioner{}));
+      },
+      2,
+      [](Table const& result, int world_size, cuda::stream_ref stream, auto) {
+        EXPECT_EQ(sorted_int32(result, 0, stream), all_values(world_size));
+      }};
   }
   if (name == "hash_shuffle") {
     return {load_mixed,
@@ -423,8 +426,7 @@ Scenario scenario(std::string_view name)
               auto scan = std::make_shared<TableScanNode>(
                 "mixed", std::vector<std::string>{"key", "flag", "name"});
               auto key = std::make_shared<ColumnRefExpression>(0, DataType{DataType::INT64});
-              return std::make_shared<GatherNode>(
-                std::make_shared<ShuffleNode>(scan, HashPartitioner{{key}}));
+              return gathered_result(std::make_shared<ShuffleNode>(scan, HashPartitioner{{key}}));
             },
             2,
             [](Table const& result,
@@ -454,7 +456,7 @@ Scenario scenario(std::string_view name)
           std::vector<AggregationNode::Aggregate>{{value, AggregationNode::AggregateFunction::SUM}},
           std::vector<std::shared_ptr<Expression const>>{value},
           AggregationNode::Tuning{});
-        return std::make_shared<GatherNode>(grouped);
+        return gathered_result(grouped);
       },
       1,
       [](Table const& result, int world_size, cuda::stream_ref stream, auto) {
@@ -486,7 +488,7 @@ Scenario scenario(std::string_view name)
   }
   if (name == "file_gather") {
     return {load_file,
-            [](int) { return std::make_shared<GatherNode>(scan_values()); },
+            [](int) { return gathered_result(scan_values()); },
             1,
             [](Table const& result, int, cuda::stream_ref stream, auto) {
               EXPECT_EQ(sorted_int32(result, 0, stream),
@@ -495,7 +497,7 @@ Scenario scenario(std::string_view name)
   }
   if (name == "file_order") {
     return {load_files_out_of_order,
-            [](int) { return std::make_shared<GatherNode>(scan_values()); },
+            [](int) { return gathered_result(scan_values()); },
             1,
             {},
             "different plan"};
@@ -516,7 +518,7 @@ Scenario scenario(std::string_view name)
         std::vector<AggregationNode::Aggregate>{{value, AggregationNode::AggregateFunction::SUM}},
         std::vector<std::shared_ptr<Expression const>>{value},
         tuning);
-      return std::make_shared<GatherNode>(grouped);
+      return gathered_result(grouped);
     };
     return aggregate;
   }
@@ -524,7 +526,7 @@ Scenario scenario(std::string_view name)
     // The plans have the same shape and no generated code, and differ only in the scanned column.
     return {load_pair,
             [](int rank) {
-              return std::make_shared<GatherNode>(std::make_shared<TableScanNode>(
+              return gathered_result(std::make_shared<TableScanNode>(
                 "pair", std::vector<std::string>{rank == 0 ? "x" : "y"}));
             },
             1,
@@ -953,8 +955,8 @@ TEST_F(MultiRankTest, ChunksOutsideTheRegisteredPoolAreStagedForRemoteReads)
     rmm::device_async_resource_ref const mr =
       rank == 0 ? created.mr() : rmm::device_async_resource_ref{outside_pool};
     load_values(created.catalog(), rank, created.runtime().stream(), mr);
-    created.pipelines() = PlanLowering{created.catalog(), /*multi_node=*/true}.lower(
-      *std::make_shared<GatherNode>(scan_values()));
+    created.pipelines() =
+      PlanLowering{created.catalog(), /*multi_node=*/true}.lower(*gathered_result(scan_values()));
     compile(created.pipelines());
   }
   auto results                  = run(1);
@@ -1005,13 +1007,14 @@ TEST(MultiNodeLoweringTest, RejectsDependenciesAcrossWidthsWithoutAnExchange)
   auto sum   = std::make_shared<ColumnRefExpression>(0u, int64_type, ExpressionInputSide::right);
   auto above = std::make_shared<BinaryExpression>(BinaryOperator::GREATER, value, sum);
   // Every parallel probe instance reads the single total directly, which only one node holds.
-  GatherNode const direct{std::make_shared<SingletonJoinNode>(scan, total, above)};
-  std::vector<Pipeline> const pipelines = PlanLowering{catalog}.lower(direct);
+  std::shared_ptr<PlanNode const> const direct =
+    gathered_result(std::make_shared<SingletonJoinNode>(scan, total, above));
+  std::vector<Pipeline> const pipelines = PlanLowering{catalog}.lower(*direct);
   EXPECT_THROW(require_node_local_dependencies(pipelines), NotImplementedError);
   // Broadcasting the total gives every instance its own copy through an exchange.
-  GatherNode const broadcast{
-    std::make_shared<SingletonJoinNode>(scan, std::make_shared<BroadcastNode>(total), above)};
-  EXPECT_NO_THROW(require_node_local_dependencies(PlanLowering{catalog}.lower(broadcast)));
+  std::shared_ptr<PlanNode const> const broadcast = gathered_result(
+    std::make_shared<SingletonJoinNode>(scan, std::make_shared<BroadcastNode>(total), above));
+  EXPECT_NO_THROW(require_node_local_dependencies(PlanLowering{catalog}.lower(*broadcast)));
 }
 
 using MultiNodeDictionaryTest = test::TestWithRmm;
@@ -1038,9 +1041,9 @@ TEST_F(MultiNodeDictionaryTest, RejectsConversionsBetweenStringsAndDictionaryIds
   auto orders = std::make_shared<TableScanNode>("orders", std::vector<std::string>{"fruit_id"});
   for (bool const to_string : {false, true}) {
     SCOPED_TRACE(to_string ? "IDs to strings" : "strings to IDs");
-    GatherNode const plan{
-      std::make_shared<StringIdMappingNode>(to_string ? orders : fruit, fruit_name, to_string)};
-    std::vector<Pipeline> const pipelines = lowering.lower(plan);
+    std::shared_ptr<PlanNode const> const plan = gathered_result(
+      std::make_shared<StringIdMappingNode>(to_string ? orders : fruit, fruit_name, to_string));
+    std::vector<Pipeline> const pipelines = lowering.lower(*plan);
     try {
       reject_dictionary_id_conversions(pipelines);
       ADD_FAILURE() << "a multi-node compile accepted a dictionary ID conversion";
@@ -1048,7 +1051,7 @@ TEST_F(MultiNodeDictionaryTest, RejectsConversionsBetweenStringsAndDictionaryIds
       EXPECT_NE(std::string{error.what()}.find("fruit.name"), std::string::npos) << error.what();
     }
   }
-  EXPECT_NO_THROW(reject_dictionary_id_conversions(lowering.lower(GatherNode{fruit})));
+  EXPECT_NO_THROW(reject_dictionary_id_conversions(lowering.lower(*gathered_result(fruit))));
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -1092,7 +1095,7 @@ void check_dense_vmm_string_slice(ClusterRuntime& cluster, bool registered_sourc
   auto input = exchange.make_input(0, rank);
   auto chunk = input->next(runtime.stream());
   ASSERT_NE(chunk, nullptr);
-  Column const* label = chunk->column(0);
+  Column const* label              = chunk->column(0);
   std::size_t const expected_bytes = source.column(0)->varlen_size();
   EXPECT_EQ(label->varlen_size(), expected_bytes);
   EXPECT_EQ(test::read_strings(label, 2, runtime.stream(), runtime.mr()),

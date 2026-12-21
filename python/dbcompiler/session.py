@@ -10,7 +10,7 @@ from typing import Literal, TypedDict
 
 import dbcompiler._native
 from dbcompiler.cluster import Cluster
-from dbcompiler.plan import PlanNode
+from dbcompiler.plan import OutputColumn, PlanNode
 
 _default_soft_row_limit = 200_000_000
 
@@ -568,6 +568,28 @@ class Session:
         to each column referencing it.
         """
         return self._core.table_storage_stats(table_name)
+
+    def plan_sql(self, sql: str) -> PlanNode:
+        """Parse and bind one SELECT in C++ using the session's registered table schemas.
+
+        The plan must run with one instance. ``execute`` raises ``NotImplementedError`` for more.
+        Every selected GPU needs at least one instance, so the plan cannot run with several GPUs
+        selected.
+
+        Warning:
+            Integer and decimal arithmetic, including rescaling for comparisons, can silently
+            overflow during execution. Integer sums accumulate in ``INT64``. Sums of ``DECIMAL64``
+            inputs accumulate in ``DECIMAL128`` and return that type. A wider accumulator cannot
+            recover values that overflowed before aggregation.
+
+        Raises:
+            ValueError: If the SQL is malformed or a column is unknown or ambiguous.
+            RuntimeError: If a referenced table is not registered in the session.
+            NotImplementedError: If the query uses an unsupported SQL feature.
+        """
+        native, names, types = self._core.plan_sql(sql)
+        columns = (OutputColumn(name, dtype) for name, dtype in zip(names, types, strict=True))
+        return PlanNode(native, columns)
 
     def compile_async(self, plan: PlanNode) -> PendingQuery:
         """Starts compiling ``plan`` to GPU code and returns without waiting for the code.

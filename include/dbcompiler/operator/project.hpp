@@ -119,7 +119,7 @@ class ProjectOperator : public Operator {
    *
    * @throw LogicError if a moved input column is repeated, a plan's kind does not match its type,
    *        or `code` is inconsistent with the presence of computed columns.
-   * @throw NotImplementedError for nullable computed columns.
+   * @throw NotImplementedError if a nullable computed column has a type other than `FLOAT64`.
    */
   ProjectOperator(ProjectCodeContainer const* code,
                   std::vector<ProjectColumn> output_columns,

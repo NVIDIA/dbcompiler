@@ -23,6 +23,7 @@
 #include <dbcompiler/plan/aggregate.hpp>
 #include <dbcompiler/plan/anti_join.hpp>
 #include <dbcompiler/plan/column_descriptor.hpp>
+#include <dbcompiler/plan/concatenate.hpp>
 #include <dbcompiler/plan/exchange.hpp>
 #include <dbcompiler/plan/expression.hpp>
 #include <dbcompiler/plan/filter.hpp>
@@ -188,13 +189,14 @@ class ColumnRefCollector : public RecursiveExpressionVisitor {
  * the chain bounds every value to the inline capacity, and otherwise a view string that points into
  * that column's bytes until the operator copies them.
  *
- * @throw NotImplementedError for a nullable result or any other STRING-valued expression shape.
+ * @throw NotImplementedError for nullable types other than FLOAT64 or for unsupported STRING
+ * expressions.
  */
 [[nodiscard]] ComputedColumnPlan classify_computed_column(Expression const& expression)
 {
   DataType const type = expression.type();
-  DBCOMPILER_EXPECTS(!type.nullable(),
-                     "compile_plan: project expressions cannot produce nullable columns",
+  DBCOMPILER_EXPECTS(!type.nullable() || type.type_id() == DataType::FLOAT64,
+                     "compile_plan: nullable computed projections require FLOAT64",
                      NotImplementedError);
   if (type.type_id() != DataType::STRING) {
     return ComputedColumnPlan{type, ComputedColumnPlan::Kind::fixed_width, std::nullopt};
@@ -816,7 +818,15 @@ class LoweringContext {
    *        does not support.
    */
   [[nodiscard]] LoweredPlan lower(PlanNode const& node);
-  [[nodiscard]] LoweredPlan collect_result(LoweredPlan input);
+
+  /**
+   * @brief Reports whether a lowered subtree ends in a sink.
+   *
+   * A subtree that does not end in a sink only streams chunks, so it has no table to return.
+   *
+   * @param[in] plan Subtree returned by `lower()`.
+   */
+  [[nodiscard]] bool ends_in_sink(LoweredPlan const& plan) const;
 
   /**
    * @brief Transfers the completed pipelines out of this context.
@@ -858,6 +868,7 @@ class LoweringContext {
   [[nodiscard]] LoweredPlan lower_broadcast_or_gather(PlanNode const& input,
                                                       BroadcastGatherMode mode);
   [[nodiscard]] LoweredPlan lower_shuffle(ShuffleNode const& shuffle);
+  [[nodiscard]] LoweredPlan lower_concatenate(ConcatenateNode const& concatenate);
   void materialize_if_needed(LoweredPlan& input,
                              std::vector<MaterializeRequest> const& requests,
                              std::string_view consumer,
@@ -978,6 +989,9 @@ LoweredPlan LoweringContext::lower(PlanNode const& node)
   if (ShuffleNode const* shuffle = dynamic_cast<ShuffleNode const*>(&node)) {
     return lower_shuffle(*shuffle);
   }
+  if (ConcatenateNode const* concatenate = dynamic_cast<ConcatenateNode const*>(&node)) {
+    return lower_concatenate(*concatenate);
+  }
   if (auto const* mapping = dynamic_cast<StringIdMappingNode const*>(&node)) {
     return lower_string_id_mapping(*mapping);
   }
@@ -1022,6 +1036,9 @@ LoweredPlan LoweringContext::lower(PlanNode const& node)
   if (SortNode const* sort = dynamic_cast<SortNode const*>(&node)) { return lower_sort(*sort); }
   throw NotImplementedError{"compile_plan: the driver cannot lower this plan node type"};
 }
+
+bool LoweringContext::ends_in_sink(LoweredPlan const& plan) const
+{ return pipeline_builder_.is_complete(plan.pipeline_id); }
 
 std::vector<Pipeline> LoweringContext::release_pipelines()
 { return pipeline_builder_.release_pipelines(); }
@@ -1188,10 +1205,11 @@ LoweredPlan LoweringContext::lower_shuffle(ShuffleNode const& shuffle)
   return input;
 }
 
-LoweredPlan LoweringContext::collect_result(LoweredPlan input)
+LoweredPlan LoweringContext::lower_concatenate(ConcatenateNode const& concatenate)
 {
-  // The final collector needs plain input and owns the concatenated values and string characters.
-  normalize_concatenated_build_columns(input, "gather result");
+  LoweredPlan input = ensure_open(lower(concatenate.input()));
+  // The collector needs plain input and owns the concatenated values and string characters.
+  normalize_concatenated_build_columns(input, "concatenate");
   std::vector<DataType> const types = column_types(input.columns);
   finish_pipeline(input,
                   std::make_unique<CollectBlueprint>(types, collect_input_dependencies(input)),
@@ -3049,9 +3067,9 @@ std::vector<Pipeline> PlanLowering::lower(PlanNode const& root) const
 {
   LoweringContext lowering{catalog_, multi_node_};
   LoweredPlan output = lowering.lower(root);
-  if (dynamic_cast<GatherNode const*>(&root) != nullptr) {
-    output = lowering.collect_result(std::move(output));
-  }
+  DBCOMPILER_EXPECTS(lowering.ends_in_sink(output),
+                     "compile_plan: the root of the plan streams chunks and returns no table. "
+                     "Wrap the root in a ConcatenateNode to return its rows as one table.");
   promote_cached_buffers(output, CachedBufferReleaseClass::escaping);
   DBCOMPILER_EXPECTS(collect_provenance(output).empty(),
                      "compile_plan: the final result still references operator-owned storage");

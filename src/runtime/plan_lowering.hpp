@@ -33,6 +33,8 @@ class PlanLowering {
 
   /**
    * @brief Lowers `root` and returns complete pipelines in stable topological order.
+   *
+   * @throw LogicError if `root` streams chunks instead of returning a table.
    */
   [[nodiscard]] std::vector<Pipeline> lower(PlanNode const& root) const;
 

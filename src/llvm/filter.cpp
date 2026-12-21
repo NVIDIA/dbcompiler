@@ -59,7 +59,7 @@ void generate_filter_predicate(llvm::Module& module,
   llvm::IRBuilder<> builder{entry};
   DualIndexAccess access{cols, shared_base, local_idx, global_idx, access_plans};
   ExpressionCompiler compiler{builder, access};
-  auto* result = compiler.compile(root);
+  auto* result = compiler.compile_predicate(root);
   builder.CreateRet(builder.CreateZExt(result, i32_ty, "predicate_result"));
 }
 

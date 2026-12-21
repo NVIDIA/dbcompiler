@@ -39,7 +39,7 @@ default_device_cache_percent_of_pool = 80
 reference_relative_tolerance = Decimal("0.01")
 reference_absolute_tolerance = Decimal("0.01")
 supported_plans = ("single-gpu", "multi-gpu")
-multi_gpu_query_numbers = tuple(range(1, 23))
+query_numbers = tuple(range(1, 23))
 supported_exchange_deliveries = ("borrow", "copy")
 supported_input_locations = ("device", "host", "cache", "file")
 supported_compressions = ("plain", "compressed")
@@ -548,86 +548,12 @@ def registered_query_factories(plan: str = "single-gpu") -> dict[int, QueryFacto
     """Return the factory of every query that the ``plan`` set defines, keyed by query number."""
     if plan not in supported_plans:
         raise ValueError(f"unsupported plan {plan!r}; choose one of {supported_plans}")
-    if plan == "multi-gpu":
-        module_prefix = f"{__package__}.multi_gpu" if __package__ else "multi_gpu"
-        return {
-            query_number: importlib.import_module(
-                f"{module_prefix}.tpch_q{query_number}"
-            ).build_query
-            for query_number in multi_gpu_query_numbers
-        }
-    if __package__:
-        from . import (
-            tpch_q1,
-            tpch_q2,
-            tpch_q3,
-            tpch_q4,
-            tpch_q5,
-            tpch_q6,
-            tpch_q7,
-            tpch_q8,
-            tpch_q9,
-            tpch_q10,
-            tpch_q11,
-            tpch_q12,
-            tpch_q13,
-            tpch_q14,
-            tpch_q15,
-            tpch_q16,
-            tpch_q17,
-            tpch_q18,
-            tpch_q19,
-            tpch_q20,
-            tpch_q21,
-            tpch_q22,
-        )
-    else:
-        import tpch_q1
-        import tpch_q2
-        import tpch_q3
-        import tpch_q4
-        import tpch_q5
-        import tpch_q6
-        import tpch_q7
-        import tpch_q8
-        import tpch_q9
-        import tpch_q10
-        import tpch_q11
-        import tpch_q12
-        import tpch_q13
-        import tpch_q14
-        import tpch_q15
-        import tpch_q16
-        import tpch_q17
-        import tpch_q18
-        import tpch_q19
-        import tpch_q20
-        import tpch_q21
-        import tpch_q22
-
+    family = "multi_gpu" if plan == "multi-gpu" else "single_gpu"
+    # Direct script execution puts queries/ on sys.path. Module execution uses its package.
+    prefix = f"{__package__}.python" if __package__ else "python"
     return {
-        1: tpch_q1.build_query,
-        2: tpch_q2.build_query,
-        3: tpch_q3.build_query,
-        4: tpch_q4.build_query,
-        5: tpch_q5.build_query,
-        6: tpch_q6.build_query,
-        7: tpch_q7.build_query,
-        8: tpch_q8.build_query,
-        9: tpch_q9.build_query,
-        10: tpch_q10.build_query,
-        11: tpch_q11.build_query,
-        12: tpch_q12.build_query,
-        13: tpch_q13.build_query,
-        14: tpch_q14.build_query,
-        15: tpch_q15.build_query,
-        16: tpch_q16.build_query,
-        17: tpch_q17.build_query,
-        18: tpch_q18.build_query,
-        19: tpch_q19.build_query,
-        20: tpch_q20.build_query,
-        21: tpch_q21.build_query,
-        22: tpch_q22.build_query,
+        number: importlib.import_module(f"{prefix}.{family}.tpch_q{number}").build_query
+        for number in query_numbers
     }
 
 
@@ -650,7 +576,7 @@ def add_execution_arguments(parser: argparse.ArgumentParser) -> None:
         default="single-gpu",
         help=(
             "Physical plan family (default: single-gpu; multi-gpu supports "
-            + ", ".join(f"Q{query_number}" for query_number in multi_gpu_query_numbers) + ")"
+            + ", ".join(f"Q{query_number}" for query_number in query_numbers) + ")"
         ),
     )
     parser.add_argument(
@@ -749,7 +675,7 @@ def validate_execution_options(
 
 def parse_cmd_arguments(argv: Sequence[str] | None = None) -> argparse.Namespace:
     """Parse the command line shared by all Python TPC-H queries."""
-    registered_queries = sorted(registered_query_factories())
+    registered_queries = query_numbers
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
@@ -1209,9 +1135,8 @@ def run_query(
         scale_factor: TPC-H scale factor used for Q11's fraction.
         gpus: Ordered CUDA device IDs used for loading and execution, defaulting to the current
             device. More than one GPU requires the multi-gpu plan family.
-        plan: Physical plan family, single-gpu by default. The multi-gpu family currently supplies
-            Q1-3, Q5-7, Q10-12, Q14-15, Q17, and Q19, and also works with one GPU. The original plans
-            remain unchanged.
+        plan: Physical plan family, single-gpu by default. Both families cover Q1–22.
+            The multi-gpu plans also work with one GPU.
         num_instances: Parallel pipeline instances, defaulting to and no fewer than the selected
             GPU count.
         exchange_delivery: ``"borrow"`` or ``"copy"`` to force how exchange receivers obtain

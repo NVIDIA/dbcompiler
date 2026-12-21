@@ -17,6 +17,14 @@ add_executable(sort_test sort_test.cpp)
 target_link_libraries(sort_test PRIVATE dbcompiler compile_utilities GTest::gtest_main)
 gtest_discover_tests(sort_test WORKING_DIRECTORY ${CMAKE_RUNTIME_OUTPUT_DIRECTORY})
 
+add_executable(sql_binder_test sql_binder_test.cpp)
+target_link_libraries(sql_binder_test PRIVATE dbcompiler compile_utilities GTest::gtest_main)
+gtest_discover_tests(sql_binder_test WORKING_DIRECTORY ${CMAKE_RUNTIME_OUTPUT_DIRECTORY})
+
+add_executable(sql_parser_test sql_parser_test.cpp)
+target_link_libraries(sql_parser_test PRIVATE dbcompiler GTest::gtest_main)
+gtest_discover_tests(sql_parser_test WORKING_DIRECTORY ${CMAKE_RUNTIME_OUTPUT_DIRECTORY})
+
 add_executable(expression_test expression_test.cpp)
 target_link_libraries(expression_test PRIVATE dbcompiler GTest::gtest_main)
 gtest_discover_tests(expression_test WORKING_DIRECTORY ${CMAKE_RUNTIME_OUTPUT_DIRECTORY})

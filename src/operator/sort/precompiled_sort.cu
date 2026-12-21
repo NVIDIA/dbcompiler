@@ -86,6 +86,10 @@ __device__ int compare_key_values(SortKeyDescriptor const& key,
       auto const* values = static_cast<float const*>(key.data);
       return compare_floating_values(values[lhs_row_idx], values[rhs_row_idx]);
     }
+    case DataType::DECIMAL128: {
+      auto const* values = static_cast<__int128 const*>(key.data);
+      return compare_values(values[lhs_row_idx], values[rhs_row_idx]);
+    }
     case DataType::FLOAT64: {
       auto const* values = static_cast<double const*>(key.data);
       return compare_floating_values(values[lhs_row_idx], values[rhs_row_idx]);

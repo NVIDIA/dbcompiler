@@ -32,8 +32,9 @@ namespace {
 
 llvm::Type* project_storage_type(llvm::LLVMContext& context, DataType type)
 {
-  DBCOMPILER_EXPECTS(
-    !type.nullable(), "project expressions cannot produce nullable columns", NotImplementedError);
+  DBCOMPILER_EXPECTS(!type.nullable() || type.type_id() == DataType::FLOAT64,
+                     "nullable project expressions require FLOAT64",
+                     NotImplementedError);
   return type.type_id() == DataType::BOOL ? llvm::Type::getInt8Ty(context)
                                           : fixed_width_llvm_type(context, type);
 }
@@ -104,6 +105,14 @@ void generate_project_row(llvm::Module& module,
     llvm::Value* output_element =
       builder.CreateInBoundsGEP(storage_type, output_column, global_idx, "project_output_element");
     builder.CreateStore(value, output_element);
+    if (expression->type().nullable()) {
+      llvm::Value* validity_slot = builder.CreateConstInBoundsGEP1_32(
+        pointer_type, output_columns, output_slots.columns[expression_idx].validity);
+      llvm::Value* validity = builder.CreateLoad(pointer_type, validity_slot);
+      builder.CreateStore(
+        builder.CreateZExt(compiler.compile_validity(*expression), builder.getInt8Ty()),
+        builder.CreateInBoundsGEP(builder.getInt8Ty(), validity, global_idx));
+    }
   }
   builder.CreateRetVoid();
 }

@@ -22,6 +22,7 @@ llvm::Type* fixed_width_llvm_type(llvm::LLVMContext& context, DataType type)
     case DataType::STRING: return llvm::Type::getInt64Ty(context);
     case DataType::FLOAT32: return llvm::Type::getFloatTy(context);
     case DataType::FLOAT64: return llvm::Type::getDoubleTy(context);
+    case DataType::DECIMAL128: return llvm::Type::getInt128Ty(context);
     default: throw NotImplementedError{"fixed-width LLVM type is not supported for this DataType"};
   }
 }

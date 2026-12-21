@@ -5,6 +5,7 @@
 
 #include "../src/runtime/concrete_operator_blueprints.hpp"
 #include "../src/runtime/cuda_exchange.hpp"
+#include "../src/runtime/exchange_blueprints.hpp"
 #include "../src/runtime/plan_lowering.hpp"
 #include "../src/runtime/query_execution.hpp"
 #include "../src/runtime/stage_completion.hpp"
@@ -13,7 +14,9 @@
 
 #include <dbcompiler/operator/exchange.hpp>
 #include <dbcompiler/operator/shuffle.hpp>
+#include <dbcompiler/plan/aggregate.hpp>
 #include <dbcompiler/plan/anti_join.hpp>
+#include <dbcompiler/plan/concatenate.hpp>
 #include <dbcompiler/plan/exchange.hpp>
 #include <dbcompiler/plan/filter.hpp>
 #include <dbcompiler/plan/inner_join.hpp>
@@ -141,7 +144,7 @@ class ExchangeFixture : public ::testing::Test {
       std::vector<std::string>{"value"},
       cached ? std::vector<TableScanNode::CachedColumn>{{"value", data_buffer}}
              : std::vector<TableScanNode::CachedColumn>{});
-    GatherNode plan{std::make_shared<BroadcastNode>(scan)};
+    ConcatenateNode plan{std::make_shared<GatherNode>(std::make_shared<BroadcastNode>(scan))};
     return PlanLowering{catalog}.lower(plan);
   }
   /// A null `exchange` makes the run build its own, choosing delivery from `delivery`.
@@ -229,6 +232,37 @@ class SingleGPUExchangeTest : public ExchangeFixture {
   SingleGPUExchangeTest() : ExchangeFixture{1} {}
 };
 
+TEST_F(SingleGPUExchangeTest, GroupingOnlyPreservesTheExplicitGather)
+{
+  Catalog input;
+  input.register_table("input", {{"key", DataType{DataType::INT32}}});
+  input.append_partition("input", table(0, {7, 9, 7}));
+  auto scan = std::make_shared<TableScanNode>("input", std::vector<std::string>{"key"});
+  auto key  = std::make_shared<ColumnRefExpression>(0, DataType{DataType::INT32});
+  auto distinct =
+    std::make_shared<AggregationNode>(scan,
+                                      nullptr,
+                                      std::vector<AggregationNode::Aggregate>{},
+                                      std::vector<std::shared_ptr<Expression const>>{key},
+                                      AggregationNode::Tuning{});
+  PlanLowering const lowering{input};
+
+  auto pipelines      = lowering.lower(ConcatenateNode{std::make_shared<GatherNode>(distinct)});
+  SizeType gathers    = 0;
+  SizeType collectors = 0;
+  for (auto const& pipeline : pipelines) {
+    auto const* sink = pipeline.operators.back().get();
+    if (dynamic_cast<BroadcastGatherSinkBlueprint const*>(sink)) { ++gathers; }
+    if (dynamic_cast<CollectBlueprint const*>(sink)) { ++collectors; }
+  }
+  EXPECT_EQ(gathers, 1);
+  EXPECT_EQ(collectors, 1);
+  compile(pipelines);
+  auto result = run(pipelines, input, nullptr, /*instances=*/1, /*threads=*/1);
+  ASSERT_EQ(result->num_columns(), 1);
+  EXPECT_EQ(read(*result), (std::vector<int>{7, 9}));
+}
+
 TEST_F(ExchangeTest, BroadcastAndGatherResolveWidthsAndOwnTheFinalResult)
 {
   Catalog input  = catalog();
@@ -278,7 +312,8 @@ TEST_F(ExchangeTest, BroadcastJoinAcceptsBorrowedAndOwningDeliveries)
                                               build,
                                               std::vector<std::shared_ptr<Expression const>>{key},
                                               std::vector<std::shared_ptr<Expression const>>{key});
-  std::vector<Pipeline> const pipelines = PlanLowering{input}.lower(GatherNode{join});
+  std::vector<Pipeline> const pipelines =
+    PlanLowering{input}.lower(ConcatenateNode{std::make_shared<GatherNode>(join)});
   compile(pipelines);
   for (ExchangeDeliveryClass const delivery : delivery_classes) {
     ObservedExchange exchange{delivery_resources(), delivery};
@@ -301,7 +336,7 @@ TEST_F(ExchangeTest, GatherAndBroadcastChangeScopeAcrossContinuations)
   auto scan     = std::make_shared<TableScanNode>("input", std::vector<std::string>{"value"});
   auto gathered = std::make_shared<GatherNode>(scan);
   auto sorted   = std::make_shared<SortNode>(gathered, std::vector<SortNode::Key>{{0}});
-  GatherNode plan{std::make_shared<BroadcastNode>(sorted)};
+  ConcatenateNode plan{std::make_shared<GatherNode>(std::make_shared<BroadcastNode>(sorted))};
   auto pipelines = PlanLowering{input}.lower(plan);
   ASSERT_EQ(pipelines.size(), 5);
   EXPECT_EQ(pipelines[0].width, PipelineWidth::parallel);
@@ -352,7 +387,7 @@ TEST_F(ExchangeTest, SplitShuffleChainsRetainUpstreamOwnersAndCachedInputs)
     auto broadcast = std::make_shared<BroadcastNode>(scan);
     auto first     = std::make_shared<ShuffleNode>(broadcast, SplitPartitioner{});
     auto second    = std::make_shared<ShuffleNode>(first, SplitPartitioner{});
-    GatherNode plan{second};
+    ConcatenateNode plan{std::make_shared<GatherNode>(second)};
     std::vector<Pipeline> pipelines = PlanLowering{input}.lower(plan);
     ASSERT_EQ(pipelines.size(), 5);
     EXPECT_EQ(pipelines[1].retained_provenance_dependencies, (std::vector<PipelineId>{0}));
@@ -672,7 +707,8 @@ void ExchangeFixture::expect_replicated_semi_join()
                                              TmaPreloadConfig{},
                                              TmaPreloadConfig{},
                                              true);
-  std::vector<Pipeline> const pipelines = PlanLowering{input}.lower(GatherNode{join});
+  std::vector<Pipeline> const pipelines =
+    PlanLowering{input}.lower(ConcatenateNode{std::make_shared<GatherNode>(join)});
   compile(pipelines);
   for (ExchangeDeliveryClass const delivery : delivery_classes) {
     for (SizeType const instances : {2, 4, 8}) {
@@ -717,7 +753,8 @@ TEST_F(ExchangeTest, ReplicatedAntiJoinUsesMaskExchangeWithEmptyInputs)
                                                TmaPreloadConfig{},
                                                TmaPreloadConfig{},
                                                true);
-    std::vector<Pipeline> const pipelines = PlanLowering{input}.lower(GatherNode{join});
+    std::vector<Pipeline> const pipelines =
+      PlanLowering{input}.lower(ConcatenateNode{std::make_shared<GatherNode>(join)});
     compile(pipelines);
     for (ExchangeDeliveryClass const delivery : delivery_classes) {
       for (SizeType const instances : {2, 4, 8}) {
@@ -906,7 +943,7 @@ TEST_F(SingleGPUExchangeTest, GatherResolvesPositionLists)
     scan,
     std::make_shared<BinaryExpression>(
       BinaryOperator::LESS, value, std::make_shared<LiteralExpression>(6)));
-  GatherNode const plan{filter};
+  ConcatenateNode const plan{std::make_shared<GatherNode>(filter)};
   CUDADeviceGuard const guard{GPUDeviceId{0}};
   initialize_jit_compiler();
   auto ends_with_materialization = [](Pipeline const& pipeline) {
@@ -925,6 +962,83 @@ TEST_F(SingleGPUExchangeTest, GatherResolvesPositionLists)
   }
 }
 
+TEST_F(SingleGPUExchangeTest, ConcatenateReturnsAStreamingInputOnOneInstanceOnly)
+{
+  Catalog input = catalog();
+  auto scan     = std::make_shared<TableScanNode>("input", std::vector<std::string>{"value"});
+  auto value    = std::make_shared<ColumnRefExpression>(0, DataType{DataType::INT32});
+  // A filter only streams chunks, so the plan needs the concatenation to return a table.
+  auto filter = std::make_shared<FilterNode>(
+    scan,
+    std::make_shared<BinaryExpression>(
+      BinaryOperator::LESS, value, std::make_shared<LiteralExpression>(6)));
+  CUDADeviceGuard const guard{GPUDeviceId{0}};
+  initialize_jit_compiler();
+
+  std::vector<Pipeline> const pipelines = PlanLowering{input}.lower(ConcatenateNode{filter});
+  // The sink joins the scan's pipeline, where a gather would start a single-instance one.
+  ASSERT_EQ(pipelines.size(), 1);
+  EXPECT_EQ(pipelines.front().width, PipelineWidth::parallel);
+  EXPECT_NE(dynamic_cast<CollectBlueprint const*>(pipelines.front().operators.back().get()),
+            nullptr);
+  compile(pipelines);
+  EXPECT_EQ(read(*run(pipelines, input, nullptr, /*instances=*/1, /*threads=*/2)),
+            (std::vector<int>{0, 1, 2, 3, 4, 5}));
+  // Each instance would hold only its own rows, and only instance 0's table is returned.
+  EXPECT_THROW((void)run(pipelines, input, nullptr, /*instances=*/2), NotImplementedError);
+}
+
+TEST_F(SingleGPUExchangeTest, ConcatenateComposesWithGatherAcrossInstances)
+{
+  Catalog input = catalog();
+  auto scan     = std::make_shared<TableScanNode>("input", std::vector<std::string>{"value"});
+  std::vector<int> expected(12);
+  std::iota(expected.begin(), expected.end(), 0);
+  {
+    // Below a gather, every instance concatenates its own share of the scan.
+    auto local = std::make_shared<ConcatenateNode>(scan);
+    std::vector<Pipeline> const pipelines =
+      PlanLowering{input}.lower(ConcatenateNode{std::make_shared<GatherNode>(local)});
+    ASSERT_EQ(pipelines.size(), 3);
+    EXPECT_EQ(pipelines[0].width, PipelineWidth::parallel);
+    EXPECT_EQ(pipelines[1].width, PipelineWidth::parallel);
+    EXPECT_EQ(pipelines[2].width, PipelineWidth::single);
+    compile(pipelines);
+    EXPECT_EQ(read(*run(pipelines, input, nullptr, /*instances=*/2)), expected);
+  }
+  {
+    // Above a gather, the concatenation runs on instance 0 alone and may end the plan.
+    std::vector<Pipeline> const pipelines =
+      PlanLowering{input}.lower(ConcatenateNode{std::make_shared<GatherNode>(scan)});
+    ASSERT_EQ(pipelines.size(), 2);
+    EXPECT_EQ(pipelines[0].width, PipelineWidth::parallel);
+    EXPECT_EQ(pipelines[1].width, PipelineWidth::single);
+    compile(pipelines);
+    EXPECT_EQ(read(*run(pipelines, input, nullptr, /*instances=*/2)), expected);
+  }
+}
+
+TEST_F(SingleGPUExchangeTest, RejectsAPlanWhoseRootStreamsChunks)
+{
+  Catalog input = catalog();
+  auto scan     = std::make_shared<TableScanNode>("input", std::vector<std::string>{"value"});
+  // A gather brings the rows to instance 0 but still streams them, as a scan does.
+  for (bool const gathered : {false, true}) {
+    SCOPED_TRACE(gathered);
+    try {
+      if (gathered) {
+        (void)PlanLowering{input}.lower(GatherNode{scan});
+      } else {
+        (void)PlanLowering{input}.lower(*scan);
+      }
+      ADD_FAILURE() << "lowering accepted a plan whose root returns no table";
+    } catch (LogicError const& error) {
+      EXPECT_NE(std::string{error.what()}.find("ConcatenateNode"), std::string::npos)
+        << error.what();
+    }
+  }
+}
+
 TEST_F(SingleGPUExchangeTest, BroadcastDecodesDenseEncodedColumnsOnlyForRemoteTransfers)
 {
   Catalog input;
@@ -932,7 +1046,7 @@ TEST_F(SingleGPUExchangeTest, BroadcastDecodesDenseEncodedColumnsOnlyForRemoteTr
     "encoded",
     {{"key", DataType{DataType::INT32}, ColumnEncoding{.value_spec = for_bitpack_spec()}}});
   auto scan = std::make_shared<TableScanNode>("encoded", std::vector<std::string>{"key"});
-  GatherNode const plan{std::make_shared<BroadcastNode>(scan)};
+  ConcatenateNode const plan{std::make_shared<GatherNode>(std::make_shared<BroadcastNode>(scan))};
   CUDADeviceGuard const guard{GPUDeviceId{0}};
   initialize_jit_compiler();
   for (bool const multi_node : {false, true}) {
@@ -974,7 +1088,7 @@ TEST_F(SingleGPUExchangeTest, GatherCopiesOnlyTheRowsOfManySmallJoinChunks)
                                               build,
                                               std::vector<std::shared_ptr<Expression const>>{key},
                                               std::vector<std::shared_ptr<Expression const>>{key});
-  auto pipelines = PlanLowering{input}.lower(GatherNode{join});
+  auto pipelines = PlanLowering{input}.lower(ConcatenateNode{std::make_shared<GatherNode>(join)});
   compile(pipelines);
   std::unique_ptr<Table> result = run(pipelines, input, nullptr, 2, 2, ExchangeDeliveryClass::copy);
   ASSERT_EQ(result->num_columns(), 2);

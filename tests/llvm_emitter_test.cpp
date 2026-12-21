@@ -19,6 +19,7 @@
 #include <llvm/IR/BasicBlock.h>
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/Function.h>
+#include <llvm/IR/InlineAsm.h>
 #include <llvm/IR/InstrTypes.h>
 #include <llvm/IR/Instructions.h>
 #include <llvm/IR/LLVMContext.h>
@@ -382,6 +383,125 @@ TEST(LlvmEmitterTest, LocalGroupbyKeepsConditionalColumnReadInsideBranch)
   ASSERT_NE(else_block, nullptr);
   EXPECT_GT(count_load_instructions(*then_block), 0u);
   EXPECT_EQ(count_load_instructions(*else_block), 0u);
+}
+
+// Threads replace a 128-bit extremum with a single compare-and-swap, which needs a 16-byte aligned
+// address. A 64-bit atomic here would mean the value is updated one word at a time, which cannot
+// be made safe without a lock.
+TEST(LlvmEmitterTest, WideExtremaUseAlignedCompareAndSwap)
+{
+  using namespace dbcompiler;
+  using Function = AggregationNode::AggregateFunction;
+  DataType const key_type{DataType::INT64};
+  DataType const narrow_type{DataType::DECIMAL64, /*scale=*/2};
+  auto key    = std::make_shared<ColumnRefExpression>(0u, key_type);
+  auto amount = std::make_shared<CastExpression>(
+    std::make_shared<ColumnRefExpression>(1u, narrow_type), DataType{DataType::DECIMAL128, 2});
+  auto bitcode =
+    emit_local_groupby(nullptr,
+                       {key},
+                       {{amount, Function::MIN}, {amount, Function::MAX}},
+                       {ColumnDescriptor{.type = key_type}, ColumnDescriptor{.type = narrow_type}},
+                       {},
+                       {});
+  // The operator learns from the bitcode that it must place every state on a 16-byte boundary.
+  EXPECT_EQ(bitcode.state_alignment, 16u);
+  EXPECT_EQ(bitcode.state_size % 16, 0u);
+
+  llvm::LLVMContext context;
+  auto module = parse_bitcode(bitcode.update_source.bitcode, context);
+  ASSERT_FALSE(llvm::verifyModule(*module, &llvm::errs()));
+  auto const* update = module->getFunction("aggregate_update");
+  ASSERT_NE(update, nullptr);
+
+  int num_exchanges  = 0;
+  int num_wide_reads = 0;
+  for (llvm::BasicBlock const& block : *update) {
+    for (llvm::Instruction const& instruction : block) {
+      EXPECT_FALSE(llvm::isa<llvm::AtomicRMWInst>(instruction));
+      // The value sits at a fixed offset of the state. Nothing inspects the address at run time.
+      EXPECT_FALSE(llvm::isa<llvm::PtrToIntInst>(instruction));
+      if (auto const* exchange = llvm::dyn_cast<llvm::AtomicCmpXchgInst>(&instruction)) {
+        ++num_exchanges;
+        EXPECT_TRUE(exchange->getNewValOperand()->getType()->isIntegerTy(128));
+        EXPECT_EQ(exchange->getAlign().value(), 16u);
+      }
+      auto const* call = llvm::dyn_cast<llvm::CallInst>(&instruction);
+      if (call != nullptr && call->isInlineAsm()) {
+        auto const* read = llvm::cast<llvm::InlineAsm>(call->getCalledOperand());
+        EXPECT_TRUE(llvm::StringRef{read->getAsmString()}.contains("ld.relaxed.gpu.b128"));
+        ++num_wide_reads;
+      }
+    }
+  }
+  // One read and one compare-and-swap for the minimum, and the same for the maximum.
+  EXPECT_EQ(num_exchanges, 2);
+  EXPECT_EQ(num_wide_reads, 2);
+}
+
+// Threads read a shared 64-bit extremum before they write it. The atomic update writes the slot
+// even when the stored value stays the same, so it must run only for a row that improves on the
+// value read.
+TEST(LlvmEmitterTest, NarrowExtremaReadBeforeTheyWrite)
+{
+  using namespace dbcompiler;
+  using Function = AggregationNode::AggregateFunction;
+  DataType const key_type{DataType::INT64};
+  DataType const amount_type{DataType::DECIMAL64, /*scale=*/2};
+  auto key    = std::make_shared<ColumnRefExpression>(0u, key_type);
+  auto amount = std::make_shared<ColumnRefExpression>(1u, amount_type);
+  auto bitcode =
+    emit_local_groupby(nullptr,
+                       {key},
+                       {{amount, Function::MIN}, {amount, Function::MAX}},
+                       {ColumnDescriptor{.type = key_type}, ColumnDescriptor{.type = amount_type}},
+                       {},
+                       {});
+
+  llvm::LLVMContext context;
+  auto module = parse_bitcode(bitcode.update_source.bitcode, context);
+  ASSERT_FALSE(llvm::verifyModule(*module, &llvm::errs()));
+  auto const* update = module->getFunction("aggregate_update");
+  ASSERT_NE(update, nullptr);
+
+  int num_minimum_updates = 0;
+  int num_maximum_updates = 0;
+  for (llvm::BasicBlock const& block : *update) {
+    for (llvm::Instruction const& instruction : block) {
+      auto const* atomic = llvm::dyn_cast<llvm::AtomicRMWInst>(&instruction);
+      if (atomic == nullptr) { continue; }
+      bool const is_minimum = atomic->getOperation() == llvm::AtomicRMWInst::Min;
+      if (is_minimum) {
+        ++num_minimum_updates;
+      } else {
+        EXPECT_EQ(atomic->getOperation(), llvm::AtomicRMWInst::Max);
+        ++num_maximum_updates;
+      }
+      // The only way into the update's block is a branch that compares the row's value with a
+      // read of the same slot.
+      auto const* guard_block = block.getSinglePredecessor();
+      ASSERT_NE(guard_block, nullptr);
+      auto const* branch = llvm::dyn_cast<llvm::BranchInst>(guard_block->getTerminator());
+      ASSERT_NE(branch, nullptr);
+      ASSERT_TRUE(branch->isConditional());
+      EXPECT_EQ(branch->getSuccessor(0), &block);
+      auto const* comparison = llvm::dyn_cast<llvm::ICmpInst>(branch->getCondition());
+      ASSERT_NE(comparison, nullptr);
+      EXPECT_EQ(comparison->getPredicate(),
+                is_minimum ? llvm::CmpInst::ICMP_SLT : llvm::CmpInst::ICMP_SGT);
+      EXPECT_EQ(comparison->getOperand(0), atomic->getValOperand());
+      // Other threads update the slot with atomics at the same time, so an ordinary load would
+      // race with them.
+      auto const* read = llvm::dyn_cast<llvm::CallInst>(comparison->getOperand(1));
+      ASSERT_NE(read, nullptr);
+      ASSERT_TRUE(read->isInlineAsm());
+      auto const* read_code = llvm::cast<llvm::InlineAsm>(read->getCalledOperand());
+      EXPECT_TRUE(llvm::StringRef{read_code->getAsmString()}.contains("ld.relaxed.gpu.b64"));
+      EXPECT_EQ(read->getArgOperand(0), atomic->getPointerOperand());
+    }
+  }
+  EXPECT_EQ(num_minimum_updates, 1);
+  EXPECT_EQ(num_maximum_updates, 1);
 }
 
 // Local assembly reports the operator metadata: state size, key mapping/types, partial columns,
@@ -1021,7 +1141,7 @@ TEST(LlvmEmitterTest, CastToDecimal64EmitsSignExtensionAndScaleChanges)
 
   EXPECT_TRUE(emit_and_verify(integer_predicate, integer_input_columns));
   std::string const integer_text = emit_text(integer_predicate, integer_input_columns);
-  EXPECT_NE(integer_text.find("cast_decimal_i64"), std::string::npos);
+  EXPECT_NE(integer_text.find("sext i32"), std::string::npos);
   EXPECT_NE(integer_text.find("cast_decimal_rescale_up"), std::string::npos);
 
   auto decimal =

@@ -184,6 +184,9 @@ add_library(dbcompiler
   src/plan/aggregate.cpp
   src/plan/project.cpp
   src/plan/tma_preload.cpp
+  src/sql/binder.cpp
+  src/sql/expression.cpp
+  src/sql/parser.cpp
   src/llvm/aggregate_common.cpp
   src/llvm/aggregate_layout.cpp
   src/llvm/column_access.cpp

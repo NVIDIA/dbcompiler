@@ -29,8 +29,8 @@ class BroadcastNode : public PlanNode {
   std::shared_ptr<PlanNode const> input_;
 };
 
-/// Sends every input chunk to instance 0. Row order across producers is unspecified.
-/// A terminal gather collects an owning table without sorting or aggregating its rows.
+/// Sends every input chunk to instance 0. Row order across producers is unspecified. A gather
+/// streams the chunks it receives without sorting, aggregating, or combining them.
 class GatherNode : public PlanNode {
  public:
   explicit GatherNode(std::shared_ptr<PlanNode const> input) : input_{std::move(input)}

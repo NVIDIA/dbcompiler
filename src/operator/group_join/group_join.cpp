@@ -176,8 +176,9 @@ std::unique_ptr<GroupJoinOperator::State> GroupJoinOperator::make_state(
   if (num_build_rows == 0) {
     state->aggregate_states = std::make_unique<rmm::device_buffer>(0, stream, mr);
   } else {
+    // A group join keeps counts only, which need no more than 8-byte alignment.
     state->aggregate_states = groupby::alloc_init_agg_states(
-      code_->init_kernel(), num_build_rows, aggregate_state_size_, stream, mr);
+      code_->init_kernel(), num_build_rows, aggregate_state_size_, alignof(int64_t), stream, mr);
   }
   state->initialized.record(stream);
   return state;

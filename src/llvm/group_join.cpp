@@ -124,9 +124,9 @@ void emit_group_join_update(llvm::Module& module,
   for (SizeType partial_idx = 0; partial_idx < static_cast<SizeType>(layout.partials.size());
        ++partial_idx) {
     ColumnRefExpression const* column = count_inputs[partial_idx];
-    llvm::Value* slot                 = aggregate_partial_slot_ptr(builder, state, partial_idx);
+    llvm::Value* slot = aggregate_partial_ptr(builder, state, layout.partials[partial_idx]);
     if (column == nullptr || !column->type().nullable()) {
-      aggregate_atomic_add_i64(builder, context, slot, one);
+      aggregate_add_i64(builder, slot, one, /*atomic=*/true);
       continue;
     }
 
@@ -137,7 +137,7 @@ void emit_group_join_update(llvm::Module& module,
     builder.CreateCondBr(is_valid, count_update, count_continue);
 
     builder.SetInsertPoint(count_update);
-    aggregate_atomic_add_i64(builder, context, slot, one);
+    aggregate_add_i64(builder, slot, one, /*atomic=*/true);
     builder.CreateBr(count_continue);
 
     builder.SetInsertPoint(count_continue);
@@ -225,7 +225,7 @@ void emit_group_join_extract(llvm::Module& module,
   for (SizeType output_idx = 0; output_idx < static_cast<SizeType>(layout.outputs.size());
        ++output_idx) {
     llvm::Value* value =
-      emit_aggregate_output_value(builder, state, int64_type, layout.outputs[output_idx]);
+      emit_aggregate_output_value(builder, state, layout, layout.outputs[output_idx]);
     emit_output_value(builder,
                       output_columns,
                       output_slots.columns[num_keys + output_idx].data,

@@ -225,6 +225,10 @@ class GlobalGroupbyOperator : public Operator {
    * @param[in] output_mode              Whether finalize() extracts a result or retains its packed
    *                                     table.
    * @param[in] uses_rle_runs            Whether the input is one row per RLE run.
+   * @param[in] agg_state_alignment      Alignment in bytes that the address of every aggregate
+   *                                     state must have, either 8 or 16. A state that holds a
+   *                                     128-bit value requires 16, and `agg_state_size` must then
+   *                                     be a multiple of 16.
    * @pre If nonzero, `cardinality_upper_bound` is no smaller than the number of distinct groups
    *      across all input chunks. Violating this precondition may prevent accumulation from
    *      completing.
@@ -238,7 +242,8 @@ class GlobalGroupbyOperator : public Operator {
                         SizeType cardinality_upper_bound,
                         SizeType tile_rows,
                         GlobalGroupbyOutputMode output_mode,
-                        bool uses_rle_runs);
+                        bool uses_rle_runs,
+                        SizeType agg_state_alignment);
 
  public:
   ~GlobalGroupbyOperator() override;
@@ -325,6 +330,7 @@ class GlobalGroupbyOperator : public Operator {
 
   GlobalGroupbyCodeContainer const* code_;
   SizeType agg_state_size_;
+  SizeType agg_state_alignment_;
   std::vector<SizeType> key_input_column_indices_;
   std::vector<DataType> key_column_types_;
   std::vector<DataType> output_agg_column_types_;
@@ -354,7 +360,8 @@ class GlobalGroupbyRetainedOperator final : public GlobalGroupbyOperator {
                                 std::vector<DataType> output_agg_column_types,
                                 bool uses_rle_runs,
                                 SizeType cardinality_upper_bound = 0,
-                                SizeType tile_rows               = 1024);
+                                SizeType tile_rows               = 1024,
+                                SizeType agg_state_alignment     = alignof(int64_t));
 
   using GlobalGroupbyOperator::aggregate_state_size;
   using GlobalGroupbyOperator::packed_slot_capacity;
@@ -374,7 +381,8 @@ class GlobalGroupbyResultOperator final : public GlobalGroupbyOperator, public R
                               std::vector<DataType> output_agg_column_types,
                               bool uses_rle_runs,
                               SizeType cardinality_upper_bound = 0,
-                              SizeType tile_rows               = 1024);
+                              SizeType tile_rows               = 1024,
+                              SizeType agg_state_alignment     = alignof(int64_t));
 
   [[nodiscard]] std::unique_ptr<Table> release_result() override;
 };

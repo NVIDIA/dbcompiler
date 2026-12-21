@@ -22,6 +22,7 @@
 #include <llvm/IR/Function.h>
 #include <llvm/IR/IRBuilder.h>
 #include <llvm/IR/Instructions.h>
+#include <llvm/IR/IntrinsicsNVPTX.h>
 #include <llvm/IR/LLVMContext.h>
 #include <llvm/IR/Module.h>
 #include <llvm/IR/Type.h>
@@ -45,7 +46,6 @@ void emit_reduce_aggregate_update(llvm::Module& module,
   auto* void_ty = llvm::Type::getVoidTy(context);
   auto* ptr_ty  = llvm::PointerType::get(context, /*AddrSpace=*/0);
   auto* i32_ty  = llvm::Type::getInt32Ty(context);
-  auto* i64_ty  = llvm::Type::getInt64Ty(context);
 
   // (cols, shared_base, local_idx, global_idx, aggregate).
   auto* func_ty =
@@ -69,65 +69,31 @@ void emit_reduce_aggregate_update(llvm::Module& module,
   llvm::IRBuilder<> builder{entry};
 
   DualIndexAccess const access{cols, shared_base, local_idx, global_idx, access_info};
-  for (SizeType idx = 0; idx < static_cast<SizeType>(layout.partials.size()); ++idx) {
-    PartialAccumulator const& partial = layout.partials[idx];
-    llvm::Value* slot                 = aggregate_partial_slot_ptr(builder, aggregate, idx);
-    llvm::Value* current              = builder.CreateLoad(i64_ty, slot, "agg_current");
-    llvm::Value* updated              = nullptr;
-    switch (partial.kind) {
-      case PartialAccumulator::Kind::count:
-        if (partial.input == nullptr) {
-          updated =
-            builder.CreateAdd(current, llvm::ConstantInt::get(i64_ty, 1), "agg_count_updated");
-        } else {
-          ColumnRefExpression const* column =
-            dynamic_cast<ColumnRefExpression const*>(partial.input.get());
-          DBCOMPILER_EXPECTS(column != nullptr,
-                             "COUNT(expr) currently requires a bare column reference",
-                             NotImplementedError);
-          llvm::Value* is_valid = access.emit_column_validity(builder, *column);
-          llvm::Value* contribution =
-            builder.CreateZExt(is_valid, i64_ty, "agg_count_contribution");
-          updated = builder.CreateAdd(current, contribution, "agg_count_updated");
-        }
-        break;
-      case PartialAccumulator::Kind::sum: {
-        llvm::Value* value = emit_sum_partial_value(builder, access, partial, i64_ty);
-        updated            = builder.CreateAdd(current, value, "agg_sum_updated");
-        break;
-      }
-      case PartialAccumulator::Kind::min: {
-        llvm::Value* value      = emit_extremum_partial_value(builder, access, partial);
-        llvm::Value* is_smaller = builder.CreateICmpSLT(value, current, "agg_is_smaller");
-        updated = builder.CreateSelect(is_smaller, value, current, "agg_min_updated");
-        break;
-      }
-      case PartialAccumulator::Kind::max: {
-        llvm::Value* value     = emit_extremum_partial_value(builder, access, partial);
-        llvm::Value* is_larger = builder.CreateICmpSGT(value, current, "agg_is_larger");
-        updated                = builder.CreateSelect(is_larger, value, current, "agg_max_updated");
-        break;
-      }
-    }
-    builder.CreateStore(updated, slot);
-  }
+  emit_aggregate_update(
+    builder,
+    access,
+    layout,
+    [&](SizeType partial_idx) {
+      return aggregate_partial_ptr(builder, aggregate, layout.partials[partial_idx]);
+    },
+    /*atomic=*/false);
   builder.CreateRetVoid();
 }
 
-/// Emits `aggregate_merge`: for each partial slot, loads `src`'s value and atomically combines it
-/// into `dst` with the partial's operation. The device scope is required because merge targets
-/// include the operator's global state, written concurrently by accumulate kernels launched on
-/// different streams.
-void emit_reduce_aggregate_merge(llvm::Module& module, AggregateLayout const& layout)
+/// Emits a merge of partial aggregates. Within a block, each shared-memory destination has one
+/// writer per reduction step, so ordinary updates suffice. Merges into global state use
+/// device-scoped atomics because blocks on different streams can update the same destination.
+void emit_reduce_aggregate_merge(llvm::Module& module, AggregateLayout const& layout, bool atomic)
 {
   auto& context = module.getContext();
   auto* void_ty = llvm::Type::getVoidTy(context);
   auto* ptr_ty  = llvm::PointerType::get(context, /*AddrSpace=*/0);
-  auto* i64_ty  = llvm::Type::getInt64Ty(context);
 
   auto* func_ty = llvm::FunctionType::get(void_ty, {ptr_ty, ptr_ty}, /*isVarArg=*/false);
-  auto* func =
-    llvm::Function::Create(func_ty, llvm::Function::ExternalLinkage, "aggregate_merge", &module);
+  auto* func = llvm::Function::Create(func_ty,
+                                      llvm::Function::ExternalLinkage,
+                                      atomic ? "aggregate_merge_atomic" : "aggregate_merge_private",
+                                      &module);
 
   auto args_it = func->arg_begin();
   auto* dst    = &*args_it++;
@@ -138,35 +104,50 @@ void emit_reduce_aggregate_merge(llvm::Module& module, AggregateLayout const& la
   auto* entry = llvm::BasicBlock::Create(context, "entry", func);
   llvm::IRBuilder<> builder{entry};
 
-  for (SizeType idx = 0; idx < static_cast<SizeType>(layout.partials.size()); ++idx) {
+  for (PartialAccumulator const& partial : layout.partials) {
     llvm::Value* source_value =
-      builder.CreateLoad(i64_ty, aggregate_partial_slot_ptr(builder, src, idx), "src_val");
-    llvm::Value* destination_slot = aggregate_partial_slot_ptr(builder, dst, idx);
-    switch (layout.partials[idx].kind) {
-      case PartialAccumulator::Kind::sum:
-      case PartialAccumulator::Kind::count:
-        aggregate_atomic_add_i64(builder, context, destination_slot, source_value);
-        break;
-      case PartialAccumulator::Kind::min:
-        aggregate_atomic_min_i64(builder, context, destination_slot, source_value);
-        break;
-      case PartialAccumulator::Kind::max:
-        aggregate_atomic_max_i64(builder, context, destination_slot, source_value);
-        break;
-    }
+      aggregate_load_partial(builder, partial, aggregate_partial_ptr(builder, src, partial));
+    aggregate_fold_partial(
+      builder, partial, aggregate_partial_ptr(builder, dst, partial), source_value, atomic);
   }
   builder.CreateRetVoid();
 }
 
-/// Emits `aggregate_extract`: computes each output aggregate's final value from the partial slots
-/// and writes it to row 0 of its output column. The function is called single-threaded by the
+// The kernel ABI remains aggregate_merge(dst, src), including hand-written CUDA fragments.
+// Shared tree-reduction destinations have one writer. Only the global merge requires atomics.
+void emit_reduce_merge_dispatch(llvm::Module& module)
+{
+  llvm::LLVMContext& context = module.getContext();
+  llvm::Type* pointer        = llvm::PointerType::get(context, 0);
+  llvm::Function* function   = llvm::Function::Create(
+    llvm::FunctionType::get(llvm::Type::getVoidTy(context), {pointer, pointer}, false),
+    llvm::Function::ExternalLinkage,
+    "aggregate_merge",
+    &module);
+  llvm::IRBuilder<> builder{llvm::BasicBlock::Create(context, "entry", function)};
+  llvm::BasicBlock* shared = llvm::BasicBlock::Create(context, "shared", function);
+  llvm::BasicBlock* global = llvm::BasicBlock::Create(context, "global", function);
+  llvm::Function* is_shared =
+    llvm::Intrinsic::getOrInsertDeclaration(&module, llvm::Intrinsic::nvvm_isspacep_shared);
+  builder.CreateCondBr(builder.CreateCall(is_shared, {function->getArg(0)}), shared, global);
+  builder.SetInsertPoint(shared);
+  builder.CreateCall(module.getFunction("aggregate_merge_private"),
+                     {function->getArg(0), function->getArg(1)});
+  builder.CreateRetVoid();
+  builder.SetInsertPoint(global);
+  builder.CreateCall(module.getFunction("aggregate_merge_atomic"),
+                     {function->getArg(0), function->getArg(1)});
+  builder.CreateRetVoid();
+}
+
+/// Emits `aggregate_extract`: computes each output aggregate's final value from the partials and
+/// writes it to row 0 of its output column. The function is called single-threaded by the
 /// reduce framework so no atomics are needed here.
 void emit_reduce_aggregate_extract(llvm::Module& module, AggregateLayout const& layout)
 {
   auto& context = module.getContext();
   auto* void_ty = llvm::Type::getVoidTy(context);
   auto* ptr_ty  = llvm::PointerType::get(context, /*AddrSpace=*/0);
-  auto* i64_ty  = llvm::Type::getInt64Ty(context);
 
   auto* func_ty = llvm::FunctionType::get(void_ty, {ptr_ty, ptr_ty}, /*isVarArg=*/false);
   auto* func =
@@ -181,8 +162,8 @@ void emit_reduce_aggregate_extract(llvm::Module& module, AggregateLayout const& 
   auto* entry = llvm::BasicBlock::Create(context, "entry", func);
   llvm::IRBuilder<> builder{entry};
 
-  // The output table holds one plain, non-nullable, fixed-width column per aggregate, so
-  // `make_slot_map` assigns each output column exactly one value slot, in output order.
+  // Each output column has a data slot. A nullable column also has a slot for its validity mask.
+  // For the single output row, a zero count marks the result as NULL.
   std::vector<ColumnDescriptor> descriptors;
   descriptors.reserve(layout.outputs.size());
   for (AggregateOutput const& output : layout.outputs) {
@@ -191,12 +172,26 @@ void emit_reduce_aggregate_extract(llvm::Module& module, AggregateLayout const& 
   SlotMap const output_slots = make_slot_map(descriptors);
 
   for (SizeType out_idx = 0; out_idx < static_cast<SizeType>(layout.outputs.size()); ++out_idx) {
-    //  Every supported output type (INT64, DECIMAL64) stores as i64, so we hardcode the type here.
-    auto* value    = emit_aggregate_output_value(builder, state, i64_ty, layout.outputs[out_idx]);
+    // The aggregate function and its declared output type determine the LLVM result type, such as
+    // i128 for DECIMAL128 or double for FLOAT64.
+    auto* value    = emit_aggregate_output_value(builder, state, layout, layout.outputs[out_idx]);
     auto* slot_ptr = builder.CreateConstInBoundsGEP1_32(
       ptr_ty, output_columns, output_slots.columns[out_idx].data, "out_slot_ptr");
     auto* data_ptr = builder.CreateLoad(ptr_ty, slot_ptr, "out_slot_data");
     builder.CreateStore(value, data_ptr);
+    if (layout.outputs[out_idx].output_type.nullable()) {
+      llvm::Value* mask =
+        builder.CreateLoad(ptr_ty,
+                           builder.CreateConstInBoundsGEP1_32(
+                             ptr_ty, output_columns, output_slots.columns[out_idx].validity));
+      PartialAccumulator const& count_partial =
+        layout.partials[layout.outputs[out_idx].count_partial_idx];
+      llvm::Value* count = aggregate_load_partial(
+        builder, count_partial, aggregate_partial_ptr(builder, state, count_partial));
+      builder.CreateStore(
+        builder.CreateZExt(builder.CreateICmpNE(count, builder.getInt64(0)), builder.getInt8Ty()),
+        mask);
+    }
   }
   builder.CreateRetVoid();
 }
@@ -224,7 +219,9 @@ ReduceBitcode emit_reduce(Expression const* predicate,
   auto agg_module = create_nvvm_module("aggregate_module", agg_context);
   emit_aggregate_init(*agg_module, layout);
   emit_reduce_aggregate_update(*agg_module, layout, access_info);
-  emit_reduce_aggregate_merge(*agg_module, layout);
+  emit_reduce_aggregate_merge(*agg_module, layout, true);
+  emit_reduce_aggregate_merge(*agg_module, layout, false);
+  emit_reduce_merge_dispatch(*agg_module);
   emit_reduce_aggregate_extract(*agg_module, layout);
 
   std::vector<DataType> output_column_types;

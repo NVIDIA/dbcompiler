@@ -369,9 +369,11 @@ LocalGroupbyOperator::LocalGroupbyOperator(LocalGroupbyCodeContainer const* code
                                            std::vector<DataType> key_column_types,
                                            std::vector<DataType> output_agg_column_types,
                                            SizeType tile_rows,
-                                           double occupancy_floor)
+                                           double occupancy_floor,
+                                           SizeType agg_state_alignment)
   : code_{code},
     agg_state_size_{agg_state_size},
+    agg_state_alignment_{agg_state_alignment},
     key_input_column_indices_{std::move(key_input_column_indices)},
     key_column_types_{std::move(key_column_types)},
     output_agg_column_types_{std::move(output_agg_column_types)},
@@ -384,6 +386,7 @@ LocalGroupbyOperator::LocalGroupbyOperator(LocalGroupbyCodeContainer const* code
   DBCOMPILER_EXPECTS(
     agg_state_size_ > 0 || (!key_column_types_.empty() && output_agg_column_types_.empty()),
     "LocalGroupbyOperator: zero state size requires key-only output");
+  groupby::validate_state_alignment(agg_state_size_, agg_state_alignment_, "LocalGroupbyOperator");
   groupby::validate_key_mapping(
     key_input_column_indices_, key_column_types_, "LocalGroupbyOperator");
   // TMA bulk copies need 16B-aligned source offsets and 16B-sized transfers. Requiring
@@ -508,14 +511,17 @@ OperatorState LocalGroupbyOperator::execute(std::unique_ptr<Table> input,
     // as low as possible.
     //
     // The stride must be a multiple of the state's largest field alignment so each state stays
-    // aligned for its atomics. A state holding an 8-byte field (int64/double) is always sized to a
+    // aligned for its atomics. A state that holds a 128-bit value says so through its 16-byte
+    // alignment. Any other state holding an 8-byte field (int64/double) is always sized to a
     // multiple of 8, so `agg_state_size_ % 8 != 0` proves it is 4-byte-only and 4-byte alignment is
     // enough. Choosing an *odd* number of alignment units then minimizes gcd with the 32 banks:
     // 4-byte-only -> odd word count -> gcd 1 (conflict-free); has an 8-byte field -> odd count of
-    // 8B units -> gcd 2 (the int64 floor). Note: a 4-byte-only state whose size happens to be a
-    // multiple of 8 (e.g. 4x int32) is treated as 8-byte-aligned here and only reaches gcd 2;
-    // distinguishing it needs the field alignment, not just the byte size.
-    SizeType const agg_state_align = (agg_state_size_ % 8 == 0) ? 8 : 4;
+    // 8B units -> gcd 2 (the int64 floor); has a 16-byte field -> odd count of 16B units -> gcd 4.
+    // Note: a 4-byte-only state whose size happens to be a multiple of 8 (e.g. 4x int32) is
+    // treated as 8-byte-aligned here and only reaches gcd 2; distinguishing it needs the field
+    // alignment, not just the byte size.
+    SizeType const agg_state_align =
+      agg_state_alignment_ > 8 ? agg_state_alignment_ : ((agg_state_size_ % 8 == 0) ? 8 : 4);
     SizeType agg_state_align_units = divide_round_up(agg_state_size_, agg_state_align);
     if (!keys_only && agg_state_align_units % 2 == 0) { ++agg_state_align_units; }
     SizeType const agg_state_stride = agg_state_align_units * agg_state_align;
@@ -800,8 +806,8 @@ OperatorState LocalGroupbyOperator::execute(std::unique_ptr<Table> input,
                      "Local groupby hash-map capacity exceeds SizeType");
   SizeType const capacity = 2 * num_rows + 1;
   auto slots              = hash_map::alloc_init_hash_map(capacity, stream, mr);
-  auto agg_states =
-    groupby::alloc_init_agg_states(code_->init_kernel(), capacity, agg_state_size_, stream, mr);
+  auto agg_states         = groupby::alloc_init_agg_states(
+    code_->init_kernel(), capacity, agg_state_size_, agg_state_alignment_, stream, mr);
   rmm::device_scalar<SizeType> cardinality = zeroed_device_scalar<SizeType>(stream, mr);
 
   std::size_t const accumulate_smem_bytes = union_layout.tile_buffer_bytes;

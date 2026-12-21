@@ -40,6 +40,7 @@ class AggregationNode : public PlanNode {
     AVG,
     MIN,
     MAX,
+    AVG_FLOAT64,  ///< Uses a 128-bit integer sum and returns FLOAT64. Empty input yields NULL.
   };
 
   /// How a grouped aggregation combines input rows.
@@ -200,7 +201,8 @@ class AggregationNode : public PlanNode {
                        "RLE run aggregation requires one key and no predicate",
                        NotImplementedError);
     for (Aggregate const& aggregate : aggregates_) {
-      DBCOMPILER_EXPECTS(aggregate.function_ != AggregateFunction::AVG,
+      DBCOMPILER_EXPECTS(aggregate.function_ != AggregateFunction::AVG &&
+                           aggregate.function_ != AggregateFunction::AVG_FLOAT64,
                          "RLE run AVG requires sum/count state output and is not implemented",
                          NotImplementedError);
     }
@@ -217,9 +219,13 @@ class AggregationNode : public PlanNode {
  * @brief Type-checks an aggregate and returns its output column type.
  *
  * `COUNT` accepts no input for `COUNT(*)` or a column type for `COUNT(column)` and returns INT64.
- * Every other function requires a non-nullable input. SUM accepts INT32, INT64, or DECIMAL64;
- * INT32 widens to INT64, INT64 remains INT64, and DECIMAL64 preserves its scale. AVG, MIN, and MAX
- * currently accept only DECIMAL64 and preserve its scale.
+ * Value aggregates require non-nullable inputs. SUM accepts integers or either decimal width;
+ * INT32 widens to INT64 and other input widths and scales are preserved. Fixed-point AVG accepts
+ * DECIMAL64. Floating AVG accepts integers and decimals with a scale from 0 through 18 and
+ * returns nullable FLOAT64. MIN/MAX accept either decimal width and preserve it.
+ *
+ * SUM does not check for overflow. A DECIMAL64 or integer SUM wraps around when its total exceeds
+ * 64 bits, so cast the input to DECIMAL128 when the total may not fit.
  *
  * @param[in] function   Aggregate function whose output is being described.
  * @param[in] input_type Input expression type, or `std::nullopt` for `COUNT(*)`.

@@ -98,7 +98,7 @@ class ExchangeFixture:
         joined = dbc.InnerJoinNode(probe, build,
                                    left_keys=[probe.column("probe_key")],
                                    right_keys=[build.column("build_key")])
-        return dbc.GatherNode(dbc.ProjectNode(joined, [0, 1, 2, 3]))
+        return dbc.ConcatenateNode(dbc.GatherNode(dbc.ProjectNode(joined, [0, 1, 2, 3])))
 
     def records(self, result):
         gpu = result.device
@@ -194,7 +194,8 @@ class ExchangeTest(ExchangeFixture, unittest.TestCase):
                                      "label": [None, "a long nullable string", "short"]}), path)
             paths.append(path)
         session.load_parquet("nullable", paths, schema=schema, residency="host", soft_row_limit=3)
-        query = session.compile(dbc.GatherNode(dbc.TableScanNode("nullable", schema)))
+        query = session.compile(
+            dbc.ConcatenateNode(dbc.GatherNode(dbc.TableScanNode("nullable", schema))))
         result = query.execute(gpus=[1, 0], num_instances=3, num_threads=2)
         session.unregister_table("nullable")
         with cupy.cuda.Device(1):
@@ -211,7 +212,7 @@ class ExchangeTest(ExchangeFixture, unittest.TestCase):
         self.load(session, "gather_", encoded=True)
         scan = dbc.TableScanNode("gather_probe", self.probe_schema,
                                  cached_columns=["probe_key", "probe_label"])
-        query = session.compile(dbc.GatherNode(scan))
+        query = session.compile(dbc.ConcatenateNode(dbc.GatherNode(scan)))
         for gpus in ([0, 1], [1, 0]):
             result = query.execute(gpus=gpus, num_instances=5, num_threads=2)
             with cupy.cuda.Device(result.device):
@@ -245,6 +246,39 @@ class ExchangeDeliveryTest(ExchangeFixture, unittest.TestCase):
                 with self.assertRaises(RuntimeError):
                     query.execute(gpus=[0], num_instances=2, exchange_delivery="peer")
                 del query, session
+                gc.collect()
+
+    def test_concatenate_returns_streamed_rows_on_one_instance_only(self):
+        def rows(result):
+            with cupy.cuda.Device(result.device):
+                frame = result.to_cudf(["probe_key", "probe_label"])
+                return Counter(zip(*(frame[column].to_arrow().to_pylist()
+                                     for column in frame.columns)))
+
+        expected = Counter(row for part in self.probe_parts for row in part if row[0] > 1)
+        for encoded in (False, True):
+            with self.subTest(encoded=encoded):
+                session = self.session()
+                self.load(session, "concatenate_", encoded=encoded, gpus=[0])
+                scan = dbc.TableScanNode("concatenate_probe", self.probe_schema)
+                filtered = dbc.FilterNode(scan, scan.column("probe_key") > dbc.lit(1))
+                # A filter only streams chunks, so the plan needs the concatenation to return a
+                # table.
+                query = session.compile(dbc.ConcatenateNode(filtered))
+                self.assertEqual(
+                    rows(query.execute(gpus=[0], num_instances=1, num_threads=2)), expected)
+                # Each instance would hold only its own rows, and only instance 0's table is
+                # returned.
+                with self.assertRaises(NotImplementedError):
+                    query.execute(gpus=[0], num_instances=2, num_threads=2)
+                # A gather sends the rows to instance 0 but still streams them, so it cannot end
+                # the plan either.
+                with self.assertRaisesRegex(RuntimeError, "ConcatenateNode"):
+                    session.compile(dbc.GatherNode(filtered))
+                gathered = session.compile(dbc.ConcatenateNode(dbc.GatherNode(filtered)))
+                self.assertEqual(
+                    rows(gathered.execute(gpus=[0], num_instances=2, num_threads=2)), expected)
+                del query, gathered, session
                 gc.collect()
 
 if __name__ == "__main__":

@@ -16,6 +16,33 @@
 
 namespace dbcompiler {
 
+/** Emits a Boolean AND/OR, evaluating the right side only when the left side cannot decide it. */
+template <typename EmitLeft, typename EmitRight>
+llvm::Value* emit_short_circuit_boolean(llvm::IRBuilder<>& builder,
+                                        bool conjunction,
+                                        EmitLeft emit_left,
+                                        EmitRight emit_right)
+{
+  llvm::Value* left          = emit_left();
+  llvm::LLVMContext& context = builder.getContext();
+  llvm::BasicBlock* left_end = builder.GetInsertBlock();
+  llvm::Function* function   = left_end->getParent();
+  llvm::BasicBlock* right_block =
+    llvm::BasicBlock::Create(context, conjunction ? "and_rhs" : "or_rhs", function);
+  llvm::BasicBlock* merge =
+    llvm::BasicBlock::Create(context, conjunction ? "and_merge" : "or_merge", function);
+  builder.CreateCondBr(left, conjunction ? right_block : merge, conjunction ? merge : right_block);
+  builder.SetInsertPoint(right_block);
+  llvm::Value* right          = emit_right();
+  llvm::BasicBlock* right_end = builder.GetInsertBlock();
+  builder.CreateBr(merge);
+  builder.SetInsertPoint(merge);
+  llvm::PHINode* result = builder.CreatePHI(builder.getInt1Ty(), 2);
+  result->addIncoming(builder.getInt1(!conjunction), left_end);
+  result->addIncoming(right, right_end);
+  return result;
+}
+
 /// Emits an ordered conjunction without evaluating a term after an earlier term is false.
 /// Every term except the last branches to `false_block` or a new block for the next term. The
 /// returned final term remains unterminated so the caller can return it or branch to further work.

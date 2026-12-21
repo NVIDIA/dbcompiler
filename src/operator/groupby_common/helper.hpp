@@ -30,6 +30,16 @@ void validate_key_mapping(std::vector<SizeType> const& key_input_column_indices,
                           std::string const& operator_name);
 
 /**
+ * @brief Checks the alignment of an aggregate state once when a groupby operator is constructed.
+ *
+ * A state is aligned to 8 bytes, or to 16 bytes when it holds a 128-bit value. The size of a
+ * 16-byte aligned state must be a multiple of 16, so that the states of an array are all aligned.
+ */
+void validate_state_alignment(SizeType agg_state_size,
+                              SizeType agg_state_alignment,
+                              std::string const& operator_name);
+
+/**
  * @brief Validates that the mapped key input column indices are in range and type-compatible.
  *
  * `no_key_input_column` is accepted for a derived fixed-width key. Throws `LogicError` (prefixed
@@ -70,16 +80,18 @@ std::unique_ptr<Table> make_output_table(std::vector<DataType> const& key_column
 /**
  * @brief Allocates per-slot aggregate states and runs the init kernel to initialize them.
  *
- * @param init_kernel     Compiled `groupby_init_kernel` launched over the aggregate states.
- * @param capacity        Number of aggregate-state slots (matches the hash-table capacity).
- * @param agg_state_size  Byte stride between consecutive aggregate states.
- * @param stream          Stream used for the allocation and kernel launch.
- * @param mr              Device memory resource used for the allocation.
+ * @param init_kernel          Compiled `groupby_init_kernel` launched over the aggregate states.
+ * @param capacity             Number of aggregate-state slots (matches the hash-table capacity).
+ * @param agg_state_size       Byte stride between consecutive aggregate states.
+ * @param agg_state_alignment  Alignment in bytes that the address of every state must have.
+ * @param stream               Stream used for the allocation and kernel launch.
+ * @param mr                   Device memory resource used for the allocation.
  * @return The initialized aggregate-state buffer.
  */
 std::unique_ptr<rmm::device_buffer> alloc_init_agg_states(CUfunction init_kernel,
                                                           SizeType capacity,
                                                           SizeType agg_state_size,
+                                                          SizeType agg_state_alignment,
                                                           cuda::stream_ref stream,
                                                           rmm::device_async_resource_ref mr);
 

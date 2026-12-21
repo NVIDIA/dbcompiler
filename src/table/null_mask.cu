@@ -132,6 +132,12 @@ void fill_sentinels(void* d_data,
         static_cast<int64_t*>(d_data), validity, int64_null_sentinel, num_rows);
       break;
     }
+    case DataType::DECIMAL128: {
+      __int128 const sentinel = static_cast<__int128>(static_cast<unsigned __int128>(1) << 127);
+      fill_sentinel_kernel<<<grid_size, block_size, 0, stream.get()>>>(
+        static_cast<__int128*>(d_data), validity, sentinel, num_rows);
+      break;
+    }
     case DataType::FLOAT32: {
       fill_sentinel_kernel<<<grid_size, block_size, 0, stream.get()>>>(
         static_cast<float*>(d_data), validity, float32_null_sentinel, num_rows);

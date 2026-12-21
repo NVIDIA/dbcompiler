@@ -609,6 +609,7 @@ class LocalGroupbyBlueprint : public OperatorBlueprint {
  private:
   std::unique_ptr<LocalGroupbyCodeContainer> code_;
   SizeType state_size_;
+  SizeType state_alignment_;
   std::vector<SizeType> key_input_column_indices_;
   std::vector<DataType> key_column_types_;
   std::vector<DataType> partial_column_types_;
@@ -655,6 +656,7 @@ class GlobalGroupbyBlueprint : public OperatorBlueprint {
 
  private:
   SizeType state_size_;
+  SizeType state_alignment_;
   std::vector<SizeType> key_input_column_indices_;
   std::vector<DataType> key_column_types_;
   std::vector<DataType> final_column_types_;

@@ -105,6 +105,18 @@ void dispatch_gather_by_width(CodecKind value_kind,
                                    stream);
     return;
   }
+  if (width == 16) {
+    DBCOMPILER_EXPECTS(value_kind == CodecKind::plain,
+                       "gather: encoded 128-bit values are unsupported",
+                       NotImplementedError);
+    detail::launch_gather<__int128>(
+      detail::PlainValueReader<__int128>{static_cast<__int128 const*>(values)},
+      positions,
+      static_cast<__int128*>(output),
+      num_rows,
+      stream);
+    return;
+  }
   throw NotImplementedError{"gather: unsupported fixed-width element size"};
 }
 

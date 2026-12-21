@@ -36,6 +36,7 @@ class DataType {
     DATE,
     DECIMAL64,
     STRING,
+    DECIMAL128,
   };
 
   /**
@@ -58,7 +59,7 @@ class DataType {
    *
    * Throws `LogicError` unless `type_id` is a decimal type; only decimal types carry a scale.
    *
-   * @param[in] type_id  Element type identifier; must be `DECIMAL64`.
+   * @param[in] type_id  Element type identifier; must be `DECIMAL64` or `DECIMAL128`.
    * @param[in] scale    Negative base-10 exponent applied to the underlying integer value.
    * @param[in] nullable Whether values of this type may be null.
    */
@@ -94,7 +95,8 @@ class DataType {
       case FLOAT32:
       case FLOAT64:
       case DATE:
-      case DECIMAL64: return true;
+      case DECIMAL64:
+      case DECIMAL128: return true;
       case STRING: return false;
     }
     return false;
@@ -103,7 +105,7 @@ class DataType {
   constexpr bool operator==(DataType const& other) const
   {
     return type_id_ == other.type_id_ && nullable_ == other.nullable_ &&
-           (type_id_ != DECIMAL64 || scale_ == other.scale_);
+           ((type_id_ != DECIMAL64 && type_id_ != DECIMAL128) || scale_ == other.scale_);
   }
 
   constexpr bool operator!=(DataType const& other) const { return !(*this == other); }

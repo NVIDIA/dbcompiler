@@ -64,6 +64,9 @@ extern "C" __device__ void aggregate_update(void* state,
  * @param[in,out] slot_storage    Per-slot storage containing aggregate states alone or packed keys
  *                                followed by aggregate states.
  * @param[in]     agg_state_size  Size in bytes of one aggregate state.
+ * @param[in]     agg_state_alignment
+ *                                Alignment in bytes of one aggregate state. It places the state
+ *                                within a packed slot and is unused when states are stored alone.
  * @param[in,out] cardinality     Number of distinct groups inserted across all chunks.
  */
 extern "C" __global__ void global_groupby_accumulate_kernel(__grid_constant__ const ColumnLayout
@@ -76,6 +79,7 @@ extern "C" __global__ void global_groupby_accumulate_kernel(__grid_constant__ co
                                                             SizeType capacity,
                                                             void* slot_storage,
                                                             SizeType agg_state_size,
+                                                            SizeType agg_state_alignment,
                                                             SizeType* cardinality)
 {
   // Dynamic shared memory holds only per-column tiles; the hash table and slot storage are global.
@@ -97,7 +101,10 @@ extern "C" __global__ void global_groupby_accumulate_kernel(__grid_constant__ co
   SizeType thread_group_count = 0;
   auto* slot_bytes            = static_cast<std::byte*>(slot_storage);
 #if KV_TOGETHER
-  std::size_t const slot_size = global_groupby_internal::packed_slot_size(agg_state_size);
+  std::size_t const slot_size =
+    global_groupby_internal::packed_slot_size(agg_state_size, agg_state_alignment);
+  std::size_t const state_offset =
+    global_groupby_internal::packed_state_offset(agg_state_alignment);
 #else
   constexpr std::size_t slot_size = sizeof(hash_map::Slot);
 #endif
@@ -186,8 +193,7 @@ extern "C" __global__ void global_groupby_accumulate_kernel(__grid_constant__ co
       }
       if (agg_state_size != 0) {
 #if KV_TOGETHER
-        std::byte* state =
-          slot_bytes + slot_size * slot_idx + global_groupby_internal::packed_state_offset;
+        std::byte* state = slot_bytes + slot_size * slot_idx + state_offset;
 #else
         std::byte* state = slot_bytes + static_cast<std::size_t>(slot_idx) * agg_state_size;
 #endif

@@ -270,9 +270,11 @@ GlobalGroupbyOperator::GlobalGroupbyOperator(GlobalGroupbyCodeContainer const* c
                                              SizeType cardinality_upper_bound,
                                              SizeType tile_rows,
                                              GlobalGroupbyOutputMode output_mode,
-                                             bool uses_rle_runs)
+                                             bool uses_rle_runs,
+                                             SizeType agg_state_alignment)
   : code_{code},
     agg_state_size_{agg_state_size},
+    agg_state_alignment_{agg_state_alignment},
     key_input_column_indices_{std::move(key_input_column_indices)},
     key_column_types_{std::move(key_column_types)},
     output_agg_column_types_{std::move(output_agg_column_types)},
@@ -291,6 +293,7 @@ GlobalGroupbyOperator::GlobalGroupbyOperator(GlobalGroupbyCodeContainer const* c
   DBCOMPILER_EXPECTS(
     agg_state_size_ > 0 || (!key_column_types_.empty() && output_agg_column_types_.empty()),
     "GlobalGroupbyOperator: zero state size requires key-only output");
+  groupby::validate_state_alignment(agg_state_size_, agg_state_alignment_, "GlobalGroupbyOperator");
   groupby::validate_key_mapping(
     key_input_column_indices_, key_column_types_, "GlobalGroupbyOperator");
   DBCOMPILER_EXPECTS(!uses_rle_runs_ || key_input_column_indices_.size() == 1,
@@ -325,7 +328,8 @@ GlobalGroupbyRetainedOperator::GlobalGroupbyRetainedOperator(
   std::vector<DataType> output_agg_column_types,
   bool uses_rle_runs,
   SizeType cardinality_upper_bound,
-  SizeType tile_rows)
+  SizeType tile_rows,
+  SizeType agg_state_alignment)
   : GlobalGroupbyOperator(code,
                           agg_state_size,
                           std::move(key_input_column_indices),
@@ -334,7 +338,8 @@ GlobalGroupbyRetainedOperator::GlobalGroupbyRetainedOperator(
                           cardinality_upper_bound,
                           tile_rows,
                           GlobalGroupbyOutputMode::retain_packed_table,
-                          uses_rle_runs)
+                          uses_rle_runs,
+                          agg_state_alignment)
 {
 }
 
@@ -346,7 +351,8 @@ GlobalGroupbyResultOperator::GlobalGroupbyResultOperator(
   std::vector<DataType> output_agg_column_types,
   bool uses_rle_runs,
   SizeType cardinality_upper_bound,
-  SizeType tile_rows)
+  SizeType tile_rows,
+  SizeType agg_state_alignment)
   : GlobalGroupbyOperator(code,
                           agg_state_size,
                           std::move(key_input_column_indices),
@@ -355,7 +361,8 @@ GlobalGroupbyResultOperator::GlobalGroupbyResultOperator(
                           cardinality_upper_bound,
                           tile_rows,
                           GlobalGroupbyOutputMode::materialize,
-                          uses_rle_runs)
+                          uses_rle_runs,
+                          agg_state_alignment)
 {
 }
 
@@ -435,9 +442,9 @@ SizeType GlobalGroupbyOperator::hash_table_capacity(std::uint64_t total_rows) co
   std::uint64_t const requested_capacity =
     static_cast<std::uint64_t>(cardinality_upper_bound) * capacity_multiplier;
 
-  std::size_t const slot_size       = kv_together_
-                                        ? global_groupby_internal::packed_slot_size(agg_state_size_)
-                                        : sizeof(hash_map::Slot);
+  std::size_t const slot_size =
+    kv_together_ ? global_groupby_internal::packed_slot_size(agg_state_size_, agg_state_alignment_)
+                 : sizeof(hash_map::Slot);
   SizeType const capacity_alignment = global_groupby_internal::slots_per_sector(slot_size);
   std::uint64_t const aligned_capacity =
     align_up(requested_capacity, static_cast<std::uint64_t>(capacity_alignment));
@@ -455,7 +462,8 @@ std::unique_ptr<GlobalGroupbyOperator::HashTable> GlobalGroupbyOperator::make_ha
   if (kv_together_) {
     // Keys and states share one slot array, with one extra slot for the all-ones key that would
     // otherwise be indistinguishable from an empty slot.
-    std::size_t const slot_size = global_groupby_internal::packed_slot_size(agg_state_size_);
+    std::size_t const slot_size =
+      global_groupby_internal::packed_slot_size(agg_state_size_, agg_state_alignment_);
     SizeType const slot_storage_capacity = capacity + 1;
     DBCOMPILER_EXPECTS(static_cast<std::size_t>(slot_storage_capacity) <=
                          std::numeric_limits<std::size_t>::max() / slot_size,
@@ -465,7 +473,7 @@ std::unique_ptr<GlobalGroupbyOperator::HashTable> GlobalGroupbyOperator::make_ha
 
     if (code_->keys_only()) {
       static_assert(
-        global_groupby_internal::packed_slot_size(0) == sizeof(uint64_t) &&
+        global_groupby_internal::packed_slot_size(0, alignof(uint64_t)) == sizeof(uint64_t) &&
           global_groupby_internal::packed_key_sentinel == std::numeric_limits<uint64_t>::max(),
         "Key-only packed slots must be all ones for memset initialization");
       DBCOMPILER_CUDA_TRY(cudaMemsetAsync(
@@ -479,7 +487,9 @@ std::unique_ptr<GlobalGroupbyOperator::HashTable> GlobalGroupbyOperator::make_ha
     void* slot_storage_ptr             = table->slot_storage->data();
     SizeType slot_storage_capacity_arg = slot_storage_capacity;
     SizeType state_size_arg            = agg_state_size_;
-    void* args[] = {&slot_storage_ptr, &slot_storage_capacity_arg, &state_size_arg};
+    SizeType state_alignment_arg       = agg_state_alignment_;
+    void* args[]                       = {
+      &slot_storage_ptr, &slot_storage_capacity_arg, &state_size_arg, &state_alignment_arg};
     DBCOMPILER_CU_TRY(cuLaunchKernel(code_->init_kernel(),
                                      grid_size,
                                      1,
@@ -492,9 +502,9 @@ std::unique_ptr<GlobalGroupbyOperator::HashTable> GlobalGroupbyOperator::make_ha
                                      args,
                                      nullptr));
   } else {
-    table->slots = hash_map::alloc_init_hash_map(capacity, stream, mr);
-    table->slot_storage =
-      groupby::alloc_init_agg_states(code_->init_kernel(), capacity, agg_state_size_, stream, mr);
+    table->slots        = hash_map::alloc_init_hash_map(capacity, stream, mr);
+    table->slot_storage = groupby::alloc_init_agg_states(
+      code_->init_kernel(), capacity, agg_state_size_, agg_state_alignment_, stream, mr);
   }
   return table;
 }
@@ -529,6 +539,7 @@ void GlobalGroupbyOperator::accumulate_chunk(Table const& chunk,
   SizeType capacity_arg                 = table.capacity;
   void* slot_storage_ptr                = table.slot_storage->data();
   SizeType state_size_arg               = agg_state_size_;
+  SizeType state_alignment_arg          = agg_state_alignment_;
   SizeType* cardinality_ptr             = table.cardinality.data();
   void* args[]                          = {&layout.cols,
                                            &chunk_layouts_ptr,
@@ -539,6 +550,7 @@ void GlobalGroupbyOperator::accumulate_chunk(Table const& chunk,
                                            &capacity_arg,
                                            &slot_storage_ptr,
                                            &state_size_arg,
+                                           &state_alignment_arg,
                                            &cardinality_ptr};
   DBCOMPILER_CU_TRY(cuLaunchKernel(code_->accumulate_kernel(),
                                    grid_size,
@@ -577,12 +589,14 @@ std::unique_ptr<Table> GlobalGroupbyOperator::extract_groups(
   SizeType capacity_arg                 = table.capacity;
   void const* slot_storage_ptr          = table.slot_storage->data();
   SizeType state_size_arg               = agg_state_size_;
+  SizeType state_alignment_arg          = agg_state_alignment_;
   ColumnLayout const* chunk_layouts_ptr = chunk_layouts;
   SizeType* output_count_ptr            = output_count.data();
   void* args[]                          = {&slots_ptr,
                                            &capacity_arg,
                                            &slot_storage_ptr,
                                            &state_size_arg,
+                                           &state_alignment_arg,
                                            &chunk_layouts_ptr,
                                            &output_cols,
                                            &output_count_ptr};

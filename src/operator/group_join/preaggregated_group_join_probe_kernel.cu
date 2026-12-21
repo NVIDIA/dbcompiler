@@ -35,16 +35,19 @@ __device__ __forceinline__ int64_t find_preaggregated_group_count(void const* sl
                                                                   uint32_t hash,
                                                                   uint64_t packed_key)
 {
-  std::size_t const slot_size = global_groupby_internal::packed_slot_size(state_size);
-  auto const* slot_bytes      = static_cast<std::byte const*>(slot_storage);
+  // The retained table holds one COUNT per group, which needs no more than 8-byte alignment.
+  constexpr SizeType count_alignment = alignof(int64_t);
+  std::size_t const slot_size =
+    global_groupby_internal::packed_slot_size(state_size, count_alignment);
+  std::size_t const state_offset = global_groupby_internal::packed_state_offset(count_alignment);
+  auto const* slot_bytes         = static_cast<std::byte const*>(slot_storage);
 
   if (packed_key == global_groupby_internal::packed_key_sentinel) {
     std::byte const* slot = slot_bytes + static_cast<std::size_t>(capacity) * slot_size;
     uint64_t const stored = reinterpret_cast<hash_map::Slot const*>(slot)->packed_key;
     return stored == global_groupby_internal::packed_key_sentinel
              ? 0
-             : *reinterpret_cast<int64_t const*>(slot +
-                                                 global_groupby_internal::packed_state_offset);
+             : *reinterpret_cast<int64_t const*>(slot + state_offset);
   }
 
   SizeType slot_idx    = static_cast<SizeType>(hash % capacity);
@@ -53,9 +56,7 @@ __device__ __forceinline__ int64_t find_preaggregated_group_count(void const* sl
     std::byte const* slot = slot_bytes + static_cast<std::size_t>(slot_idx) * slot_size;
     uint64_t const stored = reinterpret_cast<hash_map::Slot const*>(slot)->packed_key;
     if (stored == global_groupby_internal::packed_key_sentinel) { return 0; }
-    if (stored == packed_key) {
-      return *reinterpret_cast<int64_t const*>(slot + global_groupby_internal::packed_state_offset);
-    }
+    if (stored == packed_key) { return *reinterpret_cast<int64_t const*>(slot + state_offset); }
 
     slot_idx = global_groupby_internal::next_slot_index(slot_idx, probe_count, capacity, slot_size);
     ++probe_count;

@@ -33,10 +33,12 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <limits>
 #include <map>
 #include <memory>
+#include <set>
 #include <string>
 #include <utility>
 #include <vector>
@@ -976,6 +978,203 @@ TEST_F(DriverTest, StandaloneEncodedRunReductionMergesBeforeHaving)
       // Each individual run contributes only 320, below HAVING's threshold.
       EXPECT_EQ(read_logical_column<int64_t>(*result, 1), (std::vector<int64_t>{640, 640}));
       EXPECT_EQ(read_logical_column<int64_t>(*result, 2), (std::vector<int64_t>{128, 128}));
+    }
+  }
+}
+
+TEST_F(DriverTest, EncodedRunAggregationKeepsDecimal128Extrema)
+{
+  using Function = AggregationNode::AggregateFunction;
+  // Raising the scale by 18 places moves every amount beyond 64 bits, and the mixed signs put the
+  // minimum and the maximum in different high words.
+  constexpr int32_t wide_scale    = 18;
+  constexpr __int128 scale_factor = 1'000'000'000'000'000'000;
+  DataType const key_type{DataType::INT64};
+  DataType const narrow_type{DataType::DECIMAL64, /*scale=*/0};
+  DataType const wide_type{DataType::DECIMAL128, wide_scale};
+  Catalog catalog;
+  catalog.register_table(
+    "runs",
+    {{"key", key_type, ColumnEncoding{.value_spec = rle_spec(plain_spec(), plain_spec())}},
+     {"amount", narrow_type}});
+  std::vector<int64_t> keys;
+  for (int64_t key : {1, 2, 1}) {
+    keys.insert(keys.end(), 64, key);
+  }
+  int64_t const num_rows = static_cast<int64_t>(keys.size());
+  std::map<int64_t, std::pair<int64_t, int64_t>> narrow_extrema;  // Key to (minimum, maximum).
+  for (int64_t partition_idx = 0; partition_idx < 2; ++partition_idx) {
+    std::vector<int64_t> amounts;
+    for (int64_t row_idx = 0; row_idx < num_rows; ++row_idx) {
+      int64_t const magnitude = 1000 + 37 * row_idx + 500 * partition_idx;
+      int64_t const amount    = row_idx % 2 == 0 ? magnitude : -magnitude;
+      amounts.push_back(amount);
+      auto [extrema, inserted] = narrow_extrema.try_emplace(keys[row_idx], amount, amount);
+      extrema->second.first    = std::min(extrema->second.first, amount);
+      extrema->second.second   = std::max(extrema->second.second, amount);
+    }
+    std::vector<std::unique_ptr<Column>> columns;
+    columns.push_back(dbcompiler::test::make_rle_int64_column(keys, stream(), mr()));
+    columns.push_back(make_decimal64_column(amounts, 0, stream()));
+    catalog.append_partition("runs", dbcompiler::test::make_table(std::move(columns)));
+  }
+  std::vector<__int128> expected_minima;
+  std::vector<__int128> expected_maxima;
+  for (auto const& [key, extrema] : narrow_extrema) {
+    expected_minima.push_back(extrema.first * scale_factor);
+    expected_maxima.push_back(extrema.second * scale_factor);
+  }
+
+  auto scan   = std::make_shared<TableScanNode>("runs", std::vector<std::string>{"key", "amount"});
+  auto key    = std::make_shared<ColumnRefExpression>(0, key_type);
+  auto amount = std::make_shared<CastExpression>(
+    std::make_shared<ColumnRefExpression>(1, narrow_type), wide_type);
+  std::vector<AggregationNode::Aggregate> const extrema_of_amount{{amount, Function::MIN},
+                                                                  {amount, Function::MAX}};
+  std::vector<std::shared_ptr<Expression const>> const group_keys{key};
+  for (bool use_run_partial : {false, true}) {
+    AggregationNode::Tuning tuning;
+    tuning.strategy = AggregationNode::GroupbyStrategy::global_only;
+    // A hash aggregation over an RLE key folds each run on its own, then merges the run into the
+    // group that other runs update at the same time.
+    auto grouped =
+      std::make_shared<AggregationNode>(scan, nullptr, extrema_of_amount, group_keys, tuning);
+    if (use_run_partial) {
+      // The run algorithm returns one row per run, so the hash aggregation above it reads the
+      // minimum and maximum back as DECIMAL128 columns.
+      tuning.algorithm = AggregationNode::Algorithm::rle_run;
+      auto partial =
+        std::make_shared<AggregationNode>(scan, nullptr, extrema_of_amount, group_keys, tuning);
+      tuning.algorithm = AggregationNode::Algorithm::hash;
+      grouped          = std::make_shared<AggregationNode>(
+        partial,
+        nullptr,
+        std::vector<AggregationNode::Aggregate>{
+          {std::make_shared<ColumnRefExpression>(1, wide_type), Function::MIN},
+          {std::make_shared<ColumnRefExpression>(2, wide_type), Function::MAX}},
+        group_keys,
+        tuning);
+    }
+    CompiledQuery query = compile_plan(SortNode{grouped, {{.column_idx = 0}}}, catalog);
+    bool has_run_source = false;
+    for (LinkUnitTimings const& unit : query.link_unit_timings()) {
+      for (std::string const& name : unit.kernel_names) {
+        has_run_source |= name == "rle_run_aggregate_kernel";
+      }
+    }
+    EXPECT_EQ(has_run_source, use_run_partial);
+    std::unique_ptr<Table> result = query.execute(catalog, stream(), mr());
+    ASSERT_EQ(result->num_rows(), 2);
+    EXPECT_EQ(read_logical_column<int64_t>(*result, 0), (std::vector<int64_t>{1, 2}));
+    EXPECT_EQ(read_logical_column<__int128>(*result, 1), expected_minima);
+    EXPECT_EQ(read_logical_column<__int128>(*result, 2), expected_maxima);
+  }
+}
+
+// A 128-bit minimum or maximum needs a 16-byte aligned address in every place a strategy keeps
+// aggregate states. That is next to the key in the hash table when the keys fit in 64 bits, a
+// separate array when they do not, and shared memory during preaggregation. COUNT(*) is asked for
+// first and adds 8 bytes to the two 16-byte values, so the size of the state is also rounded up
+// to a multiple of 16. A state that ended up misaligned would fail its kernel with a
+// misaligned-address error.
+TEST_F(DriverTest, GroupbyStrategiesKeepDecimal128ExtremaAligned)
+{
+  using Function = AggregationNode::AggregateFunction;
+  using Strategy = AggregationNode::GroupbyStrategy;
+  // Raising the scale by 18 places moves every amount beyond 64 bits.
+  constexpr int32_t wide_scale    = 18;
+  constexpr __int128 scale_factor = 1'000'000'000'000'000'000;
+  DataType const key_type{DataType::INT64};
+  DataType const narrow_type{DataType::DECIMAL64, /*scale=*/0};
+  DataType const wide_type{DataType::DECIMAL128, wide_scale};
+  Catalog catalog;
+  catalog.register_table("orders",
+                         {{"region", key_type}, {"store", key_type}, {"amount", narrow_type}});
+
+  struct Expectation {
+    int64_t count{0};
+    int64_t minimum{std::numeric_limits<int64_t>::max()};
+    int64_t maximum{std::numeric_limits<int64_t>::min()};
+  };
+  // Indexed by whether the region is a key as well. The key is (region, store), with region 0
+  // standing in when only the store is a key.
+  std::array<std::map<std::pair<int64_t, int64_t>, Expectation>, 2> expected;
+  constexpr int64_t rows_per_partition = 3000;
+  // Both partitions hold every group, so every strategy merges groups seen in more than one chunk.
+  for (int64_t partition_idx = 0; partition_idx < 2; ++partition_idx) {
+    std::vector<int64_t> regions;
+    std::vector<int64_t> stores;
+    std::vector<int64_t> amounts;
+    for (int64_t row_idx = 0; row_idx < rows_per_partition; ++row_idx) {
+      int64_t const region    = (row_idx / 7) % 3;
+      int64_t const store     = row_idx % 41;
+      int64_t const magnitude = 1000 + 37 * row_idx + 500 * partition_idx;
+      int64_t const amount    = row_idx % 2 == 0 ? magnitude : -magnitude;
+      regions.push_back(region);
+      stores.push_back(store);
+      amounts.push_back(amount);
+      for (bool const group_by_region : {false, true}) {
+        Expectation& group = expected[group_by_region][{group_by_region ? region : 0, store}];
+        group.count += 1;
+        group.minimum = std::min(group.minimum, amount);
+        group.maximum = std::max(group.maximum, amount);
+      }
+    }
+    std::vector<std::unique_ptr<Column>> columns;
+    columns.push_back(make_int64_column(regions, stream()));
+    columns.push_back(make_int64_column(stores, stream()));
+    columns.push_back(make_decimal64_column(amounts, 0, stream()));
+    catalog.append_partition("orders", dbcompiler::test::make_table(std::move(columns)));
+  }
+
+  auto scan = std::make_shared<TableScanNode>(
+    "orders", std::vector<std::string>{"region", "store", "amount"});
+  auto region = std::make_shared<ColumnRefExpression>(0u, key_type);
+  auto store  = std::make_shared<ColumnRefExpression>(1u, key_type);
+  auto amount = std::make_shared<CastExpression>(
+    std::make_shared<ColumnRefExpression>(2u, narrow_type), wide_type);
+  std::vector<AggregationNode::Aggregate> const aggregates{
+    {nullptr, Function::COUNT}, {amount, Function::MIN}, {amount, Function::MAX}};
+
+  // One 64-bit key shares its hash-table slot with the state. Two of them do not fit in the slot,
+  // so their states live in a separate array.
+  for (bool const group_by_region : {false, true}) {
+    std::vector<std::shared_ptr<Expression const>> group_keys;
+    if (group_by_region) { group_keys.push_back(region); }
+    group_keys.push_back(store);
+    SizeType const num_keys = static_cast<SizeType>(group_keys.size());
+    for (Strategy const strategy :
+         {Strategy::local_preagg_then_global, Strategy::local_then_global, Strategy::global_only}) {
+      SCOPED_TRACE("group by region: " + std::to_string(group_by_region) + ", strategy " +
+                   std::to_string(static_cast<int>(strategy)));
+      AggregationNode::Tuning tuning;
+      tuning.strategy = strategy;
+      AggregationNode const plan{scan, /*predicate=*/nullptr, aggregates, group_keys, tuning};
+      CompiledQuery query           = compile_plan(plan, catalog);
+      std::unique_ptr<Table> result = query.execute(catalog, stream(), mr());
+      ASSERT_NE(result, nullptr);
+      ASSERT_EQ(result->num_columns(), num_keys + 3);
+      ASSERT_EQ(result->num_rows(), expected[group_by_region].size());
+
+      std::vector<int64_t> const result_regions = group_by_region
+                                                    ? read_logical_column<int64_t>(*result, 0)
+                                                    : std::vector<int64_t>(result->num_rows(), 0);
+      std::vector<int64_t> const result_stores =
+        read_logical_column<int64_t>(*result, num_keys - 1);
+      std::vector<int64_t> const counts  = read_logical_column<int64_t>(*result, num_keys);
+      std::vector<__int128> const minima = read_logical_column<__int128>(*result, num_keys + 1);
+      std::vector<__int128> const maxima = read_logical_column<__int128>(*result, num_keys + 2);
+      std::set<std::pair<int64_t, int64_t>> seen_groups;
+      for (SizeType row_idx = 0; row_idx < result->num_rows(); ++row_idx) {
+        std::pair<int64_t, int64_t> const group_key{result_regions[row_idx],
+                                                    result_stores[row_idx]};
+        ASSERT_TRUE(expected[group_by_region].contains(group_key));
+        EXPECT_TRUE(seen_groups.insert(group_key).second);
+        Expectation const& group = expected[group_by_region].at(group_key);
+        EXPECT_EQ(counts[row_idx], group.count);
+        EXPECT_TRUE(minima[row_idx] == group.minimum * scale_factor);
+        EXPECT_TRUE(maxima[row_idx] == group.maximum * scale_factor);
+      }
     }
   }
 }

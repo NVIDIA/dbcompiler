@@ -459,14 +459,38 @@ class ShuffleNode(PlanNode):
 class GatherNode(PlanNode):
     """Send every input chunk to instance 0, on the first selected GPU.
 
-    A terminal gather returns an owning table with the input schema. Row order across producers
-    is unspecified. Gathering does not sort, deduplicate, or aggregate rows.
+    Row order across producers is unspecified. A gather preserves the input schema and streams the
+    chunks it receives without sorting, deduplicating, aggregating, or combining them.
     """
 
     __slots__ = ()
 
     def __init__(self, input: PlanNode):  # noqa: A002
         super().__init__(dbcompiler._native.gather_node(input._native), input.output_columns)
+
+
+class ConcatenateNode(PlanNode):
+    """Combine all chunks from an input plan into one owning table on each execution instance.
+
+    Placing this node at the root turns a streaming plan, such as a scan, filter, or projection,
+    into a valid query result. Placing it inside a plan consolidates each instance's chunks into
+    one self-contained table before downstream operators read it.
+
+    The output preserves the input's schema and rows, with every column contiguous, uncompressed,
+    and owning its storage. Row order is preserved within each input chunk. Across chunks, rows are
+    appended in arrival order, which is unspecified when multiple workers produce them concurrently.
+
+    This node runs with as many execution instances as its input and moves no rows between them, so
+    each instance builds a table from its own chunks only. In contrast, :class:`GatherNode` sends
+    every instance's chunks to instance 0 and narrows downstream execution to that single instance.
+    """
+
+    __slots__ = ()
+
+    def __init__(self, input: PlanNode):  # noqa: A002
+        super().__init__(
+            dbcompiler._native.concatenate_node(input._native), input.output_columns
+        )
 
 
 class ReusableMaterializeNode(PlanNode):

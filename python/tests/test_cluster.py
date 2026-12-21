@@ -132,14 +132,19 @@ def mixed_rows(rank):
              f"row-{rank}-{row_idx}-with-a-long-suffix") for row_idx in range(400)]
 
 
+def gathered_result(input_plan):
+    """End a plan by sending its rows to instance 0 and returning them as one table."""
+    return dbc.ConcatenateNode(dbc.GatherNode(input_plan))
+
+
 def plan_for(scenario):
     if scenario == "gather":
-        return dbc.GatherNode(dbc.TableScanNode("mixed", mixed_schema))
+        return gathered_result(dbc.TableScanNode("mixed", mixed_schema))
     if scenario == "shuffle":
         scan = dbc.TableScanNode("mixed", mixed_schema)
-        return dbc.GatherNode(dbc.ShuffleNode(scan, dbc.HashPartitioner([scan.column("key")])))
+        return gathered_result(dbc.ShuffleNode(scan, dbc.HashPartitioner([scan.column("key")])))
     if scenario == "broadcast":
-        return dbc.GatherNode(dbc.BroadcastNode(dbc.TableScanNode("mixed", mixed_schema)))
+        return gathered_result(dbc.BroadcastNode(dbc.TableScanNode("mixed", mixed_schema)))
     raise ValueError(scenario)
 
 

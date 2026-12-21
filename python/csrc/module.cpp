@@ -19,6 +19,7 @@
 #include <dbcompiler/ltoir_module.hpp>
 #include <dbcompiler/plan/aggregate.hpp>
 #include <dbcompiler/plan/anti_join.hpp>
+#include <dbcompiler/plan/concatenate.hpp>
 #include <dbcompiler/plan/exchange.hpp>
 #include <dbcompiler/plan/expression.hpp>
 #include <dbcompiler/plan/filter.hpp>
@@ -39,6 +40,7 @@
 #include <dbcompiler/runtime/device_input_cache.hpp>
 #include <dbcompiler/runtime/driver.hpp>
 #include <dbcompiler/runtime/gpu_runtime.hpp>
+#include <dbcompiler/sql/binder.hpp>
 #include <dbcompiler/table/cudf_conversion.hpp>
 #include <dbcompiler/table/table.hpp>
 #include <dbcompiler/types.hpp>
@@ -667,6 +669,7 @@ NB_MODULE(_native, m)
     .value("FLOAT64", DataType::FLOAT64)
     .value("DATE", DataType::DATE)
     .value("DECIMAL64", DataType::DECIMAL64)
+    .value("DECIMAL128", DataType::DECIMAL128)
     .value("STRING", DataType::STRING);
   data_type.def_prop_ro("type_id", &DataType::type_id)
     .def_prop_ro("nullable", &DataType::nullable)
@@ -678,7 +681,7 @@ NB_MODULE(_native, m)
          })
     .def("__repr__", [](DataType const& self) {
       std::string repr = "DataType(" + std::to_string(static_cast<int>(self.type_id()));
-      if (self.type_id() == DataType::DECIMAL64) {
+      if (self.type_id() == DataType::DECIMAL64 || self.type_id() == DataType::DECIMAL128) {
         repr += ", scale=" + std::to_string(self.scale());
       }
       if (self.nullable()) { repr += ", nullable=True"; }
@@ -691,8 +694,10 @@ NB_MODULE(_native, m)
   m.def(
     "make_data_type",
     [](DataType::TypeId type_id, int32_t scale, bool nullable) {
-      if (type_id == DataType::DECIMAL64) { return DataType{type_id, scale, nullable}; }
-      DBCOMPILER_EXPECTS(scale == 0, "scale is only supported for DECIMAL64");
+      if (type_id == DataType::DECIMAL64 || type_id == DataType::DECIMAL128) {
+        return DataType{type_id, scale, nullable};
+      }
+      DBCOMPILER_EXPECTS(scale == 0, "scale is only supported for decimal types");
       return DataType{type_id, nullable};
     },
     "type_id"_a,
@@ -1180,6 +1185,12 @@ NB_MODULE(_native, m)
       return PyPlanNode{std::make_shared<dbcompiler::GatherNode>(input.node)};
     },
     "input"_a);
+  m.def(
+    "concatenate_node",
+    [](PyPlanNode const& input) {
+      return PyPlanNode{std::make_shared<dbcompiler::ConcatenateNode>(input.node)};
+    },
+    "input"_a);
 
   for (bool to_string : {false, true}) {
     m.def(
@@ -1520,6 +1531,14 @@ NB_MODULE(_native, m)
       "table_name"_a,
       "column_name"_a)
     .def("table_schema", &Session::table_schema, "table_name"_a)
+    .def(
+      "plan_sql",
+      [](Session const& self, std::string const& sql) {
+        auto bound = dbcompiler::sql::plan_sql(self.catalog(), sql);
+        return nb::make_tuple(
+          PyPlanNode{std::move(bound.plan)}, std::move(bound.names), std::move(bound.types));
+      },
+      "sql"_a)
     .def(
       "table_storage_stats",
       [](Session const& self, std::string const& table_name) {

@@ -12,6 +12,7 @@
 
 #include <dbcompiler/llvm/row_hash.hpp>
 #include <dbcompiler/operator/shuffle.hpp>
+#include <dbcompiler/plan/concatenate.hpp>
 #include <dbcompiler/plan/exchange.hpp>
 #include <dbcompiler/plan/expression.hpp>
 #include <dbcompiler/plan/table_scan.hpp>
@@ -741,7 +742,7 @@ void ShuffleFixture::expect_hash_shuffle_preserves_rows(ExchangeDeliveryClass de
   auto scan     = std::make_shared<TableScanNode>("input", std::vector<std::string>{"value"});
   auto key      = std::make_shared<ColumnRefExpression>(0, DataType{DataType::INT32});
   auto shuffled = std::make_shared<ShuffleNode>(scan, HashPartitioner{{key}});
-  GatherNode plan{shuffled};
+  ConcatenateNode plan{std::make_shared<GatherNode>(shuffled)};
   std::vector<Pipeline> pipelines = PlanLowering{input}.lower(plan);
   ASSERT_EQ(pipelines.size(), 3);
   EXPECT_EQ(pipelines[0].width, PipelineWidth::parallel);
@@ -867,7 +868,7 @@ void ShuffleFixture::expect_split_chain_supports_tma_consumers(ExchangeDeliveryC
   auto key    = std::make_shared<ColumnRefExpression>(0, DataType{DataType::INT32});
   auto staged =
     std::make_shared<ShuffleNode>(second, HashPartitioner{{key}, TmaPreloadConfig{{0}, 128}});
-  GatherNode plan{staged};
+  ConcatenateNode plan{std::make_shared<GatherNode>(staged)};
   std::vector<Pipeline> pipelines = PlanLowering{input}.lower(plan);
   compile(pipelines, runtimes_);
   std::vector<int> expected(total_rows);

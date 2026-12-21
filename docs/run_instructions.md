@@ -86,15 +86,15 @@ Install the Python extension from the repository root in the `dbcompiler` Conda 
 pip install --no-build-isolation -e .
 ```
 
-Python query plans live in `queries/`. The shared TPC-H runner loads the required table projections, compiles and times the selected plan, and verifies it against the reference output:
+Python query plans live in `queries/python/single_gpu/` and `queries/python/multi_gpu/`. The C++ implementations live in `queries/cpp/`. The shared TPC-H runner loads the required columns, compiles and times the selected plan, and verifies it against the reference output. Choose a `query_number` from 1 to 22.
 
 ```bash
-python queries/tpch.py <1|2|3|4|5|6|7|8|9|10|11|12|13|14|15|16|17|18|19|20|21|22> <dataset_dir> <reference_dir>
+python queries/tpch.py <query_number> <dataset_dir> <reference_dir>
 ```
 
 Use `--input-location host` to keep input in host memory without caching, or `--input-location cache` to cache projected columns on the device across executions. Use `--input-location file` to stream a dataset converted by `parquet_writer`.
 
-The default `--plan single-gpu` uses the existing query plans with one selected GPU. Use `--plan multi-gpu` for the separate Q1–22 plans in `queries/multi_gpu/`. For example:
+The default `--plan single-gpu` uses the existing query plans with one selected GPU. Use `--plan multi-gpu` for the separate Q1–22 plans in `queries/python/multi_gpu/`. For example:
 
 ```bash
 python queries/tpch.py <query_number> <dataset_dir> <reference_dir> \
@@ -124,6 +124,22 @@ DBCOMPILER_IO_CACHE_BYTES=96G python queries/tpch_power_run.py <converted_datase
 All queries of a file-backed power run share one I/O cache per CPU NUMA node, so round 1 reads each column chunk from its file once and later rounds read no files. That holds only while the cache budget, `DBCOMPILER_IO_CACHE_BYTES` per node, covers every chunk the workload reads.
 
 Round 1 also pays for growing the pinned pool that holds the cached chunks, because growth populates and pins new memory inside a timed query. `--staging-pool-bytes` sets each node's initial pool size, which is created during loading and counted in `load_ms`. Setting it to the cache budget, or to the size of the data the node will cache if that is smaller, keeps pool growth out of round 1. `staging_pool_bytes` in each query's line shows the pools' total size after the query. Run the script with `--help` for the remaining options.
+
+## Run SQL queries
+
+The C++ entry point `dbcompiler::sql::plan_sql` in `dbcompiler/sql/binder.hpp` binds a SELECT to registered catalog schemas and returns a plan with ordered column names and types. Compile the plan with `compile_plan_async` and execute it with the GPU runtime. A SQL plan must run with one execution instance, and a run with more is rejected with `NotImplementedError`. Parsing, binding and execution require no Python interpreter.
+
+The binder supports equality joins, CTEs, grouped and scalar aggregates, selected correlated subqueries and ordering. LIMIT requires ORDER BY. Unsupported query shapes throw `NotImplementedError`.
+
+Provide your own SQL files for all 22 TPC-H queries in `queries/sql/`, named `q01.sql` through `q22.sql`. Git ignores this directory.
+
+The TPC-H runner uses the Python bindings to load data and execute the queries on one GPU. It uses PyArrow to compare the results with the Parquet references. Run the following command from the repository root, replacing `100` with the scale factor of your dataset and references.
+
+```bash
+python -m queries.tpch_sql <dataset_dir> <reference_dir> --scale-factor 100
+```
+
+Append `--queries 1 6 17` to run only Q1, Q6, and Q17.
 
 ## Scale Out
 

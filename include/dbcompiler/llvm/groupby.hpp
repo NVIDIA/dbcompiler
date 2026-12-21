@@ -26,11 +26,12 @@ class Expression;
  * fragments its kernel references. When a predicate is fused into the groupby, `has_filter` is
  * true and `filter_source` defines `filter_predicate`; otherwise `filter_source` is empty.
  *
- * `state_size` is the number of aggregate-state bytes allocated per group. Key-only grouping
- * returns zero bytes and no partial columns. The key index and type vectors describe each output
- * key. A derived fixed-width key uses `no_key_input_column` because the extract fragment evaluates
- * it directly. `partial_column_types` describes the columns appended after the keys, with one
- * entry per partial accumulator.
+ * `state_size` is the number of aggregate-state bytes allocated per group, and `state_alignment`
+ * is the alignment in bytes that the address of every state must have. Key-only grouping returns
+ * zero bytes and no partial columns. The key index and type vectors describe each output key. A
+ * derived fixed-width key uses `no_key_input_column` because the extract fragment evaluates it
+ * directly. `partial_column_types` describes the columns appended after the keys, with one entry
+ * per value accumulated in the aggregate state.
  */
 struct LocalGroupbyBitcode {
   NvvmSource hasher_source;      ///< Defines `row_hash`.
@@ -41,6 +42,7 @@ struct LocalGroupbyBitcode {
   NvvmSource filter_source;      ///< Defines `filter_predicate`; empty unless filtered.
   bool has_filter;
   SizeType state_size;
+  SizeType state_alignment{alignof(int64_t)};
   std::vector<SizeType> key_input_column_indices;
   std::vector<DataType> key_column_types;
   std::vector<DataType> partial_column_types;
@@ -65,6 +67,8 @@ struct GlobalGroupbyBitcode {
   bool has_row_pack{false};
   bool uses_rle_runs{false};
   SizeType state_size;
+  /// Alignment in bytes that the address of every aggregate state must have.
+  SizeType state_alignment{alignof(int64_t)};
   std::vector<SizeType> key_input_column_indices;
   std::vector<DataType> key_column_types;
   std::vector<DataType> final_column_types;

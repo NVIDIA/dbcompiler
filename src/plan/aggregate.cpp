@@ -44,11 +44,26 @@ DataType aggregate_output_type(AggregationNode::AggregateFunction function,
         case DataType::INT32:
         case DataType::INT64: return DataType{DataType::INT64};
         case DataType::DECIMAL64: return DataType{DataType::DECIMAL64, input.scale()};
-        default:
-          throw NotImplementedError{"SUM aggregate supports INT32, INT64, or DECIMAL64 input only"};
+        case DataType::DECIMAL128: return DataType{DataType::DECIMAL128, input.scale()};
+        default: throw NotImplementedError{"SUM aggregate supports integer or decimal input only"};
       }
     }
     case AggregateFunction::COUNT: return DataType{DataType::INT64};
+    case AggregateFunction::AVG_FLOAT64: {
+      DBCOMPILER_EXPECTS(input_type.has_value(), "AVG requires an input expression");
+      DataType const input = *input_type;
+      DBCOMPILER_EXPECTS(
+        !input.nullable(), "nullable AVG input is not supported", NotImplementedError);
+      DBCOMPILER_EXPECTS(input.type_id() == DataType::INT32 || input.type_id() == DataType::INT64 ||
+                           input.type_id() == DataType::DECIMAL64 ||
+                           input.type_id() == DataType::DECIMAL128,
+                         "floating AVG requires an integer or decimal input",
+                         NotImplementedError);
+      DBCOMPILER_EXPECTS(input.scale() >= 0 && input.scale() <= 18,
+                         "floating AVG supports decimal scales from 0 through 18",
+                         NotImplementedError);
+      return DataType{DataType::FLOAT64, /*nullable=*/true};
+    }
     case AggregateFunction::AVG: {
       DBCOMPILER_EXPECTS(input_type.has_value(), "AVG aggregate requires an input expression");
       DataType const input = *input_type;
@@ -61,24 +76,16 @@ DataType aggregate_output_type(AggregationNode::AggregateFunction function,
                          NotImplementedError);
       return DataType{DataType::DECIMAL64, input.scale()};
     }
-    case AggregateFunction::MIN: {
-      DBCOMPILER_EXPECTS(input_type.has_value(), "MIN aggregate requires an input expression");
-      DataType const input = *input_type;
-      DBCOMPILER_EXPECTS(
-        !input.nullable(), "nullable MIN input is not supported", NotImplementedError);
-      DBCOMPILER_EXPECTS(input.type_id() == DataType::DECIMAL64,
-                         "MIN aggregate supports DECIMAL64 input only",
-                         NotImplementedError);
-      return input;
-    }
+    case AggregateFunction::MIN:
     case AggregateFunction::MAX: {
-      DBCOMPILER_EXPECTS(input_type.has_value(), "MAX aggregate requires an input expression");
+      DBCOMPILER_EXPECTS(input_type.has_value(), "MIN/MAX aggregate requires an input expression");
       DataType const input = *input_type;
       DBCOMPILER_EXPECTS(
-        !input.nullable(), "nullable MAX input is not supported", NotImplementedError);
-      DBCOMPILER_EXPECTS(input.type_id() == DataType::DECIMAL64,
-                         "MAX aggregate supports DECIMAL64 input only",
-                         NotImplementedError);
+        !input.nullable(), "nullable MIN/MAX input is not supported", NotImplementedError);
+      DBCOMPILER_EXPECTS(
+        input.type_id() == DataType::DECIMAL64 || input.type_id() == DataType::DECIMAL128,
+        "MIN/MAX aggregate supports decimal input only",
+        NotImplementedError);
       return input;
     }
   }

@@ -262,6 +262,9 @@ class LocalGroupbyCodeContainer : public CodeContainer {
  */
 class LocalGroupbyOperator : public Operator {
  public:
+  /// Occupancy floor used when the caller does not choose one.
+  static constexpr double default_occupancy_floor = 0.50;
+
   /**
    * @brief Constructs a stateless local groupby operator.
    *
@@ -285,14 +288,19 @@ class LocalGroupbyOperator : public Operator {
    *                                      kernel can achieve given its register/thread use). Lower
    *                                      values allow more dynamic shared memory per block at the
    *                                      cost of resident blocks.
+   * @param[in] agg_state_alignment       Alignment in bytes that the address of every aggregate
+   *                                      state must have, either 8 or 16. Pass 16 for a state
+   *                                      that holds a 128-bit value; `agg_state_size` must then
+   *                                      be a multiple of 16.
    */
   LocalGroupbyOperator(LocalGroupbyCodeContainer const* code,
                        SizeType agg_state_size,
                        std::vector<SizeType> key_input_column_indices,
                        std::vector<DataType> key_column_types,
                        std::vector<DataType> output_agg_column_types,
-                       SizeType tile_rows     = 1024,
-                       double occupancy_floor = 0.50);
+                       SizeType tile_rows           = 1024,
+                       double occupancy_floor       = default_occupancy_floor,
+                       SizeType agg_state_alignment = alignof(int64_t));
 
   /**
    * @brief Groups one input table chunk and emits one partial grouped table.
@@ -319,6 +327,7 @@ class LocalGroupbyOperator : public Operator {
 
   LocalGroupbyCodeContainer const* code_;
   SizeType agg_state_size_;
+  SizeType agg_state_alignment_;
   std::vector<SizeType> key_input_column_indices_;
   std::vector<DataType> key_column_types_;
   std::vector<DataType> output_agg_column_types_;

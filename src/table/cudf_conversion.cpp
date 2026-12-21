@@ -42,6 +42,8 @@ DataType cudf_type_to_dbcompiler(cudf::data_type cudf_type, bool nullable)
       // dbcompiler stores the negation (typically positive). Negate to preserve numeric value.
       return DataType{DataType::DECIMAL64, -cudf_type.scale(), nullable};
     case cudf::type_id::STRING: return DataType{DataType::STRING, nullable};
+    case cudf::type_id::DECIMAL128:
+      return DataType{DataType::DECIMAL128, -cudf_type.scale(), nullable};
     default: throw NotImplementedError("from_cudf: unsupported cudf type");
   }
 }
@@ -56,6 +58,7 @@ cudf::data_type dbcompiler_type_to_cudf(DataType type)
     case DataType::FLOAT64: return cudf::data_type{cudf::type_id::FLOAT64};
     case DataType::DATE: return cudf::data_type{cudf::type_id::TIMESTAMP_DAYS};
     case DataType::DECIMAL64: return cudf::data_type{cudf::type_id::DECIMAL64, -type.scale()};
+    case DataType::DECIMAL128: return cudf::data_type{cudf::type_id::DECIMAL128, -type.scale()};
     case DataType::STRING: return cudf::data_type{cudf::type_id::STRING};
   }
   throw NotImplementedError("to_cudf: unsupported dbcompiler type");

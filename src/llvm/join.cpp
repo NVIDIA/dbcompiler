@@ -192,7 +192,7 @@ void emit_row_predicate(llvm::Module& module,
     DBCOMPILER_EXPECTS(residual_predicate->type().type_id() == DataType::BOOL,
                        "singleton-join predicate must have BOOL type");
     ExpressionCompiler compiler{builder, left_access, right_access};
-    llvm::Value* matches = compiler.compile(*residual_predicate);
+    llvm::Value* matches = compiler.compile_predicate(*residual_predicate);
     builder.CreateRet(builder.CreateZExt(matches, i32_type, "predicate_result"));
     return;
   }
@@ -236,7 +236,7 @@ void emit_row_predicate(llvm::Module& module,
 
     builder.SetInsertPoint(residual_block);
     ExpressionCompiler compiler{builder, left_access, right_access};
-    llvm::Value* residual_matches = compiler.compile(*residual_predicate);
+    llvm::Value* residual_matches = compiler.compile_predicate(*residual_predicate);
     builder.CreateRet(builder.CreateZExt(residual_matches, i32_type, "predicate_result"));
   } else {
     builder.CreateRet(builder.CreateZExt(keys_match, i32_type, "predicate_result"));
@@ -320,7 +320,7 @@ void emit_rle_probe_residual(llvm::Module& module,
     probe_is_left ? ExpressionInputSide::left : ExpressionInputSide::right,
     probe_key_column_idx,
     probe_key};
-  llvm::Value* residual_matches = compiler.compile(*residual_predicate);
+  llvm::Value* residual_matches = compiler.compile_predicate(*residual_predicate);
   builder.CreateRet(builder.CreateZExt(residual_matches, i32_type, "residual_result"));
 }
 
@@ -333,9 +333,9 @@ RleJoinBitcode emit_rle_join(std::shared_ptr<Expression const> const& build_key,
                              std::vector<ColumnDescriptor> const& probe_columns,
                              JoinProbeSide probe_side)
 {
-  bool const probe_is_left              = probe_side == JoinProbeSide::left;
-  char const* const build_side_name     = probe_is_left ? "right" : "left";
-  char const* const probe_side_name     = probe_is_left ? "left" : "right";
+  bool const probe_is_left          = probe_side == JoinProbeSide::left;
+  char const* const build_side_name = probe_is_left ? "right" : "left";
+  char const* const probe_side_name = probe_is_left ? "left" : "right";
 
   std::vector<KeyColumn> const resolved_build_key =
     resolve_keys({build_key}, build_columns, build_side_name);
